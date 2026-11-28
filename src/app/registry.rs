@@ -1778,45 +1778,42 @@ mod tests {
         );
     }
 
+    /// Stint 1314: a pre-0.5 `apps/` is a load error that names the path and
+    /// the fix. It is reported on each package it holds, so listing and
+    /// launching the plugin both say so, and the folder is left as found.
     #[test]
-    fn plugin_rename_migrates_installed_044_package_and_preserves_source() {
+    fn old_apps_folder_is_a_load_error_naming_the_path_and_the_fix() {
         let profile = tempfile::tempdir().unwrap();
-        let old = profile.path().join("apps").join("legacy");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("manifest.toml"), "schema_version = 1\n[app]\nid = 'legacy'\nname = 'Legacy'\ntype = 'app'\nentry = 'main.py'\nversion = '0.4.4'\n").unwrap();
-        std::fs::write(
-            old.join("main.py"),
-            "from plexi_sdk.ui import AppBar\nmetadata = dict(actor='app')\ndef view():\n    return AppBar('Legacy')\n",
-        )
-        .unwrap();
-        let global = profile.path().join("plugins");
-        let registry = PluginRegistry::load_with_global(profile.path(), &global);
-        let plugin = registry
-            .get("legacy")
-            .expect("0.4.4 install must remain discoverable");
-        assert_eq!(
-            plugin
-                .contributes
-                .resolve_view("legacy", "legacy")
-                .unwrap()
-                .id,
-            "legacy.main"
-        );
-        assert!(std::fs::read_to_string(plugin.plugin_dir.join("main.py"))
-            .unwrap()
-            .contains("SurfaceHeader"));
-        assert!(std::fs::read_to_string(plugin.plugin_dir.join("main.py"))
-            .unwrap()
-            .contains("actor='plugin'"));
-        assert!(profile
-            .path()
-            .join("migration-plugin-v2/apps/legacy/main.py")
-            .is_file());
-        let again = PluginRegistry::load_with_global(profile.path(), &global);
-        assert!(
-            again.get("legacy").is_some(),
-            "migration must be idempotent"
-        );
+        let workspace = tempfile::tempdir().unwrap();
+        let manifest =
+            "schema_version = 1\n[app]\nid = 'legacy'\nname = 'Legacy'\ntype = 'app'\nentry = 'main.py'\n";
+        let channel = workspace.path().join(super::registry_config_dir());
+        std::fs::create_dir_all(profile.path().join("plugins")).unwrap();
+        std::fs::create_dir_all(&channel).unwrap();
+        std::fs::write(channel.join("workspace.toml"), "id = 'w'\n").unwrap();
+        for root in [channel.as_path(), profile.path()] {
+            let old = root.join("apps/legacy");
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("manifest.toml"), manifest).unwrap();
+            let registry = PluginRegistry::load_with_global(
+                workspace.path(),
+                &profile.path().join("plugins"),
+            );
+            assert!(registry.get("legacy").is_none());
+            let skipped = registry.skipped_reason("legacy").expect("reported");
+            assert_eq!(skipped.dir, old);
+            let error = skipped.load_error("legacy");
+            assert!(
+                error.contains(&root.join("apps").display().to_string()),
+                "names the path: {error}"
+            );
+            assert!(error.contains("fix: "), "names the fix: {error}");
+            assert_eq!(
+                std::fs::read_to_string(old.join("manifest.toml")).unwrap(),
+                manifest
+            );
+            assert!(!root.join("migration-plugin-v2").exists());
+        }
     }
 
     #[test]
