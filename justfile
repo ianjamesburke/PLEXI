@@ -545,7 +545,7 @@ test-infra-scripts: test-build-inputs
     uv run --no-project python scripts/test_skill_check.py
     uv run --no-project python scripts/test_release_next_tag.py
     uv run --no-project python scripts/test_docs_gate_scope.py
-    uv run --no-project python scripts/test_release_workflow.py
+    uv run --no-project --with pyyaml python scripts/test_release_workflow.py
     uv run --no-project python scripts/test_filter_check.py
     uv run --no-project python scripts/test_run_logged.py
     uv run --no-project python scripts/test_build_lifecycle.py

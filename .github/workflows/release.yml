@@ -11,7 +11,8 @@ name: Build and publish Plexi release
 # `just promote main`); main fails when it has commits but no version bump.
 # Pushes to alpha and beta publish nothing; alpha is installed from source. A started
 # release always finishes. Dispatch with a tag republishes it or runs the
-# verify/signing checks.
+# verify/signing checks. Signing and publishing a stable tag wait for approval in
+# the release-stable environment (scripts/RELEASE_CHANNELS.md); alpha and beta do not.
 on:
   push:
     branches: [main]
@@ -50,7 +51,11 @@ jobs:
   next-tag:
     if: ${{ !inputs.signing_only }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      prerelease: ${{ steps.gate.outputs.prerelease }}
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.tag.outputs.sha }}
     steps:
@@ -84,6 +89,15 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "${tag:-no new commits since the last $branch release; nothing to publish}"
+      - name: Require the stable approval environment
+        id: gate
+        if: ${{ steps.tag.outputs.tag != '' || inputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.verify_only && (inputs.verify_stable && 'v0.0.0' || 'v0.0.0-alpha.0') || steps.tag.outputs.tag || inputs.tag }}
+        run: |
+          prerelease=$(bash scripts/release-approval-gate.sh "$TAG")
+          echo "$prerelease" | tee -a "$GITHUB_OUTPUT"
   signing:
     if: ${{ inputs.signing_only }}
     runs-on: macos-15
@@ -127,6 +141,7 @@ jobs:
     uses: ./.github/workflows/distribution.yml
     with:
       ref: ${{ needs.next-tag.outputs.sha || inputs.tag }}
+      environment: ${{ needs.next-tag.outputs.prerelease != 'true' && 'release-stable' || '' }}
       tag: ${{ inputs.verify_only && (inputs.verify_stable && 'v0.0.0' || 'v0.0.0-alpha.0') || needs.next-tag.outputs.tag || inputs.tag }}
     secrets:
       PLEXI_RELEASE_SIGNING_P12_BASE64: ${{ secrets.PLEXI_ALPHA_SIGNING_P12_BASE64 }}
@@ -136,6 +151,7 @@ jobs:
     needs: [next-tag, packages]
     if: ${{ !cancelled() && needs.packages.result == 'success' && !inputs.verify_only && !inputs.signing_only }}
     runs-on: ubuntu-latest
+    environment: ${{ needs.next-tag.outputs.prerelease != 'true' && 'release-stable' || '' }}
     permissions:
       contents: write
       actions: write
