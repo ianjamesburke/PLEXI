@@ -104,7 +104,7 @@ on stable tags only.
 
 ```sh
 just changelog       # preview unreleased commits
-just bump            # on alpha: version + CHANGELOG commit (minor|major optional); push it
+just bump            # on alpha: version + CHANGELOG commit, pushed (minor|major optional)
 just promote beta    # fast-forward beta to alpha and start the run that publishes vX.Y.Z-beta.N
 just promote main    # fast-forward main to the newest beta tag's commit; CI publishes vX.Y.Z
 ```
