@@ -425,8 +425,8 @@ pub enum WorkspaceLoadError {
 pub enum UnusableCause {
     /// The workspace file itself is unreadable, malformed or inconsistent.
     WorkspaceFile,
-    /// The file is intact; the plugin migration it depends on failed.
-    PluginMigration,
+    /// The file is intact; a plugin layout it depends on is retired (stint 1314).
+    RetiredLayout,
     /// The file is a layout version whose converter was deleted (stint 1312).
     RetiredVersion,
 }
@@ -481,8 +481,8 @@ impl std::fmt::Display for WorkspaceLoadError {
                     UnusableCause::WorkspaceFile => {
                         "repair or move the file, then restart Plexi".to_owned()
                     }
-                    UnusableCause::PluginMigration => {
-                        "the file itself is intact; fix the plugin migration problem, then restart Plexi"
+                    UnusableCause::RetiredLayout => {
+                        "the file itself is intact; fix the old plugin folder, then restart Plexi"
                             .to_owned()
                     }
                     UnusableCause::RetiredVersion => format!(
@@ -645,8 +645,12 @@ impl WorkspaceFile {
         let unusable = |reason: String| {
             WorkspaceLoadError::unusable(&path, reason, UnusableCause::WorkspaceFile)
         };
-        let migration_failed = |reason: String| {
-            WorkspaceLoadError::unusable(&path, reason, UnusableCause::PluginMigration)
+        let retired_layout = |error: crate::app::retired_layout::RetiredLayout| {
+            WorkspaceLoadError::unusable(
+                &path,
+                error.to_string().trim_end_matches('.').to_owned(),
+                UnusableCause::RetiredLayout,
+            )
         };
         let data = match std::fs::read_to_string(&path) {
             Ok(data) => data,
@@ -686,36 +690,32 @@ impl WorkspaceFile {
         ws.validate()
             .map_err(|error| unusable(format!("invalid workspace: {error}")))?;
         let mut migrated = false;
-        crate::app::plugin_migration::migrate(profile_dir)
-            .map_err(|error| migration_failed(format!("plugin migration failed: {error}")))?;
+        crate::app::retired_layout::check(profile_dir).map_err(retired_layout)?;
         for window in &mut ws.windows {
             for pane in &mut window.panes {
                 if matches!(pane.plugin_id.as_deref(), Some("command" | "command-view")) {
                     pane.plugin_id = Some("agents-dashboard".into());
                     migrated = true;
                 }
-                let launch_path = match &mut pane.launch {
+                let launch_path = match &pane.launch {
                     Some(SavedViewLaunch::Python { plugin_dir, .. }) => Some(plugin_dir),
                     Some(SavedViewLaunch::Wasm { wasm_path, .. }) => Some(wasm_path),
                     None => None,
                 };
                 if let Some(launch_path) = launch_path {
-                    crate::app::plugin_migration::migrate_launch_root(launch_path).map_err(
-                        |error| migration_failed(format!("plugin-path migration failed: {error}")),
-                    )?;
-                    if let Some(path) = crate::app::plugin_migration::migrated_path(launch_path) {
-                        *launch_path = path;
-                        migrated = true;
-                    }
+                    crate::app::retired_layout::check_launch_root(launch_path)
+                        .map_err(retired_layout)?;
                 }
             }
         }
         if migrated {
             ws.save_to_with_migration_source(profile_dir, Some(data.as_bytes()))
                 .map_err(|error| {
-                    unusable(format!("saving migrated plugin paths failed: {error}"))
+                    unusable(format!("saving renamed plugin ids failed: {error}"))
                 })?;
-            log::info!("workspace migration: saved plugin launch paths after package migration v2");
+            log::info!(
+                "workspace migration: saved agents-dashboard panes under their current plugin id"
+            );
         }
         Ok(ws)
     }

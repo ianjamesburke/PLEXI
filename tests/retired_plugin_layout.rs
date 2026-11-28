@@ -71,7 +71,10 @@ fn a_pre_rename_profile_is_refused_with_the_path_and_the_fix() {
         let output = run(home.path(), &args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
-        assert!(stderr.contains(&apps), "{args:?} names the folder: {stderr}");
+        assert!(
+            stderr.contains(&apps),
+            "{args:?} names the folder: {stderr}"
+        );
         assert!(
             stderr.contains("fix: ") && stderr.contains("Plexi 0.5.2"),
             "{args:?} names the fix: {stderr}"

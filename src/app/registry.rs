@@ -42,7 +42,6 @@
 
 #[path = "manifest_contract.rs"]
 mod manifest_contract;
-pub(crate) use manifest_contract::REMOVED_KEYS;
 pub use manifest_contract::{ManifestError, ManifestErrorKind};
 
 use serde::Deserialize;
@@ -715,6 +714,13 @@ impl PluginRegistry {
             return Self::empty();
         }
         let global_dir = plugins_dir();
+        // Checked before plugins/ is created: the old layout's fix needs it
+        // to be absent.
+        if let Some(Err(error)) = global_dir.parent().map(super::retired_layout::check) {
+            let mut registry = Self::empty();
+            registry.refuse_retired_layout(error, RegistrySource::Global);
+            return registry;
+        }
         if !global_dir.exists() {
             if let Err(e) = std::fs::create_dir_all(&global_dir) {
                 log::warn!("PluginRegistry: could not create global plugins dir: {e}");
@@ -741,8 +747,8 @@ impl PluginRegistry {
 
         if global_dir.file_name().is_some_and(|name| name == "plugins") {
             if let Some(root) = global_dir.parent() {
-                if let Err(error) = super::plugin_migration::migrate(root) {
-                    eprintln!("{error}");
+                if let Err(error) = super::retired_layout::check(root) {
+                    registry.refuse_retired_layout(error, RegistrySource::Global);
                     return registry;
                 }
             }
@@ -758,8 +764,8 @@ impl PluginRegistry {
         // agents lets the agent win (scanned later).
         if let Some(root) = resolve_workspace_root_with_channel(cwd, &channel_dir) {
             registry.loaded_workspace = Some(root.clone());
-            if let Err(error) = super::plugin_migration::migrate(&root.join(&channel_dir)) {
-                eprintln!("{error}");
+            if let Err(error) = super::retired_layout::check(&root.join(&channel_dir)) {
+                registry.refuse_retired_layout(error, RegistrySource::LocalPlugin);
                 return registry;
             }
             let local_apps = root.join(&channel_dir).join("plugins");
@@ -773,6 +779,36 @@ impl PluginRegistry {
         }
 
         registry
+    }
+
+    /// Report a refused tier on stderr and as a skipped entry per package it
+    /// holds, so listing or launching one of them names the path and the fix.
+    /// A path that holds no package is its own entry.
+    fn refuse_retired_layout(
+        &mut self,
+        error: super::retired_layout::RetiredLayout,
+        source: RegistrySource,
+    ) {
+        eprintln!("{error}");
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&error.path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        if dirs.is_empty() {
+            dirs.push(error.path.clone());
+        }
+        let error = error.to_string();
+        self.skipped
+            .extend(dirs.into_iter().map(|dir| SkippedPlugin {
+                id: None,
+                dir,
+                source,
+                error: error.clone(),
+            }));
     }
 
     /// Plugin directories found but not loaded, each with its error.
@@ -1795,10 +1831,8 @@ mod tests {
             let old = root.join("apps/legacy");
             std::fs::create_dir_all(&old).unwrap();
             std::fs::write(old.join("manifest.toml"), manifest).unwrap();
-            let registry = PluginRegistry::load_with_global(
-                workspace.path(),
-                &profile.path().join("plugins"),
-            );
+            let registry =
+                PluginRegistry::load_with_global(workspace.path(), &profile.path().join("plugins"));
             assert!(registry.get("legacy").is_none());
             let skipped = registry.skipped_reason("legacy").expect("reported");
             assert_eq!(skipped.dir, old);

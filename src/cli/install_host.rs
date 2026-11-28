@@ -1440,7 +1440,7 @@ pub fn apply_workspace_pack(
     cloner: &dyn Cloner,
 ) -> Result<Vec<InstallOutcome>, String> {
     let channel_dir = crate::config::workspace_channel_dir();
-    crate::app::plugin_migration::migrate(&workspace_root.join(&channel_dir))?;
+    crate::app::retired_layout::check(&workspace_root.join(&channel_dir))?;
     let plugins_toml = workspace_root.join(&channel_dir).join("plugins.toml");
     if !plugins_toml.exists() {
         return Err(
