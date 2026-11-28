@@ -652,7 +652,11 @@ fn copy_like_packager(src: &Path, dst: &Path) {
 /// each one by id as Cmd+P does. Every open must start that plugin's own pane
 /// with no admission ask (a plugin whose config is missing opens its
 /// launch-failed pane, which is past admission).
-fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
+///
+/// Every plugin is seeded, but only the ones whose sorted index is `half`
+/// (mod 2) are opened, so the two halves run as separate tests and together
+/// open them all.
+fn open_every_maintained_plugin(seed: fn(&str, &Path), half: usize) {
     let mut h = crate::testing::HostHarness::new();
     let plugins = h.profile_dir().join("plugins");
     let repo_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
@@ -664,7 +668,9 @@ fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
             ids.push(id);
         }
     }
+    ids.sort();
     assert!(ids.len() >= 10, "maintained plugins: {ids:?}");
+    let ids: Vec<String> = ids.into_iter().skip(half).step_by(2).collect();
     h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
     let workspace = h.workspace_root();
     let mut started = 0;
@@ -711,22 +717,38 @@ fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
 /// (h) A profile seeded from the checkout the way the packager does opens
 /// every maintained plugin without asking, whatever `__pycache__` the build
 /// checkout held.
+fn seed_like_packager(id: &str, plugins: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugins")
+        .join(id);
+    copy_like_packager(&src, &plugins.join(id));
+}
+
+fn seed_embedded_without_bytecode(id: &str, plugins: &Path) {
+    strip_bytecode(&extract_bundled(id, plugins));
+}
+
 #[test]
-fn a_packaged_profile_opens_every_maintained_plugin_without_asking() {
-    open_every_maintained_plugin(|id, plugins| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("plugins")
-            .join(id);
-        copy_like_packager(&src, &plugins.join(id));
-    });
+fn a_packaged_profile_opens_every_maintained_plugin_without_asking_even() {
+    open_every_maintained_plugin(seed_like_packager, 0);
+}
+
+#[test]
+fn a_packaged_profile_opens_every_maintained_plugin_without_asking_odd() {
+    open_every_maintained_plugin(seed_like_packager, 1);
 }
 
 /// (h) A profile seeded from the binary's own embedded copies with bytecode
 /// stripped (a binary built from a checkout holding `__pycache__`) opens every
 /// maintained plugin without asking.
 #[test]
-fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking() {
-    open_every_maintained_plugin(|id, plugins| strip_bytecode(&extract_bundled(id, plugins)));
+fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking_even() {
+    open_every_maintained_plugin(seed_embedded_without_bytecode, 0);
+}
+
+#[test]
+fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking_odd() {
+    open_every_maintained_plugin(seed_embedded_without_bytecode, 1);
 }
 
 /// A workspace pack naming a bundled plugin (`local:<name>`) would install a

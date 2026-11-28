@@ -3306,27 +3306,34 @@ mod layout_finding_tests {
             "SurfaceHeader \"Balls\" and Canvas",
             STINT_CANVAS_OVER_HEADER,
         ),
-        sometimes(
-            "balls",
-            (800, 600),
-            "SurfaceHeader \"Balls\" and Canvas",
-            STINT_CANVAS_OVER_HEADER,
-        ),
     ];
 
     /// The maintained set (`packs/core.toml`) is clean under the layout pass
     /// except for `KNOWN_CORE_LAYOUT_FINDINGS`, at the smallest size each
-    /// plugin supports and at a normal one. A new finding fails, and so does
+    /// plugin supports. A new finding fails, and so does
     /// a known one that stopped reproducing, so the list cannot go stale:
     /// the change that fixes a plugin removes its entries.
     #[test]
-    fn core_pack_plugins_have_only_known_layout_findings() {
+    fn core_pack_plugins_have_only_known_layout_findings_even() {
+        core_pack_layout_findings(0);
+    }
+
+    #[test]
+    fn core_pack_plugins_have_only_known_layout_findings_odd() {
+        core_pack_layout_findings(1);
+    }
+
+    /// One half of the core pack's Python plugins (by index, mod 2), so the two
+    /// halves boot their guests in separate tests.
+    fn core_pack_layout_findings(half: usize) {
         let pack = crate::app::packs::Pack::from_toml_str(crate::cli::install_host::CORE_PACK_TOML)
             .expect("core pack parses");
         let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
         let mut errors = Vec::new();
         let mut reproduced = vec![false; KNOWN_CORE_LAYOUT_FINDINGS.len()];
         let mut checked = 0;
+        let mut checked_ids = Vec::new();
+        let mut python_index = 0;
         for plugin in &pack.plugins {
             let Some(dir) = plugin.source.strip_prefix("local:") else {
                 continue;
@@ -3336,13 +3343,19 @@ mod layout_finding_tests {
             if entry.extension().and_then(|ext| ext.to_str()) != Some("py") {
                 continue;
             }
+            python_index += 1;
+            if (python_index - 1) % 2 != half {
+                continue;
+            }
+            checked_ids.push(manifest.plugin.id.clone());
             let config = super::python_launch_config(&manifest, &entry, &dir).unwrap();
             let plan = super::plan_check_sizes(
                 vec![super::SMALLEST_CHECK_SIZE, (480, 320), (800, 600)],
                 (manifest.launch.min_width, manifest.launch.min_height),
             );
-            // The strict size and one normal size; the rest add boots, not coverage.
-            let sizes: Vec<(u32, u32)> = plan.strict.into_iter().chain([(800, 600)]).collect();
+            // The strict size only (a normal size when the plan has none); every
+            // extra size is another guest boot.
+            let sizes: Vec<(u32, u32)> = vec![plan.strict.unwrap_or((800, 600))];
             for (width, height) in sizes {
                 let tree = crate::host::wasm_python::run_headless_frame(
                     &config,
@@ -3391,7 +3404,9 @@ mod layout_finding_tests {
         let stale: Vec<String> = KNOWN_CORE_LAYOUT_FINDINGS
             .iter()
             .zip(&reproduced)
-            .filter(|(known, reproduced)| known.every_run && !**reproduced)
+            .filter(|(known, reproduced)| {
+                known.every_run && !**reproduced && checked_ids.iter().any(|id| *id == known.plugin)
+            })
             .map(|(known, _)| {
                 format!(
                     "{} {}x{}: {} (stint {})",

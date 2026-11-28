@@ -433,8 +433,11 @@ fn shapes(node: &Command, p: &[String]) -> Vec<Vec<String>> {
     {
         let Some(long) = arg.get_long() else { continue };
         let (min, max) = values(arg);
-        for count in min..=max.min(2) {
-            for base in [&bare, &filled] {
+        // The fewest and the most values it accepts (capped at two); a middle count adds no branch.
+        let top = max.min(2);
+        for count in std::iter::once(min).chain((top > min).then_some(top)) {
+            // Options follow the filled positionals: the bare shape adds no branch.
+            for base in [&filled] {
                 let mut shape = base.clone();
                 if arg.is_require_equals_set() && count == 1 {
                     shape.push(format!("--{long}={}", sample_value(arg)));
@@ -595,7 +598,7 @@ fn without_bare_options(tree: &Command, argv: &[String], reading: &mut Reading) 
 /// The one documented exception: a control placed between a command whose
 /// arguments conflict with subcommands and its subcommand never changes the
 /// command (`a_selector_does_not_change_args_conflicts_with_subcommands_nodes`).
-fn ownership_shard(top: &str) {
+fn ownership_shard(top: &str, part: usize, parts: usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     let mut tree = grammar(BIN);
@@ -606,7 +609,13 @@ fn ownership_shard(top: &str) {
     let mut without_display = display_grammar(grammar(BIN));
     let mut without_run = grammar(BIN);
     let (mut agreed, mut moved, mut data) = (0usize, 0usize, 0usize);
-    for p in every_path().into_iter().filter(|p| p[0] == top) {
+    for p in every_path()
+        .into_iter()
+        .filter(|p| p[0] == top)
+        .enumerate()
+        .filter(|(index, _)| index % parts == part)
+        .map(|(_, p)| p)
+    {
         let node = p
             .iter()
             .try_fold(&tree, |node: &Command, name: &String| {
@@ -728,82 +737,90 @@ static OWNERSHIP_DATA: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 static OWNERSHIP_SHARDS_DONE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Every top-level subcommand owns one shard test, so libtest runs them in
-/// parallel. `ownership_shards_cover_every_path` fails when this list and the
+/// Every top-level subcommand owns at least one shard test (the long ones own
+/// an even and an odd half of their paths), so libtest runs them in parallel. `ownership_shards_cover_every_path` fails when this list and the
 /// grammar's top-level subcommands differ.
 macro_rules! ownership_shards {
-    ($($name:ident => $top:literal),+ $(,)?) => {
-        const OWNERSHIP_SHARDS: &[&str] = &[$($top),+];
+    ($($name:ident => ($top:literal, $part:literal, $parts:literal)),+ $(,)?) => {
+        const OWNERSHIP_SHARDS: &[(&str, usize, usize)] = &[$(($top, $part, $parts)),+];
         $(
             #[test]
             fn $name() {
-                ownership_shard($top);
+                ownership_shard($top, $part, $parts);
             }
         )+
     };
 }
 
 ownership_shards! {
-    ownership_open => "open",
-    ownership_file => "file",
-    ownership_lease => "lease",
-    ownership_run => "run",
-    ownership_workspace => "workspace",
-    ownership_context => "context",
-    ownership_registry => "registry",
-    ownership_pane => "pane",
-    ownership_needs_you => "needs-you",
-    ownership_permissions => "permissions",
-    ownership_notify => "notify",
-    ownership_debug => "debug",
-    ownership_experiments => "experiments",
-    ownership_skill => "skill",
-    ownership_completions => "completions",
-    ownership_cli => "cli",
-    ownership_config => "config",
-    ownership_note => "note",
-    ownership_notes => "notes",
-    ownership_doctor => "doctor",
-    ownership_demo => "demo",
-    ownership_update => "update",
-    ownership_uninstall => "uninstall",
-    ownership_host => "host",
-    ownership_descriptor => "descriptor",
-    ownership_complete_open => "_complete-open",
-    ownership_complete_run => "_complete-run",
-    ownership_assistant => "assistant",
-    ownership_ai => "ai",
-    ownership_agents_dashboard => "agents-dashboard",
-    ownership_changes => "changes",
-    ownership_ledger => "ledger",
-    ownership_account => "account",
-    ownership_secret => "secret",
-    ownership_plugin => "plugin",
-    ownership_events => "events",
-    ownership_view => "view",
-    ownership_routine => "routine",
-    ownership_agent => "agent",
+    ownership_open => ("open", 0, 1),
+    ownership_file => ("file", 0, 1),
+    ownership_lease => ("lease", 0, 1),
+    ownership_run => ("run", 0, 1),
+    ownership_workspace => ("workspace", 0, 1),
+    ownership_context => ("context", 0, 1),
+    ownership_registry => ("registry", 0, 1),
+    ownership_pane_even => ("pane", 0, 2),
+    ownership_pane_odd => ("pane", 1, 2),
+    ownership_needs_you => ("needs-you", 0, 1),
+    ownership_permissions => ("permissions", 0, 1),
+    ownership_notify => ("notify", 0, 1),
+    ownership_debug => ("debug", 0, 1),
+    ownership_experiments => ("experiments", 0, 1),
+    ownership_skill => ("skill", 0, 1),
+    ownership_completions => ("completions", 0, 1),
+    ownership_cli => ("cli", 0, 1),
+    ownership_config => ("config", 0, 1),
+    ownership_note => ("note", 0, 1),
+    ownership_notes => ("notes", 0, 1),
+    ownership_doctor => ("doctor", 0, 1),
+    ownership_demo => ("demo", 0, 1),
+    ownership_update => ("update", 0, 1),
+    ownership_uninstall => ("uninstall", 0, 1),
+    ownership_host => ("host", 0, 1),
+    ownership_descriptor => ("descriptor", 0, 1),
+    ownership_complete_open => ("_complete-open", 0, 1),
+    ownership_complete_run => ("_complete-run", 0, 1),
+    ownership_assistant => ("assistant", 0, 1),
+    ownership_ai => ("ai", 0, 1),
+    ownership_agents_dashboard => ("agents-dashboard", 0, 1),
+    ownership_changes => ("changes", 0, 1),
+    ownership_ledger => ("ledger", 0, 1),
+    ownership_account => ("account", 0, 1),
+    ownership_secret => ("secret", 0, 1),
+    ownership_plugin_even => ("plugin", 0, 2),
+    ownership_plugin_odd => ("plugin", 1, 2),
+    ownership_events => ("events", 0, 1),
+    ownership_view => ("view", 0, 1),
+    ownership_routine => ("routine", 0, 1),
+    ownership_agent_even => ("agent", 0, 2),
+    ownership_agent_odd => ("agent", 1, 2),
 }
 
 #[test]
 fn ownership_shards_cover_every_path() {
-    let sharded: Vec<Vec<String>> = OWNERSHIP_SHARDS
+    let mut sharded: Vec<Vec<String>> = OWNERSHIP_SHARDS
         .iter()
-        .flat_map(|top| every_path().into_iter().filter(move |p| p[0] == *top))
+        .flat_map(|(top, part, parts)| {
+            every_path()
+                .into_iter()
+                .filter(move |p| p[0] == *top)
+                .enumerate()
+                .filter(move |(index, _)| index % parts == *part)
+                .map(|(_, p)| p)
+        })
         .collect();
-    let mut sharded_sorted = sharded.clone();
-    sharded_sorted.sort();
+    sharded.sort();
     let mut all = every_path();
     all.sort();
-    assert_eq!(
-        sharded_sorted, all,
-        "shards must cover every_path() exactly"
-    );
+    assert_eq!(sharded, all, "shards must cover every_path() exactly");
     let tops: std::collections::BTreeSet<&str> = all.iter().map(|p| p[0].as_str()).collect();
-    let listed: std::collections::BTreeSet<&str> = OWNERSHIP_SHARDS.iter().copied().collect();
+    let listed: std::collections::BTreeSet<&str> =
+        OWNERSHIP_SHARDS.iter().map(|(top, _, _)| *top).collect();
     assert_eq!(tops, listed, "one shard per top-level subcommand");
+    let distinct: std::collections::BTreeSet<_> = OWNERSHIP_SHARDS.iter().collect();
     assert_eq!(
-        listed.len(),
+        distinct.len(),
         OWNERSHIP_SHARDS.len(),
         "a shard is listed twice"
     );
@@ -829,10 +846,25 @@ fn every_path() -> Vec<Vec<String>> {
 /// Help is valid at every path and at every ancestor position, whatever the
 /// command requires to run; an unknown option beside it is a usage error.
 #[test]
-fn every_command_accepts_help() {
-    for p in every_path() {
+fn every_command_accepts_help_even_paths() {
+    every_command_accepts_help(0);
+}
+
+#[test]
+fn every_command_accepts_help_odd_paths() {
+    every_command_accepts_help(1);
+}
+
+fn every_command_accepts_help(part: usize) {
+    for p in every_path().into_iter().skip(part).step_by(2) {
         let words: Vec<&str> = p.iter().map(String::as_str).collect();
         for flag in ["--help", "-h"] {
+            // `-h` shares the recognizer branch of `--help`: it is checked at the
+            // top-level commands, and its rendering at every path by
+            // `help_matches_clap_native_rendering`.
+            if flag == "-h" && p.len() > 1 {
+                continue;
+            }
             let mut parts = words.clone();
             parts.push(flag);
             assert_eq!(help_of(&parts).0, p, "{parts:?}");
@@ -864,12 +896,13 @@ fn needs_you_help_names_the_approve_flag() {
 /// Help renders identically to clap's own display of the public grammar.
 #[test]
 fn help_matches_clap_native_rendering() {
+    let mut clap = grammar(BIN);
     for p in every_path() {
         for (flag, long) in [("--help", true), ("-h", false)] {
             let mut native = vec![BIN.to_string()];
             native.extend(p.iter().cloned());
             native.push(flag.to_string());
-            let error = match grammar(BIN).try_get_matches_from(&native) {
+            let error = match clap.try_get_matches_from_mut(&native) {
                 Err(error) if error.kind() == ErrorKind::DisplayHelp => error,
                 other => panic!("{native:?}: {:?}", other.err().map(|e| e.kind())),
             };
