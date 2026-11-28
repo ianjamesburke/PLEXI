@@ -3,6 +3,7 @@ use super::*;
 const THREE_STOPS: &[Stop] = &[
     Stop {
         id: "commands",
+        icon: StopIcon::Commands,
         label: "Commands",
         source: "commands",
         ranking: RankingPreset::Grouped,
@@ -12,6 +13,7 @@ const THREE_STOPS: &[Stop] = &[
     },
     Stop {
         id: "files",
+        icon: StopIcon::Files,
         label: "Files",
         source: "files",
         ranking: RankingPreset::Grouped,
@@ -21,6 +23,7 @@ const THREE_STOPS: &[Stop] = &[
     },
     Stop {
         id: "agents",
+        icon: StopIcon::Agents,
         label: "Agents",
         source: "agents",
         ranking: RankingPreset::Grouped,
@@ -627,6 +630,7 @@ fn identical_refresh_keeps_the_revision_and_reorder_advances_it() {
 
 const FILES_STOP: &[Stop] = &[Stop {
     id: "files",
+    icon: StopIcon::Files,
     label: "Files",
     source: "files",
     ranking: RankingPreset::Usage,

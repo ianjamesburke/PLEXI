@@ -9,9 +9,11 @@
 
 use plexi_host_model::picker::{
     Hit, InputOrigin, PickerCommand, PickerState, PreviewBody, PreviewStatus, RowKey, Step,
+    StopIcon,
 };
 use crate::ui::{
     list::{ListRow, ListRowPips},
+    scope_switcher::{ScopeChoice, ScopeIcon, ScopeSwitcher},
     style,
     text_field::TextField,
     theme::Colors,
@@ -142,8 +144,44 @@ pub(crate) fn is_field_input(event: &egui::Event) -> bool {
     )
 }
 
+/// The scope icons for the picker's stops, in Tab order.
+fn stop_choices<C: Clone + Eq + std::fmt::Debug>(state: &PickerState<C>) -> Vec<ScopeChoice<'static>> {
+    state
+        .stops()
+        .iter()
+        .map(|stop| ScopeChoice {
+            label: stop.label,
+            icon: match stop.icon {
+                StopIcon::Commands => ScopeIcon::Commands,
+                StopIcon::Files => ScopeIcon::Files,
+                StopIcon::Agents => ScopeIcon::Agents,
+            },
+        })
+        .collect()
+}
+
+fn active_stop_index<C: Clone + Eq + std::fmt::Debug>(state: &PickerState<C>) -> Option<usize> {
+    state
+        .stops()
+        .iter()
+        .position(|stop| stop.id == state.active_stop().id)
+}
+
+/// The lowercase name of the stop Tab goes to next, for the footer hint.
+/// `None` where Tab does not switch stops: one stop, or the actions step.
+pub(crate) fn next_stop_label<C: Clone + Eq + std::fmt::Debug>(
+    state: &PickerState<C>,
+) -> Option<String> {
+    if state.showing_actions() || state.stops().len() < 2 {
+        return None;
+    }
+    let choices = stop_choices(state);
+    Some(ScopeSwitcher::new(&choices, active_stop_index(state)?).next_label())
+}
+
 /// The query field, the owner's default text surface: egui's own single-line
-/// text edit over `draft` in either picker step.
+/// text edit over `draft` in either picker step. In the stop step the stops'
+/// scope icons sit at its right end; the stop clicked, if any, is returned.
 pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
     ui: &mut egui::Ui,
     state: &PickerState<C>,
@@ -151,9 +189,14 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
     id: egui::Id,
     surface: crate::ui::focus::SurfaceKey,
     colors: &Colors,
-) -> egui::Response {
+) -> Option<&'static str> {
+    let choices = stop_choices(state);
+    let switcher = (!state.showing_actions() && choices.len() > 1)
+        .then(|| active_stop_index(state))
+        .flatten()
+        .map(|active| ScopeSwitcher::new(&choices, active));
     // The field paints above the scroll body so its caret is never covered.
-    let response = ui
+    let stop = ui
         .scope_builder(
             egui::UiBuilder::new().layer_id(egui::LayerId::new(
                 egui::Order::Tooltip,
@@ -165,17 +208,23 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
                 } else {
                     state.active_stop().placeholder
                 };
-                TextField::singleline(id, placeholder)
+                let mut field = TextField::singleline(id, placeholder)
                     .surface(surface)
-                    .log_name("command_palette")
-                    .show(ui, draft, colors)
+                    .log_name("command_palette");
+                if let Some(switcher) = &switcher {
+                    field = field.end_inset(switcher.end_inset(ui));
+                }
+                let response = field.show(ui, draft, colors);
+                switcher
+                    .and_then(|switcher| switcher.show(ui, response.rect, colors))
+                    .map(|index| state.stops()[index].id)
             },
         )
         .inner;
     // The field is the picker's only focus stop: Tab and Shift+Tab are
     // picker keys and must never walk egui focus to a widget behind it.
     crate::ui::focus::register_focus_trap(ui.ctx(), surface, &[id]);
-    response
+    stop
 }
 
 /// What the person did to the drawn rows this pass.
@@ -379,68 +428,6 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                 }
             }
         });
-}
-
-pub(crate) fn stops<C: Clone + Eq + std::fmt::Debug>(
-    ui: &mut egui::Ui,
-    state: &PickerState<C>,
-    colors: &Colors,
-) -> Option<&'static str> {
-    use crate::ui::bounded::{self, Slot};
-    use crate::ui::button::{ButtonKind, ButtonSize, KitButton};
-    if state.showing_actions() {
-        if let Some(row) = state.selected_row() {
-            crate::ui::typography::caption(ui, &row.title, colors);
-        }
-        return None;
-    }
-    let buttons: Vec<_> = state
-        .stops()
-        .iter()
-        .map(|stop| {
-            let button = KitButton::new(stop.label, colors)
-                .kind(ButtonKind::Ghost)
-                .size(ButtonSize::Sm)
-                .selected(stop.id == state.active_stop().id)
-                .focusable(false);
-            (stop.id, button)
-        })
-        .collect();
-    let gap = style::SPACE_XS;
-    let slots: Vec<_> = buttons
-        .iter()
-        .rev()
-        .map(|(id, button)| Slot {
-            id,
-            width: button.natural_width(ui),
-            compact: None,
-            required: true,
-        })
-        .collect();
-    let width = slots.iter().map(|slot| slot.width + gap).sum::<f32>();
-    let bounds = egui::Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(width.min(ui.available_width()), ButtonSize::Sm.height()),
-    );
-    let mut clicked = None;
-    if let Ok(row) = bounded::allocate(bounds, 0.0, gap, &slots) {
-        ui.advance_cursor_after_rect(bounds);
-        for ((id, button), slot) in buttons.into_iter().zip(row.slots.into_iter().rev()) {
-            let mut chip = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(slot.rect));
-            if chip.add(button).clicked() {
-                clicked = Some(id);
-            }
-        }
-    } else {
-        static STACKED: std::sync::Once = std::sync::Once::new();
-        STACKED.call_once(|| log::info!("picker: stacking stop chips to fit the available width"));
-        for (id, button) in buttons {
-            if ui.push_id(id, |ui| ui.add(button)).inner.clicked() {
-                clicked = Some(id);
-            }
-        }
-    }
-    clicked
 }
 
 fn actions<C: Clone + Eq + std::fmt::Debug>(

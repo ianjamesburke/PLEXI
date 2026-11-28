@@ -1049,6 +1049,29 @@ mod tests {
         texts
     }
 
+    /// The right edge of the clip the last frame painted text containing
+    /// `needle` under: where a search box's typed text stops showing.
+    fn painted_text_clip_right(h: &mut PlexiUiHarness, needle: &str) -> f32 {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, needle: &str, found: &mut Option<f32>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    *found = Some(clip.right());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for shape in &h.harness().output().shapes {
+            walk(&shape.shape, shape.clip_rect, needle, &mut found);
+        }
+        found.unwrap_or_else(|| panic!("no painted text contains {needle:?}"))
+    }
+
     /// The first painted galley containing `needle`, failing with every
     /// painted string so a miss shows what did render.
     fn painted_rect(texts: &[(egui::Rect, String)], needle: &str) -> egui::Rect {
