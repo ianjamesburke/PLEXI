@@ -44,7 +44,7 @@ completes.
 
 ## Scenes
 
-A scene file is a list of steps: setup, actions, structured assertions, optional screenshots. **The scene file IS the test** — `scene_suite` globs `tests/scenes/*.toml`, so adding a file adds a regression test. Runner: `src/scenes.rs`.
+A scene file is a list of steps: setup, actions, structured assertions, optional screenshots. **The scene file IS the test** — build.rs generates one `scene_suite_<file>` test per `tests/scenes/*.toml`, so adding a file adds a parallel regression test. Runner: `src/scenes.rs`.
 
 Use `clear_seed = true` as the first step only when a scene needs an empty
 initial topology. Headless runs require an already-empty harness; live runs
