@@ -595,19 +595,18 @@ fn without_bare_options(tree: &Command, argv: &[String], reading: &mut Reading) 
 /// The one documented exception: a control placed between a command whose
 /// arguments conflict with subcommands and its subcommand never changes the
 /// command (`a_selector_does_not_change_args_conflicts_with_subcommands_nodes`).
-#[test]
-fn ownership_equals_clap_at_every_insertion_position() {
+fn ownership_shard(top: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     let mut tree = grammar(BIN);
     tree.build();
     let occurrences = Arc::new(AtomicUsize::new(0));
-    let oracle_display = oracle_grammar(occurrences.clone(), true);
-    let oracle_run = oracle_grammar(occurrences.clone(), false);
-    let without_display = display_grammar(grammar(BIN));
-    let without_run = grammar(BIN);
+    let mut oracle_display = oracle_grammar(occurrences.clone(), true);
+    let mut oracle_run = oracle_grammar(occurrences.clone(), false);
+    let mut without_display = display_grammar(grammar(BIN));
+    let mut without_run = grammar(BIN);
     let (mut agreed, mut moved, mut data) = (0usize, 0usize, 0usize);
-    for p in every_path() {
+    for p in every_path().into_iter().filter(|p| p[0] == top) {
         let node = p
             .iter()
             .try_fold(&tree, |node: &Command, name: &String| {
@@ -615,8 +614,8 @@ fn ownership_equals_clap_at_every_insertion_position() {
             })
             .unwrap();
         for shape in shapes(node, &p) {
-            let removed_display = without_display.clone().try_get_matches_from(&shape);
-            let removed_run = without_run.clone().try_get_matches_from(&shape);
+            let removed_display = without_display.try_get_matches_from_mut(&shape);
+            let removed_run = without_run.try_get_matches_from_mut(&shape);
             for insert in [&["--profile", "t1"][..], &["--help"]] {
                 for at in 1..=shape.len() {
                     // argv[1..at] is the path before the inserted tokens.
@@ -638,16 +637,15 @@ fn ownership_equals_clap_at_every_insertion_position() {
                     // the flag; run requirements are waived only then.
                     let help_control = insert[0] == "--help"
                         && oracle_display
-                            .clone()
-                            .try_get_matches_from(&x)
+                            .try_get_matches_from_mut(&x)
                             .is_ok_and(|m| m.get_flag("oracle_help"));
                     occurrences.store(0, Ordering::SeqCst);
                     let written = if help_control {
-                        oracle_display.clone()
+                        &mut oracle_display
                     } else {
-                        oracle_run.clone()
+                        &mut oracle_run
                     }
-                    .try_get_matches_from(&x);
+                    .try_get_matches_from_mut(&x);
                     let removed = if help_control {
                         &removed_display
                     } else {
@@ -703,8 +701,111 @@ fn ownership_equals_clap_at_every_insertion_position() {
         }
     }
     assert!(
-        agreed > 1000 && moved > 0 && data > 0,
-        "agreed={agreed} moved={moved} data={data}"
+        agreed + moved + data > 0,
+        "{top}: the shard checked no argv"
+    );
+    // The sanity floor is a property of the whole grammar: the last shard to
+    // finish checks the totals.
+    OWNERSHIP_AGREED.fetch_add(agreed, Ordering::SeqCst);
+    OWNERSHIP_MOVED.fetch_add(moved, Ordering::SeqCst);
+    OWNERSHIP_DATA.fetch_add(data, Ordering::SeqCst);
+    if OWNERSHIP_SHARDS_DONE.fetch_add(1, Ordering::SeqCst) + 1 == OWNERSHIP_SHARDS.len() {
+        let (agreed, moved, data) = (
+            OWNERSHIP_AGREED.load(Ordering::SeqCst),
+            OWNERSHIP_MOVED.load(Ordering::SeqCst),
+            OWNERSHIP_DATA.load(Ordering::SeqCst),
+        );
+        assert!(
+            agreed > 1000 && moved > 0 && data > 0,
+            "agreed={agreed} moved={moved} data={data}"
+        );
+    }
+}
+
+static OWNERSHIP_AGREED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_DATA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_SHARDS_DONE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Every top-level subcommand owns one shard test, so libtest runs them in
+/// parallel. `ownership_shards_cover_every_path` fails when this list and the
+/// grammar's top-level subcommands differ.
+macro_rules! ownership_shards {
+    ($($name:ident => $top:literal),+ $(,)?) => {
+        const OWNERSHIP_SHARDS: &[&str] = &[$($top),+];
+        $(
+            #[test]
+            fn $name() {
+                ownership_shard($top);
+            }
+        )+
+    };
+}
+
+ownership_shards! {
+    ownership_open => "open",
+    ownership_file => "file",
+    ownership_lease => "lease",
+    ownership_run => "run",
+    ownership_workspace => "workspace",
+    ownership_context => "context",
+    ownership_registry => "registry",
+    ownership_pane => "pane",
+    ownership_needs_you => "needs-you",
+    ownership_permissions => "permissions",
+    ownership_notify => "notify",
+    ownership_debug => "debug",
+    ownership_experiments => "experiments",
+    ownership_skill => "skill",
+    ownership_completions => "completions",
+    ownership_cli => "cli",
+    ownership_config => "config",
+    ownership_note => "note",
+    ownership_notes => "notes",
+    ownership_doctor => "doctor",
+    ownership_demo => "demo",
+    ownership_update => "update",
+    ownership_uninstall => "uninstall",
+    ownership_host => "host",
+    ownership_descriptor => "descriptor",
+    ownership_complete_open => "_complete-open",
+    ownership_complete_run => "_complete-run",
+    ownership_assistant => "assistant",
+    ownership_ai => "ai",
+    ownership_agents_dashboard => "agents-dashboard",
+    ownership_changes => "changes",
+    ownership_ledger => "ledger",
+    ownership_account => "account",
+    ownership_secret => "secret",
+    ownership_plugin => "plugin",
+    ownership_events => "events",
+    ownership_view => "view",
+    ownership_routine => "routine",
+    ownership_agent => "agent",
+}
+
+#[test]
+fn ownership_shards_cover_every_path() {
+    let sharded: Vec<Vec<String>> = OWNERSHIP_SHARDS
+        .iter()
+        .flat_map(|top| every_path().into_iter().filter(move |p| p[0] == *top))
+        .collect();
+    let mut sharded_sorted = sharded.clone();
+    sharded_sorted.sort();
+    let mut all = every_path();
+    all.sort();
+    assert_eq!(
+        sharded_sorted, all,
+        "shards must cover every_path() exactly"
+    );
+    let tops: std::collections::BTreeSet<&str> = all.iter().map(|p| p[0].as_str()).collect();
+    let listed: std::collections::BTreeSet<&str> = OWNERSHIP_SHARDS.iter().copied().collect();
+    assert_eq!(tops, listed, "one shard per top-level subcommand");
+    assert_eq!(
+        listed.len(),
+        OWNERSHIP_SHARDS.len(),
+        "a shard is listed twice"
     );
 }
 
