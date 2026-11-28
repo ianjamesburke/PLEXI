@@ -69,7 +69,14 @@ pub(crate) fn paint_entry_icon(
     colors: &Colors,
 ) {
     if entry.is_dir {
-        let (tab, body) = crate::ui::glyph::folder(rect);
+        let tab = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 2.0),
+            egui::vec2(rect.width() * 0.45, rect.height() * 0.3),
+        );
+        let body = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + rect.height() * 0.25),
+            egui::vec2(rect.width() - 2.0, rect.height() * 0.7),
+        );
         painter.rect_filled(
             tab,
             crate::ui::style::radius_fit(tab),
@@ -83,7 +90,8 @@ pub(crate) fn paint_entry_icon(
         return;
     }
 
-    let (sheet, fold_poly) = crate::ui::glyph::sheet(rect, 4.0, 18.0);
+    let sheet = rect.shrink(1.0);
+    let fold = (sheet.width().min(sheet.height()) * 0.30).clamp(4.0, 18.0);
     let stroke_w = (sheet.width().min(sheet.height()) * 0.10).clamp(1.0, 2.4);
 
     painter.rect_filled(
@@ -97,8 +105,13 @@ pub(crate) fn paint_entry_icon(
         Stroke::new(1.0_f32, colors.border),
         StrokeKind::Inside,
     );
+    let fold_poly = vec![
+        egui::pos2(sheet.right() - fold, sheet.top()),
+        egui::pos2(sheet.right(), sheet.top()),
+        egui::pos2(sheet.right(), sheet.top() + fold),
+    ];
     painter.add(egui::Shape::convex_polygon(
-        fold_poly.to_vec(),
+        fold_poly,
         colors.bg_active.gamma_multiply(0.75),
         Stroke::new(1.0_f32, colors.border),
     ));

@@ -144,7 +144,7 @@ Chords checked in `KeyBindings::default`.
 Decision (stint 1623, ruled by Ian): scopes are icons inside the search box at its right end, the same in Cmd+P and Notes. There is no chip row above or below the box. `ui::scope_switcher::ScopeSwitcher` draws them from data, so no picker draws its own scope UI.
 
 - The active icon is lit; the others are quiet. Each is a clickable Tab with its scope name as hover tooltip and accessible name, inside a TabList. The search field stays the only keyboard focus stop.
-- Cmd+P: Commands is a terminal prompt (chevron and line), Files is a document, Agents is the robot head `paint_provenance_icon` draws for agent provenance. Notes: All notes is a globe, Current project is a folder. Folder and document geometry is shared with the file browser through `ui::glyph`.
+- Cmd+P: Commands is a terminal prompt (chevron and line), Files is a portrait page with a folded corner, Agents is the robot head `paint_provenance_icon` draws for agent provenance. Notes: All notes is a globe, Current project is a folder.
 - Typed text never runs under the icons: `TextField::end_inset` keeps text, hint and caret clear of them at any width and UI scale.
 - The footer hint row names where Tab goes next, lowercase, and updates on each switch: `tab files`, `tab agents`, `tab commands` in Cmd+P; `tab current project`, `tab all notes` in Notes. Shift+Tab goes back and has no visible hint. The hint is absent in the Actions step, where Tab does not switch stops.
 - A structured input step under ruling 126 reuses the hint row for its own Enter and Tab bindings.

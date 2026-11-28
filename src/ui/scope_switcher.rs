@@ -8,10 +8,10 @@ use super::foreground::{Role, Surface};
 use super::hints::HintGroup;
 use super::layout_report::Capture;
 use super::provenance::{ProvenanceKind, paint_provenance_icon};
-use super::{glyph, style, text_field, theme::Colors};
+use super::{style, text_field, theme::Colors};
 use egui::{
-    Color32, CursorIcon, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    WidgetInfo, WidgetType, accesskit, pos2, vec2,
+    Color32, CursorIcon, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder, WidgetInfo,
+    WidgetType, accesskit, pos2, vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,13 +177,18 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: ScopeIcon, color: Color32) {
             line(&[at(9.0, 12.0), at(13.5, 12.0)]);
         }
         ScopeIcon::Files => {
-            let (sheet, fold) = glyph::sheet(rect, 3.0, 6.0);
-            painter.rect_stroke(sheet, style::radius_fit(sheet), stroke, StrokeKind::Inside);
-            painter.add(Shape::convex_polygon(
-                fold.to_vec(),
-                Color32::TRANSPARENT,
+            // A portrait page with a folded top-right corner.
+            painter.add(Shape::closed_line(
+                vec![
+                    at(3.5, 1.0),
+                    at(9.5, 1.0),
+                    at(12.5, 4.0),
+                    at(12.5, 15.0),
+                    at(3.5, 15.0),
+                ],
                 stroke,
             ));
+            line(&[at(9.5, 1.0), at(9.5, 4.0), at(12.5, 4.0)]);
         }
         ScopeIcon::Agents => paint_provenance_icon(painter, rect, ProvenanceKind::Agent, color),
         ScopeIcon::AllNotes => {
@@ -205,9 +210,17 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: ScopeIcon, color: Color32) {
             line(&meridian);
         }
         ScopeIcon::CurrentProject => {
-            let (tab, body) = glyph::folder(rect);
-            painter.rect_stroke(body, style::radius_fit(body), stroke, StrokeKind::Inside);
-            painter.rect_stroke(tab, style::radius_fit(tab), stroke, StrokeKind::Inside);
+            painter.add(Shape::closed_line(
+                vec![
+                    at(1.0, 2.5),
+                    at(6.0, 2.5),
+                    at(7.5, 4.5),
+                    at(15.0, 4.5),
+                    at(15.0, 13.5),
+                    at(1.0, 13.5),
+                ],
+                stroke,
+            ));
         }
     }
 }

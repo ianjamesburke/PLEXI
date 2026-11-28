@@ -660,22 +660,29 @@ fn screenshot_notes_scope_switcher_states() {
     ] {
         let mut h = PlexiUiHarness::new_sized_scaled(width, height, scale);
         add_focused_pane(&mut h);
-        h.with_app_mut(|app| {
-            app.open_notes_picker();
-            let mk = |name: &str, label: Option<&str>| crate::notes::NotePickerEntry {
-                path: std::env::temp_dir().join(format!("plexi-ui-{name}.md")),
+        let dir = h.workspace_root().to_path_buf();
+        let mk_note = |name: &str, label: Option<&str>| {
+            let path = dir.join(format!("{}.md", name.replace([':', ' '], "-")));
+            let body = format!("{name}\n\nDraft thoughts on {name}.\n- first point\n- second point\n");
+            std::fs::write(&path, &body).expect("write note");
+            crate::notes::NotePickerEntry {
+                path,
                 title: name.to_string(),
-                preview: format!("{name} preview text for the selected note"),
+                preview: format!("Draft thoughts on {name}."),
                 search_text: name.to_lowercase(),
                 tier_label: label.map(|s| s.to_string()),
                 modified: None,
-            };
-            app.notes_picker_entries = vec![
-                mk("north star: what v1 has to prove", None),
-                mk("onboarding copy pass", None),
-                mk("ask Sam about the staging cert", Some("global")),
-                mk("pricing notes", Some("workspace")),
-            ];
+            }
+        };
+        let entries = vec![
+            mk_note("north star: what v1 has to prove", None),
+            mk_note("onboarding copy pass", None),
+            mk_note("ask Sam about the staging cert", Some("global")),
+            mk_note("pricing notes", Some("workspace")),
+        ];
+        h.with_app_mut(|app| {
+            app.open_notes_picker();
+            app.notes_picker_entries = entries;
             app.notes_picker_selected = 0;
         });
         h.run_steps(3);

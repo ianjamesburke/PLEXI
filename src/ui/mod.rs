@@ -8,7 +8,6 @@ pub mod dialog;
 pub(crate) mod dropdown;
 pub mod embedded_bar;
 pub mod focus;
-pub(crate) mod glyph;
 pub(crate) mod foreground;
 pub mod hints;
 pub mod labels;

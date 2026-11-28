@@ -412,15 +412,6 @@
       "gap": "Unresolved: row has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
     {
-      "id": "src/ui/glyph.rs",
-      "fixture": {
-        "file": "src/ui_tests/tests/palette.rs",
-        "test": "screenshot_palette_scope_switcher_states"
-      },
-      "states": "Document and folder geometry as the Notes and Cmd+P scope icons and as file browser rows",
-      "minimum": "Geometry only; callers keep every rect inside the rect they pass."
-    },
-    {
       "id": "src/ui/scope_switcher.rs",
       "fixture": {
         "file": "tests/scenes/notes-picker-recency-filter.toml"
