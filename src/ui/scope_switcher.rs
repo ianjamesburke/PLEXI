@@ -10,8 +10,8 @@ use super::layout_report::Capture;
 use super::provenance::{ProvenanceKind, paint_provenance_icon};
 use super::{style, text_field, theme::Colors};
 use egui::{
-    Color32, CursorIcon, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder, WidgetInfo,
-    WidgetType, accesskit, pos2, vec2,
+    Align2, Color32, CursorIcon, Painter, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
+    accesskit, pos2, vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,8 @@ const GAP: f32 = style::SPACE_XS;
 const INSET: f32 = style::SPACE_XS / 2.0;
 /// The glyph's share of its icon cell.
 const GLYPH_FRACTION: f32 = 0.62;
+/// Font size of a glyph icon, per point of its glyph box.
+const GLYPH_FONT_SIZE_FRACTION: f32 = 1.2;
 
 impl<'a> ScopeSwitcher<'a> {
     pub(crate) fn new(choices: &'a [ScopeChoice<'a>], active: usize) -> Self {
@@ -163,65 +165,34 @@ impl<'a> ScopeSwitcher<'a> {
 /// The icon color over its painted fill, resolved to clear the control-mark
 /// contrast minimum.
 pub(crate) fn glyph_color(backdrop: Color32, fill: Color32, preferred: Color32) -> Color32 {
-    Surface::over(backdrop, fill).foreground(preferred, Role::ControlMark)
+    Surface::over(backdrop, fill).foreground(preferred, Role::SmallText)
+}
+
+/// The Nerd Font glyph for an icon; the agent robot is the shared
+/// provenance drawing instead.
+fn glyph(icon: ScopeIcon) -> Option<char> {
+    match icon {
+        ScopeIcon::Commands => Some('\u{ea85}'),
+        ScopeIcon::Files => Some('\u{ea7b}'),
+        ScopeIcon::AllNotes => Some('\u{eb01}'),
+        ScopeIcon::CurrentProject => Some('\u{ea83}'),
+        ScopeIcon::Agents => None,
+    }
 }
 
 fn paint_icon(painter: &Painter, rect: Rect, icon: ScopeIcon, color: Color32) {
-    let size = rect.width().min(rect.height());
-    let stroke = Stroke::new((size * 0.1).max(1.0), color);
-    let at = |x: f32, y: f32| rect.min + vec2(x, y) * (size / 16.0);
-    let line = |points: &[Pos2]| painter.add(Shape::line(points.to_vec(), stroke));
-    match icon {
-        ScopeIcon::Commands => {
-            line(&[at(3.0, 4.0), at(7.5, 8.0), at(3.0, 12.0)]);
-            line(&[at(9.0, 12.0), at(13.5, 12.0)]);
+    match glyph(icon) {
+        Some(glyph) => {
+            super::snap::text_snapped(
+                painter,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(GLYPH_FONT_SIZE_FRACTION * rect.height()),
+                color,
+            );
         }
-        ScopeIcon::Files => {
-            // A portrait page with a folded top-right corner.
-            painter.add(Shape::closed_line(
-                vec![
-                    at(3.5, 1.0),
-                    at(9.5, 1.0),
-                    at(12.5, 4.0),
-                    at(12.5, 15.0),
-                    at(3.5, 15.0),
-                ],
-                stroke,
-            ));
-            line(&[at(9.5, 1.0), at(9.5, 4.0), at(12.5, 4.0)]);
-        }
-        ScopeIcon::Agents => paint_provenance_icon(painter, rect, ProvenanceKind::Agent, color),
-        ScopeIcon::AllNotes => {
-            let radius = size * 0.5 - stroke.width * 0.5;
-            painter.circle_stroke(rect.center(), radius, stroke);
-            line(&[
-                pos2(rect.center().x - radius, rect.center().y),
-                pos2(rect.center().x + radius, rect.center().y),
-            ]);
-            let meridian: Vec<Pos2> = (0..=24)
-                .map(|step| {
-                    let angle = std::f32::consts::TAU * step as f32 / 24.0;
-                    pos2(
-                        rect.center().x + radius * 0.42 * angle.cos(),
-                        rect.center().y + radius * angle.sin(),
-                    )
-                })
-                .collect();
-            line(&meridian);
-        }
-        ScopeIcon::CurrentProject => {
-            painter.add(Shape::closed_line(
-                vec![
-                    at(1.0, 2.5),
-                    at(6.0, 2.5),
-                    at(7.5, 4.5),
-                    at(15.0, 4.5),
-                    at(15.0, 13.5),
-                    at(1.0, 13.5),
-                ],
-                stroke,
-            ));
-        }
+        None => paint_provenance_icon(painter, rect, ProvenanceKind::Agent, color),
     }
 }
 
@@ -254,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn icons_clear_control_mark_contrast_on_every_preset_in_every_state() {
+    fn icons_clear_small_text_contrast_on_every_preset_in_every_state() {
         use crate::ui::{theme, theme::contrast, theme::luminance};
         for name in theme::preset_names() {
             let colors = Colors::from_config(&theme::preset_colors(name).unwrap());
@@ -275,7 +246,7 @@ mod tests {
                 let ground = colors.bg_active.blend(fill);
                 let ratio = contrast(luminance(color), luminance(ground));
                 assert!(
-                    ratio >= Role::ControlMark.minimum(),
+                    ratio >= Role::SmallText.minimum(),
                     "{name}: {ratio:.2} for {preferred:?}"
                 );
             }
