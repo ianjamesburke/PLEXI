@@ -60,7 +60,7 @@ workspace scoping and use the existing `[keys]` configuration.
 
 Built properly once, so the Explorer, Notes and plugins can move onto it later without a rewrite.
 
-The picker is a pure reducer in a new `src/host/picker` module with no egui types. `HostModel` holds one `PickerState` per `PickerId` (`Palette` in 0.6; `Pane(pane_id)` and `PluginNode(pane_id, node_id)` are reserved for Later), reached through `HostAction::Picker(id, PickerCommand)` and answered with `HostEffect::Picker(id, PickerEffect)`. Today the palette is `PlexiApp.palette_*` fields mutated inside `draw_command_palette`, and `command_palette_handle_key` is an empty stub. `PickerState`: the stop list and active stop; one `query`; `step` (`Results`, or `Actions` with the row's action list); ranked rows; `selected` as a row key, never an index; a query generation; loading and preview status.
+The picker is a pure reducer in the `picker` module of `crates/plexi-host-model` with no egui types. `HostModel` holds one `PickerState` per `PickerId` (`Palette` in 0.6; `Pane(pane_id)` and `PluginNode(pane_id, node_id)` are reserved for Later), reached through `HostAction::Picker(id, PickerCommand)` and answered with `HostEffect::Picker(id, PickerEffect)`. Today the palette is `PlexiApp.palette_*` fields mutated inside `draw_command_palette`, and `command_palette_handle_key` is an empty stub. `PickerState`: the stop list and active stop; one `query`; `step` (`Results`, or `Actions` with the row's action list); ranked rows; `selected` as a row key, never an index; a query generation; loading and preview status.
 
 | Commands in | Effects out |
 |---|---|
@@ -77,7 +77,7 @@ Rules the reducer enforces:
 
 A stop is data defined in code: id, chip label, source ids, ranking preset, whether it carries a preview, placeholder. A source is host code outside the model that answers `Query` with rows. Commands and Agents answer in the same `App::logic` pass. Files answer from a background worker drained in `App::logic`; cached rows show at once and `done` clears the walking line.
 
-A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title, secondary text, chips, search text, score from `search::score_candidate`, modified time, group, an optional unavailable reason, a preview reference, and actions (id, label, optional chord; the first is Enter). Unavailable rows stay listed, show the reason and refuse Enter. A source may return at most `MAX_SEARCH_HITS` rows per query; a larger answer is refused with a typed error and a visible notice. Rows, keys, action ids, preset names and preview kind names hold no host paths, egui types or host enums, so 1395 can carry them across WIT unchanged.
+A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title, secondary text, chips, search text, score from `search::score_candidate`, modified time, group, an optional unavailable reason, a preview reference, and actions (id, label, optional chord; the first is Enter). Unavailable rows stay listed, show the reason and refuse Enter. A source may return at most `MAX_SOURCE_ROWS` rows per query; a larger answer is refused with a typed error and a visible notice. Rows, keys, action ids, preset names and preview kind names hold no host paths, egui types or host enums, so 1395 can carry them across WIT unchanged.
 
 `src/ui/picker.rs` has painters that read a `PickerState` and return `PickerCommand`s: `Field` (chips, `TextField`, action list), `Results` (`ListRow`s with group headers, scroll to selection, hover and click) and `Preview`. Keys are translated in the focus owner's `handle_key`, never in a draw function. The palette shell stays `ModalShell::centered` with `FocusKind::CommandPalette`; opening keeps the invoking pane and selection as the command target.
 
@@ -86,7 +86,7 @@ A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title,
 - One index per context root, kept by the host and refreshed in the background when the palette opens. A file row's stable id is its canonical absolute path. The Explorer keeps its own `SearchSession` until it moves onto the picker.
 - Exact filenames and stems lead. Within the same basename match tier, shallower paths lead, and shorter completions lead among prefixes at the same depth.
 - Every `Activate` records usage for the row key. "Reset ranking" removes one row's entry.
-- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker` reads or writes it, off the UI thread, debounced, by atomic replace. Two channels running at once can overwrite each other's latest picks; that only changes order.
+- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker_sources` reads or writes it, off the UI thread, debounced, by atomic replace. Two channels running at once can overwrite each other's latest picks; that only changes order.
 
 ## Preview
 

@@ -80,7 +80,7 @@ test-host +args:
 
 # Run the host tests that cover one source file, chosen from scripts/scoped-tests.table.
 # A file with no table entry falls back to its own module tests and says so.
-#   just test-for src/host/model.rs
+#   just test-for crates/plexi-host-model/src/model.rs
 test-for path:
     {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-for -- python3 scripts/filter_check.py for {{path}} < /dev/null
 
@@ -157,7 +157,7 @@ pi-plexi-live:
     bash scripts/pi-plexi-live.sh
 
 # Regenerate the canonical PGAP JSON Schema and Python protocol models.
-# Run after any change to src/protocol/.
+# Run after any change to crates/plexi-protocol/src/.
 gen-schema:
     bash scripts/gen-doc-safe.sh sdk/protocol/pgap.schema.json -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_schema
     python3 tools/gen_protocol_py.py
@@ -226,7 +226,7 @@ gen-sdk-docs:
 check-sdk-docs: (check-generated "website/src/content/docs/sdk.md" "python3 tools/gen_sdk_docs.py --stdout" "gen-sdk-docs" "SDK docs are up to date.")
 
 # Generate PGAP capability reference docs from the protocol JSON schema.
-# Run after any change to src/protocol/ (via just gen-schema first).
+# Run after any change to crates/plexi-protocol/src/ (via just gen-schema first).
 gen-capability-docs:
     python3 tools/gen_capability_docs.py
 
@@ -276,7 +276,7 @@ run:
 # src/cli/args.rs                    → website/src/content/docs/cli.md           → cargo run -p gen_cli_docs
 # src/config/mod.rs                  → website/src/content/docs/config.md        → cargo run -p gen_config_docs
 # scripts/default-config.toml        → website/src/content/docs/config.md        → cargo run -p gen_config_docs
-# src/protocol/*.rs                  → sdk/protocol/pgap.schema.json             → cargo run -p gen_schema
+# crates/plexi-protocol/src/*.rs     → sdk/protocol/pgap.schema.json             → cargo run -p gen_schema
 #                                    → sdk/python/plexi_sdk/_protocol.py         → python3 tools/gen_protocol_py.py
 # website/src/content/docs/          → (coverage assertion)                      → tools/check_docs_coverage.sh
 regen-if-stale:
@@ -297,8 +297,8 @@ regen-if-stale:
         echo "Config source changed — regenerating config docs..."
         bash scripts/gen-doc-safe.sh website/src/content/docs/config.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_config_docs
     fi
-    if [[ -n "$(find src/protocol -name '*.rs' -newer sdk/protocol/pgap.schema.json -print -quit)" ]]; then
-        echo "src/protocol/ changed — regenerating schema..."
+    if [[ -n "$(find crates/plexi-protocol/src -name '*.rs' -newer sdk/protocol/pgap.schema.json -print -quit)" ]]; then
+        echo "crates/plexi-protocol/src/ changed — regenerating schema..."
         bash scripts/gen-doc-safe.sh sdk/protocol/pgap.schema.json -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_schema
         python3 tools/gen_protocol_py.py
     fi
@@ -358,6 +358,7 @@ _pr-prepare number:
       echo "Error: PR #{{number}} has no resolvable head commit."
       exit 1
     fi
+    bash "$_driver_root/scripts/check-pr-install-head.sh" "{{number}}" "$_head_ref" "$_head_oid"
     git -C "$_repo_root" fetch -q origin "refs/pull/{{number}}/head" 2>/dev/null \
       || git -C "$_repo_root" fetch -q origin "$_head_ref" 2>/dev/null || true
     if ! git -C "$_repo_root" cat-file -e "${_head_oid}^{commit}" 2>/dev/null; then
@@ -468,8 +469,8 @@ changelog:
 bump bump="patch":
     bash scripts/release-version.sh "{{bump}}"
 
-# beta: fast-forward the beta branch to origin/alpha; the nightly run tests and
-# publishes it. The push itself publishes nothing.
+# beta: fast-forward the beta branch to origin/alpha, then start the release
+# run that tests and publishes it. Run again to retry a beta that did not publish.
 # main: fast-forward main to the newest beta tag's commit; that push publishes.
 # Refuses a non-fast-forward.
 #   just promote beta | just promote main
@@ -478,7 +479,7 @@ promote to:
     set -euo pipefail
     case "{{to}}" in
         beta)
-            git fetch -q origin alpha beta
+            git fetch -q origin alpha beta --tags
             if git rev-parse -q --verify refs/heads/alpha >/dev/null; then
                 ahead=$(git rev-list --count origin/alpha..refs/heads/alpha)
                 [[ "$ahead" == 0 ]] || { echo "error: local alpha has $ahead commit(s) that are not on GitHub, so beta would not get them. Run 'git push origin alpha', then 'just promote beta' again." >&2; exit 1; }
@@ -486,10 +487,15 @@ promote to:
             sha=$(git rev-parse origin/alpha)
             if [[ "$sha" == "$(git rev-parse origin/beta)" ]]; then
                 echo "beta is already at alpha: $(git log -1 --format='%h %s' "$sha")"
-                exit 0
+            else
+                git push origin "$sha:refs/heads/beta"
+                echo "beta -> $(git log -1 --format='%h %s' "$sha")"
             fi
-            git push origin "$sha:refs/heads/beta"
-            echo "beta -> $(git log -1 --format='%h %s' "$sha"). The nightly run publishes it."
+            tag=$(bash scripts/release-next-tag.sh beta "$sha")
+            [[ -n "$tag" ]] || { echo "this commit is already published as a beta; nothing to release"; exit 0; }
+            gh workflow run release.yml --ref alpha -f nightly=true >/dev/null \
+                || { echo "error: beta is at ${sha:0:9} but the $tag release run did not start ('gh workflow run release.yml' failed). Run 'just promote beta' again." >&2; exit 1; }
+            echo "release run started for $tag. Watch it: gh run list --workflow release.yml --limit 1"
             exit 0
             ;;
         main) ;;
@@ -553,6 +559,7 @@ test-infra-scripts: test-build-inputs
     bash scripts/merge-pr.sh test-resolve-both
     bash scripts/merge-pr.sh test-resolve-partial
     python3 scripts/test_landing_safety.py
+    uv run --no-project python scripts/test_pr_install.py
     bash scripts/pr-install-seed-profile.sh self-test
 
 # Sub-steps for recovery. Call individually to resume a failed merge-pr.

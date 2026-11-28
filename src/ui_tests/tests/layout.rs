@@ -523,7 +523,7 @@ fn launch_plan_tab_drag_and_back_invalidates_a_container_anchor() {
         h.run_steps(3);
     };
     let spec = crate::app::launch_spec::PaneLaunchSpec::from_spawn_pane(
-        &crate::protocol::HostRequest::SpawnPane {
+        &plexi_protocol::HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
             args: Vec::new(),
@@ -1434,7 +1434,7 @@ fn screenshot_saved_workspace_tiles_and_windows() {
         let strip = app.ensure_authoritative_strip(context);
         for (pane, width) in [(first_editor, 480.0), (second_editor, 680.0)] {
             let column = strip.find_column_for_pane(pane).expect("editor column");
-            strip.columns[column].width = crate::strip::ColumnWidth::CustomPixels(width);
+            strip.columns[column].width = plexi_host_model::strip::ColumnWidth::CustomPixels(width);
         }
         strip.focus_pane(second_editor);
     });

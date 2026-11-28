@@ -1,9 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 
-use crate::spatial::tiling::PaneId;
+/// A pane's handle: unique within one running host, allocated only by
+/// [`HostModel::alloc_pane_id`].
+pub type PaneId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PaneSelection {
+pub struct PaneSelection {
     pub anchor: PaneId,
     pub panes: Vec<PaneId>,
     /// The pane the last selection step focused. Focus anywhere else means a
@@ -14,13 +16,13 @@ pub(crate) struct PaneSelection {
 
 /// Where a [`PaneTargets`] set came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaneTargetSource {
+pub enum PaneTargetSource {
     Selection,
     Focused,
 }
 
 impl PaneTargetSource {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Selection => "selection",
             Self::Focused => "focused",
@@ -31,7 +33,7 @@ impl PaneTargetSource {
 /// The panes a pane action applies to: a stable snapshot of pane ids, in
 /// selection order, that survives closes made while the action runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PaneTargets {
+pub struct PaneTargets {
     pub anchor: PaneId,
     pub panes: Vec<PaneId>,
     pub source: PaneTargetSource,
@@ -39,7 +41,7 @@ pub(crate) struct PaneTargets {
 
 /// What a paused close batch waits for: the normal dialog of one pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CloseBatchWait {
+pub enum CloseBatchWait {
     /// A view vetoed the close and shows its unsaved-changes dialog.
     Unsaved(PaneId),
     /// `confirm_close` is on; `confirmed` is set by the dialog's Close button.
@@ -49,7 +51,7 @@ pub(crate) enum CloseBatchWait {
 }
 
 impl CloseBatchWait {
-    pub(crate) fn pane(self) -> PaneId {
+    pub fn pane(self) -> PaneId {
         match self {
             Self::Unsaved(pane) | Self::ContextClose(pane) => pane,
             Self::ConfirmClose { pane, .. } => pane,
@@ -61,7 +63,7 @@ impl CloseBatchWait {
 /// and dialog. Owns its snapshot, so closes that clear the window's selection
 /// do not end it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PaneCloseBatch {
+pub struct PaneCloseBatch {
     pub window: u64,
     pub anchor: PaneId,
     pub queue: VecDeque<PaneId>,
@@ -72,7 +74,7 @@ pub(crate) struct PaneCloseBatch {
 
 impl PaneCloseBatch {
     /// The panes not closed yet, the paused one first.
-    pub(crate) fn remaining(&self) -> Vec<PaneId> {
+    pub fn remaining(&self) -> Vec<PaneId> {
         self.waiting
             .map(CloseBatchWait::pane)
             .into_iter()
@@ -81,46 +83,59 @@ impl PaneCloseBatch {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct HostModel {
+#[derive(Debug)]
+pub struct HostModel<C> {
     pane_selections: HashMap<u64, PaneSelection>,
     pane_close_batch: Option<PaneCloseBatch>,
     next_pane_id: PaneId,
-    pub(crate) pane_lifecycle: HashMap<PaneId, crate::host::pane_lifecycle::PaneLifecycleState>,
+    pane_lifecycle: HashMap<PaneId, PaneLifecycleState>,
     /// Authoritative continuous-strip state per context (`context_id -> Strip`).
-    pub(crate) strips: HashMap<u64, crate::strip::Strip>,
-    /// Latest resolved strip presentation snapshot per context (`context_id -> StripLayout`).
-    pub(crate) strip_layouts: HashMap<u64, PublishedStripSnapshot>,
-    pickers: crate::host::picker::Pickers,
+    strips: HashMap<u64, crate::strip::Strip>,
+    pickers: crate::picker::Pickers<C>,
 }
 
 /// A command into the model's reducers.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum HostAction {
-    Picker(
-        crate::host::picker::PickerId,
-        crate::host::picker::PickerCommand,
-    ),
+pub enum HostAction<C> {
+    Picker(crate::picker::PickerId, crate::picker::PickerCommand<C>),
 }
 
 /// What the model asks the host to do after an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HostEffect {
-    Picker(
-        crate::host::picker::PickerId,
-        crate::host::picker::PickerEffect,
-    ),
+pub enum HostEffect<C> {
+    Picker(crate::picker::PickerId, crate::picker::PickerEffect<C>),
 }
 
-#[derive(Debug)]
-pub(crate) struct PublishedStripSnapshot {
-    pub generation: u64,
-    pub strip: crate::strip::Strip,
-    pub layout: crate::strip::StripLayout,
+/// What the host remembers about a pane it announced on the lifecycle stream.
+#[derive(Debug, Default)]
+pub struct PaneLifecycleState {
+    pub context_id: u64,
+    pub parent_pane_id: Option<u64>,
+    pub booted: bool,
 }
 
-impl HostModel {
-    pub(crate) fn apply(&mut self, action: HostAction) -> Vec<HostEffect> {
+impl<C> HostModel<C> {
+    pub fn new() -> Self {
+        Self {
+            pane_selections: HashMap::new(),
+            pane_close_batch: None,
+            // Pane id 0 is the bootstrap pane.
+            next_pane_id: 1,
+            pane_lifecycle: HashMap::new(),
+            strips: HashMap::new(),
+            pickers: Default::default(),
+        }
+    }
+}
+
+impl<C> Default for HostModel<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: Clone + Eq + std::fmt::Debug> HostModel<C> {
+    pub fn apply(&mut self, action: HostAction<C>) -> Vec<HostEffect<C>> {
         match action {
             HostAction::Picker(id, command) => self
                 .pickers
@@ -131,18 +146,15 @@ impl HostModel {
         }
     }
 
-    pub(crate) fn picker(
-        &self,
-        id: crate::host::picker::PickerId,
-    ) -> Option<&crate::host::picker::PickerState> {
+    pub fn picker(&self, id: crate::picker::PickerId) -> Option<&crate::picker::PickerState<C>> {
         self.pickers.get(id)
     }
 
-    pub(crate) fn pane_selection(&self, window: u64) -> Option<&PaneSelection> {
+    pub fn pane_selection(&self, window: u64) -> Option<&PaneSelection> {
         self.pane_selections.get(&window)
     }
 
-    pub(crate) fn extend_pane_selection(&mut self, window: u64, start: PaneId, next: PaneId) {
+    pub fn extend_pane_selection(&mut self, window: u64, start: PaneId, next: PaneId) {
         let selection = self
             .pane_selections
             .entry(window)
@@ -164,7 +176,7 @@ impl HostModel {
 
     /// Cmd+Shift+click: add `pane`, or take it out when it is already
     /// selected. A selection left empty ends.
-    pub(crate) fn toggle_pane_selection(&mut self, window: u64, start: PaneId, pane: PaneId) {
+    pub fn toggle_pane_selection(&mut self, window: u64, start: PaneId, pane: PaneId) {
         let selected = self
             .pane_selections
             .get(&window)
@@ -191,18 +203,18 @@ impl HostModel {
 
     /// A focus move that keeps the selection (a file drag hovering a pane)
     /// moves its cursor along.
-    pub(crate) fn set_pane_selection_cursor(&mut self, window: u64, pane: PaneId) {
+    pub fn set_pane_selection_cursor(&mut self, window: u64, pane: PaneId) {
         if let Some(selection) = self.pane_selections.get_mut(&window) {
             selection.cursor = pane;
         }
     }
 
     /// Windows that currently hold a selection.
-    pub(crate) fn pane_selection_windows(&self) -> Vec<u64> {
+    pub fn pane_selection_windows(&self) -> Vec<u64> {
         self.pane_selections.keys().copied().collect()
     }
 
-    pub(crate) fn clear_pane_selection(&mut self, window: u64) -> Option<PaneSelection> {
+    pub fn clear_pane_selection(&mut self, window: u64) -> Option<PaneSelection> {
         let selection = self.pane_selections.remove(&window);
         if selection.is_some() {
             log::info!("pane_selection: cleared window={window}");
@@ -212,7 +224,7 @@ impl HostModel {
 
     /// Replace a window's selection, e.g. with the panes a cancelled close
     /// batch left open. An empty set clears it.
-    pub(crate) fn set_pane_selection(
+    pub fn set_pane_selection(
         &mut self,
         window: u64,
         anchor: PaneId,
@@ -243,7 +255,7 @@ impl HostModel {
     /// still holds a live pane, else the focused pane. Ids `is_live` rejects
     /// (closed, moved to another window) are dropped and logged. Minimum set
     /// sizes are the caller's rule, not the resolver's.
-    pub(crate) fn resolve_pane_targets(
+    pub fn resolve_pane_targets(
         &self,
         action: &str,
         window: u64,
@@ -288,33 +300,20 @@ impl HostModel {
         targets
     }
 
-    pub(crate) fn pane_close_batch(&self) -> Option<&PaneCloseBatch> {
+    pub fn pane_close_batch(&self) -> Option<&PaneCloseBatch> {
         self.pane_close_batch.as_ref()
     }
 
-    pub(crate) fn pane_close_batch_mut(&mut self) -> Option<&mut PaneCloseBatch> {
+    pub fn pane_close_batch_mut(&mut self) -> Option<&mut PaneCloseBatch> {
         self.pane_close_batch.as_mut()
     }
 
-    pub(crate) fn start_pane_close_batch(&mut self, batch: PaneCloseBatch) {
+    pub fn start_pane_close_batch(&mut self, batch: PaneCloseBatch) {
         self.pane_close_batch = Some(batch);
     }
 
-    pub(crate) fn take_pane_close_batch(&mut self) -> Option<PaneCloseBatch> {
+    pub fn take_pane_close_batch(&mut self) -> Option<PaneCloseBatch> {
         self.pane_close_batch.take()
-    }
-
-    pub fn new() -> Self {
-        Self {
-            pane_selections: HashMap::new(),
-            pane_close_batch: None,
-            // Pane id 0 is the bootstrap pane.
-            next_pane_id: 1,
-            pane_lifecycle: HashMap::new(),
-            strips: HashMap::new(),
-            strip_layouts: HashMap::new(),
-            pickers: Default::default(),
-        }
     }
 
     /// Allocate a new pane ID. `HostModel` is the sole ID allocator: every
@@ -347,10 +346,22 @@ impl HostModel {
         self.next_pane_id = id;
     }
 
-    /// Next ID that `alloc_pane_id()` will return (peek, does not advance counter).
-    #[cfg(test)]
-    pub fn test_next_pane_id(&self) -> PaneId {
-        self.next_pane_id
+    /// Every pane the lifecycle stream has announced.
+    pub fn lifecycle_pane_ids(&self) -> impl Iterator<Item = PaneId> + '_ {
+        self.pane_lifecycle.keys().copied()
+    }
+
+    pub fn pane_lifecycle(&self, pane: PaneId) -> Option<&PaneLifecycleState> {
+        self.pane_lifecycle.get(&pane)
+    }
+
+    pub fn pane_lifecycle_mut(&mut self, pane: PaneId) -> Option<&mut PaneLifecycleState> {
+        self.pane_lifecycle.get_mut(&pane)
+    }
+
+    /// Start tracking `pane` after its `Spawned` fact was published.
+    pub fn track_pane_lifecycle(&mut self, pane: PaneId, state: PaneLifecycleState) {
+        self.pane_lifecycle.insert(pane, state);
     }
 
     /// Return the authoritative strip for `context_id` if present.
@@ -368,48 +379,16 @@ impl HostModel {
         self.strips.insert(context_id, strip);
     }
 
-    /// Forget the authoritative strip and published layout of a context that no
-    /// longer exists, so nothing still lists its panes as members of it.
+    /// Replace every context's strip, e.g. from a restored workspace.
+    pub fn replace_strips(&mut self, strips: HashMap<u64, crate::strip::Strip>) {
+        self.strips = strips;
+    }
+
+    /// Forget the authoritative strip of a context that no longer exists, so
+    /// nothing still lists its panes as members of it.
     pub fn remove_strip(&mut self, context_id: u64) {
         self.strips.remove(&context_id);
-        self.strip_layouts.remove(&context_id);
-        log::info!("strip: removed strip and layout for context={context_id}");
-    }
-
-    /// Return the latest presentation snapshot for `context_id`.
-    pub fn strip_layout(&self, context_id: u64) -> Option<&crate::strip::StripLayout> {
-        self.strip_layouts
-            .get(&context_id)
-            .map(|snapshot| &snapshot.layout)
-    }
-
-    pub(crate) fn published_strip_snapshot(
-        &self,
-        context_id: u64,
-    ) -> Option<&PublishedStripSnapshot> {
-        self.strip_layouts.get(&context_id)
-    }
-
-    /// Store the latest presentation snapshot for `context_id`.
-    pub fn set_strip_layout(&mut self, context_id: u64, layout: crate::strip::StripLayout) {
-        let Some(strip) = self.strips.get(&context_id) else {
-            return;
-        };
-        let generation = self.strip_layouts.get(&context_id).map_or(1, |previous| {
-            if previous.layout == layout && previous.strip == *strip {
-                previous.generation
-            } else {
-                previous.generation.saturating_add(1)
-            }
-        });
-        self.strip_layouts.insert(
-            context_id,
-            PublishedStripSnapshot {
-                generation,
-                strip: strip.clone(),
-                layout,
-            },
-        );
+        log::info!("strip: removed strip for context={context_id}");
     }
 }
 
@@ -421,7 +400,7 @@ mod tests {
     /// its anchor, and drops ids the caller says are no longer live.
     #[test]
     fn pane_targets_prefer_selection_and_drop_stale_ids() {
-        let mut model = HostModel::new();
+        let mut model = HostModel::<()>::new();
         model.extend_pane_selection(7, 1, 2);
         model.extend_pane_selection(7, 2, 3);
         let live = |id: PaneId| id != 2;
@@ -447,7 +426,7 @@ mod tests {
 
     #[test]
     fn pane_targets_fall_back_to_the_focused_pane() {
-        let mut model = HostModel::new();
+        let mut model = HostModel::<()>::new();
         let focused = model
             .resolve_pane_targets("test", 7, Some(4), |_| true)
             .unwrap();
@@ -473,7 +452,7 @@ mod tests {
     /// needs two).
     #[test]
     fn pane_targets_return_a_selection_of_one_unchanged() {
-        let mut model = HostModel::new();
+        let mut model = HostModel::<()>::new();
         model.extend_pane_selection(7, 5, 5);
         let one = model
             .resolve_pane_targets("test", 7, Some(5), |_| true)
@@ -482,38 +461,21 @@ mod tests {
         assert_eq!(one.panes, vec![5]);
     }
 
-    /// Stint 1318: the one checkable clause of the HostModel rule. `HostModel`
-    /// has no UI toolkit dependency; the needle is split so this test does not match
-    /// itself.
-    #[test]
-    fn host_model_source_has_no_ui_toolkit_reference() {
-        let needle = ["eg", "ui"].concat();
-        let source = include_str!("model.rs");
-        let hits: Vec<&str> = source
-            .lines()
-            .filter(|line| line.contains(needle.as_str()))
-            .collect();
-        assert!(
-            hits.is_empty(),
-            "src/host/model.rs must not reference {needle}; move UI work to PlexiApp: {hits:?}"
-        );
-    }
-
     // ── HostModel pane id invariants ──────────────────────────────────────────
 
     #[test]
     fn new_model_reserves_bootstrap_pane_id() {
-        let model = HostModel::new();
+        let model = HostModel::<()>::new();
         assert_eq!(
-            model.test_next_pane_id(),
+            model.next_pane_id(),
             1,
-            "HostModel::new() reserves pane id 0 for the bootstrap pane"
+            "HostModel::<()>::new() reserves pane id 0 for the bootstrap pane"
         );
     }
 
     #[test]
     fn alloc_pane_id_is_monotone_and_advances_counter() {
-        let mut model = HostModel::new();
+        let mut model = HostModel::<()>::new();
         let a = model.alloc_pane_id();
         let b = model.alloc_pane_id();
         let c = model.alloc_pane_id();
@@ -521,15 +483,15 @@ mod tests {
             a < b && b < c,
             "alloc_pane_id must return strictly increasing IDs"
         );
-        assert_eq!(model.test_next_pane_id(), c + 1);
+        assert_eq!(model.next_pane_id(), c + 1);
     }
 
     #[test]
     fn seed_next_pane_id_positions_allocations_above_restored_ids() {
-        let mut model = HostModel::new();
+        let mut model = HostModel::<()>::new();
         let max_restored = 99u64;
         model.seed_next_pane_id(max_restored + 1);
-        assert_eq!(model.test_next_pane_id(), max_restored + 1);
+        assert_eq!(model.next_pane_id(), max_restored + 1);
         for _ in 0..5 {
             let id = model.alloc_pane_id();
             assert!(

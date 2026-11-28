@@ -42,21 +42,15 @@ pub(crate) struct PendingNotification {
     pub source_window_id: u64,
     pub title: String,
     pub body: String,
-    pub kind: crate::protocol::NotifyKind,
-    pub options: Vec<crate::protocol::NotifyOption>,
+    pub kind: plexi_protocol::NotifyKind,
+    pub options: Vec<plexi_protocol::NotifyOption>,
     pub input_prompt: Option<String>,
     pub required: bool,
     /// Visibility scope. Affects which contexts the notification appears in.
-    pub scope: crate::protocol::NotifyScope,
-    /// Optional inline image attachment (#74). Decoded lazily on first
-    /// render; oversized payloads (> 50 KB decoded) surface a placeholder
-    /// instead of decoding. The decoded texture is cached separately on
-    /// `PlexiApp::notification_images` keyed by `notify_id` — this struct
-    /// stays Clone-cheap (no GPU handles inside it).
-    pub image_inline: Option<crate::protocol::NotificationImage>,
-    /// Optional pipe-referenced image attachment (#74). The host drains the
-    /// matching binary ring on first render and caches the texture under
-    /// `PlexiApp::notification_images`.
+    pub scope: plexi_protocol::NotifyScope,
+    /// Optional inline image attachment (#74). Accepted and persisted; no surface draws it.
+    pub image_inline: Option<plexi_protocol::NotificationImage>,
+    /// Optional pipe-referenced image attachment (#74). Accepted; no surface draws it.
     #[allow(dead_code)]
     pub image_pipe_id: Option<String>,
     /// Path to a file the CLI polls for the chosen key. Set when the
@@ -136,11 +130,11 @@ impl Default for PendingNotification {
             source_window_id: 0,
             title: String::new(),
             body: String::new(),
-            kind: crate::protocol::NotifyKind::default(),
+            kind: plexi_protocol::NotifyKind::default(),
             options: vec![],
             input_prompt: None,
             required: false,
-            scope: crate::protocol::NotifyScope::default(),
+            scope: plexi_protocol::NotifyScope::default(),
             image_inline: None,
             image_pipe_id: None,
             response_file: None,
@@ -187,14 +181,14 @@ struct PersistedNotification {
     source_window_id: u64,
     title: String,
     body: String,
-    kind: crate::protocol::NotifyKind,
-    options: Vec<crate::protocol::NotifyOption>,
+    kind: plexi_protocol::NotifyKind,
+    options: Vec<plexi_protocol::NotifyOption>,
     #[serde(default)]
     input_prompt: Option<String>,
     required: bool,
-    scope: crate::protocol::NotifyScope,
+    scope: plexi_protocol::NotifyScope,
     #[serde(default)]
-    image_inline: Option<crate::protocol::NotificationImage>,
+    image_inline: Option<plexi_protocol::NotificationImage>,
     #[serde(default)]
     timeout_secs: Option<u64>,
     #[serde(default)]
@@ -371,16 +365,16 @@ impl NotifySource {
 /// tombstone, or queue state. Callers that need the full visibility answer
 /// combine this with their own checks (see `PlexiApp::notification_is_visible`).
 pub(crate) fn notification_visible(
-    scope: crate::protocol::NotifyScope,
+    scope: plexi_protocol::NotifyScope,
     source_window_id: u64,
     source_context_id: u64,
     active_window_id: u64,
     active_context_id: u64,
 ) -> bool {
     match scope {
-        crate::protocol::NotifyScope::Global => true,
-        crate::protocol::NotifyScope::Window => source_window_id == active_window_id,
-        crate::protocol::NotifyScope::Context => source_context_id == active_context_id,
+        plexi_protocol::NotifyScope::Global => true,
+        plexi_protocol::NotifyScope::Window => source_window_id == active_window_id,
+        plexi_protocol::NotifyScope::Context => source_context_id == active_context_id,
     }
 }
 
@@ -392,13 +386,13 @@ pub(crate) fn notification_visible(
 /// state (badge counts have never consulted `deliver_after` — preserved as
 /// existing behavior, not introduced here).
 pub(crate) fn notification_counts_toward_context(
-    scope: crate::protocol::NotifyScope,
+    scope: plexi_protocol::NotifyScope,
     source_context_id: u64,
     ctx_id: u64,
 ) -> bool {
     matches!(
         scope,
-        crate::protocol::NotifyScope::Window | crate::protocol::NotifyScope::Context
+        plexi_protocol::NotifyScope::Window | plexi_protocol::NotifyScope::Context
     ) && source_context_id == ctx_id
 }
 
@@ -413,7 +407,7 @@ impl PlexiApp {
                 notify_id: new_notify_id("command-refused"),
                 title: format!("Command '{name}' not run"),
                 body: reason.to_string(),
-                scope: crate::protocol::NotifyScope::Global,
+                scope: plexi_protocol::NotifyScope::Global,
                 ..Default::default()
             },
         );
@@ -432,7 +426,7 @@ impl PlexiApp {
                 body: "It was closed another way while the dialog was open. Nothing else \
                        was closed."
                     .to_string(),
-                scope: crate::protocol::NotifyScope::Global,
+                scope: plexi_protocol::NotifyScope::Global,
                 ..Default::default()
             },
         );
@@ -447,7 +441,7 @@ impl PlexiApp {
                 body: "Focus moved to another pane before you confirmed, so nothing was \
                        closed. Close it again from that pane."
                     .to_string(),
-                scope: crate::protocol::NotifyScope::Global,
+                scope: plexi_protocol::NotifyScope::Global,
                 ..Default::default()
             },
         );
@@ -523,7 +517,7 @@ impl PlexiApp {
             if let Some(pane) = self.windows[win_idx].panes.get_mut(&pane_id) {
                 if let Some(app) = pane.as_view_mut() {
                     match app.runtime.try_queue_notify_action(
-                        crate::protocol::PlexiEvent::NotifyAction {
+                        plexi_protocol::PlexiEvent::NotifyAction {
                             notify_id,
                             action_label,
                             value,
@@ -564,20 +558,20 @@ impl PlexiApp {
     pub(crate) fn resolve_plugin_notification_provenance(
         &self,
         sender_pane_id: u64,
-        scope: crate::protocol::NotifyScope,
-    ) -> (crate::protocol::NotifyScope, u64) {
+        scope: plexi_protocol::NotifyScope,
+    ) -> (plexi_protocol::NotifyScope, u64) {
         if let Some((window_index, _)) = (sender_pane_id != 0)
             .then(|| self.find_pane_in_any_window(sender_pane_id))
             .flatten()
         {
             return (scope, self.windows[window_index].window_id);
         }
-        if scope == crate::protocol::NotifyScope::Window {
+        if scope == plexi_protocol::NotifyScope::Window {
             log::info!(
                 "notify: plugin sender pane_id={} has no live window — narrowing window scope to context",
                 sender_pane_id
             );
-            return (crate::protocol::NotifyScope::Context, 0);
+            return (plexi_protocol::NotifyScope::Context, 0);
         }
         (scope, 0)
     }
@@ -753,7 +747,7 @@ impl PlexiApp {
     /// than ordinary review. Choice and input notifications always need a path
     /// back to their producer; a required message is an explicit prompt too.
     pub(crate) fn notification_requires_response(n: &PendingNotification) -> bool {
-        n.required || !matches!(n.kind, crate::protocol::NotifyKind::Message)
+        n.required || !matches!(n.kind, plexi_protocol::NotifyKind::Message)
     }
 
     /// The one decision-interruption policy for a notification. Informational
@@ -826,7 +820,6 @@ impl PlexiApp {
 
     /// Persist current pending notifications to `config_dir()/notifications.json`.
     pub(crate) fn save_notifications(&mut self) {
-        self.prune_notification_images();
         save_pending_notifications_to(
             &self.pending_notifications,
             &crate::config::config_dir().join("notifications.json"),
@@ -834,30 +827,10 @@ impl PlexiApp {
     }
 
     pub(crate) fn try_save_notifications(&mut self) -> Result<(), String> {
-        self.prune_notification_images();
         try_save_pending_notifications_to(
             &self.pending_notifications,
             &crate::config::config_dir().join("notifications.json"),
         )
-    }
-
-    /// Drop decoded image state as soon as its notification leaves the live
-    /// queue. `TextureHandle` release is not enough on its own: the cache map
-    /// owned the handle, so a removal path that forgot this cleanup retained
-    /// every attachment for the rest of the host session.
-    fn prune_notification_images(&mut self) {
-        let queued_ids: std::collections::HashSet<&str> = self
-            .pending_notifications
-            .iter()
-            .map(|notification| notification.notify_id.as_str())
-            .collect();
-        let before = self.notification_images.len();
-        self.notification_images
-            .retain(|notify_id, _| queued_ids.contains(notify_id.as_str()));
-        let removed = before - self.notification_images.len();
-        if removed > 0 {
-            log::info!("notify:image-cache: pruned {removed} detached image(s)");
-        }
     }
 
     // ── Notification-queue helpers ──────────────────────────────────────────
@@ -891,12 +864,12 @@ impl PlexiApp {
         // the user can no longer navigate to. They remain tombstoned and have
         // no sender/action route (restoration clears sender_pane_id).
         let origin_exists = match n.scope {
-            crate::protocol::NotifyScope::Global => true,
-            crate::protocol::NotifyScope::Window => self
+            plexi_protocol::NotifyScope::Global => true,
+            plexi_protocol::NotifyScope::Window => self
                 .windows
                 .iter()
                 .any(|window| window.window_id == n.source_window_id),
-            crate::protocol::NotifyScope::Context => self
+            plexi_protocol::NotifyScope::Context => self
                 .router
                 .iter()
                 .any(|context| context.context_id == n.source_context_id),
@@ -948,7 +921,7 @@ impl PlexiApp {
     /// Revalidate the pinned queue id whenever the modal is about to render.
     /// A context/window switch can leave a still-existing id outside the
     /// current visibility scope; existence alone is not a valid selection.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn revalidate_notification_selection(&mut self) {
         let current_is_visible = self.current_notify_id.as_ref().is_some_and(|id| {
             self.pending_notifications
@@ -959,45 +932,6 @@ impl PlexiApp {
         if !current_is_visible {
             self.current_notify_id = self.select_next_notification();
         }
-    }
-
-    /// (1-based position-in-sort-order, total visible len) for the current
-    /// notify id, or `None` when modal is empty / current id is missing from
-    /// visible queue. Renderer uses this for the "X of N" indicator.
-    #[allow(dead_code)]
-    pub(crate) fn position_of_current(&self) -> Option<(usize, usize)> {
-        let current = self.current_notify_id.as_ref()?;
-        let sorted = self.sorted_notification_ids();
-        let pos = sorted.iter().position(|id| id == current)?;
-        Some((pos + 1, sorted.len()))
-    }
-
-    /// Move `current_notify_id` forward (`direction = 1`) or backward
-    /// (`direction = -1`) through the visible queue. No wrap
-    /// at the ends. Called by Cmd+] / Cmd+[.
-    #[allow(dead_code)]
-    pub(crate) fn cycle_notification(&mut self, direction: i32) {
-        let sorted = self.sorted_notification_ids();
-        if sorted.is_empty() {
-            return;
-        }
-        let Some(current) = self.current_notify_id.as_ref() else {
-            // Queue has entries but nothing is current — pick the next entry.
-            self.current_notify_id = sorted.into_iter().next();
-            return;
-        };
-        let Some(pos) = sorted.iter().position(|id| id == current) else {
-            // Current id not in visible queue any more (context switch or dismiss).
-            // Fall back to the next visible entry.
-            self.current_notify_id = sorted.into_iter().next();
-            return;
-        };
-        let next_pos = match direction {
-            d if d > 0 && pos + 1 < sorted.len() => pos + 1,
-            d if d < 0 && pos > 0 => pos - 1,
-            _ => return, // clamp at both ends
-        };
-        self.current_notify_id = Some(sorted[next_pos].clone());
     }
 
     /// Check every pending notification for expiry. For each that has exceeded
@@ -1088,12 +1022,12 @@ impl PlexiApp {
     /// Resolve interactive requests whose producer has exited. Informational
     /// messages remain readable as tombstones; Choice/Input requests cannot
     /// leave a producer contract or CLI response file pending after exit.
-    pub(crate) fn tombstone_pane_notifications(&mut self, pane_id: crate::spatial::tiling::PaneId) {
+    pub(crate) fn tombstone_pane_notifications(&mut self, pane_id: plexi_host_model::model::PaneId) {
         let mut ended = Vec::new();
         for n in &mut self.pending_notifications {
             if n.sender_pane_id == pane_id {
                 n.tombstoned = true;
-                if !matches!(n.kind, crate::protocol::NotifyKind::Message) {
+                if !matches!(n.kind, plexi_protocol::NotifyKind::Message) {
                     ended.push(n.clone());
                 }
                 log::info!(
@@ -1103,7 +1037,7 @@ impl PlexiApp {
             }
         }
         self.pending_notifications.retain(|n| {
-            n.sender_pane_id != pane_id || matches!(n.kind, crate::protocol::NotifyKind::Message)
+            n.sender_pane_id != pane_id || matches!(n.kind, plexi_protocol::NotifyKind::Message)
         });
         for n in ended {
             self.deliver_notify_action(
@@ -1117,26 +1051,6 @@ impl PlexiApp {
         }
         self.save_notifications();
         self.sync_attention_queue();
-    }
-
-    /// Count of window- or context-scoped notifications whose source_context_id == the id of ctx_idx.
-    /// Used for per-context sidebar badges on inactive contexts. Global notifications
-    /// are excluded — they already appear everywhere via notification_is_visible.
-    /// Returns 0 for parked contexts — they produce no visual noise.
-    #[allow(dead_code)]
-    pub(crate) fn context_notification_count(&self, ctx_idx: usize) -> usize {
-        let ctx = self.router.get(ctx_idx);
-        if ctx.parked {
-            return 0;
-        }
-        let ctx_id = ctx.context_id;
-        self.pending_notifications
-            .iter()
-            .filter(|n| {
-                !self.notification_is_snoozed(n)
-                    && notification_counts_toward_context(n.scope, n.source_context_id, ctx_id)
-            })
-            .count()
     }
 
     /// Recursively sum notification count for a context and all its descendants.
@@ -1196,7 +1110,7 @@ impl PlexiApp {
             .iter()
             .filter(|n| {
                 !n.required
-                    && matches!(n.kind, crate::protocol::NotifyKind::Message)
+                    && matches!(n.kind, plexi_protocol::NotifyKind::Message)
                     && n.sender_pane_id == focused_id
             })
             .map(|n| n.notify_id.clone())

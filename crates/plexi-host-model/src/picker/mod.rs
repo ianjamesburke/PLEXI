@@ -24,7 +24,7 @@
 
 /// Which picker a command addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PickerId {
+pub enum PickerId {
     /// The Cmd+P palette.
     Palette,
 }
@@ -39,7 +39,7 @@ impl PickerId {
 
 /// How a stop orders the rows its source returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RankingPreset {
+pub enum RankingPreset {
     /// Pinned rows first. Every group stays one contiguous run so a header
     /// sits on its own rows. An empty query keeps group order and source
     /// order inside a group. A typed query orders groups by their best
@@ -55,12 +55,12 @@ pub(crate) enum RankingPreset {
 }
 
 /// The order `RankingPreset::Usage` sorts by, as a key: lower sorts first.
-/// A source that must cut its answer to `MAX_SEARCH_HITS` cuts by this same
+/// A source that must cut its answer to `MAX_SOURCE_ROWS` cuts by this same
 /// key, so the reducer and the source never disagree on the top rows.
-pub(crate) fn usage_rank_key(
-    file_match: Option<files::FileMatchRank>,
+pub fn usage_rank_key(
+    file_match: Option<FileMatchRank>,
     score: Option<i64>,
-    usage: Option<usage::UsageEntry>,
+    usage: Option<UsageEntry>,
     modified: Option<u64>,
 ) -> impl Ord {
     use std::cmp::Reverse;
@@ -72,9 +72,41 @@ pub(crate) fn usage_rank_key(
     )
 }
 
+/// How a query matches the filename, before recency and usage are compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileMatchRank {
+    exact_name_or_stem: bool,
+    basename_tier: u8,
+    depth: std::cmp::Reverse<usize>,
+    unmatched_prefix_tail: std::cmp::Reverse<usize>,
+}
+
+impl FileMatchRank {
+    pub fn new(
+        exact_name_or_stem: bool,
+        basename_tier: u8,
+        depth: usize,
+        unmatched_prefix_tail: usize,
+    ) -> Self {
+        Self {
+            exact_name_or_stem,
+            basename_tier,
+            depth: std::cmp::Reverse(depth),
+            unmatched_prefix_tail: std::cmp::Reverse(unmatched_prefix_tail),
+        }
+    }
+}
+
+/// How often and how lately the person picked a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageEntry {
+    pub count: u32,
+    pub last_pick: u64,
+}
+
 /// One stop of a picker: data defined in code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stop {
+pub struct Stop {
     pub id: &'static str,
     /// Chip label.
     pub label: &'static str,
@@ -90,16 +122,16 @@ pub(crate) struct Stop {
 }
 
 /// Source id of the palette's Commands stop.
-pub(crate) const COMMANDS_SOURCE: &str = "commands";
+pub const COMMANDS_SOURCE: &str = "commands";
 
 /// Source id of the palette's Files stop.
-pub(crate) const FILES_SOURCE: &str = "files";
+pub const FILES_SOURCE: &str = "files";
 
 /// Source id of the palette's Agents stop.
-pub(crate) const AGENTS_SOURCE: &str = "agents";
+pub const AGENTS_SOURCE: &str = "agents";
 
 /// The palette's stops, in Tab order.
-pub(crate) const PALETTE_STOPS: &[Stop] = &[
+pub const PALETTE_STOPS: &[Stop] = &[
     Stop {
         id: "commands",
         label: "Commands",
@@ -130,49 +162,48 @@ pub(crate) const PALETTE_STOPS: &[Stop] = &[
 ];
 
 /// The most rows one answer shows; ranking decides which.
-pub(crate) const MAX_SOURCE_ROWS: usize = crate::search::MAX_SEARCH_HITS;
+pub const MAX_SOURCE_ROWS: usize = 250;
 
 /// A row's identity: `<source id>:<stable id>`, split on the first `:`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RowKey(String);
+pub struct RowKey(String);
 
 impl RowKey {
-    pub(crate) fn new(source: &str, stable_id: &str) -> Self {
+    pub fn new(source: &str, stable_id: &str) -> Self {
         Self(format!("{source}:{stable_id}"))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    pub(crate) fn source(&self) -> &str {
+    pub fn source(&self) -> &str {
         self.0.split_once(':').map_or(self.0.as_str(), |(s, _)| s)
     }
 
     /// The id within its source; tests read activations by it.
-    #[cfg(test)]
-    pub(crate) fn stable_id(&self) -> &str {
+    pub fn stable_id(&self) -> &str {
         self.0.split_once(':').map_or("", |(_, id)| id)
     }
 }
 
 /// One thing a row can do. The first action of a row is Enter's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowAction {
+pub struct RowAction {
     pub id: &'static str,
     pub label: &'static str,
     pub chord: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct AttentionRank {
+pub struct AttentionRank {
     pub waiting_on_you: bool,
     pub last_interaction_at: u64,
 }
 
 /// A result row. Holds no egui types or host enums.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PickerRow {
+pub struct PickerRow {
     pub key: RowKey,
     pub title: String,
     pub secondary: String,
@@ -185,7 +216,7 @@ pub(crate) struct PickerRow {
     /// for an empty query or a row that matched without a score.
     pub score: Option<i64>,
     /// Filename and depth preferences used by the Files stop.
-    pub file_match: Option<files::FileMatchRank>,
+    pub file_match: Option<FileMatchRank>,
     /// Pinned rows lead the list whatever the query.
     pub pinned: bool,
     /// When set the row stays listed, shows the reason and refuses Enter.
@@ -193,7 +224,7 @@ pub(crate) struct PickerRow {
     pub actions: Vec<RowAction>,
     pub attention: Option<AttentionRank>,
     /// How often and how lately this row was picked (`RankingPreset::Usage`).
-    pub usage: Option<usage::UsageEntry>,
+    pub usage: Option<UsageEntry>,
     /// Last modification, unix seconds (`RankingPreset::Usage`).
     pub modified: Option<u64>,
     /// What the preview half shows for this row, on a stop with a preview.
@@ -205,7 +236,7 @@ pub(crate) struct PickerRow {
 /// A row's preview reference: the kind its source loads. The painter draws
 /// by kind and never guesses from a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreviewRef {
+pub enum PreviewRef {
     Text,
     Image,
     /// No preview, with the one dim line that says why.
@@ -215,7 +246,7 @@ pub(crate) enum PreviewRef {
 /// A loaded preview. An image's pixels stay with the host that uploaded
 /// them; the reducer keeps only what it needs to lay them out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PreviewBody {
+pub enum PreviewBody {
     Text {
         text: String,
         truncated: bool,
@@ -231,7 +262,7 @@ pub(crate) enum PreviewBody {
 
 /// The preview of one row: loading, or what loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PreviewStatus {
+pub enum PreviewStatus {
     Loading,
     Ready(PreviewBody),
 }
@@ -241,7 +272,7 @@ pub(crate) enum PreviewStatus {
 /// within it. A pointer hit carries the stamp of the rows it was painted
 /// from, so it can never act on rows the person did not see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     pub generation: u64,
     pub revision: u64,
 }
@@ -249,7 +280,7 @@ pub(crate) struct Stamp {
 /// One arrow (or Cmd+J/K) press. Moves are kept one by one: clamping makes
 /// Up, Down differ from a summed delta of zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     Up,
     Down,
 }
@@ -257,14 +288,14 @@ pub(crate) enum Step {
 /// A presented row under the pointer, bound when the pointer event was hit
 /// tested against what the person saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Hit {
+pub struct Hit {
     pub stamp: Stamp,
     pub key: RowKey,
 }
 
 /// Provenance of the input that requested an activation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InputOrigin {
+pub enum InputOrigin {
     #[default]
     Human,
     Synthetic(Option<u64>),
@@ -272,13 +303,24 @@ pub(crate) enum InputOrigin {
 
 /// Input and owned arguments captured before a picker activation can wait
 /// for a source answer.
-#[derive(Default, Clone, PartialEq, Eq)]
-pub(crate) struct ActivationInput {
-    pub(crate) origin: InputOrigin,
-    pub(crate) pane_root: Option<crate::host::context::PaneCwd>,
+///
+/// `C` is the host's capture of the focused pane's root, carried untouched.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActivationInput<C> {
+    pub origin: InputOrigin,
+    pub pane_root: Option<C>,
 }
 
-impl std::fmt::Debug for ActivationInput {
+impl<C> Default for ActivationInput<C> {
+    fn default() -> Self {
+        Self {
+            origin: InputOrigin::default(),
+            pane_root: None,
+        }
+    }
+}
+
+impl<C> std::fmt::Debug for ActivationInput<C> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ActivationInput")
@@ -291,7 +333,7 @@ impl std::fmt::Debug for ActivationInput {
 /// Commands are applied one at a time, in input order; each binds to the
 /// state the commands before it left.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PickerCommand {
+pub enum PickerCommand<C> {
     /// Open on `stop` with an initial query.
     Open {
         stop: &'static str,
@@ -307,12 +349,12 @@ pub(crate) enum PickerCommand {
     Hover(Hit),
     /// Enter: the selected row's first action, now or once the current
     /// query is answered.
-    Accept(Option<&'static str>, ActivationInput),
+    Accept(Option<&'static str>, ActivationInput<C>),
     ShowActions,
     Back,
-    ClickAction(Hit, u64, &'static str, ActivationInput),
+    ClickAction(Hit, u64, &'static str, ActivationInput<C>),
     /// Pointer click on a presented row: select it and accept it.
-    Click(Hit, ActivationInput),
+    Click(Hit, ActivationInput<C>),
     /// Another surface took input above the open picker: an Enter it froze
     /// was meant for the rows the person saw, never for later ones.
     Yield,
@@ -330,7 +372,7 @@ pub(crate) enum PickerCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PickerEffect {
+pub enum PickerEffect<C> {
     /// Ask the stop's source for rows.
     Query {
         source: &'static str,
@@ -344,7 +386,7 @@ pub(crate) enum PickerEffect {
         stamp: Stamp,
         row: RowKey,
         action: &'static str,
-        input: ActivationInput,
+        input: ActivationInput<C>,
     },
     /// Load the preview of `row`, selected on a stop with a preview.
     LoadPreview {
@@ -383,7 +425,7 @@ struct ActionsStep {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PickerState {
+pub struct PickerState<C> {
     stops: &'static [Stop],
     active: usize,
     open: bool,
@@ -401,7 +443,7 @@ pub(crate) struct PickerState {
     /// The current generation has an answer (`rows` belong to it).
     answered: bool,
     loading: bool,
-    pending: Option<(PendingEnter, ActivationInput)>,
+    pending: Option<(PendingEnter, ActivationInput<C>)>,
     /// Bumped when the keyboard moves the selection, so the results painter
     /// scrolls the selected row into view exactly once.
     reveal: u64,
@@ -410,8 +452,8 @@ pub(crate) struct PickerState {
     preview: Option<(RowKey, PreviewStatus)>,
 }
 
-impl PickerState {
-    pub(crate) fn new(stops: &'static [Stop]) -> Self {
+impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
+    pub fn new(stops: &'static [Stop]) -> Self {
         assert!(!stops.is_empty(), "a picker needs at least one stop");
         Self {
             stops,
@@ -436,42 +478,42 @@ impl PickerState {
         }
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.open
     }
 
-    pub(crate) fn stops(&self) -> &'static [Stop] {
+    pub fn stops(&self) -> &'static [Stop] {
         self.stops
     }
 
-    pub(crate) fn active_stop(&self) -> &'static Stop {
+    pub fn active_stop(&self) -> &'static Stop {
         &self.stops[self.active]
     }
 
-    pub(crate) fn query(&self) -> &str {
+    pub fn query(&self) -> &str {
         &self.query
     }
 
-    pub(crate) fn showing_actions(&self) -> bool {
+    pub fn showing_actions(&self) -> bool {
         self.actions.is_some()
     }
 
-    pub(crate) fn actions_opening(&self) -> Option<u64> {
+    pub fn actions_opening(&self) -> Option<u64> {
         self.actions.as_ref().map(|step| step.opening)
     }
 
-    pub(crate) fn field_text(&self) -> &str {
+    pub fn field_text(&self) -> &str {
         self.actions
             .as_ref()
             .map_or(&self.query, |step| &step.filter)
     }
 
-    pub(crate) fn selected_row(&self) -> Option<&PickerRow> {
+    pub fn selected_row(&self) -> Option<&PickerRow> {
         let key = self.selected()?;
         self.rows.iter().find(|row| row.key == *key)
     }
 
-    pub(crate) fn visible_actions(&self) -> Vec<&RowAction> {
+    pub fn visible_actions(&self) -> Vec<&RowAction> {
         let Some(step) = &self.actions else {
             return Vec::new();
         };
@@ -484,42 +526,42 @@ impl PickerState {
             .collect()
     }
 
-    pub(crate) fn selected_action(&self) -> Option<&RowAction> {
+    pub fn selected_action(&self) -> Option<&RowAction> {
         let selected = self.actions.as_ref()?.selected?;
         self.visible_actions()
             .into_iter()
             .find(|action| action.id == selected)
     }
 
-    pub(crate) fn rows(&self) -> &[PickerRow] {
+    pub fn rows(&self) -> &[PickerRow] {
         &self.rows
     }
 
     /// The stamp of the presented rows, for the painter's hit map.
-    pub(crate) fn rows_stamp(&self) -> Stamp {
+    pub fn rows_stamp(&self) -> Stamp {
         self.rows_stamp
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub(crate) fn is_loading(&self) -> bool {
+    pub fn is_loading(&self) -> bool {
         self.loading
     }
 
     /// The presented rows are the current query's, and more may follow.
-    pub(crate) fn is_partial(&self) -> bool {
+    pub fn is_partial(&self) -> bool {
         self.answered && self.loading
     }
 
-    pub(crate) fn reveal_epoch(&self) -> u64 {
+    pub fn reveal_epoch(&self) -> u64 {
         self.reveal
     }
 
     /// The selected row's preview. `None` when the stop has no preview or
     /// nothing is selected.
-    pub(crate) fn preview(&self) -> Option<&PreviewStatus> {
+    pub fn preview(&self) -> Option<&PreviewStatus> {
         let selected = self.selected()?;
         self.preview
             .as_ref()
@@ -527,14 +569,14 @@ impl PickerState {
             .map(|(_, status)| status)
     }
 
-    pub(crate) fn selected(&self) -> Option<&RowKey> {
+    pub fn selected(&self) -> Option<&RowKey> {
         match &self.selection {
             Selection::Key(key) => Some(key),
             Selection::Initial(_) | Selection::Cleared => None,
         }
     }
 
-    pub(crate) fn apply(&mut self, command: PickerCommand) -> Vec<PickerEffect> {
+    pub fn apply(&mut self, command: PickerCommand<C>) -> Vec<PickerEffect<C>> {
         let mut effects = self.apply_command(command);
         // Before `Activate` and `Closed` would be wrong: a closing picker
         // loads nothing, and `sync_preview` sees it closed.
@@ -546,7 +588,7 @@ impl PickerState {
 
     /// Follow the selection with the preview: a newly selected row on a
     /// preview stop asks its source for its preview, once.
-    fn sync_preview(&mut self) -> Option<PickerEffect> {
+    fn sync_preview(&mut self) -> Option<PickerEffect<C>> {
         if !self.open || !self.active_stop().preview {
             self.preview = None;
             return None;
@@ -590,7 +632,7 @@ impl PickerState {
         load
     }
 
-    fn apply_command(&mut self, command: PickerCommand) -> Vec<PickerEffect> {
+    fn apply_command(&mut self, command: PickerCommand<C>) -> Vec<PickerEffect<C>> {
         match command {
             PickerCommand::Open { stop, query } => {
                 let Some(index) = self.stops.iter().position(|s| s.id == stop) else {
@@ -718,7 +760,7 @@ impl PickerState {
         }
     }
 
-    fn close(&mut self) -> Vec<PickerEffect> {
+    fn close(&mut self) -> Vec<PickerEffect<C>> {
         if !self.open {
             return Vec::new();
         }
@@ -738,7 +780,7 @@ impl PickerState {
         vec![PickerEffect::Closed]
     }
 
-    fn switch_stop(&mut self, index: usize) -> Vec<PickerEffect> {
+    fn switch_stop(&mut self, index: usize) -> Vec<PickerEffect<C>> {
         if !self.open
             || self.showing_actions()
             || self.pending_actions.is_some()
@@ -756,7 +798,7 @@ impl PickerState {
     /// Start a new generation for the active stop and the current query. The
     /// previous rows stay presented with their own stamp but stop being
     /// actionable; a pending Enter is cancelled.
-    fn requery(&mut self) -> PickerEffect {
+    fn requery(&mut self) -> PickerEffect<C> {
         self.generation += 1;
         self.loading = true;
         self.answered = false;
@@ -796,7 +838,12 @@ impl PickerState {
             .then_some(hit.key)
     }
 
-    fn answer(&mut self, generation: u64, rows: Vec<PickerRow>, done: bool) -> Vec<PickerEffect> {
+    fn answer(
+        &mut self,
+        generation: u64,
+        rows: Vec<PickerRow>,
+        done: bool,
+    ) -> Vec<PickerEffect<C>> {
         if !self.open || generation != self.generation {
             log::debug!(
                 "picker: dropped rows of generation {generation} (current {})",
@@ -850,8 +897,8 @@ impl PickerState {
     fn resolve_pending(
         &mut self,
         pending: PendingEnter,
-        input: ActivationInput,
-    ) -> Vec<PickerEffect> {
+        input: ActivationInput<C>,
+    ) -> Vec<PickerEffect<C>> {
         let target = match pending {
             PendingEnter::Key { key, action } => Some((key, Some(action))),
             PendingEnter::Initial(moves) => {
@@ -973,7 +1020,7 @@ impl PickerState {
         }
     }
 
-    fn accept_enter(&mut self, input: ActivationInput) -> Vec<PickerEffect> {
+    fn accept_enter(&mut self, input: ActivationInput<C>) -> Vec<PickerEffect<C>> {
         if !self.open || self.pending_actions.is_some() {
             return Vec::new();
         }
@@ -1010,7 +1057,11 @@ impl PickerState {
         Vec::new()
     }
 
-    fn accept_action(&mut self, id: &'static str, input: ActivationInput) -> Vec<PickerEffect> {
+    fn accept_action(
+        &mut self,
+        id: &'static str,
+        input: ActivationInput<C>,
+    ) -> Vec<PickerEffect<C>> {
         if self.visible_actions().iter().any(|action| action.id == id) {
             if let Some(key) = self.selected().cloned() {
                 return self.activate(&key, Some(id), input);
@@ -1024,8 +1075,8 @@ impl PickerState {
         &mut self,
         key: &RowKey,
         action: Option<&'static str>,
-        input: ActivationInput,
-    ) -> Vec<PickerEffect> {
+        input: ActivationInput<C>,
+    ) -> Vec<PickerEffect<C>> {
         let Some(row) = self.rows.iter().find(|row| row.key == *key) else {
             log::info!("picker: activation found no row for its key");
             return Vec::new();
@@ -1135,27 +1186,31 @@ fn rank(preset: RankingPreset, query: &str, mut rows: Vec<PickerRow>) -> Vec<Pic
 }
 
 /// The per-picker store `HostModel` keeps.
-#[derive(Debug, Default)]
-pub(crate) struct Pickers {
-    states: std::collections::HashMap<PickerId, PickerState>,
+#[derive(Debug)]
+pub struct Pickers<C> {
+    states: std::collections::HashMap<PickerId, PickerState<C>>,
 }
 
-impl Pickers {
-    pub(crate) fn get(&self, id: PickerId) -> Option<&PickerState> {
+impl<C> Default for Pickers<C> {
+    fn default() -> Self {
+        Self {
+            states: Default::default(),
+        }
+    }
+}
+
+impl<C: Clone + Eq + std::fmt::Debug> Pickers<C> {
+    pub fn get(&self, id: PickerId) -> Option<&PickerState<C>> {
         self.states.get(&id)
     }
 
-    pub(crate) fn apply(&mut self, id: PickerId, command: PickerCommand) -> Vec<PickerEffect> {
+    pub fn apply(&mut self, id: PickerId, command: PickerCommand<C>) -> Vec<PickerEffect<C>> {
         self.states
             .entry(id)
             .or_insert_with(|| PickerState::new(id.stops()))
             .apply(command)
     }
 }
-
-pub(crate) mod files;
-pub(crate) mod preview;
-pub(crate) mod usage;
 
 #[cfg(test)]
 mod tests;

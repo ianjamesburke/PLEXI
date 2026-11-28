@@ -813,7 +813,7 @@ impl PlexiApp {
             if let Some(pane) = self.windows[active].panes.get_mut(&pane_id) {
                 if let Some(app) = pane.as_view_mut() {
                     app.runtime
-                        .queue_outbound_event(crate::protocol::PlexiEvent::NavBack { view_id });
+                        .queue_outbound_event(plexi_protocol::PlexiEvent::NavBack { view_id });
                 }
             }
             true
@@ -1041,7 +1041,7 @@ impl PlexiApp {
                         // A broken config is not a property of one context — it
                         // affects the whole workspace, so this stays the explicit
                         // global case rather than taking the shared default.
-                        scope: crate::protocol::NotifyScope::Global,
+                        scope: plexi_protocol::NotifyScope::Global,
                         ..Default::default()
                     },
                 );
@@ -1190,7 +1190,7 @@ impl PlexiApp {
     /// Push the current host `Colors` to every running plugin as a `Theme` event.
     /// Called after `self.colors` is updated on config hot-reload.
     pub(crate) fn broadcast_theme_event(&mut self) {
-        let event = crate::protocol::PlexiEvent::Theme {
+        let event = plexi_protocol::PlexiEvent::Theme {
             colors: self.colors.to_theme_map(),
         };
         let mut delivered = 0;
@@ -1201,10 +1201,6 @@ impl PlexiApp {
                     delivered += 1;
                 }
             }
-        }
-        for (_, app) in self.background_apps.values_mut() {
-            app.queue_outbound_event(event.clone());
-            delivered += 1;
         }
         log::info!("theme: broadcast Theme event to {delivered} running plugins");
     }
@@ -1440,7 +1436,7 @@ impl PlexiApp {
     pub(crate) fn find_open_note_pane(
         &self,
         path: &std::path::Path,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         let identity = crate::app::text_editor_view::note_path_identity(path);
         self.windows.iter().find_map(|win| {
             let mut panes: Vec<_> = win.panes.iter().collect();
@@ -1611,9 +1607,9 @@ impl PlexiApp {
     /// Handles the case where `tile_id` is a Container wrapping the actual pane
     /// (egui_tiles normalises bare-pane roots into containers on first render).
     pub(crate) fn find_pane_in_tile(
-        tree: &egui_tiles::Tree<crate::spatial::tiling::PaneId>,
+        tree: &egui_tiles::Tree<plexi_host_model::model::PaneId>,
         tile_id: egui_tiles::TileId,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         match tree.tiles.get(tile_id)? {
             egui_tiles::Tile::Pane(id) => Some(*id),
             egui_tiles::Tile::Container(c) => c

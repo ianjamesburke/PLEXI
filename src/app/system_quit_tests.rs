@@ -5,7 +5,7 @@
 
 use crate::app::quit::ExitReason;
 use crate::platform::system_quit::{take_cancels, SystemQuitReason};
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
 use std::path::Path;
 
@@ -13,7 +13,7 @@ fn unsaved_editor() -> (
     tempfile::TempDir,
     std::path::PathBuf,
     HostHarness,
-    crate::spatial::tiling::PaneId,
+    plexi_host_model::model::PaneId,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
@@ -53,7 +53,7 @@ fn open_editor(h: &mut HostHarness, path: &Path) -> PaneId {
 }
 
 fn inject_host_stop(h: &HostHarness, reply: &Path) {
-    h.inject_ipc(crate::protocol::HostRequest::Shutdown {
+    h.inject_ipc(plexi_protocol::HostRequest::Shutdown {
         response_file: Some(reply.to_str().unwrap().to_owned()),
     });
 }
@@ -121,7 +121,7 @@ fn restart_shutdown_refusal_names_every_unsaved_editor() {
     let notes = root.path().join("notes.txt");
     let second = open_unsaved_editor(&mut h, &notes);
     let reply_path = root.path().join("restart-stop.json");
-    h.inject_ipc(crate::protocol::HostRequest::ShutdownForRestart {
+    h.inject_ipc(plexi_protocol::HostRequest::ShutdownForRestart {
         response_file: reply_path.to_str().unwrap().to_owned(),
     });
     h.hidden_frame();
