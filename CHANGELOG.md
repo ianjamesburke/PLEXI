@@ -1,6 +1,16 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.3] — 2026-11-28
+
+### Changes
+- Refresh plugin scaffold metadata and MCP bridge launch guidance (#3390)
+- Match PluginHarness init and text input to the host (#3392)
+- Fix row placement inside right-aligned columns (#3386)
+- Restore macOS default-app wording in File Explorer (#3394)
+- fix(overlays): show the configured quit shortcut in the quit toast (#3376)
+- fix(explorer): clear stale Shift+Down open warning (#3372)
+- fix(build): verify pushed PR head before install (#3389)
 ## [0.6.2] — 2026-11-26
 
 ### Changes
