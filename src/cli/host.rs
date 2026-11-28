@@ -1308,7 +1308,13 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
         .and_then(reported_pid)
         .or_else(|| detect_pid(&socket));
     if !shutdown_complete(pid, &socket) {
-        let stopped = stop_host(&target.dir, target.channel.clone(), &socket, pid);
+        let stopped = stop_host(
+            &target.dir,
+            target.channel.clone(),
+            &socket,
+            pid,
+            HOST_STOP_REPLY_TIMEOUT,
+        );
         match restart_stop_step(&stopped) {
             Ok(Some(warning)) => {
                 log::warn!("host_restart: old host stop reported: {warning}");
@@ -1569,12 +1575,21 @@ impl StopOutcome {
 }
 
 pub(crate) fn host_stop_in(profile: &Path, channel: Option<String>) -> StopOutcome {
+    host_stop_waiting(profile, channel, HOST_STOP_REPLY_TIMEOUT)
+}
+
+/// `host_stop_in` with the reply wait named, so a test can use a short one.
+fn host_stop_waiting(
+    profile: &Path,
+    channel: Option<String>,
+    reply_timeout: Duration,
+) -> StopOutcome {
     let socket_path = endpoint_in(profile);
     let pid = running_build_info_in(profile)
         .as_ref()
         .and_then(reported_pid)
         .or_else(|| detect_pid(&socket_path));
-    stop_host(profile, channel, &socket_path, pid)
+    stop_host(profile, channel, &socket_path, pid, reply_timeout)
 }
 
 fn stop_host(
@@ -1582,6 +1597,7 @@ fn stop_host(
     channel: Option<String>,
     socket_path: &Path,
     pid: Option<u32>,
+    reply_timeout: Duration,
 ) -> StopOutcome {
     log::info!("host_stop: channel={channel:?} socket={socket_path:?} pid={pid:?}");
 
@@ -1593,7 +1609,7 @@ fn stop_host(
         profile,
         serde_json::json!({ "type": "shutdown" }),
         "host-stop",
-        HOST_STOP_REPLY_TIMEOUT,
+        reply_timeout,
     ) {
         Ok(crate::rpc::StreamReply::Json(value)) => {
             match HostReply::decode(Ok(value.to_string())) {
@@ -2605,7 +2621,8 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         let profile = tempfile::tempdir().unwrap();
         let (pid, _) = spawn_silent_host(profile.path(), true);
         let started = Instant::now();
-        let outcome = host_stop_in(profile.path(), None);
+        let reply_timeout = Duration::from_millis(500);
+        let outcome = host_stop_waiting(profile.path(), None, reply_timeout);
         if host_pid_alive(pid) {
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         }
@@ -2619,7 +2636,7 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         );
         assert_ne!(outcome.exit_code(), 0);
         assert!(
-            started.elapsed() >= HOST_STOP_REPLY_TIMEOUT,
+            started.elapsed() >= reply_timeout,
             "signalled only after the reply timeout, took {:?}",
             started.elapsed()
         );
@@ -2635,7 +2652,7 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         let profile = tempfile::tempdir().unwrap();
         let (pid, child) = spawn_silent_host(profile.path(), false);
         let mut child = child.expect("the stand-in is this test's child");
-        let outcome = host_stop_in(profile.path(), None);
+        let outcome = host_stop_waiting(profile.path(), None, Duration::from_millis(500));
         let status = child.wait().unwrap();
         assert_eq!(outcome, StopOutcome::TerminationSent(pid));
         assert_eq!(

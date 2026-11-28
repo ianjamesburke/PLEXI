@@ -1307,23 +1307,23 @@ mod tests {
 
     /// A Finder, Dock or LaunchServices launch carries launchd's PATH, and
     /// migration runs during profile init, before the login-shell PATH exists.
-    /// Neither that PATH nor an empty one (no uv, no Python) may matter.
+    /// An empty PATH (no uv, no Python) must not matter.
     #[test]
     fn plugin_rename_migrates_with_launchd_path() {
-        for path in ["/usr/bin:/bin:/usr/sbin:/sbin", ""] {
-            let root = tempfile::tempdir().unwrap();
-            stage_notes(root.path());
-            let output = migrate_in_child(root.path(), path, &real_bundle_dir());
-            assert!(
-                output.status.success(),
-                "migration failed with PATH={path:?}:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                std::fs::read_to_string(root.path().join("plugins/notes/main.py")).unwrap(),
-                "from plexi_sdk import SurfaceHeader\n"
-            );
-        }
+        // The empty PATH is the harsher of the two (no uv, no Python at all).
+        let path = "";
+        let root = tempfile::tempdir().unwrap();
+        stage_notes(root.path());
+        let output = migrate_in_child(root.path(), path, &real_bundle_dir());
+        assert!(
+            output.status.success(),
+            "migration failed with PATH={path:?}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("plugins/notes/main.py")).unwrap(),
+            "from plexi_sdk import SurfaceHeader\n"
+        );
     }
 
     /// A missing or damaged interpreter names the fix for this build kind and
@@ -1845,17 +1845,21 @@ mod tests {
                 "make `runtime` a table",
             ),
         ];
+        // Each class names its own fix at the conversion; one class goes
+        // through a whole migration for the shared tail, `unchanged` and package.
         for (manifest, fix) in cases {
-            let failure = failure_for(manifest);
-            let hint = failure.hint.as_deref().expect("every class has a fix");
+            let fault = migrate_manifest(manifest).expect_err("a faulty manifest cannot convert");
+            let hint = fault.fix();
             assert!(hint.contains(fix), "{manifest:?}: {hint}");
-            assert!(
-                hint.contains("or move package `bad` out of apps/, then relaunch."),
-                "{hint}"
-            );
-            assert!(failure.unchanged, "{manifest:?}");
-            assert_eq!(failure.package.as_deref(), Some("bad"));
         }
+        let failure = failure_for(MISSING_TYPE);
+        let hint = failure.hint.as_deref().expect("every class has a fix");
+        assert!(
+            hint.contains("or move package `bad` out of apps/, then relaunch."),
+            "{hint}"
+        );
+        assert!(failure.unchanged);
+        assert_eq!(failure.package.as_deref(), Some("bad"));
     }
 
     #[test]

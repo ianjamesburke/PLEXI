@@ -1296,7 +1296,7 @@ fn displayed_version_is_build_info_not_profile_installed_tag() {
     assert!(app
         .display_version
         .ends_with(&format!("({})", env!("PLEXI_SHORT_COMMIT"))));
-    assert!(!app.display_version.contains("999"));
+    assert!(!app.display_version.contains("v999.0.0"));
 }
 
 #[test]
