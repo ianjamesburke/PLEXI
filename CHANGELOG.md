@@ -1,6 +1,19 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.4] — 2026-11-28
+
+### Changes
+- Picker scope icons inside the search box (#3409)
+- feat(release): just bump pushes the release commit to alpha (#3408)
+- Quit state is one enum and one route (#3398)
+- Refresh plugin scaffold metadata and MCP bridge launch guidance (#3390)
+- Match PluginHarness init and text input to the host (#3392)
+- Fix row placement inside right-aligned columns (#3386)
+- Restore macOS default-app wording in File Explorer (#3394)
+- fix(overlays): show the configured quit shortcut in the quit toast (#3376)
+- fix(explorer): clear stale Shift+Down open warning (#3372)
+- fix(build): verify pushed PR head before install (#3389)
 ## [0.6.3] — 2026-11-28
 
 ### Changes
