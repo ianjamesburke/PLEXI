@@ -104,11 +104,20 @@ pub struct UsageEntry {
     pub last_pick: u64,
 }
 
+/// Which pictograph a stop wears in the search box's scope icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopIcon {
+    Commands,
+    Files,
+    Agents,
+}
+
 /// One stop of a picker: data defined in code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop {
     pub id: &'static str,
-    /// Chip label.
+    pub icon: StopIcon,
+    /// Scope name: the icon's tooltip and accessible name, and the Tab hint.
     pub label: &'static str,
     /// Source that answers this stop's `Query`.
     pub source: &'static str,
@@ -134,6 +143,7 @@ pub const AGENTS_SOURCE: &str = "agents";
 pub const PALETTE_STOPS: &[Stop] = &[
     Stop {
         id: "commands",
+        icon: StopIcon::Commands,
         label: "Commands",
         source: COMMANDS_SOURCE,
         ranking: RankingPreset::Grouped,
@@ -143,6 +153,7 @@ pub const PALETTE_STOPS: &[Stop] = &[
     },
     Stop {
         id: "files",
+        icon: StopIcon::Files,
         label: "Files",
         source: FILES_SOURCE,
         ranking: RankingPreset::Usage,
@@ -152,6 +163,7 @@ pub const PALETTE_STOPS: &[Stop] = &[
     },
     Stop {
         id: AGENTS_SOURCE,
+        icon: StopIcon::Agents,
         label: "Agents",
         source: AGENTS_SOURCE,
         ranking: RankingPreset::Attention,

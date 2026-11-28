@@ -22,8 +22,20 @@ use crate::ui::{
     hints::{HintBar, HintGroup},
     list::ListRow,
     overlay::ModalShell,
+    scope_switcher::{ScopeChoice, ScopeIcon, ScopeSwitcher},
     text_field::TextField,
 };
+
+const NOTES_PICKER_SCOPES: &[ScopeChoice] = &[
+    ScopeChoice {
+        label: "All notes",
+        icon: ScopeIcon::AllNotes,
+    },
+    ScopeChoice {
+        label: "Current project",
+        icon: ScopeIcon::CurrentProject,
+    },
+];
 
 pub(crate) fn notes_picker_chip_label<'a>(
     entry: &'a crate::notes::NotePickerEntry,
@@ -1082,14 +1094,8 @@ impl PlexiApp {
                 }
             }
             Some(PickerKey::ToggleProject) => {
-                self.notes_picker_current_project_only = !self.notes_picker_current_project_only;
-                self.notes_picker_selected = 0;
-                self.notes_picker_last_drawn_selected = None;
                 self.claimed_host_key_releases.insert(egui::Key::Tab);
-                log::info!(
-                    "notes_picker: current_project_only={}",
-                    self.notes_picker_current_project_only
-                );
+                self.notes_picker_set_current_project_only(!self.notes_picker_current_project_only);
             }
             Some(PickerKey::Enter) => self.notes_picker_open_selected(),
             Some(PickerKey::Delete(key)) => {
@@ -1102,6 +1108,13 @@ impl PlexiApp {
             Some(PickerKey::OpenNew) => self.notes_picker_open_in_new(),
             None => {}
         }
+    }
+
+    fn notes_picker_set_current_project_only(&mut self, current_project_only: bool) {
+        self.notes_picker_current_project_only = current_project_only;
+        self.notes_picker_selected = 0;
+        self.notes_picker_last_drawn_selected = None;
+        log::info!("notes_picker: current_project_only={current_project_only}");
     }
 
     fn notes_picker_open_selected(&mut self) {
@@ -1190,6 +1203,12 @@ impl PlexiApp {
         self.notes_picker_flush_copy(ctx);
 
         let open_cell = std::cell::Cell::new(None::<usize>);
+        let mut scope = None;
+        let switcher = ScopeSwitcher::new(
+            NOTES_PICKER_SCOPES,
+            usize::from(self.notes_picker_current_project_only),
+        );
+        let next_scope = switcher.next_label();
 
         let mut query = self.notes_picker_query.clone();
 
@@ -1214,23 +1233,16 @@ impl PlexiApp {
             .escape(true)
             .show(ctx, &colors, |ui| {
                 let te_id = egui::Id::new("notes_picker_search");
-                TextField::singleline(te_id, "Search notes…")
+                let field = TextField::singleline(te_id, "Search notes…")
                     .surface(crate::ui::focus::SurfaceKey::Overlay(
                         crate::app::input_owner::OverlaySurface::Layer(
                             crate::app::FocusKind::NotesPicker,
                         ),
                     ))
+                    .end_inset(switcher.end_inset(ui))
                     .log_name("notes_picker_search")
                     .show(ui, &mut query, &colors);
-                ui.label(
-                    egui::RichText::new(if self.notes_picker_current_project_only {
-                        "Current project · Tab: all notes"
-                    } else {
-                        "All notes · Tab: current project"
-                    })
-                    .size(style::TEXT_CAPTION)
-                    .color(colors.text_dim),
-                );
+                scope = switcher.show(ui, field.rect, &colors);
                 ui.add_space(style::SPACE_SM);
 
                 if total == 0 {
@@ -1407,6 +1419,7 @@ impl PlexiApp {
                 ui.add_space(style::SPACE_XS);
                 HintBar::new(&[
                     HintGroup::new(&["\u{2191}", "\u{2193}"], "navigate"),
+                    ScopeSwitcher::tab_hint(&next_scope),
                     HintGroup::new(&["\u{21b5}"], "open"),
                     HintGroup::new(&["\u{2318}C"], "copy"),
                     HintGroup::new(&["\u{2318}X"], "cut"),
@@ -1428,7 +1441,10 @@ impl PlexiApp {
         // the reset through the next frame so the selected first result is
         // scrolled into view instead of inheriting a deliberate wheel offset
         // from the prior result set.
-        if !query_changed {
+        if let Some(scope) = scope {
+            self.notes_picker_set_current_project_only(scope == 1);
+            ctx.request_repaint();
+        } else if !query_changed {
             self.notes_picker_last_drawn_selected = Some(selected);
         }
 

@@ -15,6 +15,7 @@ use crate::host::picker_sources::{
 };
 use crate::ui::{
     hints::{HintBar, HintGroup},
+    scope_switcher::ScopeSwitcher,
     list::ListRowPips,
     overlay::ModalShell,
     picker::{is_field_input, picker_key},
@@ -2419,14 +2420,7 @@ impl PlexiApp {
         let has_actions = picker
             .selected_row()
             .is_some_and(|row| row.unavailable.is_none() && !row.actions.is_empty());
-        let stops = picker.stops();
-        let next_stop = (!showing_actions && stops.len() > 1).then(|| {
-            let active = stops
-                .iter()
-                .position(|stop| stop.id == picker.active_stop().id)
-                .unwrap_or(0);
-            stops[(active + 1) % stops.len()].label.to_lowercase()
-        });
+        let next_stop = crate::ui::picker::next_stop_label(picker);
         let pips = |key: &RowKey| {
             self.palette_answer
                 .as_ref()
@@ -2459,9 +2453,7 @@ impl PlexiApp {
             .own_scroll()
             .width(width)
             .show(ctx, &colors, |ui| {
-                let stop = crate::ui::picker::stops(ui, picker, &colors);
-                ui.add_space(style::SPACE_XS);
-                crate::ui::picker::field(
+                let stop = crate::ui::picker::field(
                     ui,
                     picker,
                     draft,
@@ -2509,7 +2501,7 @@ impl PlexiApp {
                     HintGroup::new(&["\u{21b5}"], enter_label),
                 ];
                 if let Some(next) = next_stop.as_deref() {
-                    hints.push(HintGroup::new(&["tab"], next));
+                    hints.push(ScopeSwitcher::tab_hint(next));
                 }
                 if !showing_actions && has_actions {
                     hints.push(HintGroup::new(&["cmd", "enter"], "actions"));

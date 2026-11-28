@@ -7,7 +7,33 @@ pub(crate) fn styled_text_input(
     id: egui::Id,
     colors: &Colors,
 ) -> egui::Response {
-    styled_text_input_inner(ui, buf, hint, id, colors, false, None)
+    styled_text_input_inner(ui, buf, hint, id, colors, FieldOptions::default())
+}
+
+struct FieldOptions {
+    password: bool,
+    font_size: Option<f32>,
+    margin_right: i8,
+}
+
+impl Default for FieldOptions {
+    fn default() -> Self {
+        Self {
+            password: false,
+            font_size: None,
+            margin_right: FIELD_MARGIN_X,
+        }
+    }
+}
+
+/// Horizontal text margin of a single-line field, both sides by default.
+const FIELD_MARGIN_X: i8 = 8;
+const FIELD_MARGIN_Y: i8 = 5;
+
+/// Height of a single-line field at the global UI size.
+pub(crate) fn field_height(ui: &egui::Ui) -> f32 {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    ui.fonts_mut(|f| f.row_height(&font_id)) + f32::from(FIELD_MARGIN_Y) * 2.0
 }
 
 fn styled_text_input_inner(
@@ -16,9 +42,13 @@ fn styled_text_input_inner(
     hint: impl Into<egui::WidgetText>,
     id: egui::Id,
     colors: &Colors,
-    password: bool,
-    font_size: Option<f32>,
+    options: FieldOptions,
 ) -> egui::Response {
+    let FieldOptions {
+        password,
+        font_size,
+        margin_right,
+    } = options;
     let hint: egui::WidgetText = hint.into();
     let hint = hint.color(colors.text_primary.gamma_multiply(0.5));
     ui.scope(|ui| {
@@ -42,7 +72,12 @@ fn styled_text_input_inner(
             .text_color(colors.text_primary)
             .hint_text(hint)
             .font(font_id.clone())
-            .margin(egui::Margin::symmetric(8, 5))
+            .margin(egui::Margin {
+                left: FIELD_MARGIN_X,
+                right: margin_right,
+                top: FIELD_MARGIN_Y,
+                bottom: FIELD_MARGIN_Y,
+            })
             .password(password);
         let output = edit.show(ui);
         draw_text_caret(
@@ -232,6 +267,7 @@ pub(crate) struct TextField<'a> {
     select_all_on_open: Option<OpenSession>,
     password: bool,
     font_size: Option<f32>,
+    end_inset: f32,
     log_name: &'a str,
 }
 
@@ -244,8 +280,16 @@ impl<'a> TextField<'a> {
             select_all_on_open: None,
             password: false,
             font_size: None,
+            end_inset: f32::from(FIELD_MARGIN_X),
             log_name: "text_field",
         }
+    }
+
+    /// Keep text, hint and caret at least `inset` from the field's right
+    /// edge, for a control the owner paints inside the field's end.
+    pub(crate) fn end_inset(mut self, inset: f32) -> Self {
+        self.end_inset = inset.max(f32::from(FIELD_MARGIN_X));
+        self
     }
 
     /// Register this field as its owner's default text surface (stint 0429):
@@ -294,8 +338,11 @@ impl<'a> TextField<'a> {
             self.hint,
             self.id,
             colors,
-            self.password,
-            self.font_size,
+            FieldOptions {
+                password: self.password,
+                font_size: self.font_size,
+                margin_right: self.end_inset.ceil() as i8,
+            },
         );
         if rendered.as_deref() != Some(buf.as_str()) {
             let key = rendered_text_key(self.id);
