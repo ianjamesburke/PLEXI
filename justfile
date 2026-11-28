@@ -463,8 +463,8 @@ channel-list:
 changelog:
     git cliff --unreleased --bump --tag-pattern 'v[0-9]+\.[0-9]+\.[0-9]+$'
 
-# Bump the version on alpha and write the CHANGELOG as one local commit.
-# After a separate push, CI tags and publishes (scripts/RELEASE_CHANNELS.md). Defaults to patch.
+# Bump the version on alpha and write the CHANGELOG as one commit pushed to GitHub.
+# Publishes nothing; promote does (scripts/RELEASE_CHANNELS.md). Defaults to patch.
 #   just bump | just bump minor | just bump major
 bump bump="patch":
     bash scripts/release-version.sh "{{bump}}"

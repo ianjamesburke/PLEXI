@@ -82,6 +82,82 @@ class LandingSafety(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("alpha writer lock", result.stderr)
 
+    def bump_fixture(self):
+        """Files and tools release-version.sh touches, committed and pushed."""
+        files = {
+            'sdk/python/pyproject.toml': 'version = "1.0.0"\n',
+            'sdk/python/uv.lock': 'lock\n',
+            'skills/plexi-cli/SKILL.md': 'plexi_version: "1.0.0"\n',
+            'CHANGELOG.md': 'changes\n',
+            'Cargo.lock': 'lock\n',
+            'website/src/content/docs/cli.md': 'cli\n',
+            'scripts/gen-doc-safe.sh': 'exit 0\n',
+        }
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.run_cmd('git', 'add', *files)
+        self.run_cmd('git', 'commit', '-m', 'bump fixture')
+        self.run_cmd('git', 'push', 'origin', 'alpha')
+        for tool in ('cargo', 'uv', 'git-cliff'):
+            self.stub(tool, 'exit 0')
+
+    def remote_alpha(self):
+        return self.run_cmd('git', 'ls-remote', 'origin', 'refs/heads/alpha').stdout.split()[0]
+
+    def head(self):
+        return self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
+
+    def test_bump_pushes_the_release_commit(self):
+        self.bump_fixture()
+        for arg, version in (('patch', '1.0.1'), ('minor', '1.1.0')):
+            with self.subTest(arg=arg):
+                result = self.script('release-version.sh', arg)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.remote_alpha(), self.head())
+                subject = self.run_cmd('git', 'log', '-1', '--format=%s').stdout.strip()
+                self.assertEqual(subject, f'chore: release v{version}')
+
+    def test_bump_refuses_unless_alpha_matches_github(self):
+        self.bump_fixture()
+        before = self.remote_alpha()
+        (self.root / 'a').write_text('unpushed\n')
+        self.run_cmd('git', 'commit', '-am', 'unpushed')
+        head = self.head()
+        result = self.script('release-version.sh', 'patch')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('git push origin alpha', result.stderr)
+        self.assertEqual((self.head(), self.remote_alpha()), (head, before))
+        self.run_cmd('git', 'push', 'origin', 'alpha')
+        self.remote_commit('remote-file')
+        result = self.script('release-version.sh', 'patch')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('git pull --rebase origin alpha', result.stderr)
+        self.assertEqual(self.head(), head)
+        self.assertIn('1.0.0', (self.root / 'Cargo.toml').read_text())
+
+    def test_bump_refuses_off_alpha(self):
+        self.bump_fixture()
+        self.run_cmd('git', 'switch', '-c', 'side')
+        result = self.script('release-version.sh', 'patch')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not 'side'", result.stderr)
+
+    def test_bump_push_failure_names_the_fix_and_cannot_bump_twice(self):
+        self.bump_fixture()
+        hook = self.remote / 'hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        result = self.script('release-version.sh', 'patch')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('v1.0.1 is committed locally but the push failed', result.stderr)
+        head = self.head()
+        result = self.script('release-version.sh', 'patch')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('git push origin alpha', result.stderr)
+        self.assertEqual(self.head(), head)
+
     def remote_commit(self, filename):
         other = self.base / 'other'
         self.run_cmd('git', 'clone', '-b', 'alpha', str(self.remote), str(other), cwd=self.base)
