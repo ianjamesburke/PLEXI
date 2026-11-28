@@ -3502,7 +3502,7 @@ impl super::PlexiApp {
                     notify_id: crate::app::notifications::new_notify_id("editor-positions"),
                     title: notice.title.to_string(),
                     body: notice.body,
-                    scope: crate::protocol::NotifyScope::Global,
+                    scope: plexi_protocol::NotifyScope::Global,
                     ..Default::default()
                 },
             );
@@ -5627,7 +5627,7 @@ mod position_memory_tests {
     use super::*;
     use crate::editor::view::ScrollAnchor;
     use crate::editor::{Cursor, Selection};
-    use crate::spatial::tiling::PaneId;
+    use plexi_host_model::model::PaneId;
     use crate::testing::HostHarness;
 
     const TOP_LINE: usize = 120;

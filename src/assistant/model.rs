@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use super::commands::{self, ParsedCommand};
 use crate::plexi_ai::broker::ReasoningEffort;
-use crate::protocol::ModelTier;
+use plexi_protocol::ModelTier;
 
 /// Who produced a transcript row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18,7 +18,7 @@ pub enum TurnRole {
     Assistant,
     Tool,
     Error,
-    /// An plugin event delivered through a granted subscription (Phase D3).
+    /// A plugin event delivered through a granted subscription (Phase D3).
     Event,
     /// Output of a slash command the user ran, shared with the model. It
     /// enters the next turn's history as clearly-labelled command output so
@@ -1766,7 +1766,7 @@ mod tests {
         assert_eq!(
             effects,
             vec![AssistantEffect::SetSessionModel(
-                crate::protocol::ModelTier::High
+                plexi_protocol::ModelTier::High
             )]
         );
     }

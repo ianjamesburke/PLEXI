@@ -225,7 +225,7 @@ fn config_chooser_disables_repo_row_outside_workspace() {
         .query_by_label("Open config: this repo")
         .is_some());
     h.with_app(|app| {
-        let picker = app.host.picker(crate::host::picker::PickerId::Palette).unwrap();
+        let picker = app.host.picker(plexi_host_model::picker::PickerId::Palette).unwrap();
         let row = picker
             .rows()
             .iter()
@@ -259,9 +259,9 @@ fn seed_palette_agent_panes(h: &mut PlexiUiHarness) -> (u64, u64, u64) {
                 pane_group: None,
                 linked_pane_id: None,
                 overlay_replaced: None,
-                agent: Some(crate::protocol::PaneAgentState {
+                agent: Some(plexi_protocol::PaneAgentState {
                     pane_id,
-                    state: crate::protocol::AgentState::Working,
+                    state: plexi_protocol::AgentState::Working,
                     agent: "claude-code".to_string(),
                     detail: None,
                     session_id: None,
@@ -376,11 +376,11 @@ fn palette_finds_agent_pane_by_name_with_default_config() {
         h.with_app_mut(|app| {
             let rows = app
                 .host
-                .picker(crate::host::picker::PickerId::Palette)
+                .picker(plexi_host_model::picker::PickerId::Palette)
                 .map_or(0, |picker| picker.rows().len());
             for _ in 0..rows {
-                app.apply_palette_command(crate::host::picker::PickerCommand::Move(
-                    crate::host::picker::Step::Up,
+                app.apply_palette_command(plexi_host_model::picker::PickerCommand::Move(
+                    plexi_host_model::picker::Step::Up,
                 ));
             }
         });
@@ -416,7 +416,7 @@ fn commands_stop_never_lists_files_or_agents() {
     h.with_app(|app| {
         let picker = app
             .host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker");
         assert_eq!(picker.active_stop().id, "commands");
     });
@@ -439,7 +439,7 @@ fn screenshot_command_palette_agent_fleet() {
         let agent_pane = |app: &mut crate::app::PlexiApp,
                           pane_name: &str,
                           agent: &str,
-                          state: crate::protocol::AgentState,
+                          state: plexi_protocol::AgentState,
                           detail: Option<&str>| {
             let pane_id = app.host.alloc_pane_id();
             let pane = Pane::View(Box::new(ViewPane {
@@ -456,7 +456,7 @@ fn screenshot_command_palette_agent_fleet() {
                 pane_group: None,
                 linked_pane_id: None,
                 overlay_replaced: None,
-                agent: Some(crate::protocol::PaneAgentState {
+                agent: Some(plexi_protocol::PaneAgentState {
                     pane_id,
                     state,
                     agent: agent.to_string(),
@@ -474,7 +474,7 @@ fn screenshot_command_palette_agent_fleet() {
             app,
             "codex",
             "reviewer",
-            crate::protocol::AgentState::Working,
+            plexi_protocol::AgentState::Working,
             Some("Read"),
         );
         let win = &mut app.windows[app.active_window];
@@ -506,13 +506,13 @@ fn screenshot_command_palette_agent_fleet() {
         let mut squad: Vec<(u64, Pane)> = [
             (
                 "claude-code",
-                crate::protocol::AgentState::Working,
+                plexi_protocol::AgentState::Working,
                 Some("Edit"),
             ),
-            ("claude-code", crate::protocol::AgentState::Idle, None),
+            ("claude-code", plexi_protocol::AgentState::Idle, None),
             (
                 "claude-code",
-                crate::protocol::AgentState::Blocked,
+                plexi_protocol::AgentState::Blocked,
                 Some("Bash(just pr-install)"),
             ),
         ]
@@ -758,7 +758,7 @@ fn palette_picker(h: &PlexiUiHarness) -> (String, &'static str, Option<String>) 
     h.with_app(|app| {
         let picker = app
             .host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker");
         (
             picker.query().to_owned(),
@@ -868,7 +868,7 @@ fn palette_activations() -> Vec<String> {
 fn palette_row_keys(h: &PlexiUiHarness) -> Vec<String> {
     h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .map(|picker| {
                 picker
                     .rows()
@@ -883,7 +883,7 @@ fn palette_row_keys(h: &PlexiUiHarness) -> Vec<String> {
 fn palette_row_title(h: &PlexiUiHarness, index: usize) -> String {
     h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker")
             .rows()[index]
             .title
@@ -1382,9 +1382,9 @@ fn wait_for_palette(h: &mut PlexiUiHarness, what: &str, done: impl Fn(&PlexiApp)
     }
 }
 
-fn palette_preview(app: &PlexiApp) -> Option<crate::host::picker::PreviewStatus> {
+fn palette_preview(app: &PlexiApp) -> Option<plexi_host_model::picker::PreviewStatus> {
     app.host
-        .picker(crate::host::picker::PickerId::Palette)
+        .picker(plexi_host_model::picker::PickerId::Palette)
         .and_then(|picker| picker.preview().cloned())
 }
 
@@ -1425,7 +1425,7 @@ fn seed_files_workspace(root: &std::path::Path) {
 /// below the compact modal width.
 #[test]
 fn palette_files_stop_with_preview() {
-    use crate::host::picker::{PreviewBody, PreviewStatus};
+    use plexi_host_model::picker::{PreviewBody, PreviewStatus};
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let root = root_context_in_workspace(&mut h);
     seed_files_workspace(&root);
@@ -1467,7 +1467,7 @@ fn palette_files_stop_with_preview() {
     h.with_app_mut(|app| app.set_palette_query("zzzqqq"));
     wait_for_palette(&mut h, "empty answer", |app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .is_some_and(|picker| !picker.is_loading() && picker.rows().is_empty())
     });
     h.harness().get_by_label("No matching files");
@@ -1502,7 +1502,7 @@ fn palette_files_stop_with_preview() {
 
 #[test]
 fn palette_files_read_shows_root_readme_first() {
-    use crate::host::picker::{PickerId, PreviewBody, PreviewStatus};
+    use plexi_host_model::picker::{PickerId, PreviewBody, PreviewStatus};
 
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let root = root_context_in_workspace(&mut h);

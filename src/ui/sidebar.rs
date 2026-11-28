@@ -169,11 +169,11 @@ impl PlexiApp {
                 }
                 if let Some(t) = pane.as_terminal() {
                     if t.standby_session.is_some() {
-                        return Some(crate::protocol::AgentState::NeedsYou);
+                        return Some(plexi_protocol::AgentState::NeedsYou);
                     }
                 }
                 if let Some(portal) = pane.as_portal() {
-                    let status = crate::host::context_state::ContextState::compute(
+                    let status = crate::host::context_state::compute_context_state(
                         portal.target_context_id,
                         self.router.as_slice(),
                         &self.windows,
@@ -181,7 +181,7 @@ impl PlexiApp {
                     .status;
                     let effective_status = if matches!(
                         status,
-                        crate::host::context_state::ContextStatus::Idle
+                        plexi_protocol::ContextStatus::Idle
                     ) {
                         portal
                             .context_state
@@ -192,20 +192,20 @@ impl PlexiApp {
                         status
                     };
                     return match effective_status {
-                        crate::host::context_state::ContextStatus::NeedsYou => {
-                            Some(crate::protocol::AgentState::NeedsYou)
+                        plexi_protocol::ContextStatus::NeedsYou => {
+                            Some(plexi_protocol::AgentState::NeedsYou)
                         }
-                        crate::host::context_state::ContextStatus::Blocked => {
-                            Some(crate::protocol::AgentState::Blocked)
+                        plexi_protocol::ContextStatus::Blocked => {
+                            Some(plexi_protocol::AgentState::Blocked)
                         }
-                        crate::host::context_state::ContextStatus::Working => {
-                            Some(crate::protocol::AgentState::Working)
+                        plexi_protocol::ContextStatus::Working => {
+                            Some(plexi_protocol::AgentState::Working)
                         }
-                        crate::host::context_state::ContextStatus::Done => {
-                            Some(crate::protocol::AgentState::Idle)
+                        plexi_protocol::ContextStatus::Done => {
+                            Some(plexi_protocol::AgentState::Idle)
                         }
-                        crate::host::context_state::ContextStatus::Error
-                        | crate::host::context_state::ContextStatus::Idle => None,
+                        plexi_protocol::ContextStatus::Error
+                        | plexi_protocol::ContextStatus::Idle => None,
                     };
                 }
                 None
@@ -246,22 +246,22 @@ impl PlexiApp {
     /// `Blocked` (amber), or `Error` (danger).
     #[cfg(test)]
     pub(crate) fn sidebar_context_indicator_color(&self, ctx_id: u64) -> Option<egui::Color32> {
-        let state = crate::host::context_state::ContextState::compute(
+        let state = crate::host::context_state::compute_context_state(
             ctx_id,
             self.router.as_slice(),
             &self.windows,
         );
         match state.status {
-            crate::host::context_state::ContextStatus::NeedsYou => {
+            plexi_protocol::ContextStatus::NeedsYou => {
                 Some(crate::ui::activity::needs_you_color(&self.colors))
             }
-            crate::host::context_state::ContextStatus::Blocked => {
+            plexi_protocol::ContextStatus::Blocked => {
                 Some(crate::ui::activity::blocked_color(&self.colors))
             }
-            crate::host::context_state::ContextStatus::Error => Some(self.colors.danger),
-            crate::host::context_state::ContextStatus::Working
-            | crate::host::context_state::ContextStatus::Done
-            | crate::host::context_state::ContextStatus::Idle => None,
+            plexi_protocol::ContextStatus::Error => Some(self.colors.danger),
+            plexi_protocol::ContextStatus::Working
+            | plexi_protocol::ContextStatus::Done
+            | plexi_protocol::ContextStatus::Idle => None,
         }
     }
 }

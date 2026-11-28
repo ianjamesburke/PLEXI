@@ -1006,15 +1006,6 @@ impl HarnessAdapter {
         self.restore_command_with_flags_in(session_id, flags, dir.as_deref())
     }
 
-    #[allow(dead_code)]
-    pub fn restore_command_in(
-        &self,
-        session_id: Option<&str>,
-        session_store_root: Option<&Path>,
-    ) -> String {
-        self.restore_command_with_flags_in(session_id, &[], session_store_root)
-    }
-
     pub fn restore_command_with_flags_in(
         &self,
         session_id: Option<&str>,
@@ -1059,23 +1050,6 @@ impl HarnessAdapter {
         self.spawn_command_with_flags_and_extensions(task, model, append_system_prompt, &[], &[])
     }
 
-    #[allow(dead_code)]
-    pub fn spawn_command_with_extensions(
-        &self,
-        task: &str,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-        extensions: &[String],
-    ) -> String {
-        self.spawn_command_with_flags_and_extensions(
-            task,
-            model,
-            append_system_prompt,
-            &[],
-            extensions,
-        )
-    }
-
     pub fn spawn_command_with_flags_and_extensions(
         &self,
         task: &str,
@@ -1114,33 +1088,6 @@ impl HarnessAdapter {
     ///
     /// Never passes non-interactive print/exec flags (`-p`, `--print`, `exec`, `--prompt`)
     /// unless `self.harness == AgentHarness::Script`.
-    #[allow(dead_code)]
-    pub fn start_command(
-        &self,
-        message: Option<&str>,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-    ) -> String {
-        self.start_command_with_flags_and_extensions(message, model, append_system_prompt, &[], &[])
-    }
-
-    #[allow(dead_code)]
-    pub fn start_command_with_extensions(
-        &self,
-        message: Option<&str>,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-        extensions: &[String],
-    ) -> String {
-        self.start_command_with_flags_and_extensions(
-            message,
-            model,
-            append_system_prompt,
-            &[],
-            extensions,
-        )
-    }
-
     pub fn start_command_with_flags_and_extensions(
         &self,
         message: Option<&str>,
@@ -1217,23 +1164,6 @@ impl HarnessAdapter {
     }
 
     /// Summarize the composed interactive CLI flags for logging without persona or message prose.
-    #[allow(dead_code)]
-    pub fn start_flags_summary(
-        &self,
-        model: Option<&str>,
-        has_append_system_prompt: bool,
-        has_initial_message: bool,
-        extensions: &[String],
-    ) -> String {
-        self.start_flags_summary_with_custom(
-            model,
-            has_append_system_prompt,
-            has_initial_message,
-            extensions,
-            &[],
-        )
-    }
-
     pub fn start_flags_summary_with_custom(
         &self,
         model: Option<&str>,
@@ -2736,7 +2666,27 @@ pub fn agent_report_cli(
     detail: Option<&str>,
     session_id: Option<&str>,
     event: Option<&str>,
-    blocked_reason: Option<crate::protocol::AgentBlockedReason>,
+    blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
+) -> i32 {
+    agent_report(
+        state,
+        agent,
+        detail,
+        session_id,
+        event,
+        blocked_reason,
+        super::CliDiagnostics::Stderr,
+    )
+}
+
+fn agent_report(
+    state: &str,
+    agent: &str,
+    detail: Option<&str>,
+    session_id: Option<&str>,
+    event: Option<&str>,
+    blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
+    diagnostics: super::CliDiagnostics,
 ) -> i32 {
     log::info!(
         "agent_report:cli: state={state} agent={agent} detail_present={}",
@@ -2752,9 +2702,9 @@ pub fn agent_report_cli(
         "completed" => "completed",
         "idle" => "idle",
         other => {
-            eprintln!(
+            diagnostics.print(format_args!(
                 "error: unknown state '{other}'; expected working, blocked, needs_you, interrupted, failed, exited_unreported, completed, or idle"
-            );
+            ));
             return 1;
         }
     };
@@ -2764,7 +2714,10 @@ pub fn agent_report_cli(
     {
         Some(id) => id,
         None => {
-            eprintln!("error: PLEXI_PANE_ID is not set — run this inside a Plexi terminal pane");
+            log::warn!("agent_report:cli: missing or invalid PLEXI_PANE_ID");
+            diagnostics.print(format_args!(
+                "error: PLEXI_PANE_ID is not set — run this inside a Plexi terminal pane"
+            ));
             return 1;
         }
     };
@@ -2800,7 +2753,7 @@ pub fn agent_report_cli(
     if let Some(reason) = blocked_reason {
         payload["blocked_reason"] = serde_json::json!(reason);
     }
-    let code = super::send_to_socket(payload);
+    let code = super::send_to_socket_with_diagnostics(payload, diagnostics);
     if code == 0 {
         use crate::program_status::State;
         let (state, kind) = match normalized {
@@ -2808,7 +2761,7 @@ pub fn agent_report_cli(
             "blocked" | "needs_you" => (
                 Some(State::Blocked),
                 Some(match blocked_reason {
-                    Some(crate::protocol::AgentBlockedReason::PermissionPrompt) => "permission",
+                    Some(plexi_protocol::AgentBlockedReason::PermissionPrompt) => "permission",
                     _ => "question",
                 }),
             ),
@@ -3351,13 +3304,14 @@ pub fn agent_hook_event_cli(agent: Option<&str>) -> i32 {
         .map(str::to_string)
         .or_else(|| std::env::var("PLEXI_AGENT_NAME").ok())
         .unwrap_or_else(|| "claude-code".to_string());
-    let _ = agent_report_cli(
+    let _ = agent_report(
         report.state,
         &agent,
         report.detail.as_deref(),
         report.session_id.as_deref(),
         Some(&report.event),
         None,
+        super::CliDiagnostics::LogOnly,
     );
     0
 }
@@ -5197,7 +5151,7 @@ mod agent_tests {
         let reply_dir = tempfile::tempdir().unwrap();
         let spawn_reply = reply_dir.path().join("spawn.json");
         payload["response_file"] = serde_json::json!(spawn_reply);
-        let request: crate::protocol::HostRequest = serde_json::from_value(payload).unwrap();
+        let request: plexi_protocol::HostRequest = serde_json::from_value(payload).unwrap();
         h.inject_in_process(request);
         h.hidden_frame();
         let spawned: serde_json::Value =
@@ -5209,14 +5163,14 @@ mod agent_tests {
             .panes
             .get_mut(&pane_id)
             .unwrap()
-            .set_agent(Some(crate::protocol::PaneAgentState {
+            .set_agent(Some(plexi_protocol::PaneAgentState {
                 pane_id,
-                state: crate::protocol::AgentState::Blocked,
+                state: plexi_protocol::AgentState::Blocked,
                 agent: "script".into(),
                 detail: None,
                 session_id: None,
             }));
-        let fleet = h.app.agents_view(crate::protocol::FleetFilter::All);
+        let fleet = h.app.agents_view(plexi_protocol::FleetFilter::All);
         assert!(fleet
             .tasks
             .iter()
@@ -5224,7 +5178,7 @@ mod agent_tests {
             .any(|row| row.pane_id == pane_id && row.role == "worker"));
         let next_reply = reply_dir.path().join("next.json");
         h.app
-            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::AgentNext {
+            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::AgentNext {
                 response_file: next_reply.to_string_lossy().into_owned(),
             });
         let next: serde_json::Value =
@@ -6456,7 +6410,7 @@ mod agent_tests {
 }
 
 /// Read the same host projection painted by the Agents pane.
-pub fn agent_fleet_cli(mode: OutputMode, filter: crate::protocol::FleetFilter) -> i32 {
+pub fn agent_fleet_cli(mode: OutputMode, filter: plexi_protocol::FleetFilter) -> i32 {
     let content = match super::request(
         serde_json::json!({"type":"agent_fleet", "filter":filter}),
         "plexi-agent-fleet",
@@ -6649,7 +6603,7 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
     // Build and stamp the protocol type before sending. Command-specific fields
     // must not leak into other deny_unknown_fields request variants.
     payload["response_file"] = "".into();
-    let mut request: crate::protocol::HostRequest = match serde_json::from_value(payload) {
+    let mut request: plexi_protocol::HostRequest = match serde_json::from_value(payload) {
         Ok(request) => request,
         Err(error) => {
             eprintln!("error: invalid agent tool request: {error}");
@@ -6657,10 +6611,10 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
         }
     };
     match &mut request {
-        crate::protocol::HostRequest::AgentCall {
+        plexi_protocol::HostRequest::AgentCall {
             call_credential, ..
         }
-        | crate::protocol::HostRequest::AgentMessage {
+        | plexi_protocol::HostRequest::AgentMessage {
             call_credential, ..
         } => {
             *call_credential = std::env::var("PLEXI_CALL_CREDENTIAL").ok();
@@ -6670,18 +6624,18 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
             return 1;
         }
     }
-    if let crate::protocol::HostRequest::AgentCall { cwd, .. } = &mut request {
+    if let plexi_protocol::HostRequest::AgentCall { cwd, .. } = &mut request {
         *cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
     }
     let timeout = if matches!(
         request,
-        crate::protocol::HostRequest::AgentCall {
+        plexi_protocol::HostRequest::AgentCall {
             asynchronous: false,
             handoff: false,
             ..
-        } | crate::protocol::HostRequest::AgentMessage { wait: true, .. }
+        } | plexi_protocol::HostRequest::AgentMessage { wait: true, .. }
     ) {
         std::time::Duration::from_secs(86405)
     } else {
