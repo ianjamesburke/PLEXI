@@ -614,3 +614,23 @@ fn the_whole_exit_report_ends_waits_and_is_never_a_relaunch() {
     }
 }
 
+
+/// Dismissing a child's item clears it from view, not from the record.
+#[test]
+fn dismissing_a_failed_childs_item_does_not_revive_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    let _parent = h.add_focused_terminal();
+    let pane = h.add_focused_terminal();
+    let mut outcome = child_result(pane);
+    outcome.status = "failed".into();
+    h.app.record_child_agent_result(None, outcome);
+    assert!(h.app.dismiss_queue_bar(&format!("child-result-{pane}")), "no item to dismiss");
+    assert!(h.app.pane_end_reason(pane).is_some(), "the end was forgotten");
+    let reply = temp_response(tmp.path(), "wait");
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![pane], timeout_secs: 600.0, response_file: reply.clone(),
+    });
+    h.run_frames(1);
+    assert_eq!(read_json_response(&reply)["results"][0]["status"], "failed");
+}
