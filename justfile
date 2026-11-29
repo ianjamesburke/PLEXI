@@ -461,7 +461,7 @@ channel-list:
 
 # Preview what the next changelog would look like without committing anything.
 changelog:
-    git cliff --unreleased --bump --tag-pattern 'v[0-9]+\.[0-9]+\.[0-9]+$'
+    bash scripts/changelog-since-release.sh --bump
 
 # Bump the version on alpha and write the CHANGELOG as one commit pushed to GitHub.
 # Publishes nothing; promote does (scripts/RELEASE_CHANNELS.md). Defaults to patch.
@@ -544,6 +544,7 @@ test-infra-scripts: test-build-inputs
     uv run --no-project python scripts/test_wit_snapshots.py
     uv run --no-project python scripts/test_skill_check.py
     uv run --no-project python scripts/test_release_next_tag.py
+    uv run --no-project python scripts/test_changelog_since_release.py
     uv run --no-project python scripts/test_docs_gate_scope.py
     uv run --no-project --with pyyaml python scripts/test_release_workflow.py
     uv run --no-project python scripts/test_filter_check.py
