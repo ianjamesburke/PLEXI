@@ -2115,7 +2115,9 @@ pub enum PaneCmd {
     },
     /// Wait for current idle, blocked, or exited state; print its lifecycle record.
     /// Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that
-    /// closes or exits before it is idle or blocked.
+    /// closes or exits before it is idle or blocked. Runs from inside a Plexi pane: a process
+    /// outside every pane is refused with exit 1 (poll with `pane list`, `pane state` or
+    /// `pane slot wait` instead).
     Wait {
         /// Target pane id or name. Defaults to the current pane (PLEXI_PANE_ID).
         pane_id: Option<PaneTarget>,
@@ -2126,7 +2128,8 @@ pub enum PaneCmd {
         #[arg(long, default_value_t = 300.0)]
         timeout: f64,
     },
-    /// Follow brokered pane lifecycle records as NDJSON until interrupted.
+    /// Follow brokered pane lifecycle records as NDJSON until interrupted. Runs from inside a
+    /// Plexi pane: a process outside every pane is refused with exit 1.
     Events {
         #[arg(long, required = true)]
         follow: bool,

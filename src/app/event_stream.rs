@@ -109,6 +109,9 @@ impl Drop for Connection {
     }
 }
 
+/// What `pane wait` and `pane events` tell a caller outside every pane.
+const OUTSIDE_LIFECYCLE_REFUSAL: &str = "pane wait and pane events are for callers inside a Plexi pane; this process is outside every pane, and the host does not stream pane lifecycle to outside callers. Run it from a Plexi pane, or poll from here with `plexi pane list`, `plexi pane state <id>` or `plexi pane slot wait <id> <slot>`.";
+
 fn send(socket: &mut IpcStream, value: Value) -> bool {
     if let Err(error) = writeln!(socket, "{value}").and_then(|()| socket.flush()) {
         log::info!("events: writing connection reply failed: {error}");
@@ -158,6 +161,16 @@ pub(super) fn handle_events_subscribe(
             return;
         }
     };
+    // The host's pane lifecycle stream is admitted per workspace, and a caller
+    // outside every pane has none, so the broker could only deny it later.
+    // Refuse here, from the verified caller, in words that name the way out.
+    if !matches!(consumer, Consumer::Events)
+        && matches!(caller, crate::broker::caller::SocketCaller::External(_))
+    {
+        log::info!("pane_lifecycle: refused an outside caller before subscription");
+        error(&mut socket, OUTSIDE_LIFECYCLE_REFUSAL);
+        return;
+    }
     let clone = match socket.try_clone() {
         Ok(clone) => clone,
         Err(err) => {
@@ -597,5 +610,39 @@ mod tests {
             .unwrap();
         assert_eq!(matched.event_id, outcome.event_id);
         assert!(wait_match(&[], Err("pane is closed".into()), "idle").is_err());
+    }
+
+    /// Stint 1840: a caller outside every pane is refused before any
+    /// subscription is enqueued, for both lifecycle verbs, with one message
+    /// the CLI prints with exit 1.
+    #[test]
+    fn an_outside_caller_is_refused_pane_lifecycle_before_subscription() {
+        use std::io::BufRead as _;
+        for frame in [
+            json!({"type": "pane_lifecycle_wait", "pane_id": 7, "until": "idle", "timeout": 3}),
+            json!({"type": "pane_lifecycle_follow", "pane_id": 7}),
+            json!({"type": "pane_lifecycle_follow", "pane_id": null}),
+        ] {
+            let ctx = egui::Context::default();
+            let wake = Arc::new(crate::app::ui_mailbox::EguiWake::new(ctx));
+            let (subscribe, subscribe_rx) =
+                UiMailbox::<HostSubscribeRequest>::channel(wake.clone(), "event_subscribe");
+            let (host, _host_rx) =
+                UiMailbox::<crate::app::socket_caller::PaneIpcMessage>::channel(wake, "pane_ipc");
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let lines = BufReader::new(server.try_clone().unwrap()).lines();
+            let caller = crate::broker::caller::SocketCaller::External(
+                crate::broker::caller::PeerWitness::capture(std::process::id()),
+            );
+            handle_events_subscribe(server, lines, frame.clone(), &subscribe, &host, caller);
+            assert!(
+                subscribe_rx.try_recv().is_err(),
+                "{frame}: a subscription was enqueued"
+            );
+            let reply = BufReader::new(client).lines().next().unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["type"], "error", "{frame}");
+            assert_eq!(reply["message"], OUTSIDE_LIFECYCLE_REFUSAL, "{frame}");
+        }
     }
 }

@@ -136,56 +136,55 @@ impl PlexiApp {
                 req.workspace_root_override = Some(admitted.authority.scope().workspace_root);
             }
         }
-        // A lifecycle subscription names one pane. The stream is the host's own
-        // and lives in that pane's context, so a caller with no context of its
-        // own (outside every pane) is bound to the target's: declaration is
-        // found, and the broker still decides who may watch. A parent master
-        // watching its spawned child across a sub-context boundary is bound the
-        // same way and granted a session allow for that child so Tier 1
-        // escalation (`Worker -> Master`) does not prompt.
+        // When a parent master pane subscribes to its spawned child worker's
+        // `plexi.pane::lifecycle` stream across a sub-context boundary, bind the
+        // subscription to that child's context and grant a session allow for
+        // that child so Tier 1 escalation (`Worker -> Master`) does not prompt.
         if req.publisher_plugin_id == crate::host::pane_lifecycle::PUBLISHER {
-            let target_pane_id = req
-                .resource_id
-                .as_deref()
-                .and_then(|s| s.parse::<u64>().ok());
-            let target_ctx_id = target_pane_id.and_then(|target| {
-                self.windows
+            if let (Some(caller_id), Some(target_pane_id)) = (
+                req.from_pane_id,
+                req.resource_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                let target_parent = self
+                    .windows
                     .iter()
-                    .find_map(|win| win.panes.contains_key(&target).then_some(win.context_id))
-                    .or_else(|| self.host.pane_lifecycle(target).map(|s| s.context_id))
-            });
-            if let (Some(target_pane_id), Some(t_ctx_id)) = (target_pane_id, target_ctx_id) {
-                if req.context_id_override.is_none() {
-                    log::info!(
-                        "pane_lifecycle: subscription from a caller without a context bound to pane {target_pane_id} context={t_ctx_id}"
-                    );
-                    req.context_id_override = Some(t_ctx_id);
-                }
-                if let Some(caller_id) = req.from_pane_id {
-                    let target_parent = self
+                    .find_map(|window| window.panes.get(&target_pane_id))
+                    .and_then(|pane| pane.as_terminal())
+                    .and_then(|term| term.parent_owner.as_ref());
+                let requester = match &req.subscriber_authority {
+                    crate::host::event_subscriptions::SubscriberAuthority::Pane(scope) => {
+                        scope.current().ok().map(|live| live.principal())
+                    }
+                    _ => None,
+                };
+                if let Some(parent) = requester
+                    .as_ref()
+                    .filter(|p| p.number() == caller_id && Some(*p) == target_parent)
+                {
+                    let target_ctx_id = self
                         .windows
                         .iter()
-                        .find_map(|window| window.panes.get(&target_pane_id))
-                        .and_then(|pane| pane.as_terminal())
-                        .and_then(|term| term.parent_owner.as_ref());
-                    let requester = match &req.subscriber_authority {
-                        crate::host::event_subscriptions::SubscriberAuthority::Pane(scope) => {
-                            scope.current().ok().map(|live| live.principal())
-                        }
-                        _ => None,
-                    };
-                    if let Some(parent) = requester
-                        .as_ref()
-                        .filter(|p| p.number() == caller_id && Some(*p) == target_parent)
-                    {
+                        .find_map(|win| {
+                            win.panes
+                                .contains_key(&target_pane_id)
+                                .then_some(win.context_id)
+                        })
+                        .or_else(|| {
+                            self.host
+                                .pane_lifecycle(target_pane_id)
+                                .map(|s| s.context_id)
+                        });
+                    if let Some(t_ctx_id) = target_ctx_id {
                         req.context_id_override = Some(t_ctx_id);
-                        if let Some(ref ws) = req.workspace_root_override {
-                            self.host_subscriptions.allow_parent_child_lifecycle(
-                                parent,
-                                target_pane_id,
-                                ws,
-                            );
-                        }
+                    }
+                    if let Some(ref ws) = req.workspace_root_override {
+                        self.host_subscriptions.allow_parent_child_lifecycle(
+                            parent,
+                            target_pane_id,
+                            ws,
+                        );
                     }
                 }
             }
@@ -7410,41 +7409,62 @@ mod subscription_tests {
         ));
     }
 
-    /// Stint 1840: a wait from outside every pane names a live pane that has
-    /// had no lifecycle event beyond its spawn. The stream is the host's own,
-    /// declared in the pane's context, so the request reaches the broker
-    /// instead of being refused as an undeclared stream.
-    #[test]
-    fn an_outside_wait_on_a_live_pane_is_not_refused_as_undeclared() {
-        let mut h = HostHarness::new();
-        let pane = h.add_focused_terminal();
-        let context = h.app.windows[0].context_id;
-        h.app.observe_pane_spawns();
+    /// The timeline is process-global and shared by parallel tests, so the
+    /// other context is one no test declares a stream in.
+    const UNUSED_CONTEXT: u64 = u64::MAX - 1840;
+
+    fn pane_watch(
+        app: &mut PlexiApp,
+        authority: &std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>,
+        watcher: u64,
+        target: u64,
+        context: Option<u64>,
+    ) -> mpsc::Receiver<HostSubscribeReply> {
         let (reply, rx) = mpsc::sync_channel(1);
-        h.app.admit_subscribe_request(HostSubscribeRequest {
+        app.admit_subscribe_request(HostSubscribeRequest {
             publisher_plugin_id: PUBLISHER.into(),
             event_names: vec![STREAM.into()],
             payload_mode: PayloadMode::Full,
             trigger_mode: TriggerMode::Conversation,
-            resource_id: Some(pane.to_string()),
-            from_pane_id: None,
-            subscriber_override: Some("cli-connection:1840".into()),
-            principal: Principal::External,
-            workspace_root_override: None,
-            subscriber_authority: SubscriberAuthority::External,
-            context_id_override: None,
-            socket_caller: Some(crate::broker::caller::SocketCaller::External(
-                crate::broker::caller::PeerWitness::capture(std::process::id()),
-            )),
+            resource_id: Some(target.to_string()),
+            from_pane_id: Some(watcher),
+            subscriber_override: Some(format!("watch-{target}")),
+            principal: Principal::Pane(authority.principal()),
+            workspace_root_override: Some(authority.scope().workspace_root),
+            subscriber_authority: SubscriberAuthority::Pane(AdmittedScope::of(authority)),
+            context_id_override: context,
+            socket_caller: None,
             cancelled: None,
             reply,
         });
-        if let Ok(HostSubscribeReply::Err { message }) = rx.try_recv() {
-            assert!(
-                !message.contains("has not declared"),
-                "pane {pane} in context {context}: {message}"
-            );
-        }
+        rx
+    }
+
+    /// Stint 1840: an in-pane wait on a pane of its own context reaches the
+    /// broker (consent pending, no grant assumed); a pane with no grant on a
+    /// pane of another context is refused outright.
+    #[test]
+    fn an_in_pane_wait_reaches_the_broker_and_another_contexts_pane_is_refused() {
+        let mut h = HostHarness::new();
+        let watcher = h.add_focused_terminal();
+        let sibling = h.add_focused_terminal();
+        h.app.observe_pane_spawns();
+        let authority = h.app.pane_authority(watcher).unwrap();
+        let context = h.app.windows[0].context_id;
+
+        let own = pane_watch(&mut h.app, &authority, watcher, sibling, Some(context));
+        assert!(
+            matches!(own.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "an own-context wait is neither refused nor answered before consent"
+        );
+        assert_eq!(h.app.pending_event_consents.len(), 1);
+
+        let foreign = pane_watch(&mut h.app, &authority, watcher, sibling, Some(UNUSED_CONTEXT));
+        assert!(
+            matches!(foreign.try_recv(), Ok(HostSubscribeReply::Err { .. })),
+            "a pane with no grant on another context's pane is refused"
+        );
+        assert_eq!(h.app.pending_event_consents.len(), 1, "no consent was raised for it");
     }
 }
 

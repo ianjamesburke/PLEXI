@@ -767,3 +767,23 @@ mod pane_consumer_output_tests {
         assert!(mcp_config_output(true, None, Some("tok".into())).is_err());
     }
 }
+
+#[cfg(test)]
+mod outside_refusal_tests {
+    use super::consume_lifecycle;
+
+    /// Stint 1840: the host's one refusal frame for an outside caller prints
+    /// its message and exits 1, for wait and follow alike.
+    #[test]
+    fn the_refusal_frame_prints_its_message_and_exits_1() {
+        let frame = "{\"type\":\"error\",\"message\":\"pane wait and pane events are for callers inside a Plexi pane\"}\n";
+        for wait in [true, false] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = consume_lifecycle(frame.as_bytes(), &mut out, &mut err, wait);
+            assert_eq!(code, 1);
+            assert!(out.is_empty());
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.contains("inside a Plexi pane"), "{err}");
+        }
+    }
+}

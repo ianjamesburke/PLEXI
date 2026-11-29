@@ -763,6 +763,23 @@ fn permission_inventory_and_needs_you_lists_are_scoped_to_the_caller() {
     assert_eq!(inventory["permissions"], serde_json::json!([]), "{inventory}");
 }
 
+/// Stint 1840: `pane list` and `pane state`, which a refused outside `pane wait`
+/// is pointed to, answer a caller outside every pane. `slot_wait` parks until its
+/// timeout, so its outside admission is the Operator row in SOCKET_OPERATIONS.
+#[test]
+fn the_outside_alternatives_to_pane_wait_answer_an_outside_caller() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    for request in [
+        serde_json::json!({"type": "list_panes"}),
+        serde_json::json!({"type": "get_pane_state", "pane_id": pane}),
+    ] {
+        let reply = send(&mut h, request.clone(), Some(outside()));
+        assert_ne!(reply["error_code"], "permission_denied", "{request}: {reply}");
+        assert_ne!(reply["error_code"], "unidentified_caller", "{request}: {reply}");
+    }
+}
+
 // ── SOCKET_OPERATIONS: one row per socket operation ──────────────────────
 
 use crate::app::socket_policy::{
