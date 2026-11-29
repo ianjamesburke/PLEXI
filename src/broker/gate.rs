@@ -2325,7 +2325,7 @@ impl PermissionMonitor {
                 }),
             ) {
                 log::warn!(
-                    "permission_monitor: the audit log ends at the allow row for {grant_id}, which is not stored: the not_saved row was not written: {unvoided}"
+                    "permission_monitor: the not_saved correction for {grant_id}, which is not stored, could not be confirmed: {unvoided}"
                 );
             }
             return Err(error);
