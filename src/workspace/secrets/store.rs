@@ -646,6 +646,45 @@ pub fn take_test_value_reads() -> usize {
     TEST_VALUE_READS.with(|count| count.replace(0))
 }
 
+/// How [`InMemoryKeychain`] answers account listing on this thread. The
+/// default has no index, so listing and scan agree.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum TestListing {
+    #[default]
+    Exact,
+    /// The profile index is missing: the accounts exist but are not listed.
+    StaleIndex,
+    /// The backend scan fails.
+    ScanFails,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LISTING: std::cell::Cell<TestListing> =
+        const { std::cell::Cell::new(TestListing::Exact) };
+}
+
+#[cfg(test)]
+pub fn test_listing() -> TestListing {
+    TEST_LISTING.get()
+}
+
+#[cfg(test)]
+pub struct TestListingGuard(TestListing);
+
+#[cfg(test)]
+impl Drop for TestListingGuard {
+    fn drop(&mut self) {
+        TEST_LISTING.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_listing(listing: TestListing) -> TestListingGuard {
+    TestListingGuard(TEST_LISTING.replace(listing))
+}
+
 /// Every [`InMemoryKeychain`] call on this thread since the last take, so a
 /// test can prove a path never opened the store at all.
 #[cfg(test)]
@@ -778,6 +817,9 @@ impl NonDestructiveStore for InMemoryKeychain {
 
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         note_test_store_call();
+        if test_listing() == TestListing::StaleIndex {
+            return Vec::new();
+        }
         let g = match self.store.lock() {
             Ok(g) => g,
             Err(_) => return Vec::new(),
@@ -790,6 +832,9 @@ impl NonDestructiveStore for InMemoryKeychain {
 
     fn scan_accounts(&self) -> Result<Vec<String>, SecretError> {
         note_test_store_call();
+        if test_listing() == TestListing::ScanFails {
+            return Err(SecretError::Backend("scan refused by test store".into()));
+        }
         let g = self
             .store
             .lock()

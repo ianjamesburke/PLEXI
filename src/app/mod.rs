@@ -95,8 +95,8 @@ pub(crate) fn is_finished_script_session(session: &crate::workspace::SavedAgentS
 }
 
 /// Check 4 of [`PlexiApp::scope_may_access`]: a folder secret bound below
-/// `pane_root` and above `target_path` isolates that subtree. Enumerates the
-/// folder store, so it never runs on the event loop for a socket request.
+/// `pane_root` and above `target_path` isolates that subtree. Reads the
+/// indexed bindings. Secret inventory scans the store on its worker instead.
 pub(crate) fn nested_folder_secret_shadows(
     pane_root: &std::path::Path,
     target_path: &std::path::Path,
@@ -112,12 +112,10 @@ pub(crate) fn nested_folder_secret_shadows(
             return true;
         }
     };
-    crate::workspace::secrets::list_folder_secrets(crate::workspace::secrets::folder_store(&host))
-        .iter()
-        .any(|meta| {
-            let folder = crate::platform::path::canonical_or_self(&meta.folder);
-            folder != pane_root && folder.starts_with(pane_root) && target.starts_with(&folder)
-        })
+    let bindings = crate::workspace::secrets::list_folder_secrets(
+        crate::workspace::secrets::folder_store(&host),
+    );
+    crate::workspace::secrets::binding_isolates(&bindings, pane_root, &target)
 }
 
 /// Build a shell command string from an args list for passing to `zsh -c <cmd>`.
@@ -2630,8 +2628,7 @@ impl PlexiApp {
     }
 
     /// [`Self::scope_may_access`] without the folder-secret check, which
-    /// enumerates the store. A caller on the event loop runs this, then
-    /// [`nested_folder_secret_shadows`] on a worker.
+    /// enumerates the store. Secret inventory settles that check on a worker.
     pub(crate) fn scope_may_access_by_config(
         &self,
         pane_root: &std::path::Path,

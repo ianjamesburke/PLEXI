@@ -803,9 +803,11 @@ mod worker_test {
             .then_some(feature)
             .into_iter()
             .collect();
+        let listing = crate::workspace::secrets::test_listing();
         let worker = std::thread::Builder::new()
             .name(tool.into())
             .spawn(move || {
+                let _listing = crate::workspace::secrets::set_test_listing(listing);
                 let _profile = crate::config::set_test_profile_dir(profile);
                 let _experiments = crate::release::set_test_experiments(&features);
                 TIMING.replace(timing);
@@ -1098,6 +1100,74 @@ mod list_tests {
         assert!(allowed["entries"].is_array(), "{allowed}");
         assert_eq!(secrets::take_test_store_calls(), 0);
         assert!(super::worker_test::join().0 > 0, "the worker must scan");
+    }
+
+    /// A nested folder binding isolates its subtree from the parent pane. The
+    /// profile index can be missing or stale, so the store itself decides.
+    #[test]
+    fn nested_folder_isolation_survives_a_stale_secret_index() {
+        use secrets::TestListing::{Exact, ScanFails, StaleIndex};
+
+        let _on =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
+        let mut h = HostHarness::new();
+        let root = h.workspace_root().canonicalize().unwrap();
+        let cfg = secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (hidden, parent) = (format!("HIDDEN_{suffix}"), format!("PARENT_{suffix}"));
+        let account = secrets::keychain_workspace_name(&cfg.id, &parent);
+        let host = crate::broker::custody::TEST_HOST;
+        secrets::set_folder_secret(secrets::folder_store(host), &hidden, &nested, "fixture").unwrap();
+        secrets::system_store(host).set(&account, "fixture").unwrap();
+        let pane = h.add_focused_terminal();
+        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
+        let frame = serde_json::json!({"type":"secret_list","cwd":nested,"global":false});
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        for listing in [Exact, StaleIndex] {
+            let _listing = secrets::set_test_listing(listing);
+            send(&mut h, frame.clone(), Some(peer.clone()));
+            monitor
+                .approve_pending(&pending_secret_list(&monitor).pending_request_id, ApprovalChoice::Once)
+                .unwrap();
+            let allowed = send(&mut h, frame.clone(), Some(peer.clone()));
+            assert!(allowed["entries"].is_array(), "{allowed}");
+            let body = allowed.to_string();
+            assert!(!body.contains(&hidden) && !body.contains(&parent), "{body}");
+            assert_eq!(allowed["skipped"][0]["reason"], "outside_pane_context");
+        }
+        let _listing = secrets::set_test_listing(ScanFails);
+        let refused = send(&mut h, frame, Some(peer));
+        assert_eq!(refused["error_code"], "permission_denied", "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("scan"), "{refused}");
+        assert!(monitor.host_records().pending().is_empty());
+        secrets::remove_folder_secret(secrets::folder_store(host), &hidden, &nested).unwrap();
+        secrets::system_store(host).delete(&account).unwrap();
+    }
+
+    /// The binding can appear between the click's scope and the scan.
+    #[test]
+    fn a_folder_bound_after_scope_selection_withholds_the_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let scope =
+            secrets::manager::InventoryScope::resolve(&nested, false, Some(&root), Vec::new())
+                .unwrap();
+        let store = secrets::folder_store(crate::broker::custody::TEST_HOST);
+        let name = format!("LATE_{}", uuid::Uuid::new_v4().simple());
+        secrets::set_folder_secret(store, &name, &nested, "fixture").unwrap();
+        let outcome = secrets::manager::inventory_for_caller(
+            scope,
+            &crate::broker::principal::Principal::External,
+        );
+        secrets::remove_folder_secret(store, &name, &nested).unwrap();
+        let error = outcome.err().expect("a newly isolated folder was listed");
+        assert!(error.contains("folder"), "{error}");
     }
 
     #[test]

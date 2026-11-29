@@ -59,12 +59,17 @@ pub(crate) use store::parse_keychain_path;
 pub(crate) use store::SecretError;
 
 #[cfg(test)]
-pub use store::{take_test_store_calls, take_test_value_reads, DeleteOnlyStore, InMemoryKeychain};
+pub use store::{
+    set_test_listing, take_test_store_calls, take_test_value_reads, test_listing, DeleteOnlyStore,
+    InMemoryKeychain, TestListing,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use reconcile::reconcile_index_with_keychain;
 
-pub(crate) use folder::{account_name as folder_account_name, folders_for_cwd};
+pub(crate) use folder::{
+    account_name as folder_account_name, binding_isolates, folders_for_cwd, scan_folder_secrets,
+};
 pub use folder::{
     canonical_folder, env_for_cwd, list_folder_secrets, read_folder_secret, ReadResult, SecretActor,
     SECRET_READ_TOOL,

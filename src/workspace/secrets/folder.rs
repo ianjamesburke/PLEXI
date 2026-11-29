@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::store::{DeleteOutcome, SecretStore};
+use super::store::{DeleteOutcome, NonDestructiveStore, SecretStore};
 use crate::broker::gate::{AdmitRequest, PermissionMonitor, UseDecision};
 use crate::broker::{ActorScope, ActorType, TargetType};
 
@@ -164,6 +164,31 @@ pub fn list_folder_secrets(store: &dyn SecretStore) -> Vec<FolderSecretMeta> {
             .then_with(|| left.name.cmp(&right.name))
     });
     metas
+}
+
+/// Folder bindings read from the store itself. The profile index can be
+/// missing or stale, so it cannot decide isolation.
+pub(crate) fn scan_folder_secrets(
+    store: &dyn NonDestructiveStore,
+) -> Result<Vec<FolderSecretMeta>, String> {
+    let accounts = store.scan_accounts().map_err(|error| {
+        log::warn!("folder_secrets: account scan failed: {error}");
+        format!("Could not scan the secret store: {error}")
+    })?;
+    Ok(accounts.iter().filter_map(|account| parse_account(account)).collect())
+}
+
+/// A folder bound below `pane_root` isolates itself and its subtree from panes
+/// rooted above it.
+pub(crate) fn binding_isolates(
+    bindings: &[FolderSecretMeta],
+    pane_root: &Path,
+    target: &Path,
+) -> bool {
+    bindings.iter().any(|meta| {
+        let folder = crate::platform::path::canonical_or_self(&meta.folder);
+        folder != pane_root && folder.starts_with(pane_root) && target.starts_with(&folder)
+    })
 }
 
 pub(crate) fn folders_for_cwd(
@@ -426,7 +451,7 @@ pub(crate) fn account_name(folder: &Path, name: &str) -> String {
     format!("{ACCOUNT_PREFIX}{}:{name}", hex_encode(&path_bytes(folder)))
 }
 
-pub(super) fn parse_account(account: &str) -> Option<FolderSecretMeta> {
+fn parse_account(account: &str) -> Option<FolderSecretMeta> {
     let rest = account.strip_prefix(ACCOUNT_PREFIX)?;
     let (hex, name) = rest.rsplit_once(':')?;
     if !valid_env_name(name) {

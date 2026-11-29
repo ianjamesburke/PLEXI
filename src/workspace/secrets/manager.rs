@@ -343,12 +343,19 @@ fn inventory_for_scope(
     {
         let mut hidden = 0;
         let bindings = if requester.is_some() {
-            super::folder_store(&host)
-                .scan_accounts()
-                .map_err(|error| error.to_string())?
-                .iter()
-                .filter_map(|account| super::folder::parse_account(account))
-                .collect()
+            let bindings = super::scan_folder_secrets(super::folder_store(&host))?;
+            // Scope was selected before consent. A folder bound since then
+            // isolates `cwd`, and the approved listing no longer covers it.
+            if pane_root
+                .as_deref()
+                .is_some_and(|root| super::binding_isolates(&bindings, root, &cwd))
+            {
+                return Err(format!(
+                    "A folder secret now isolates {} from this pane's context. Rerun the command.",
+                    cwd.display()
+                ));
+            }
+            bindings
         } else {
             super::list_folder_secrets(super::folder_store(&host))
         };

@@ -4,6 +4,7 @@ use super::*;
 use crate::broker::principal::RecordOwner;
 use crate::broker::{ActorScope, TargetType};
 use crate::workspace::secrets::manager::{self, InventoryScope, SkippedSecrets};
+use crate::workspace::secrets;
 use serde_json::{json, Value};
 
 #[derive(Debug)]
@@ -164,9 +165,11 @@ impl PlexiApp {
         let response_file = response_file.to_owned();
         spawn_secret_worker("secret-list", move || {
             let mut inventory = inventory;
-            inventory.settle_folder_check();
             // The approval names this scope, and the scan reuses it.
-            let scope = match inventory.resolve_scope() {
+            let scope = match inventory
+                .settle_folder_check()
+                .and_then(|()| inventory.resolve_scope())
+            {
                 Ok(scope) => scope,
                 Err(error) => return inventory_reply(&response_file, Err(error)),
             };
@@ -336,16 +339,22 @@ impl Inventory {
         self.root.clone_from(&self.cwd);
     }
 
-    fn settle_folder_check(&mut self) {
-        if let Some(context) = self.folder_check.take() {
-            if crate::app::nested_folder_secret_shadows(&context.root, &self.cwd) {
-                log::info!(
-                    "secret_list: {} is isolated by a nested folder secret",
-                    self.cwd.display()
-                );
-                self.leave_pane_context(context);
-            }
+    fn settle_folder_check(&mut self) -> Result<(), String> {
+        let Some(context) = self.folder_check.take() else {
+            return Ok(());
+        };
+        if self.cwd == context.root {
+            return Ok(());
         }
+        let bindings = secrets::scan_folder_secrets(secrets::folder_store(&host_process()?))?;
+        if secrets::binding_isolates(&bindings, &context.root, &self.cwd) {
+            log::info!(
+                "secret_list: {} is isolated by a nested folder secret",
+                self.cwd.display()
+            );
+            self.leave_pane_context(context);
+        }
+        Ok(())
     }
 
     fn admit_request<'a>(
