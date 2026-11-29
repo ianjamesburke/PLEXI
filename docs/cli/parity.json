@@ -188,6 +188,9 @@
     "cli": "view open assistant",
     "note": "Any installed app id; the palette carries the invoking workspace scope."
   },
+  "RunPluginCommand": {
+    "ui-only": "Targets the open view pane the palette was invoked from; no CLI verb addresses a plugin command by pane yet."
+  },
   "RunUserCommand": {
     "cli": "run name",
     "note": ""

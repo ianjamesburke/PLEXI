@@ -1040,6 +1040,12 @@ mod tests {
         let dynamic = [
             Action::LaunchApp("sample".into(), RegistrySource::Global),
             Action::RunUserCommand("sample".into(), Some(UserCommandScope::Global)),
+            Action::RunPluginCommand(PluginCommandTarget {
+                command: "sample".into(),
+                handler: "sample".into(),
+                plugin: "sample".into(),
+                pane_id: 1,
+            }),
         ];
         assert!(dynamic
             .iter()
