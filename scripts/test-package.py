@@ -28,6 +28,14 @@ def profile_home_for(channel, temp_home, account_home):
     return account_home
 
 
+def person_terminal(panes):
+    humans = [p['id'] for p in panes if p.get('type') == 'terminal' and p.get('spawned_by') == 'human']
+    if len(humans) != 1:
+        listing = ', '.join(f"{p.get('id')}:{p.get('type')}:{p.get('spawned_by')}" for p in panes)
+        raise AssertionError(f'expected exactly one human terminal in pane list, got [{listing}]')
+    return humans[0]
+
+
 def verify_macos_minimum(binary, target):
     output = subprocess.check_output(['vtool', '-show-build', str(binary)], text=True)
     versions = re.findall(r'^\s*minos\s+(\d+(?:\.\d+)+)\s*$', output, re.M)
@@ -90,7 +98,8 @@ def main(args):
                 raise SystemExit(f'{binary} must be built for {channel} to honor the temporary HOME')
         installer = package / ('plexi-installer.exe' if os.name == 'nt' else 'plexi-installer')
         auto_started = False
-        accepted = channel == 'alpha' or (channel == 'beta' and '-alpha.' not in tag) or (channel == 'stable' and '-' not in tag)
+        # Mirrors release::accepts: one channel, one lane.
+        accepted = (channel == 'alpha' and '-alpha.' in tag) or (channel == 'beta' and '-beta.' in tag) or (channel == 'stable' and '-' not in tag)
         if accepted:
             # Serve the actual release archive, then execute the public bootstrap.
             # Close the server before GUI launch to prove resources are local.
@@ -169,14 +178,14 @@ def main(args):
                 env['PLEXI_SOCKET'] = status['socket']
                 if manifest['channel'] != 'stable': env['PLEXI_CHANNEL'] = manifest['channel']
                 panes = json.loads(run([executable, 'pane', 'list']))
-                terminal = panes[0]['id']
+                terminal = person_terminal(panes)
                 run([executable, 'pane', 'name', str(terminal), 'Distribution terminal'])
                 run([executable, 'pane', 'send', str(terminal), 'echo PLEXI_DISTRIBUTION_OK', '--submit'])
                 deadline = time.monotonic() + 15
                 while True:
                     capture = run([executable, 'pane', 'capture', str(terminal), '--plain'])
                     if re.search(r'^\s*PLEXI_DISTRIBUTION_OK\s*$', capture, re.M): break
-                    if time.monotonic() > deadline: raise AssertionError('terminal never produced the expected output')
+                    if time.monotonic() > deadline: raise AssertionError('terminal never produced the expected output; pane shows:\n' + capture[-2000:])
                     time.sleep(.2)
                 if os.name != 'nt' and not channel.startswith('pr-'):
                     run([executable, 'pane', 'send', str(terminal), name + ' hos'])
@@ -185,7 +194,7 @@ def main(args):
                     while True:
                         capture = run([executable, 'pane', 'capture', str(terminal), '--plain'])
                         if name + ' host' in capture: break
-                        if time.monotonic() > deadline: raise AssertionError('Tab did not complete the host subcommand')
+                        if time.monotonic() > deadline: raise AssertionError('Tab did not complete the host subcommand; pane shows:\n' + capture[-2000:])
                         time.sleep(.2)
                     run([executable, 'pane', 'key', str(terminal), 'ctrl+u'])
                 run([executable, 'view', 'open', 'calc'])

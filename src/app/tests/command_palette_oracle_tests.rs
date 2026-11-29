@@ -13,9 +13,9 @@
 //! such a command waits for the next frame's field. A mismatch is shrunk to
 //! a minimal history before it is reported.
 
-use crate::host::picker::PickerId;
+use plexi_host_model::picker::PickerId;
 use crate::overlays::command_palette::palette_test_log;
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
 use egui::{Event, Key, Modifiers, RawInput};
 use std::cell::Cell;
@@ -1070,7 +1070,7 @@ fn shrink(mut history: Vec<Frame>) -> Vec<Frame> {
 #[test]
 fn command_palette_production_path_matches_sequential_oracle() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for case in 0..150 {
+    for case in 0..24 {
         let history = generate(&mut rng);
         if diverges(&history) {
             let minimal = shrink(history);

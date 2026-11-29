@@ -11,7 +11,7 @@ use crate::app::view_trait::View;
 use crate::app::PlexiApp;
 use crate::host::command::ShareRatio;
 use crate::host::pane::{Pane, TerminalPane};
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use egui_tiles::{Tile, TileId, Tree};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1685,11 +1685,11 @@ impl PlexiApp {
 
     /// Relaunch a CPython-in-WASM pane while preserving its pane envelope.
     pub(crate) fn reload_view_pane(&mut self, pane_id: PaneId, reason: &str) -> bool {
-        let active = self.active_window;
-        let Some(view_pane) = self.windows[active]
-            .panes
-            .get_mut(&pane_id)
-            .and_then(|pane| pane.as_view_mut())
+        let Some(view_pane) = self
+            .windows
+            .iter_mut()
+            .find_map(|window| window.panes.get_mut(&pane_id))
+            .and_then(Pane::as_view_mut)
         else {
             return false;
         };
@@ -1732,7 +1732,7 @@ impl PlexiApp {
         // Nor does the new guest inherit the old one's directed pipes.
         self.retire_directed_pipes_for(
             &[(retired, plugin_id)],
-            crate::protocol::PipeCloseReason::PeerReloaded,
+            plexi_protocol::PipeCloseReason::PeerReloaded,
         );
         true
     }
@@ -1943,7 +1943,7 @@ impl PlexiApp {
         context: &PaneContextEnv,
         cwd: PathBuf,
         commands: &[Option<String>],
-        layout: crate::protocol::SubContextLayout,
+        layout: plexi_protocol::SubContextLayout,
         source: &crate::broker::pane_authority::GrantSource,
     ) -> Option<ContextPaneSet> {
         if commands.is_empty() {
@@ -2533,7 +2533,7 @@ impl PlexiApp {
         run_token: Option<&str>,
         conjoined: bool,
         origin_context_id: Option<u64>,
-    ) -> Result<(crate::spatial::tiling::PaneId, u64), String> {
+    ) -> Result<(plexi_host_model::model::PaneId, u64), String> {
         self.spawn_agent_worker_attributed(
             WorkerAttribution {
                 spawned_by: None,
@@ -2846,9 +2846,9 @@ impl PlexiApp {
         }
         pane.name = Some(role.to_string());
         pane.name_locked = true;
-        pane.agent = Some(crate::protocol::PaneAgentState {
+        pane.agent = Some(plexi_protocol::PaneAgentState {
             pane_id: new_id,
-            state: crate::protocol::AgentState::Working,
+            state: plexi_protocol::AgentState::Working,
             agent: role.to_string(),
             detail: (!task.is_empty()).then(|| task.to_string()),
             session_id: None,
@@ -3351,9 +3351,9 @@ impl PlexiApp {
         )
     }
 
-    /// The id a launch of `id` in context `context_id` dispatches on: the
-    /// owning plugin of an installed plugin or contributed view, else `id`
-    /// itself (a built-in). Callers that gate on the handler decide on this.
+    /// The id a launch of `id` in context `context_id` dispatches on. A
+    /// contributed view resolves to its owner, including an unavailable
+    /// bundled owner. Built-in and unknown ids resolve to themselves.
     pub(crate) fn resolve_launch_id(
         &mut self,
         context_id: u64,
@@ -3384,21 +3384,25 @@ impl PlexiApp {
             return Ok(id.to_string());
         }
         let registry = self.launch_registry(context_id, registry_root);
-        let contributes = |plugin: &&crate::app::registry::InstalledPlugin| {
-            plugin.contributes.views.iter().any(|view| view.id == id)
+        let installed = if let Some(owner) = crate::cli::install_host::bundled_view_owner(id) {
+            let Some(plugin) = registry.get(owner) else {
+                // Keep routing to the owner so the launcher can rescan and
+                // surface the bundled plugin's missing or skipped error.
+                log::info!(
+                    "view_open: reserved view_id={} plugin_id={owner} unavailable in context_id={context_id}",
+                    crate::host::guest_text::shown(id)
+                );
+                return Ok(owner.to_string());
+            };
+            Some(plugin)
+        } else {
+            registry.get(id).or_else(|| {
+                registry
+                    .list()
+                    .into_iter()
+                    .find(|plugin| plugin.contributes.views.iter().any(|view| view.id == id))
+            })
         };
-        // A bundled plugin's contributed view names are reserved like its id:
-        // an exact personal plugin id cannot take one (stint 1733). The
-        // registry indexes a bundled id only from its verified profile root.
-        let plugins = registry.list();
-        let bundled_view = plugins
-            .iter()
-            .copied()
-            .filter(contributes)
-            .find(|plugin| crate::cli::install_host::is_bundled_plugin_id(&plugin.manifest.id));
-        let installed = bundled_view
-            .or_else(|| registry.get(id))
-            .or_else(|| plugins.iter().copied().find(contributes));
         match installed {
             Some(plugin) => {
                 let view = plugin.contributes.resolve_view(&plugin.manifest.id, id)?;

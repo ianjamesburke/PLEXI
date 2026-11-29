@@ -1,5 +1,5 @@
 //! Close every selected pane (stint 1458). The batch lives in
-//! [`crate::host::model::PaneCloseBatch`]; this file drives it: each pane goes
+//! [`plexi_host_model::model::PaneCloseBatch`]; this file drives it: each pane goes
 //! through the steps a single Cmd+W runs on the focused pane, in selection
 //! order: the view's close veto and unsaved-changes dialog, `confirm_close`,
 //! the context-close dialog for a portal, then overlay restore or
@@ -16,10 +16,10 @@
 use std::collections::HashSet;
 
 use crate::app::PlexiApp;
-use crate::host::model::{
+use plexi_host_model::model::{
     CloseBatchWait, PaneCloseBatch, PaneSelection, PaneTargetSource, PaneTargets,
 };
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 
 /// What a paused batch learned from its pane's dialog this pass.
 enum WaitOutcome {
@@ -33,7 +33,7 @@ enum WaitOutcome {
 
 impl PlexiApp {
     /// The panes `action` applies to in the active window: the selection, else
-    /// the focused pane. See [`crate::host::model::HostModel::resolve_pane_targets`].
+    /// the focused pane. See [`plexi_host_model::model::HostModel::resolve_pane_targets`].
     pub(crate) fn resolve_pane_targets(&mut self, action: &str) -> Option<PaneTargets> {
         self.reconcile_pane_selections();
         let window = &self.windows[self.active_window];
@@ -135,8 +135,7 @@ impl PlexiApp {
                     // The "Close pane?" dialog acts on whatever is focused, so
                     // it must not outlive the batch that asked for this pane.
                     if matches!(wait, CloseBatchWait::ConfirmClose { .. }) {
-                        self.pending_close = false;
-                        self.close_confirm_target = None;
+                        self.pane_close_dialog = None;
                     }
                     let batch = self.host.take_pane_close_batch();
                     log::info!(
@@ -227,8 +226,7 @@ impl PlexiApp {
         }
         if self.confirm_close() {
             self.focus_close_batch_pane(win_idx, tile);
-            self.close_confirm_target = Some(self.close_confirm_target_for(pane));
-            self.pending_close = true;
+            self.pane_close_dialog = Some(self.close_confirm_target_for(pane));
             return Some(CloseBatchWait::ConfirmClose {
                 pane,
                 confirmed: false,
@@ -351,7 +349,9 @@ impl PlexiApp {
             CloseBatchWait::ConfirmClose {
                 confirmed: true, ..
             } => WaitOutcome::Close,
-            CloseBatchWait::ConfirmClose { .. } if self.pending_close => WaitOutcome::Pending,
+            CloseBatchWait::ConfirmClose { .. } if self.pane_close_dialog.is_some() => {
+                WaitOutcome::Pending
+            }
             CloseBatchWait::ContextClose(_) if self.pending_context_close.is_some() => {
                 WaitOutcome::Pending
             }

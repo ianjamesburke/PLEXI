@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Bump version and regenerate CHANGELOG via git-cliff, as one commit. Tags
-# nothing: release.yml tags vX.Y.Z when the commit reaches main.
+# Bump version and regenerate CHANGELOG via git-cliff, as one commit pushed
+# to origin/alpha. Tags nothing: release.yml tags vX.Y.Z when the commit reaches main.
 # Usage: scripts/release-version.sh [patch|minor|major]   — called by `just bump`
 set -euo pipefail
 
@@ -28,6 +28,14 @@ esac
 
 git -C "$TREE" diff --quiet && git -C "$TREE" diff --cached --quiet \
     || die "alpha has uncommitted changes — commit first"
+
+branch=$(git -C "$TREE" branch --show-current)
+[[ "$branch" == alpha ]] || die "bump runs on alpha, not '$branch'"
+git -C "$TREE" fetch -q origin alpha || die "cannot fetch origin/alpha — nothing was changed"
+behind=$(git -C "$TREE" rev-list --count HEAD..FETCH_HEAD)
+[[ "$behind" == 0 ]] || die "local alpha is missing $behind commit(s) from GitHub. Run 'git pull --rebase origin alpha', then bump again."
+ahead=$(git -C "$TREE" rev-list --count FETCH_HEAD..HEAD)
+[[ "$ahead" == 0 ]] || die "local alpha has $ahead commit(s) that are not on GitHub. Run 'git push origin alpha', then bump again unless the last commit is already the release."
 
 # ── require git-cliff ─────────────────────────────────────────────────────────
 
@@ -108,5 +116,8 @@ echo "Regenerating CLI docs..."
 git -C "$TREE" add Cargo.toml Cargo.lock CHANGELOG.md website/src/content/docs/cli.md sdk/python/pyproject.toml sdk/python/uv.lock skills/plexi-cli/SKILL.md
 git -C "$TREE" commit -m "chore: release v$new"
 
+git -C "$TREE" push origin alpha \
+    || die "v$new is committed locally but the push failed. Do not bump again. If GitHub moved, run 'git pull --rebase origin alpha'; then 'git push origin alpha'."
+
 echo ""
-echo "v$new committed on alpha. Push alpha, then: just promote beta, just promote main."
+echo "v$new is on GitHub alpha. Next: just promote beta, just promote main."

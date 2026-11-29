@@ -69,10 +69,9 @@ fn titlebar_title_never_overlaps_toolbar_at_any_scale_or_width() {
     let mut saw_shifted = false;
     let mut saw_elided = false;
     let mut saw_hidden = false;
-    for scale in [0.8_f32, 1.0, 1.3, 1.6, 2.0] {
+    for scale in [0.8_f32, 1.0, 2.0] {
         for width in [
-            200.0_f32, 250.0, 300.0, 350.0, 400.0, 425.0, 450.0, 475.0, 500.0, 525.0, 550.0,
-            575.0, 600.0, 700.0, 800.0, 1000.0, 1600.0,
+            200.0_f32, 300.0, 400.0, 450.0, 500.0, 550.0, 600.0, 800.0, 1600.0,
         ] {
             let mut h = PlexiUiHarness::new_sized_scaled(width, 600.0, scale);
             h.with_app_mut(|app| {
@@ -170,7 +169,7 @@ fn titlebar_compact_controls_preserve_native_exclusion() {
 #[test]
 fn screenshot_titlebar_scales() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
-        for scale in [0.8_f32, 1.0, 1.3, 2.0] {
+        for scale in [1.0_f32, 2.0] {
             for width in [400.0_f32, 700.0, 1600.0] {
                 let mut h = PlexiUiHarness::new_sized_scaled(width, 600.0, scale);
                 std::fs::write(

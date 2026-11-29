@@ -61,9 +61,14 @@ fn capture_view_open(cross_channel: bool) -> (serde_json::Value, std::path::Path
                 panic!("accept failed: {e}");
             }
         };
+        // macOS hands the accepted stream the listener's non-blocking mode.
+        stream.set_nonblocking(false).unwrap();
         let mut line = String::new();
         let mut reader = BufReader::new(stream);
-        reader.read_line(&mut line).unwrap();
+        // The spawn gate probes the socket by connecting and writing nothing.
+        if reader.read_line(&mut line).unwrap() == 0 {
+            continue;
+        }
         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
         if request["type"] != "spawn_pane" {
             continue;

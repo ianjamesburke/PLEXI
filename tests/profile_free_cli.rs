@@ -1,7 +1,7 @@
-//! Help, version and shell completions never run profile initialization or
-//! plugin migration (stint 1604). The installer generates completions with the
+//! Help, version and shell completions never run profile initialization
+//! (stint 1604). The installer generates completions with the
 //! new binary while an older Plexi may still own the profile; a profile whose
-//! migration would fail must not stop it.
+//! initialization would fail must not stop it.
 
 mod common;
 
@@ -27,13 +27,10 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// A migrated profile where `apps/` came back holding a package `plugins/`
-/// lacks: plugin migration fails on it, so profile initialization would too.
+/// A profile that still holds the pre-0.5 `apps/` folder, which profile
+/// initialization refuses.
 fn broken_profile(home: &Path) -> std::path::PathBuf {
     let profile = home.join(format!(".plexi-{PROFILE}"));
-    std::fs::create_dir_all(profile.join("migration-plugin-v2")).unwrap();
-    std::fs::write(profile.join("migration-plugin-v2/complete"), "schema=2\n").unwrap();
-    std::fs::create_dir_all(profile.join("plugins")).unwrap();
     std::fs::create_dir_all(profile.join("apps/mine")).unwrap();
     profile
 }
@@ -56,12 +53,8 @@ fn help_version_and_completions_never_initialize_the_profile() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {stderr}");
         assert!(!output.stdout.is_empty(), "{args:?} printed nothing");
-        assert!(!stderr.contains("plugin_migration"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("apps"), "{args:?}: {stderr}");
     }
-    assert!(
-        !profile.join("migration-plugin-v2.lock").exists(),
-        "plugin migration was attempted"
-    );
     assert!(
         !profile.join("initialization.lock").exists(),
         "profile initialization was attempted"

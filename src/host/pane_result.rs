@@ -20,6 +20,9 @@ pub struct PaneResultState {
     pub schema: Option<Value>,
     /// Validated JSON result committed once by the pane.
     pub committed: Option<Value>,
+    /// Final output of a harness that exited without `agent done`. Diagnostic
+    /// only: never a result, and dropped once a valid one is committed.
+    pub unvalidated: Option<Value>,
     /// Error summary from the most recent rejected write attempt, if no valid result
     /// has been committed yet. Cleared once a valid result is committed.
     pub last_invalid_error: Option<String>,
@@ -141,6 +144,7 @@ impl PaneResultState {
 
         self.last_invalid_error = None;
         self.last_validation_errors.clear();
+        self.unvalidated = None;
         self.committed = Some(parsed.clone());
         Ok(parsed)
     }

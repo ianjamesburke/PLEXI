@@ -2,7 +2,7 @@ pub mod router;
 pub mod secrets;
 
 use crate::host::context::Context;
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use egui_tiles::{TileId, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ pub struct WorkspaceFile {
     pub contexts: Vec<Context>,
     pub windows: Vec<SavedWindow>,
     #[serde(default, serialize_with = "sorted_map")]
-    pub strips: HashMap<u64, crate::strip::Strip>,
+    pub strips: HashMap<u64, plexi_host_model::strip::Strip>,
     #[serde(default, serialize_with = "sorted_map")]
     pub conjoined_contexts: HashMap<u64, PaneId>,
     /// context_id → last active window_id for that context.
@@ -147,9 +147,9 @@ pub struct SavedAgentSession {
     pub permission_posture: Option<crate::broker::PermissionPosture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    pub last_state: crate::protocol::AgentState,
+    pub last_state: plexi_protocol::AgentState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_blocked_reason: Option<crate::protocol::AgentBlockedReason>,
+    pub last_blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,9 +208,9 @@ pub struct AgentHistoryRecord {
     pub cwd: PathBuf,
     #[serde(default)]
     pub ephemeral: bool,
-    pub last_state: crate::protocol::AgentState,
+    pub last_state: plexi_protocol::AgentState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_blocked_reason: Option<crate::protocol::AgentBlockedReason>,
+    pub last_blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,8 +425,8 @@ pub enum WorkspaceLoadError {
 pub enum UnusableCause {
     /// The workspace file itself is unreadable, malformed or inconsistent.
     WorkspaceFile,
-    /// The file is intact; the plugin migration it depends on failed.
-    PluginMigration,
+    /// The file is intact; a plugin layout it depends on is retired (stint 1314).
+    RetiredLayout,
     /// The file is a layout version whose converter was deleted (stint 1312).
     RetiredVersion,
 }
@@ -481,8 +481,8 @@ impl std::fmt::Display for WorkspaceLoadError {
                     UnusableCause::WorkspaceFile => {
                         "repair or move the file, then restart Plexi".to_owned()
                     }
-                    UnusableCause::PluginMigration => {
-                        "the file itself is intact; fix the plugin migration problem, then restart Plexi"
+                    UnusableCause::RetiredLayout => {
+                        "the file itself is intact; fix the old plugin folder, then restart Plexi"
                             .to_owned()
                     }
                     UnusableCause::RetiredVersion => format!(
@@ -645,8 +645,12 @@ impl WorkspaceFile {
         let unusable = |reason: String| {
             WorkspaceLoadError::unusable(&path, reason, UnusableCause::WorkspaceFile)
         };
-        let migration_failed = |reason: String| {
-            WorkspaceLoadError::unusable(&path, reason, UnusableCause::PluginMigration)
+        let retired_layout = |error: crate::app::retired_layout::RetiredLayout| {
+            WorkspaceLoadError::unusable(
+                &path,
+                error.to_string().trim_end_matches('.').to_owned(),
+                UnusableCause::RetiredLayout,
+            )
         };
         let data = match std::fs::read_to_string(&path) {
             Ok(data) => data,
@@ -686,36 +690,32 @@ impl WorkspaceFile {
         ws.validate()
             .map_err(|error| unusable(format!("invalid workspace: {error}")))?;
         let mut migrated = false;
-        crate::app::plugin_migration::migrate(profile_dir)
-            .map_err(|error| migration_failed(format!("plugin migration failed: {error}")))?;
+        crate::app::retired_layout::check(profile_dir).map_err(retired_layout)?;
         for window in &mut ws.windows {
             for pane in &mut window.panes {
                 if matches!(pane.plugin_id.as_deref(), Some("command" | "command-view")) {
                     pane.plugin_id = Some("agents-dashboard".into());
                     migrated = true;
                 }
-                let launch_path = match &mut pane.launch {
+                let launch_path = match &pane.launch {
                     Some(SavedViewLaunch::Python { plugin_dir, .. }) => Some(plugin_dir),
                     Some(SavedViewLaunch::Wasm { wasm_path, .. }) => Some(wasm_path),
                     None => None,
                 };
                 if let Some(launch_path) = launch_path {
-                    crate::app::plugin_migration::migrate_launch_root(launch_path).map_err(
-                        |error| migration_failed(format!("plugin-path migration failed: {error}")),
-                    )?;
-                    if let Some(path) = crate::app::plugin_migration::migrated_path(launch_path) {
-                        *launch_path = path;
-                        migrated = true;
-                    }
+                    crate::app::retired_layout::check_launch_root(launch_path)
+                        .map_err(retired_layout)?;
                 }
             }
         }
         if migrated {
             ws.save_to_with_migration_source(profile_dir, Some(data.as_bytes()))
                 .map_err(|error| {
-                    unusable(format!("saving migrated plugin paths failed: {error}"))
+                    unusable(format!("saving renamed plugin ids failed: {error}"))
                 })?;
-            log::info!("workspace migration: saved plugin launch paths after package migration v2");
+            log::info!(
+                "workspace migration: saved agents-dashboard panes under their current plugin id"
+            );
         }
         Ok(ws)
     }
@@ -769,9 +769,9 @@ impl WorkspaceFile {
             let mut kept = std::mem::take(&mut strip.columns).into_iter();
             for panes in expected {
                 let column = if panes.iter().all(|pane| once_hidden.contains(pane)) {
-                    let id = crate::strip::ColumnId(next_id);
+                    let id = plexi_host_model::strip::ColumnId(next_id);
                     next_id += 1;
-                    crate::strip::Column::new_stacked(id, panes, Default::default())
+                    plexi_host_model::strip::Column::new_stacked(id, panes, Default::default())
                 } else {
                     let mut column = kept.next().ok_or_else(|| {
                         io::Error::new(
@@ -965,12 +965,12 @@ impl WorkspaceFile {
                     )));
                 }
                 let valid_width = match column.width {
-                    crate::strip::ColumnWidth::Preset(_) => true,
-                    crate::strip::ColumnWidth::CustomRatio(value) => {
+                    plexi_host_model::strip::ColumnWidth::Preset(_) => true,
+                    plexi_host_model::strip::ColumnWidth::CustomRatio(value) => {
                         value.is_finite() && (0.05..=0.95).contains(&value)
                     }
-                    crate::strip::ColumnWidth::CustomPixels(value)
-                    | crate::strip::ColumnWidth::FixedPx(value) => value.is_finite() && value > 0.0,
+                    plexi_host_model::strip::ColumnWidth::CustomPixels(value)
+                    | plexi_host_model::strip::ColumnWidth::FixedPx(value) => value.is_finite() && value > 0.0,
                 };
                 if !valid_width {
                     return Err(invalid(format!("strip {context} has invalid column width")));
@@ -1279,8 +1279,8 @@ impl WorkspaceFile {
     /// context whose columns follow the saved window trees exactly as
     /// `validate` expects. Focus follows the context's active window.
     pub(crate) fn with_strips_from_windows(mut self) -> Self {
-        use crate::app::zoom::ColumnWidthPreset;
-        use crate::strip::{Column, ColumnWidth, Strip};
+        use plexi_host_model::strip::ColumnWidthPreset;
+        use plexi_host_model::strip::{Column, ColumnWidth, Strip};
         self.version = CURRENT_VERSION;
         self.strips.clear();
         for context in &self.contexts {
@@ -1544,7 +1544,7 @@ mod tests {
         let mut workspace: WorkspaceFile = serde_json::from_str(
             r#"{"version":3,"active_context":0,"sidebar_visible":true,"next_pane_id":1,"contexts":[],"windows":[]}"#,
         ).unwrap();
-        workspace.strips.insert(42, crate::strip::Strip::new(42));
+        workspace.strips.insert(42, plexi_host_model::strip::Strip::new(42));
         let original = serde_json::to_vec(&workspace).unwrap();
         std::fs::write(&path, &original).unwrap();
         assert!(WorkspaceFile::load_from(profile.path()).is_err());
@@ -1850,7 +1850,7 @@ mod tests {
 
     #[test]
     fn saved_pane_round_trips_slots_and_agent_session_and_append_load_agent_history() {
-        use crate::protocol::{AgentBlockedReason, AgentState};
+        use plexi_protocol::{AgentBlockedReason, AgentState};
         let mut slots = HashMap::new();
         slots.insert("summary".to_string(), PathBuf::from("/tmp/slot_summary"));
         let pane = SavedPane {
@@ -2017,7 +2017,7 @@ pub(crate) fn archive_saved_completion(
         session_id: session.session_id.clone(),
         cwd: pane.cwd.clone(),
         ephemeral: session.ephemeral,
-        last_state: crate::protocol::AgentState::Completed,
+        last_state: plexi_protocol::AgentState::Completed,
         last_blocked_reason: None,
         last_detail: session.last_detail.clone(),
         summary: session.last_detail.clone(),

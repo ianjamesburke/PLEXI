@@ -991,3 +991,132 @@ fn admission_saved_identity_decode_rejects_aliases_and_relative_workspace_roots(
         );
     }
 }
+
+/// Stint 1841: a definition with a model keeps it on every reopen path.
+fn write_flagged_claude_agent(fx: &AgentFocusFixture, id: &str) {
+    let dir = fx.profile_dir.join("agents").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("AGENT.md"), format!("You are {id}.\n")).unwrap();
+    std::fs::write(
+        dir.join("settings.toml"),
+        format!(
+            "[agent]\nid = \"{id}\"\ndisplay_name = \"{id}\"\n\n[harness]\ncli = \"claude\"\nmodel = \"haiku\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reopened_named_agent_keeps_the_model_in_its_definition() {
+    let mut h = HostHarness::new();
+    let fx = AgentFocusFixture::new();
+    write_flagged_claude_agent(&fx, "researcher");
+    let _shell = use_inert_agent_shell(fx.home.path());
+    let sessions = fx.home.path().join("claude-projects");
+    std::fs::create_dir_all(sessions.join("-proj")).unwrap();
+    std::fs::write(sessions.join("-proj").join("sess-1841.jsonl"), "{}\n").unwrap();
+    let _sessions = crate::cli::agent::set_test_claude_projects_dir(sessions);
+    let caller = h.add_focused_terminal();
+    let pane = start_agent(&mut h, &fx, "researcher", caller);
+    terminal_mut(&mut h, pane).agent_session_id = Some("sess-1841".into());
+    h.app.close_pane_by_id(pane);
+
+    let cwd = fx.proj_dir.canonicalize().unwrap();
+    let outcome = h
+        .app
+        .open_named_agent(
+            "researcher",
+            &cwd,
+            Some(caller),
+            &crate::broker::caller::RequestOrigin::HostUi,
+        )
+        .expect("reopen");
+    let AgentOpenOutcome::Resumed { pane_id, .. } = outcome else {
+        panic!("expected a resume, got {outcome:?}");
+    };
+    let command = terminal(&h, pane_id).last_resumed_command.clone();
+    assert!(
+        command
+            .as_deref()
+            .is_some_and(|c| c.contains("--model haiku") && c.contains("sess-1841")),
+        "resume dropped the definition's model: {command:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_agent_reopened_after_a_host_restart_keeps_the_model_in_its_definition() {
+    let mut h = HostHarness::new();
+    let fx = AgentFocusFixture::new();
+    write_flagged_claude_agent(&fx, "researcher");
+    let _shell = use_inert_agent_shell(fx.home.path());
+    let sessions = fx.home.path().join("claude-projects");
+    std::fs::create_dir_all(sessions.join("-proj")).unwrap();
+    std::fs::write(sessions.join("-proj").join("sess-1841.jsonl"), "{}\n").unwrap();
+    let _sessions = crate::cli::agent::set_test_claude_projects_dir(sessions);
+    let caller = h.add_focused_terminal();
+    let pane = start_agent(&mut h, &fx, "researcher", caller);
+    terminal_mut(&mut h, pane).agent_session_id = Some("sess-1841".into());
+    h.app.close_pane_by_id(pane);
+    assert!(h.app.save_workspace_now(), "workspace saved");
+    drop(h);
+    let mut restarted = HostHarness::from_profile_dir(&fx.profile_dir);
+    let caller = restarted.add_focused_terminal();
+    let cwd = fx.proj_dir.canonicalize().unwrap();
+    let outcome = restarted
+        .app
+        .open_named_agent(
+            "researcher",
+            &cwd,
+            Some(caller),
+            &crate::broker::caller::RequestOrigin::HostUi,
+        )
+        .expect("reopen after restart");
+    let AgentOpenOutcome::Resumed { pane_id, .. } = outcome else {
+        panic!("expected a resume, got {outcome:?}");
+    };
+    let command = terminal(&restarted, pane_id).last_resumed_command.clone();
+    assert!(
+        command.as_deref().is_some_and(|c| c.contains("--model haiku")),
+        "resume after restart dropped the definition's model: {command:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_agent_first_opened_by_name_keeps_the_model_when_reopened() {
+    let mut h = HostHarness::new();
+    let fx = AgentFocusFixture::new();
+    write_flagged_claude_agent(&fx, "researcher");
+    let _shell = use_inert_agent_shell(fx.home.path());
+    let sessions = fx.home.path().join("claude-projects");
+    std::fs::create_dir_all(sessions.join("-proj")).unwrap();
+    std::fs::write(sessions.join("-proj").join("sess-1841.jsonl"), "{}\n").unwrap();
+    let _sessions = crate::cli::agent::set_test_claude_projects_dir(sessions);
+    let caller = h.add_focused_terminal();
+    let cwd = fx.proj_dir.canonicalize().unwrap();
+    let origin = crate::broker::caller::RequestOrigin::HostUi;
+    let AgentOpenOutcome::Started { pane_id: first } = h
+        .app
+        .open_named_agent("researcher", &cwd, Some(caller), &origin)
+        .expect("first open")
+    else {
+        panic!("expected a fresh start");
+    };
+    h.run_frames(2);
+    terminal_mut(&mut h, first).agent_session_id = Some("sess-1841".into());
+    h.app.close_pane_by_id(first);
+    let AgentOpenOutcome::Resumed { pane_id, .. } = h
+        .app
+        .open_named_agent("researcher", &cwd, Some(caller), &origin)
+        .expect("reopen")
+    else {
+        panic!("expected a resume");
+    };
+    let command = terminal(&h, pane_id).last_resumed_command.clone();
+    assert!(
+        command.as_deref().is_some_and(|c| c.contains("--model haiku")),
+        "resume dropped the definition's model: {command:?}"
+    );
+}

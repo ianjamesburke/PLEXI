@@ -813,7 +813,7 @@ impl PlexiApp {
             if let Some(pane) = self.windows[active].panes.get_mut(&pane_id) {
                 if let Some(app) = pane.as_view_mut() {
                     app.runtime
-                        .queue_outbound_event(crate::protocol::PlexiEvent::NavBack { view_id });
+                        .queue_outbound_event(plexi_protocol::PlexiEvent::NavBack { view_id });
                 }
             }
             true
@@ -1041,7 +1041,7 @@ impl PlexiApp {
                         // A broken config is not a property of one context — it
                         // affects the whole workspace, so this stays the explicit
                         // global case rather than taking the shared default.
-                        scope: crate::protocol::NotifyScope::Global,
+                        scope: plexi_protocol::NotifyScope::Global,
                         ..Default::default()
                     },
                 );
@@ -1190,7 +1190,7 @@ impl PlexiApp {
     /// Push the current host `Colors` to every running plugin as a `Theme` event.
     /// Called after `self.colors` is updated on config hot-reload.
     pub(crate) fn broadcast_theme_event(&mut self) {
-        let event = crate::protocol::PlexiEvent::Theme {
+        let event = plexi_protocol::PlexiEvent::Theme {
             colors: self.colors.to_theme_map(),
         };
         let mut delivered = 0;
@@ -1202,36 +1202,35 @@ impl PlexiApp {
                 }
             }
         }
-        for (_, app) in self.background_apps.values_mut() {
-            app.queue_outbound_event(event.clone());
-            delivered += 1;
-        }
         log::info!("theme: broadcast Theme event to {delivered} running plugins");
     }
 
     pub(crate) fn ask_to_close_pane(&mut self, target: CloseConfirmTarget) {
         log::info!("close_confirm: asking pane={}", target.pane);
-        self.close_confirm_target = Some(target);
-        self.pending_close = true;
+        self.pane_close_dialog = Some(target);
     }
 
-    /// Reconcile the confirm-close focus layer with `pending_close`. Mirrors
-    /// `sync_notification_modal_focus` — the source of truth is a boolean
-    /// toggled from multiple paths, and the focus stack must follow it
-    /// deterministically each frame.
+    /// Reconcile the confirm-close focus layer with the dialogs it hosts: a
+    /// pane's "Close pane?" and the quit coordinator's questions. The focus
+    /// stack follows them deterministically each frame.
     pub(crate) fn sync_confirm_close_focus(&mut self) {
         self.dismiss_close_dialog_for_gone_pane();
-        let wanted = self.pending_close || self.quit_coordinator.save_failure().is_some();
+        let wanted = self.confirm_close_wanted();
         self.reconcile_focus_layer(FocusKind::ConfirmClose, wanted);
+    }
+
+    /// Whether the confirm-close layer has a dialog to show.
+    pub(crate) fn confirm_close_wanted(&self) -> bool {
+        self.pane_close_dialog.is_some() || self.quit_coordinator.asks_user()
     }
 
     /// A single "Close pane?" whose pane was closed another way closes too,
     /// and says so (stint 1500). The multi-select close owns its own dialog.
     fn dismiss_close_dialog_for_gone_pane(&mut self) {
-        if !self.pending_close || self.pending_quit || self.host.pane_close_batch().is_some() {
+        if self.quit_coordinator.confirming_agents() || self.host.pane_close_batch().is_some() {
             return;
         }
-        let Some(target) = self.close_confirm_target.clone() else {
+        let Some(target) = self.pane_close_dialog.clone() else {
             return;
         };
         if self.find_pane_in_any_window(target.pane).is_some() {
@@ -1241,8 +1240,7 @@ impl PlexiApp {
             "close_confirm: pane={} closed another way; dialog dismissed",
             target.pane
         );
-        self.pending_close = false;
-        self.close_confirm_target = None;
+        self.pane_close_dialog = None;
         self.notify_close_target_gone(&target.label);
     }
 
@@ -1438,7 +1436,7 @@ impl PlexiApp {
     pub(crate) fn find_open_note_pane(
         &self,
         path: &std::path::Path,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         let identity = crate::app::text_editor_view::note_path_identity(path);
         self.windows.iter().find_map(|win| {
             let mut panes: Vec<_> = win.panes.iter().collect();
@@ -1609,9 +1607,9 @@ impl PlexiApp {
     /// Handles the case where `tile_id` is a Container wrapping the actual pane
     /// (egui_tiles normalises bare-pane roots into containers on first render).
     pub(crate) fn find_pane_in_tile(
-        tree: &egui_tiles::Tree<crate::spatial::tiling::PaneId>,
+        tree: &egui_tiles::Tree<plexi_host_model::model::PaneId>,
         tile_id: egui_tiles::TileId,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         match tree.tiles.get(tile_id)? {
             egui_tiles::Tile::Pane(id) => Some(*id),
             egui_tiles::Tile::Container(c) => c

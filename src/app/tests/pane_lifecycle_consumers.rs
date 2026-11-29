@@ -471,3 +471,137 @@ fn pane_consumer_follow_filters_resource_and_timeout_cleans_up() {
     drop(wait);
     assert_eq!(subscriptions(caller), 0);
 }
+
+/// an agent whose process is gone can never become idle, so the
+/// wait ends at the exit instead of at its deadline.
+#[test]
+fn idle_wait_ends_when_the_process_exits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exits.sh");
+    std::fs::write(&script, "#!/bin/sh\nread line\nexit 3\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let target = {
+        let _shell = crate::host::shell::set_test_shell_override(script.to_string_lossy());
+        h.add_focused_terminal()
+    };
+    report(&mut h, target, "working", "UserPromptSubmit");
+    let connection = Connection::open(&mut h, wait_request(target, caller, "idle", 60.0));
+    let until = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while subscriptions(target) == 0 {
+        assert!(Instant::now() < until, "wait never registered");
+        h.hidden_frame();
+        while let Some(consent) = h.app.pending_event_consents.pop_front() {
+            h.app
+                .host_subscriptions
+                .resolve_consent(consent, ConsentChoice::AllowOnce);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.terminal_backend(target)
+        .process_command(egui_term::BackendCommand::Write(b"\n".to_vec()));
+    let reply = connection.next(&mut h);
+    assert_eq!(reply["type"], "error", "{reply}");
+    assert!(
+        reply["message"].as_str().is_some_and(|m| m.contains("exited")),
+        "{reply}"
+    );
+}
+
+/// the host deadline of `pane wait` is bounded and typed.
+#[test]
+fn idle_wait_on_a_working_agent_times_out_within_its_deadline() {
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let target = h.add_focused_terminal();
+    report(&mut h, target, "working", "UserPromptSubmit");
+    let started = Instant::now();
+    let connection = Connection::open(&mut h, wait_request(target, caller, "idle", 0.5));
+    let reply = connection.next(&mut h);
+    assert_eq!(reply["type"], "timeout", "{reply}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// What a process reported before it ended is served before its exit, even
+/// when both are already pending: the result wait gets the result.
+#[test]
+fn a_result_sent_before_the_exit_is_not_lost_to_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exits.sh");
+    std::fs::write(&script, "#!/bin/sh\nread line\nexit 3\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut h = HostHarness::new();
+    let _keep = h.add_focused_terminal();
+    let pane = {
+        let _shell = crate::host::shell::set_test_shell_override(script.to_string_lossy());
+        h.add_focused_terminal()
+    };
+    let reply = dir.path().join("result.json");
+    h.inject_ipc(
+        serde_json::from_value(json!({"type":"pane_result_read","pane_id":pane,"wait":true,
+            "timeout_secs":600.0,"response_file":reply}))
+        .unwrap(),
+    );
+    h.hidden_frame();
+    h.terminal_backend(pane)
+        .process_command(egui_term::BackendCommand::Write(b"\n".to_vec()));
+    // Hold the events back until the exit is among them, then put them back.
+    let until = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    let mut held = Vec::new();
+    while !held
+        .iter()
+        .any(|(id, event)| *id == pane && matches!(event, egui_term::PtyEvent::Exit(_)))
+    {
+        assert!(Instant::now() < until, "the exit was never reported");
+        held.extend(h.app.pty_event_rx.try_iter());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for event in held {
+        h.app.pty_event_tx.send(event).unwrap();
+    }
+    h.inject_ipc(
+        serde_json::from_value(json!({"type":"pane_result_write","pane_id":pane,
+            "payload":"{\"verdict\":\"PASS\"}","response_file":dir.path().join("write.json")}))
+        .unwrap(),
+    );
+    // The frame drained IPC before this report arrived, then meets the exit.
+    h.app.drain_pty_events();
+    let ctx = h.app.ctx.clone();
+    h.app.service_pending_result_waits(&ctx);
+    let read: Value = serde_json::from_slice(&std::fs::read(&reply).expect("the result")).unwrap();
+    assert_eq!(read, json!({"verdict":"PASS"}));
+}
+
+/// A fire-and-forget sender may exit on the acknowledgement, so its request is
+/// already queued when the byte is written.
+#[test]
+fn a_report_is_queued_before_it_is_acknowledged() {
+    struct Ack(
+        crate::app::ui_mailbox::MailboxReceiver<crate::app::socket_caller::PaneIpcMessage>,
+        Vec<bool>,
+    );
+    impl Write for Ack {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1.push(self.0.try_recv().is_ok());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl crate::app::SocketAckWriter for Ack {}
+    let h = HostHarness::new();
+    let wake = Arc::new(EguiWake::new(h.app.ctx.clone()));
+    let (mailbox, rx) = UiMailbox::channel(wake, "ack-order");
+    let mut ack = Ack(rx, Vec::new());
+    crate::app::handle_socket_line(
+        &json!({"type":"set_agent_state","pane_id":1,"state":"working","agent":"x"}).to_string(),
+        &mailbox,
+        Some(&[999_999]),
+        &mut ack,
+    );
+    assert_eq!(ack.1, [true], "one acknowledgement, after the request was queued");
+}

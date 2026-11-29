@@ -16,7 +16,7 @@ use super::resolver::{WorkspaceConfig, WorkspaceSecrets};
 ///
 /// Returns the resolved `WorkspaceConfig` so the caller can echo the UUID.
 pub fn init_workspace(workspace_root: &Path, channel_dir: &str) -> Result<WorkspaceConfig, String> {
-    crate::app::plugin_migration::migrate(&workspace_root.join(channel_dir))?;
+    crate::app::retired_layout::check(&workspace_root.join(channel_dir))?;
     // Write workspace.toml under the channel dir
     let ws_path = workspace_root.join(channel_dir).join("workspace.toml");
     let cfg = if ws_path.exists() {
