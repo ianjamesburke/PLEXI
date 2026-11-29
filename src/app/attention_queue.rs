@@ -2621,10 +2621,9 @@ impl PlexiApp {
                     Err(error) => log::error!("attention: dismiss left item open: {error}"),
                 }
             }
-            QueueSource::ChildResult { pane_id } => {
-                self.child_result_events.retain(|&pid, _| pid != *pane_id);
-            }
-            QueueSource::AgentState { .. }
+            // The outcome stays recorded for waits; `dismissed_ids` hides the item.
+            QueueSource::ChildResult { .. }
+            | QueueSource::AgentState { .. }
             | QueueSource::BrokerPending { .. }
             | QueueSource::Synthetic { .. } => {}
         }

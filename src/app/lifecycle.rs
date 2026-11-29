@@ -1732,6 +1732,9 @@ impl PlexiApp {
                 );
                 let mut value = crate::distribution::build_info();
                 value["pid"] = serde_json::json!(std::process::id());
+                // Refusals of raw-bytes verbs carry the error frame, so an
+                // unframed reply to one is always a value.
+                value["refusals_framed"] = serde_json::json!(true);
                 value["core_only"] = serde_json::json!(self.config.core_only.unwrap_or(false));
                 write_json_response(response_file, value);
             }
@@ -2518,6 +2521,11 @@ impl PlexiApp {
                     write_response(response_file, &bytes);
                     return;
                 }
+                if let Some(reply) = self.unreported_result_reply(*pane_id) {
+                    log::info!("pane_result_read: pane_id={pane_id} exited without a result");
+                    write_json_response(&format!("{response_file}.err"), reply);
+                    return;
+                }
                 let pane_alive = self.find_pane_in_any_window(*pane_id).is_some();
                 let known_state = self.pane_results.get(pane_id);
                 if !pane_alive && known_state.is_none() {
@@ -2532,7 +2540,7 @@ impl PlexiApp {
                     );
                     return;
                 }
-                if *wait && pane_alive {
+                if *wait {
                     let expires_at = std::time::Instant::now()
                         + std::time::Duration::from_secs_f64(*timeout_secs);
                     log::info!("pane_result_read: pane_id={pane_id} parked for {timeout_secs}s");
@@ -4798,11 +4806,12 @@ impl PlexiApp {
                     detail.is_some()
                 );
                 if event.as_deref() == Some("HarnessExit") {
+                    let has_terminal = self.terminal_incarnation(*pane_id).is_some();
                     let (tail, parent_pane_id, child_agent) = self
                         .windows
                         .iter()
                         .find_map(|w| w.panes.get(pane_id))
-                        .and_then(|p| p.as_terminal())
+                        .and_then(|p| p.terminal_incarnation())
                         .map(|t| {
                             let label = t
                                 .agent_role
@@ -4836,16 +4845,30 @@ impl PlexiApp {
                             })
                         };
                         // A clean harness exit has no second turn to repair a schema mismatch.
-                        // Retain its final text for async callers without representing it as validated.
-                        result_state.committed = Some(fallback.clone());
-                        result_state.last_invalid_error = None;
-                        result_state.last_validation_errors.clear();
-                        self.complete_result_waits(*pane_id);
+                        // Its final text is kept as diagnostics and never becomes the result.
+                        // A repeat of the same exit refreshes it; only the parent is
+                        // told once. A relaunch clears it, so a second exit is new.
+                        // With no terminal left to read, the saved output stands.
+                        let saved = result_state.unvalidated.take();
+                        let repeat = saved.is_some();
+                        let fallback = match saved {
+                            Some(saved) if !has_terminal => saved,
+                            _ => fallback,
+                        };
+                        result_state.unvalidated = Some(fallback.clone());
+                        log::info!(
+                            "pane_result: pane_id={pane_id} harness exited without a result; final output kept as unvalidated repeat={repeat}"
+                        );
                         self.finish_agent_tool_waits(
                             *pane_id,
                             serde_json::json!({
-                                "ok": true, "pane_id": pane_id, "status": "exited_unreported",
-                                "result": fallback,
+                                "ok": false, "pane_id": pane_id, "status": "exited_unreported",
+                                "error_code": "exited_unreported",
+                                "error": format!(
+                                    "the agent in pane {pane_id} exited without agent done"
+                                ),
+                                "result": null,
+                                "unvalidated_output": fallback,
                             }),
                         );
                         self.mark_agent_exited_unreported(
@@ -4854,6 +4877,10 @@ impl PlexiApp {
                                 .as_deref()
                                 .unwrap_or("harness exited without agent done"),
                         );
+                        self.fail_result_waits_without_result(*pane_id);
+                        if repeat {
+                            return;
+                        }
                         self.record_child_agent_result(
                             parent_pane_id,
                             crate::workspace::QueuedChildResult {
@@ -4872,6 +4899,10 @@ impl PlexiApp {
                             },
                         );
                         return;
+                    }
+                    // A failure is its own outcome; an earlier exit's output is not its.
+                    if let Some(state) = self.pane_results.get_mut(pane_id) {
+                        state.unvalidated = None;
                     }
                     let reason = format!(
                         "{}{}",
@@ -4984,6 +5015,16 @@ impl PlexiApp {
                     let session_started =
                         matches!(&fact, PaneLifecycleEvent::SessionStarted { .. });
                     let session_ended = matches!(&fact, PaneLifecycleEvent::SessionEnded { .. });
+                    if session_started
+                        || matches!(
+                            state,
+                            plexi_protocol::AgentState::Working
+                                | plexi_protocol::AgentState::Blocked
+                                | plexi_protocol::AgentState::NeedsYou
+                        )
+                    {
+                        self.note_agent_relaunched(*pane_id);
+                    }
                     let boot_failed =
                         session_ended || matches!(&fact, PaneLifecycleEvent::TurnFailed { .. });
                     let idle = *state == plexi_protocol::AgentState::Idle
@@ -6339,6 +6380,7 @@ impl PlexiApp {
         use plexi_protocol::AgentState;
         let mut transitions = Vec::new();
         let mut departed_history = Vec::new();
+        let mut live_agents = Vec::new();
         let mut observed_dirty = false;
         for window in self.windows.iter_mut() {
             let context_name = self
@@ -6490,6 +6532,7 @@ impl PlexiApp {
                 // has no remaining job. Preserve explicit attention/failure.
                 if let Some(agent) = &observed {
                     t.last_observed_agent = Some(agent.agent.clone());
+                    live_agents.push(*pane_id);
                 }
                 if !t.exited
                     && observed.is_none()
@@ -6632,6 +6675,9 @@ impl PlexiApp {
         }
         if observed_dirty {
             self.mark_workspace_dirty();
+        }
+        for pane_id in live_agents {
+            self.note_agent_relaunched(pane_id);
         }
         for (pane_id, agent) in transitions {
             self.emit_observed_agent_transition(pane_id, &agent);
@@ -7036,6 +7082,10 @@ impl PlexiApp {
             }
             match &event {
                 PtyEvent::Exit(pty_status) => {
+                    // A report or result the process sent before it ended was
+                    // queued before its acknowledgement, so it is here by now
+                    // and is served first.
+                    self.drain_pane_cmd_channel();
                     let status = ExitStatus::from(*pty_status);
                     let mut newly_exited = false;
                     let subcontext_ids: std::collections::HashSet<u64> = self
@@ -7047,7 +7097,8 @@ impl PlexiApp {
                     for win in &mut self.windows {
                         let is_subcontext = subcontext_ids.contains(&win.context_id);
                         if let Some(pane) = win.panes.get_mut(&id) {
-                            if let Some(t) = pane.as_terminal_mut() {
+                            let covered = pane.as_terminal().is_none();
+                            if let Some(t) = pane.terminal_incarnation_mut() {
                                 newly_exited = !t.exited;
                                 let (prior_agent_state, prior_agent_detail) =
                                     t.effective_agent_state();
@@ -7079,7 +7130,10 @@ impl PlexiApp {
                                 // crashes stay open in Error state for debugging and prevent
                                 // `collapse_subcontext_if_empty` from hiding the failed run.
                                 if t.ephemeral {
-                                    if status.is_failure() && is_agent_or_subcontext {
+                                    if covered {
+                                        // Closing the slot would take the person's overlay with it.
+                                        log::info!("pty: pane {id} exited under an overlay; its exit rule waits for the overlay to close");
+                                    } else if status.is_failure() && is_agent_or_subcontext {
                                         t.agent = None;
                                         t.observed_agent = None;
                                         log::info!(

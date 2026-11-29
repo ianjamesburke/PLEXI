@@ -386,7 +386,7 @@ addressing with durable IDs and revokes superseded pane-only credentials.
    move commits once with attribution; a concurrent human move makes the pending
    move stale; wrong actor/resource, changed arguments and revoked grants fail;
    duplicate operations cannot move twice. Use scripted Assistant output.
-   Verification: proposed Rust test `permission_gate_real_chess_all_ingresses`,
+   Verification: proposed Rust test `permission_gate_real_chess_assistant_ingress`, `_mcp_ingress` and `_socket_ingress`,
    parameterized by ingress and adversarial case, loads `plugins/chess` through its
    real runtime. Exercise the production Assistant turn loop, MCP parser/auth
    binding and socket identity handler, not a direct call to `chess_domain.play`.

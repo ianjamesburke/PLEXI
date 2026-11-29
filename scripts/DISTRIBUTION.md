@@ -123,7 +123,8 @@ For CI qualification without publication, dispatch `release.yml` with
 `verify_only=true` and `tag` set to the source ref to test. This runs the real
 package/signing acceptance with a synthetic Alpha build tag, then skips the
 publish job. Add `verify_stable=true` to exercise the stable matrix and
-all three consumer channels with a synthetic stable tag. It creates neither a Git tag nor a GitHub Release.
+all three consumer channels with a synthetic stable tag; signing then waits for
+[stable approval](RELEASE_CHANNELS.md#stable-approval). It creates neither a Git tag nor a GitHub Release.
 For a fast credential check, use `signing_only=true` instead: it imports the
 same identity, signs a disposable executable, verifies the fingerprint and
 designated requirement, and removes the runner's temporary Keychain files.

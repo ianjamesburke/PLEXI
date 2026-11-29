@@ -1296,7 +1296,7 @@ fn displayed_version_is_build_info_not_profile_installed_tag() {
     assert!(app
         .display_version
         .ends_with(&format!("({})", env!("PLEXI_SHORT_COMMIT"))));
-    assert!(!app.display_version.contains("999"));
+    assert!(!app.display_version.contains("v999.0.0"));
 }
 
 #[test]
@@ -1315,6 +1315,7 @@ fn running_build_identity_is_available_while_hidden_and_ignores_profile_tag() {
     h.hidden_frame();
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
     assert_eq!(value["build_id"], env!("PLEXI_BUILD_ID"));
+    assert_eq!(value["refusals_framed"], true);
     assert_ne!(value["tag"], "v999.0.0");
 }
 

@@ -527,6 +527,8 @@ fn screenshot_notes_picker_recency_pile() {
 /// Notes picker overlay: open → step → still visible and renders.
 #[test]
 fn notes_picker_overlay_smoke() {
+    use egui_kittest::kittest::by;
+
     let mut h = PlexiUiHarness::new();
     h.step();
     add_focused_pane(&mut h);
@@ -560,18 +562,137 @@ fn notes_picker_overlay_smoke() {
     let notes_labels = h.harness().get_all_by_label("Notes").count();
     assert_eq!(notes_labels, 1, "the modal title, with no duplicate header");
     assert!(h.harness().query_by_label("global").is_none(), "no tier headers");
-    h.harness().get_by_label("All notes · Tab: current project");
+    assert_layout_surface(&h, "scope_switcher");
+    let selected = |label| {
+        by().role(egui::accesskit::Role::Tab)
+            .label(label)
+            .predicate(|node| node.is_selected() == Some(true))
+    };
+    h.harness().get(selected("All notes"));
+    h.harness().get_by_label("current project");
+    let trace = crate::testing::test_log::capture();
     h.harness().key_press(egui::Key::Tab);
     h.run_steps(2);
-    h.harness().get_by_label("Current project · Tab: all notes");
+    h.harness().get(selected("Current project"));
+    h.harness().get_by_label("all notes");
     h.with_app(|app| {
         assert_eq!(app.notes_picker_filtered().len(), 1);
         assert_eq!(app.notes_picker_entries[app.notes_picker_filtered()[0]].title, "context-note");
     });
     h.harness().key_press(egui::Key::Tab);
     h.run_steps(2);
+    h.harness().get(selected("All notes"));
     h.with_app(|app| assert_eq!(app.notes_picker_filtered().len(), 2));
+    // The icon is a pointer target: it switches scope and the search box
+    // keeps keyboard focus.
+    h.harness()
+        .get_by_role_and_label(egui::accesskit::Role::Tab, "Current project")
+        .click();
+    h.run_steps(2);
+    h.harness().get(selected("Current project"));
+    h.with_app(|app| {
+        assert_eq!(app.notes_picker_filtered().len(), 1);
+        assert_eq!(
+            app.ctx.memory(|memory| memory.focused()),
+            Some(egui::Id::new("notes_picker_search")),
+        );
+    });
+    let toggles: Vec<_> = trace
+        .records()
+        .into_iter()
+        .filter(|(_, line)| line.starts_with("notes_picker: current_project_only="))
+        .collect();
+    assert_eq!(
+        toggles,
+        [true, false, true].map(|scope| (
+            log::Level::Info,
+            format!("notes_picker: current_project_only={scope}"),
+        )),
+    );
     h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
+/// The two scope icons sit inside the Notes search box and a long query stops
+/// showing before the first one, at normal, narrow and raised scale.
+#[test]
+fn notes_scope_icons_sit_in_the_search_box_clear_of_typed_text() {
+    for (width, scale) in [(1168.0, 1.0), (420.0, 1.0), (1168.0, 1.5)] {
+        let mut h = PlexiUiHarness::new_sized_scaled(width, 800.0, scale);
+        add_focused_pane(&mut h);
+        h.with_app_mut(|app| {
+            app.open_notes_picker();
+            app.notes_picker_entries = Vec::new();
+            app.notes_picker_query = "k".repeat(60);
+        });
+        h.run_steps(3);
+        let tabs: Vec<_> = ["All notes", "Current project"]
+            .map(|name| {
+                h.harness()
+                    .get_by_role_and_label(egui::accesskit::Role::Tab, name)
+                    .rect()
+            })
+            .into();
+        let field = h
+            .harness()
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .map(|node| node.rect())
+            .find(|rect| rect.contains_rect(tabs[0]))
+            .expect("a search box holds the icons");
+        for tab in &tabs {
+            assert!(field.contains_rect(*tab), "{width}x{scale}: {tab:?} in {field:?}");
+            assert!(tab.width() >= 20.0 && tab.height() >= 20.0, "{tab:?}");
+        }
+        let text_right = painted_text_clip_right(&mut h, "kkkk");
+        assert!(
+            text_right <= tabs[0].left(),
+            "{width}x{scale}: typed text shows to {text_right}, icons start {}",
+            tabs[0].left()
+        );
+    }
+}
+
+#[test]
+fn screenshot_notes_scope_switcher_states() {
+    for (name, width, height, scale) in [
+        ("normal", 1168.0, 800.0, 1.0),
+        ("narrow", 420.0, 680.0, 1.0),
+        ("raised", 1168.0, 900.0, 1.5),
+    ] {
+        let mut h = PlexiUiHarness::new_sized_scaled(width, height, scale);
+        add_focused_pane(&mut h);
+        let dir = h.workspace_root().to_path_buf();
+        let mk_note = |name: &str, label: Option<&str>| {
+            let path = dir.join(format!("{}.md", name.replace([':', ' '], "-")));
+            let body = format!("{name}\n\nDraft thoughts on {name}.\n- first point\n- second point\n");
+            std::fs::write(&path, &body).expect("write note");
+            crate::notes::NotePickerEntry {
+                path,
+                title: name.to_string(),
+                preview: format!("Draft thoughts on {name}."),
+                search_text: name.to_lowercase(),
+                tier_label: label.map(|s| s.to_string()),
+                modified: None,
+            }
+        };
+        let entries = vec![
+            mk_note("north star: what v1 has to prove", None),
+            mk_note("onboarding copy pass", None),
+            mk_note("ask Sam about the staging cert", Some("global")),
+            mk_note("pricing notes", Some("workspace")),
+        ];
+        h.with_app_mut(|app| {
+            app.open_notes_picker();
+            app.notes_picker_entries = entries;
+            app.notes_picker_selected = 0;
+        });
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(format!("_{name}_all_notes")))
+            .expect("render failed");
+        h.harness().key_press(egui::Key::Tab);
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(format!("_{name}_current_project")))
+            .expect("render failed");
+    }
 }
 
 #[test]

@@ -4271,7 +4271,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plexi"
-version = "0.6.3"
+version = "0.6.5"
 dependencies = [
  "anstream",
  "arboard",
@@ -4294,7 +4294,6 @@ dependencies = [
  "egui_term",
  "egui_tiles",
  "fern",
- "filetime",
  "flate2",
  "fontdue",
  "ignore",

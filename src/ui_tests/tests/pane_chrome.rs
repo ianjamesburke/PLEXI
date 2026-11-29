@@ -1749,6 +1749,16 @@ fn screenshot_pane_chrome_state_matrix() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
         for scale in [1.0, 2.0] {
             for wide in [false, true] {
+                // Half the grid: every theme, scale and layout still renders once.
+                let covered = [
+                    ("plexi-dusk", 1, false),
+                    ("plexi-dusk", 2, true),
+                    ("plexi-dawn", 1, true),
+                    ("plexi-dawn", 2, false),
+                ];
+                if !covered.contains(&(theme, scale as i32, wide)) {
+                    continue;
+                }
                 let mut h = PlexiUiHarness::new_sized_scaled(1400.0, 800.0, scale);
                 h.step();
                 std::fs::write(

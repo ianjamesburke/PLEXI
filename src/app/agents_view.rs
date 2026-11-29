@@ -103,6 +103,16 @@ impl AgentsPaneView {
         }
     }
 }
+/// What a row's stored value is: an agent that exited without `agent done`
+/// left output, not a result.
+fn result_heading(unvalidated: bool) -> &'static str {
+    if unvalidated {
+        "Unvalidated output (no result)"
+    } else {
+        "Result"
+    }
+}
+
 impl View for AgentsPaneView {
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -478,7 +488,7 @@ impl View for AgentsPaneView {
                                         }
                                         if let Some(result) = &row.result {
                                             ui.separator();
-                                            ui.strong("Result");
+                                            ui.strong(result_heading(row.result_unvalidated));
                                             ui.monospace(
                                                 serde_json::to_string_pretty(result)
                                                     .unwrap_or_else(|e| {

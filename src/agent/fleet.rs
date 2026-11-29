@@ -332,6 +332,8 @@ pub struct AgentInput {
     pub failure_detail: Option<String>,
     pub tail: Option<String>,
     pub result: Option<serde_json::Value>,
+    /// `result` is the output of an agent that exited without `agent done`.
+    pub result_unvalidated: bool,
     pub events: Vec<AgentEvent>,
 }
 impl AgentInput {
@@ -394,6 +396,9 @@ pub struct AgentRow {
     pub next_hint: Option<String>,
     pub tail: Option<String>,
     pub result: Option<serde_json::Value>,
+    /// `result` is the output of an agent that exited without `agent done`.
+    #[serde(default)]
+    pub result_unvalidated: bool,
     pub events: Vec<AgentEvent>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -554,6 +559,7 @@ impl AgentsView {
                 next_hint,
                 tail: r.tail,
                 result: r.result,
+                result_unvalidated: r.result_unvalidated,
                 events: if focused == Some(r.pane_id) {
                     vec![]
                 } else {
@@ -639,6 +645,7 @@ mod tests {
             failure_detail: None,
             tail: None,
             result: None,
+            result_unvalidated: false,
             events: vec![],
         }
     }

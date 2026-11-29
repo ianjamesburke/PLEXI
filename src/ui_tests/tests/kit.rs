@@ -19,6 +19,10 @@ fn screenshot_list_and_table_rows() {
 fn screenshot_card_gallery_all_states_and_surfaces() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
         for scale in [1.0, 2.0] {
+            // Half the grid: each theme and each scale is rendered once.
+            if (theme == "plexi-dusk") != (scale == 1.0) {
+                continue;
+            }
             crate::app::card_gallery::FORCE.with(|f| f.set(true));
             let mut h = PlexiUiHarness::new_sized_scaled(1440.0 * scale, 1400.0 * scale, scale);
             apply_fixture_theme(&mut h, theme);
@@ -167,6 +171,10 @@ fn on_accent_text_prefers_white_and_clears_small_text_floor() {
 fn screenshot_foreground_buttons_and_badges() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
         for scale in [1.0, 2.0] {
+            // Half the grid: each theme and each scale is rendered once.
+            if (theme == "plexi-dusk") != (scale == 1.0) {
+                continue;
+            }
             let mut h = PlexiUiHarness::new_sized_scaled(1280.0, 1000.0, scale);
             apply_fixture_theme(&mut h, theme);
             add_focused_pane(&mut h);

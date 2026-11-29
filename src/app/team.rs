@@ -91,7 +91,7 @@ mod tests {
         check_failed_team(Some(2), 2, "PARTIAL");
     }
     #[test]
-    fn clean_unreported_member_degrades_quorum_and_commits_fallback_result() {
+    fn clean_unreported_member_degrades_quorum_and_keeps_its_output_as_diagnostics() {
         let (mut h, workspace) = scripted_fixture();
         let reply = workspace.join("reply.json");
         h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
@@ -110,8 +110,9 @@ mod tests {
         let response: Value =
             serde_json::from_str(&std::fs::read_to_string(reply).unwrap()).unwrap();
         assert_eq!(response["status"], "PARTIAL");
+        assert!(h.app.pane_results[&panes[2]].committed.is_none());
         assert_eq!(
-            h.app.pane_results[&panes[2]].committed.as_ref().unwrap()["unvalidated"],
+            h.app.pane_results[&panes[2]].unvalidated.as_ref().unwrap()["unvalidated"],
             true
         );
         let report = std::fs::read_to_string(workspace.join("out/RESULT.md")).unwrap();
@@ -133,7 +134,8 @@ mod tests {
         h.inject_ipc(serde_json::from_value(json!({"type":"set_agent_state","pane_id":pane,"state":"exited_unreported","agent":"script",
             "event":"HarnessExit","detail":"harness exited with code 0 without agent done"})).unwrap());
         h.hidden_frame();
-        let fallback = h.app.pane_results[&pane].committed.as_ref().unwrap();
+        assert!(h.app.pane_results[&pane].committed.is_none());
+        let fallback = h.app.pane_results[&pane].unvalidated.as_ref().unwrap();
         assert_eq!(fallback["source"], "final_output");
         assert_eq!(fallback["unvalidated"], true);
         assert!(fallback["schema_error"]
@@ -911,7 +913,7 @@ impl PlexiApp {
                     let text = self
                         .pane_results
                         .get(pane)
-                        .and_then(|r| r.committed.as_ref())
+                        .and_then(|r| r.unvalidated.as_ref())
                         .and_then(|value| {
                             value.get("unvalidated_text").or_else(|| value.get("text"))
                         })

@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "plexi"
-version = "0.6.3"
+version = "0.6.5"
 edition = "2021"
 
 [package.metadata.bundle]
@@ -99,8 +99,6 @@ taffy = "0.5"
 # Single-app package artifact `.plexipkg` (stint 0015): gzipped tar + sha256 manifest.
 tar = "0.4"
 flate2 = "1"
-# Copies file and directory times when staging the plugin migration (stint 1413).
-filetime = "0.2"
 sha2 = "0.10"
 wasmtime = "43.0.2"
 wasmtime-wasi = "43.0.2"
@@ -208,6 +206,32 @@ debug = "line-tables-only"
 # profile where the debuginfo saving matters most.
 [profile.test]
 debug = "line-tables-only"
+
+# Wasm guests are compiled by Cranelift inside tests. Unoptimized Cranelift
+# dominated the host suite (stint 1839); the dependencies that compile and
+# validate wasm are optimized in dev and test builds. Release is unchanged.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+[profile.dev.package.regalloc2]
+opt-level = 3
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+[profile.dev.package.wasmparser]
+opt-level = 3
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+[profile.dev.package.wasmtime]
+opt-level = 3
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
 
 [dev-dependencies]
 plexi-host-model = { path = "crates/plexi-host-model", features = ["test-support"] }

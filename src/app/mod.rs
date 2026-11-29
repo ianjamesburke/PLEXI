@@ -47,7 +47,7 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
-pub(crate) mod plugin_migration;
+pub(crate) mod retired_layout;
 pub(crate) mod python_env;
 pub(crate) mod quit;
 pub(crate) mod quit_state;
@@ -922,10 +922,11 @@ pub(crate) fn handle_socket_line_in(
             })
         });
     let line = legacy_notify.as_deref().unwrap_or(line);
+    let request_type = &request_type_of(line);
     match serde_json::from_str::<plexi_protocol::HostRequest>(line) {
         Ok(mut cmd) => {
             if let Some(field) = plexi_protocol::removed_payload_identity_field(&cmd) {
-                refuse_removed_field(ack_writer, field);
+                refuse_removed_field(ack_writer, request_type, field);
                 return;
             }
             let mut reply_token = crate::rpc::extract_response_file_token(line);
@@ -985,21 +986,20 @@ pub(crate) fn handle_socket_line_in(
                 plexi_protocol::HostRequest::Notify { .. }
                     | plexi_protocol::HostRequest::DismissNotification { .. }
             ) || reply_token.is_none();
-            if needs_identity_ack {
-                // The witness was captured synchronously in the accept loop,
-                // before this connection reached a thread. A fire-and-forget
-                // CLI (`plexi notify`) blocks on this byte before exiting, so
-                // it cannot exit before the host read its lineage. A write
-                // failure is logged, not fatal: the request is still queued.
-                if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
-                    log::warn!("pane_ipc: peer identity ack write failed: {e}");
-                }
+            // A reply is written on the same connection, so there the ack goes
+            // first; with no reply it follows the queueing below.
+            if needs_identity_ack && reply_token.is_some() {
+                write_identity_ack(ack_writer);
             }
             if let Some(ref token) = reply_token {
                 if let Some(reply_stream) = ack_writer.clone_reply_stream() {
                     if !crate::rpc::ReplyRegistry::register(token.clone(), reply_stream) {
                         log::warn!("pane_ipc: refusing duplicate reply registration");
-                        if let Err(error) = ack_writer.write_all(br#"{"error":"a reply is already pending for this correlation label","error_code":"duplicate_reply_registration"}"#) {
+                        let refusal = serde_json::json!({
+                            "error": "a reply is already pending for this correlation label",
+                            "error_code": "duplicate_reply_registration",
+                        });
+                        if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &refusal)) {
                             log::warn!("pane_ipc: could not report duplicate reply registration: {error}");
                         }
                         return;
@@ -1031,6 +1031,11 @@ pub(crate) fn handle_socket_line_in(
             };
             if mailbox.send(message).is_ok() {
                 log::debug!("pane_ipc: request queued — mailbox wakes idle UI thread");
+                // Queued first: the sender may exit on this byte, and its
+                // process exit must not overtake what it reported.
+                if needs_identity_ack && reply_token.is_none() {
+                    write_identity_ack(ack_writer);
+                }
             } else if let Some(ref token) = reply_token {
                 crate::rpc::ReplyRegistry::remove(token);
             }
@@ -1040,7 +1045,7 @@ pub(crate) fn handle_socket_line_in(
                 .ok()
                 .and_then(|frame| plexi_protocol::removed_identity_field(&frame))
             {
-                refuse_removed_field(ack_writer, field);
+                refuse_removed_field(ack_writer, request_type, field);
                 return;
             }
             let kind = serde_json::from_str::<serde_json::Value>(line)
@@ -1074,15 +1079,22 @@ pub(crate) fn handle_socket_line_in(
             // A caller waiting on a reply (an older or newer CLI sending a
             // field this host does not accept) gets the reason, not a timeout.
             if crate::rpc::extract_response_file_token(line).is_some() {
+                let host = crate::distribution::build_info();
+                let error = e.to_string();
+                // The list of every known request name buries the reason.
+                let reason = error.split(", expected one of").next().unwrap_or(&error);
+                log::info!("pane_ipc: refused unreadable request outcome=invalid_request");
                 let reply = serde_json::json!({
                     "ok": false,
                     "error_code": "invalid_request",
                     "error": format!(
-                        "this Plexi host could not read the request ({e}); the CLI and host \
-                         versions differ, so use the plexi-<channel> CLI that matches this host"
+                        "this Plexi host ({}) could not read the request ({reason}); the CLI and \
+                         host versions differ, so use the plexi-<channel> CLI that matches this host",
+                        crate::distribution::version_text()
                     ),
+                    "host": host,
                 });
-                if let Err(error) = ack_writer.write_all(reply.to_string().as_bytes()) {
+                if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &reply)) {
                     log::warn!("pane_ipc: could not report the parse error: {error}");
                 }
             }
@@ -1090,11 +1102,31 @@ pub(crate) fn handle_socket_line_in(
     }
 }
 
+/// The witness was captured synchronously in the accept loop, before this
+/// connection reached a thread. A fire-and-forget CLI (`plexi notify`) blocks
+/// on this byte before exiting, so it cannot exit before the host read its
+/// lineage. A write failure is logged, not fatal: the request is still queued.
+fn write_identity_ack(ack_writer: &mut impl SocketAckWriter) {
+    if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
+        log::warn!("pane_ipc: peer identity ack write failed: {e}");
+    }
+}
+
+/// The request's `type`, without copying its payload out of the line.
+fn request_type_of(line: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_str::<Frame>(line).map_or_else(|_| String::new(), |frame| frame.kind)
+}
+
 /// Tell an older client which identity field this host no longer reads.
-fn refuse_removed_field(ack_writer: &mut impl SocketAckWriter, field: &str) {
+fn refuse_removed_field(ack_writer: &mut impl SocketAckWriter, request_type: &str, field: &str) {
     log::info!("pane_ipc: refused removed identity field={field} outcome=removed_field");
     let reply = plexi_protocol::removed_field_reply(field);
-    if let Err(error) = ack_writer.write_all(reply.to_string().as_bytes()) {
+    if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &reply)) {
         log::warn!("pane_ipc: could not report removed field {field}: {error}");
     }
 }
@@ -1279,7 +1311,7 @@ fn handle_socket_connection(
         if let Some(frame) = frame {
             if val.get("from_pane_id").is_some() {
                 let mut ack: Vec<u8> = Vec::new();
-                refuse_removed_field(&mut ack, "from_pane_id");
+                refuse_removed_field(&mut ack, "", "from_pane_id");
                 if let Err(error) = writeln!(write_half, "{}", String::from_utf8_lossy(&ack)) {
                     log::info!("pane_ipc: could not report removed field: {error}");
                 }

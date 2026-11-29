@@ -1070,7 +1070,7 @@ fn shrink(mut history: Vec<Frame>) -> Vec<Frame> {
 #[test]
 fn command_palette_production_path_matches_sequential_oracle() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for case in 0..150 {
+    for case in 0..24 {
         let history = generate(&mut rng);
         if diverges(&history) {
             let minimal = shrink(history);

@@ -597,7 +597,7 @@ fn register_top_view_tool(h: &HostHarness, pane_id: u64, plugin_id: &str, tool: 
 /// Cover `pane_id` with a builtin view the way `place_view_pane` does for
 /// `hint = "overlay"`: the overlay reuses the pane id and stashes the covered
 /// pane in `overlay_replaced`.
-fn overlay_view_on(h: &mut HostHarness, pane_id: u64, manifest_id: &str) {
+pub(super) fn overlay_view_on(h: &mut HostHarness, pane_id: u64, manifest_id: &str) {
     let cwd = h.workspace_root();
     let covered = h.app.windows[0].push_overlay(pane_id, |covered| {
         crate::host::pane::Pane::View(Box::new(crate::host::pane::ViewPane {
@@ -1373,23 +1373,24 @@ fn write_restore_fixture_plugin(parent: &std::path::Path, plugin_id: &str) -> st
     plugin_dir
 }
 
-/// stint 0680 + stint 0686 — a saved Python view pane's `plugin_id` must be the
-/// real manifest id (never the runtime kind), it must carry enough launch
-/// context to relaunch, and booting a fresh
-/// `HostHarness::from_profile_dir` against the saved profile must reconstruct
-/// the workspace through `restore_workspace` so the restored pane resolves the
-/// same state paths.
+/// Stint 1314: a saved view whose workspace still holds the pre-0.5 `apps/`
+/// folder blocks the restore, naming the folder; the saved file and the folder
+/// are left as found.
 #[test]
-fn plugin_rename_044_installed_layout_restores_live_python_view() {
+fn saved_view_in_an_old_apps_folder_blocks_the_restore_untouched() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let old = workspace
+        .path()
+        .join(crate::config::workspace_channel_dir())
+        .join("apps");
+    std::fs::create_dir_all(&old).unwrap();
     let mut harness = HostHarness::new();
     let profile = harness.profile_dir().to_path_buf();
-    let old = profile.join("apps");
-    std::fs::create_dir_all(&old).unwrap();
     let plugin_dir = write_restore_fixture_plugin(&old, "legacy");
     harness
         .app
         .trust_plugin_path_for_test(&plugin_dir.to_string_lossy());
-    let pane_id = harness
+    harness
         .app
         .launch_view_by_path_with_layout_no_review_modal(
             &plugin_dir.to_string_lossy(),
@@ -1399,32 +1400,24 @@ fn plugin_rename_044_installed_layout_restores_live_python_view() {
         )
         .unwrap()
         .unwrap();
-    let original_paths = harness.app.windows[harness.app.active_window].panes[&pane_id]
-        .as_view()
-        .unwrap()
-        .runtime
-        .state_paths();
-    harness.app.save_workspace_now();
-    // Produce the exact old package and serialized launch shape. The disk
-    // layout keys intentionally retain their 0.4.4 spelling.
-    std::fs::write(plugin_dir.join("manifest.toml"),
-        "schema_version = 1\n[app]\nid = 'legacy'\nname = 'Legacy'\ntype = 'app'\nentry = 'main.py'\nversion = '0.4.4'\n[runtime]\npython_compat = true\n").unwrap();
-    // The migrated copy is a profile install, so its restore waits for an
-    // allow of exactly that copy (stint 1398); allow it as a click does.
-    crate::app::plugin_migration::migrate(&profile).unwrap();
-    crate::host::plugin_admission::PluginAdmission::new(&profile, &profile.join("plugins"))
-        .allow_copy_for_test("legacy", &profile.join("plugins/legacy"));
-    let restored = HostHarness::from_profile_dir(&profile);
-    let pane = restored.app.windows[restored.app.active_window].panes[&pane_id]
-        .as_view()
-        .unwrap();
-    assert_eq!(pane.manifest_id, "legacy");
-    assert!(matches!(pane.runtime, ViewRuntime::Python(_)));
-    assert_eq!(pane.runtime.state_paths(), original_paths);
-    assert!(profile.join("plugins/legacy/manifest.toml").is_file());
-    assert!(profile
-        .join("migration-plugin-v2/apps/legacy/manifest.toml")
-        .is_file());
+    assert!(harness.app.save_workspace_now());
+    let manifest = std::fs::read(plugin_dir.join("manifest.toml")).unwrap();
+    let path = crate::workspace::workspace_path_in(&profile);
+    let saved = std::fs::read(&path).unwrap();
+
+    let mut restored = HostHarness::from_profile_dir(&profile);
+    let block = restored
+        .app
+        .workspace_save_block()
+        .expect("the old layout blocks saves");
+    assert!(block.contains(&old.display().to_string()), "{block}");
+    restored.app.mark_workspace_dirty();
+    assert!(!restored.app.save_workspace_now());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(
+        std::fs::read(plugin_dir.join("manifest.toml")).unwrap(),
+        manifest
+    );
 }
 
 #[test]
@@ -1517,6 +1510,12 @@ fn workspace_saved_with_a_hidden_pane_restores_it_visible_and_focusable() {
     );
 }
 
+/// stint 0680 + stint 0686 — a saved Python view pane's `plugin_id` must be the
+/// real manifest id (never the runtime kind), it must carry enough launch
+/// context to relaunch, and booting a fresh
+/// `HostHarness::from_profile_dir` against the saved profile must reconstruct
+/// the workspace through `restore_workspace` so the restored pane resolves the
+/// same state paths.
 #[test]
 fn saved_python_view_pane_restores_as_that_view() {
     let tmp = tempfile::tempdir().expect("tempdir");

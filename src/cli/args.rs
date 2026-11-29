@@ -1269,7 +1269,8 @@ pub struct NotifyPostArgs {
     /// How many seconds before the notification disappears (0 = stays until dismissed)
     #[arg(long, default_value = "0")]
     pub timeout: u64,
-    /// How many seconds to wait for a choice response (0 = wait indefinitely)
+    /// How many seconds to wait for a choice response (0 = wait indefinitely).
+    /// Exits 2 when it expires, 1 when Plexi closes the connection first.
     #[arg(long, default_value = "0")]
     pub wait_timeout: u64,
     /// Which panes see this notification: window, context, or global
@@ -2113,7 +2114,8 @@ pub enum PaneCmd {
         pane_id: Option<PaneTarget>,
     },
     /// Wait for current idle, blocked, or exited state; print its lifecycle record.
-    /// Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure.
+    /// Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that
+    /// closes or exits before it is idle or blocked.
     Wait {
         /// Target pane id or name. Defaults to the current pane (PLEXI_PANE_ID).
         pane_id: Option<PaneTarget>,
@@ -2583,7 +2585,11 @@ pub enum PaneCmd {
     /// `error_code: "no_result_yet"` when no result has been written yet (or on
     /// `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when
     /// the last attempted write was rejected and no valid result has been
-    /// committed yet.
+    /// committed yet. An agent that exited without `agent done` has no result:
+    /// exits 1 with `error_code: "exited_unreported"` and prints its final
+    /// output on stderr as unvalidated.
+    /// With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane
+    /// closed or its process ended without a result.
     #[command(args_conflicts_with_subcommands = true)]
     Result {
         #[command(subcommand)]
@@ -2610,7 +2616,10 @@ pub enum PaneResultCmd {
     /// Exits 0 and prints the validated JSON object when committed, exits 2
     /// (`no_result_yet` or `--wait` `timeout`) when no result has been written
     /// yet, or exits 1 (`invalid_result`) when the last write was rejected by
-    /// schema validation and not yet corrected.
+    /// schema validation and not yet corrected, or (`exited_unreported`) when
+    /// the agent exited without `agent done`.
+    /// With `--wait`, exits 1 (`pane_ended`) when the pane closed or its
+    /// process ended first.
     Read {
         /// Pane id or name (positional form). Defaults to PLEXI_PANE_ID.
         #[arg(conflicts_with = "pane_id_flag")]
@@ -2704,7 +2713,8 @@ pub enum PaneSlotCmd {
     },
     /// Block until a slot's value matches a pattern, then print it.
     ///
-    /// Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error.
+    /// Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error or when the pane closes or
+    /// its process ends first.
     /// A slot whose current value already matches returns immediately.
     Wait {
         /// Slot name
@@ -3439,6 +3449,11 @@ pub enum AgentCmd {
     /// Blocks until every specified child pane has reported completion (or exited/failed) or `--timeout`
     /// expires. Results pulled via `agent wait` are consumed so the host does not re-deliver them as a
     /// duplicate idle-batch turn to the parent pane.
+    ///
+    /// Exits 0 when every child reported `completed`, 1 when any child failed or exited without
+    /// `agent done`, or on error; results print on both. Exits 2 when the host's `--timeout`
+    /// expires, with nothing on stdout (with `--json`, the host's timeout reply): run the same wait
+    /// again. No answer from the host at all is an error, exit 1.
     ///
     /// Example: plexi agent wait 42 43 --timeout 300
     Wait {
