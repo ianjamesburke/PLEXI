@@ -1722,6 +1722,9 @@ impl PlexiApp {
                 );
                 let mut value = crate::distribution::build_info();
                 value["pid"] = serde_json::json!(std::process::id());
+                // Refusals of raw-bytes verbs carry the error frame, so an
+                // unframed reply to one is always a value.
+                value["refusals_framed"] = serde_json::json!(true);
                 value["core_only"] = serde_json::json!(self.config.core_only.unwrap_or(false));
                 write_json_response(response_file, value);
             }

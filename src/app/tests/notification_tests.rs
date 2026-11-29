@@ -886,24 +886,15 @@ fn enqueue_notification_rejects_when_live_queue_is_full() {
 }
 
 /// Stint 1604: a notice about the user's own data is admitted when the live
-/// queue is full; rejecting it would lose it for good (the set-aside already
-/// happened and is never re-detected).
+/// queue is full.
 #[test]
-fn set_aside_notice_is_delivered_when_the_live_queue_is_full() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("migration-plugin-v2")).unwrap();
-    std::fs::write(
-        root.path().join("migration-plugin-v2/complete"),
-        "schema=2\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(root.path().join("plugins/logs")).unwrap();
-    std::fs::create_dir_all(root.path().join("apps/logs")).unwrap();
-    std::fs::write(root.path().join("apps/.core_build"), "0.4.6-build").unwrap();
-    crate::app::plugin_migration::migrate(root.path()).unwrap();
-    let aside = root.path().display().to_string();
+fn integrity_notice_is_delivered_when_the_live_queue_is_full() {
+    let profile = tempfile::tempdir().unwrap();
+    let workspace = crate::workspace::workspace_path_in(profile.path());
+    std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
+    std::fs::write(&workspace, b"{corrupt workspace").unwrap();
 
-    let mut h = HostHarness::new();
+    let mut h = HostHarness::from_profile_dir(profile.path().to_path_buf());
     let limit = crate::app::notifications::MAX_PENDING_NOTIFICATIONS;
     h.app.pending_notifications = (0..limit)
         .map(|index| PendingNotification {
@@ -911,13 +902,13 @@ fn set_aside_notice_is_delivered_when_the_live_queue_is_full() {
             ..Default::default()
         })
         .collect();
-    h.app.surface_set_aside_apps(root.path());
+    h.app.surface_workspace_load_failure();
     assert!(
         h.app
             .pending_notifications
             .iter()
-            .any(|n| n.title == "Old apps folder moved aside" && n.body.contains(&aside)),
-        "the set-aside notice must be admitted past the cap"
+            .any(|n| n.title == "Workspace not restored"),
+        "the notice must be admitted past the cap"
     );
 }
 
@@ -2427,57 +2418,4 @@ fn host_condition_notices_show_once_across_launches_and_clear_when_resolved() {
         "a resolved condition clears its notice"
     );
     assert_eq!(std::fs::read(&workspace).unwrap(), layout);
-}
-
-/// Stint 1604: an `apps/` that profile initialization moved aside is shown to
-/// the user once at launch, naming where it went.
-#[test]
-fn set_aside_apps_folder_is_reported_once_at_launch() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("migration-plugin-v2")).unwrap();
-    std::fs::write(
-        root.path().join("migration-plugin-v2/complete"),
-        "schema=2\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(root.path().join("plugins/sudoku")).unwrap();
-    std::fs::create_dir_all(root.path().join("apps/sudoku")).unwrap();
-    std::fs::write(root.path().join("apps/.core_build"), "0.4.6-build").unwrap();
-    crate::app::plugin_migration::migrate(root.path()).unwrap();
-    let aside = std::fs::read_dir(root.path())
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("apps.old-")
-        })
-        .expect("apps/ was moved aside");
-
-    let mut h = HostHarness::new();
-    h.app.surface_set_aside_apps(root.path());
-    let aside = aside.display().to_string();
-    let notice = h
-        .app
-        .pending_notifications
-        .iter()
-        .find(|n| n.title == "Old apps folder moved aside" && n.body.contains(&aside))
-        .expect("the set-aside is shown to the user");
-    assert!(
-        notice.body.contains("Nothing was deleted"),
-        "{}",
-        notice.body
-    );
-    h.app.surface_set_aside_apps(root.path());
-    assert_eq!(
-        h.app
-            .pending_notifications
-            .iter()
-            .filter(|n| n.body.contains(&aside))
-            .count(),
-        1,
-        "reported once"
-    );
 }

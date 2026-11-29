@@ -31,7 +31,6 @@ pub(crate) fn shows_window(is_host_startup: bool, background: bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartupErrorView {
     pub(crate) title: String,
-    pub(crate) plugin: Option<String>,
     pub(crate) file: Option<String>,
     pub(crate) reason: String,
     pub(crate) fix: Option<String>,
@@ -43,23 +42,16 @@ impl StartupErrorView {
     pub(crate) fn from_error(error: &ProfileInitError, log_path: &Path) -> Self {
         let log_path = log_path.display().to_string();
         match error {
-            ProfileInitError::Migration(failure) => Self {
-                title: "Plexi could not update your plugins".into(),
-                plugin: failure.package.clone(),
-                file: failure.file.as_ref().map(|file| file.display().to_string()),
-                reason: plain_text(&failure.plain_reason),
-                fix: failure
-                    .hint
-                    .as_deref()
-                    .map(|hint| sentence_case(&plain_text(hint))),
-                reassurance: failure
-                    .unchanged
-                    .then(|| "Nothing was moved or changed.".to_owned()),
+            ProfileInitError::RetiredLayout(error) => Self {
+                title: "Plexi cannot read your old plugins".into(),
+                file: Some(error.path.display().to_string()),
+                reason: error.reason.clone(),
+                fix: Some(error.fix.clone()),
+                reassurance: Some("Nothing was moved or changed.".into()),
                 log_path,
             },
             ProfileInitError::UnsafeProfile(message) | ProfileInitError::Other(message) => Self {
                 title: "Plexi could not prepare its profile".into(),
-                plugin: None,
                 file: None,
                 reason: plain_text(message),
                 fix: None,
@@ -75,7 +67,6 @@ impl StartupErrorView {
     pub(crate) fn host_lock_failure(reason: &str, log_path: &Path) -> Self {
         Self {
             title: "Plexi could not check for another running copy".into(),
-            plugin: None,
             file: None,
             reason: plain_text(reason),
             fix: Some(
@@ -90,9 +81,6 @@ impl StartupErrorView {
     /// Everything on screen as plain text, for the Copy details action.
     pub(crate) fn details(&self) -> String {
         let mut lines = vec![self.title.clone()];
-        if let Some(plugin) = &self.plugin {
-            lines.push(format!("Plugin: {plugin}"));
-        }
         if let Some(file) = &self.file {
             lines.push(format!("File: {file}"));
         }
@@ -112,13 +100,6 @@ impl StartupErrorView {
 /// and log keep the original strings.
 fn plain_text(text: &str) -> String {
     text.replace('`', "")
-}
-
-fn sentence_case(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -156,9 +137,6 @@ impl StartupErrorApp {
         let response = ActionModal::new("startup_error", &view.title, &actions)
             .default_action("quit")
             .show(&ctx, colors, |ui| {
-                if let Some(plugin) = &view.plugin {
-                    field(ui, "Plugin", plugin, false, colors);
-                }
                 if let Some(file) = &view.file {
                     field(ui, "File", file, true, colors);
                 }
@@ -233,8 +211,8 @@ pub(crate) fn show(view: StartupErrorView, colors: Colors) -> eframe::Result {
 
 /// Report a failed profile initialization and exit with status 1. A CLI
 /// command's (and a host lock's) failure happens before the logger exists, so
-/// this brings it up, replays the buffered failure into `plexi.log`, then
-/// prints the CLI line and, for a GUI launch, opens the window.
+/// this brings it up, then logs the failure, prints the CLI line and, for a
+/// GUI launch, opens the window.
 pub(crate) fn exit_on_profile_init_failure(error: &ProfileInitError, show_window: bool) -> ! {
     // The profile log and configuration may themselves be behind the link.
     if !matches!(error, ProfileInitError::UnsafeProfile(_)) {
@@ -245,7 +223,6 @@ pub(crate) fn exit_on_profile_init_failure(error: &ProfileInitError, show_window
             log_config.retention_days.unwrap_or(30),
             !show_window,
         );
-        crate::app::plugin_migration::replay_early_traces();
     }
     report_profile_init_failure(error, show_window)
 }
@@ -276,7 +253,7 @@ fn released_then<H, T>(held: H, report: impl FnOnce() -> T) -> T {
 /// with status 1.
 fn report_profile_init_failure(error: &ProfileInitError, show_window: bool) -> ! {
     log::error!(
-        "startup: profile initialization failed, exiting with status 1 (window={show_window})"
+        "startup: profile initialization failed, exiting with status 1 (window={show_window}): {error}"
     );
     log::logger().flush();
     if matches!(error, ProfileInitError::UnsafeProfile(_)) {
@@ -328,9 +305,8 @@ pub(crate) fn exit_with_startup_error(view: StartupErrorView, show_window: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::plugin_migration::MigrationFailure;
 
-    /// Codex r2 on PR #3264: a host whose migration failed held `host.lock`
+    /// Codex r2 on PR #3264: a host whose initialization failed held `host.lock`
     /// and `initialization.lock` while its error window waited, so a retry
     /// stalled on the lock and probes saw a host with no endpoint.
     #[test]
@@ -355,9 +331,6 @@ mod tests {
         assert_eq!(presence, Presence::NotRunning, "host.lock was still held");
         assert!(init_lock_free, "initialization.lock was still held");
     }
-
-    const MISSING_TYPE: &str =
-        "schema_version = 1\n[app]\nid = 'brokenpkg'\nname = 'Broken'\nentry = 'main.py'\n";
 
     /// Critic on PR #3133: a profile lock that cannot be taken is shown with
     /// what failed and what to do.
@@ -384,14 +357,12 @@ mod tests {
         assert_eq!(view.log_path, "/tmp/plexi.log");
     }
 
-    fn migration_error() -> ProfileInitError {
+    fn retired_layout_error() -> ProfileInitError {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("apps/brokenpkg");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("manifest.toml"), MISSING_TYPE).unwrap();
-        let failure: Box<MigrationFailure> = crate::app::plugin_migration::migrate(root.path())
-            .expect_err("manifest without a type cannot migrate");
-        ProfileInitError::Migration(failure)
+        std::fs::create_dir_all(root.path().join("apps/notes")).unwrap();
+        ProfileInitError::RetiredLayout(
+            crate::app::retired_layout::check(root.path()).expect_err("apps/ is retired"),
+        )
     }
 
     #[test]
@@ -402,117 +373,42 @@ mod tests {
         assert!(!shows_window(false, true));
     }
 
+    /// The window draws plain text, so it carries no Markdown code marks.
     #[test]
-    fn view_names_package_file_reason_and_fix_and_reassures() {
-        let view = StartupErrorView::from_error(&migration_error(), Path::new("/p/plexi.log"));
-        assert_eq!(view.plugin.as_deref(), Some("brokenpkg"));
+    fn view_names_the_path_reason_and_fix_and_reassures() {
+        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
+        let details = view.details();
         let file = view.file.expect("file");
-        assert!(file.ends_with("apps/brokenpkg/manifest.toml"), "{file}");
-        assert_eq!(
-            view.reason,
-            "This plugin's manifest has no type, so Plexi cannot tell how to convert it."
-        );
+        assert!(file.ends_with("/apps"), "{file}");
+        assert!(view.reason.contains("before Plexi 0.5"), "{}", view.reason);
         let fix = view.fix.expect("fix");
-        assert!(
-            fix.starts_with("Add type = \"app\" to [app] in the named manifest"),
-            "sentence case: {fix}"
-        );
+        assert!(fix.contains("Plexi 0.5.2") && fix.contains(&file), "{fix}");
         assert_eq!(
             view.reassurance.as_deref(),
             Some("Nothing was moved or changed.")
         );
         assert_eq!(view.log_path, "/p/plexi.log");
-    }
-
-    fn error_for_manifest(manifest: &str) -> ProfileInitError {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("apps/pkg");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
-        ProfileInitError::Migration(crate::app::plugin_migration::migrate(root.path()).unwrap_err())
-    }
-
-    /// The window draws plain text: no Markdown code marks and no internal
-    /// vocabulary, for every failure class a user can reach.
-    #[test]
-    fn no_text_in_the_window_has_backticks_or_internal_wording() {
-        let app = "[app]\nid = 'pkg'\ntype = 'app'\nentry = 'main.py'\n";
-        let mut errors: Vec<ProfileInitError> = [
-            "schema_version = 1\n[app\n".to_owned(),
-            "name = 'x'\n".to_owned(),
-            "schema_version = 1\n".to_owned(),
-            "schema_version = 1\napp = 3\n".to_owned(),
-            "schema_version = 1\n[app]\nname = 'B'\ntype = 'app'\nentry = 'main.py'\n".into(),
-            MISSING_TYPE.to_owned(),
-            "schema_version = 1\n[app]\nid = 'pkg'\ntype = 'rust'\nentry = 'main.py'\n".into(),
-            "schema_version = 1\n[app]\nid = 'pkg'\ntype = 'app'\n".into(),
-            format!("schema_version = 1\nruntime = 3\n{app}"),
-            format!("schema_version = 1\n{app}[runtime]\nkind = 7\n"),
-        ]
-        .iter()
-        .map(|manifest| error_for_manifest(manifest))
-        .collect();
-        for setup in [
-            |root: &Path| std::fs::write(root.join("apps.toml"), "schema_version = 7\n").unwrap(),
-            |root: &Path| std::fs::write(root.join("apps.toml"), "[[app\n").unwrap(),
-            |root: &Path| {
-                std::fs::create_dir(root.join("apps")).unwrap();
-                std::fs::create_dir(root.join("plugins")).unwrap();
-            },
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            setup(root.path());
-            errors.push(ProfileInitError::Migration(
-                crate::app::plugin_migration::migrate(root.path()).unwrap_err(),
-            ));
-        }
-        for error in &errors {
-            let view = StartupErrorView::from_error(error, Path::new("/p/plexi.log"));
-            let details = view.details();
-            let shown = [
-                Some(view.title.as_str()),
-                view.plugin.as_deref(),
-                view.file.as_deref(),
-                Some(view.reason.as_str()),
-                view.fix.as_deref(),
-                view.reassurance.as_deref(),
-                Some(details.as_str()),
-            ];
-            for text in shown.into_iter().flatten() {
-                assert!(!text.contains('`'), "backtick in window text: {text}");
-            }
-            assert!(
-                !view.reason.to_lowercase().contains("legacy"),
-                "internal wording: {}",
-                view.reason
-            );
-            assert!(
-                view.fix.is_some(),
-                "every class names a fix: {}",
-                view.reason
-            );
-        }
+        assert!(!details.contains('`'), "{details}");
     }
 
     #[test]
-    fn non_migration_failure_has_no_plugin_file_or_reassurance() {
+    fn other_failures_have_no_file_or_reassurance() {
         let view = StartupErrorView::from_error(
             &ProfileInitError::Other("create /x: denied".into()),
             Path::new("/p/plexi.log"),
         );
         assert_eq!(view.title, "Plexi could not prepare its profile");
-        assert!(view.plugin.is_none() && view.file.is_none() && view.reassurance.is_none());
+        assert!(view.file.is_none() && view.reassurance.is_none());
         assert_eq!(view.reason, "create /x: denied");
     }
 
     #[test]
     fn copy_details_carries_every_line_shown() {
-        let view = StartupErrorView::from_error(&migration_error(), Path::new("/p/plexi.log"));
+        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
         let details = view.details();
         for expected in [
-            "Plugin: brokenpkg",
-            "Reason: This plugin's manifest has no type, so Plexi cannot tell how to convert it.",
-            "Fix: Add type = \"app\"",
+            "Reason: This is the plugin folder from before Plexi 0.5",
+            "Fix: Open this profile or workspace once with Plexi 0.5.2",
             "Nothing was moved or changed.",
             "Log: /p/plexi.log",
         ] {
@@ -550,13 +446,11 @@ mod tests {
     #[test]
     fn modal_shows_every_field_and_both_actions() {
         use egui_kittest::kittest::Queryable;
-        let view = StartupErrorView::from_error(&migration_error(), Path::new("/p/plexi.log"));
+        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
         let h = harness(egui::vec2(720.0, 520.0), view);
-        h.get_by_label("Plexi could not update your plugins");
-        h.get_by_label("brokenpkg");
-        h.get_by_label(
-            "This plugin's manifest has no type, so Plexi cannot tell how to convert it.",
-        );
+        h.get_by_label("Plexi cannot read your old plugins");
+        h.get_by_label_contains("before Plexi 0.5");
+        h.get_by_label_contains("Plexi 0.5.2");
         h.get_by_label("Nothing was moved or changed.");
         h.get_by_label_contains("Copy details");
         h.get_by_label_contains("Quit");
@@ -565,7 +459,7 @@ mod tests {
     /// Run the window under a harness, apply one interaction, and return what
     /// the app asked the process to do.
     fn drive(interact: impl FnOnce(&mut egui_kittest::Harness<'_>)) -> Option<StartupAction> {
-        let view = StartupErrorView::from_error(&migration_error(), Path::new("/p/plexi.log"));
+        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
         let colors = crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default());
         let mut app = StartupErrorApp::new(view, colors);
         let seen = std::cell::RefCell::new(None);
@@ -608,7 +502,7 @@ mod tests {
 
     fn shot(size: egui::Vec2, test_name: &str) {
         let view = StartupErrorView::from_error(
-            &migration_error(),
+            &retired_layout_error(),
             Path::new("/Users/someone/.plexi-beta/plexi.log"),
         );
         let mut h = harness(size, view);

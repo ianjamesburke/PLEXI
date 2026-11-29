@@ -101,7 +101,7 @@ fn core_only_registry_stays_empty_after_rescan_and_context_changes() {
         let plugin = root
             .path()
             .join(crate::config::workspace_channel_dir())
-            .join("apps/probe");
+            .join("plugins/probe");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join("manifest.toml"), "schema_version = 2\n\n[plugin]\nid = 'probe'\nname = 'Probe'\nversion = '0.1.0'\n\n[runtime]\nkind = \"python\"\nentry = 'run.sh'\n\n[[contributes.views]]\nid = \"probe.main\"\ndefault = true\n").unwrap();
         std::fs::write(plugin.join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();

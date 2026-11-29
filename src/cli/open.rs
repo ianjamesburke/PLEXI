@@ -100,7 +100,7 @@ fn agent_boot_outcome(reply: HostReply) -> AgentBootOutcome {
         HostReply::Transport(error) => {
             return AgentBootOutcome {
                 stdout: None,
-                stderr: vec![format!("error: {error}")],
+                stderr: vec![format!("error: {}", super::reply::transport_reason(&error))],
                 exit_code: 1,
             };
         }
@@ -639,13 +639,12 @@ mod open_cli_tests {
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept open connection");
             let mut line = String::new();
-            BufReader::new(stream)
+            BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("read open payload");
             let payload: Value = serde_json::from_str(&line).expect("open payload json");
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             if let Some(response_file) = payload.get("response_file").and_then(|v| v.as_str()) {
-                // The CLI returns as soon as the path exists. A plain write can
-                // be observed empty; the host's atomic rename is the contract.
                 assert!(
                     crate::rpc::write_response(response_file, br#"{"pane_id":123}"#),
                     "write open response"
@@ -731,8 +730,11 @@ mod open_cli_tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept open connection");
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).ok();
+            BufReader::new(&stream).read_line(&mut line).ok();
             let payload: Option<Value> = serde_json::from_str(&line).ok();
+            if let Some(payload) = &payload {
+                crate::cli::test_env::hold_reply_stream(payload, stream);
+            }
             if let Some(response_file) = payload
                 .as_ref()
                 .and_then(|p| p.get("response_file"))
@@ -965,11 +967,12 @@ mod agent_boot_tests {
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept spawn connection");
             let mut line = String::new();
-            BufReader::new(stream)
+            BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("read spawn payload");
             let payload: serde_json::Value =
                 serde_json::from_str(&line).expect("spawn payload json");
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             // Stand in for the host: answer the boot so the CLI can return.
             let response_file = payload["response_file"]
                 .as_str()
@@ -1018,11 +1021,12 @@ mod agent_boot_tests {
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept spawn connection");
             let mut line = String::new();
-            BufReader::new(stream)
+            BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("read spawn payload");
             let payload: serde_json::Value =
                 serde_json::from_str(&line).expect("spawn payload json");
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             let response_file = payload["response_file"].as_str().expect("response file");
             assert!(
                 crate::rpc::write_response(response_file, br#"{"pane_id":7}"#),

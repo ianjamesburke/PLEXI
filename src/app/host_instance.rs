@@ -480,10 +480,11 @@ mod tests {
                 };
                 stream.set_nonblocking(false).unwrap();
                 let mut line = String::new();
-                std::io::BufReader::new(stream)
+                std::io::BufReader::new(&stream)
                     .read_line(&mut line)
                     .unwrap();
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                crate::cli::test_env::hold_reply_stream(&request, stream);
                 let file = request["response_file"].as_str().unwrap();
                 let reply = match request.get("root").and_then(|r| r.as_str()) {
                     Some(root) => {

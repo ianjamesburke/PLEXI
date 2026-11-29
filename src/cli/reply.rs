@@ -56,7 +56,15 @@ impl Refusal {
             self.code,
             self.timed_out
         );
-        format!("error: {}", self.coded_reason())
+        let reason = self.coded_reason();
+        // Only the socket listener's parse refusal names the host build.
+        match self.fields["host"]["version_text"].as_str() {
+            Some(_) => format!(
+                "error: {reason}; this CLI is {}",
+                crate::distribution::version_text()
+            ),
+            None => format!("error: {reason}"),
+        }
     }
 
     pub(crate) fn json_body(&self) -> &str {
@@ -178,12 +186,95 @@ impl<T> HostReply<T> {
             }
             Self::Transport(error) => {
                 log::warn!("{label}:cli: {error}");
-                eprintln!("error: {error}");
+                eprintln!("error: {}", transport_reason(&error));
                 Err(1)
             }
         }
     }
 }
+
+/// A transport failure as the caller reads it. A host that closed without
+/// answering is asked once which build it is.
+pub(super) fn transport_reason(error: &PollError) -> String {
+    if !matches!(error, PollError::Closed) {
+        return error.to_string();
+    }
+    let host = answering_host();
+    log::info!("cli: reply connection closed; host_answered={}", host.is_some());
+    closed_reason(crate::distribution::version_text(), host.as_ref())
+}
+
+/// The closed connection says nothing about whether the request ran, so the
+/// advice is to check before any rerun.
+fn closed_reason(cli: &str, host: Option<&Value>) -> String {
+    let closed = PollError::Closed;
+    let Some(host) = host else {
+        return format!(
+            "{closed}; this CLI is {cli} and no host answered. Check `plexi host status`; if \
+             Plexi restarted, check whether the request took effect, then rerun"
+        );
+    };
+    let host = match host["version_text"].as_str().or(host["version"].as_str()) {
+        Some(build) => format!("the host now running is {build}"),
+        None => "a host answered but did not name its build".to_string(),
+    };
+    format!(
+        "{closed}; this CLI is {cli} and {host}. If Plexi restarted, check whether the request \
+         took effect, then rerun; otherwise use the matching CLI"
+    )
+}
+
+/// The build info of the host on the command socket, if one answers.
+fn answering_host() -> Option<Value> {
+    crate::rpc::request_json(
+        &super::resolve_command_socket()?,
+        serde_json::json!({"type": "get_build_info"}),
+        HOST_IDENTITY_TIMEOUT,
+    )
+    .inspect_err(|error| log::info!("cli: host identity unavailable: {error}"))
+    .ok()
+}
+
+/// [`crate::rpc::poll_slot_reply`], with a refusal an older host sent unframed
+/// recognised. A host that frames its refusals never sends one unframed, so
+/// the same bytes from it are the writer's own value.
+pub(super) fn poll_slot(
+    response_file: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<SlotReply, PollError> {
+    match crate::rpc::poll_slot_reply(response_file, timeout)? {
+        SlotReply::Data(bytes)
+            if looks_like_unframed_refusal(&bytes)
+                && answering_host().is_none_or(|host| host["refusals_framed"] != true) =>
+        {
+            log::info!("cli: read an unframed refusal from an older host");
+            Ok(SlotReply::Err(bytes))
+        }
+        reply => Ok(reply),
+    }
+}
+
+/// The refusal hosts before framing wrote to a raw-bytes reader, matched whole.
+/// These verbs have no admission refusal, and a current CLI sends no removed
+/// field, so the parse refusal is the only one.
+fn looks_like_unframed_refusal(bytes: &[u8]) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let text = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or_default();
+    if fields.get("ok") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    fields.len() == 3
+        && text("error_code") == "invalid_request"
+        && text("error").starts_with("this Plexi host could not read the request (")
+        && text("error").ends_with(
+            "; the CLI and host versions differ, so use the plexi-<channel> CLI that matches this host",
+        )
+}
+
+/// How long [`answering_host`] waits for the host to name its build.
+const HOST_IDENTITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Some acknowledgement-only commands require an explicit success marker.
 pub(super) fn acknowledged(value: &Value) -> bool {
@@ -392,6 +483,19 @@ mod waiter_tests {
             "slot delete" => pane::pane_slot_delete_cli("result", Some(42), mode),
             "close" => pane::pane_close_cli(42, mode),
             "submit" => pane::pane_send_cli(42, "fixture", true, false),
+            "slot wait long" => pane::pane_slot_wait_cli("result", Some(42), ".*", 20.0),
+            "message recv" => pane::pane_message_recv_cli(Some(42), true, 1.0),
+            "pane result" => pane::pane_result_read_cli(Some(42), true, 1.0),
+            "notify choice closed" => notify::notify_cli(notify::NotifyCliArgs {
+                title: "fixture",
+                choices: &[crate::cli::parse_notify_choice("a:Continue").unwrap()],
+                wait_for_response: true,
+                wait_timeout_secs: 20,
+                mode,
+                ..Default::default()
+            }),
+            "agent wait" => crate::cli::agent::agent_wait_cli(&[42], 1.0, mode),
+            "agent wait huge" => crate::cli::agent::agent_wait_cli(&[42], 1e308, mode),
             "boot" => open::pane_new_cli(open::PaneNewCliArgs {
                 agent: Some(&boot),
                 ..spawn
@@ -548,6 +652,260 @@ mod waiter_tests {
         })
         .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// a host deadline is the branchable exit 2 on every wait verb.
+    #[test]
+    fn agent_wait_timeout_exits_two() {
+        let (output, _) = run_against_host(
+            "agent wait",
+            r#"{"ok":false,"timeout":true,"error":"timed out waiting for agent panes [42]","results":[]}"#,
+            false,
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+
+    /// 0 only when every child completed; results print either way.
+    #[test]
+    fn agent_wait_exits_zero_only_when_every_child_completed() {
+        for (statuses, code) in [
+            (&["completed"][..], 0),
+            (&["completed", "completed"], 0),
+            (&["failed"], 1),
+            (&["exited_unreported"], 1),
+            (&["completed", "failed"], 1),
+            (&["exited_unreported", "completed"], 1),
+        ] {
+            let results: Vec<_> = statuses
+                .iter()
+                .map(|status| serde_json::json!({"pane_id":42,"agent":"a","status":status,"summary":"s"}))
+                .collect();
+            let body = serde_json::json!({"ok":true,"results":results}).to_string();
+            let (output, _) = run_against_host("agent wait", &body, false);
+            assert_eq!(output.status.code(), Some(code), "{statuses:?}: {output:?}");
+            for status in statuses {
+                assert!(stdout_of(&output).contains(status), "{output:?}");
+            }
+        }
+    }
+
+    /// An out-of-range timeout is a usage error, not a panic.
+    #[test]
+    fn agent_wait_oversized_timeout_is_a_usage_error() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD, "--exact", "--nocapture", "--test-threads=2"])
+            .env("PLEXI_REPLY_TEST_ENTRY", "agent wait huge")
+            .env("PLEXI_SOCKET", "/nonexistent/s1130.sock")
+            .env("PLEXI_PANE_ID", "7")
+            .env_remove("PLEXI_CHANNEL")
+            .current_dir(tempfile::tempdir().unwrap().path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            !stderr.contains("panicked") && stderr.contains("--timeout must be"),
+            "{stderr}"
+        );
+    }
+
+
+    /// the host went away mid-wait (quit, or an older build that
+    /// dropped the request). Nothing can answer any more, so the caller must
+    /// not sit out its whole timeout.
+    #[test]
+    fn slot_wait_ends_when_the_host_closes_without_a_reply() {
+        let started = std::time::Instant::now();
+        let (output, _) = run_against_host("slot wait long", "", false);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}: {output:?}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(crate::distribution::version_text()) && stderr.contains("host status"),
+            "names this CLI and the next action: {stderr}"
+        );
+    }
+
+    /// Run `entry` against a host that answers each connection in turn with
+    /// the next of `replies`; an empty reply closes without answering. A
+    /// connection that never comes ends the host, not the test.
+    fn run_against_replies(entry: &str, replies: &'static [&'static str]) -> (Output, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let host = std::thread::spawn(move || {
+            let mut served = 0;
+            while served < replies.len() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&stream).read_line(&mut line).unwrap();
+                        assert_eq!(
+                            line.contains("get_build_info"),
+                            served == 1,
+                            "connection {served}: {line}"
+                        );
+                        stream.write_all(replies[served].as_bytes()).unwrap();
+                        served += 1;
+                    }
+                    Err(_) if stop.try_recv().is_err() => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            served
+        });
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD, "--exact", "--nocapture", "--test-threads=2"])
+            .env("PLEXI_REPLY_TEST_ENTRY", entry)
+            .env("PLEXI_SOCKET", &socket)
+            .env("PLEXI_PANE_ID", "7")
+            .env_remove("PLEXI_CHANNEL")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let _ = done.send(());
+        (output, host.join().unwrap())
+    }
+
+    fn stdout_of(output: &Output) -> String {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = stdout.trim();
+        stdout
+            .strip_prefix("running 1 test")
+            .unwrap_or(stdout)
+            .trim()
+            .to_string()
+    }
+
+    /// A live host of another build that drops the request: both builds and
+    /// the next action are named, inside the identity query's own bound.
+    #[test]
+    fn a_dropped_request_names_both_builds() {
+        let (output, _) =
+            run_against_replies("slot wait long", &["", r#"{"version_text":"0.5.2 (old1234)"}"#]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            stderr.contains(crate::distribution::version_text())
+                && stderr.contains("0.5.2 (old1234)")
+                && stderr.contains("check whether the request took effect"),
+            "{stderr}"
+        );
+    }
+
+    /// The advice never claims the request did not run and never says to just
+    /// repeat it, for any host identity.
+    #[test]
+    fn a_closed_connection_advises_checking_before_a_rerun() {
+        let cli = "0.6.4 (new1234)";
+        for (host, expected) in [
+            (None, "no host answered"),
+            (Some(serde_json::json!({})), "did not name its build"),
+            (Some(serde_json::json!({"version": "0.5.2"})), "0.5.2"),
+            (Some(serde_json::json!({"version_text": cli})), cli),
+        ] {
+            let reason = super::closed_reason(cli, host.as_ref());
+            assert!(reason.contains(cli) && reason.contains(expected), "{reason}");
+            let check = reason.find("check whether the request took effect");
+            assert!(check.is_some() && check < reason.find("rerun"), "{reason}");
+            assert!(!reason.contains("run the command again"), "{reason}");
+        }
+    }
+
+    /// A send that may have run still ends on the reconcile instruction.
+    #[test]
+    fn a_closed_pane_send_ends_on_reconcile() {
+        let (output, _) = run_against_replies("submit", &["", "{}"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.trim_end().lines().last().unwrap().contains("reconcile operation"),
+            "{stderr}"
+        );
+    }
+
+    const RAW_READERS: [&str; 4] = ["slot read", "slot wait", "message recv", "pane result"];
+    const OLD_PARSE_REFUSAL: &str = r#"{"ok":false,"error_code":"invalid_request","error":"this Plexi host could not read the request (unknown field `x`); the CLI and host versions differ, so use the plexi-<channel> CLI that matches this host"}"#;
+
+    /// A host from before framing: its refusal is an error for every reader.
+    #[test]
+    fn an_unframed_refusal_from_an_older_host_is_not_a_value() {
+        const PARSE: &[&str] = &[OLD_PARSE_REFUSAL, r#"{"version_text":"0.5.2 (old1234)"}"#];
+        const UNNAMED: &[&str] = &[OLD_PARSE_REFUSAL, "{}"];
+        let mut wrong = Vec::new();
+        for entry in RAW_READERS {
+            for replies in [PARSE, UNNAMED] {
+                let (output, _) = run_against_replies(entry, replies);
+                if output.status.code() != Some(1) || !stdout_of(&output).is_empty() {
+                    wrong.push(format!("{entry}: {output:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The same bytes as a genuine value, from a host that frames refusals.
+    #[test]
+    fn a_value_that_looks_like_a_refusal_is_read_as_the_value() {
+        const FRAMES: &str = r#"{"version_text":"0.7.0 (new1234)","refusals_framed":true}"#;
+        const PARSE: &[&str] = &[OLD_PARSE_REFUSAL, FRAMES];
+        for entry in RAW_READERS {
+            let (output, served) = run_against_replies(entry, PARSE);
+            assert_eq!(output.status.code(), Some(0), "{entry}: {output:?}");
+            assert_eq!(served, 2, "{entry}");
+            let read: serde_json::Value = serde_json::from_str(&stdout_of(&output)).unwrap();
+            assert_eq!(read, serde_json::from_str::<serde_json::Value>(PARSE[0]).unwrap());
+        }
+    }
+
+    /// Any other value, refusal-flavoured or not, is returned without asking.
+    #[test]
+    fn near_refusals_are_values_and_ask_nothing() {
+        const NEAR: &[&[&str]] = &[
+            &[r#"{"ok":false,"error_code":"invalid_request","error":"mine"}"#],
+            &[r#"{"ok":false,"error_code":"permission_denied","error":"mine"}"#],
+            &[r#"{"ok":false,"status":"denied","error_code":"x","error":"y"}"#],
+        ];
+        for replies in NEAR {
+            let (output, _) = run_against_replies("slot read", replies);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(stdout_of(&output), replies[0]);
+        }
+    }
+
+    /// A blocking choice ends with the connection, not at its own timeout.
+    #[test]
+    fn a_blocking_notify_choice_ends_when_the_host_closes() {
+        let started = std::time::Instant::now();
+        let (output, _) = run_against_replies("notify choice closed", &["\x06", "{}"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(stdout_of(&output), "");
+    }
+
+    /// The host's parse refusal names its build; the CLI adds its own.
+    #[test]
+    fn an_unreadable_request_refusal_names_the_cli_build() {
+        let (output, _) = run_against_host(
+            "close",
+            r#"{"ok":false,"error_code":"invalid_request","error":"host (0.5.2) could not read it","host":{"version_text":"0.5.2 (old1234)"}}"#,
+            false,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.contains(crate::distribution::version_text()) && stderr.contains("0.5.2"),
+            "{stderr}"
+        );
     }
 
     macro_rules! refusal_test {

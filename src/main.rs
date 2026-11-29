@@ -253,9 +253,6 @@ fn main() -> eframe::Result {
         "cli_front: {} {surface_path:?}",
         if host_startup { "launch" } else { "run" }
     );
-    // A CLI command's migration ran inside `lock_profile_initialization`,
-    // before the logger.
-    crate::app::plugin_migration::replay_early_traces();
 
     // One host per profile (stint 1459). A host claims `host.lock` while it
     // holds the initialization lock and only then migrates and seeds the
