@@ -32,6 +32,7 @@ jobs:
         with:
           cache-key: test
           cpython-bundle: 'true'
+          cache-on-failure: 'true'
 
       - name: Build host and tests
         # Closed-stdout regression drives the real CLI, never a libtest child.
