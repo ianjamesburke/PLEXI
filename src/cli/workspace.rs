@@ -878,9 +878,13 @@ pub(crate) mod secret_set_tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let account = keychain_user_name(name);
-        system_store(crate::broker::custody::TEST_HOST).set(&account, "fixture").unwrap();
+        system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "fixture")
+            .unwrap();
         check();
-        system_store(crate::broker::custody::TEST_HOST).delete(&account).unwrap();
+        system_store(crate::broker::custody::TEST_HOST)
+            .delete(&account)
+            .unwrap();
     }
 
     #[test]

@@ -437,8 +437,15 @@ fn cli_commands_never_open_a_secret_store() {
 #[test]
 fn workspace_members_and_build_scripts_never_open_a_secret_store() {
     let sources = member_sources();
-    for needed in ["build.rs", "crates/plexi-host-model/src/lib.rs", "tools/gen_cli_docs/src/main.rs"] {
-        assert!(sources.iter().any(|(path, _)| path == needed), "{needed} is not guarded");
+    for needed in [
+        "build.rs",
+        "crates/plexi-host-model/src/lib.rs",
+        "tools/gen_cli_docs/src/main.rs",
+    ] {
+        assert!(
+            sources.iter().any(|(path, _)| path == needed),
+            "{needed} is not guarded"
+        );
     }
     for (path, source) in sources {
         assert_eq!(

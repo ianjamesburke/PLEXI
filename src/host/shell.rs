@@ -524,8 +524,10 @@ pub(crate) fn build_env_with_secrets(
     {
         #[cfg(test)]
         secret_reads::record("folder", dir);
-        match crate::workspace::secrets::env_for_cwd(dir, crate::workspace::secrets::folder_store(host))
-        {
+        match crate::workspace::secrets::env_for_cwd(
+            dir,
+            crate::workspace::secrets::folder_store(host),
+        ) {
             Ok(resolved) => {
                 if !resolved.is_empty() {
                     log::info!(

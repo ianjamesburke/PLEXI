@@ -175,7 +175,10 @@ pub(crate) fn scan_folder_secrets(
         log::warn!("folder_secrets: account scan failed: {error}");
         format!("Could not scan the secret store: {error}")
     })?;
-    Ok(accounts.iter().filter_map(|account| parse_account(account)).collect())
+    Ok(accounts
+        .iter()
+        .filter_map(|account| parse_account(account))
+        .collect())
 }
 
 /// A folder bound below `pane_root` isolates itself and its subtree from panes
@@ -780,7 +783,13 @@ mod tests {
         std::fs::create_dir(&folder_b).unwrap();
         let name = "PLEXI_FOLDER_SECRET_BUILD_ENV";
         let value = "folder-secret-unit-value-9f3c2a";
-        set_folder_secret(super::super::folder_store(crate::broker::custody::TEST_HOST), name, &folder_a, value).unwrap();
+        set_folder_secret(
+            super::super::folder_store(crate::broker::custody::TEST_HOST),
+            name,
+            &folder_a,
+            value,
+        )
+        .unwrap();
         let inside = crate::host::shell::build_env(Some(&folder_a));
         assert_eq!(inside.get(name).map(String::as_str), Some(value));
         assert!(!profile

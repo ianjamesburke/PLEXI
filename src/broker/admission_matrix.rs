@@ -912,15 +912,42 @@ fn secret_socket_admission_matrix() {
     .unwrap();
     let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
     let rows = [
-        ("secret.get", json!({"type":"secret_get","name":"MATRIX","global":true})),
-        ("secret.set", json!({"type":"secret_set","name":"MATRIX","global":true,"value":"matrix-canary"})),
-        ("secret.delete", json!({"type":"secret_delete","name":"MATRIX","global":true})),
-        ("secret.read", json!({"type":"folder_secret_read","name":"MATRIX","folder":root,"cwd":root})),
-        ("secret.set", json!({"type":"folder_secret_set","name":"MATRIX","folder":root,"value":"matrix-canary"})),
-        ("secret.delete", json!({"type":"folder_secret_rm","name":"MATRIX","folder":root})),
-        ("secret.exec", json!({"type":"folder_secret_exec","cwd":root})),
-        ("secret.exec", json!({"type":"run_secrets","command":"matrix","workspace_root":root,"cwd":root})),
-        ("secret.list", json!({"type":"secret_list","cwd":root,"global":true})),
+        (
+            "secret.get",
+            json!({"type":"secret_get","name":"MATRIX","global":true}),
+        ),
+        (
+            "secret.set",
+            json!({"type":"secret_set","name":"MATRIX","global":true,"value":"matrix-canary"}),
+        ),
+        (
+            "secret.delete",
+            json!({"type":"secret_delete","name":"MATRIX","global":true}),
+        ),
+        (
+            "secret.read",
+            json!({"type":"folder_secret_read","name":"MATRIX","folder":root,"cwd":root}),
+        ),
+        (
+            "secret.set",
+            json!({"type":"folder_secret_set","name":"MATRIX","folder":root,"value":"matrix-canary"}),
+        ),
+        (
+            "secret.delete",
+            json!({"type":"folder_secret_rm","name":"MATRIX","folder":root}),
+        ),
+        (
+            "secret.exec",
+            json!({"type":"folder_secret_exec","cwd":root}),
+        ),
+        (
+            "secret.exec",
+            json!({"type":"run_secrets","command":"matrix","workspace_root":root,"cwd":root}),
+        ),
+        (
+            "secret.list",
+            json!({"type":"secret_list","cwd":root,"global":true}),
+        ),
     ];
     for (tool, request) in rows {
         for (peer, actor) in [
@@ -931,15 +958,23 @@ fn secret_socket_admission_matrix() {
             if tool == "secret.list" && peer == &pane_peer {
                 let reply = send(&mut h, request.clone(), Some(peer.clone()));
                 assert_eq!(reply["error_code"], "permission_denied", "{reply}");
-                let pending = monitor.host_records().pending().into_iter()
-                    .find(|item| item.tool == tool && item.actor_id == actor).unwrap();
-                monitor.approve_pending(&pending.pending_request_id, ApprovalChoice::Deny).unwrap();
+                let pending = monitor
+                    .host_records()
+                    .pending()
+                    .into_iter()
+                    .find(|item| item.tool == tool && item.actor_id == actor)
+                    .unwrap();
+                monitor
+                    .approve_pending(&pending.pending_request_id, ApprovalChoice::Deny)
+                    .unwrap();
                 continue;
             }
             let (client, ask) = live_secret(&mut h, request.clone(), peer);
             assert_eq!(ask.tool, tool, "{request}");
             assert_eq!(ask.actor_id, actor, "{request}");
-            monitor.approve_pending(&ask.pending_request_id, ApprovalChoice::Deny).unwrap();
+            monitor
+                .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
+                .unwrap();
             let reply = read_client(client, tool);
             assert_eq!(reply["status"], "denied", "{reply}");
             assert!(reply.get("value").is_none() && reply.get("entries").is_none());

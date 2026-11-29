@@ -123,7 +123,9 @@ impl SecretsView {
         self.new_value.clear();
     }
 
-    fn store_for(target: &SecretTarget) -> Result<&'static dyn crate::workspace::secrets::SecretStore, String> {
+    fn store_for(
+        target: &SecretTarget,
+    ) -> Result<&'static dyn crate::workspace::secrets::SecretStore, String> {
         let host = crate::broker::custody::host_process()?;
         Ok(match target {
             SecretTarget::Folder(_) => crate::workspace::secrets::folder_store(&host),
@@ -156,7 +158,13 @@ impl SecretsView {
                 }
             };
         let result = Self::store_for(&self.target).and_then(|store| {
-            manager::mutate_secret(store, &monitor, &self.target, &name, Mutation::Set(&self.new_value))
+            manager::mutate_secret(
+                store,
+                &monitor,
+                &self.target,
+                &name,
+                Mutation::Set(&self.new_value),
+            )
         });
         match result {
             Ok(()) => {
@@ -191,7 +199,13 @@ impl SecretsView {
                 }
             };
         match Self::store_for(&entry.target).and_then(|store| {
-            manager::mutate_secret(store, &monitor, &entry.target, &entry.name, Mutation::Delete)
+            manager::mutate_secret(
+                store,
+                &monitor,
+                &entry.target,
+                &entry.name,
+                Mutation::Delete,
+            )
         }) {
             Ok(()) => {
                 self.refresh();

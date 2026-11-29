@@ -3,8 +3,8 @@
 use super::*;
 use crate::broker::principal::RecordOwner;
 use crate::broker::{ActorScope, TargetType};
-use crate::workspace::secrets::manager::{self, InventoryScope, SkippedSecrets};
 use crate::workspace::secrets;
+use crate::workspace::secrets::manager::{self, InventoryScope, SkippedSecrets};
 use serde_json::{json, Value};
 
 #[derive(Debug)]
