@@ -5182,8 +5182,18 @@ impl LivePythonPane {
         if self.initialized {
             return;
         }
+        // Open and restore arm the watcher before the guest receives Init.
+        // Read again to cover a commit between launch's read and registration.
+        for scope in self.config.state_scopes.clone() {
+            self.apply_external_state(scope);
+        }
         self.initialized = true;
         self.viewport_size = Some(size);
+        let state_generations: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), state.generation))
+            .collect();
         log::info!(
             "plugin::{}: sending Python init size={}x{}",
             self.plugin_id,
@@ -5199,6 +5209,7 @@ impl LivePythonPane {
             "feature_flags": ["keyed_tree_delta"],
             "states": self.states_json(),
             "state_scopes": self.scope_names(),
+            "state_generations": state_generations,
             "theme": {},
             "args": self.config.launch_args,
             "command_handlers": self.origin.command_handlers(),

@@ -523,7 +523,12 @@ class PluginRuntime:
         # is reported, but applying the snapshot twice could discard a save
         # the plugin already issued after the first notification.
         refresh = error is None if generation is None else generation != previous_generation
-        if refresh and (error is None or source == "retarget"):
+        if source == "write_error":
+            scoped = self._scoped_values[scope]
+            for key in self._durable_values[scope].keys() - values.keys():
+                scoped.pop(key, None)
+            scoped.update(deepcopy(values))
+        elif refresh and (error is None or source == "retarget"):
             self._scoped_values[scope] = values
         if refresh or source == "write_error":
             self._durable_values[scope] = deepcopy(values)
@@ -571,6 +576,7 @@ class PluginRuntime:
                 if isinstance(scoped_state, dict):
                     self._scoped_values[scope_name] = dict(scoped_state)
         self._durable_values = deepcopy(self._scoped_values)
+        self._state_generations = dict(ev.get("state_generations") or {})
 
         _emit({
             "type": "ready",

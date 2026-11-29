@@ -1323,7 +1323,9 @@ Only plugins that declare a `[state]` section are addressable. The state path us
 
 #### `plexi plugin state get`
 
-Print a plugin's current state document to stdout
+Print a plugin's current state document to stdout.
+
+Use --json to return the document as a string alongside its revision.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1339,6 +1341,7 @@ Replace a plugin's state document, reading from a file or stdin
 | `<plugin>` | string | yes | Plugin id (from `plexi plugin list`) |
 | `<file>` | string | no | File to read the new document from. Reads stdin when omitted |
 | `--scope` | string | no | Which declared scope to write. Defaults to the plugin's first declared scope; a scope the plugin did not declare is an error |
+| `--expected-revision` | string | no | Require the revision from `plexi plugin state get --json` for this scope. If omitted, set checks against the revision when set starts |
 
 ### `plexi plugin init`
 

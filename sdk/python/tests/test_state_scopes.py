@@ -114,6 +114,44 @@ def test_persist_does_not_include_pane_only_values(tmp_path):
         proc.kill()
 
 
+def test_todo_write_error_restores_the_durable_checklist():
+    from plexi_sdk import events, state
+    from plexi_sdk._v3_runtime import PluginRuntime
+    from plexi_sdk.effects import SetState
+
+    todo = Path(__file__).resolve().parents[3] / "plugins/todo/todo.py"
+    runtime = PluginRuntime(todo)
+    unchecked = "- [ ] buy milk\n"
+    runtime._handle_init({
+        "protocol": "pgap/5",
+        "state_scopes": ["context"],
+        "states": {"context": {"document": unchecked}},
+    })
+    runtime._apply_effects([SetState({"draft": "pane only"})])
+    runtime._handle_key_events({"events": [{"key": "space", "pressed": True}]})
+    assert runtime._module._items() == [{"text": "buy milk", "done": True}]
+
+    observed = []
+    todo_update = runtime._module.update
+
+    def update(event):
+        if isinstance(event, events.StateChanged):
+            observed.append((event.values["document"], state.get("document")))
+        return todo_update(event)
+
+    runtime._module.update = update
+    runtime._handle_state_changed({
+        "scope": "context",
+        "source": "write_error",
+        "error": "state directory is busy",
+        "state_generation": 0,
+        "payload": {"document": unchecked},
+    })
+    assert observed == [(unchecked, unchecked)]
+    assert runtime._module._items() == [{"text": "buy milk", "done": False}]
+    assert state.get("draft") == "pane only"
+
+
 def test_scoped_state_reads_resolve_per_scope(tmp_path):
     app = _write_app(
         tmp_path,

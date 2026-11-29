@@ -193,9 +193,9 @@ granted at launch, as `CapabilityGranted` or `CapabilityDenied`.
 is not available, and the runtime refuses it.
 The host accepts `SetStatus` and discards it, so the text shows nowhere.
 
-`SetState` is process-local runtime state — view/update data, caches, game
-state. `PersistState` writes the same snapshot **and** saves durable plugin state;
-use it only when a key must survive a plugin restart. Both take an optional
+`SetState` keeps changes in the pane. `PersistState` makes its values available
+in the pane and merges them into the durable snapshot. Values supplied only to
+`SetState` stay out of that snapshot. Both take an optional
 `scope=` naming one of the plugin's declared state scopes (see `[state] scopes`
 in the Manifest section); omitted means the plugin's default scope, and an
 undeclared scope raises — never a silent fallback. `state.get`/`state.all`/`state.load`/`state.patch`

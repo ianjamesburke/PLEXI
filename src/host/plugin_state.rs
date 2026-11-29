@@ -1,16 +1,47 @@
 //! The channel-neutral state resource shared by the CLI and plugin runtimes.
+//!
+//! Older Plexi builds that do not take this lock can still write between the
+//! revision check and our atomic rename. Alpha already has that window between
+//! its digest check and write. Closing it requires cooperation from both writers.
 
 use super::state_scope::{assert_within_scope, state_file, StateFormat, StateScope, UserDataKind};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Revision {
     Missing,
     Present([u8; 32]),
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("missing"),
+            Self::Present(digest) => write!(f, "sha256:{}", URL_SAFE_NO_PAD.encode(digest)),
+        }
+    }
+}
+
+impl std::str::FromStr for Revision {
+    type Err = &'static str;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        if token == "missing" {
+            return Ok(Self::Missing);
+        }
+        token
+            .strip_prefix("sha256:")
+            .and_then(|digest| URL_SAFE_NO_PAD.decode(digest).ok())
+            .and_then(|digest| digest.try_into().ok())
+            .map(Self::Present)
+            .ok_or("invalid expected revision. Use the revision from `plexi plugin state get --json`")
+    }
 }
 
 pub(crate) struct Snapshot {
@@ -67,7 +98,7 @@ impl PluginState {
             bytes: None,
         };
         let describe = |error| format!("read plugin state {}: {error}", self.path.display());
-        match fs::symlink_metadata(&self.path) {
+        match fs::metadata(&self.path) {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => {
                 return Err(format!(
@@ -99,16 +130,8 @@ impl PluginState {
         })?;
         // A state file's inode changes on every atomic write. Lock the stable
         // directory instead, so two Plexi processes use the same lock without
-        // adding sidecar files to the user-data tier. Editors and older Plexi
-        // versions can still write directly and are detected at the read below.
-        let lock = File::open(&parent)
-            .and_then(|dir| dir.lock().map(|()| dir))
-            .map_err(|error| {
-                CommitError::Failed(format!(
-                    "lock plugin state directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
+        // adding sidecar files to the user-data tier.
+        let lock = lock_directory(&parent)?;
         if self.read().map_err(CommitError::Failed)?.revision != expected {
             log::info!(
                 "plugin_state: stale commit rejected for {}",
@@ -127,6 +150,35 @@ impl PluginState {
             self.path.display()
         );
         Ok(Revision::Present(Sha256::digest(bytes).into()))
+    }
+}
+
+fn lock_directory(parent: &Path) -> Result<File, CommitError> {
+    let describe = |error| {
+        CommitError::Failed(format!(
+            "lock plugin state directory {}: {error}",
+            parent.display()
+        ))
+    };
+    let dir = File::open(parent).map_err(describe)?;
+    // Python saves call this on the UI thread. Allow brief contention and
+    // report the failure to the writer if the lock stays busy.
+    let deadline = Instant::now() + Duration::from_millis(25);
+    loop {
+        match dir.try_lock() {
+            Ok(()) => return Ok(dir),
+            Err(TryLockError::Error(error)) => return Err(describe(error)),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CommitError::Failed(format!(
+                        "plugin state directory is busy at {}. Retry the save",
+                        parent.display()
+                    )));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+        }
     }
 }
 
@@ -190,6 +242,82 @@ fn value_kind(value: &Value) -> &'static str {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn state_read_follows_a_symlinked_filename() {
+        let root = tempfile::tempdir().unwrap();
+        let resource = PluginState::resolve(
+            StateScope::Context,
+            "test.link",
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        let parent = resource.path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let target = parent.join("target.json");
+        let initial = br#"{"initial":true}"#;
+        fs::write(&target, initial).unwrap();
+        std::os::unix::fs::symlink(&target, &resource.path).unwrap();
+
+        let snapshot = resource.read().unwrap();
+        assert_eq!(snapshot.bytes.unwrap(), initial);
+        let replacement = br#"{"updated":true}"#;
+        resource.commit(snapshot.revision, replacement).unwrap();
+        assert_eq!(fs::read(&resource.path).unwrap(), replacement);
+        assert_eq!(fs::read(&target).unwrap(), initial);
+    }
+
+    #[test]
+    fn state_refuses_a_symlinked_scope_directory_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let resource = PluginState::resolve(
+            StateScope::Context,
+            "test.escape",
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        fs::create_dir(outside.path().join("app_states")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join(".plexi")).unwrap();
+
+        assert!(resource.read().is_err());
+        assert!(matches!(
+            resource.commit(Revision::Missing, b"{}"),
+            Err(CommitError::Failed(_))
+        ));
+        assert!(!outside.path().join("app_states/test.escape.json").exists());
+    }
+
+    #[test]
+    fn commit_reports_a_held_directory_lock_before_it_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let resource = PluginState::resolve(
+            StateScope::Context,
+            "test.lock",
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        let parent = resource.path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let held_lock = File::open(parent).unwrap();
+        held_lock.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|threads| {
+            threads.spawn(|| tx.send(resource.commit(Revision::Missing, b"{}")).unwrap());
+            let result = rx.recv_timeout(crate::testing::load_aware_timeout(
+                std::time::Duration::from_secs(1),
+            ));
+            drop(held_lock);
+            result
+        });
+        let error = result.expect("commit must return while the lock is held").unwrap_err();
+        assert!(error.to_string().contains("state directory is busy"), "{error}");
+        assert!(!resource.path.exists());
+    }
 
     #[test]
     fn simultaneous_commits_from_the_same_revision_have_one_winner() {

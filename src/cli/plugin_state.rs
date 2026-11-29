@@ -17,7 +17,7 @@
 //! own state files for a plugin that declared `[state]`.
 
 use super::reply::OutputMode;
-use crate::host::plugin_state::{decode, PluginState};
+use crate::host::plugin_state::{decode, PluginState, Revision, Snapshot};
 use crate::host::state_scope::{StateFormat, StateScope};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ fn empty_document(format: StateFormat) -> &'static str {
     }
 }
 
-/// `plexi plugin state get <plugin> [--scope ...]`
+/// `plexi plugin state get <plugin> [--scope ...] [--json]`
 pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
     let registry = match cli_registry(mode) {
         Ok(registry) => registry,
@@ -185,7 +185,7 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
         }
     };
     match read_document(&resolved) {
-        Ok(document) => {
+        Ok((document, revision)) => {
             log::info!(
                 "app_state: get plugin={plugin_id} scope={} caller={} path={} accepted bytes={}",
                 resolved.scope.as_str(),
@@ -193,7 +193,14 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
                 resolved.path.display(),
                 document.len()
             );
-            print!("{document}");
+            if mode.is_json() {
+                println!(
+                    "{}",
+                    serde_json::json!({"document": document, "revision": revision.to_string()})
+                );
+            } else {
+                print!("{document}");
+            }
             0
         }
         Err(error) => {
@@ -209,9 +216,10 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
     }
 }
 
-fn read_document(resource: &PluginState) -> Result<String, String> {
-    let Some(bytes) = resource.read()?.bytes else {
-        return Ok(empty_document(resource.format).into());
+fn read_document(resource: &PluginState) -> Result<(String, Revision), String> {
+    let Snapshot { revision, bytes } = resource.read()?;
+    let Some(bytes) = bytes else {
+        return Ok((empty_document(resource.format).into(), revision));
     };
     decode(&bytes, resource.format).map_err(|error| {
         format!(
@@ -220,15 +228,22 @@ fn read_document(resource: &PluginState) -> Result<String, String> {
             resource.format.as_str()
         )
     })?;
-    String::from_utf8(bytes).map_err(|error| error.to_string())
+    let document = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+    Ok((document, revision))
 }
 
-/// `plexi plugin state set <plugin> [FILE] [--scope ...]`
+/// `plexi plugin state set <plugin> [FILE] [--scope ...] [--expected-revision ...]`
 ///
 /// Replaces the document wholesale. Reads `FILE` when given, else stdin. There
 /// is deliberately no partial/merge update — get/set proves the capability, and
 /// the right merge semantics are clearer once something real is using it.
-pub fn set(plugin_id: &str, file: Option<&Path>, scope: Option<&str>, mode: OutputMode) -> i32 {
+pub fn set(
+    plugin_id: &str,
+    file: Option<&Path>,
+    scope: Option<&str>,
+    expected_revision: Option<&str>,
+    mode: OutputMode,
+) -> i32 {
     let registry = match cli_registry(mode) {
         Ok(registry) => registry,
         Err(error) => {
@@ -247,7 +262,7 @@ pub fn set(plugin_id: &str, file: Option<&Path>, scope: Option<&str>, mode: Outp
             None => Ok(Box::new(std::io::stdin())),
         }
     };
-    set_from(plugin_id, open_input, scope, &registry, mode)
+    set_from(plugin_id, open_input, scope, expected_revision, &registry, mode)
 }
 
 /// `set` with its input factored out so tests can drive it without a real stdin.
@@ -255,6 +270,7 @@ fn set_from<R: Read>(
     plugin_id: &str,
     open_input: impl FnOnce() -> Result<R, String>,
     scope: Option<&str>,
+    expected_revision: Option<&str>,
     registry: &crate::app::registry::PluginRegistry,
     mode: OutputMode,
 ) -> i32 {
@@ -269,7 +285,7 @@ fn set_from<R: Read>(
             return 1;
         }
     };
-    match replace_document(&resolved, open_input) {
+    match replace_document(&resolved, expected_revision, open_input) {
         Ok(bytes) => {
             log::info!(
                 "app_state: set plugin={plugin_id} scope={} format={} caller={} path={} accepted bytes={bytes}",
@@ -295,10 +311,14 @@ fn set_from<R: Read>(
 
 fn replace_document<R: Read>(
     resource: &PluginState,
+    expected_revision: Option<&str>,
     open_input: impl FnOnce() -> Result<R, String>,
 ) -> Result<usize, String> {
-    // Capture the revision before opening or consuming the input stream.
-    let expected = resource.read()?.revision;
+    let expected = match expected_revision {
+        Some(token) => token.parse()?,
+        // Capture the current revision before opening or consuming input.
+        None => resource.read()?.revision,
+    };
     let mut bytes = Vec::new();
     open_input()?
         .read_to_end(&mut bytes)
@@ -536,6 +556,75 @@ mod tests {
 
     const CONTEXT_ONLY: &str = "\n[state]\nscopes = [\"context\"]\n";
 
+    fn assert_set_rejects_a_change_since_get(replacement: Option<&[u8]>) {
+        use crate::cli::args::{Commands, PluginCmd, PluginStateCmd};
+        use crate::cli::front::{parse, Outcome};
+
+        let (_plugins, registry) = install_plugin(Some(CONTEXT_ONLY));
+        let root = tempdir().unwrap();
+        with_context_root(root.path(), || {
+            let resource = resolve("test.state", None, &registry, OutputMode::Text).unwrap();
+            std::fs::create_dir_all(resource.path.parent().unwrap()).unwrap();
+            let seed = r#"{"version":1}"#;
+            std::fs::write(&resource.path, seed).unwrap();
+            let (document, revision) = read_document(&resource).unwrap();
+            let token = revision.to_string();
+            assert_eq!(document, seed);
+            if let Some(replacement) = replacement {
+                std::fs::write(&resource.path, replacement).unwrap();
+            } else {
+                std::fs::remove_file(&resource.path).unwrap();
+            }
+
+            let args = [
+                "plexi",
+                "plugin",
+                "state",
+                "set",
+                "test.state",
+                "--expected-revision",
+                &token,
+            ]
+            .map(std::ffi::OsString::from);
+            let Outcome::Run(run) = parse(&args).outcome else {
+                panic!("plugin state set must accept --expected-revision");
+            };
+            let Some(Commands::Plugin {
+                cmd: PluginCmd::State {
+                    cmd: PluginStateCmd::Set {
+                        expected_revision, ..
+                    },
+                },
+            }) = run.cli.command
+            else {
+                panic!("expected a plugin state set command");
+            };
+            assert_eq!(expected_revision.as_deref(), Some(token.as_str()));
+
+            let result = replace_document(&resource, expected_revision.as_deref(), || {
+                Ok(&br#"{"version":3}"#[..])
+            });
+            let error = result.expect_err("set must refuse the stale revision returned by get");
+            assert!(error.contains("state changed since it was read"), "{error}");
+            assert_eq!(resource.read().unwrap().bytes.as_deref(), replacement);
+
+            let (_, current) = read_document(&resource).unwrap();
+            let next = br#"{"version":4}"#;
+            replace_document(&resource, Some(&current.to_string()), || Ok(&next[..])).unwrap();
+            assert_eq!(resource.read().unwrap().bytes.unwrap(), next);
+        });
+    }
+
+    #[test]
+    fn set_rejects_a_revision_changed_since_get() {
+        assert_set_rejects_a_change_since_get(Some(br#"{"version":2}"#));
+    }
+
+    #[test]
+    fn set_rejects_a_revision_deleted_since_get() {
+        assert_set_rejects_a_change_since_get(None);
+    }
+
     #[test]
     fn set_reports_a_revision_changed_while_reading_input() {
         let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
@@ -560,65 +649,90 @@ mod tests {
         with_context_root(root.path(), || {
             let resource = resolve("test.state", None, &registry, OutputMode::Text).unwrap();
             let input = ConcurrentInput(Some(|| std::fs::write(&path, winner).unwrap()));
-            let error = replace_document(&resource, || Ok(input)).unwrap_err();
+            let error = replace_document(&resource, None, || Ok(input)).unwrap_err();
             assert!(error.contains("state changed since it was read"), "{error}");
         });
         assert_eq!(std::fs::read(&path).unwrap(), winner);
     }
 
-    #[test]
-    fn cli_and_python_view_observe_each_others_commits() {
+    fn launch_python_state_view(app: &Path, root: &Path) -> crate::host::wasm_python::LivePythonPane {
         use crate::host::wasm_python::{LivePythonPane, PythonLaunchConfig};
-        use crate::testing::load_aware_timeout;
-        use std::time::{Duration, Instant};
 
-        let (_plugins, registry) = install_plugin(Some(CONTEXT_ONLY));
-        let root = tempdir().unwrap();
-        let app = tempdir().unwrap();
-        let resource = with_context_root(root.path(), || {
-            resolve("test.state", None, &registry, OutputMode::Text).unwrap()
-        });
-        std::fs::create_dir_all(resource.path.parent().unwrap()).unwrap();
-        let seed = r#"{"count":1}"#;
-        std::fs::write(&resource.path, seed).unwrap();
-        assert_eq!(read_document(&resource).unwrap(), seed);
-
-        let entry = app.path().join("main.py");
+        let entry = app.join("main.py");
         std::fs::write(
             &entry,
             "from plexi_sdk import state\n\
              from plexi_sdk.effects import PersistState, SetTitle\n\
-             from plexi_sdk.events import StateChanged\n\
+             from plexi_sdk.events import KeyEvent, StateChanged\n\
              from plexi_sdk.ui import Text\n\
              def init(size, args): return [SetTitle(str(state.get('count')))]\n\
              def update(event):\n\
              \x20   if isinstance(event, StateChanged):\n\
              \x20       return [PersistState({'seen_by_python': state.get('count')})]\n\
+             \x20   if isinstance(event, KeyEvent) and event.pressed:\n\
+             \x20       return [PersistState({'count': state.get('count') + 1})]\n\
              def view(): return Text('state')\n",
         )
         .unwrap();
-        let mut pane = LivePythonPane::launch_for_test(PythonLaunchConfig {
+        LivePythonPane::launch_for_test(PythonLaunchConfig {
             plugin_id: "test.state".into(),
-            plugin_dir: app.path().to_path_buf(),
+            plugin_dir: app.to_path_buf(),
             entry,
             module_name: "main".into(),
             launch_args: Vec::new(),
-            workspace_root: app.path().to_path_buf(),
+            workspace_root: app.to_path_buf(),
             capabilities: Vec::new(),
             declared_capabilities: Vec::new(),
             allowed_hosts: Vec::new(),
             theme: Default::default(),
             state_scopes: vec![StateScope::Context],
             state_format: StateFormat::Json,
-            context_root: root.path().to_path_buf(),
+            context_root: root.to_path_buf(),
         })
-        .unwrap();
-        let deadline = Instant::now() + load_aware_timeout(Duration::from_secs(60));
-        while pane.display_name() != "1" && Instant::now() < deadline {
+        .unwrap()
+    }
+
+    fn wait_for_python_state(
+        pane: &mut crate::host::wasm_python::LivePythonPane,
+        timeout_secs: u64,
+        mut observed: impl FnMut(&crate::host::wasm_python::LivePythonPane) -> bool,
+    ) {
+        use std::time::{Duration, Instant};
+        let deadline =
+            Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(timeout_secs));
+        loop {
             pane.background_tick();
+            if observed(pane) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "last pane title: {}",
+                pane.display_name()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(pane.display_name(), "1");
+    }
+
+    fn seed_python_state(root: &Path) -> PluginState {
+        let (_plugins, registry) = install_plugin(Some(CONTEXT_ONLY));
+        let resource = with_context_root(root, || {
+            resolve("test.state", None, &registry, OutputMode::Text).unwrap()
+        });
+        std::fs::create_dir_all(resource.path.parent().unwrap()).unwrap();
+        let seed = r#"{"count":1}"#;
+        std::fs::write(&resource.path, seed).unwrap();
+        assert_eq!(read_document(&resource).unwrap().0, seed);
+        resource
+    }
+
+    #[test]
+    fn cli_and_python_view_observe_each_others_commits() {
+        let root = tempdir().unwrap();
+        let app = tempdir().unwrap();
+        let resource = seed_python_state(root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path());
+        wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "1");
 
         assert_eq!(
             pane.state_paths(),
@@ -627,21 +741,63 @@ mod tests {
         let sibling = resource.path.with_file_name("other.plugin.json");
         let sibling_state = br#"{"count":999}"#;
         std::fs::write(&sibling, sibling_state).unwrap();
-        replace_document(&resource, || Ok(&br#"{"count":2}"#[..])).unwrap();
+        replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
         // Exercise the host's notice handler separately from OS event delivery.
         pane.apply_external_state(StateScope::Context);
-        let deadline = Instant::now() + load_aware_timeout(Duration::from_secs(10));
-        loop {
-            pane.background_tick();
-            let document = read_document(&resource).unwrap();
-            let values: serde_json::Value = serde_json::from_str(&document).unwrap();
-            if values == serde_json::json!({"count":2, "seen_by_python":2}) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "last CLI read: {document}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_python_state(&mut pane, 10, |_| {
+            let values: serde_json::Value =
+                serde_json::from_str(&read_document(&resource).unwrap().0).unwrap();
+            values == serde_json::json!({"count":2, "seen_by_python":2})
+        });
         assert_eq!(std::fs::read(&sibling).unwrap(), sibling_state);
+    }
+
+    #[test]
+    fn first_python_edit_after_reload_saves_after_a_cli_commit() {
+        use crate::app::input_router::PlexiInput;
+        let root = tempdir().unwrap();
+        let app = tempdir().unwrap();
+        let resource = seed_python_state(root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path());
+        wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "1");
+        replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
+        pane.apply_external_state(StateScope::Context);
+        wait_for_python_state(&mut pane, 10, |_| {
+            read_document(&resource).unwrap().0.contains("seen_by_python")
+        });
+        pane.relaunch_for_test().unwrap();
+        wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "2");
+
+        pane.handle_key(&PlexiInput::synthetic(
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        ));
+        wait_for_python_state(&mut pane, 3, |_| {
+            let values: serde_json::Value =
+                serde_json::from_str(&read_document(&resource).unwrap().0).unwrap();
+            values["count"] == 3
+        });
+    }
+
+    #[test]
+    fn python_init_observes_a_cli_commit_before_watch_registration() {
+        use crate::app::ui_mailbox::RecordingWake;
+        use crate::host::state_watch::StateWatcher;
+        let root = tempdir().unwrap();
+        let app = tempdir().unwrap();
+        let resource = seed_python_state(root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path());
+        replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
+        let (mut watcher, _notices) = StateWatcher::new(std::sync::Arc::new(RecordingWake::new()));
+        watcher.watch(1, &pane.state_paths());
+        wait_for_python_state(&mut pane, 60, |pane| pane.display_name() != "test.state");
+        assert_eq!(pane.display_name(), "2");
     }
 
     #[test]
@@ -653,6 +809,7 @@ mod tests {
                 set_from(
                     "test.state",
                     || Ok(&br#"{"items":["buy milk"]}"#[..]),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text
@@ -676,6 +833,7 @@ mod tests {
                 set_from(
                     "test.state",
                     || Ok(&b"{}"[..]),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text
@@ -708,6 +866,7 @@ mod tests {
                     "test.state",
                     || Ok(&b"{}"[..]),
                     Some("global"),
+                    None,
                     &registry,
                     OutputMode::Text
                 ),
@@ -726,6 +885,7 @@ mod tests {
                     "test.state",
                     || Ok(&b"not json at all"[..]),
                     None,
+                    None,
                     &registry,
                     OutputMode::Text
                 ),
@@ -736,6 +896,7 @@ mod tests {
                 set_from(
                     "test.state",
                     || Ok(&b"[1,2,3]"[..]),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text
@@ -761,6 +922,7 @@ mod tests {
                 set_from(
                     "../../etc/passwd",
                     || Ok(&b"{}"[..]),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text
@@ -796,6 +958,7 @@ mod tests {
                     "test.state",
                     || Ok(&b"{}"[..]),
                     None,
+                    None,
                     &registry,
                     OutputMode::Text
                 ),
@@ -820,6 +983,7 @@ mod tests {
                 set_from(
                     "test.state",
                     || Ok(document.as_bytes()),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text
@@ -849,6 +1013,7 @@ mod tests {
                 set_from(
                     "test.state",
                     || Ok(&b"{}"[..]),
+                    None,
                     None,
                     &registry,
                     OutputMode::Text

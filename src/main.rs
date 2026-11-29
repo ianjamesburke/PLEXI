@@ -1238,10 +1238,12 @@ fn main() -> eframe::Result {
                                 plugin,
                                 file,
                                 scope,
+                                expected_revision,
                             } => cli::trace::exit(cli::plugin_state::set(
                                 &plugin,
                                 file.as_deref(),
                                 scope.as_deref(),
+                                expected_revision.as_deref(),
                                 mode,
                             )),
                         },
