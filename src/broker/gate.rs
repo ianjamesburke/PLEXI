@@ -1868,7 +1868,20 @@ impl PermissionMonitor {
                             input["names"]
                         )
                     });
+                let pane_inventory = (req.target_type == TargetType::Secret
+                    && req.tool == "secret.list"
+                    && req.principal.actor_type() == ActorType::Pane)
+                    .then(|| {
+                        let input: serde_json::Value = serde_json::from_str(req.input_json).ok()?;
+                        Some(format!(
+                            "{}\n{}",
+                            input["name"].as_str()?,
+                            input["scope"].as_str()?,
+                        ))
+                    })
+                    .flatten();
                 let disclosure = disclosure
+                    .or(pane_inventory.as_deref())
                     .or(bundle.as_deref())
                     .or(outside_secret.as_deref());
                 // A decision takes this lock first, so nobody can decide the

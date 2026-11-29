@@ -160,6 +160,61 @@ fn decision_overlay_shows_no_scrollbar_or_scroll_state_when_content_fits() {
 }
 
 #[test]
+fn pane_secret_list_discloses_global_inventory_with_a_long_workspace_path() {
+    use crate::broker::gate::{AdmitRequest, PermissionMonitor, UseDecision};
+    use crate::broker::principal::Principal;
+    use crate::broker::{ActorScope, TargetType};
+
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    add_focused_pane(&mut h);
+    h.step();
+    let (principal, context_id) = h.with_app_mut(|app| {
+        let pane = app.split_focused(true, None, false, false, None).unwrap();
+        (
+            Principal::Pane(app.pane_principal(pane).unwrap()),
+            app.router.active().context_id,
+        )
+    });
+    let root = std::path::PathBuf::from(format!(
+        "/workspaces{}1",
+        "/customer-inventory-and-reconciliation-fixtures".repeat(4)
+    ));
+    assert_eq!(root.as_os_str().len(), 200);
+    let input = serde_json::json!({
+        "name": "secret names and usage metadata",
+        "path": root,
+        "scope": format!("global, workspace: {}, hidden folder secret count for {} and its ancestors", root.display(), root.display()),
+    });
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let UseDecision::Required { pending_request_id } = monitor.admit_for_use(
+        AdmitRequest {
+            call_id: "inventory-disclosure",
+            tool: "secret.list",
+            input_json: &input.to_string(),
+            principal: &principal,
+            actor_scope: ActorScope::User,
+            trust_origin: "plexi-cli",
+            workspace_root: &root,
+            context_id,
+            package_id: "",
+            instance_id: 0,
+            target_type: TargetType::Secret,
+        },
+        None,
+    ) else {
+        panic!("pane inventory must ask");
+    };
+    h.with_app_mut(|app| {
+        assert!(app.open_decision_overlay_for_ask(&pending_request_id));
+    });
+    h.run_steps(4);
+    let texts = painted_texts(&mut h);
+    painted_rect(&texts, "global, workspace:");
+    painted_rect(&texts, "secret names and usage metadata");
+    h.save_screenshot(&evidence_png!()).unwrap();
+}
+
+#[test]
 fn needs_you_failed_audit_error_is_visible_in_decision_overlay() {
     let mut h = PlexiUiHarness::new_sized(1100.0, 760.0);
     let pane_id = add_focused_pane(&mut h);

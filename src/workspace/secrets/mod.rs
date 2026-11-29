@@ -47,7 +47,7 @@ mod store;
 
 pub(crate) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 mod index;
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -59,12 +59,17 @@ pub(crate) use store::parse_keychain_path;
 pub(crate) use store::SecretError;
 
 #[cfg(test)]
-pub use store::{take_test_store_calls, take_test_value_reads, DeleteOnlyStore, InMemoryKeychain};
+pub use store::{
+    set_test_listing, share_test_listing, take_test_store_calls, take_test_value_reads, test_listing, DeleteOnlyStore,
+    InMemoryKeychain, TestListing,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use reconcile::reconcile_index_with_keychain;
 
-pub(crate) use folder::{account_name as folder_account_name, folders_for_cwd};
+pub(crate) use folder::{
+    account_name as folder_account_name, binding_isolates, folders_for_cwd, scan_folder_secrets,
+};
 pub use folder::{
     canonical_folder, env_for_cwd, list_folder_secrets, read_folder_secret, ReadResult, SecretActor,
     SECRET_READ_TOOL,
@@ -141,7 +146,7 @@ pub fn reserved_secret_error(workspace_id: &str) -> String {
 /// the developer's real credential store is its own problem, so the same rule
 /// applies there.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub fn system_store() -> &'static dyn SecretStore {
+pub fn system_store(_host: &crate::broker::custody::HostProcess) -> &'static dyn SecretStore {
     #[cfg(all(target_os = "macos", not(test)))]
     {
         static STORE: store::MacKeychain = store::MacKeychain;
@@ -208,10 +213,8 @@ impl SecretStore for LinuxUserStore {
 
 /// Store for folder-scoped secrets. Tests get a process-local memory store.
 /// Production uses the OS keychain, or on Linux the Secret Service with a
-/// labeled encrypted-file fallback. This is not [`system_store`]: the Linux
-/// workspace [`system_store`] is an unencrypted file, and folder secrets must
-/// not use it.
-pub fn folder_store() -> &'static dyn SecretStore {
+/// labeled encrypted-file fallback.
+pub fn folder_store(_host: &crate::broker::custody::HostProcess) -> &'static dyn SecretStore {
     #[cfg(test)]
     {
         static STORE: std::sync::OnceLock<InMemoryKeychain> = std::sync::OnceLock::new();
@@ -223,7 +226,7 @@ pub fn folder_store() -> &'static dyn SecretStore {
     }
     #[cfg(all(not(test), any(target_os = "macos", windows)))]
     {
-        system_store()
+        system_store(_host)
     }
 }
 
