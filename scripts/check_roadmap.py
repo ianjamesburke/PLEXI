@@ -14,8 +14,7 @@ Drift (exit 1):
   - an item in a published release (at or before `currentSlug`) is not
     "shipped" although every linked stint is done and named on the commits ref
 
-Information (exit 0): stints tagged `r<NN>-<release slug>` that no roadmap
-item links (stint 1698), and items whose linked stints are all done and named in a
+Information (exit 0): items whose linked stints are all done and named in a
 commit message on the commits ref, so they ship with the release cut from it.
 Mark them "shipped" in roadmap.json once that release is published.
 
@@ -155,30 +154,6 @@ def parse_stints(text: str) -> dict[str, Stint]:
     return out
 
 
-TAG_NUMBERS = range(100)
-
-
-def load_tagged(slugs: list[str]) -> dict[str, list[Stint]]:
-    """Stints tagged `r<NN>-<slug>`, keyed by release slug, via `stint list --tag`."""
-    exe = shutil.which("stint")
-    if exe is None:
-        raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint) and run from the release owner's checkout")
-    out: dict[str, list[Stint]] = {}
-    for slug in slugs:
-        for n in TAG_NUMBERS:
-            tag = f"r{n:02d}-{slug}"
-            try:
-                proc = run([exe, "list", "--all", "--json", "--tag", tag], cwd=REPO)
-            except OSError as e:
-                raise CheckError(f"`stint list --all --json --tag {tag}` failed to start: {e}") from e
-            if proc.returncode != 0:
-                raise CheckError(f"`stint list --all --json --tag {tag}` exited {proc.returncode} in {REPO}: {proc.stderr.strip()}")
-            found = parse_stints(proc.stdout)
-            if found:
-                out.setdefault(slug, []).extend(found.values())
-    return out
-
-
 def stints_named_on(ref: str, repo: Path | None = None) -> set[str]:
     try:
         proc = run(["git", "-C", str(repo or REPO), "log", "--format=%B%x00", ref, "--"])
@@ -196,14 +171,9 @@ def stint_ids_in(text: str) -> set[str]:
     return named
 
 
-def check(data: dict, stints: dict[str, Stint], named: AbstractSet[str], ref: str, tagged: dict[str, list[Stint]] | None = None) -> tuple[list[str], list[str]]:
+def check(data: dict, stints: dict[str, Stint], named: AbstractSet[str], ref: str) -> tuple[list[str], list[str]]:
     drift: list[str] = []
     info: list[str] = []
-    linked_ids = {sid for r in data["releases"] for i in r.get("items", []) for sid in i.get("stints", [])}
-    for slug, tagged_stints in (tagged or {}).items():
-        for s in tagged_stints:
-            if s.id not in linked_ids:
-                info.append(f"release '{slug}': {s.label()} ({s.state}) is tagged for this release but no roadmap item links it. Add it to an item's stints in {EDIT_HINT}.")
     slugs = [r["slug"] for r in data["releases"]]
     current = slugs.index(data["currentSlug"])
     for index, rel in enumerate(data["releases"]):
@@ -268,11 +238,10 @@ def main(argv: list[str] | None = None) -> int:
             data = load_roadmap(DEFAULT_ROADMAP)
         stints = load_stints()
         named = stints_named_on(ref)
-        tagged = load_tagged([r["slug"] for r in data["releases"]])
     except CheckError as e:
         print(f"check-roadmap: error: {e}", file=sys.stderr)
         return 2
-    drift, info = check(data, stints, named, ref, tagged)
+    drift, info = check(data, stints, named, ref)
     linked = sum(1 for r in data["releases"] for i in r.get("items", []) if i.get("stints"))
     total = sum(len(r.get("items", [])) for r in data["releases"])
     print(f"check-roadmap: roadmap from {source}; commits from {ref}; {linked} of {total} items linked to stints")

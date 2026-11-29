@@ -103,17 +103,7 @@ class CheckRules(unittest.TestCase):
         self.assertEqual(len(info), 1)
         self.assertIn("eligible", info[0])
 
-    def test_unlinked_release_tagged_stints_are_info(self):
-        data = roadmap(rel("now", "next", item("A", "in progress", "1001")))
-        tagged = {"now": [cr.Stint("1001", "ready", "linked"), cr.Stint("1002", "backlog", "orphan")]}
-        drift, info = cr.check(data, stints(s1001="ready"), frozenset(), "origin/alpha", tagged)
-        self.assertEqual(drift, [])
-        self.assertEqual(len(info), 1)
-        self.assertIn("stint 1002 (orphan) (backlog) is tagged for this release", info[0])
-
-    def test_load_tagged_asks_stint_for_each_release_tag(self):
-        row = json.dumps([{"id": "1002", "state": "backlog", "title": "orphan"}])
-        def fake_run(cmd, **_):
+    def fake_run(cmd, **_):
             hit = cmd[-1] == "r05-now"
             return subprocess.CompletedProcess(cmd, 0, row if hit else "[]", "")
         with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=fake_run):
@@ -303,7 +293,7 @@ class PromoteMain(unittest.TestCase):
             path.write_text(json.dumps(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "in progress", "1001")), current="old")))
             git("commit", "-q", "-am", "docs(website): A is in progress")
             known = stints(s1001="done")
-            with mock.patch.object(cr, "REPO", repo), mock.patch.object(cr, "load_stints", return_value=known), mock.patch.object(cr, "load_tagged", return_value={}):
+            with mock.patch.object(cr, "REPO", repo), mock.patch.object(cr, "load_stints", return_value=known):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cr.main(["--roadmap-ref", "alpha", "--commits-ref", "beta"]), 0)
