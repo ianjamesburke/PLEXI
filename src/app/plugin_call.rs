@@ -855,7 +855,7 @@ impl PlexiApp {
                 peer,
                 authority: socket_caller
                     .pane()
-                    .map(|pane| crate::host::plugin_timeline::AdmittedScope::of(&pane.authority)),
+                    .map(crate::broker::caller::PaneCaller::admitted_scope),
                 timeout: crate::cli::plugin::APP_CALL_APPROVAL_TIMEOUT,
             }));
         }

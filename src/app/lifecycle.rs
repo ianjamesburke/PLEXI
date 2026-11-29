@@ -114,26 +114,30 @@ impl PlexiApp {
     /// a host restart.
     /// Resolve one subscribe request's caller on the host thread and admit
     /// it. A raw CLI-socket request (no `context_id_override`) is resolved
-    /// from its kernel-verified peer: a verified pane subscribes under its own
-    /// grant at one scope snapshot, exactly as its MCP bearer would (stint
-    /// 1632).
+    /// from its classified peer: a pane subscribes under the authority and
+    /// scope revision captured at socket admission.
     pub(crate) fn admit_subscribe_request(
         &mut self,
         mut req: crate::host::event_subscriptions::HostSubscribeRequest,
     ) {
+        use crate::host::event_subscriptions::{HostSubscribeReply, SubscriberAuthority};
+
         if req.context_id_override.is_none() {
             let (verified_pane_id, context_id, workspace_root) =
                 self.resolve_event_bus_caller(req.socket_caller.as_ref());
             req.from_pane_id = verified_pane_id;
             req.context_id_override = context_id;
             req.workspace_root_override = workspace_root;
-            // A verified pane subscribes under its own grant, at one
-            // scope snapshot, exactly as its MCP bearer would (stint 1632).
             req.subscriber_authority = Self::subscriber_authority(req.socket_caller.as_ref());
-            if let crate::host::event_subscriptions::SubscriberAuthority::Pane(admitted) =
-                &req.subscriber_authority
-            {
-                req.workspace_root_override = Some(admitted.authority.scope().workspace_root);
+            if let SubscriberAuthority::Pane(admitted) = &req.subscriber_authority {
+                match admitted.current() {
+                    Ok(live) => req.workspace_root_override = Some(live.scope().workspace_root),
+                    Err(message) => {
+                        log::info!("event_subscriptions: refused socket subscription: {message}");
+                        let _ = req.reply.send(HostSubscribeReply::Err { message });
+                        return;
+                    }
+                }
             }
         }
         // When a parent master pane subscribes to its spawned child worker's
@@ -154,7 +158,7 @@ impl PlexiApp {
                     .and_then(|pane| pane.as_terminal())
                     .and_then(|term| term.parent_owner.as_ref());
                 let requester = match &req.subscriber_authority {
-                    crate::host::event_subscriptions::SubscriberAuthority::Pane(scope) => {
+                    SubscriberAuthority::Pane(scope) => {
                         scope.current().ok().map(|live| live.principal())
                     }
                     _ => None,
@@ -7475,6 +7479,83 @@ mod subscription_tests {
             "a pane with no grant on another context's pane is refused"
         );
         assert_eq!(h.app.pending_event_consents.len(), 1, "no consent was raised for it");
+    }
+
+    #[test]
+    fn socket_subscribe_refuses_a_scope_changed_after_admission() {
+        use crate::app::socket_caller::PaneIpcMessage;
+        use crate::app::socket_policy::StreamFrame;
+        use crate::broker::caller::PeerWitness;
+
+        let mut h = HostHarness::new();
+        let parent = h.add_focused_terminal();
+        let child = h.add_focused_terminal();
+        let authority = h.app.pane_authority(parent).unwrap();
+        h.app.windows[0]
+            .panes
+            .get_mut(&child)
+            .unwrap()
+            .as_terminal_mut()
+            .unwrap()
+            .parent_owner = Some(authority.principal());
+
+        let mut timeline = PluginTimeline::default();
+        timeline
+            .record_pane_lifecycle(h.app.windows[0].context_id, child, &PaneLifecycleEvent::Spawned)
+            .unwrap();
+        h.app.host_subscriptions = HostSubscriptionService::new(
+            &crate::config::config_dir(),
+            Arc::new(Mutex::new(timeline)),
+        );
+        let peer = PeerWitness::for_live_pids(&[h.shell_pid(parent)]);
+        let admit = |app: &mut PlexiApp| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            app.service_pane_ipc_message(PaneIpcMessage::Admit {
+                peer: Some(peer.clone()),
+                frame: StreamFrame::PaneLifecycleWait,
+                scope: None,
+                reply,
+            });
+            rx.try_recv().unwrap().unwrap().caller
+        };
+        let subscribe = |app: &mut PlexiApp, caller: crate::broker::caller::SocketCaller| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            app.admit_subscribe_request(HostSubscribeRequest {
+                publisher_plugin_id: PUBLISHER.into(),
+                event_names: vec![STREAM.into()],
+                payload_mode: PayloadMode::Full,
+                trigger_mode: TriggerMode::Conversation,
+                resource_id: Some(child.to_string()),
+                from_pane_id: None,
+                subscriber_override: Some("socket-watch-child".into()),
+                principal: caller.principal().unwrap(),
+                workspace_root_override: None,
+                subscriber_authority: SubscriberAuthority::External,
+                context_id_override: None,
+                socket_caller: Some(caller),
+                cancelled: None,
+                reply,
+            });
+            rx.try_recv().expect("subscription answered inline")
+        };
+
+        let stale = admit(&mut h.app);
+        let new_root = tempfile::tempdir().unwrap();
+        authority.publish_scope(new_root.path().to_path_buf());
+        match subscribe(&mut h.app, stale) {
+            HostSubscribeReply::Err { message } => {
+                assert!(message.contains("scope changed"), "{message}");
+            }
+            HostSubscribeReply::Ok { .. } => {
+                panic!("the pre-change socket admission registered a subscription");
+            }
+        }
+
+        let fresh = admit(&mut h.app);
+        assert!(matches!(
+            subscribe(&mut h.app, fresh),
+            HostSubscribeReply::Ok { .. }
+        ));
     }
 }
 

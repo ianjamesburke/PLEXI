@@ -2100,6 +2100,7 @@ mod tests {
             window_id: 1,
             peer: PeerWitness::capture(std::process::id()),
             authority: Arc::clone(&admitted.authority),
+            scope_revision: admitted.revision,
         });
         let request = |name: &str| {
             let mut event = probe_event(3);

@@ -131,7 +131,7 @@ impl UseSubject {
     pub(super) fn from_origin(origin: &RequestOrigin) -> Result<Self, String> {
         match origin.socket_caller() {
             Some(SocketCaller::Pane(pane)) => {
-                let scope = AdmittedScope::of(&pane.authority);
+                let scope = pane.admitted_scope();
                 if scope.authority.scope().context_id != pane.context_id {
                     return Err("permission_denied: caller pane changed context".into());
                 }

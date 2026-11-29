@@ -58,6 +58,7 @@ impl PlexiApp {
                 context_id: window.context_id,
                 window_id: window.window_id,
                 peer: peer.clone(),
+                scope_revision: authority.scope().revision,
                 authority,
             });
         }
