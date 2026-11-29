@@ -2,9 +2,9 @@
 """Balls — elastic circle collision physics demo.
 
 Runs against live pane dimensions each frame: walls track pane resizes, so
-balls fall into freed space when a pane below closes. Absolute pixel radii,
-1:1 canvas (fill mode with live width/height), click to add a ball at the
-cursor, click a ball to remove it.
+balls fall into freed space when a pane below closes. The canvas and physics
+share the pane's coordinate space. Click to add a ball at the cursor or click
+a ball to remove it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import random
 from plexi_sdk import PluginPalette, dim, log, theme
 from plexi_sdk.effects import SetSchedulerMode, SetStatus, SetTitle
 from plexi_sdk.events import MouseEvent, RenderFrame, Resize
-from plexi_sdk.ui import SurfaceHeader, Canvas, CanvasCircle, CanvasRect, Column, FooterKeys
+from plexi_sdk.ui import Canvas, CanvasCircle, CanvasRect, CanvasText
 
 TARGET_FPS = 60
 TARGET_DT = 1.0 / TARGET_FPS
@@ -24,6 +24,7 @@ GRAVITY = 300.0  # px/s^2
 DAMPING = 0.78  # energy retained on wall bounce
 FRICTION = 0.995  # per-frame horizontal friction on floor contact
 MAX_BALLS = 50
+PLAYFIELD_TOP = 24.0  # space for the ball count and click hint
 
 BALL_PALETTE = PluginPalette(
     dark={
@@ -90,7 +91,8 @@ def _initial(w: float, h: float, count: int) -> dict:
     for idx in range(count):
         ball = _new_ball(0.0, 0.0, idx)
         ball["x"] = random.uniform(ball["r"], max(ball["r"], w - ball["r"]))
-        ball["y"] = random.uniform(ball["r"], max(ball["r"], h * 0.6))
+        min_y = PLAYFIELD_TOP + ball["r"]
+        ball["y"] = random.uniform(min_y, max(min_y, h * 0.6))
         balls.append(ball)
     return {"balls": balls, "w": w, "h": h}
 
@@ -141,6 +143,8 @@ def update(event) -> list:
 
 
 def _click(data: dict, x: float, y: float) -> list:
+    if y < PLAYFIELD_TOP:
+        return []
     balls = data["balls"]
     # Topmost ball is drawn last, so hit-test from the end.
     for i in range(len(balls) - 1, -1, -1):
@@ -174,8 +178,8 @@ def _step(data: dict, dt: float) -> None:
         elif ball["x"] + radius > w:
             ball["x"] = w - radius
             ball["vx"] = -abs(ball["vx"]) * DAMPING
-        if ball["y"] - radius < 0:
-            ball["y"] = radius
+        if ball["y"] - radius < PLAYFIELD_TOP:
+            ball["y"] = PLAYFIELD_TOP + radius
             ball["vy"] = abs(ball["vy"]) * DAMPING
         elif ball["y"] + radius > h:
             ball["y"] = h - radius
@@ -225,17 +229,14 @@ def _collide(a: dict, b: dict) -> None:
 
 def view():
     data = _sim()
-    w = data["w"]
-    h = data["h"]
-    balls = data["balls"]
-    return Column(
-        [
-            SurfaceHeader("Balls", f"{len(balls)} balls"),
-            Canvas(_draw(data), width=w, height=h, grow=True),
-            FooterKeys([("click", "add ball"), ("click ball", "remove")]),
-        ],
-        gap=0,
+    # Resize reports the whole pane. A root canvas uses the same area, and
+    # contain preserves contact geometry while a resize is in flight.
+    return Canvas(
+        _draw(data),
+        width=data["w"],
+        height=data["h"],
         grow=True,
+        fit="contain",
     )
 
 
@@ -243,7 +244,12 @@ def _draw(data: dict) -> list:
     w = data["w"]
     h = data["h"]
     balls = data["balls"]
-    commands: list = [CanvasRect(0.0, 0.0, w, h, theme.bg_darkest)]
+    commands: list = [
+        CanvasRect(0.0, 0.0, w, h, theme.bg_darkest),
+        CanvasText(
+            10.0, 8.0, f"{len(balls)} balls · Click to add or remove", size=12.0, color=theme.fg
+        ),
+    ]
     shadow = dim(theme.bg_darkest, 160)
     glint = dim(theme.fg, 90)
     for ball in balls:

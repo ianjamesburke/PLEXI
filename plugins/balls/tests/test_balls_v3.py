@@ -11,33 +11,31 @@ def _one_ball(x: float, y: float, r: float) -> dict:
     return {"x": x, "y": y, "vx": 0.0, "vy": 0.0, "r": r, "color": "#ffffff"}
 
 
-def test_render_frame_steps_physics_and_view_has_app_bar_canvas_and_footer() -> None:
+def test_collision_draws_touching_balls_in_a_full_pane_canvas() -> None:
     from plexi_sdk import theme
 
-    data = balls._initial(640.0, 360.0, 2)
-    start_y = data["balls"][0]["y"]
-    balls._runtime = data
+    left = _one_ball(120.0, 100.0, 35.0)
+    right = _one_ball(191.0, 100.0, 35.0)
+    left["vx"] = 120.0
+    right["vx"] = -120.0
+    balls._runtime = {"balls": [left, right], "w": 640.0, "h": 360.0}
 
     effects = balls.update(RenderFrame(frame_id=1, elapsed=balls.TARGET_DT))
-    stepped = balls._runtime
 
     assert effects == []
-    assert stepped["balls"][0]["y"] != start_y
-    node = balls.view().to_node()
-    assert node.get("padding") is None
-    header = node["children"][0]
-    assert header["type"] == "surface_header"
-    assert header["title"] == "Balls"
-    assert header["subtitle"] == "2 balls"
-    canvas = node["children"][1]
+    assert left["vx"] == -120.0 and right["vx"] == 120.0
+    assert left["y"] > 100.0
+    canvas = balls.view().to_node()
     assert canvas["type"] == "canvas"
-    assert canvas["fit"] == "fill"
+    assert canvas["grow"]
+    assert canvas["fit"] == "contain"
     assert canvas["width"] == 640.0 and canvas["height"] == 360.0
     assert canvas["commands"][0]["fill"] == theme.bg_darkest
-    assert any(cmd["type"] == "circle" for cmd in canvas["commands"])
-    footer = node["children"][-1]
-    assert footer["type"] == "pinned"
-    assert footer["child"]["type"] == "footer_keys"
+    left_face, right_face = [
+        cmd for cmd in canvas["commands"] if cmd["type"] == "circle" and cmd["fill"] == "#ffffff"
+    ]
+    assert left_face["cy"] == right_face["cy"]
+    assert left_face["cx"] + left_face["r"] == right_face["cx"] - right_face["r"]
 
 
 def test_init_uses_continuous_scheduler_not_timers() -> None:
@@ -83,3 +81,15 @@ def test_floor_bounce_uses_live_height() -> None:
     balls.update(RenderFrame(frame_id=1, elapsed=balls.TARGET_DT))
     ball = balls._runtime["balls"][0]
     assert ball["y"] <= 200.0 - ball["r"] + 1e-6
+
+
+def test_ball_stays_below_the_click_hint() -> None:
+    ball = _one_ball(100.0, 30.0, 20.0)
+    ball["vy"] = -100.0
+    balls._runtime = {"balls": [ball], "w": 640.0, "h": 360.0}
+
+    balls.update(RenderFrame(frame_id=1, elapsed=balls.TARGET_DT))
+
+    assert ball["y"] - ball["r"] == balls.PLAYFIELD_TOP
+    assert ball["vy"] > 0
+    assert balls.update(MouseEvent(x=100.0, y=8.0, pressed=True)) == []
