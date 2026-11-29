@@ -184,6 +184,10 @@
   "CloseSelectedPanes": {
     "ui-only": "Uses the current desktop pane selection and its individual close confirmations."
   },
+  "LaunchApp": {
+    "cli": "view open assistant",
+    "note": "Any installed app id; the palette carries the invoking workspace scope."
+  },
   "RunUserCommand": {
     "cli": "run name",
     "note": ""
