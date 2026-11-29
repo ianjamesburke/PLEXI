@@ -1440,20 +1440,20 @@ fn profile_initialization_needed() -> Result<bool, String> {
         || crate::distribution::profile_needs_seeding()?)
 }
 
-/// Why profile initialization stopped before the host could start. A failed
-/// plugin migration keeps its structure so startup can name the file, the
-/// package and the fix instead of a flattened string.
+/// Why profile initialization stopped before the host could start. A retired
+/// plugin layout keeps its structure so startup can name the path and the fix
+/// instead of a flattened string.
 #[derive(Debug)]
 pub enum ProfileInitError {
     UnsafeProfile(String),
-    Migration(Box<crate::app::plugin_migration::MigrationFailure>),
+    RetiredLayout(crate::app::retired_layout::RetiredLayout),
     Other(String),
 }
 
 impl std::fmt::Display for ProfileInitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Migration(failure) => failure.fmt(f),
+            Self::RetiredLayout(error) => error.fmt(f),
             Self::UnsafeProfile(message) | Self::Other(message) => f.write_str(message),
         }
     }
@@ -1533,7 +1533,7 @@ impl std::fmt::Display for ForeignHost {
 pub enum ProfileInit {
     /// The profile is current; nothing was locked.
     Current,
-    /// Migration ran; seed the profile, then drop the lock.
+    /// Seed the profile, then drop the lock.
     Initialize(ProfileInitLock),
     /// The profile belongs to a live host of another build and was left
     /// untouched; the migration waits for the next host start.
@@ -1571,7 +1571,7 @@ fn lock_profile_initialization_with_timeout(
             return Ok(ProfileInit::Deferred(host));
         }
     }
-    crate::app::plugin_migration::migrate(&dir).map_err(ProfileInitError::Migration)?;
+    crate::app::retired_layout::check(&dir).map_err(ProfileInitError::RetiredLayout)?;
     Ok(ProfileInit::Initialize(lock))
 }
 
@@ -1583,17 +1583,14 @@ pub fn lock_profile_for_host_launch() -> Result<ProfileInitLock, ProfileInitErro
     open_initialization_lock(&dir, PROFILE_INITIALIZATION_LOCK_TIMEOUT)
 }
 
-/// Migrate the profile for this build if it needs it. Only the claimed host
-/// calls this, still holding the lock it claimed under. Returns whether the
-/// profile needs seeding.
+/// Refuse a profile in the retired plugin layout, whatever build it belongs
+/// to. Only the claimed host calls this, still holding the lock it claimed
+/// under. Returns whether the profile needs seeding.
 pub fn initialize_claimed_profile(
     _claimed_under: &ProfileInitLock,
 ) -> Result<bool, ProfileInitError> {
-    if !profile_initialization_needed()? {
-        return Ok(false);
-    }
-    crate::app::plugin_migration::migrate(&config_dir()).map_err(ProfileInitError::Migration)?;
-    Ok(true)
+    crate::app::retired_layout::check(&config_dir()).map_err(ProfileInitError::RetiredLayout)?;
+    Ok(profile_initialization_needed()?)
 }
 
 /// A live host on `dir`, or a probe that cannot rule one out. Called inside
@@ -4442,10 +4439,6 @@ mod distribution_profile_tests {
             std::fs::read_to_string(dir.join("sdk/.sdk_version")).unwrap(),
             "old-build",
             "the SDK was swapped under the live host"
-        );
-        assert!(
-            !dir.join("migration-plugin-v2.lock").exists(),
-            "plugin migration ran under the live host"
         );
     }
 

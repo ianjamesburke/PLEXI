@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use crate::app::PlexiApp;
 use crate::host::pane::{Pane, ViewRuntime};
 use crate::host::wasm_python::PythonFramePhase;
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 
 struct FirstFrameWait {
     phase: PythonFramePhase,
@@ -976,7 +976,7 @@ mod tests {
         });
     }
 
-    fn add_focused_pane(h: &mut PlexiUiHarness) -> crate::spatial::tiling::PaneId {
+    fn add_focused_pane(h: &mut PlexiUiHarness) -> plexi_host_model::model::PaneId {
         let active_window = h.with_app(|app| app.active_window);
         add_focused_pane_to_window(h, active_window)
     }
@@ -984,7 +984,7 @@ mod tests {
     fn add_focused_pane_to_window(
         h: &mut PlexiUiHarness,
         window_index: usize,
-    ) -> crate::spatial::tiling::PaneId {
+    ) -> plexi_host_model::model::PaneId {
         // Root the file browser in the harness's empty workspace — never the
         // real temp_dir(), whose ~50k dev-machine entries balloon rendering.
         let browser_root = h.workspace.path().to_path_buf();
@@ -1047,6 +1047,29 @@ mod tests {
             gallery_text_shapes(&shape.shape, &mut texts);
         }
         texts
+    }
+
+    /// The right edge of the clip the last frame painted text containing
+    /// `needle` under: where a search box's typed text stops showing.
+    fn painted_text_clip_right(h: &mut PlexiUiHarness, needle: &str) -> f32 {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, needle: &str, found: &mut Option<f32>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    *found = Some(clip.right());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for shape in &h.harness().output().shapes {
+            walk(&shape.shape, shape.clip_rect, needle, &mut found);
+        }
+        found.unwrap_or_else(|| panic!("no painted text contains {needle:?}"))
     }
 
     /// The first painted galley containing `needle`, failing with every

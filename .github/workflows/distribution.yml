@@ -8,6 +8,9 @@ on:
       tag:
         type: string
         required: true
+      environment:
+        type: string
+        required: true
     secrets:
       PLEXI_RELEASE_SIGNING_P12_BASE64:
         required: false
@@ -26,6 +29,8 @@ jobs:
         include:
           - {os: macos-15, platform: macos-arm64, optional: false}
     runs-on: ${{ matrix.os }}
+    # Empty for alpha and beta, which sign unattended.
+    environment: ${{ inputs.environment }}
     continue-on-error: ${{ matrix.optional }}
     env:
       PLEXI_BUILD_TAG: ${{ inputs.tag }}
@@ -86,6 +91,8 @@ jobs:
           else
             cargo test --bin plexi
           fi
+          cargo test -p plexi-protocol
+          cargo test -p plexi-host-model
           cargo clippy --bin plexi -- -D warnings
       - name: Install Linux display dependencies
         if: runner.os == 'Linux'

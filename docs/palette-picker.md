@@ -1,4 +1,4 @@
-Stint: 1390 (design), built by 1391, 1392, 1396, the Agents view stint, 1770
+Stint: 1390 (design), built by 1391, 1392, 1396, the Agents view stint, 1623, 1770
 Status: active
 
 # The palette: commands, then files, then agents
@@ -21,15 +21,13 @@ Tab past Agents returns to Commands; Shift+Tab goes back. The query is kept acro
 
 ```
 Commands (Cmd+P)                                 Files (Tab)
- [Commands] Files Agents                          Commands [Files] Agents
- > rel|                                           > pick|
+ rel|                        [>_]  doc  bot       pick|                        >_  [doc]  bot
  Reload configuration          Cmd+Shift+,        src/host/picker.rs     2m | //! Picker reducer
  plexi-release           context, 2 panes         docs/palette-picker.md 1h | Stint: 1390 (design)
  GitHub Tree               plugin: gh-tree        walking...  (rows above came from the cache)
  enter run   tab files   esc close                enter open   tab agents   esc close
 Agents (Tab again)
- Commands Files [Agents]
- > |
+ |                           >_  doc  [bot]
  reviewer  waiting on you  2m | Ship 0.6 today?
  builder   working         5m | cargo test ...
  planner   not running        |
@@ -60,11 +58,11 @@ workspace scoping and use the existing `[keys]` configuration.
 
 Built properly once, so the Explorer, Notes and plugins can move onto it later without a rewrite.
 
-The picker is a pure reducer in a new `src/host/picker` module with no egui types. `HostModel` holds one `PickerState` per `PickerId` (`Palette` in 0.6; `Pane(pane_id)` and `PluginNode(pane_id, node_id)` are reserved for Later), reached through `HostAction::Picker(id, PickerCommand)` and answered with `HostEffect::Picker(id, PickerEffect)`. Today the palette is `PlexiApp.palette_*` fields mutated inside `draw_command_palette`, and `command_palette_handle_key` is an empty stub. `PickerState`: the stop list and active stop; one `query`; `step` (`Results`, or `Actions` with the row's action list); ranked rows; `selected` as a row key, never an index; a query generation; loading and preview status.
+The picker is a pure reducer in the `picker` module of `crates/plexi-host-model` with no egui types. `HostModel` holds one `PickerState` per `PickerId` (`Palette` in 0.6; `Pane(pane_id)` and `PluginNode(pane_id, node_id)` are reserved for Later), reached through `HostAction::Picker(id, PickerCommand)` and answered with `HostEffect::Picker(id, PickerEffect)`. Today the palette is `PlexiApp.palette_*` fields mutated inside `draw_command_palette`, and `command_palette_handle_key` is an empty stub. `PickerState`: the stop list and active stop; one `query`; `step` (`Results`, or `Actions` with the row's action list); ranked rows; `selected` as a row key, never an index; a query generation; loading and preview status.
 
 | Commands in | Effects out |
 |---|---|
-| `Open(stop)`, `Close`, `NextStop`, `PrevStop`, `SetStop` (chip click) | `Query { stop, text, generation }` for the source runner |
+| `Open(stop)`, `Close`, `NextStop`, `PrevStop`, `SetStop` (scope icon click) | `Query { stop, text, generation }` for the source runner |
 | `QueryEdited(text)`, sent only by the text field | `LoadPreview(row key)` |
 | `Move(delta)`, `Hover(row key)`, `ShowActions`, `Accept(action id)`, `Back` | `Activate { row key, action id }`, `Closed`, `Notice(text)` |
 | `Rows { generation, rows, done }`, `Preview { row key, body }`, `SourceFailed` | |
@@ -75,18 +73,18 @@ Rules the reducer enforces:
 - `Rows` from an older generation are dropped. Switching stops keeps the query and re-emits `Query`. A `Preview` for a row no longer selected is dropped.
 - Actions never run in the reducer. `Activate` is resolved outside the model by the stop's source.
 
-A stop is data defined in code: id, chip label, source ids, ranking preset, whether it carries a preview, placeholder. A source is host code outside the model that answers `Query` with rows. Commands and Agents answer in the same `App::logic` pass. Files answer from a background worker drained in `App::logic`; cached rows show at once and `done` clears the walking line.
+A stop is data defined in code: id, icon, scope name, source ids, ranking preset, whether it carries a preview, placeholder. A source is host code outside the model that answers `Query` with rows. Commands and Agents answer in the same `App::logic` pass. Files answer from a background worker drained in `App::logic`; cached rows show at once and `done` clears the walking line.
 
-A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title, secondary text, chips, search text, score from `search::score_candidate`, modified time, group, an optional unavailable reason, a preview reference, and actions (id, label, optional chord; the first is Enter). Unavailable rows stay listed, show the reason and refuse Enter. A source may return at most `MAX_SEARCH_HITS` rows per query; a larger answer is refused with a typed error and a visible notice. Rows, keys, action ids, preset names and preview kind names hold no host paths, egui types or host enums, so 1395 can carry them across WIT unchanged.
+A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title, secondary text, chips, search text, score from `search::score_candidate`, modified time, group, an optional unavailable reason, a preview reference, and actions (id, label, optional chord; the first is Enter). Unavailable rows stay listed, show the reason and refuse Enter. A source may return at most `MAX_SOURCE_ROWS` rows per query; a larger answer is refused with a typed error and a visible notice. Rows, keys, action ids, preset names and preview kind names hold no host paths, egui types or host enums, so 1395 can carry them across WIT unchanged.
 
-`src/ui/picker.rs` has painters that read a `PickerState` and return `PickerCommand`s: `Field` (chips, `TextField`, action list), `Results` (`ListRow`s with group headers, scroll to selection, hover and click) and `Preview`. Keys are translated in the focus owner's `handle_key`, never in a draw function. The palette shell stays `ModalShell::centered` with `FocusKind::CommandPalette`; opening keeps the invoking pane and selection as the command target.
+`src/ui/picker.rs` has painters that read a `PickerState` and return `PickerCommand`s: `Field` (`TextField` with the scope icons, action list), `Results` (`ListRow`s with group headers, scroll to selection, hover and click) and `Preview`. Keys are translated in the focus owner's `handle_key`, never in a draw function. The palette shell stays `ModalShell::centered` with `FocusKind::CommandPalette`; opening keeps the invoking pane and selection as the command target.
 
 ## Files
 
 - One index per context root, kept by the host and refreshed in the background when the palette opens. A file row's stable id is its canonical absolute path. The Explorer keeps its own `SearchSession` until it moves onto the picker.
 - Exact filenames and stems lead. Within the same basename match tier, shallower paths lead, and shorter completions lead among prefixes at the same depth.
 - Every `Activate` records usage for the row key. "Reset ranking" removes one row's entry.
-- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker` reads or writes it, off the UI thread, debounced, by atomic replace. Two channels running at once can overwrite each other's latest picks; that only changes order.
+- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker_sources` reads or writes it, off the UI thread, debounced, by atomic replace. Two channels running at once can overwrite each other's latest picks; that only changes order.
 
 ## Preview
 
@@ -140,6 +138,16 @@ Chords checked in `KeyBindings::default`.
 | Esc | close | back to results, query and selection kept |
 
 `/` and `>` are ordinary characters; no prefix switches a stop. Cmd+Enter is the global `zoom_in` host binding. While the palette owns input, its handler claims that chord before host dispatch.
+
+### Scope switcher
+
+Decision (stint 1623, ruled by Ian): scopes are icons inside the search box at its right end, the same in Cmd+P and Notes. There is no chip row above or below the box. `ui::scope_switcher::ScopeSwitcher` draws them from data, so no picker draws its own scope UI.
+
+- The active icon is lit; the others are quiet. Each is a clickable Tab with its scope name as hover tooltip and accessible name, inside a TabList. The search field stays the only keyboard focus stop.
+- Cmd+P: Commands is a terminal prompt (chevron and line), Files is a portrait page with a folded corner, Agents is the robot head `paint_provenance_icon` draws for agent provenance. Notes: All notes is a globe, Current project is a folder.
+- Typed text never runs under the icons: `TextField::end_inset` keeps text, hint and caret clear of them at any width and UI scale.
+- The footer hint row names where Tab goes next, lowercase, and updates on each switch: `tab files`, `tab agents`, `tab commands` in Cmd+P; `tab current project`, `tab all notes` in Notes. Shift+Tab goes back and has no visible hint. The hint is absent in the Actions step, where Tab does not switch stops.
+- A structured input step under ruling 126 reuses the hint row for its own Enter and Tab bindings.
 
 ## Deleted
 

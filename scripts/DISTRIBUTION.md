@@ -123,7 +123,8 @@ For CI qualification without publication, dispatch `release.yml` with
 `verify_only=true` and `tag` set to the source ref to test. This runs the real
 package/signing acceptance with a synthetic Alpha build tag, then skips the
 publish job. Add `verify_stable=true` to exercise the stable matrix and
-all three consumer channels with a synthetic stable tag. It creates neither a Git tag nor a GitHub Release.
+all three consumer channels with a synthetic stable tag; signing then waits for
+[stable approval](RELEASE_CHANNELS.md#stable-approval). It creates neither a Git tag nor a GitHub Release.
 For a fast credential check, use `signing_only=true` instead: it imports the
 same identity, signs a disposable executable, verifies the fingerprint and
 designated requirement, and removes the runner's temporary Keychain files.
@@ -180,8 +181,8 @@ Unix installs keep generated zsh, bash and fish completions under the receipt
 root and register loading in the user's shell configuration. Bash is registered
 in `~/.bashrc` and on the login file a login interactive bash reads
 (`.bash_profile`, else `.bash_login`, else `.profile`). The `.profile` copy
-runs only when `BASH_VERSION` is set. Host panes exec `bash -i -l`, which does
-not read `~/.bashrc`. Zsh registration
+runs only when `BASH_VERSION` is set. Why the login
+file: see the bash note in `scripts/AGENTS.md`. Zsh registration
 loads the definition even when an existing completion cache references a missing
 legacy file. Completion files participate in activation and rollback; removal
 deletes only that channel's registration and files. PR installs skip completions.
@@ -226,13 +227,10 @@ waits for the old process to exit before launching the recorded active generatio
 
 ## Release selection and publication
 
-`release::accepts` is the shared policy: stable accepts stable, beta accepts beta
-and stable, alpha accepts alpha, beta and stable. Alpha automatic selection gives
-alpha prereleases priority, then beta prereleases, before stable fallback releases.
-An update from an alpha prerelease never moves to a beta or stable of the same
-release series (`release::leaves_alpha_lane`): those are cut from an earlier alpha,
-and SemVer would then rank them above every later alpha of the series. An alpha
-installation already on a same-series beta is offered the series' newest alpha.
+`release::accepts` is the shared policy: one channel, one lane. Stable accepts
+stable, beta accepts beta, alpha accepts alpha; an update never crosses channels.
+Only stable and beta check for updates (`channel_checks_for_updates`); alpha and
+`pr-*` builds are installed from source and never self-update.
 An explicit tag remains exact. Selection paginates releases, orders candidates
 semantically within that policy, excludes drafts, and requires both the correct
 channel/platform archive and checksum. The installation channel stays fixed.

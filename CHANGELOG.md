@@ -1,6 +1,47 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.5] — 2026-11-29
+
+### Changes
+- fix(agents): an agent that exits without agent done has no result (#3416)
+- fix(agents): waits end with their pane, unknown panes are refused, late results are kept (#3415)
+- fix(cli): waits end when the host closes, name both builds and use one exit code rule (#3414)
+- Retire the apps-to-plugins migration (#3413)
+- security(release): stable signing and publishing wait for approval (#3411)
+- Picker scope icons inside the search box (#3409)
+- feat(release): just bump pushes the release commit to alpha (#3408)
+- Quit state is one enum and one route (#3398)
+- Refresh plugin scaffold metadata and MCP bridge launch guidance (#3390)
+- Match PluginHarness init and text input to the host (#3392)
+- Fix row placement inside right-aligned columns (#3386)
+- Restore macOS default-app wording in File Explorer (#3394)
+- fix(overlays): show the configured quit shortcut in the quit toast (#3376)
+- fix(explorer): clear stale Shift+Down open warning (#3372)
+- fix(build): verify pushed PR head before install (#3389)
+## [0.6.4] — 2026-11-28
+
+### Changes
+- Picker scope icons inside the search box (#3409)
+- feat(release): just bump pushes the release commit to alpha (#3408)
+- Quit state is one enum and one route (#3398)
+- Refresh plugin scaffold metadata and MCP bridge launch guidance (#3390)
+- Match PluginHarness init and text input to the host (#3392)
+- Fix row placement inside right-aligned columns (#3386)
+- Restore macOS default-app wording in File Explorer (#3394)
+- fix(overlays): show the configured quit shortcut in the quit toast (#3376)
+- fix(explorer): clear stale Shift+Down open warning (#3372)
+- fix(build): verify pushed PR head before install (#3389)
+## [0.6.3] — 2026-11-28
+
+### Changes
+- Refresh plugin scaffold metadata and MCP bridge launch guidance (#3390)
+- Match PluginHarness init and text input to the host (#3392)
+- Fix row placement inside right-aligned columns (#3386)
+- Restore macOS default-app wording in File Explorer (#3394)
+- fix(overlays): show the configured quit shortcut in the quit toast (#3376)
+- fix(explorer): clear stale Shift+Down open warning (#3372)
+- fix(build): verify pushed PR head before install (#3389)
 ## [0.6.2] — 2026-11-26
 
 ### Changes

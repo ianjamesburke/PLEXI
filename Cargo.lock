@@ -2294,7 +2294,7 @@ dependencies = [
 name = "gen_schema"
 version = "0.1.0"
 dependencies = [
- "plexi",
+ "plexi-protocol",
  "schemars",
  "serde_json",
 ]
@@ -4271,7 +4271,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plexi"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "anstream",
  "arboard",
@@ -4294,7 +4294,6 @@ dependencies = [
  "egui_term",
  "egui_tiles",
  "fern",
- "filetime",
  "flate2",
  "fontdue",
  "ignore",
@@ -4314,6 +4313,8 @@ dependencies = [
  "plexi-daw-engine",
  "plexi-daw-model",
  "plexi-distribution",
+ "plexi-host-model",
+ "plexi-protocol",
  "pollster",
  "proc-macro2",
  "pulldown-cmark",
@@ -4411,6 +4412,26 @@ dependencies = [
  "windows-sys 0.59.0",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "plexi-host-model"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plexi-protocol"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "schemars",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@ use crate::app::input_router::PlexiInput;
 use crate::app::view_trait::KeyDisposition;
 use crate::app::PlexiApp;
 use crate::host::keys::Direction;
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
+use plexi_host_model::strip::ColumnWidthPreset;
 use crate::ui::card_block::{layout_card, paint_card, wrap_text, CardForm, CardSpec, CardState};
 use crate::ui::style;
 use egui::{
@@ -36,32 +37,15 @@ impl ZoomLevel {
     }
 }
 
-/// Fixed column width presets (`35%` parent/list, `65%` child/main).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum ColumnWidthPreset {
-    Parent35,
-    #[default]
-    Child65,
-}
-
-impl ColumnWidthPreset {
-    pub fn ratio(self) -> f32 {
-        match self {
-            Self::Parent35 => style::COLUMN_WIDTH_PARENT,
-            Self::Child65 => style::COLUMN_WIDTH_CHILD,
-        }
-    }
-}
-
 /// One column in a context's horizontal scrolling strip.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripColumn {
     pub index: usize,
-    pub column_id: crate::strip::ColumnId,
+    pub column_id: plexi_host_model::strip::ColumnId,
     pub context_id: u64,
     pub panes: Vec<PaneId>,
     pub preset: ColumnWidthPreset,
-    pub width: crate::strip::ColumnWidth,
+    pub width: plexi_host_model::strip::ColumnWidth,
     pub last_focused: Option<PaneId>,
 }
 
@@ -125,7 +109,6 @@ pub enum AtlasEdgeKind {
     TreeRoad,
     NeedsRollup,
     Failed,
-    PipeLink,
     /// An agent pane in the target context was spawned by a pane in the source context.
     Spawn,
 }
@@ -153,8 +136,6 @@ pub struct ZoomState {
     pub atlas_last_child: HashMap<u64, u64>,
     /// True when the read-only Peek card (`p`) is open in the Tree Atlas.
     pub atlas_peek_open: bool,
-    /// Directed context-to-context links (`(from_ctx, to_ctx)`) for `f`/`F` traversal in atlas.
-    pub context_links: Vec<(u64, u64)>,
     /// Monotonic counter of edge attempts (observable by tests for R31/R32 only).
     pub edge_bump_count: u64,
     /// Retargetable zoom transition state (`(from_progress, target_progress, started_at)`).
@@ -305,22 +286,22 @@ impl PlexiApp {
     /// Also arranges the context's `window.tree` to match (`Horizontal` root of `Vertical` stacks).
     #[cfg(test)]
     pub fn set_context_columns(&mut self, context_id: u64, columns: Vec<Vec<PaneId>>) {
-        let mut strip = crate::strip::Strip::new(context_id);
+        let mut strip = plexi_host_model::strip::Strip::new(context_id);
         for (index, panes) in columns.iter().enumerate() {
             let width = if columns.len() >= 2 && index == 0 {
-                crate::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35)
+                plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35)
             } else {
-                crate::strip::ColumnWidth::Preset(ColumnWidthPreset::Child65)
+                plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Child65)
             };
             if panes.len() == 1 {
-                strip.push_column(crate::strip::Column::new(
-                    crate::strip::ColumnId(index),
+                strip.push_column(plexi_host_model::strip::Column::new(
+                    plexi_host_model::strip::ColumnId(index),
                     panes[0],
                     width,
                 ));
             } else if !panes.is_empty() {
-                strip.push_column(crate::strip::Column::new_stacked(
-                    crate::strip::ColumnId(index),
+                strip.push_column(plexi_host_model::strip::Column::new_stacked(
+                    plexi_host_model::strip::ColumnId(index),
                     panes.clone(),
                     width,
                 ));
@@ -474,11 +455,11 @@ impl PlexiApp {
                 if parent_ctx_id != context_id {
                     out.push(StripColumn {
                         index: 0,
-                        column_id: crate::strip::ColumnId(usize::MAX),
+                        column_id: plexi_host_model::strip::ColumnId(usize::MAX),
                         context_id: parent_ctx_id,
                         panes: vec![parent_pane_id],
                         preset: ColumnWidthPreset::Parent35,
-                        width: crate::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35),
+                        width: plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35),
                         last_focused: Some(parent_pane_id),
                     });
                     base_index = 1;
@@ -491,7 +472,7 @@ impl PlexiApp {
         for (i, column) in strip.columns.iter().enumerate() {
             let idx = base_index + i;
             let preset = match column.width {
-                crate::strip::ColumnWidth::Preset(preset) => preset,
+                plexi_host_model::strip::ColumnWidth::Preset(preset) => preset,
                 _ if total >= 2 && idx == 0 => ColumnWidthPreset::Parent35,
                 _ => ColumnWidthPreset::Child65,
             };
@@ -512,15 +493,31 @@ impl PlexiApp {
     pub fn active_strip_viewport(&self) -> crate::strip::StripViewport {
         let ctx_id = self.router.active().context_id;
         let gap = self.config.pane_gap.unwrap_or(4.0).clamp(0.0, 20.0);
-        if let Some(cached) = self.host.strip_layout(ctx_id) {
+        if let Some(cached) = self.published_strips.layout(ctx_id) {
             if cached.canvas_rect.width() > 1.0 && cached.canvas_rect.height() > 1.0 {
                 return crate::strip::StripViewport::new(cached.canvas_rect, gap);
             }
         }
         crate::strip::StripViewport::new(
-            Rect::from_min_size(Pos2::ZERO, Vec2::new(style::STRIP_FALLBACK_CANVAS_W, 800.0)),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(plexi_host_model::strip::STRIP_FALLBACK_CANVAS_W, 800.0)),
             gap,
         )
+    }
+
+    /// Publish `layout` as the latest snapshot of `context_id`'s strip. A
+    /// context without an authoritative strip publishes nothing.
+    pub(crate) fn publish_strip_layout(&mut self, context_id: u64, layout: crate::strip::StripLayout) {
+        if let Some(strip) = self.host.strip(context_id) {
+            self.published_strips.publish(context_id, strip, layout);
+        }
+    }
+
+    /// Forget the strip and published layout of a context that no longer
+    /// exists, so nothing still lists its panes as members of it.
+    pub(crate) fn remove_strip(&mut self, context_id: u64) {
+        self.host.remove_strip(context_id);
+        self.published_strips.remove(context_id);
+        log::info!("strip: removed strip and layout for context={context_id}");
     }
 
     /// Snapshot the active window's rendered tile geometry. The legacy snapshot
@@ -537,7 +534,7 @@ impl PlexiApp {
             strip
                 .find_column_for_pane(pane)
                 .map(|index| strip.columns[index].id)
-                .unwrap_or(crate::strip::ColumnId(usize::MAX))
+                .unwrap_or(plexi_host_model::strip::ColumnId(usize::MAX))
         };
         let focused = self.active_focused_pane_id();
         let panes: Vec<_> = window
@@ -1215,34 +1212,13 @@ impl PlexiApp {
             }
         }
 
-        // Add typed pipe / spawn links for the focused node only (`SPEC.md` Q4).
-        let focused_ctx = self
-            .zoom
-            .atlas_focused_context
-            .unwrap_or_else(|| self.router.active().context_id);
-        for &(from_ctx, to_ctx) in &self.zoom.context_links {
-            if from_ctx == focused_ctx || to_ctx == focused_ctx {
-                if let (Some(a), Some(b)) = (
-                    nodes_out.iter().find(|n| n.context_id == from_ctx),
-                    nodes_out.iter().find(|n| n.context_id == to_ctx),
-                ) {
-                    edges_out.push(AtlasEdge {
-                        from_context_id: from_ctx,
-                        from_pos: a.rect.center(),
-                        to_pos: b.rect.center(),
-                        kind: AtlasEdgeKind::PipeLink,
-                    });
-                }
-            }
-        }
-
         (nodes_out, edges_out)
     }
 
     /// What a context's card should look like: its own asks first, then any
     /// failure, then live agent activity, else a quiet shell.
     pub(crate) fn context_card_state(&self, context_id: u64) -> CardState {
-        use crate::protocol::AgentState;
+        use plexi_protocol::AgentState;
         if self.attention_queue.ask_count_for_context(context_id) > 0 {
             return CardState::NeedsYou;
         }
@@ -1496,38 +1472,6 @@ impl PlexiApp {
         true
     }
 
-    /// `f` / `F` in the Tree Atlas: follow outgoing (`f`) or incoming (`F`) pipe/spawn link.
-    pub fn navigate_tree_atlas_link(&mut self, forward: bool) -> bool {
-        let cur_ctx = self
-            .zoom
-            .atlas_focused_context
-            .unwrap_or_else(|| self.router.active().context_id);
-        let target = if forward {
-            self.zoom
-                .context_links
-                .iter()
-                .find(|(from, _)| *from == cur_ctx)
-                .map(|(_, to)| *to)
-        } else {
-            self.zoom
-                .context_links
-                .iter()
-                .find(|(_, to)| *to == cur_ctx)
-                .map(|(from, _)| *from)
-        };
-        if let Some(next_ctx) = target {
-            self.zoom.atlas_focused_context = Some(next_ctx);
-            true
-        } else {
-            self.record_edge_bump(if forward {
-                Direction::Right
-            } else {
-                Direction::Left
-            });
-            false
-        }
-    }
-
     /// `Enter` in the Tree Atlas (`SPEC.md` R35):
     /// - If the focused atlas node has an open ask: dive to `ZoomLevel::Columns`, focus the asking
     ///   pane, and open the `DecisionOverlay` on that ask ID!
@@ -1576,7 +1520,6 @@ impl PlexiApp {
                 let mut move_dir: Option<Direction> = None;
                 let mut sib_forward: Option<bool> = None;
                 let mut needs_forward: Option<bool> = None;
-                let mut link_forward: Option<bool> = None;
                 let mut toggle_peek = false;
                 let mut dive = false;
                 let mut back_to_ghost = false;
@@ -1614,7 +1557,6 @@ impl PlexiApp {
                             Key::OpenBracket => sib_forward = Some(false),
                             Key::CloseBracket => sib_forward = Some(true),
                             Key::N if !*repeat => needs_forward = Some(!modifiers.shift),
-                            Key::F if !*repeat => link_forward = Some(!modifiers.shift),
                             Key::P if !*repeat => toggle_peek = true,
                             Key::Enter if !*repeat => dive = true,
                             Key::Q if !*repeat => back_to_ghost = true,
@@ -1634,8 +1576,6 @@ impl PlexiApp {
                     self.navigate_tree_atlas_sibling(fwd);
                 } else if let Some(fwd) = needs_forward {
                     self.navigate_tree_atlas_needs_you(fwd);
-                } else if let Some(fwd) = link_forward {
-                    self.navigate_tree_atlas_link(fwd);
                 } else if let Some(d) = move_dir {
                     self.navigate_tree_atlas_dir(d);
                 }
@@ -1651,18 +1591,18 @@ impl PlexiApp {
     #[cfg(test)]
     pub fn set_column_width_ratio(&mut self, context_id: u64, col_idx: usize, ratio: f32) {
         let r = ratio.clamp(0.05, 0.95);
-        let width = crate::strip::ColumnWidth::CustomRatio(r);
+        let width = plexi_host_model::strip::ColumnWidth::CustomRatio(r);
         let strip = self.ensure_authoritative_strip(context_id);
         strip.set_column_width(col_idx, width);
         if strip.column_count() == 2 {
             let other_idx = if col_idx == 0 { 1 } else { 0 };
-            strip.set_column_width(other_idx, crate::strip::ColumnWidth::CustomRatio(1.0 - r));
+            strip.set_column_width(other_idx, plexi_host_model::strip::ColumnWidth::CustomRatio(1.0 - r));
         }
         log::info!("strip: column width updated context={context_id} col={col_idx} ratio={r:.3}");
     }
 
     /// Build or reconcile the authoritative `Strip` model for `context_id` against live windows.
-    pub fn strip_for_context(&self, context_id: u64) -> crate::strip::Strip {
+    pub fn strip_for_context(&self, context_id: u64) -> plexi_host_model::strip::Strip {
         let raw_cols = self.raw_window_columns_for_context(context_id);
         let existing = self.host.strip(context_id);
 
@@ -1697,7 +1637,7 @@ impl PlexiApp {
             }
         }
 
-        let mut strip = crate::strip::Strip::new(context_id);
+        let mut strip = plexi_host_model::strip::Strip::new(context_id);
         if let Some(prev) = existing {
             strip.next_column_id = prev.next_column_id;
             strip.reference_width_px = prev.reference_width_px;
@@ -1708,7 +1648,7 @@ impl PlexiApp {
             strip.focused_pane = prev.focused_pane;
         }
 
-        let mut available_old: Vec<crate::strip::Column> =
+        let mut available_old: Vec<plexi_host_model::strip::Column> =
             existing.map(|s| s.columns.clone()).unwrap_or_default();
         let old_count = available_old.len();
         let total = raw_cols.len();
@@ -1730,9 +1670,9 @@ impl PlexiApp {
                 if total >= 2
                     && old_count == 1
                     && col_idx == 0
-                    && width == crate::strip::ColumnWidth::Preset(ColumnWidthPreset::Child65)
+                    && width == plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Child65)
                 {
-                    width = crate::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35);
+                    width = plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35);
                 }
                 let resolved_heights = panes
                     .iter()
@@ -1750,7 +1690,7 @@ impl PlexiApp {
                     .last_focused
                     .filter(|p| panes.contains(p))
                     .or_else(|| panes.first().copied());
-                strip.push_column(crate::strip::Column {
+                strip.push_column(plexi_host_model::strip::Column {
                     id: old_col.id,
                     width,
                     panes,
@@ -1765,16 +1705,16 @@ impl PlexiApp {
                     ColumnWidthPreset::Child65
                 };
                 let mut col = if panes.len() > 1 {
-                    crate::strip::Column::new_stacked(
+                    plexi_host_model::strip::Column::new_stacked(
                         id,
                         panes,
-                        crate::strip::ColumnWidth::Preset(default_preset),
+                        plexi_host_model::strip::ColumnWidth::Preset(default_preset),
                     )
                 } else {
-                    crate::strip::Column::new(
+                    plexi_host_model::strip::Column::new(
                         id,
                         panes[0],
-                        crate::strip::ColumnWidth::Preset(default_preset),
+                        plexi_host_model::strip::ColumnWidth::Preset(default_preset),
                     )
                 };
                 col.heights = heights;
@@ -1817,7 +1757,7 @@ impl PlexiApp {
     /// Return the authoritative `Strip` in `HostModel` for `context_id`, reconciling with
     /// the live window trees so every context (including legacy and restored contexts) is
     /// always backed by `HostModel`.
-    pub fn ensure_authoritative_strip(&mut self, context_id: u64) -> &mut crate::strip::Strip {
+    pub fn ensure_authoritative_strip(&mut self, context_id: u64) -> &mut plexi_host_model::strip::Strip {
         let reconciled = self.strip_for_context(context_id);
         self.host.insert_strip(context_id, reconciled);
         self.host
@@ -1944,7 +1884,6 @@ impl PlexiApp {
             let stroke = match edge.kind {
                 AtlasEdgeKind::NeedsRollup => Stroke::new(style::EDGE_NEEDS_W, colors.zoom_needs),
                 AtlasEdgeKind::Failed => Stroke::new(style::EDGE_ROAD_W, colors.zoom_failed),
-                AtlasEdgeKind::PipeLink => Stroke::new(1.5_f32, colors.accent),
                 AtlasEdgeKind::Spawn => Stroke::new(1.5_f32, colors.text_dim),
                 AtlasEdgeKind::TreeRoad => Stroke::new(style::EDGE_ROAD_W, colors.border),
             };

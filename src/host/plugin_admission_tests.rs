@@ -405,7 +405,7 @@ fn an_explicit_path_launch_of_a_bundled_id_needs_only_folder_trust() {
 }
 
 /// The plugin tree a Python pane runs, canonical.
-fn pane_tree(h: &crate::testing::HostHarness, pane: crate::spatial::tiling::PaneId) -> PathBuf {
+fn pane_tree(h: &crate::testing::HostHarness, pane: plexi_host_model::model::PaneId) -> PathBuf {
     h.app
         .windows
         .iter()
@@ -652,7 +652,11 @@ fn copy_like_packager(src: &Path, dst: &Path) {
 /// each one by id as Cmd+P does. Every open must start that plugin's own pane
 /// with no admission ask (a plugin whose config is missing opens its
 /// launch-failed pane, which is past admission).
-fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
+///
+/// Every plugin is seeded, but only the ones whose sorted index is `half`
+/// (mod 2) are opened, so the two halves run as separate tests and together
+/// open them all.
+fn open_every_maintained_plugin(seed: fn(&str, &Path), half: usize) {
     let mut h = crate::testing::HostHarness::new();
     let plugins = h.profile_dir().join("plugins");
     let repo_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
@@ -664,7 +668,9 @@ fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
             ids.push(id);
         }
     }
+    ids.sort();
     assert!(ids.len() >= 10, "maintained plugins: {ids:?}");
+    let ids: Vec<String> = ids.into_iter().skip(half).step_by(2).collect();
     h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
     let workspace = h.workspace_root();
     let mut started = 0;
@@ -711,22 +717,38 @@ fn open_every_maintained_plugin(seed: fn(&str, &Path)) {
 /// (h) A profile seeded from the checkout the way the packager does opens
 /// every maintained plugin without asking, whatever `__pycache__` the build
 /// checkout held.
+fn seed_like_packager(id: &str, plugins: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugins")
+        .join(id);
+    copy_like_packager(&src, &plugins.join(id));
+}
+
+fn seed_embedded_without_bytecode(id: &str, plugins: &Path) {
+    strip_bytecode(&extract_bundled(id, plugins));
+}
+
 #[test]
-fn a_packaged_profile_opens_every_maintained_plugin_without_asking() {
-    open_every_maintained_plugin(|id, plugins| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("plugins")
-            .join(id);
-        copy_like_packager(&src, &plugins.join(id));
-    });
+fn a_packaged_profile_opens_every_maintained_plugin_without_asking_even() {
+    open_every_maintained_plugin(seed_like_packager, 0);
+}
+
+#[test]
+fn a_packaged_profile_opens_every_maintained_plugin_without_asking_odd() {
+    open_every_maintained_plugin(seed_like_packager, 1);
 }
 
 /// (h) A profile seeded from the binary's own embedded copies with bytecode
 /// stripped (a binary built from a checkout holding `__pycache__`) opens every
 /// maintained plugin without asking.
 #[test]
-fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking() {
-    open_every_maintained_plugin(|id, plugins| strip_bytecode(&extract_bundled(id, plugins)));
+fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking_even() {
+    open_every_maintained_plugin(seed_embedded_without_bytecode, 0);
+}
+
+#[test]
+fn an_embedded_seed_without_bytecode_opens_every_maintained_plugin_without_asking_odd() {
+    open_every_maintained_plugin(seed_embedded_without_bytecode, 1);
 }
 
 /// A workspace pack naming a bundled plugin (`local:<name>`) would install a
@@ -1166,7 +1188,7 @@ fn a_wasm_dev_copy_and_the_bundled_singleton_keep_their_own_panes() {
             .and_then(|tile| win.tree.tiles.get_pane(&tile).copied())
     };
     let new_pane = |h: &mut crate::testing::HostHarness,
-                    before: &[crate::spatial::tiling::PaneId]| {
+                    before: &[plexi_host_model::model::PaneId]| {
         h.state()
             .open_panes
             .into_iter()
@@ -1470,7 +1492,7 @@ fn a_changed_bundled_copy_reports_its_repair_and_can_be_uninstalled() {
 /// The view pane `pane` names, wherever it is.
 fn view_pane(
     h: &crate::testing::HostHarness,
-    pane: crate::spatial::tiling::PaneId,
+    pane: plexi_host_model::model::PaneId,
 ) -> &crate::host::pane::ViewPane {
     h.app
         .windows
@@ -1483,7 +1505,7 @@ fn view_pane(
 /// The guest origin of `pane`; panics for a builtin.
 fn guest_origin(
     h: &crate::testing::HostHarness,
-    pane: crate::spatial::tiling::PaneId,
+    pane: plexi_host_model::model::PaneId,
 ) -> GuestOrigin {
     match view_pane(h, pane).runtime.origin() {
         crate::host::pane::PaneOrigin::Guest(origin) => origin.clone(),
@@ -1495,7 +1517,7 @@ fn guest_origin(
 fn opened_by(
     h: &mut crate::testing::HostHarness,
     launch: impl FnOnce(&mut crate::testing::HostHarness),
-) -> crate::spatial::tiling::PaneId {
+) -> plexi_host_model::model::PaneId {
     let before = h.state().open_panes;
     launch(h);
     h.state()
@@ -1506,7 +1528,7 @@ fn opened_by(
 }
 
 /// Path-launch the plugin folder `dir` in the harness workspace.
-fn open_path(h: &mut crate::testing::HostHarness, dir: &Path) -> crate::spatial::tiling::PaneId {
+fn open_path(h: &mut crate::testing::HostHarness, dir: &Path) -> plexi_host_model::model::PaneId {
     let workspace = h.workspace_root();
     opened_by(h, |h| {
         h.app
@@ -1517,7 +1539,7 @@ fn open_path(h: &mut crate::testing::HostHarness, dir: &Path) -> crate::spatial:
 
 /// Open `id` by id in the harness workspace, in a split so it gets its own
 /// pane id (an overlay reuses the id of the pane it covers).
-fn open_id(h: &mut crate::testing::HostHarness, id: &str) -> crate::spatial::tiling::PaneId {
+fn open_id(h: &mut crate::testing::HostHarness, id: &str) -> plexi_host_model::model::PaneId {
     let workspace = h.workspace_root();
     opened_by(h, |h| {
         h.app
@@ -1748,6 +1770,52 @@ fn a_personal_plugin_named_after_a_bundled_view_does_not_capture_its_open() {
     assert!(origin.is_bundled());
 }
 
+#[test]
+fn bundled_view_name_is_reserved_when_the_owner_is_missing() {
+    let (mut h, plugins) = harness_with_bundled(&[]);
+    write_plugin(&plugins, "todo.main");
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+    let root = h.workspace_root();
+    let registry = h.app.registries.view_for_root(&root);
+    assert!(registry.get("todo").is_none());
+    assert!(registry.get("todo.main").is_some());
+
+    let context_id = h.app.windows[h.app.active_window].context_id;
+    assert_eq!(
+        h.app.resolve_launch_id(context_id, "todo.main"),
+        Ok("todo".into())
+    );
+    let error = h
+        .app
+        .launch_view_by_id_with_layout("todo.main", None, &[], Some(root))
+        .unwrap_err();
+    assert!(error.contains("plugin 'todo' not found"), "{error}");
+}
+
+#[test]
+fn bundled_view_name_is_reserved_when_the_owner_is_skipped() {
+    let (mut h, plugins) = harness_with_bundled(&["todo"]);
+    std::fs::write(plugins.join("todo/main.py"), "print('changed')\n").unwrap();
+    write_plugin(&plugins, "todo.main");
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+    let root = h.workspace_root();
+    let registry = h.app.registries.view_for_root(&root);
+    assert!(registry.get("todo").is_none());
+    assert!(registry.skipped_reason("todo").is_some());
+    assert!(registry.get("todo.main").is_some());
+
+    let context_id = h.app.windows[h.app.active_window].context_id;
+    assert_eq!(
+        h.app.resolve_launch_id(context_id, "todo.main"),
+        Ok("todo".into())
+    );
+    let error = h
+        .app
+        .launch_view_by_id_with_layout("todo.main", None, &[], Some(root))
+        .unwrap_err();
+    assert!(error.contains("plugin install local:todo"), "{error}");
+}
+
 /// Scopes 5 and 6: an open the admission refuses leaves no capability rows,
 /// by path or by id; an id open whose folder now holds another plugin is
 /// refused before anything is granted under either id.
@@ -1873,7 +1941,7 @@ fn a_failed_instantiation_after_review_leaves_no_import_grants() {
 }
 
 /// The pane holding window focus.
-fn focused_pane(h: &crate::testing::HostHarness) -> crate::spatial::tiling::PaneId {
+fn focused_pane(h: &crate::testing::HostHarness) -> plexi_host_model::model::PaneId {
     let window = &h.app.windows[h.app.active_window];
     window
         .focused_pane

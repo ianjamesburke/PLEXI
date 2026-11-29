@@ -55,7 +55,7 @@ fn draft(h: &PlexiUiHarness) -> String {
 fn query(h: &PlexiUiHarness) -> String {
     h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .map(|picker| picker.query().to_owned())
             .unwrap_or_default()
     })
@@ -107,7 +107,7 @@ fn palette_field_selects_by_pointer_like_every_text_field() {
     open_palette(&mut h);
     typed(&mut h, "reset text size");
     let rect = field_rect(&mut h);
-    let end = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let end = egui::pos2(rect.center().x, rect.center().y);
     click(&mut h, end, Modifiers::NONE);
     click(&mut h, end, Modifiers::NONE);
     h.run_steps(1);
@@ -117,7 +117,7 @@ fn palette_field_selects_by_pointer_like_every_text_field() {
     open_palette(&mut h);
     typed(&mut h, "reset text size");
     let rect = field_rect(&mut h);
-    let end = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let end = egui::pos2(rect.center().x, rect.center().y);
     click(&mut h, end, Modifiers::NONE);
     click(&mut h, end, Modifiers::NONE);
     click(&mut h, end, Modifiers::NONE);
@@ -128,7 +128,7 @@ fn palette_field_selects_by_pointer_like_every_text_field() {
     open_palette(&mut h);
     typed(&mut h, "abc");
     let rect = field_rect(&mut h);
-    let end = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let end = egui::pos2(rect.center().x, rect.center().y);
     let start = egui::pos2(rect.left() + 2.0, rect.center().y);
     click(&mut h, start, Modifiers::NONE);
     h.run_steps(30);
@@ -303,7 +303,7 @@ fn palette_arrowing_past_the_fold_keeps_the_selection_visible() {
     open_palette(&mut h);
     let rows = h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .map_or(0, |picker| picker.rows().len())
     });
     assert!(rows > 20, "the list overflows: {rows} rows");

@@ -7,7 +7,7 @@
 
 use super::args::FileOpenArgs;
 use super::reply::OutputMode;
-use crate::protocol::HostRequest;
+use plexi_protocol::HostRequest;
 
 /// The request both spellings send. `response_file` is filled in by the
 /// transport.
@@ -259,6 +259,7 @@ mod tests {
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
             let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             let file = payload["response_file"].as_str().unwrap().to_string();
             assert!(crate::rpc::write_response(
                 &file,

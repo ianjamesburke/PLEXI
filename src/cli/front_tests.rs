@@ -433,8 +433,11 @@ fn shapes(node: &Command, p: &[String]) -> Vec<Vec<String>> {
     {
         let Some(long) = arg.get_long() else { continue };
         let (min, max) = values(arg);
-        for count in min..=max.min(2) {
-            for base in [&bare, &filled] {
+        // The fewest and the most values it accepts (capped at two); a middle count adds no branch.
+        let top = max.min(2);
+        for count in std::iter::once(min).chain((top > min).then_some(top)) {
+            // Options follow the filled positionals: the bare shape adds no branch.
+            for base in [&filled] {
                 let mut shape = base.clone();
                 if arg.is_require_equals_set() && count == 1 {
                     shape.push(format!("--{long}={}", sample_value(arg)));
@@ -595,19 +598,24 @@ fn without_bare_options(tree: &Command, argv: &[String], reading: &mut Reading) 
 /// The one documented exception: a control placed between a command whose
 /// arguments conflict with subcommands and its subcommand never changes the
 /// command (`a_selector_does_not_change_args_conflicts_with_subcommands_nodes`).
-#[test]
-fn ownership_equals_clap_at_every_insertion_position() {
+fn ownership_shard(top: &str, part: usize, parts: usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     let mut tree = grammar(BIN);
     tree.build();
     let occurrences = Arc::new(AtomicUsize::new(0));
-    let oracle_display = oracle_grammar(occurrences.clone(), true);
-    let oracle_run = oracle_grammar(occurrences.clone(), false);
-    let without_display = display_grammar(grammar(BIN));
-    let without_run = grammar(BIN);
+    let mut oracle_display = oracle_grammar(occurrences.clone(), true);
+    let mut oracle_run = oracle_grammar(occurrences.clone(), false);
+    let mut without_display = display_grammar(grammar(BIN));
+    let mut without_run = grammar(BIN);
     let (mut agreed, mut moved, mut data) = (0usize, 0usize, 0usize);
-    for p in every_path() {
+    for p in every_path()
+        .into_iter()
+        .filter(|p| p[0] == top)
+        .enumerate()
+        .filter(|(index, _)| index % parts == part)
+        .map(|(_, p)| p)
+    {
         let node = p
             .iter()
             .try_fold(&tree, |node: &Command, name: &String| {
@@ -615,8 +623,8 @@ fn ownership_equals_clap_at_every_insertion_position() {
             })
             .unwrap();
         for shape in shapes(node, &p) {
-            let removed_display = without_display.clone().try_get_matches_from(&shape);
-            let removed_run = without_run.clone().try_get_matches_from(&shape);
+            let removed_display = without_display.try_get_matches_from_mut(&shape);
+            let removed_run = without_run.try_get_matches_from_mut(&shape);
             for insert in [&["--profile", "t1"][..], &["--help"]] {
                 for at in 1..=shape.len() {
                     // argv[1..at] is the path before the inserted tokens.
@@ -638,16 +646,15 @@ fn ownership_equals_clap_at_every_insertion_position() {
                     // the flag; run requirements are waived only then.
                     let help_control = insert[0] == "--help"
                         && oracle_display
-                            .clone()
-                            .try_get_matches_from(&x)
+                            .try_get_matches_from_mut(&x)
                             .is_ok_and(|m| m.get_flag("oracle_help"));
                     occurrences.store(0, Ordering::SeqCst);
                     let written = if help_control {
-                        oracle_display.clone()
+                        &mut oracle_display
                     } else {
-                        oracle_run.clone()
+                        &mut oracle_run
                     }
-                    .try_get_matches_from(&x);
+                    .try_get_matches_from_mut(&x);
                     let removed = if help_control {
                         &removed_display
                     } else {
@@ -703,8 +710,119 @@ fn ownership_equals_clap_at_every_insertion_position() {
         }
     }
     assert!(
-        agreed > 1000 && moved > 0 && data > 0,
-        "agreed={agreed} moved={moved} data={data}"
+        agreed + moved + data > 0,
+        "{top}: the shard checked no argv"
+    );
+    // The sanity floor is a property of the whole grammar: the last shard to
+    // finish checks the totals.
+    OWNERSHIP_AGREED.fetch_add(agreed, Ordering::SeqCst);
+    OWNERSHIP_MOVED.fetch_add(moved, Ordering::SeqCst);
+    OWNERSHIP_DATA.fetch_add(data, Ordering::SeqCst);
+    if OWNERSHIP_SHARDS_DONE.fetch_add(1, Ordering::SeqCst) + 1 == OWNERSHIP_SHARDS.len() {
+        let (agreed, moved, data) = (
+            OWNERSHIP_AGREED.load(Ordering::SeqCst),
+            OWNERSHIP_MOVED.load(Ordering::SeqCst),
+            OWNERSHIP_DATA.load(Ordering::SeqCst),
+        );
+        assert!(
+            agreed > 1000 && moved > 0 && data > 0,
+            "agreed={agreed} moved={moved} data={data}"
+        );
+    }
+}
+
+static OWNERSHIP_AGREED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_DATA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_SHARDS_DONE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Every top-level subcommand owns at least one shard test (the long ones own
+/// an even and an odd half of their paths), so libtest runs them in parallel. `ownership_shards_cover_every_path` fails when this list and the
+/// grammar's top-level subcommands differ.
+macro_rules! ownership_shards {
+    ($($name:ident => ($top:literal, $part:literal, $parts:literal)),+ $(,)?) => {
+        const OWNERSHIP_SHARDS: &[(&str, usize, usize)] = &[$(($top, $part, $parts)),+];
+        $(
+            #[test]
+            fn $name() {
+                ownership_shard($top, $part, $parts);
+            }
+        )+
+    };
+}
+
+ownership_shards! {
+    ownership_open => ("open", 0, 1),
+    ownership_file => ("file", 0, 1),
+    ownership_lease => ("lease", 0, 1),
+    ownership_run => ("run", 0, 1),
+    ownership_workspace => ("workspace", 0, 1),
+    ownership_context => ("context", 0, 1),
+    ownership_registry => ("registry", 0, 1),
+    ownership_pane_even => ("pane", 0, 2),
+    ownership_pane_odd => ("pane", 1, 2),
+    ownership_needs_you => ("needs-you", 0, 1),
+    ownership_permissions => ("permissions", 0, 1),
+    ownership_notify => ("notify", 0, 1),
+    ownership_debug => ("debug", 0, 1),
+    ownership_experiments => ("experiments", 0, 1),
+    ownership_skill => ("skill", 0, 1),
+    ownership_completions => ("completions", 0, 1),
+    ownership_cli => ("cli", 0, 1),
+    ownership_config => ("config", 0, 1),
+    ownership_note => ("note", 0, 1),
+    ownership_notes => ("notes", 0, 1),
+    ownership_doctor => ("doctor", 0, 1),
+    ownership_demo => ("demo", 0, 1),
+    ownership_update => ("update", 0, 1),
+    ownership_uninstall => ("uninstall", 0, 1),
+    ownership_host => ("host", 0, 1),
+    ownership_descriptor => ("descriptor", 0, 1),
+    ownership_complete_open => ("_complete-open", 0, 1),
+    ownership_complete_run => ("_complete-run", 0, 1),
+    ownership_assistant => ("assistant", 0, 1),
+    ownership_ai => ("ai", 0, 1),
+    ownership_agents_dashboard => ("agents-dashboard", 0, 1),
+    ownership_changes => ("changes", 0, 1),
+    ownership_ledger => ("ledger", 0, 1),
+    ownership_account => ("account", 0, 1),
+    ownership_secret => ("secret", 0, 1),
+    ownership_plugin_even => ("plugin", 0, 2),
+    ownership_plugin_odd => ("plugin", 1, 2),
+    ownership_events => ("events", 0, 1),
+    ownership_view => ("view", 0, 1),
+    ownership_routine => ("routine", 0, 1),
+    ownership_agent_even => ("agent", 0, 2),
+    ownership_agent_odd => ("agent", 1, 2),
+}
+
+#[test]
+fn ownership_shards_cover_every_path() {
+    let mut sharded: Vec<Vec<String>> = OWNERSHIP_SHARDS
+        .iter()
+        .flat_map(|(top, part, parts)| {
+            every_path()
+                .into_iter()
+                .filter(move |p| p[0] == *top)
+                .enumerate()
+                .filter(move |(index, _)| index % parts == *part)
+                .map(|(_, p)| p)
+        })
+        .collect();
+    sharded.sort();
+    let mut all = every_path();
+    all.sort();
+    assert_eq!(sharded, all, "shards must cover every_path() exactly");
+    let tops: std::collections::BTreeSet<&str> = all.iter().map(|p| p[0].as_str()).collect();
+    let listed: std::collections::BTreeSet<&str> =
+        OWNERSHIP_SHARDS.iter().map(|(top, _, _)| *top).collect();
+    assert_eq!(tops, listed, "one shard per top-level subcommand");
+    let distinct: std::collections::BTreeSet<_> = OWNERSHIP_SHARDS.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        OWNERSHIP_SHARDS.len(),
+        "a shard is listed twice"
     );
 }
 
@@ -728,10 +846,25 @@ fn every_path() -> Vec<Vec<String>> {
 /// Help is valid at every path and at every ancestor position, whatever the
 /// command requires to run; an unknown option beside it is a usage error.
 #[test]
-fn every_command_accepts_help() {
-    for p in every_path() {
+fn every_command_accepts_help_even_paths() {
+    every_command_accepts_help(0);
+}
+
+#[test]
+fn every_command_accepts_help_odd_paths() {
+    every_command_accepts_help(1);
+}
+
+fn every_command_accepts_help(part: usize) {
+    for p in every_path().into_iter().skip(part).step_by(2) {
         let words: Vec<&str> = p.iter().map(String::as_str).collect();
         for flag in ["--help", "-h"] {
+            // `-h` shares the recognizer branch of `--help`: it is checked at the
+            // top-level commands, and its rendering at every path by
+            // `help_matches_clap_native_rendering`.
+            if flag == "-h" && p.len() > 1 {
+                continue;
+            }
             let mut parts = words.clone();
             parts.push(flag);
             assert_eq!(help_of(&parts).0, p, "{parts:?}");
@@ -753,15 +886,23 @@ fn every_command_accepts_help() {
     }
 }
 
+#[test]
+fn needs_you_help_names_the_approve_flag() {
+    let (path, long, _) = help_of(&["needs-you", "--help"]);
+    let help = render_node_help(BIN, &path, long).to_string();
+    assert!(help.contains("resolve --approve"), "{help}");
+}
+
 /// Help renders identically to clap's own display of the public grammar.
 #[test]
 fn help_matches_clap_native_rendering() {
+    let mut clap = grammar(BIN);
     for p in every_path() {
         for (flag, long) in [("--help", true), ("-h", false)] {
             let mut native = vec![BIN.to_string()];
             native.extend(p.iter().cloned());
             native.push(flag.to_string());
-            let error = match grammar(BIN).try_get_matches_from(&native) {
+            let error = match clap.try_get_matches_from_mut(&native) {
                 Err(error) if error.kind() == ErrorKind::DisplayHelp => error,
                 other => panic!("{native:?}: {:?}", other.err().map(|e| e.kind())),
             };

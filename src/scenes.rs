@@ -7,7 +7,7 @@
 //!
 //! # Entry points
 //!
-//! - `scene_suite` test — globs `tests/scenes/*.toml`, runs every scene with
+//! - `scene_suite_<file>` tests — build.rs emits one per `tests/scenes/*.toml`, each runs its scene with
 //!   `suite = true` (the default). A new scene file is automatically a
 //!   regression test; no Rust required.
 //! - `scene_single` test (`#[ignore]`) — runs one scene named by the
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::host::pane::{Pane, ViewRuntime};
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use crate::ui_tests::PlexiUiHarness;
 
 pub const SCENE_REPORT_SCHEMA_VERSION: u32 = 4;
@@ -3212,7 +3212,7 @@ impl HeadlessBackend {
                     .workspace_root()
                     .join(format!("scene-drop-{pane_id}.json"));
                 self.h.with_app_mut(|app| {
-                    app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::DropFile {
+                    app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::DropFile {
                         pane_id,
                         path_or_url: drop_file.value.clone(),
                         response_file: response.to_string_lossy().into_owned(),
@@ -3247,7 +3247,7 @@ impl HeadlessBackend {
                     .workspace_root()
                     .join(format!("scene-drag-{pane_id}.json"));
                 self.h.with_app_mut(|app| {
-                    app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::DragPane {
+                    app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::DragPane {
                         pane_id,
                         from: drag.from,
                         from_node: drag.from_node.clone(),
@@ -3349,11 +3349,11 @@ impl HeadlessBackend {
                             source_window_id: 0,
                             title,
                             body,
-                            kind: crate::protocol::NotifyKind::Message,
+                            kind: plexi_protocol::NotifyKind::Message,
                             options: Vec::new(),
                             input_prompt: None,
                             required,
-                            scope: crate::protocol::NotifyScope::Global,
+                            scope: plexi_protocol::NotifyScope::Global,
                             image_inline: None,
                             image_pipe_id: None,
                             response_file: None,
@@ -3412,9 +3412,9 @@ impl HeadlessBackend {
                     })?;
                     terminal.agent_role = Some("Reviewer".into());
                     terminal.agent_harness = Some("scene-agent".into());
-                    terminal.agent = Some(crate::protocol::PaneAgentState {
+                    terminal.agent = Some(plexi_protocol::PaneAgentState {
                         pane_id,
-                        state: crate::protocol::AgentState::Failed,
+                        state: plexi_protocol::AgentState::Failed,
                         agent: "scene-agent".into(),
                         detail: Some("Review command failed".into()),
                         session_id: None,
@@ -3464,9 +3464,9 @@ impl HeadlessBackend {
                     else {
                         return false;
                     };
-                    if !pane.set_agent(Some(crate::protocol::PaneAgentState {
+                    if !pane.set_agent(Some(plexi_protocol::PaneAgentState {
                         pane_id,
-                        state: crate::protocol::AgentState::Failed,
+                        state: plexi_protocol::AgentState::Failed,
                         agent: "scene-agent".into(),
                         detail: Some("Scene agent failed".into()),
                         session_id: None,
@@ -3804,7 +3804,7 @@ impl HeadlessBackend {
                         .to_string_lossy()
                         .into_owned();
                     self.h.with_app_mut(|app| {
-                        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::AgentDone {
+                        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::AgentDone {
                             pane_id: id,
                             result: Some("{}".into()),
                             summary: Some("Verified".into()),
@@ -4015,7 +4015,7 @@ impl HeadlessBackend {
                         .workspace_root()
                         .join(format!("chess-key-{key}-{}.json", uuid::Uuid::new_v4()));
                     self.h.with_app_mut(|app| {
-                        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::KeyPane {
+                        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::KeyPane {
                             pane_id: chess,
                             key: (*key).to_string(),
                             response_file: Some(response.to_string_lossy().into_owned()),
@@ -4604,57 +4604,62 @@ mod tests {
         );
     }
 
-    /// Every `tests/scenes/*.toml` with `suite = true` (the default) runs as
-    /// a regression test. Adding a scene file IS adding a test.
-    #[test]
-    fn scene_suite() {
-        let dir = scenes_dir();
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml"))
-            .collect();
-        entries.sort();
-        assert!(!entries.is_empty(), "no scenes found in {}", dir.display());
+    // build.rs emits one `scene_suite_<file>` test per `tests/scenes/*.toml`
+    // plus `SUITE_SCENE_FILES`. Adding a scene file IS adding a test.
+    include!(concat!(env!("OUT_DIR"), "/suite_scenes.rs"));
 
-        let out = out_dir();
-        let mut failures = Vec::new();
-        for path in entries {
-            let raw = std::fs::read_to_string(&path).expect("read scene");
-            let scene: Scene =
-                toml::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-            if !scene.suite {
-                println!("scene_suite: skipping {} (suite = false)", path.display());
-                continue;
-            }
-            if scene.macos_only && !cfg!(target_os = "macos") {
-                println!(
-                    "scene_suite: skipping {} (macos_only = true)",
-                    path.display()
-                );
-                continue;
-            }
-            let started = Instant::now();
-            let report = run_scene(&path, &out, false);
-            let elapsed = started.elapsed().as_secs_f64();
-            println!(
-                "scene_suite: {} — {} ({elapsed:.1}s)",
-                report.scene,
-                if report.passed { "ok" } else { "FAILED" }
-            );
-            if !report.passed {
-                failures.push(format!(
-                    "{}: {:?}",
-                    report.scene,
-                    report.steps.iter().find(|s| !s.ok)
-                ));
-            }
+    /// Run one suite scene, honouring its `suite` and `macos_only` skips.
+    fn run_suite_scene(file: &str) {
+        let path = scenes_dir().join(file);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read scene {}: {e}", path.display()));
+        let scene: Scene =
+            toml::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        if !scene.suite {
+            println!("suite_scene: skipping {file} (suite = false)");
+            return;
         }
+        if scene.macos_only && !cfg!(target_os = "macos") {
+            println!("suite_scene: skipping {file} (macos_only = true)");
+            return;
+        }
+        let started = Instant::now();
+        let report = run_scene(&path, &out_dir(), false);
+        let elapsed = started.elapsed().as_secs_f64();
+        println!(
+            "suite_scene: {} - {} ({elapsed:.1}s)",
+            report.scene,
+            if report.passed { "ok" } else { "FAILED" }
+        );
         assert!(
-            failures.is_empty(),
-            "scenes failed:\n{}",
-            failures.join("\n")
+            report.passed,
+            "scene {} failed: {:?}",
+            report.scene,
+            report.steps.iter().find(|s| !s.ok)
+        );
+    }
+
+    #[test]
+    fn scene_suite_covers_every_scene_file() {
+        assert!(
+            !SUITE_SCENE_FILES.is_empty(),
+            "no scenes found in {}",
+            scenes_dir().display()
+        );
+        let mut on_disk: Vec<String> = std::fs::read_dir(scenes_dir())
+            .expect("read scenes dir")
+            .map(|e| {
+                e.expect("scene dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|n| n.ends_with(".toml"))
+            .collect();
+        on_disk.sort();
+        assert_eq!(
+            on_disk, SUITE_SCENE_FILES,
+            "scene files changed since build.rs generated the tests"
         );
     }
 

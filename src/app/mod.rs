@@ -38,7 +38,6 @@ pub(crate) mod launch_plan;
 pub(crate) mod launch_spec;
 mod lifecycle;
 pub mod marketplace;
-pub(crate) mod notification_image;
 mod notifications;
 pub mod package;
 pub mod packs;
@@ -48,10 +47,17 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
+<<<<<<< HEAD
 mod plugin_commands;
 pub(crate) mod plugin_migration;
+||||||| 9ac2cc5e0
+pub(crate) mod plugin_migration;
+=======
+pub(crate) mod retired_layout;
+>>>>>>> origin/feature/1151-command-registry
 pub(crate) mod python_env;
 pub(crate) mod quit;
+pub(crate) mod quit_state;
 pub mod registry;
 pub(crate) mod registry_views;
 pub mod registry_watcher;
@@ -81,7 +87,6 @@ pub(crate) use focus::{
 };
 #[cfg(test)]
 pub(crate) use focus::{ContextCloseItem, FocusLogOutcome};
-pub(crate) use notification_image::NotificationImageState;
 #[cfg(test)]
 pub(crate) use notifications::save_pending_notifications_to;
 pub(crate) use notifications::{load_pending_notifications_from, PendingNotification};
@@ -92,7 +97,7 @@ pub(crate) fn is_finished_script_session(session: &crate::workspace::SavedAgentS
     crate::cli::AgentHarness::parse(&session.harness) == Some(crate::cli::AgentHarness::Script)
         && matches!(
             session.last_state,
-            crate::protocol::AgentState::Completed | crate::protocol::AgentState::ExitedUnreported
+            plexi_protocol::AgentState::Completed | plexi_protocol::AgentState::ExitedUnreported
         )
 }
 
@@ -159,7 +164,7 @@ use crate::config;
 use crate::host::context::Window;
 use crate::host::keys::{self, Action};
 use crate::host::pane::Pane;
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use crate::ui::theme::{self, Colors};
 use crate::workspace::router::ContextMove;
 use crate::workspace::WorkspaceFile;
@@ -239,19 +244,15 @@ pub struct PlexiApp {
     pub(crate) plugin_notice: Option<(String, std::time::Instant)>,
     pub(crate) ui_gallery_normal_buf: String,
     pub(crate) ui_gallery_focused_buf: String,
-    pub(crate) quitting: bool,
-    pub(crate) quit_coordinator: quit::QuitCoordinator,
+    pub(crate) quit_coordinator: quit_state::QuitCoordinator,
     /// Dock Quit, quit Apple events, logout, restart and shutdown, waiting
     /// for the Cmd+Q decision (`service_system_quit`, stint 1538).
     pub(crate) system_quit: crate::platform::system_quit::SystemQuitInbox,
-    pub(crate) quit_press_count: u8,
-    pub(crate) quit_last_press: Option<std::time::Instant>,
-    pub(crate) pending_close: bool,
-    /// The pane a single-pane "Close pane?" dialog asked about (stint 1491).
-    pub(crate) close_confirm_target: Option<CloseConfirmTarget>,
+    /// The open single-pane "Close pane?" dialog and the pane it asks about
+    /// (stint 1491). The quit dialogs are read from `quit_coordinator`.
+    pub(crate) pane_close_dialog: Option<CloseConfirmTarget>,
     /// Confirmed by pane id in the dialog, closed on the next logic pass.
     pub(crate) confirmed_pane_close: Option<PaneId>,
-    pub(crate) pending_quit: bool,
     pub(crate) pending_context_close: Option<ContextCloseState>,
     pub(crate) frame_tick: crate::platform::logging::FrameTick,
     pub(crate) ui_phase: crate::platform::logging::UiPhaseTracker,
@@ -401,19 +402,7 @@ pub struct PlexiApp {
     /// The invariant: **the currently-displayed notification is pinned by
     /// id**. New notifications arriving never change this, so the user can
     /// never be yanked to a different notification without their input.
-    /// Cmd+] / Cmd+[ move this id across the ordered queue.
     pub(crate) current_notify_id: Option<String>,
-    /// Focused option index for `kind = "choice"` notifications (0-based).
-    /// Reset to 0 whenever the front of the queue changes.
-    #[allow(dead_code)]
-    pub(crate) modal_focused_option: usize,
-    /// Buffer for `kind = "input"` notifications.
-    #[allow(dead_code)]
-    pub(crate) modal_input_buffer: String,
-    /// Input drafts keyed by notification id. Later and queue cycling are
-    /// non-terminal, so they must not discard text the user already entered.
-    #[allow(dead_code)]
-    pub(crate) notification_input_drafts: HashMap<String, String>,
     /// Text being composed in the quick note modal.
     pub(crate) quick_note_text: String,
     /// Local images staged by the QuickNote modal. They are copied into the
@@ -468,18 +457,6 @@ pub struct PlexiApp {
     pub(crate) notes_picker_shown_paths: Vec<std::path::PathBuf>,
     /// Persisted index loaded at most once per process.
     pub(crate) notes_index_loaded: bool,
-    /// notify_id of the notification the modal currently has state for. Used to
-    /// detect a front-of-queue change and reset focus/input buffer.
-    #[allow(dead_code)]
-    pub(crate) modal_state_notify_id: String,
-    /// Lazily-decoded image-render state for notifications that carry an
-    /// `image_inline` or `image_pipe_id` attachment (#74). Keyed by
-    /// `notify_id`. Populated on first render of the notification; entries
-    /// are NOT explicitly evicted on dismiss — egui's TextureHandle drop
-    /// cleanup, plus the small upper bound on concurrent visible
-    /// notifications, makes this acceptable. A future PR can add eviction
-    /// if memory becomes a concern.
-    pub(crate) notification_images: HashMap<String, NotificationImageState>,
     /// Cached from `[notifications]` config. See NotificationsConfig for semantics.
     pub(crate) notifications_enabled: bool,
     pub(crate) notifications_focus_mode: bool,
@@ -511,12 +488,9 @@ pub struct PlexiApp {
     /// Set to true during step_focus_history_back/forward to suppress recording
     /// the history-driven focus change as a new history entry.
     pub(crate) navigating_history: bool,
-    pub(crate) host: crate::host::model::HostModel,
-    /// Parked background WASM plugin runtimes — kept alive when their pane is closed.
-    /// Keyed by plugin type_id. Value is `(park_context_id, plugin)` where
-    /// `park_context_id` is the context_id the plugin was running in when its
-    /// pane was closed. Used to route notifications to the correct context.
-    pub(crate) background_apps: HashMap<String, (u64, Box<dyn crate::app::view_trait::View>)>,
+    pub(crate) host: plexi_host_model::model::HostModel<crate::host::context::PaneCwd>,
+    /// The renderer's published strip snapshots, per context.
+    pub(crate) published_strips: crate::strip::layout::PublishedStrips,
     /// Directed inter-plugin pipes (#286): the sole JSON-pipe delivery path,
     /// an exclusive duplex channel between two view instances; resource-scoped
     /// fan-out belongs on the event bus. Each accepted open is a connection
@@ -618,12 +592,7 @@ pub struct PlexiApp {
     pub(crate) display_version: String,
     /// What the update check is doing and whether a downloaded build is ready.
     pub(crate) update_status: crate::host::update_status::UpdateStatus,
-    pub(crate) update_quit_pending: bool,
     pub(crate) update_confirm_prompt: bool,
-    /// Set by `HostRequest::Shutdown` (`plexi host stop`'s clean-shutdown
-    /// path). Consumed at the top of the next frame in `update_preamble`,
-    /// which sends `ViewportCommand::Close`. Mirrors `update_quit_pending`.
-    pub(crate) shutdown_requested: bool,
     /// Receiver for HostRequests sent over the PLEXI_SOCKET Unix socket listener.
     /// Drained each frame in `drain_pane_cmd_channel`.
     pane_ipc_rx: ui_mailbox::MailboxReceiver<socket_caller::PaneIpcMessage>,
@@ -684,19 +653,19 @@ pub struct PlexiApp {
     /// presentation (`present_pane`), which paints a tiled pane and the
     /// zoomed pane alike (PR #3094) — see `crate::host::pane::PendingPaneClick`.
     pub(crate) pending_pane_clicks:
-        HashMap<crate::spatial::tiling::PaneId, crate::host::pane::PendingPaneClick>,
+        HashMap<plexi_host_model::model::PaneId, crate::host::pane::PendingPaneClick>,
     /// Synthetic key/text input queued by pane IPC until the target pane's next
     /// production render. Egui 0.34 rebuilds `InputState` at `begin_pass`, so
     /// writing directly into `Context::input_mut` from IPC dispatch can be
     /// acknowledged and then discarded before the widget sees it.
-    pub(crate) pending_pane_inputs: HashMap<crate::spatial::tiling::PaneId, Vec<egui::RawInput>>,
+    pub(crate) pending_pane_inputs: HashMap<plexi_host_model::model::PaneId, Vec<egui::RawInput>>,
     /// Per-frame drag samples for canvas/process/WASM panes queued by
     /// `HostRequest::DragPane` (stint 0510). One sample is promoted into
     /// `pending_pane_clicks` per rendered frame so the target pane sees
     /// press → move… → release across consecutive real frames, resolved
     /// against each frame's live canvas rect.
     pub(crate) pending_pane_drags: HashMap<
-        crate::spatial::tiling::PaneId,
+        plexi_host_model::model::PaneId,
         std::collections::VecDeque<crate::host::pane::PendingPaneClick>,
     >,
     /// Per-frame pointer batches for builtin (egui-widget) panes queued by
@@ -706,7 +675,7 @@ pub struct PlexiApp {
     /// trajectory and resolves real drag state on whatever widget owns the
     /// positions.
     pub(crate) pending_pane_pointer_frames:
-        HashMap<crate::spatial::tiling::PaneId, std::collections::VecDeque<egui::RawInput>>,
+        HashMap<plexi_host_model::model::PaneId, std::collections::VecDeque<egui::RawInput>>,
     pub zoom: zoom::ZoomState,
     pub attention_queue: attention_queue::AttentionQueueState,
     claude_questions: claude_question::ClaudeQuestions,
@@ -918,7 +887,7 @@ pub(crate) fn handle_socket_line_in(
         .and_then(|mut frame| {
             let claims: &[&str] = match frame["type"].as_str() {
                 Some("notify") => &["source_pane_id", "source_context_id"],
-                Some("shutdown") => crate::protocol::REMOVED_IDENTITY_FIELDS,
+                Some("shutdown") => plexi_protocol::REMOVED_IDENTITY_FIELDS,
                 _ => return None,
             };
             let kind = frame["type"].as_str().unwrap_or_default().to_string();
@@ -934,10 +903,11 @@ pub(crate) fn handle_socket_line_in(
             })
         });
     let line = legacy_notify.as_deref().unwrap_or(line);
-    match serde_json::from_str::<crate::protocol::HostRequest>(line) {
+    let request_type = &request_type_of(line);
+    match serde_json::from_str::<plexi_protocol::HostRequest>(line) {
         Ok(mut cmd) => {
-            if let Some(field) = crate::protocol::removed_payload_identity_field(&cmd) {
-                refuse_removed_field(ack_writer, field);
+            if let Some(field) = plexi_protocol::removed_payload_identity_field(&cmd) {
+                refuse_removed_field(ack_writer, request_type, field);
                 return;
             }
             let mut reply_token = crate::rpc::extract_response_file_token(line);
@@ -955,17 +925,17 @@ pub(crate) fn handle_socket_line_in(
                 return;
             }
             let protected_reply = match &mut cmd {
-                crate::protocol::HostRequest::SecretGet { response_file, .. }
-                | crate::protocol::HostRequest::SecretSet { response_file, .. }
-                | crate::protocol::HostRequest::SecretDelete { response_file, .. }
-                | crate::protocol::HostRequest::FolderSecretExec { response_file, .. }
-                | crate::protocol::HostRequest::RunSecrets { response_file, .. }
-                | crate::protocol::HostRequest::FolderSecretRead { response_file, .. }
-                | crate::protocol::HostRequest::FolderSecretSet { response_file, .. }
-                | crate::protocol::HostRequest::FolderSecretRm { response_file, .. } => {
+                plexi_protocol::HostRequest::SecretGet { response_file, .. }
+                | plexi_protocol::HostRequest::SecretSet { response_file, .. }
+                | plexi_protocol::HostRequest::SecretDelete { response_file, .. }
+                | plexi_protocol::HostRequest::FolderSecretExec { response_file, .. }
+                | plexi_protocol::HostRequest::RunSecrets { response_file, .. }
+                | plexi_protocol::HostRequest::FolderSecretRead { response_file, .. }
+                | plexi_protocol::HostRequest::FolderSecretSet { response_file, .. }
+                | plexi_protocol::HostRequest::FolderSecretRm { response_file, .. } => {
                     Some((response_file, SECRET_STREAM))
                 }
-                crate::protocol::HostRequest::NeedsYouApi { op, response_file, .. }
+                plexi_protocol::HostRequest::NeedsYouApi { op, response_file, .. }
                     if op == "claude_hook" =>
                 {
                     Some((response_file, CLAUDE_STREAM))
@@ -991,31 +961,30 @@ pub(crate) fn handle_socket_line_in(
             // waits for this ack before exiting gets it once the witness exists.
             let needs_identity_ack = matches!(
                 cmd,
-                crate::protocol::HostRequest::Notify { .. }
-                    | crate::protocol::HostRequest::DismissNotification { .. }
+                plexi_protocol::HostRequest::Notify { .. }
+                    | plexi_protocol::HostRequest::DismissNotification { .. }
             ) || reply_token.is_none();
-            if needs_identity_ack {
-                // The witness was captured synchronously in the accept loop,
-                // before this connection reached a thread. A fire-and-forget
-                // CLI (`plexi notify`) blocks on this byte before exiting, so
-                // it cannot exit before the host read its lineage. A write
-                // failure is logged, not fatal: the request is still queued.
-                if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
-                    log::warn!("pane_ipc: peer identity ack write failed: {e}");
-                }
+            // A reply is written on the same connection, so there the ack goes
+            // first; with no reply it follows the queueing below.
+            if needs_identity_ack && reply_token.is_some() {
+                write_identity_ack(ack_writer);
             }
             if let Some(ref token) = reply_token {
                 if let Some(reply_stream) = ack_writer.clone_reply_stream() {
                     if !crate::rpc::ReplyRegistry::register(token.clone(), reply_stream) {
                         log::warn!("pane_ipc: refusing duplicate reply registration");
-                        if let Err(error) = ack_writer.write_all(br#"{"error":"a reply is already pending for this correlation label","error_code":"duplicate_reply_registration"}"#) {
+                        let refusal = serde_json::json!({
+                            "error": "a reply is already pending for this correlation label",
+                            "error_code": "duplicate_reply_registration",
+                        });
+                        if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &refusal)) {
                             log::warn!("pane_ipc: could not report duplicate reply registration: {error}");
                         }
                         return;
                     }
                 } else if ack_writer.requires_reply_stream()
                     && (protected_stream
-                        || matches!(cmd, crate::protocol::HostRequest::SendToPane { .. }))
+                        || matches!(cmd, plexi_protocol::HostRequest::SendToPane { .. }))
                 {
                     log::warn!("pane_ipc: refusing request without a retained reply stream");
                     if let Err(error) = ack_writer.write_all(br#"{"error":"could not retain the reply connection; request was not dispatched","error_code":"reply_connection_unavailable"}"#) {
@@ -1026,7 +995,7 @@ pub(crate) fn handle_socket_line_in(
             }
             // A queued spawn is written only after this byte: the reply stream
             // is registered by then, so the drain cannot answer into nothing.
-            if matches!(cmd, crate::protocol::HostRequest::SpawnReceipt { .. }) {
+            if matches!(cmd, plexi_protocol::HostRequest::SpawnReceipt { .. }) {
                 if let Err(error) = ack_writer.write_all(PEER_IDENTITY_ACK) {
                     log::warn!("spawn-queue: receipt ack failed: {error}");
                 }
@@ -1040,6 +1009,11 @@ pub(crate) fn handle_socket_line_in(
             };
             if mailbox.send(message).is_ok() {
                 log::debug!("pane_ipc: request queued — mailbox wakes idle UI thread");
+                // Queued first: the sender may exit on this byte, and its
+                // process exit must not overtake what it reported.
+                if needs_identity_ack && reply_token.is_none() {
+                    write_identity_ack(ack_writer);
+                }
             } else if let Some(ref token) = reply_token {
                 crate::rpc::ReplyRegistry::remove(token);
             }
@@ -1047,16 +1021,16 @@ pub(crate) fn handle_socket_line_in(
         Err(e) => {
             if let Some(field) = serde_json::from_str::<serde_json::Value>(line)
                 .ok()
-                .and_then(|frame| crate::protocol::removed_identity_field(&frame))
+                .and_then(|frame| plexi_protocol::removed_identity_field(&frame))
             {
-                refuse_removed_field(ack_writer, field);
+                refuse_removed_field(ack_writer, request_type, field);
                 return;
             }
             let kind = serde_json::from_str::<serde_json::Value>(line)
                 .ok()
                 .and_then(|frame| frame["type"].as_str().map(str::to_string));
             if let Some((kind, message)) = kind.and_then(|kind| {
-                crate::protocol::removed_host_request(&kind).map(|message| (kind, message))
+                plexi_protocol::removed_host_request(&kind).map(|message| (kind, message))
             }) {
                 log::info!(
                     "pane_ipc: refused removed request kind={kind} surface=socket \
@@ -1083,15 +1057,22 @@ pub(crate) fn handle_socket_line_in(
             // A caller waiting on a reply (an older or newer CLI sending a
             // field this host does not accept) gets the reason, not a timeout.
             if crate::rpc::extract_response_file_token(line).is_some() {
+                let host = crate::distribution::build_info();
+                let error = e.to_string();
+                // The list of every known request name buries the reason.
+                let reason = error.split(", expected one of").next().unwrap_or(&error);
+                log::info!("pane_ipc: refused unreadable request outcome=invalid_request");
                 let reply = serde_json::json!({
                     "ok": false,
                     "error_code": "invalid_request",
                     "error": format!(
-                        "this Plexi host could not read the request ({e}); the CLI and host \
-                         versions differ, so use the plexi-<channel> CLI that matches this host"
+                        "this Plexi host ({}) could not read the request ({reason}); the CLI and \
+                         host versions differ, so use the plexi-<channel> CLI that matches this host",
+                        crate::distribution::version_text()
                     ),
+                    "host": host,
                 });
-                if let Err(error) = ack_writer.write_all(reply.to_string().as_bytes()) {
+                if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &reply)) {
                     log::warn!("pane_ipc: could not report the parse error: {error}");
                 }
             }
@@ -1099,11 +1080,31 @@ pub(crate) fn handle_socket_line_in(
     }
 }
 
+/// The witness was captured synchronously in the accept loop, before this
+/// connection reached a thread. A fire-and-forget CLI (`plexi notify`) blocks
+/// on this byte before exiting, so it cannot exit before the host read its
+/// lineage. A write failure is logged, not fatal: the request is still queued.
+fn write_identity_ack(ack_writer: &mut impl SocketAckWriter) {
+    if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
+        log::warn!("pane_ipc: peer identity ack write failed: {e}");
+    }
+}
+
+/// The request's `type`, without copying its payload out of the line.
+fn request_type_of(line: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_str::<Frame>(line).map_or_else(|_| String::new(), |frame| frame.kind)
+}
+
 /// Tell an older client which identity field this host no longer reads.
-fn refuse_removed_field(ack_writer: &mut impl SocketAckWriter, field: &str) {
+fn refuse_removed_field(ack_writer: &mut impl SocketAckWriter, request_type: &str, field: &str) {
     log::info!("pane_ipc: refused removed identity field={field} outcome=removed_field");
-    let reply = crate::protocol::removed_field_reply(field);
-    if let Err(error) = ack_writer.write_all(reply.to_string().as_bytes()) {
+    let reply = plexi_protocol::removed_field_reply(field);
+    if let Err(error) = ack_writer.write_all(&crate::rpc::refusal_bytes(request_type, &reply)) {
         log::warn!("pane_ipc: could not report removed field {field}: {error}");
     }
 }
@@ -1288,7 +1289,7 @@ fn handle_socket_connection(
         if let Some(frame) = frame {
             if val.get("from_pane_id").is_some() {
                 let mut ack: Vec<u8> = Vec::new();
-                refuse_removed_field(&mut ack, "from_pane_id");
+                refuse_removed_field(&mut ack, "", "from_pane_id");
                 if let Err(error) = writeln!(write_half, "{}", String::from_utf8_lossy(&ack)) {
                     log::info!("pane_ipc: could not report removed field: {error}");
                 }
@@ -1533,7 +1534,7 @@ fn handle_events_publish(
     // parsed here — the UI thread host-stamps them.
     let action = match val["type"].as_str() {
         Some("events_declare") => {
-            match serde_json::from_value::<Vec<crate::protocol::EventStreamDecl>>(
+            match serde_json::from_value::<Vec<plexi_protocol::EventStreamDecl>>(
                 val["streams"].clone(),
             ) {
                 Ok(decls) => PublishAction::Declare(decls),
@@ -1547,7 +1548,7 @@ fn handle_events_publish(
             let emitted = crate::host::plugin_timeline::EmittedEvent {
                 event: val["event"].as_str().unwrap_or_default().to_string(),
                 actor: serde_json::from_value(val["actor"].clone())
-                    .unwrap_or(crate::protocol::PluginEventActor::Agent),
+                    .unwrap_or(plexi_protocol::PluginEventActor::Agent),
                 // Host-stamped by the UI thread from the pane identity.
                 actor_id: None,
                 caused_by: None,
@@ -1897,9 +1898,9 @@ impl PlexiApp {
                     terminal_spawner: Some((&cc.egui_ctx, &tx)),
                 },
             ) {
-                let mut host = crate::host::model::HostModel::new();
+                let mut host = plexi_host_model::model::HostModel::new();
                 host.seed_next_pane_id(restored.next_pane_id);
-                host.strips = restored.strips.clone();
+                host.replace_strips(restored.strips.clone());
                 let mut app = Self {
                     pty_event_rx: rx,
                     pty_event_tx: tx,
@@ -1921,19 +1922,14 @@ impl PlexiApp {
                     plugin_notice: None,
                     ui_gallery_normal_buf: "workspace/search".to_string(),
                     ui_gallery_focused_buf: "Focused field".to_string(),
-                    quitting: false,
-                    quit_coordinator: quit::QuitCoordinator::default(),
+                    quit_coordinator: quit_state::QuitCoordinator::default(),
                     system_quit,
-                    quit_press_count: 0,
-                    quit_last_press: None,
                     config: config.clone(),
                     key_bindings: key_bindings.clone(),
                     binding_table: crate::host::keys::build_binding_table(&key_bindings),
                     claimed_host_key_releases: HashSet::new(),
-                    pending_close: false,
-                    close_confirm_target: None,
+                    pane_close_dialog: None,
                     confirmed_pane_close: None,
-                    pending_quit: false,
                     pending_context_close: None,
                     frame_tick,
                     ui_phase: ui_phase.clone(),
@@ -2004,9 +2000,6 @@ impl PlexiApp {
                         &profile_dir.join("notifications.json"),
                     ),
                     current_notify_id: None,
-                    modal_focused_option: 0,
-                    modal_input_buffer: String::new(),
-                    notification_input_drafts: HashMap::new(),
                     quick_note_text: String::new(),
                     quick_note_attachments: Vec::new(),
                     quick_note_image_cache: crate::editor::widget::ImageCache::default(),
@@ -2032,8 +2025,6 @@ impl PlexiApp {
                     notes_index_rerun: false,
                     notes_picker_shown_paths: Vec::new(),
                     notes_index_loaded: false,
-                    modal_state_notify_id: String::new(),
-                    notification_images: HashMap::new(),
                     notifications_enabled,
                     notifications_focus_mode,
                     notifications_sound,
@@ -2049,7 +2040,7 @@ impl PlexiApp {
                     last_notify_poll: std::time::Instant::now(),
                     scheduler: crate::host::scheduler::Scheduler::new(),
                     host,
-                    background_apps: HashMap::new(),
+                    published_strips: Default::default(),
                     directed_pipes: Default::default(),
                     hot_reload: hr_watcher,
                     hot_reload_rx: hr_rx,
@@ -2080,9 +2071,7 @@ impl PlexiApp {
                     last_update_check,
                     display_version: read_display_version(),
                     update_status: update_status.clone(),
-                    update_quit_pending: false,
                     update_confirm_prompt: false,
-                    shutdown_requested: false,
                     pane_ipc_rx,
                     host_subscriptions,
                     resource_leases: None,
@@ -2224,19 +2213,14 @@ impl PlexiApp {
             plugin_notice: None,
             ui_gallery_normal_buf: "workspace/search".to_string(),
             ui_gallery_focused_buf: "Focused field".to_string(),
-            quitting: false,
-            quit_coordinator: quit::QuitCoordinator::default(),
+            quit_coordinator: quit_state::QuitCoordinator::default(),
             system_quit,
-            quit_press_count: 0,
-            quit_last_press: None,
             config,
             binding_table: crate::host::keys::build_binding_table(&key_bindings),
             claimed_host_key_releases: HashSet::new(),
             key_bindings,
-            pending_close: false,
-            close_confirm_target: None,
+            pane_close_dialog: None,
             confirmed_pane_close: None,
-            pending_quit: false,
             pending_context_close: None,
             frame_tick,
             ui_phase,
@@ -2307,9 +2291,6 @@ impl PlexiApp {
                 &crate::config::config_dir().join("notifications.json"),
             ),
             current_notify_id: None,
-            modal_focused_option: 0,
-            modal_input_buffer: String::new(),
-            notification_input_drafts: HashMap::new(),
             quick_note_text: String::new(),
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
@@ -2335,8 +2316,6 @@ impl PlexiApp {
             notes_index_rerun: false,
             notes_picker_shown_paths: Vec::new(),
             notes_index_loaded: false,
-            modal_state_notify_id: String::new(),
-            notification_images: HashMap::new(),
             notifications_enabled,
             notifications_focus_mode,
             notifications_sound,
@@ -2351,8 +2330,8 @@ impl PlexiApp {
             navigating_history: false,
             last_notify_poll: std::time::Instant::now(),
             scheduler: crate::host::scheduler::Scheduler::new(),
-            host: crate::host::model::HostModel::new(),
-            background_apps: HashMap::new(),
+            host: plexi_host_model::model::HostModel::new(),
+            published_strips: Default::default(),
             directed_pipes: Default::default(),
             hot_reload: hr_watcher,
             hot_reload_rx: hr_rx,
@@ -2381,9 +2360,7 @@ impl PlexiApp {
             last_update_check,
             display_version: read_display_version(),
             update_status,
-            update_quit_pending: false,
             update_confirm_prompt: false,
-            shutdown_requested: false,
             pane_ipc_rx,
             host_subscriptions,
             resource_leases: None,
@@ -2447,7 +2424,7 @@ impl PlexiApp {
         self.minimap = crate::render::minimap::MinimapState::with_visible(restored.minimap_visible);
         self.next_window_id = restored.next_window_id;
         self.host.seed_next_pane_id(restored.next_pane_id);
-        self.host.strips = restored.strips;
+        self.host.replace_strips(restored.strips);
         self.conjoined_contexts = restored.conjoined_contexts;
         self.apply_context_transition_effects();
     }
@@ -2456,7 +2433,7 @@ impl PlexiApp {
     /// a Standby pane wakes up.
     pub(crate) fn resume_standby_pane(
         &mut self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Result<bool, String> {
         let resumed = self.windows.iter_mut()
             .find_map(|win| win.panes.get_mut(&pane_id))
@@ -2471,7 +2448,7 @@ impl PlexiApp {
     /// Returns (window_index, tile_id). O(n*m) but n is typically 1-3.
     pub(crate) fn find_pane_in_any_window(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<(usize, egui_tiles::TileId)> {
         self.windows
             .iter()
@@ -2486,7 +2463,7 @@ impl PlexiApp {
     /// a terminal never changes how its process is authorized (stint 1632).
     pub(crate) fn terminal_incarnation(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<&crate::host::pane::TerminalPane> {
         let (win_idx, _) = self.find_pane_in_any_window(pane_id)?;
         self.windows[win_idx]
@@ -2499,7 +2476,7 @@ impl PlexiApp {
     /// overlay or not.
     pub(crate) fn pane_authority(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>> {
         self.terminal_incarnation(pane_id)?.authority().cloned()
     }
@@ -2524,7 +2501,7 @@ impl PlexiApp {
     /// terminal without an established grant is refused.
     pub(crate) fn pane_ceiling(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Result<Option<crate::broker::PermissionPosture>, String> {
         match self.terminal_incarnation(pane_id) {
             Some(terminal) => terminal
@@ -2539,7 +2516,7 @@ impl PlexiApp {
     #[cfg(test)]
     pub(crate) fn pane_ceiling_or_none(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<crate::broker::PermissionPosture> {
         self.pane_ceiling(pane_id).ok().flatten()
     }
@@ -2573,7 +2550,7 @@ impl PlexiApp {
     /// Canonical context root that bounds a pane's authority.
     pub(crate) fn pane_context_authority_root(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<std::path::PathBuf> {
         let origin = self.origin_for_pane(pane_id)?;
         Some(Self::authority_root_for(&origin.context_root))
@@ -2607,7 +2584,7 @@ impl PlexiApp {
     /// including when B is a nested context or nested workspace inside A's directory.
     pub(crate) fn pane_may_access_context_root(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
         target_path: &std::path::Path,
     ) -> bool {
         let Some(pane_root) = self.pane_context_authority_root(pane_id) else {
@@ -2681,7 +2658,7 @@ impl PlexiApp {
     /// never be resolved against another context's active state.
     pub(crate) fn origin_for_pane(
         &self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
     ) -> Option<crate::host::scope::ScopeOrigin> {
         let (window_index, _tile_id) = self.find_pane_in_any_window(pane_id)?;
         let window = &self.windows[window_index];
@@ -2840,7 +2817,7 @@ impl PlexiApp {
 
     fn complete_wasm_host_effect(
         &mut self,
-        pane_id: crate::spatial::tiling::PaneId,
+        pane_id: plexi_host_model::model::PaneId,
         event: crate::host::wasm_view::InputEvent,
     ) {
         let Some((window_index, _)) = self.find_pane_in_any_window(pane_id) else {
@@ -2864,8 +2841,8 @@ impl PlexiApp {
 
     fn queue_event_to_view_pane_anywhere(
         &mut self,
-        pane_id: crate::spatial::tiling::PaneId,
-        event: crate::protocol::PlexiEvent,
+        pane_id: plexi_host_model::model::PaneId,
+        event: plexi_protocol::PlexiEvent,
     ) {
         let Some((window_index, _)) = self.find_pane_in_any_window(pane_id) else {
             log::warn!("plugin event: target pane {pane_id} closed before delivery");
@@ -2915,7 +2892,7 @@ impl PlexiApp {
                 );
                 self.queue_event_to_view_pane_anywhere(
                     pane_id,
-                    crate::protocol::PlexiEvent::PluginEvent {
+                    plexi_protocol::PlexiEvent::PluginEvent {
                         subscription_id: delivery.subscription_id,
                         plugin_id: delivery.plugin_id,
                         event: delivery.event,
@@ -2939,8 +2916,8 @@ impl PlexiApp {
         request_id: String,
         publisher_plugin_id: String,
         event_names: Vec<String>,
-        payload_mode: crate::protocol::PayloadMode,
-        trigger_mode: crate::protocol::TriggerMode,
+        payload_mode: plexi_protocol::PayloadMode,
+        trigger_mode: plexi_protocol::TriggerMode,
         resource_id: Option<String>,
     ) {
         let Some((subscriber_plugin_id, workspace_root)) = self.windows.iter().find_map(|window| {
@@ -3003,13 +2980,13 @@ impl PlexiApp {
                 Ok(crate::host::event_subscriptions::HostSubscribeReply::Ok {
                     subscription_id,
                     ..
-                }) => Some(crate::protocol::PlexiEvent::PluginEventsSubscribed {
+                }) => Some(plexi_protocol::PlexiEvent::PluginEventsSubscribed {
                     request_id: pending.request_id.clone(),
                     subscription_id: Some(subscription_id),
                     error: None,
                 }),
                 Ok(crate::host::event_subscriptions::HostSubscribeReply::Err { message }) => {
-                    Some(crate::protocol::PlexiEvent::PluginEventsSubscribed {
+                    Some(plexi_protocol::PlexiEvent::PluginEventsSubscribed {
                         request_id: pending.request_id.clone(),
                         subscription_id: None,
                         error: Some(message),
@@ -3196,19 +3173,14 @@ impl PlexiApp {
             plugin_notice: None,
             ui_gallery_normal_buf: "workspace/search".to_string(),
             ui_gallery_focused_buf: "Focused field".to_string(),
-            quitting: false,
-            quit_coordinator: quit::QuitCoordinator::default(),
+            quit_coordinator: quit_state::QuitCoordinator::default(),
             system_quit: crate::platform::system_quit::SystemQuitInbox::install(std::sync::Arc::clone(&ui_wake)),
-            quit_press_count: 0,
-            quit_last_press: None,
             config,
             binding_table: crate::host::keys::build_binding_table(&key_bindings),
             claimed_host_key_releases: HashSet::new(),
             key_bindings,
-            pending_close: false,
-            close_confirm_target: None,
+            pane_close_dialog: None,
             confirmed_pane_close: None,
-            pending_quit: false,
             pending_context_close: None,
             frame_tick,
             ui_phase: crate::platform::logging::new_ui_phase_tracker(),
@@ -3283,9 +3255,6 @@ impl PlexiApp {
             },
             pending_notifications: Vec::new(),
             current_notify_id: None,
-            modal_focused_option: 0,
-            modal_input_buffer: String::new(),
-            notification_input_drafts: HashMap::new(),
             quick_note_text: String::new(),
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
@@ -3311,8 +3280,6 @@ impl PlexiApp {
             notes_index_rerun: false,
             notes_picker_shown_paths: Vec::new(),
             notes_index_loaded: false,
-            modal_state_notify_id: String::new(),
-            notification_images: HashMap::new(),
             notifications_enabled: false,
             notifications_focus_mode: false,
             notifications_sound: None,
@@ -3325,8 +3292,8 @@ impl PlexiApp {
             user_command_runs: Vec::new(),
             pane_focus_future: Vec::new(),
             navigating_history: false,
-            host: crate::host::model::HostModel::new(),
-            background_apps: HashMap::new(),
+            host: plexi_host_model::model::HostModel::new(),
+            published_strips: Default::default(),
             directed_pipes: Default::default(),
             hot_reload: hr_watcher,
             hot_reload_rx: hr_rx,
@@ -3355,9 +3322,7 @@ impl PlexiApp {
             last_update_check: std::time::Instant::now(),
             display_version: read_display_version(),
             update_status: crate::host::update_status::UpdateStatus::default(),
-            update_quit_pending: false,
             update_confirm_prompt: false,
-            shutdown_requested: false,
             pane_ipc_rx,
             host_subscriptions,
             resource_leases: None,
@@ -3907,7 +3872,7 @@ impl eframe::App for PlexiApp {
                     notify_id: notifications::new_notify_id("socket-lost"),
                     title: "Plexi lost its command socket".to_string(),
                     body: message,
-                    scope: crate::protocol::NotifyScope::Global,
+                    scope: plexi_protocol::NotifyScope::Global,
                     required: true,
                     ..Default::default()
                 },
@@ -4299,7 +4264,7 @@ impl eframe::App for PlexiApp {
         });
         let mut router_input = crate::app::input_router::PlexiInput::take_from(ctx);
         // Cancel the quit toast before the editor or pane can claim Escape.
-        if self.quit_press_count > 0
+        if self.quit_coordinator.keyboard_presses() > 0
             && self.confirm_quit()
             && router_input.consume_key_exact(egui::Modifiers::NONE, egui::Key::Escape)
         {
@@ -4484,7 +4449,9 @@ impl eframe::App for PlexiApp {
             quit::trace("close_request");
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.prepare_user_quit()
-                && (self.quitting || !self.confirm_quit() || self.quit_press_count == 0)
+                && (self.quit_coordinator.is_active()
+                    || !self.confirm_quit()
+                    || self.quit_coordinator.keyboard_presses() == 0)
             {
                 self.request_quit(quit::ExitReason::WindowClosed);
             }
@@ -4555,25 +4522,13 @@ impl eframe::App for PlexiApp {
             crate::platform::logging::UiPhase::Exit,
         );
         quit::trace("on_exit_begin");
-        log::info!("quit_phase: on_exit begin");
-        self.flush_ui_scale_persist_now();
-        self.flush_editor_positions_now();
-        self.bank_final_focus_segment();
-        self.flush_admission_summaries();
-        log::info!("quit_phase: on_exit complete");
-        // Backend teardown can call on_exit before destroying its window.
-        // Normal quit never gets here: it hides, yields, and exits from logic.
-        // No dialog can answer here, so a failing save is retried a bounded
-        // number of times and the exit then records the workspace unsaved.
-        let durability = self.persist_for_teardown(std::time::Duration::from_secs(1));
-        self.begin_quit_cleanup();
-        quit::exit_host(
-            self.quit_coordinator
-                .accepted_reason()
-                .unwrap_or(quit::ExitReason::WindowClosed),
-            durability,
-            self.quit_coordinator.stop_reply.take(),
-        );
+        // Last resort: backend teardown can call on_exit before destroying
+        // its window. Normal quit never gets here: it hides, yields, and
+        // exits from logic. No dialog can answer here, so a failing save is
+        // retried a bounded number of times and the exit then records the
+        // workspace unsaved.
+        log::info!("quit_phase: on_exit begin; backend teardown takes the quit");
+        self.exit_from_teardown(std::time::Duration::from_secs(1));
     }
 }
 
@@ -4596,7 +4551,7 @@ impl PlexiApp {
         &mut self,
         action: Action,
         ctx: &egui::Context,
-        origin: crate::host::picker::InputOrigin,
+        origin: plexi_host_model::picker::InputOrigin,
     ) {
         // Earlier shortcuts in this delivery may have changed focus or hidden
         // a selection. Capture the target from the state they left behind.
@@ -4611,7 +4566,7 @@ impl PlexiApp {
         action: Action,
         ctx: &egui::Context,
         invocation: &crate::overlays::command_palette::PaletteInvocation,
-        input: crate::host::picker::ActivationInput,
+        input: plexi_host_model::picker::ActivationInput<crate::host::context::PaneCwd>,
     ) {
         #[cfg(test)]
         if HOST_ACTION_PROBE.with(|probe| {
@@ -5107,7 +5062,7 @@ impl PlexiApp {
 
     pub(crate) fn resolve_active_or_remembered_pane_id(
         &mut self,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         match self.zoom.level {
             crate::app::zoom::ZoomLevel::Columns => {
                 let ctx = &self.windows[self.active_window];
@@ -5138,7 +5093,7 @@ impl PlexiApp {
     pub(crate) fn resolve_remembered_pane_for_context(
         &mut self,
         ctx_id: u64,
-    ) -> Option<crate::spatial::tiling::PaneId> {
+    ) -> Option<plexi_host_model::model::PaneId> {
         // 1. Ghost marker if it matches this context and pane is alive.
         if let Some(ghost) = &self.zoom.ghost {
             if ghost.context_id == ctx_id && self.find_pane_in_any_window(ghost.pane_id).is_some() {
@@ -5175,7 +5130,7 @@ impl PlexiApp {
         None
     }
 
-    fn apply_pane_font_size_delta(&mut self, pane_id: crate::spatial::tiling::PaneId, delta: f32) {
+    fn apply_pane_font_size_delta(&mut self, pane_id: plexi_host_model::model::PaneId, delta: f32) {
         if let Some((win_idx, _)) = self.find_pane_in_any_window(pane_id) {
             if let Some(pane) = self.windows[win_idx].panes.get_mut(&pane_id) {
                 if let Some(t) = pane.as_terminal_mut() {
@@ -5197,7 +5152,7 @@ impl PlexiApp {
         }
     }
 
-    fn apply_pane_font_size_reset(&mut self, pane_id: crate::spatial::tiling::PaneId) {
+    fn apply_pane_font_size_reset(&mut self, pane_id: plexi_host_model::model::PaneId) {
         if let Some((win_idx, _)) = self.find_pane_in_any_window(pane_id) {
             if let Some(pane) = self.windows[win_idx].panes.get_mut(&pane_id) {
                 if let Some(t) = pane.as_terminal_mut() {
@@ -5751,49 +5706,6 @@ fn key_str_to_pty_bytes(key: &str) -> Result<Vec<u8>, String> {
     Ok(prefixed)
 }
 
-/// Parse a key string into a (key_name, Modifiers) pair for PGAP view panes.
-#[cfg(test)]
-fn parse_key_str_to_event(key: &str) -> (String, crate::protocol::Modifiers) {
-    let mut parts: Vec<&str> = key.split('+').collect();
-    let key_part = parts.pop().unwrap_or(key);
-    let mut modifiers = crate::protocol::Modifiers::default();
-    for m in &parts {
-        match m.to_lowercase().as_str() {
-            "ctrl" | "control" => modifiers.ctrl = true,
-            "shift" => modifiers.shift = true,
-            "alt" => modifiers.alt = true,
-            "cmd" | "command" | "meta" => modifiers.cmd = true,
-            _ => {}
-        }
-    }
-    let key_str = match key_part.to_lowercase().as_str() {
-        "enter" | "return" => "return".to_string(),
-        "escape" | "esc" => "escape".to_string(),
-        "space" => "space".to_string(),
-        "backspace" => "backspace".to_string(),
-        "tab" => "tab".to_string(),
-        "up" | "arrowup" => "up".to_string(),
-        "down" | "arrowdown" => "down".to_string(),
-        "right" | "arrowright" => "right".to_string(),
-        "left" | "arrowleft" => "left".to_string(),
-        "plus" => "plus".to_string(),
-        "equals" => "equals".to_string(),
-        "minus" => "minus".to_string(),
-        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
-            key_part.to_lowercase()
-        }
-        _ => {
-            // SDK KeyEvent.key is lowercase for view panes.
-            if key_part.chars().count() == 1 {
-                key_part.to_lowercase()
-            } else {
-                key_part.to_lowercase()
-            }
-        }
-    };
-    (key_str, modifiers)
-}
-
 /// Translate a key string (same vocabulary as `key_str_to_pty_bytes`) into a
 /// synthesized `egui::RawInput` for native view panes. Native (builtin/WASM)
 /// plugins read keys from `egui::InputState` via `App::handle_key`, not the PGAP
@@ -6038,12 +5950,12 @@ pub(crate) struct WorkspaceRestoreCollaborators<'a> {
 /// Reconstructed workspace state returned by [`restore_workspace`].
 pub(crate) struct RestoredWorkspace {
     pub conjoined_contexts: HashMap<u64, u64>,
-    pub strips: HashMap<u64, crate::strip::Strip>,
+    pub strips: HashMap<u64, plexi_host_model::strip::Strip>,
     pub router: crate::workspace::router::WorkspaceRouter,
     pub windows: Vec<Window>,
     pub active_window: usize,
     pub sidebar_visible: bool,
-    pub pane_heartbeats: HashMap<crate::spatial::tiling::PaneId, PaneHeartbeat>,
+    pub pane_heartbeats: HashMap<plexi_host_model::model::PaneId, PaneHeartbeat>,
     pub context_active_window: HashMap<u64, u64>,
     pub minimap_visible: bool,
     pub next_pane_id: u64,
@@ -6124,7 +6036,7 @@ pub(crate) fn restore_workspace(
             // Do not respawn completed ephemeral agent panes on startup.
             let is_completed_ephemeral = saved_pane.agent_session.as_ref().is_some_and(|s| {
                 s.ephemeral
-                    && (s.last_state == crate::protocol::AgentState::Completed
+                    && (s.last_state == plexi_protocol::AgentState::Completed
                         || saved_pane.slots.contains_key("completed"))
             });
             if is_completed_ephemeral
@@ -6322,8 +6234,8 @@ pub(crate) fn restore_workspace(
                         .filter(|_| restore_mode != config::AgentRestoreMode::Off)
                         .map(|s| {
                             let mut s = s.clone();
-                            if s.last_state == crate::protocol::AgentState::Working {
-                                s.last_state = crate::protocol::AgentState::Interrupted;
+                            if s.last_state == plexi_protocol::AgentState::Working {
+                                s.last_state = plexi_protocol::AgentState::Interrupted;
                             }
                             s
                         });
@@ -6555,9 +6467,9 @@ pub(crate) fn restore_workspace(
                                 pane.last_blocked_reason = session.last_blocked_reason;
                                 pane.tail_preview = session.tail_preview.clone();
                                 pane.agent_completed = session.last_state
-                                    == crate::protocol::AgentState::Completed
+                                    == plexi_protocol::AgentState::Completed
                                     || saved_pane.slots.contains_key("completed");
-                                pane.agent = Some(crate::protocol::PaneAgentState {
+                                pane.agent = Some(plexi_protocol::PaneAgentState {
                                     pane_id: saved_pane.id,
                                     state: session.last_state.clone(),
                                     agent: session.harness.clone(),
@@ -6730,12 +6642,12 @@ pub(crate) fn restore_workspace(
     // immediately reflect child Blocked / NeedsYou / Idle states on startup.
     let subcontext_states: std::collections::HashMap<
         u64,
-        crate::host::context_state::ContextState,
+        plexi_protocol::ContextState,
     > = contexts
         .iter()
         .filter(|c| c.parent_id.is_some())
         .map(|c| {
-            let state = crate::host::context_state::ContextState::compute(
+            let state = crate::host::context_state::compute_context_state(
                 c.context_id,
                 &contexts,
                 &windows,

@@ -77,4 +77,5 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `CheckForUpdates` | ui-only: Starts a manual channel update check and presents its status in the desktop. |  |
 | `RestartToUpdate` | ui-only: Uses the desktop confirmation before restarting into a downloaded update. |  |
 | `CloseSelectedPanes` | ui-only: Uses the current desktop pane selection and its individual close confirmations. |  |
+| `LaunchApp` | `plexi view open assistant` | Any installed app id; the palette carries the invoking workspace scope. |
 | `RunUserCommand` | `plexi run name` |  |

@@ -6,16 +6,19 @@ use crate::host::keys::{
     discover_commands, Action as PaletteCommand, CommandArguments, CommandRequirement, CommandTarget,
     DiscoveredCommand,
 };
-use crate::host::model::{HostAction, HostEffect};
-use crate::host::picker::{
-    files::{FileHit, FileIndex},
-    preview::PreviewLoader,
-    usage::PaletteUsage,
+use plexi_host_model::model::{HostAction, HostEffect};
+use plexi_host_model::picker::{
     ActivationInput, InputOrigin, PickerCommand, PickerEffect, PickerId, PickerRow, PreviewStatus,
     RowAction, RowKey, AGENTS_SOURCE, COMMANDS_SOURCE, FILES_SOURCE, PALETTE_STOPS,
 };
+use crate::host::picker_sources::{
+    files::{FileHit, FileIndex},
+    preview::PreviewLoader,
+    usage::PaletteUsage,
+};
 use crate::ui::{
     hints::{HintBar, HintGroup},
+    scope_switcher::ScopeSwitcher,
     list::ListRowPips,
     overlay::ModalShell,
     picker::{is_field_input, picker_key},
@@ -434,7 +437,7 @@ pub(crate) struct PaletteFocusTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PaletteInvocation {
     pub(crate) focus: PaletteFocusTarget,
-    pub(crate) selection: Option<crate::host::model::PaneSelection>,
+    pub(crate) selection: Option<plexi_host_model::model::PaneSelection>,
     pub(crate) context_root: std::path::PathBuf,
     pub(crate) commands_workspace: Option<std::path::PathBuf>,
     pub(crate) config_workspace: Option<std::path::PathBuf>,
@@ -496,15 +499,10 @@ fn palette_command_matches(query: &str) -> Vec<PaletteCommand> {
 }
 
 
-pub(crate) fn plugin_metadata_chips(
-    running_in_background: bool,
-    is_workspace_local: bool,
-) -> &'static [&'static str] {
-    match (running_in_background, is_workspace_local) {
-        (false, false) => &["view"],
-        (true, false) => &["view", "bg"],
-        (false, true) => &["view", "ws"],
-        (true, true) => &["view", "bg", "ws"],
+pub(crate) fn plugin_metadata_chips(is_workspace_local: bool) -> &'static [&'static str] {
+    match is_workspace_local {
+        false => &["view"],
+        true => &["view", "ws"],
     }
 }
 
@@ -776,7 +774,7 @@ impl PlexiApp {
         &self,
         command: &PaletteCommand,
         config_workspace: Option<&std::path::Path>,
-        selection: Option<&crate::host::model::PaneSelection>,
+        selection: Option<&plexi_host_model::model::PaneSelection>,
     ) -> Option<&'static str> {
         match command.palette_entry()?.requirement {
             CommandRequirement::Workspace if config_workspace.is_none() => {
@@ -871,7 +869,7 @@ impl PlexiApp {
         &self,
         origin: InputOrigin,
         capture_root: bool,
-    ) -> ActivationInput {
+    ) -> ActivationInput<crate::host::context::PaneCwd> {
         let window = &self.windows[self.active_window];
         ActivationInput {
             origin,
@@ -883,7 +881,7 @@ impl PlexiApp {
         }
     }
 
-    fn capture_palette_activation(&self, origin: InputOrigin) -> ActivationInput {
+    fn capture_palette_activation(&self, origin: InputOrigin) -> ActivationInput<crate::host::context::PaneCwd> {
         self.capture_command_activation(
             origin,
             self.host
@@ -1159,7 +1157,6 @@ impl PlexiApp {
         let show_restart = !query.is_empty() && self.update_status.ready().is_none();
         let missing_workspace_config =
             self.palette_config_workspace_root.is_some() && !self.palette_workspace_config_exists;
-        let background_apps = &self.background_apps;
 
         entries.extend(registered.filter_map(|mut entry| {
             if entry.action == PaletteCommand::RestartToUpdate && !show_restart {
@@ -1169,8 +1166,7 @@ impl PlexiApp {
                 entry.name = "Open config: this repo (not created yet)".into();
             }
             let chips = match &entry.action {
-                PaletteCommand::LaunchApp(id, source) => plugin_metadata_chips(
-                    background_apps.contains_key(id),
+                PaletteCommand::LaunchApp(_, source) => plugin_metadata_chips(
                     *source != crate::app::registry::RegistrySource::Global,
                 )
                 .to_vec(),
@@ -1245,7 +1241,7 @@ impl PlexiApp {
         // Usage history loads in the background on the first open.
         self.palette_sources
             .usage
-            .start(crate::host::picker::usage::usage_path());
+            .start(crate::host::picker_sources::usage::usage_path());
         self.palette_input.reset(query);
         self.begin_palette_agents_session();
         self.apply_palette_command(PickerCommand::Open {
@@ -1266,7 +1262,7 @@ impl PlexiApp {
     /// order. `Query` is answered from `App::logic` (`refresh_command_palette`),
     /// so no source I/O runs on the draw path. `Activate` comes before
     /// `Closed`; the row runs after the close, with focus synchronized once.
-    pub(crate) fn apply_palette_command(&mut self, command: PickerCommand) {
+    pub(crate) fn apply_palette_command(&mut self, command: PickerCommand<crate::host::context::PaneCwd>) {
         let was_showing_actions = self
             .host
             .picker(PickerId::Palette)
@@ -1393,7 +1389,7 @@ impl PlexiApp {
 
     /// Ask the preview worker for `row`'s preview. Its path comes from the
     /// answer the row belongs to.
-    fn load_palette_preview(&mut self, row: RowKey, kind: crate::host::picker::PreviewRef) {
+    fn load_palette_preview(&mut self, row: RowKey, kind: plexi_host_model::picker::PreviewRef) {
         let path = self
             .palette_answer
             .as_ref()
@@ -1413,7 +1409,7 @@ impl PlexiApp {
                     log::warn!("palette: {error}");
                     self.apply_palette_command(PickerCommand::Preview {
                         row,
-                        body: crate::host::picker::PreviewBody::Note(format!(
+                        body: plexi_host_model::picker::PreviewBody::Note(format!(
                             "Could not read: {error}"
                         )),
                     });
@@ -1426,7 +1422,7 @@ impl PlexiApp {
         }
         // Nothing else wakes the host when a read never answers.
         self.ctx
-            .request_repaint_after(crate::host::picker::preview::PREVIEW_TIMEOUT);
+            .request_repaint_after(crate::host::picker_sources::preview::PREVIEW_TIMEOUT);
     }
 
     /// Install finished previews, uploading an image's texture here, in
@@ -1467,7 +1463,7 @@ impl PlexiApp {
         let sources = &mut self.palette_sources;
         if sources.files.is_none() {
             match FileIndex::spawn(
-                std::sync::Arc::new(crate::host::picker::files::walk_root),
+                std::sync::Arc::new(crate::host::picker_sources::files::walk_root),
                 std::sync::Arc::clone(&self.ui_wake),
             ) {
                 Ok(index) => sources.files = Some(index),
@@ -1934,7 +1930,7 @@ impl PlexiApp {
         {
             return true;
         }
-        if picker_key(event, self.palette_input.composing).is_some() {
+        if picker_key::<crate::host::context::PaneCwd>(event, self.palette_input.composing).is_some() {
             return true;
         }
         let mut single =
@@ -2104,7 +2100,7 @@ impl PlexiApp {
         }
         enum Step {
             Input(egui::Event, InputOrigin),
-            Picker(PickerCommand),
+            Picker(PickerCommand<crate::host::context::PaneCwd>),
         }
         let mut steps: Vec<(usize, Step)> = after
             .into_iter()
@@ -2324,14 +2320,7 @@ impl PlexiApp {
         let has_actions = picker
             .selected_row()
             .is_some_and(|row| row.unavailable.is_none() && !row.actions.is_empty());
-        let stops = picker.stops();
-        let next_stop = (!showing_actions && stops.len() > 1).then(|| {
-            let active = stops
-                .iter()
-                .position(|stop| stop.id == picker.active_stop().id)
-                .unwrap_or(0);
-            stops[(active + 1) % stops.len()].label.to_lowercase()
-        });
+        let next_stop = crate::ui::picker::next_stop_label(picker);
         let pips = |key: &RowKey| {
             self.palette_answer
                 .as_ref()
@@ -2364,9 +2353,7 @@ impl PlexiApp {
             .own_scroll()
             .width(width)
             .show(ctx, &colors, |ui| {
-                let stop = crate::ui::picker::stops(ui, picker, &colors);
-                ui.add_space(style::SPACE_XS);
-                crate::ui::picker::field(
+                let stop = crate::ui::picker::field(
                     ui,
                     picker,
                     draft,
@@ -2414,7 +2401,7 @@ impl PlexiApp {
                     HintGroup::new(&["\u{21b5}"], enter_label),
                 ];
                 if let Some(next) = next_stop.as_deref() {
-                    hints.push(HintGroup::new(&["tab"], next));
+                    hints.push(ScopeSwitcher::tab_hint(next));
                 }
                 if !showing_actions && has_actions {
                     hints.push(HintGroup::new(&["cmd", "enter"], "actions"));
@@ -2447,7 +2434,7 @@ impl PlexiApp {
         &mut self,
         target: PaletteTarget,
         invocation: Option<&PaletteInvocation>,
-        input: ActivationInput,
+        input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
         match target {
             PaletteTarget::Command(id) => {
@@ -2475,7 +2462,7 @@ impl PlexiApp {
             }
             PaletteTarget::File(path) => {
                 #[cfg(test)]
-                if let Some(key) = crate::host::picker::files::file_key(&path) {
+                if let Some(key) = crate::host::picker_sources::files::file_key(&path) {
                     palette_test_log::activated(key);
                 }
                 // Validated here, on the activating pass, then only queued:
@@ -2551,7 +2538,7 @@ impl PlexiApp {
         &mut self,
         id: CommandRowId,
         invocation: Option<&PaletteInvocation>,
-        input: ActivationInput,
+        input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
         #[cfg(test)]
         palette_test_log::activated(id.key());
@@ -2598,7 +2585,7 @@ impl PlexiApp {
         &mut self,
         command: PaletteCommand,
         invocation: Option<&PaletteInvocation>,
-        input: ActivationInput,
+        input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
         let ctx = self.ctx.clone();
         if let Some(invocation) = invocation {
@@ -2624,7 +2611,7 @@ impl PlexiApp {
             return;
         }
         match command {
-            PaletteCommand::UiUpcycle(binary) => match crate::cli::registry::lookup(binary, None) {
+            PaletteCommand::UiUpcycle(binary) => match crate::cli::registry::lookup(binary) {
                 Ok(descriptor) => {
                     let root = invocation
                         .commands_workspace
@@ -3035,7 +3022,7 @@ impl PlexiApp {
                     pane_id,
                     shell_cmd.chars().count()
                 );
-                self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::SendToPane {
+                self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::SendToPane {
                     generated_operation_id: false,
                     pane_id,
                     text: shell_cmd.to_string(),
@@ -3301,7 +3288,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    let req = crate::protocol::HostRequest::SpawnPane {
+                    let req = plexi_protocol::HostRequest::SpawnPane {
                         type_id,
                         layout,
                         args,
@@ -3359,7 +3346,7 @@ impl PlexiApp {
                     if !exists {
                         return HostStepOutcome::Exited(1);
                     }
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::SetPaneTitle {
+                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::SetPaneTitle {
                         pane_id: pid,
                         name,
                     });
@@ -3383,7 +3370,7 @@ impl PlexiApp {
                     if !exists {
                         return HostStepOutcome::Exited(1);
                     }
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::FocusPane {
+                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::FocusPane {
                         pane_id,
                     });
                     HostStepOutcome::Exited(0)
@@ -3401,7 +3388,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::ClosePane {
+                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::ClosePane {
                         pane_id: pid,
                         response_file: Some(resp_str),
                     });
@@ -3426,7 +3413,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::SendToPane {
+                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::SendToPane {
                         generated_operation_id: false,
                         pane_id,
                         text,
@@ -3450,7 +3437,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, crate::protocol::HostRequest::KeyPane {
+                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::KeyPane {
                         pane_id,
                         key,
                         response_file: Some(resp_str),
@@ -3497,7 +3484,7 @@ impl PlexiApp {
                 ) else {
                     return HostStepOutcome::Exited(1);
                 };
-                let Ok(req) = serde_json::from_value::<crate::protocol::HostRequest>(payload)
+                let Ok(req) = serde_json::from_value::<plexi_protocol::HostRequest>(payload)
                 else {
                     return HostStepOutcome::Exited(1);
                 };
@@ -3578,7 +3565,7 @@ impl PlexiApp {
                 ) else {
                     return HostStepOutcome::Exited(1);
                 };
-                let Ok(req) = serde_json::from_value::<crate::protocol::HostRequest>(payload)
+                let Ok(req) = serde_json::from_value::<plexi_protocol::HostRequest>(payload)
                 else {
                     return HostStepOutcome::Exited(1);
                 };
@@ -3640,7 +3627,7 @@ impl PlexiApp {
                 };
                 let resp_path = next_resp_path();
                 let resp_str = resp_path.to_string_lossy().into_owned();
-                let req = crate::protocol::HostRequest::SpawnPane {
+                let req = plexi_protocol::HostRequest::SpawnPane {
                     type_id: target_type_id,
                     layout,
                     args: target_args,
@@ -3824,7 +3811,7 @@ fn is_palette_input(event: &egui::Event) -> bool {
 /// in order, and how often the Commands source answered. Per test thread.
 #[cfg(test)]
 pub(crate) mod palette_test_log {
-    use crate::host::picker::RowKey;
+    use plexi_host_model::picker::RowKey;
     use std::cell::{Cell, RefCell};
 
     thread_local! {
@@ -3881,7 +3868,7 @@ pub(crate) mod palette_test_log {
 mod tests {
     use super::*;
     use crate::host::pane::{Pane, PortalPane};
-    use crate::host::picker::PickerState;
+    use plexi_host_model::picker::PickerState;
     use crate::ui::list::ListRowPips;
 
     fn test_command_entry(
@@ -4313,9 +4300,8 @@ default = true
 
     #[test]
     fn plugin_metadata_chips_add_workspace_scope_without_secondary_text() {
-        assert_eq!(plugin_metadata_chips(false, false), &["view"]);
-        assert_eq!(plugin_metadata_chips(false, true), &["view", "ws"]);
-        assert_eq!(plugin_metadata_chips(true, true), &["view", "bg", "ws"]);
+        assert_eq!(plugin_metadata_chips(false), &["view"]);
+        assert_eq!(plugin_metadata_chips(true), &["view", "ws"]);
     }
 
     #[test]
@@ -4468,7 +4454,7 @@ default = true
         h.app.run_palette_command(PaletteCommand::RestartToUpdate);
         assert!(!h.app.show_changelog, "nothing ready, nothing offered");
         assert!(!h.app.update_confirm_prompt);
-        assert!(!h.app.update_quit_pending);
+        assert!(!h.app.quit_coordinator.update_restart_queued());
     }
 
     fn harness_with_ready_update() -> crate::testing::HostHarness {
@@ -4502,7 +4488,7 @@ default = true
         assert!(h.app.show_changelog, "the restart confirm opens");
         assert!(h.app.update_confirm_prompt);
         assert!(
-            !h.app.update_quit_pending,
+            !h.app.quit_coordinator.update_restart_queued(),
             "the first Enter must never restart"
         );
         assert_eq!(
@@ -4517,9 +4503,9 @@ default = true
         h.hidden_frame();
         assert_eq!(crate::app::quit::test_restart_scheduler::take(), 1);
         assert!(!h.app.update_confirm_prompt);
-        assert!(!h.app.update_quit_pending);
+        assert!(!h.app.quit_coordinator.update_restart_queued());
         assert_eq!(
-            h.app.quit_coordinator.reason,
+            h.app.quit_coordinator.reason(),
             Some(crate::app::quit::ExitReason::UpdateRestart)
         );
     }
@@ -4533,7 +4519,7 @@ default = true
         assert!(!h.app.update_confirm_prompt);
         assert!(!h.app.show_changelog);
         h.run_frames(2);
-        assert!(!h.app.update_quit_pending);
+        assert!(!h.app.quit_coordinator.update_restart_queued());
         assert!(!h.app.quit_coordinator.is_active());
         assert_eq!(h.app.update_status.ready(), Some("0.5.1"));
     }
@@ -4808,7 +4794,7 @@ default = true
         ranked_state(entries, query).rows().to_vec()
     }
 
-    fn ranked_state(entries: Vec<PaletteEntry>, query: &str) -> PickerState {
+    fn ranked_state(entries: Vec<PaletteEntry>, query: &str) -> PickerState<crate::host::context::PaneCwd> {
         let mut state = PickerState::new(PALETTE_STOPS);
         state.apply(PickerCommand::Open {
             stop: PALETTE_STOPS[0].id,
@@ -4818,7 +4804,7 @@ default = true
         state
     }
 
-    fn answer(state: &mut PickerState, entries: Vec<PaletteEntry>, query: &str) {
+    fn answer(state: &mut PickerState<crate::host::context::PaneCwd>, entries: Vec<PaletteEntry>, query: &str) {
         let normalized = normalized_palette_query(query);
         let rows = entries
             .into_iter()
@@ -4857,7 +4843,7 @@ default = true
             .expect("palette picker")
             .rows_stamp();
         h.app.apply_palette_command(PickerCommand::Click(
-            crate::host::picker::Hit { stamp, key },
+            plexi_host_model::picker::Hit { stamp, key },
             Default::default(),
         ));
     }
@@ -5009,7 +4995,7 @@ default = true
             "file",
         );
         // The user moves to the incidental Todo row.
-        state.apply(PickerCommand::Move(crate::host::picker::Step::Down));
+        state.apply(PickerCommand::Move(plexi_host_model::picker::Step::Down));
         // A rebuild with the same query, collected in a different order.
         answer(
             &mut state,
@@ -5165,7 +5151,7 @@ default = true
 
     #[test]
     fn reset_ranking_forgets_the_row() {
-        use crate::host::picker::{
+        use crate::host::picker_sources::{
             files::file_key,
             usage::{load_usage, usage_path, UsageBook, UsageWriter},
         };
@@ -5550,7 +5536,7 @@ default = true
         id: u64,
         pane_name: &str,
         agent: &str,
-        state: crate::protocol::AgentState,
+        state: plexi_protocol::AgentState,
         detail: Option<&str>,
     ) -> Pane {
         use crate::app::permissions::PluginPermissions;
@@ -5570,7 +5556,7 @@ default = true
             pane_group: None,
             linked_pane_id: None,
             overlay_replaced: None,
-            agent: Some(crate::protocol::PaneAgentState {
+            agent: Some(plexi_protocol::PaneAgentState {
                 pane_id: id,
                 state,
                 agent: agent.to_string(),
@@ -5619,7 +5605,7 @@ default = true
 
     #[test]
     fn agent_jump_switches_window_context_and_focused_pane_together() {
-        use crate::protocol::AgentState;
+        use plexi_protocol::AgentState;
         use crate::testing::HostHarness;
 
         let mut h = HostHarness::new();
@@ -6657,12 +6643,14 @@ steps = [
 
         while !cli_handle.is_finished() {
             if let Ok((stream, _)) = listener.accept() {
-                let mut reader = std::io::BufReader::new(stream);
+                let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                     if let Ok(req) =
-                        serde_json::from_str::<crate::protocol::HostRequest>(line.trim())
+                        serde_json::from_str::<plexi_protocol::HostRequest>(line.trim())
                     {
+                        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        crate::cli::test_env::hold_reply_stream(&frame, stream);
                         // Classify the peer the way the socket entry does: the
                         // CLI runs on a thread of this test process.
                         let origin = h.app.socket_origin_for_pids(&[std::process::id()]);
@@ -6684,7 +6672,7 @@ steps = [
         // Verify `plexi pane list --json` (`ListPanes`) shows both new panes.
         let list_file = sock_dir.path().join("pane-list.json");
         h.app
-            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::ListPanes {
+            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::ListPanes {
                 response_file: list_file.to_string_lossy().into_owned(),
                 context_id: None,
             });
@@ -6776,7 +6764,7 @@ steps = [
         let list_dir = tempfile::tempdir().unwrap();
         let list_file = list_dir.path().join("pane-list-onload.json");
         h.app
-            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::ListPanes {
+            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::ListPanes {
                 response_file: list_file.to_string_lossy().into_owned(),
                 context_id: None,
             });
@@ -6957,7 +6945,7 @@ split = true
             .unwrap()
             .as_terminal_mut()
             .unwrap()
-            .activity = Some(crate::protocol::AgentState::Working);
+            .activity = Some(plexi_protocol::AgentState::Working);
         assert_eq!(
             h.app.idle_shell_pane_id(term),
             None,
@@ -7248,13 +7236,15 @@ steps = [
         let mut seen_from_ids = Vec::new();
         while !cli_handle.is_finished() {
             if let Ok((stream, _)) = listener.accept() {
-                let mut reader = std::io::BufReader::new(stream);
+                let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                     if let Ok(req) =
-                        serde_json::from_str::<crate::protocol::HostRequest>(line.trim())
+                        serde_json::from_str::<plexi_protocol::HostRequest>(line.trim())
                     {
-                        if let crate::protocol::HostRequest::SpawnPane { from_pane_id, .. } = &req {
+                        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        crate::cli::test_env::hold_reply_stream(&frame, stream);
+                        if let plexi_protocol::HostRequest::SpawnPane { from_pane_id, .. } = &req {
                             seen_from_ids.push(*from_pane_id);
                         }
                         // Classify the peer the way the socket entry does: the

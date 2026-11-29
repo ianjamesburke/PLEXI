@@ -502,9 +502,9 @@ fn write_python_scaffold_support_files(plugin_dir: &std::path::Path, name: &str)
     Ok(())
 }
 
-/// The one writer of `plexi.scaffold.toml`: `plugin init`, `--adopt` and the
-/// package migration all stamp metadata through it.
-pub(crate) fn write_scaffold_metadata_file(
+/// The one writer of `plexi.scaffold.toml`: `plugin init` and `--adopt` both
+/// stamp metadata through it.
+fn write_scaffold_metadata_file(
     plugin_dir: &std::path::Path,
     generated_by: &str,
 ) -> io::Result<()> {
@@ -3015,7 +3015,7 @@ mod plugin_test_command_tests {
         );
     }
 
-    /// An plugin that declares its own project keeps project mode, so uv installs
+    /// A plugin that declares its own project keeps project mode, so uv installs
     /// the author's dependencies next to pytest.
     #[test]
     fn plugin_test_keeps_project_mode_when_the_plugin_declares_one() {

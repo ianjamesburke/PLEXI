@@ -1,24 +1,27 @@
 name: Build and publish Plexi release
 
 # Releases come from two triggers (scripts/release-next-tag.sh picks the tag).
-# Nightly (cron, or dispatch with nightly=true): when the beta branch has
-# commits since the last beta tag, build and test its head, and only if every
-# package passes tag that exact commit vX.Y.Z-beta.N and publish it; no new
-# commits means no heavy jobs and no release. The beta branch moves only by
-# `just promote beta`. A push to main publishes vX.Y.Z (promoted by hand with
+# Beta (dispatch with nightly=true, sent by `just promote beta`; the cron is
+# only a backstop): when the beta branch has commits since the last beta tag,
+# build and test its head, and only if every package passes tag that exact
+# commit vX.Y.Z-beta.N and publish it; no new commits means no heavy jobs and
+# no release. The beta branch moves only by `just promote beta`. GitHub starts
+# this repo's scheduled runs 4 to 10 hours late and sometimes not at all, so
+# nothing may depend on the cron's time. A push to main publishes vX.Y.Z (promoted by hand with
 # `just promote main`); main fails when it has commits but no version bump.
 # Pushes to alpha and beta publish nothing; alpha is installed from source. A started
 # release always finishes. Dispatch with a tag republishes it or runs the
-# verify/signing checks.
+# verify/signing checks. Signing and publishing a stable tag wait for approval in
+# the release-stable environment (scripts/RELEASE_CHANNELS.md); alpha and beta do not.
 on:
   push:
     branches: [main]
   schedule:
-    - cron: "0 10 * * *" # 03:00 UTC-7
+    - cron: "17 10 * * *" # backstop for a beta that did not publish; starts hours late
   workflow_dispatch:
     inputs:
       nightly:
-        description: Run the nightly beta release now (leave tag empty)
+        description: Release the beta branch now (leave tag empty)
         type: boolean
         default: false
       tag:
@@ -48,7 +51,11 @@ jobs:
   next-tag:
     if: ${{ !inputs.signing_only }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      prerelease: ${{ steps.gate.outputs.prerelease }}
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.tag.outputs.sha }}
     steps:
@@ -82,6 +89,15 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "${tag:-no new commits since the last $branch release; nothing to publish}"
+      - name: Require the stable approval environment
+        id: gate
+        if: ${{ steps.tag.outputs.tag != '' || inputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.verify_only && (inputs.verify_stable && 'v0.0.0' || 'v0.0.0-alpha.0') || steps.tag.outputs.tag || inputs.tag }}
+        run: |
+          prerelease=$(bash scripts/release-approval-gate.sh "$TAG")
+          echo "$prerelease" | tee -a "$GITHUB_OUTPUT"
   signing:
     if: ${{ inputs.signing_only }}
     runs-on: macos-15
@@ -125,6 +141,7 @@ jobs:
     uses: ./.github/workflows/distribution.yml
     with:
       ref: ${{ needs.next-tag.outputs.sha || inputs.tag }}
+      environment: ${{ needs.next-tag.outputs.prerelease != 'true' && 'release-stable' || '' }}
       tag: ${{ inputs.verify_only && (inputs.verify_stable && 'v0.0.0' || 'v0.0.0-alpha.0') || needs.next-tag.outputs.tag || inputs.tag }}
     secrets:
       PLEXI_RELEASE_SIGNING_P12_BASE64: ${{ secrets.PLEXI_ALPHA_SIGNING_P12_BASE64 }}
@@ -134,6 +151,7 @@ jobs:
     needs: [next-tag, packages]
     if: ${{ !cancelled() && needs.packages.result == 'success' && !inputs.verify_only && !inputs.signing_only }}
     runs-on: ubuntu-latest
+    environment: ${{ needs.next-tag.outputs.prerelease != 'true' && 'release-stable' || '' }}
     permissions:
       contents: write
       actions: write
