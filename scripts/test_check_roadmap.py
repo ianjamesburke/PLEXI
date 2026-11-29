@@ -103,12 +103,6 @@ class CheckRules(unittest.TestCase):
         self.assertEqual(len(info), 1)
         self.assertIn("eligible", info[0])
 
-    def fake_run(cmd, **_):
-            hit = cmd[-1] == "r05-now"
-            return subprocess.CompletedProcess(cmd, 0, row if hit else "[]", "")
-        with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=fake_run):
-            self.assertEqual(cr.load_tagged(["now"]), {"now": [cr.Stint("1002", "backlog", "orphan")]})
-
     def test_hung_stint_call_is_a_bounded_exit_2_error(self):
         def hang(cmd, **kw):
             self.assertIsNotNone(kw.get("timeout"))
