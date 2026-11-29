@@ -559,6 +559,7 @@ test-infra-scripts: test-build-inputs
     bash scripts/merge-pr.sh test-resolve-both
     bash scripts/merge-pr.sh test-resolve-partial
     python3 scripts/test_landing_safety.py
+    uv run --no-project python scripts/test_reap_merged_worktrees.py
     uv run --no-project python scripts/test_pr_install.py
     bash scripts/pr-install-seed-profile.sh self-test
 

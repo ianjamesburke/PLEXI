@@ -9,10 +9,13 @@
 #      uncommitted tracked files AND untracked files).
 #   3. Zero unpushed commits: every local commit is on the remote. If the
 #      upstream ref can't be resolved, the work is unverifiable → keep.
-#   4. It lives under worktrees/feature/* or worktrees/fix/* (root, beta, main,
+#   4. Its ignored files are all generated artifacts by cleanup-ignored.py, the
+#      rule merge-pr.sh uses. Removing a worktree deletes ignored files, and
+#      `git status` does not show them. A failed classification → keep.
+#   5. It lives under worktrees/feature/* or worktrees/fix/* (root, beta, main,
 #      and temp-* are never considered).
 #
-# A branch that is MERGED but fails #2 or #3 (you added work after the merge) is
+# A branch that is MERGED but fails #2, #3 or #4 (it holds work the merge does not) is
 # KEPT and printed with a warning — never silently deleted. clean-stale-targets
 # still reclaims its target/, so disk is freed without risking source.
 #
@@ -121,7 +124,21 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
     continue
   fi
 
-  # All gates passed: finished, clean, fully pushed, merged. Safe to remove.
+  # Gate 4: no ignored files beyond generated artifacts. Last, so the answer is
+  # fresh when the worktree is removed.
+  if ! ignored=$(python3 "$REPO_ROOT/scripts/cleanup-ignored.py" "$wt_path"); then
+    echo "  KEEP  $name  ($branch — MERGED but ignored files could not be classified; error on stderr)"
+    ((kept++)) || true
+    continue
+  fi
+  if [[ -n "$ignored" ]]; then
+    echo "  KEEP  $name  ($branch — MERGED but holds ignored files that removal would delete)"
+    sed 's/^/          /' <<<"$ignored"
+    ((kept++)) || true
+    continue
+  fi
+
+  # All gates passed: finished, clean, fully pushed, merged, nothing to lose.
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  REAP  $name  ($branch — MERGED, clean, pushed) [dry-run]"
   else
