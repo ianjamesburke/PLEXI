@@ -512,3 +512,105 @@ fn a_child_lost_with_its_context_has_exited_not_vanished() {
     h.app.delete_context(index);
     agent_wait_reports_exit(&mut h, tmp.path(), child);
 }
+
+/// A terminal that prints the bytes of each file named on its input, so a
+/// report reaches the host through the PTY as `agent report` writes it.
+fn reporting_terminal(h: &mut HostHarness, dir: &Path) -> PaneId {
+    let pane = scripted_terminal(
+        h,
+        dir,
+        "stty -echo\nprintf 'reporter-ready\\n'\nwhile read -r file; do cat \"$file\"; done",
+    );
+    assert!(pump(h, Duration::from_secs(10), |h| h
+        .terminal_backend(pane)
+        .capture_lines(10)
+        .iter()
+        .any(|line| line.contains("reporter-ready"))));
+    // A focused pane's error report is dropped as seen; a worker's is not focused.
+    h.add_focused_terminal();
+    pane
+}
+
+/// The OSC 7501 `error` that `agent report` writes to its tty for `failed`,
+/// `interrupted` and `exited_unreported`.
+fn osc_error(h: &mut HostHarness, dir: &Path, pane: PaneId) {
+    let file = dir.join("osc");
+    std::fs::write(
+        &file,
+        crate::program_status::emit::encode_report(
+            Some("worker"),
+            crate::program_status::State::Error,
+            None,
+            "plexi",
+            Some("worker"),
+            Some("harness exited without agent done"),
+        ),
+    )
+    .unwrap();
+    h.terminal_backend(pane).process_command(egui_term::BackendCommand::Write(
+        format!("{}\n", file.display()).into_bytes(),
+    ));
+    assert!(
+        pump(h, Duration::from_secs(10), |h| h.app.windows[0].panes[&pane]
+            .as_terminal()
+            .unwrap()
+            .reported_7501
+            .as_ref()
+            .is_some_and(|report| report.state == AgentState::Failed)),
+        "the OSC report never arrived"
+    );
+}
+
+/// The real reporter sends `HarnessExit` and an OSC error, in either order,
+/// for a hooked or hookless harness. Neither report, nor a message typed at the
+/// dead agent, is a relaunch.
+#[test]
+fn the_whole_exit_report_ends_waits_and_is_never_a_relaunch() {
+    for hooked in [true, false] {
+        for osc_first in [true, false] {
+            for state in ["failed", "exited_unreported"] {
+                let case = format!("hooked={hooked} osc_first={osc_first} state={state}");
+                let tmp = tempfile::tempdir().unwrap();
+                let mut h = HostHarness::new();
+                h.app.set_context_root(tmp.path().to_path_buf(), None);
+                let pane = reporting_terminal(&mut h, tmp.path());
+                h.app.windows[0]
+                    .panes
+                    .get_mut(&pane)
+                    .unwrap()
+                    .as_terminal_mut()
+                    .unwrap()
+                    .agent_harness = Some("codex".into());
+                if hooked {
+                    hook(&mut h, pane, "working", "UserPromptSubmit");
+                }
+                if osc_first {
+                    osc_error(&mut h, tmp.path(), pane);
+                }
+                let parked = park_slot_wait(&mut h, tmp.path(), pane);
+                harness_exit(&mut h, pane, state);
+                if !osc_first {
+                    osc_error(&mut h, tmp.path(), pane);
+                }
+                h.run_frames(2);
+                let reply = read_json_response(&format!("{parked}.err"));
+                assert_eq!(reply["error_code"], "pane_ended", "{case}: {reply}");
+                // `agent message` marks the dead agent Working.
+                set_agent(&mut h, pane, AgentState::Working);
+                std::thread::sleep(Duration::from_millis(1100));
+                h.run_frames(2);
+                assert!(h.app.pane_end_reason(pane).is_some(), "{case}: read as relaunched");
+                let late = temp_response(tmp.path(), "late");
+                h.inject_ipc(HostRequest::AgentWait {
+                    pane_ids: vec![pane], timeout_secs: 600.0, response_file: late.clone(),
+                });
+                h.run_frames(1);
+                assert_eq!(read_json_response(&late)["results"][0]["status"], state, "{case}");
+                // A real relaunch clears it, even with the old OSC error standing.
+                hook(&mut h, pane, "working", "UserPromptSubmit");
+                assert!(h.app.pane_end_reason(pane).is_none(), "{case}: not relaunched");
+            }
+        }
+    }
+}
+
