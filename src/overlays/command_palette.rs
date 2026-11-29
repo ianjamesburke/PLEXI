@@ -244,7 +244,7 @@ pub(crate) struct PaletteSources {
     preview: Option<PreviewLoader>,
     /// The uploaded image of the selected row's preview.
     texture: Option<(RowKey, egui::TextureHandle)>,
-    usage: PaletteUsage,
+    pub(crate) usage: PaletteUsage,
     /// Files activated this pass, with the target captured on palette open:
     /// opened from `App::logic`, never from the pass that activated them.
     queued_opens: Vec<(std::path::PathBuf, PaletteInvocation)>,
@@ -5078,7 +5078,7 @@ mod tests {
     fn reset_ranking_forgets_the_row() {
         use crate::host::picker_sources::{
             files::file_key,
-            usage::{load_usage, usage_path, UsageBook, UsageWriter},
+            usage::{load_usage, usage_path, UsageBook},
         };
         use std::time::{Duration, Instant, SystemTime};
 
@@ -5095,9 +5095,8 @@ mod tests {
         let mut seeded = UsageBook::default();
         seeded.record(key.as_str(), SystemTime::now());
         seeded.record(other_key.as_str(), SystemTime::now());
-        let writer = UsageWriter::spawn(path.clone(), Duration::ZERO).expect("seed usage writer");
-        writer.submit(seeded.clone());
-        drop(writer);
+        std::fs::create_dir_all(path.parent().expect("shared dir")).expect("create shared dir");
+        std::fs::write(&path, seeded.to_json().expect("serialize usage")).expect("seed usage");
 
         h.app.open_command_palette("reset-me");
         let deadline = Instant::now() + Duration::from_secs(10);

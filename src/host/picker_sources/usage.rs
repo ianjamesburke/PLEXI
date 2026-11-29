@@ -1,7 +1,7 @@
 //! Channel-neutral usage history for palette rows: one file,
 //! `palette-usage.json` in `shared_dir()`, read and written only here, off
-//! the UI thread, debounced, by atomic replace (`docs/palette-picker.md`,
-//! Files).
+//! the UI thread, debounced, merged into the file under a lock and replaced
+//! atomically (`docs/palette-picker.md`, Files).
 
 use plexi_host_model::picker::UsageEntry;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const USAGE_FILE: &str = "palette-usage.json";
 pub(crate) const USAGE_FORGET_AFTER: Duration = Duration::from_secs(90 * 24 * 60 * 60);
@@ -95,46 +95,6 @@ pub(crate) fn load_usage(path: &Path) -> Result<UsageBook, String> {
     Ok(book)
 }
 
-pub(crate) struct UsageWriter {
-    sender: Option<Sender<UsageBook>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl UsageWriter {
-    pub(crate) fn spawn(path: PathBuf, debounce: Duration) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("plexi-palette-usage".to_owned())
-            .spawn(move || run_writer(&path, debounce, receiver))
-            .map_err(|err| format!("spawn palette usage writer: {err}"))?;
-        Ok(Self {
-            sender: Some(sender),
-            worker: Some(worker),
-        })
-    }
-
-    pub(crate) fn submit(&self, book: UsageBook) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
-        if sender.send(book).is_err() {
-            log::warn!("palette usage: writer thread is gone; the ranking change is not saved");
-        }
-    }
-}
-
-/// The palette's usage history as the UI thread holds it. Loading and
-/// writing run on their own threads. Changes made before the file loads are
-/// replayed in order so a reset also forgets any previously saved picks.
-#[derive(Default)]
-pub(crate) struct PaletteUsage {
-    book: UsageBook,
-    early: Vec<(String, UsageChange)>,
-    loading: Option<Receiver<Result<UsageBook, String>>>,
-    writer: Option<UsageWriter>,
-    started: bool,
-}
-
 #[derive(Clone, Copy)]
 enum UsageChange {
     Pick(SystemTime),
@@ -142,15 +102,94 @@ enum UsageChange {
 }
 
 impl UsageChange {
-    fn apply(self, book: &mut UsageBook, key: &str) -> bool {
+    fn apply(self, book: &mut UsageBook, key: &str) {
         match self {
-            Self::Pick(at) => {
-                book.record(key, at);
-                true
+            Self::Pick(at) => book.record(key, at),
+            Self::Reset => {
+                book.entries.remove(key);
             }
-            Self::Reset => book.entries.remove(key).is_some(),
         }
     }
+}
+
+enum WriterMessage {
+    Change(String, UsageChange),
+    /// Save everything queued before this now, then answer with the outcome.
+    Flush(Sender<Result<(), String>>),
+}
+
+type LoadedUsage = Receiver<Result<UsageBook, String>>;
+
+/// Owns the file for this process: one thread reads it once, then merges
+/// each batch of changes into whatever the file holds by then.
+struct UsageWriter {
+    sender: Option<Sender<WriterMessage>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl UsageWriter {
+    fn spawn(path: PathBuf, debounce: Duration) -> Result<(Self, LoadedUsage), String> {
+        let (sender, messages) = mpsc::channel();
+        let (loaded_tx, loaded) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("plexi-palette-usage".to_owned())
+            .spawn(move || {
+                let book = load_usage(&path);
+                let readable = book.is_ok();
+                // The receiver is gone only when the app is shutting down.
+                if loaded_tx.send(book).is_err() {
+                    log::debug!("palette usage: loaded after its owner closed");
+                }
+                if readable {
+                    run_writer(&path, debounce, messages);
+                }
+            })
+            .map_err(|err| format!("spawn palette usage writer: {err}"))?;
+        let writer = Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        };
+        Ok((writer, loaded))
+    }
+
+    fn submit(&self, key: &str, change: UsageChange) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        if sender
+            .send(WriterMessage::Change(key.to_owned(), change))
+            .is_err()
+        {
+            log::warn!("palette usage: writer thread is gone; the ranking change is not saved");
+        }
+    }
+
+    fn flush(&self, deadline: Duration) -> Result<(), String> {
+        let (done_tx, done) = mpsc::channel();
+        self.sender
+            .as_ref()
+            .and_then(|sender| sender.send(WriterMessage::Flush(done_tx)).ok())
+            .ok_or_else(|| "writer thread is gone".to_owned())?;
+        done.recv_timeout(deadline).map_err(|err| {
+            format!(
+                "writer did not confirm within {}ms: {err}",
+                deadline.as_millis()
+            )
+        })?
+    }
+}
+
+/// The palette's usage history as the UI thread holds it. Loading and
+/// writing run on the writer's thread, which also saves changes made before
+/// the file loads; those are replayed here in order, so a reset also forgets
+/// any previously saved picks.
+#[derive(Default)]
+pub(crate) struct PaletteUsage {
+    book: UsageBook,
+    early: Vec<(String, UsageChange)>,
+    loading: Option<LoadedUsage>,
+    writer: Option<UsageWriter>,
+    started: bool,
 }
 
 impl PaletteUsage {
@@ -160,25 +199,15 @@ impl PaletteUsage {
             return;
         }
         self.started = true;
-        let (sender, receiver) = mpsc::channel();
-        let load_path = path.clone();
-        let spawned = thread::Builder::new()
-            .name("plexi-palette-usage-load".to_owned())
-            .spawn(move || {
-                // The receiver is gone only when the app is shutting down.
-                if sender.send(load_usage(&load_path)).is_err() {
-                    log::debug!("palette usage: loaded after its owner closed");
-                }
-            });
-        match spawned {
-            Ok(_) => self.loading = Some(receiver),
-            Err(err) => {
-                log::warn!("palette usage: spawn loader for {}: {err}", path.display());
-                return;
+        self.start_with(path, USAGE_WRITE_DEBOUNCE);
+    }
+
+    fn start_with(&mut self, path: PathBuf, debounce: Duration) {
+        match UsageWriter::spawn(path, debounce) {
+            Ok((writer, loading)) => {
+                self.writer = Some(writer);
+                self.loading = Some(loading);
             }
-        }
-        match UsageWriter::spawn(path, USAGE_WRITE_DEBOUNCE) {
-            Ok(writer) => self.writer = Some(writer),
             Err(err) => log::warn!("palette usage: {err}; picks are not saved"),
         }
     }
@@ -200,12 +229,8 @@ impl PaletteUsage {
             Ok(book) => {
                 log::info!("palette usage: loaded {} row(s)", book.entries.len());
                 self.book = book;
-                let mut changed = false;
                 for (key, change) in std::mem::take(&mut self.early) {
-                    changed |= change.apply(&mut self.book, &key);
-                }
-                if changed {
-                    self.save();
+                    change.apply(&mut self.book, &key);
                 }
             }
             Err(err) => {
@@ -217,7 +242,7 @@ impl PaletteUsage {
         }
     }
 
-    /// Count one pick of `key` and save the history in the background.
+    /// Count one pick of `key` and save it in the background.
     pub(crate) fn record(&mut self, key: &str) {
         self.update(key, UsageChange::Pick(SystemTime::now()));
     }
@@ -229,18 +254,28 @@ impl PaletteUsage {
     }
 
     fn update(&mut self, key: &str, change: UsageChange) {
-        let changed = change.apply(&mut self.book, key);
+        change.apply(&mut self.book, key);
         if self.loading.is_some() {
             self.early.push((key.to_owned(), change));
-        } else if changed {
-            self.save();
+        }
+        if let Some(writer) = &self.writer {
+            writer.submit(key, change);
         }
     }
 
-    fn save(&self) {
-        if let Some(writer) = &self.writer {
-            writer.submit(self.book.clone());
-        }
+    /// Save every change made so far without waiting out the debounce. The
+    /// quit calls this, because `_exit` does not wait for the writer thread.
+    pub(crate) fn flush(&self, deadline: Duration) -> Result<(), String> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        writer.flush(deadline)?;
+        log::info!(
+            "palette usage: flushed in {}ms",
+            start.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     pub(crate) fn book(&self) -> &UsageBook {
@@ -259,34 +294,82 @@ impl Drop for UsageWriter {
     }
 }
 
-fn run_writer(path: &Path, debounce: Duration, receiver: Receiver<UsageBook>) {
-    while let Ok(mut latest) = receiver.recv() {
-        let disconnected = loop {
-            match receiver.recv_timeout(debounce) {
-                Ok(book) => latest = book,
-                Err(RecvTimeoutError::Timeout) => break false,
-                Err(RecvTimeoutError::Disconnected) => break true,
+fn run_writer(path: &Path, debounce: Duration, messages: Receiver<WriterMessage>) {
+    // Changes not yet on disk. A failed save keeps them for the next one.
+    let mut pending = Vec::new();
+    let mut closed = false;
+    while !closed {
+        let mut flushed = None;
+        let mut next = messages.recv().map_err(RecvTimeoutError::from);
+        loop {
+            match next {
+                Ok(WriterMessage::Change(key, change)) => pending.push((key, change)),
+                Ok(WriterMessage::Flush(done)) => {
+                    flushed = Some(done);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
             }
-        };
-
-        let result = latest
-            .to_json()
-            .and_then(|bytes| crate::platform::fs::atomic_write(path, &bytes));
-        match result {
-            Ok(()) => log::debug!("wrote palette usage at {}", path.display()),
-            Err(err) => log::warn!("write palette usage at {}: {err}", path.display()),
+            next = messages.recv_timeout(debounce);
         }
 
-        if disconnected {
-            break;
+        let saved = save_changes(path, &mut pending);
+        if let Err(err) = &saved {
+            log::warn!("palette usage: {err}");
+        }
+        if let Some(done) = flushed {
+            // The caller may have stopped waiting at its deadline.
+            let _ = done.send(saved);
         }
     }
+}
+
+/// Merge `pending` into the file under its lock. Every channel's host shares
+/// the file, so writing a snapshot would drop the others' picks.
+fn save_changes(path: &Path, pending: &mut Vec<(String, UsageChange)>) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let _lock = lock_usage(path)?;
+    let mut book = load_usage(path)?;
+    for (key, change) in pending.iter() {
+        change.apply(&mut book, key);
+    }
+    crate::platform::fs::atomic_write(path, &book.to_json()?)?;
+    log::info!(
+        "palette usage: saved {} change(s), {} row(s) on disk",
+        pending.len(),
+        book.entries.len()
+    );
+    pending.clear();
+    Ok(())
+}
+
+/// The lock on `path`, held until the returned file drops. It is a sibling
+/// file because `atomic_write` replaces `path` itself.
+fn lock_usage(path: &Path) -> Result<fs::File, String> {
+    let lock_path = path.with_extension("json.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|err| format!("open {}: {err}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|err| format!("lock {}: {err}", lock_path.display()))?;
+    Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn record_increments_count_and_updates_last_pick() {
@@ -394,19 +477,42 @@ mod tests {
         assert_eq!(load_usage(&path).expect("load and prune usage"), fresh);
     }
 
+    fn started(path: &Path, debounce: Duration) -> PaletteUsage {
+        let mut usage = PaletteUsage::default();
+        usage.start_with(path.to_path_buf(), debounce);
+        usage
+    }
+
+    /// Starts and loads `path`.
+    fn loaded(path: &Path, debounce: Duration) -> PaletteUsage {
+        let mut usage = started(path, debounce);
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while usage.loading.is_some() {
+            assert!(Instant::now() < deadline, "usage never loaded");
+            usage.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        usage
+    }
+
+    /// Longer than any test waits, so only a flush or a drop saves.
+    const NEVER: Duration = Duration::from_secs(600);
+
+    fn flush_timeout() -> Duration {
+        crate::testing::load_aware_timeout(Duration::from_secs(10))
+    }
+
     #[test]
-    fn writer_persists_the_last_book_after_a_burst() {
+    fn a_burst_is_saved_once_the_debounce_is_quiet() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(USAGE_FILE);
-        let writer = UsageWriter::spawn(path.clone(), USAGE_WRITE_DEBOUNCE).expect("start writer");
-        let mut book = UsageBook::default();
+        let mut usage = loaded(&path, USAGE_WRITE_DEBOUNCE);
         let start = Instant::now();
         for key in ["first", "second", "last"] {
-            book.record(key, UNIX_EPOCH);
-            writer.submit(book.clone());
+            usage.record(key);
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = start + flush_timeout();
         let bytes = loop {
             match fs::read(&path) {
                 Ok(bytes) => break bytes,
@@ -420,56 +526,128 @@ mod tests {
             start.elapsed() >= USAGE_WRITE_DEBOUNCE,
             "write landed before the debounce window elapsed"
         );
-        assert_eq!(UsageBook::from_json(&bytes).expect("read final book"), book);
-        drop(writer);
-        assert_eq!(
-            fs::read_dir(dir.path())
-                .expect("list usage directory")
-                .count(),
-            1
-        );
+        let saved = UsageBook::from_json(&bytes).expect("read saved usage");
+        assert_eq!(saved.entries.len(), 3, "{saved:?}");
+        assert_eq!(&saved, usage.book());
     }
 
     #[test]
-    fn dropping_writer_flushes_a_pending_book() {
+    fn flush_saves_a_pending_pick_without_waiting_for_the_debounce() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(USAGE_FILE);
-        let debounce = Duration::from_secs(10);
-        let writer = UsageWriter::spawn(path.clone(), debounce).expect("start writer");
-        let mut book = UsageBook::default();
-        book.record("pending", SystemTime::now());
-        let start = Instant::now();
-        writer.submit(book.clone());
-        drop(writer);
-        assert!(
-            start.elapsed() < debounce,
-            "drop waited for the debounce window"
-        );
-        assert_eq!(load_usage(&path).expect("load flushed book"), book);
+        let mut usage = loaded(&path, NEVER);
+        usage.record("pending");
+        usage.flush(flush_timeout()).expect("flush");
+        let saved = load_usage(&path).expect("load flushed usage");
+        assert!(saved.get("pending").is_some(), "{saved:?}");
+    }
+
+    /// Done-when of stint 1738: the owner never polls again, as in a quit
+    /// right after the pick, and the pick is still saved.
+    #[test]
+    fn a_pick_made_while_the_file_loads_reaches_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USAGE_FILE);
+        let mut on_disk = UsageBook::default();
+        on_disk.record("files:a", SystemTime::now());
+        fs::write(&path, on_disk.to_json().expect("serialize")).expect("write usage");
+
+        let mut usage = started(&path, NEVER);
+        usage.record("files:b");
+        assert!(usage.loading.is_some(), "the load is still in flight");
+        usage.flush(flush_timeout()).expect("flush");
+
+        let saved = load_usage(&path).expect("load saved usage");
+        assert_eq!(saved.get("files:a"), on_disk.get("files:a"));
+        assert_eq!(saved.get("files:b").map(|entry| entry.count), Some(1));
     }
 
     #[test]
-    fn impossible_write_does_not_prevent_another_writer_from_working() {
+    fn two_writers_keep_each_others_picks() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let blocked_parent = dir.path().join("regular-file");
-        fs::write(&blocked_parent, b"original").expect("create a file where a directory is needed");
-        let mut book = UsageBook::default();
-        book.record("picked", SystemTime::now());
-        let writer = UsageWriter::spawn(blocked_parent.join(USAGE_FILE), USAGE_WRITE_DEBOUNCE)
-            .expect("start writer with an invalid destination");
-        writer.submit(book.clone());
-        drop(writer);
-        assert_eq!(
-            fs::read(blocked_parent).expect("read original file"),
-            b"original"
-        );
-
         let path = dir.path().join(USAGE_FILE);
-        let writer =
-            UsageWriter::spawn(path.clone(), USAGE_WRITE_DEBOUNCE).expect("start good writer");
-        writer.submit(book.clone());
-        drop(writer);
-        assert_eq!(load_usage(&path).expect("load good writer's book"), book);
+        let mut alpha = loaded(&path, NEVER);
+        let mut beta = loaded(&path, NEVER);
+        alpha.record("files:alpha");
+        beta.record("files:beta");
+        alpha.record("files:both");
+        beta.record("files:both");
+        alpha.flush(flush_timeout()).expect("flush alpha");
+        beta.flush(flush_timeout()).expect("flush beta");
+
+        let saved = load_usage(&path).expect("load merged usage");
+        let count = |key| saved.get(key).map(|entry| entry.count);
+        assert_eq!(count("files:alpha"), Some(1), "{saved:?}");
+        assert_eq!(count("files:beta"), Some(1), "{saved:?}");
+        assert_eq!(count("files:both"), Some(2), "{saved:?}");
+    }
+
+    /// The read and the replace are one step to other writers: a save waits
+    /// for one under way in another host, then merges what it wrote.
+    #[test]
+    fn a_save_waits_for_another_hosts_save() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USAGE_FILE);
+        let mut usage = loaded(&path, NEVER);
+        let other_host = lock_usage(&path).expect("hold the lock");
+        usage.record("files:ours");
+        usage
+            .flush(Duration::from_millis(200))
+            .expect_err("saved while another host held the lock");
+        let mut theirs = UsageBook::default();
+        theirs.record("files:theirs", SystemTime::now());
+        fs::write(&path, theirs.to_json().expect("serialize")).expect("write usage");
+        drop(other_host);
+
+        usage.flush(flush_timeout()).expect("flush");
+        let saved = load_usage(&path).expect("load merged usage");
+        assert!(saved.get("files:ours").is_some(), "{saved:?}");
+        assert!(saved.get("files:theirs").is_some(), "{saved:?}");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_pick_for_the_next_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USAGE_FILE);
+        let mut usage = loaded(&path, NEVER);
+        fs::write(&path, b"{").expect("corrupt the file after it loaded");
+        usage.record("files:a");
+        usage
+            .flush(flush_timeout())
+            .expect_err("an unreadable file is not replaced");
+        assert_eq!(fs::read(&path).expect("read usage"), b"{");
+
+        fs::remove_file(&path).expect("remove the corrupt file");
+        usage.flush(flush_timeout()).expect("flush");
+        let saved = load_usage(&path).expect("load saved usage");
+        assert!(saved.get("files:a").is_some(), "{saved:?}");
+    }
+
+    #[test]
+    fn dropping_the_usage_saves_a_pending_pick() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USAGE_FILE);
+        let mut usage = loaded(&path, NEVER);
+        usage.record("pending");
+        drop(usage);
+        let saved = load_usage(&path).expect("load saved usage");
+        assert!(saved.get("pending").is_some(), "{saved:?}");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USAGE_FILE);
+        fs::write(&path, b"{").expect("write corrupt usage");
+        let mut usage = started(&path, Duration::ZERO);
+        usage.record("early");
+        while usage.loading.is_some() {
+            usage.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        usage.record("late");
+        drop(usage);
+        assert_eq!(fs::read(&path).expect("read usage"), b"{");
     }
 
     #[test]
