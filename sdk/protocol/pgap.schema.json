@@ -5388,6 +5388,13 @@
               },
               "type": "array"
             },
+            "command_handlers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Manifest command IDs mapped to their Python handler names.\nThe SDK uses this map to resolve CommandInvoked events after Init.",
+              "type": "object"
+            },
             "compact_threshold": {
               "default": 280.0,
               "description": "compact/regular threshold sent to SDK so ctx.size_class matches host behaviour.\nDefaults match SDK constants COMPACT_DEFAULT (280) / REGULAR_DEFAULT (480).",
@@ -5708,6 +5715,29 @@
           "required": [
             "type",
             "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A palette selection of a command declared by the target Python plugin.",
+          "properties": {
+            "args": {
+              "additionalProperties": true,
+              "description": "Named arguments. Current manifest commands accept only an empty object.",
+              "type": "object"
+            },
+            "command_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "command_invoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "command_id",
+            "args"
           ],
           "type": "object"
         },

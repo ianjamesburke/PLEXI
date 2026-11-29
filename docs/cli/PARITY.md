@@ -79,3 +79,4 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `CloseSelectedPanes` | ui-only: Uses the current desktop pane selection and its individual close confirmations. |  |
 | `LaunchApp` | `plexi view open assistant` | Any installed app id; the palette carries the invoking workspace scope. |
 | `RunUserCommand` | `plexi run name` |  |
+| `RunPluginCommand` | ui-only: Targets the open view pane the palette was invoked from; no CLI verb addresses a plugin command by pane yet. |  |

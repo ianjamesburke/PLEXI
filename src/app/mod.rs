@@ -47,6 +47,7 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
+mod plugin_commands;
 pub(crate) mod retired_layout;
 pub(crate) mod python_env;
 pub(crate) mod quit;
@@ -4619,7 +4620,10 @@ impl PlexiApp {
             self.attention_queue.transient_hint = Some((reason.into(), std::time::Instant::now()));
             return;
         }
-        log::info!("command: dispatch id={command_id} context={context_id} window={window_id} pane={pane_id:?}");
+        // Plugin delivery records its own outcome after validating the live view.
+        if !matches!(&action, Action::RunPluginCommand(_)) {
+            log::info!("command: dispatch id={command_id} context={context_id} window={window_id} pane={pane_id:?}");
+        }
         // A wildcard arm is forbidden here. The palette routes every host row
         // through this match, and the test
         // `every_registered_palette_host_command_reaches_shared_dispatcher`
@@ -5062,6 +5066,7 @@ impl PlexiApp {
             Action::RunUserCommand(name, scope) => {
                 self.queue_registered_user_command(name, scope, invocation);
             }
+            Action::RunPluginCommand(target) => self.run_plugin_command(target, input.origin),
         }
     }
 

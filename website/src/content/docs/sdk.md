@@ -377,6 +377,14 @@ MouseEvent(x: float, y: float, button: Optional[str] = None, pressed: bool = Fal
 UiAction(handler_id: str)
 ```
 
+### `CommandInvoked`
+
+```python
+CommandInvoked(handler_id: str, command_id: str, args: dict[str, Any])
+```
+
+A palette command delivered to the handler declared in the plugin manifest.
+
 ### `UiValueChange`
 
 ```python

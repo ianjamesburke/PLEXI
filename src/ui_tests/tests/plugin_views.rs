@@ -333,16 +333,16 @@ fn screenshot_logs_info_chip_focused_and_unfocused() {
         })
         .expect("open a second pane");
     // Select the INFO level tab: it becomes the accent (Primary) chip.
-    h.with_app_mut(|app| {
-        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::SendPaneAction {
-            pane_id: logs,
-            action: "logs-level:3".into(),
-            args: Vec::new(),
-            response_file: None,
-        })
-    });
-    h.run_steps(6);
-    assert!(h.pane_has_label(logs, "INFO"));
+    h.run_steps(2);
+    h.harness()
+        .get_by_role_and_label(egui::accesskit::Role::Button, "INFO")
+        .click();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while !painted_texts(&mut h).iter().any(|(_, text)| text == "INFO · follow") {
+        assert!(Instant::now() < deadline, "Logs did not select the INFO tab");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     for (focus, suffix) in [(logs, "-focused"), (other, "-unfocused")] {
         h.focus_pane(focus).expect("focus pane");
         h.run_steps(6);

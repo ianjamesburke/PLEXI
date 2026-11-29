@@ -123,6 +123,7 @@ class PluginRuntime:
         self._next_tree_node_id = 0
         self._frame_id = 0
         self._plugin_id = ""
+        self._command_handlers: dict[str, str] = {}
         self._workspace_root = ""
         self._capabilities: list[str] = []
         self._http_tags: dict[str, str] = {}
@@ -305,6 +306,8 @@ class PluginRuntime:
             self._handle_capability_decision(ev)
         elif t == "ui_action":
             self._handle_ui_action(ev)
+        elif t == "command_invoked":
+            self._handle_command_invoked(ev)
         elif t == "focus_changed":
             self._handle_focus_changed(ev)
         elif t == "focus_gained":
@@ -499,6 +502,9 @@ class PluginRuntime:
                 f"{protocol!r}; run the plugin with the SDK bundled with this Plexi"
             )
         self._plugin_id = ev.get("plugin_id", "")
+        command_handlers = ev.get("command_handlers")
+        if isinstance(command_handlers, dict):
+            self._command_handlers = command_handlers
         self._workspace_root = ev.get("workspace_root", "")
         self._capabilities = ev.get("capabilities", [])
         self._keyed_tree_delta = "keyed_tree_delta" in ev.get("feature_flags", [])
@@ -781,6 +787,20 @@ class PluginRuntime:
         handler_id = ev.get("handler_id", "")
         if handler_id:
             self._dispatch(events.UiAction(handler_id=handler_id))
+
+    def _handle_command_invoked(self, ev: dict) -> None:
+        command_id = ev.get("command_id")
+        handler_id = self._command_handlers.get(command_id) if isinstance(command_id, str) else None
+        if not handler_id:
+            _host_log("warn", f"refused unknown manifest command {command_id!r}")
+            return
+        args = ev.get("args")
+        if args != {}:
+            _host_log("warn", f"refused arguments for manifest command {command_id!r}")
+            return
+        self._dispatch(events.CommandInvoked(
+            handler_id=handler_id, command_id=command_id, args=args
+        ))
 
     def _handle_focus_changed(self, ev: dict) -> None:
         self._dispatch(events.FocusChanged(

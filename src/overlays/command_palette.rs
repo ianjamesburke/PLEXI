@@ -106,6 +106,7 @@ impl CommandRowId {
                 }
             }
             CommandRowId::Command(PaletteCommand::RunUserCommand(..))
+            | CommandRowId::Command(PaletteCommand::RunPluginCommand(..))
             | CommandRowId::UpdateReady(_) => RowAction {
                 id: "run",
                 label: "run",
@@ -221,6 +222,8 @@ pub(crate) struct PaletteAnswer {
 #[derive(Default)]
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
+    /// Plugin commands and their view instances captured by the first Commands answer.
+    plugin_commands: Option<Vec<DiscoveredCommand>>,
     queued_binding_edit: Option<PaletteCommand>,
     pub(crate) files: Option<FileIndex>,
     /// The context root this session's Files stop lists, fixed at its first
@@ -1141,11 +1144,19 @@ impl PlexiApp {
             .or(home.as_deref())
             .unwrap_or(std::path::Path::new("/"));
 
+        if self.palette_sources.plugin_commands.is_none() {
+            let invoking = self.palette_sources.invocation.as_ref().map(|i| i.focus);
+            self.palette_sources.plugin_commands = Some(self.context_plugin_commands(
+                invoking.map_or(active_ctx_id, |focus| focus.context_id),
+                invoking.and_then(|focus| focus.pane_id),
+            ));
+        }
         let registered = discover_commands(
             self.registries.view_for_root(rescan_cwd),
             focused_workspace_root.as_deref(),
             &self.palette_commands,
-        );
+        )
+        .chain(self.palette_sources.plugin_commands.iter().flatten().cloned());
         // A ready build has a pinned, versioned row. An explicit search can
         // still explain why the restart command is unavailable before then.
         let show_restart = !query.is_empty() && self.update_status.ready().is_none();
@@ -1231,6 +1242,7 @@ impl PlexiApp {
     /// the open-time caches (`palette_workspace_root`, notes, user commands)
     /// first.
     pub(crate) fn open_command_palette(&mut self, query: &str) {
+        self.palette_sources.plugin_commands = None;
         self.palette_sources.invocation = Some(self.palette_invocation());
         // Usage history loads in the background on the first open.
         self.palette_sources
@@ -1329,6 +1341,7 @@ impl PlexiApp {
                     self.palette_input.reset("");
                     self.palette_answer = None;
                     let sources = &mut self.palette_sources;
+                    sources.plugin_commands = None;
                     sources.root = None;
                     invocation = sources.invocation.take();
                     sources.asked = None;

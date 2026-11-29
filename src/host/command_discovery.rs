@@ -1,9 +1,11 @@
 use super::{palette_commands, Action, PaletteCommandEntry};
 use crate::app::registry::{InstalledPlugin, PluginRegistry, RegistrySource};
 use crate::cli::{ResolvedUserCommand, UserCommandScope};
+use crate::host::pane::ViewIncarnation;
 use std::{borrow::Cow, path::Path};
 
 /// Search metadata paired with the action that the shared dispatcher runs.
+#[derive(Clone)]
 pub(crate) struct DiscoveredCommand {
     pub action: Action,
     pub name: Cow<'static, str>,
@@ -58,6 +60,44 @@ impl DiscoveredCommand {
             description: description.into(),
         }
     }
+}
+
+/// A manifest command bound to the open view that will run its handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCommandTarget {
+    pub(crate) command: String,
+    pub(crate) handler: String,
+    pub(crate) plugin: String,
+    pub(crate) pane_id: u64,
+    pub(crate) incarnation: ViewIncarnation,
+}
+
+/// The manifest commands `plugin` offers through its open view `pane_id`.
+/// The row shows the command ID with the owner plugin's name.
+pub(crate) fn plugin_view_commands(
+    plugin: &InstalledPlugin,
+    pane_id: u64,
+    incarnation: ViewIncarnation,
+) -> impl Iterator<Item = DiscoveredCommand> + '_ {
+    let owner = &plugin.manifest;
+    plugin
+        .contributes
+        .commands
+        .iter()
+        .map(move |command| DiscoveredCommand {
+            action: Action::RunPluginCommand(PluginCommandTarget {
+                command: command.id.clone(),
+                handler: command.handler.clone(),
+                plugin: owner.id.clone(),
+                pane_id,
+                incarnation,
+            }),
+            name: command.id.clone().into(),
+            description: owner.name.clone().into(),
+            search_text: format!("{} {} {}", command.id, owner.name, owner.id)
+                .to_lowercase()
+                .into(),
+        })
 }
 
 pub(crate) fn discover_commands<'a>(

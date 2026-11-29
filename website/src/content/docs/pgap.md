@@ -1597,6 +1597,7 @@ Sent exactly once on startup. App must reply with DrawCommand::Ready.
 |-------|------|----------|
 | `args` | `string[]` | no |
 | `capabilities` | `string[]` | yes |
+| `command_handlers` | `object` | no |
 | `compact_threshold` | `number` | no |
 | `feature_flags` | `string[]` | yes |
 | `height` | `number` | no |
@@ -1698,6 +1699,15 @@ Semantic action dispatched by `plexi pane action <pane_id> <action> [args...]`. 
 |-------|------|----------|
 | `action` | `string` | yes |
 | `args` | `string[]` | no |
+
+### `command_invoked`
+
+A palette selection of a command declared by the target Python plugin.
+
+| Field | Type | Required |
+|-------|------|----------|
+| `args` | `object` | yes |
+| `command_id` | `string` | yes |
 
 ### `capability_decision`
 
