@@ -27,6 +27,20 @@ fn split_account(account: &str) -> Option<(&str, &str)> {
     account.strip_prefix("plexi:")?.split_once(':')
 }
 
+/// Replace the index file at `path`, readable by its owner only. Atomic: a
+/// reader that met a torn file would see no accounts. The path is the
+/// caller's, so a test binary still has no route to the real index.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn write_index_file(
+    path: &std::path::Path,
+    entries: &[String],
+) -> Result<(), SecretError> {
+    let serialized = serde_json::to_string_pretty(entries)
+        .map_err(|e| SecretError::Backend(format!("serialize secrets index: {e}")))?;
+    crate::platform::fs::atomic_write_with_mode(path, serialized.as_bytes(), 0o600)
+        .map_err(SecretError::Backend)
+}
+
 /// The scanned accounts the index lists: namespaced, sorted, each once.
 #[cfg(any(test, target_os = "macos"))]
 pub(super) fn indexable(scanned: &[String]) -> Vec<String> {
@@ -323,6 +337,25 @@ pub fn reconcile_index_with_keychain(
 mod tests {
     use super::*;
     use crate::workspace::secrets::{accounts, InMemoryKeychain, SecretStore};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_rewrite_leaves_an_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets-index.json");
+        let entries = accounts(&["plexi:user:NAME"]);
+        for mode in [0o600, 0o644] {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            write_index_file(&path, &entries).unwrap();
+            let left = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(left, 0o600, "rewrite of a {mode:o} index left {left:o}");
+            let stored: Vec<String> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(stored, entries);
+        }
+    }
 
     #[test]
     fn a_rebuilt_index_keeps_every_live_spelling_and_matches_reconcile() {

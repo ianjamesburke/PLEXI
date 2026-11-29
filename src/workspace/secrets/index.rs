@@ -32,11 +32,7 @@ pub(super) fn index_read() -> Vec<String> {
 }
 
 pub(super) fn index_write(entries: &[String]) -> Result<(), SecretError> {
-    let path = index_path();
-    let serialized = serde_json::to_string_pretty(entries)
-        .map_err(|e| SecretError::Backend(format!("serialize secrets index: {e}")))?;
-    // Atomic: a reader that met a torn file would see no accounts.
-    crate::platform::fs::atomic_write(&path, serialized.as_bytes()).map_err(SecretError::Backend)
+    super::reconcile::write_index_file(&index_path(), entries)
 }
 
 /// Make the index exactly the namespaced accounts of one backend scan.
