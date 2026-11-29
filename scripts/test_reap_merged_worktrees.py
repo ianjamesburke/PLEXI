@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / 'reap-merged-worktrees.sh'
+CLASSIFIER = SCRIPT.parent / 'cleanup-ignored.py'
 
 
 class Reap(unittest.TestCase):
@@ -17,7 +18,8 @@ class Reap(unittest.TestCase):
         self.bin = root / 'bin'
         self.bin.mkdir()
         (self.repo / 'scripts').mkdir(parents=True)
-        (self.repo / 'scripts' / SCRIPT.name).write_text(SCRIPT.read_text())
+        for source in (SCRIPT, CLASSIFIER):
+            (self.repo / 'scripts' / source.name).write_text(source.read_text())
         self.removed = root / 'removed.log'
         self.env = {**os.environ, 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
                     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
@@ -27,6 +29,7 @@ class Reap(unittest.TestCase):
         self.stub('wtp', f'echo "$@" >> {self.removed}')
         self.git(self.repo, 'init', '-q', '-b', 'alpha')
         self.git(self.repo, 'remote', 'add', 'origin', str(root / 'nowhere.git'))
+        (self.repo / '.gitignore').write_text('/worktrees/\n/target/\n/.stint/\n*.secret\n')
         self.commit(self.repo, 'base')
         self.git(self.repo, 'update-ref', 'refs/remotes/origin/alpha', 'HEAD')
 
@@ -93,6 +96,43 @@ class Reap(unittest.TestCase):
         out = self.reap()
         self.assertIn('reap  feature/4-done', out)
         self.assertIn('feature/4-done', self.was_removed())
+
+    def merged_worktree(self, name):
+        path = self.worktree(name, True)
+        self.pr(name, 'MERGED', self.git(path, 'rev-parse', 'HEAD'))
+        return path
+
+    def ignored_file(self, worktree, relative):
+        path = worktree / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('ignored')
+        self.assertEqual(self.git(worktree, 'status', '--porcelain'), '')
+
+    def test_unrecognized_ignored_content_is_kept_and_named(self):
+        path = self.merged_worktree('feature/5-ignored')
+        self.ignored_file(path, '.stint/tasks/1.md')
+        self.ignored_file(path, 'notes/key.secret')
+        self.ignored_file(path, 'target/debug/out')
+        out = self.reap()
+        self.assertIn('KEEP  feature/5-ignored', out)
+        self.assertIn('          .stint/\n          notes/\n', out)
+        self.assertNotIn('target/', out)
+        self.assertFalse(self.was_removed())
+
+    def test_only_generated_artifacts_is_removed(self):
+        path = self.merged_worktree('feature/6-generated')
+        self.ignored_file(path, 'target/debug/out')
+        out = self.reap()
+        self.assertIn('reap  feature/6-generated', out)
+        self.assertIn('feature/6-generated', self.was_removed())
+
+    def test_failing_classifier_keeps_the_worktree(self):
+        self.merged_worktree('feature/7-unclassified')
+        (self.repo / 'scripts' / CLASSIFIER.name).write_text('raise SystemExit("classifier broke")\n')
+        out = self.reap()
+        self.assertIn('KEEP  feature/7-unclassified', out)
+        self.assertIn('could not be classified', out)
+        self.assertFalse(self.was_removed())
 
 
 if __name__ == '__main__':
