@@ -97,7 +97,7 @@ fn follow_up(feature: ReleaseFeature, bin: &str) -> String {
         String::new()
     };
     format!(
-        "{restart}Rerun `{bin} skill install --agent all` and `{bin} completions` to refresh their snapshots."
+        "{restart}Rerun `{bin} skill install --agent all` to refresh the installed agent skill."
     )
 }
 
@@ -189,7 +189,7 @@ mod tests {
                 let commands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
                 assert_eq!(
                     commands.len(),
-                    if feature.requires_restart() { 3 } else { 2 },
+                    if feature.requires_restart() { 2 } else { 1 },
                     "{text}"
                 );
                 for command in commands {
