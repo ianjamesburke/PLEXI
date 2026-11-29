@@ -7487,7 +7487,7 @@ mod subscription_tests {
     }
 
     #[test]
-    fn socket_subscribe_accepts_an_unchanged_scope_after_admission() {
+    fn socket_subscribe_refuses_a_same_root_publish_after_admission() {
         assert_socket_subscribe_after_root_publish(false);
     }
 
@@ -7556,18 +7556,12 @@ mod subscription_tests {
             h.workspace_root()
         };
         h.app.set_context_root(root, None);
-        match (change_root, subscribe(&mut h.app, caller)) {
-            (false, HostSubscribeReply::Ok { .. }) => return,
-            (false, HostSubscribeReply::Err { message }) => {
-                panic!("republishing the same root refused the subscription: {message}");
-            }
-            (true, HostSubscribeReply::Err { message }) => {
-                assert!(message.contains("scope changed"), "{message}");
-            }
-            (true, HostSubscribeReply::Ok { .. }) => {
-                panic!("the pre-change socket admission registered a subscription");
-            }
-        }
+        let HostSubscribeReply::Err { message } = subscribe(&mut h.app, caller) else {
+            panic!("the pre-publish socket admission registered a subscription");
+        };
+        assert!(message.contains("scope changed"), "{message}");
+        assert!(message.contains("republished"), "{message}");
+        assert!(message.contains("send the request again"), "{message}");
 
         let fresh = admit(&mut h.app);
         assert!(matches!(

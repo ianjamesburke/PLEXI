@@ -169,7 +169,8 @@ impl AdmittedScope {
         let now = self.authority.scope().revision;
         if now != self.revision {
             return Err(format!(
-                "pane {}'s scope changed (revision {} -> {now})",
+                "pane {}'s scope changed when it was republished (revision {} -> {now}). \
+                 Please send the request again.",
                 self.authority.pane_id(),
                 self.revision
             ));

@@ -2208,6 +2208,49 @@ mod list_tests {
     }
 
     #[test]
+    fn same_root_publish_stops_a_parked_workspace_secret_read() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
+        let root = h.workspace_root();
+        let channel_dir = crate::config::workspace_channel_dir();
+        let config = secrets::init_workspace(&root, &channel_dir).unwrap();
+        let name = "WORKSPACE_REPUBLISHED_1716";
+        let account = secrets::keychain_workspace_name(&config.id, name);
+        secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "original-workspace-canary")
+            .unwrap();
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let (resume, paused) = std::sync::mpsc::channel();
+        super::worker_test::TIMING.replace(super::worker_test::Timing::PauseAfterAsk(paused));
+        let request = serde_json::json!({"type":"secret_get","name":name,"workspace_root":root});
+        let (client, ask) = live_secret(&mut h, request, &peer);
+        assert_eq!(ask.actor_id, format!("pane:{pane}"));
+
+        let new_id = uuid::Uuid::new_v4();
+        std::fs::write(
+            root.join(channel_dir).join("workspace.toml"),
+            format!("id = \"{new_id}\"\n"),
+        )
+        .unwrap();
+        h.app.set_context_root(root, None);
+        // Click after the publish, before the worker can recheck its admission.
+        monitor
+            .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        resume.send(()).unwrap();
+
+        let reply = read_client(client, name);
+        let (_, _, value_reads) = super::worker_test::join();
+        assert_eq!(reply, serde_json::json!({"status":"denied","reason":"revoked"}));
+        assert_eq!(value_reads, 0);
+        assert!(monitor.host_records().open().is_empty());
+        assert!(monitor
+            .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
+            .is_err());
+    }
+
+    #[test]
     fn a_pane_session_grant_answers_the_next_call_without_a_card() {
         let mut h = HostHarness::new();
         let pane = h.add_focused_terminal();

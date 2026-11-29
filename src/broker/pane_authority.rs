@@ -765,16 +765,11 @@ impl LivePaneAuthority {
         self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Publish a host-authorized root for the pane's current context. Both
-    /// credentials observe it at once. Returns the effective scope revision.
+    /// Publish a host-authorized context root and return the new scope revision.
+    /// Every publish advances the revision because the workspace identity or
+    /// symlink target can change while the root path stays the same.
     pub(crate) fn publish_scope(&self, workspace_root: PathBuf) -> u64 {
         let mut scope = self.scope.write().unwrap_or_else(|e| e.into_inner());
-        // The context id and grant stay fixed here. Compare the stored root
-        // exactly because a root that could not be canonicalized can still
-        // carry meaningful spelling that Path equality normalizes away.
-        if scope.workspace_root.as_os_str() == workspace_root.as_os_str() {
-            return scope.revision;
-        }
         scope.workspace_root = workspace_root;
         scope.revision += 1;
         log::info!(
@@ -873,30 +868,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn publish_scope_preserves_revision_only_for_the_exact_root() {
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
-        let root = profile.path().join("missing");
-        let live = LivePaneAuthority::admitted(PaneAuthority::for_test(
-            1,
-            Ceiling::Baseline,
-            2,
-            root.clone(),
-        ));
-
-        assert_eq!(live.publish_scope(root.clone()), 0);
-        // Path equality normalizes the trailing dot. For an unresolved path,
-        // keep the exact root spelling when deciding whether to invalidate.
-        let different = root.join(".");
-        assert_eq!(different, root);
-        assert_eq!(live.publish_scope(different.clone()), 1);
-        assert_eq!(
-            live.scope().workspace_root.as_os_str(),
-            different.as_os_str()
-        );
-    }
 
     fn roles(names: &[&str]) -> Delegation {
         Delegation::Only(names.iter().map(|s| s.to_string()).collect())
