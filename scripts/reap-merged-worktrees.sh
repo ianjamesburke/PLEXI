@@ -12,16 +12,17 @@
 #   4. Its ignored files are all generated artifacts by cleanup-ignored.py, the
 #      rule merge-pr.sh uses. Removing a worktree deletes ignored files, and
 #      `git status` does not show them. A failed classification → keep.
-#   5. It lives under worktrees/feature/* or worktrees/fix/* (root, beta, main,
-#      and temp-* are never considered).
+#   5. It has a unique wtp name and Git registers it at the path we checked.
+#
+# A check that fails to run keeps the worktree: it never reads as "clean".
 #
 # A branch that is MERGED but fails #2, #3 or #4 (it holds work the merge does not) is
 # KEPT and printed with a warning — never silently deleted. clean-stale-targets
 # still reclaims its target/, so disk is freed without risking source.
 #
-# Detection is by the worktree's checked-out branch; removal is by worktree
-# name — the two can differ. Squash-merged branches look "not merged" to git, so
-# branch deletion uses --force-branch, justified by the verified MERGED state.
+# Detection is by checked-out branch. Removal uses the worktree's name with
+# wtp. Squash-merged branches look unmerged to Git, so the verified MERGED
+# state justifies --force-branch.
 #
 # Pass `dry-run` as the first arg to print verdicts without deleting anything.
 # Runs automatically from merge-pr's cleanup step.
@@ -32,6 +33,7 @@ DRY_RUN=0
 
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 WORKTREES_DIR="$REPO_ROOT/worktrees"
+caller_dir=$(cd -P . && printf '%s/' "$PWD")
 
 if [[ ! -d "$WORKTREES_DIR" ]]; then
   echo "No worktrees directory found at $WORKTREES_DIR"
@@ -56,6 +58,38 @@ merged_oids() {
   awk -F'\t' -v b="$1" '$1 == b && $2 == "MERGED" { print $3 }' <<<"$pr_states"
 }
 
+# wtp selects the first managed worktree matching a branch, basename, or name
+# relative to its base directory. Any path ending in /NAME could match under
+# some base directory, so treat it as a collision even outside worktrees/.
+unique_wtp_target() {
+  local name="$1" expected_path="$2" expected_branch="$3"
+  local field path='' branch='' main=1 found=0
+  git -C "$REPO_ROOT" worktree list --porcelain -z | {
+    while IFS= read -r -d '' field; do
+      case "$field" in
+        'worktree '*) path=${field#worktree } ;;
+        'branch refs/heads/'*) branch=${field#branch refs/heads/} ;;
+        '')
+          if ((main)); then
+            main=0
+          elif [[ "$path" == "$expected_path" ]]; then
+            [[ "$branch" == "$expected_branch" ]] && found=1
+          elif [[ "$branch" == "$name" || "$path" == */"$name" ]]; then
+            echo "ambiguous wtp name also matches $path"
+            return 1
+          fi
+          path=''
+          branch=''
+          ;;
+      esac
+    done
+    if ((!found)); then
+      echo "worktree path and branch could not be confirmed"
+      return 1
+    fi
+  }
+}
+
 removed=0
 kept=0
 
@@ -63,6 +97,11 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
   [[ -d "$wt_path" ]] || continue
 
   name="${wt_path#"$WORKTREES_DIR"/}"
+  if [[ "$caller_dir" == "$wt_path"/* ]]; then
+    echo "  KEEP  $name  (current directory is inside it)"
+    ((kept++)) || true
+    continue
+  fi
   branch=$(git -C "$wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
   if [[ -z "$branch" ]]; then
     echo "  keep  $name (could not determine branch)"
@@ -71,7 +110,12 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
   fi
 
   # Gate 0: live work is never reaped, whatever the PR state.
-  if [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
+  if ! status=$(git -C "$wt_path" status --porcelain); then
+    echo "  KEEP  $name  ($branch — git status failed; error on stderr)"
+    ((kept++)) || true
+    continue
+  fi
+  if [[ -n "$status" ]]; then
     echo "  KEEP  $name  ($branch — uncommitted or untracked changes)"
     ((kept++)) || true
     continue
@@ -124,6 +168,13 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
     continue
   fi
 
+  # Bind the name passed to wtp to the registered path and checked branch.
+  if ! reason=$(unique_wtp_target "$name" "$wt_path" "$branch"); then
+    echo "  KEEP  $name  ($branch — ${reason:-worktree listing failed; error on stderr})"
+    ((kept++)) || true
+    continue
+  fi
+
   # Gate 4: no ignored files beyond generated artifacts. Last, so the answer is
   # fresh when the worktree is removed.
   if ! ignored=$(python3 "$REPO_ROOT/scripts/cleanup-ignored.py" "$wt_path"); then
@@ -143,7 +194,7 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
     echo "  REAP  $name  ($branch — MERGED, clean, pushed) [dry-run]"
   else
     echo "  reap  $name  ($branch — MERGED, clean, pushed)"
-    wtp remove "$name" --with-branch --force-branch
+    (cd "$REPO_ROOT" && wtp remove --with-branch --force-branch -- "$name")
   fi
   ((removed++)) || true
 done
