@@ -4974,6 +4974,16 @@ impl PlexiApp {
                     let session_started =
                         matches!(&fact, PaneLifecycleEvent::SessionStarted { .. });
                     let session_ended = matches!(&fact, PaneLifecycleEvent::SessionEnded { .. });
+                    if session_started
+                        || matches!(
+                            state,
+                            plexi_protocol::AgentState::Working
+                                | plexi_protocol::AgentState::Blocked
+                                | plexi_protocol::AgentState::NeedsYou
+                        )
+                    {
+                        self.note_agent_relaunched(*pane_id);
+                    }
                     let boot_failed =
                         session_ended || matches!(&fact, PaneLifecycleEvent::TurnFailed { .. });
                     let idle = *state == plexi_protocol::AgentState::Idle
@@ -6329,6 +6339,7 @@ impl PlexiApp {
         use plexi_protocol::AgentState;
         let mut transitions = Vec::new();
         let mut departed_history = Vec::new();
+        let mut live_agents = Vec::new();
         let mut observed_dirty = false;
         for window in self.windows.iter_mut() {
             let context_name = self
@@ -6480,6 +6491,7 @@ impl PlexiApp {
                 // has no remaining job. Preserve explicit attention/failure.
                 if let Some(agent) = &observed {
                     t.last_observed_agent = Some(agent.agent.clone());
+                    live_agents.push(*pane_id);
                 }
                 if !t.exited
                     && observed.is_none()
@@ -6622,6 +6634,9 @@ impl PlexiApp {
         }
         if observed_dirty {
             self.mark_workspace_dirty();
+        }
+        for pane_id in live_agents {
+            self.note_agent_relaunched(pane_id);
         }
         for (pane_id, agent) in transitions {
             self.emit_observed_agent_transition(pane_id, &agent);
@@ -7026,6 +7041,10 @@ impl PlexiApp {
             }
             match &event {
                 PtyEvent::Exit(pty_status) => {
+                    // A report or result the process sent before it ended was
+                    // queued before its acknowledgement, so it is here by now
+                    // and is served first.
+                    self.drain_pane_cmd_channel();
                     let status = ExitStatus::from(*pty_status);
                     let mut newly_exited = false;
                     let subcontext_ids: std::collections::HashSet<u64> = self
@@ -7037,7 +7056,8 @@ impl PlexiApp {
                     for win in &mut self.windows {
                         let is_subcontext = subcontext_ids.contains(&win.context_id);
                         if let Some(pane) = win.panes.get_mut(&id) {
-                            if let Some(t) = pane.as_terminal_mut() {
+                            let covered = pane.as_terminal().is_none();
+                            if let Some(t) = pane.terminal_incarnation_mut() {
                                 newly_exited = !t.exited;
                                 let (prior_agent_state, prior_agent_detail) =
                                     t.effective_agent_state();
@@ -7069,7 +7089,10 @@ impl PlexiApp {
                                 // crashes stay open in Error state for debugging and prevent
                                 // `collapse_subcontext_if_empty` from hiding the failed run.
                                 if t.ephemeral {
-                                    if status.is_failure() && is_agent_or_subcontext {
+                                    if covered {
+                                        // Closing the slot would take the person's overlay with it.
+                                        log::info!("pty: pane {id} exited under an overlay; left open");
+                                    } else if status.is_failure() && is_agent_or_subcontext {
                                         t.agent = None;
                                         t.observed_agent = None;
                                         log::info!(

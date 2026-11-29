@@ -349,6 +349,20 @@ impl PlexiApp {
                 live.push(wait);
                 continue;
             };
+            // The last write may have landed with the end itself.
+            let last = self
+                .tracked_slot_path(wait.pane_id, &wait.slot_name)
+                .and_then(|path| std::fs::read(path).ok())
+                .filter(|bytes| wait.pattern.is_match(&String::from_utf8_lossy(bytes)));
+            if let Some(bytes) = last {
+                log::info!(
+                    "pane_slot_wait: pane_id={} slot={:?} matched at pane end",
+                    wait.pane_id,
+                    wait.slot_name
+                );
+                crate::rpc::write_response(&wait.response_file, &bytes);
+                continue;
+            }
             log::info!(
                 "pane_slot_wait: pane_id={} slot={:?} ended before a match",
                 wait.pane_id,
@@ -743,6 +757,30 @@ impl PlexiApp {
         }
     }
 
+    /// Every path that removes panes records them here, so a wait can tell a
+    /// closed pane from one this host never had.
+    pub(crate) fn mark_panes_closed(&mut self, pane_ids: &[u64]) {
+        for pane_id in pane_ids {
+            self.pane_results.entry(*pane_id).or_default().pane_closed = true;
+        }
+    }
+
+    /// An agent is live in `pane_id` again: an earlier lifetime's unfinished
+    /// outcome answers no further wait, and the new lifetime's result is owed
+    /// to the parent.
+    pub(crate) fn note_agent_relaunched(&mut self, pane_id: u64) {
+        if self
+            .child_result_events
+            .get(&pane_id)
+            .is_none_or(|event| event.status == "completed")
+        {
+            return;
+        }
+        self.child_result_events.remove(&pane_id);
+        self.pulled_child_results.remove(&pane_id);
+        log::info!("pane_wait: pane_id={pane_id} relaunched; earlier unfinished outcome cleared");
+    }
+
     /// Why nothing running in `pane_id` can still satisfy a wait on it, or
     /// `None` while something can. Read on every pass, so a wait that arrives
     /// after the end is answered like one that was parked before it.
@@ -754,7 +792,8 @@ impl PlexiApp {
         else {
             return Some(format!("pane {pane_id} closed"));
         };
-        let terminal = pane.as_terminal()?;
+        // A covered terminal keeps running, and exits, under its overlay.
+        let terminal = pane.terminal_incarnation()?;
         if terminal.exited {
             let exit = terminal
                 .exit_status
@@ -762,18 +801,12 @@ impl PlexiApp {
             return Some(format!("the process in pane {pane_id} {exit}"));
         }
         // A supervised harness runs under a shell, so its own exit is the
-        // recorded child result until the harness is the PTY child (stint
-        // 1583). A relaunch reports a new state and ends this.
-        let stopped = pane.agent().is_some_and(|agent| {
-            matches!(
-                agent.state,
-                AgentState::Failed | AgentState::ExitedUnreported
-            )
-        });
+        // recorded child outcome until the harness is the PTY child (stint
+        // 1583). `note_agent_relaunched` clears it.
         let exit = self
             .child_result_events
             .get(&pane_id)
-            .filter(|event| stopped && event.status != "completed")?;
+            .filter(|event| event.status != "completed")?;
         Some(format!(
             "the agent in pane {pane_id} ended: {}",
             exit.summary.as_deref().unwrap_or(&exit.status)
@@ -1495,6 +1528,7 @@ impl PlexiApp {
         if !self.agent_reports_idle(parent_pane_id) || self.submit_in_flight(parent_pane_id) {
             return false;
         }
+        self.drop_dead_agent_waits();
         let waited_ids: std::collections::HashSet<u64> = self
             .pending_agent_waits
             .iter()
@@ -1637,11 +1671,36 @@ impl PlexiApp {
         self.complete_agent_waits();
     }
 
-    /// Answer any `PendingAgentWait` whose watched child panes have all recorded a completion/exit event.
+    /// Drop waits whose caller has gone: nobody reads their reply, and they
+    /// must not hold a result back from the parent. Returns their parents.
+    fn drop_dead_agent_waits(&mut self) -> Vec<u64> {
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
+            .into_iter()
+            .partition(|wait| crate::rpc::ReplyRegistry::connected(&wait.response_file) == Some(false));
+        self.pending_agent_waits = live;
+        let mut parents = Vec::new();
+        for wait in dead {
+            log::info!("agent_wait: panes={:?} dropped; caller gone", wait.pane_ids);
+            crate::rpc::ReplyRegistry::remove(&wait.response_file);
+            parents.extend(self.parents_of(&wait.pane_ids));
+        }
+        parents
+    }
+
+    fn parents_of(&self, pane_ids: &[u64]) -> std::collections::HashSet<u64> {
+        pane_ids
+            .iter()
+            .filter_map(|id| self.child_parent_panes.get(id).copied())
+            .collect()
+    }
+
+    /// Answer any `PendingAgentWait` whose watched child panes have all recorded a completion/exit
+    /// event. A result is consumed only once its reply was written.
     pub(crate) fn complete_agent_waits(&mut self) {
         if self.pending_agent_waits.is_empty() {
             return;
         }
+        let mut parents = self.drop_dead_agent_waits();
         let (ready, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
             .into_iter()
             .partition(|w| {
@@ -1651,6 +1710,23 @@ impl PlexiApp {
             });
         self.pending_agent_waits = pending;
         for wait in ready {
+            let results: Vec<serde_json::Value> = wait
+                .pane_ids
+                .iter()
+                .filter_map(|cid| self.child_result_events.get(cid))
+                .map(Self::format_child_result_json)
+                .collect();
+            if !crate::rpc::write_json_response(
+                &wait.response_file,
+                serde_json::json!({
+                    "ok": true,
+                    "results": results,
+                }),
+            ) {
+                log::info!("agent_wait: panes={:?} not delivered; results kept", wait.pane_ids);
+                parents.extend(self.parents_of(&wait.pane_ids));
+                continue;
+            }
             for &cid in &wait.pane_ids {
                 self.pulled_child_results.insert(cid);
                 for win in &mut self.windows {
@@ -1663,19 +1739,9 @@ impl PlexiApp {
                 }
                 self.mark_agent_seen(cid);
             }
-            let results: Vec<serde_json::Value> = wait
-                .pane_ids
-                .iter()
-                .filter_map(|cid| self.child_result_events.get(cid))
-                .map(Self::format_child_result_json)
-                .collect();
-            crate::rpc::write_json_response(
-                &wait.response_file,
-                serde_json::json!({
-                    "ok": true,
-                    "results": results,
-                }),
-            );
+        }
+        for parent in parents {
+            let _ = self.flush_pending_child_results_if_idle(parent);
         }
     }
 
@@ -1733,28 +1799,28 @@ impl PlexiApp {
                 .partition(|wait| now >= wait.expires_at);
             self.pending_agent_waits = live;
             for wait in expired {
-                let results: Vec<serde_json::Value> = wait
+                // No results here: a timed-out wait delivers nothing, so the
+                // rerun or the parent's queue hands each one over once.
+                let pending: Vec<u64> = wait
                     .pane_ids
                     .iter()
-                    .filter_map(|cid| self.child_result_events.get(cid))
-                    .map(Self::format_child_result_json)
+                    .copied()
+                    .filter(|cid| !self.child_result_events.contains_key(cid))
                     .collect();
+                log::info!(
+                    "agent_wait: panes={:?} timed out pending={pending:?}; results stay queued",
+                    wait.pane_ids
+                );
                 crate::rpc::write_json_response(
                     &wait.response_file,
                     serde_json::json!({
                         "ok": false,
                         "timeout": true,
-                        "error": format!("timed out waiting for agent panes {:?}", wait.pane_ids),
-                        "results": results,
+                        "error": format!("timed out waiting for agent panes {pending:?}"),
+                        "pending": pending,
                     }),
                 );
-                log::info!("agent_wait: panes={:?} timed out; results stay queued", wait.pane_ids);
-                let parents: std::collections::HashSet<u64> = wait
-                    .pane_ids
-                    .iter()
-                    .filter_map(|cid| self.child_parent_panes.get(cid).copied())
-                    .collect();
-                for parent in parents {
+                for parent in self.parents_of(&wait.pane_ids) {
                     let _ = self.flush_pending_child_results_if_idle(parent);
                 }
             }

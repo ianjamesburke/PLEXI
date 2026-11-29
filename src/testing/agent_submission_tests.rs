@@ -99,6 +99,8 @@ fn slot_wait_ends_when_its_pane_closes() {
     close(&mut h, pane);
     h.run_frames(3);
     assert!(any_reply(&reply).is_some(), "still parked for 600 s after the pane closed");
+    let reply = read_json_response(&format!("{reply}.err"));
+    assert_eq!(reply["error_code"], "pane_ended", "{reply}");
 }
 
 #[test]
@@ -114,6 +116,8 @@ fn slot_wait_ends_when_its_terminal_exits() {
     assert!(exited);
     h.run_frames(3);
     assert!(any_reply(&reply).is_some(), "still parked for 600 s after the process exited");
+    let reply = read_json_response(&format!("{reply}.err"));
+    assert!(reply["error"].as_str().unwrap().contains("exited (3)"), "{reply}");
 }
 
 fn park_result_wait(h: &mut HostHarness, dir: &Path, pane: PaneId) -> String {
@@ -133,7 +137,15 @@ fn result_wait_ends_when_the_harness_fails() {
     let pane = h.add_focused_terminal();
     let reply = park_result_wait(&mut h, tmp.path(), pane);
     harness_exit(&mut h, pane, "failed");
-    assert!(any_reply(&reply).is_some(), "still parked for 600 s after a failed harness exit");
+    let reply = read_json_response(&format!("{reply}.err"));
+    assert_eq!(reply["error_code"], "pane_ended", "{reply}");
+    assert_eq!(reply["timeout"], false);
+    assert!(
+        reply["error"].as_str().unwrap().starts_with(&format!(
+            "the agent in pane {pane} ended: harness exited without agent done"
+        )),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -231,35 +243,96 @@ fn waits_that_arrive_after_the_process_exited_end_at_once() {
     assert_eq!(reply["results"][0]["status"], "exited_unreported", "{reply}");
 }
 
-/// A relaunched agent is live again: the earlier failure does not end new waits.
-#[test]
-fn a_wait_on_a_relaunched_agent_stays_parked() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut h = HostHarness::new();
-    let pane = h.add_focused_terminal();
-    harness_exit(&mut h, pane, "failed");
-    set_agent(&mut h, pane, AgentState::Working);
-    park_result_wait(&mut h, tmp.path(), pane);
-    h.run_frames(3);
-    assert_eq!(h.app.pending_result_waits.len(), 1);
+fn hook(h: &mut HostHarness, pane: PaneId, state: &str, event: &str) {
+    h.inject_ipc(
+        serde_json::from_value(json!({
+            "type":"set_agent_state","pane_id":pane,"state":state,"agent":"codex","event":event,
+        }))
+        .unwrap(),
+    );
+    h.run_frames(1);
 }
 
-/// One finished child of a wait that times out is still delivered later.
+/// A relaunched agent is live again: the earlier lifetime's failure ends no
+/// new wait, and neither does a turn of its own that fails.
 #[test]
-fn a_timed_out_wait_on_two_children_keeps_the_finished_one_queued() {
+fn waits_on_a_relaunched_agent_stay_parked_through_a_failed_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
+    let pane = h.add_focused_terminal();
+    harness_exit(&mut h, pane, "failed");
+    hook(&mut h, pane, "working", "UserPromptSubmit");
+    park_result_wait(&mut h, tmp.path(), pane);
+    park_slot_wait(&mut h, tmp.path(), pane);
+    let agent = temp_response(tmp.path(), "agent");
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![pane], timeout_secs: 600.0, response_file: agent.clone(),
+    });
+    h.run_frames(2);
+    assert!(any_reply(&agent).is_none(), "answered with the earlier lifetime's failure");
+    hook(&mut h, pane, "failed", "StopFailure");
+    h.run_frames(3);
+    assert_eq!(
+        (
+            h.app.pending_result_waits.len(),
+            h.app.pending_slot_waits.len(),
+            h.app.pending_agent_waits.len()
+        ),
+        (1, 1, 1),
+        "a failed turn is not the end of a live agent"
+    );
+}
+
+/// A harness with no hooks is seen in the pane's foreground instead.
+#[test]
+fn a_relaunch_without_hooks_is_observed_from_its_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    let fake = tmp.path().join("codex");
+    std::fs::copy("/bin/sleep", &fake).unwrap();
+    let pane = h.add_focused_terminal();
+    harness_exit(&mut h, pane, "failed");
+    assert!(h.app.pane_end_reason(pane).is_some());
+    h.terminal_backend(pane).process_command(egui_term::BackendCommand::Write(
+        format!("{} 30\n", fake.display()).into_bytes(),
+    ));
+    assert!(
+        pump(&mut h, Duration::from_secs(15), |h| h.app.pane_end_reason(pane).is_none()),
+        "the running agent never cleared the earlier failure"
+    );
+}
+
+/// A wait that times out delivers nothing, and its rerun delivers each result
+/// once.
+#[test]
+fn a_timed_out_wait_hands_over_nothing_and_its_rerun_delivers_once() {
     let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let parent = h.add_focused_terminal();
     let (done, running) = (h.add_focused_terminal(), h.add_focused_terminal());
     set_agent(&mut h, parent, AgentState::Working);
-    let reply = temp_response(tmp.path(), "two");
-    h.inject_ipc(HostRequest::AgentWait {
-        pane_ids: vec![done, running], timeout_secs: 0.5, response_file: reply.clone(),
-    });
+    let wait = |h: &HostHarness, name: &str, secs: f64| {
+        let reply = temp_response(tmp.path(), name);
+        h.inject_ipc(HostRequest::AgentWait {
+            pane_ids: vec![done, running], timeout_secs: secs, response_file: reply.clone(),
+        });
+        reply
+    };
+    let first = wait(&h, "two", 0.5);
     h.run_frames(1);
     h.app.record_child_agent_result(Some(parent), child_result(done));
-    assert_eq!(answered(&mut h, &reply)["timeout"], true);
-    assert_eq!(queued(&h, parent), 1);
+    let reply = answered(&mut h, &first);
+    assert_eq!(reply["timeout"], true);
+    assert!(reply["results"].is_null(), "{reply}");
+    assert_eq!(reply["pending"], json!([running]));
+    assert_eq!(queued(&h, parent), 1, "kept for the parent");
+    let second = wait(&h, "again", 30.0);
+    h.run_frames(1);
+    h.app.record_child_agent_result(Some(parent), child_result(running));
+    let reply = answered(&mut h, &second);
+    assert_eq!(reply["results"].as_array().unwrap().len(), 2, "{reply}");
+    assert_eq!(queued(&h, parent), 0, "nothing left to deliver a second time");
 }
 
 /// A wait that delivers a result consumes it: no second delivery by batch.
@@ -278,4 +351,164 @@ fn a_delivered_result_is_not_queued_again() {
     h.app.record_child_agent_result(Some(parent), child_result(child));
     assert_eq!(answered(&mut h, &reply)["ok"], true);
     assert_eq!(queued(&h, parent), 0);
+}
+
+/// A wait whose caller died holds nothing back, finished or not.
+#[test]
+fn a_killed_waiter_does_not_take_the_result_with_it() {
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let (child, running) = (h.add_focused_terminal(), h.add_focused_terminal());
+    set_agent(&mut h, parent, AgentState::Idle);
+    let token = crate::rpc::response_file("killed-waiter", "json");
+    let (host, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(token.clone(), host));
+    // A real process holds the caller's end, and is killed.
+    let mut waiter = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(client)))
+        .spawn()
+        .unwrap();
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![child, running], timeout_secs: 600.0, response_file: token.clone(),
+    });
+    h.run_frames(1);
+    assert_eq!(h.app.pending_agent_waits.len(), 1);
+    waiter.kill().unwrap();
+    waiter.wait().unwrap();
+    h.app.record_child_agent_result(Some(parent), child_result(child));
+    assert!(h.app.pending_agent_waits.is_empty(), "the dead wait is dropped");
+    assert!(!h.app.pulled_child_results.contains(&child), "never delivered to it");
+    assert_eq!(
+        h.app.delivered_child_batches.get(&parent).map(Vec::len),
+        Some(1),
+        "the idle parent gets it now, not at the wait's deadline"
+    );
+}
+
+/// The caller is connected but the reply cannot be written: nothing is
+/// consumed, and the parent still gets the result.
+#[test]
+fn a_reply_that_cannot_be_written_consumes_nothing() {
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let child = h.add_focused_terminal();
+    set_agent(&mut h, parent, AgentState::Working);
+    let token = crate::rpc::response_file("unwritable-waiter", "json");
+    let (host, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+    host.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(token.clone(), host));
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![child], timeout_secs: 600.0, response_file: token.clone(),
+    });
+    h.run_frames(1);
+    h.app.record_child_agent_result(Some(parent), child_result(child));
+    assert!(!h.app.pulled_child_results.contains(&child));
+    assert_eq!(queued(&h, parent), 1);
+}
+
+/// The overlay hides the terminal, not the exit of its process.
+#[test]
+fn a_process_that_exits_under_an_overlay_ends_its_waits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
+    let pane = scripted_terminal(&mut h, tmp.path(), "printf 'up\\n'\nsleep 2\nexit 3");
+    let reply = park_result_wait(&mut h, tmp.path(), pane);
+    super::harness_tests::overlay_view_on(&mut h, pane, "cover");
+    assert!(
+        pump(&mut h, Duration::from_secs(8), |_| any_reply(&reply).is_some()),
+        "still parked behind the overlay"
+    );
+    let reply = read_json_response(&format!("{reply}.err"));
+    assert!(reply["error"].as_str().unwrap().contains("exited (3)"), "{reply}");
+    assert!(h.app.windows[0].panes[&pane].as_view().is_some(), "the overlay stays open");
+}
+
+/// The slot's last value counts even when the pane ended with that write.
+#[test]
+fn a_slot_wait_reads_the_last_value_when_its_pane_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
+    let _keep = h.add_focused_terminal();
+    let pane = h.add_focused_terminal();
+    let write = temp_response(tmp.path(), "seed");
+    h.inject_ipc(HostRequest::SlotWrite {
+        pane_id: pane, slot_name: "status".into(), content: b"running".to_vec(),
+        append: false, replace: true, response_file: write,
+    });
+    let reply = park_slot_wait(&mut h, tmp.path(), pane);
+    let path = h.app.tracked_slot_path(pane, "status").unwrap();
+    std::fs::write(path, b"done: ok").unwrap();
+    close(&mut h, pane);
+    h.run_frames(1);
+    assert_eq!(std::fs::read(&reply).expect("the value, not an error"), b"done: ok");
+}
+
+fn agent_wait_reports_exit(h: &mut HostHarness, dir: &Path, pane: PaneId) {
+    assert!(h.app.windows.iter().all(|window| !window.panes.contains_key(&pane)));
+    let reply = temp_response(dir, "after-delete");
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![pane], timeout_secs: 30.0, response_file: reply.clone(),
+    });
+    let reply = answered(h, &reply);
+    assert_eq!(reply["results"][0]["status"], "exited_unreported", "{reply}");
+}
+
+/// Move the focused terminal `pane` into a window of its own.
+fn own_window(h: &mut HostHarness, pane: PaneId, context_id: u64) -> usize {
+    let moved = h.app.windows[0].take_pane(pane).unwrap();
+    let mut tiles = egui_tiles::Tiles::default();
+    let root = tiles.insert_pane(pane);
+    let mut panes = std::collections::HashMap::new();
+    panes.insert(pane, moved);
+    h.app.windows.push(crate::host::context::Window {
+        name: "own".into(),
+        path: h.workspace_root(),
+        tree: egui_tiles::Tree::new("own_window", root, tiles),
+        panes: panes.into(),
+        focused_pane: Some(root),
+        zoomed_pane: None,
+        grid_x: 1,
+        grid_y: 0,
+        window_id: 71_130_001,
+        context_id,
+        tree_history: Default::default(),
+    });
+    h.app.windows.len() - 1
+}
+
+#[test]
+fn a_child_lost_with_its_window_has_exited_not_vanished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    let _keep = h.add_focused_terminal();
+    let child = h.add_focused_terminal();
+    let context = h.app.windows[0].context_id;
+    let index = own_window(&mut h, child, context);
+    h.app.delete_window(index);
+    agent_wait_reports_exit(&mut h, tmp.path(), child);
+}
+
+#[test]
+fn a_child_lost_with_its_context_has_exited_not_vanished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    let _keep = h.add_focused_terminal();
+    let child = h.add_focused_terminal();
+    let root = h.app.windows[0].context_id;
+    h.app.router.push(crate::host::context::Context {
+        name: "Child".to_string().into(),
+        root: h.workspace_root(),
+        description: None,
+        context_id: 71_130_002,
+        parent_id: Some(root),
+        depth: 1,
+        parked: false,
+    });
+    own_window(&mut h, child, 71_130_002);
+    let index = h.app.router.position(|c| c.context_id == 71_130_002).unwrap();
+    h.app.delete_context(index);
+    agent_wait_reports_exit(&mut h, tmp.path(), child);
 }
