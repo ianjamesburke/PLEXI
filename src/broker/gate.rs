@@ -796,6 +796,10 @@ pub struct PermissionMonitor {
     /// not yet settled), so a test can observe what that window exposes.
     #[cfg(test)]
     allow_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Stands in for the host dying between a decision's audit row and its
+    /// grant save: the decision stops there and nothing after it runs.
+    #[cfg(test)]
+    die_between_decision_writes: AtomicBool,
     /// The host token this monitor was opened with. `None` for an ephemeral
     /// monitor, which never touches disk (stint 1291).
     custody: Option<super::custody::HostProcess>,
@@ -1343,6 +1347,8 @@ impl PermissionMonitor {
             now_override: AtomicI64::new(0),
             #[cfg(test)]
             allow_swap_hook: Mutex::new(None),
+            #[cfg(test)]
+            die_between_decision_writes: AtomicBool::new(false),
             custody,
         }
     }
@@ -1398,6 +1404,11 @@ impl PermissionMonitor {
     #[cfg(test)]
     pub fn fail_audit(&self, fail: bool) {
         self.fail_audit.store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn die_between_decision_writes(&self, die: bool) {
+        self.die_between_decision_writes.store(die, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -2221,6 +2232,10 @@ impl PermissionMonitor {
             .inspect_err(|error| {
                 log::error!("permission_monitor: {error}");
             })?;
+        #[cfg(test)]
+        if self.die_between_decision_writes.load(Ordering::SeqCst) {
+            return Err("injected: the host died between the decision's writes".to_string());
+        }
         let trace_extra = serde_json::json!({
             "context_id": binding.context_id,
             "pending_request_id": pending_id,
@@ -10639,6 +10654,76 @@ mod tests {
                 .iter()
                 .any(|row| row.pending_request_id == pending_request_id),
             "the ask stays open so the person can retry"
+        );
+    }
+
+    fn ask_to_read_files(
+        monitor: &PermissionMonitor,
+        workspace: &Path,
+        call_id: &str,
+    ) -> Admission {
+        monitor.admit(AdmitRequest {
+            call_id,
+            tool: "host.files.read",
+            input_json: "{}",
+            principal: &crate::broker::principal::Principal::agent("agent:test")
+                .expect("named agent"),
+            actor_scope: ActorScope::User,
+            trust_origin: "host",
+            workspace_root: workspace,
+            context_id: 1,
+            package_id: "",
+            instance_id: 0,
+            target_type: TargetType::HostTool,
+        })
+    }
+
+    fn grant_ids(monitor: &PermissionMonitor) -> std::collections::BTreeSet<String> {
+        monitor
+            .store()
+            .records()
+            .iter()
+            .map(|record| record.grant_id.clone())
+            .collect()
+    }
+
+    /// Stint 1850: the host dies between the two durable writes of an Allow
+    /// always. Every grant the restarted host holds is in the sealed audit
+    /// log, and the decision that never finished is asked again.
+    #[test]
+    fn a_host_death_mid_always_decision_leaves_no_unaudited_grant() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let known = grant_ids(&monitor);
+        let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-dies"));
+        monitor.die_between_decision_writes(true);
+        monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect_err("the host died mid-decision");
+        drop(monitor);
+
+        let restarted = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let audit_path = dir.path().join("permission-audit.jsonl");
+        crate::broker::seal::verify_audit(TEST_HOST, &audit_path)
+            .expect("the audit log still verifies after the death");
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        let unaudited: Vec<String> = grant_ids(&restarted)
+            .into_iter()
+            .filter(|id| !known.contains(id) && !audit.contains(id.as_str()))
+            .collect();
+        assert!(
+            unaudited.is_empty(),
+            "the restarted host holds grants the audit log never recorded: {unaudited:?}"
+        );
+        assert!(
+            matches!(
+                ask_to_read_files(&restarted, ws.path(), "c-after"),
+                Admission::Required { .. }
+            ),
+            "the decision that never finished is asked again"
         );
     }
 
