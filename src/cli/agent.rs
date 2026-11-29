@@ -1124,10 +1124,7 @@ impl HarnessAdapter {
                 }
             }
         }
-        if let Some(m) = model.and_then(non_empty_string) {
-            parts.push("--model".to_string());
-            parts.push(shell_quote_arg(m));
-        }
+        parts.extend(model_args(model).iter().map(|arg| shell_quote_arg(arg)));
         if self.harness == AgentHarness::Codex {
             parts.extend(
                 [
@@ -1199,10 +1196,7 @@ impl HarnessAdapter {
                 }
             }
         }
-        if let Some(m) = model.and_then(non_empty_string) {
-            parts.push("--model".to_string());
-            parts.push(shell_quote_arg(m));
-        }
+        parts.extend(model_args(model).iter().map(|arg| shell_quote_arg(arg)));
         if self.harness == AgentHarness::Codex {
             parts.extend(
                 [
@@ -1457,18 +1451,30 @@ pub fn resolved_session_harness_flags_in(
     let Some(config) = definition.harness else {
         return Vec::new();
     };
-    let configured_for_harness = harness_adapter(&config.cli)
-        .is_some_and(|adapter| adapter.harness == harness)
-        || config
-            .fallback
-            .as_deref()
-            .and_then(harness_adapter)
-            .is_some_and(|adapter| adapter.harness == harness);
-    if configured_for_harness {
-        config.flags
-    } else {
-        Vec::new()
+    let primary = harness_adapter(&config.cli).is_some_and(|adapter| adapter.harness == harness);
+    let fallback = config
+        .fallback
+        .as_deref()
+        .and_then(harness_adapter)
+        .is_some_and(|adapter| adapter.harness == harness);
+    if !(primary || fallback) {
+        return Vec::new();
     }
+    let mut flags = config.flags;
+    // The definition's model is part of its launch argv; a resume repeats it,
+    // or the harness falls back to its own default model (stint 1841).
+    if primary && harness != AgentHarness::Script {
+        flags.extend(model_args(config.model.as_deref()));
+    }
+    flags
+}
+
+/// The argv that selects `model`. One source for the start and resume commands.
+fn model_args(model: Option<&str>) -> Vec<String> {
+    model
+        .and_then(non_empty_string)
+        .map(|model| vec!["--model".to_string(), model.to_string()])
+        .unwrap_or_default()
 }
 
 fn tier_display_label(source: crate::agent::AgentSource) -> &'static str {
