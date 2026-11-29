@@ -40,13 +40,12 @@
         { "text": "Views you keep open sit in a split beside your work. Quick ones open in a small window on top.", "status": "planned", "stints": ["1245"] },
         { "text": "Notes becomes a plugin, built on the same tools any plugin author gets.", "status": "planned", "stints": ["1246"] },
         { "text": "A Plugins manager for turning plugins on and off.", "status": "planned", "stints": ["1370", "1399"] },
-        { "text": "Spellcheck for the file you have open.", "status": "planned", "stints": ["1371"] },
         { "text": "Plugins can use the picker.", "status": "planned", "stints": ["1395"] },
-        { "text": "Commands that plugins add show up in the palette, labelled with their plugin.", "status": "planned", "stints": ["1151"] },
-        { "text": "Each plugin gets one defined place to keep its saved data.", "status": "planned", "stints": ["1320", "1400"] },
+        { "text": "Commands that plugins add show up in the palette, labelled with their plugin.", "status": "in progress", "stints": ["1151"] },
+        { "text": "Each plugin gets one defined place to keep its saved data.", "status": "in progress", "stints": ["1320", "1400"] },
         { "text": "One permission broker: every request for access goes through the same place.", "status": "planned", "stints": ["1238"] },
         { "text": "Code identity: Plexi and the plugins you approve are signed and identified, so a permission stays with the code you gave it to.", "status": "planned", "stints": ["1282"] },
-        { "text": "A walkthrough of twelve everyday steps passes on a fresh install.", "status": "planned", "stints": ["1401"] },
+        { "text": "A walkthrough of eleven everyday steps passes on a fresh install.", "status": "planned", "stints": ["1401"] },
         { "text": "Permission system hardening continues.", "status": "planned", "stints": ["1283", "1158", "1288", "1279", "1277"] }
       ],
       "forYou": "When you upgrade, Plexi asks you once to approve your plugins again."
