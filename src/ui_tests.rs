@@ -1279,6 +1279,7 @@ mod tests {
     mod notes;
     mod palette;
     mod palette_boundary;
+    mod palette_files;
     mod palette_widgets;
     mod pane_chrome;
     mod pane_selection;
