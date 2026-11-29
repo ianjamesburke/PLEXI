@@ -219,6 +219,24 @@ fi
         self.assertEqual((self.base / 'gh-merge-calls').read_text(),
                          'pr merge 1 --squash\n')
 
+    def test_full_merge_runs_roadmap_check_after_merge(self):
+        self.full_flow_lane('a')
+        result = self.script('merge-pr.sh', '1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Roadmap check', result.stdout)
+        self.assertIn('check-roadmap', (self.base / 'calls').read_text().split())
+
+    def test_roadmap_check_crash_or_drift_never_blocks_the_merge(self):
+        self.full_flow_lane('a')
+        self.stub('just', 'if [ "$1" = --justfile ]; then exec "$REAL_JUST" "$@"; fi\n'
+                          'if [ "$1" = check-roadmap ]; then echo "  DRIFT: item is planned"; echo boom >&2; exit 2; fi\n'
+                          'echo "$*" >> "$TEST_LOG"')
+        result = self.script('merge-pr.sh', '1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('DRIFT: item is planned', result.stdout)
+        self.assertIn('check-roadmap exited 2', result.stderr)
+        self.assertIn('Done: PR #1 merged', result.stdout)
+
     def test_full_merge_stops_on_conflict_with_alpha_and_keeps_lane(self):
         branch, lane, sha = self.full_flow_lane('a')
         self.remote_commit('a')

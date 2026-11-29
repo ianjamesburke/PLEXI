@@ -84,7 +84,7 @@ A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title,
 - One index per context root, kept by the host and refreshed in the background when the palette opens. A file row's stable id is its canonical absolute path. The Explorer keeps its own `SearchSession` until it moves onto the picker.
 - Exact filenames and stems lead. Within the same basename match tier, shallower paths lead, and shorter completions lead among prefixes at the same depth.
 - Every `Activate` records usage for the row key. "Reset ranking" removes one row's entry.
-- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker_sources` reads or writes it, off the UI thread, debounced, by atomic replace. Two channels running at once can overwrite each other's latest picks; that only changes order.
+- Usage lives in one file, `palette-usage.json` in `shared_dir()` (`~/.plexi`, channel-neutral, as `src/host/AGENTS.md` requires of user data), holding row key, pick count and last pick time; entries unused for `USAGE_FORGET_AFTER` drop out. Only `src/host/picker_sources` reads or writes it, off the UI thread, debounced, by atomic replace. Each save merges its changes into the file under a lock, so two channels running at once keep each other's picks, and a quit saves what is pending.
 
 ## Preview
 

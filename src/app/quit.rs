@@ -571,6 +571,7 @@ impl super::PlexiApp {
         self.begin_quit_cleanup();
         self.flush_ui_scale_persist_now();
         self.flush_editor_positions_now();
+        self.flush_palette_usage_now();
         self.bank_final_focus_segment();
         self.flush_admission_summaries();
         let reason = self
@@ -583,6 +584,14 @@ impl super::PlexiApp {
             .accepted_mut()
             .and_then(|quit| quit.stop_reply.take());
         exit_host(reason, durability, reply)
+    }
+
+    /// Palette picks are saved on a debounce, on their own thread; `_exit`
+    /// would end the process with the last of them still pending.
+    fn flush_palette_usage_now(&self) {
+        if let Err(err) = self.palette_sources.usage.flush(exit_flush_deadline()) {
+            log::warn!("quit: palette usage is not saved: {err}");
+        }
     }
 
     pub(super) fn begin_quit_cleanup(&self) {
@@ -1157,7 +1166,7 @@ pub(crate) fn exit_host(
     }
     // The event log is written on its own thread; `_exit` would end the
     // process with the last events (the Shutdown focus segment) still queued.
-    let flush_deadline = event_log_flush_deadline();
+    let flush_deadline = exit_flush_deadline();
     if !crate::host::event_log::flush_global(flush_deadline) {
         log::warn!(
             "quit: event log writer did not confirm within {}ms; ending without it",
@@ -1174,20 +1183,21 @@ pub(crate) fn exit_host(
     end_process(status);
 }
 
-/// Longest the quit waits for the event-log writer to drain (stint 1537).
-const EVENT_LOG_FLUSH_DEADLINE: Duration = Duration::from_millis(250);
+/// Longest the quit waits for each background writer, the palette usage one
+/// and the event-log one, to drain (stint 1537).
+const EXIT_FLUSH_DEADLINE: Duration = Duration::from_millis(250);
 
-/// `EVENT_LOG_FLUSH_DEADLINE`; tests running the real quit in a child set
+/// `EXIT_FLUSH_DEADLINE`; tests running the real quit in a child set
 /// their own so they never race the production deadline on a slow runner.
-fn event_log_flush_deadline() -> Duration {
+fn exit_flush_deadline() -> Duration {
     #[cfg(test)]
-    if let Some(ms) = std::env::var("PLEXI_TEST_EVENT_LOG_FLUSH_MS")
+    if let Some(ms) = std::env::var("PLEXI_TEST_EXIT_FLUSH_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
     {
         return Duration::from_millis(ms);
     }
-    EVENT_LOG_FLUSH_DEADLINE
+    EXIT_FLUSH_DEADLINE
 }
 
 /// End the host process now, without C exit handlers (stint 1537).
@@ -1200,6 +1210,8 @@ fn event_log_flush_deadline() -> Duration {
 /// - the integrity stamp and the `host stop` reply are written synchronously
 ///   (an atomic file write, or a socket write that is flushed and shut down);
 /// - the notify socket is removed;
+/// - palette picks, saved on their own thread, are flushed by `finish_exit`
+///   (bounded);
 /// - the event log, written on its own `plexi-event-log` thread, is drained
 ///   by `exit_host` (`event_log::flush_global`, bounded);
 /// - the logger is flushed by `exit_host` (its file writes are unbuffered);
@@ -1342,7 +1354,7 @@ mod tests {
     ) -> std::process::Output {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         if let Some(ms) = flush_ms {
-            command.env("PLEXI_TEST_EVENT_LOG_FLUSH_MS", ms.to_string());
+            command.env("PLEXI_TEST_EXIT_FLUSH_MS", ms.to_string());
         }
         let child = command
             .args(["--exact", test, "--nocapture"])
@@ -1779,6 +1791,71 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
         }
+    }
+
+    /// Stint 1738: a pick still inside the usage writer's debounce when the
+    /// host quits is on disk afterwards. `on_exit` ends in `exit_host`, so it
+    /// runs in a child copy of this test binary.
+    #[test]
+    fn a_palette_pick_right_before_the_quit_is_saved() {
+        use crate::host::picker_sources::usage::{load_usage, UsageBook, USAGE_FILE};
+        const DIR: &str = "PLEXI_TEST_PALETTE_PICK_DIR";
+        if let Ok(dir) = std::env::var(DIR) {
+            let mut h = crate::testing::HostHarness::new();
+            h.add_test_pane();
+            let usage = &mut h.app.palette_sources.usage;
+            usage.start(Path::new(&dir).join(USAGE_FILE));
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+            while usage.book().get("files:seeded").is_none() {
+                assert!(Instant::now() < deadline, "usage never loaded");
+                usage.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            usage.record("files:picked");
+            eframe::App::on_exit(&mut h.app);
+            panic!("on_exit returned instead of exiting");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USAGE_FILE);
+        let mut seeded = UsageBook::default();
+        seeded.record("files:seeded", std::time::SystemTime::now());
+        std::fs::write(&path, seeded.to_json().unwrap()).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::quit::tests::a_palette_pick_right_before_the_quit_is_saved",
+                "--nocapture",
+            ])
+            .env(DIR, dir.path())
+            .env(
+                "PLEXI_TEST_EXIT_FLUSH_MS",
+                crate::testing::load_aware_timeout(Duration::from_secs(10))
+                    .as_millis()
+                    .to_string(),
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run on_exit in a child");
+        let pid = child.id();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(30));
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(format!("/tmp/plexi-t-{pid}"));
+        let report = child_report(&output);
+        assert_eq!(output.status.code(), Some(0), "{report}");
+        let saved = load_usage(&path).expect("read saved usage");
+        assert!(
+            saved.get("files:picked").is_some(),
+            "the pick was lost: {saved:?}\n{report}"
+        );
     }
 
     /// Stint 1539: the real `on_exit` (Dock Quit, logout) with a save that

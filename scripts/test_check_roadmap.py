@@ -79,7 +79,7 @@ class CheckRules(unittest.TestCase):
         self.assertEqual(info, [])
 
     def test_done_and_named_on_ref_is_eligible_not_drift(self):
-        drift, info = self.run_check(roadmap(rel("now", "next", item("A", "in progress", "1001"))), stints(s1001="done"), frozenset({"1001"}))
+        drift, info = self.run_check(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "in progress", "1001")), current="old"), stints(s1001="done"), frozenset({"1001"}))
         self.assertEqual(drift, [])
         self.assertEqual(len(info), 1)
         self.assertIn("eligible", info[0])
@@ -87,6 +87,31 @@ class CheckRules(unittest.TestCase):
     def test_done_but_not_named_on_ref_is_reported(self):
         _, info = self.run_check(roadmap(rel("now", "next", item("A", "in progress", "1001"))), stints(s1001="done"))
         self.assertIn("no commit on origin/alpha names stint 1001", info[0])
+
+    def test_planned_item_with_an_active_stint_is_drift(self):
+        drift, _ = self.run_check(roadmap(rel("now", "next", item("A", "planned", "1001", "1002"))), stints(s1001="done", s1002="active"))
+        self.assertEqual(len(drift), 1)
+        self.assertIn("stint 1002 (title 1002) is active", drift[0])
+        self.assertIn("'in progress'", drift[0])
+
+    def test_done_item_in_a_published_release_must_be_shipped(self):
+        data = roadmap(rel("now", "shipped", item("A", "in progress", "1001")), rel("later", "next", item("B", "in progress", "1002")))
+        drift, info = self.run_check(data, stints(s1001="done", s1002="done"), frozenset({"1001", "1002"}))
+        self.assertEqual(len(drift), 1)
+        self.assertIn("published release 'now'", drift[0])
+        self.assertIn("Mark it 'shipped'", drift[0])
+        self.assertEqual(len(info), 1)
+        self.assertIn("eligible", info[0])
+
+    def test_hung_stint_call_is_a_bounded_exit_2_error(self):
+        def hang(cmd, **kw):
+            self.assertIsNotNone(kw.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        err = io.StringIO()
+        with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=hang), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cr.main(["--roadmap", str(REAL_ROADMAP)]), 2)
+        self.assertIn("did not finish within", err.getvalue())
 
     def test_open_planned_item_and_unlinked_item_are_silent(self):
         data = roadmap(rel("now", "next", item("A", "planned", "1001"), item("B", "planned")))
@@ -255,11 +280,11 @@ class PromoteMain(unittest.TestCase):
             path = repo / cr.EDIT_HINT
             path.parent.mkdir(parents=True)
             git("init", "-q", "-b", "alpha")
-            path.write_text(json.dumps(roadmap(rel("now", "next", item("A", "planned", "1001")))))
+            path.write_text(json.dumps(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "planned", "1001")), current="old")))
             git("add", "-A")
             git("commit", "-q", "-m", "feat: A (stint 1001)")
             git("branch", "beta")
-            path.write_text(json.dumps(roadmap(rel("now", "next", item("A", "in progress", "1001")))))
+            path.write_text(json.dumps(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "in progress", "1001")), current="old")))
             git("commit", "-q", "-am", "docs(website): A is in progress")
             known = stints(s1001="done")
             with mock.patch.object(cr, "REPO", repo), mock.patch.object(cr, "load_stints", return_value=known):
