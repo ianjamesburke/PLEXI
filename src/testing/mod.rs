@@ -1088,6 +1088,8 @@ mod flow_tests;
 mod harness_tests;
 #[cfg(test)]
 mod agent_chat_tests;
+#[cfg(test)]
+mod agent_result_tests;
 
 #[cfg(test)]
 mod agent_security_tests;

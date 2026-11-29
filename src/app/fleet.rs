@@ -349,7 +349,7 @@ impl PlexiApp {
                     result: self
                         .pane_results
                         .get(&pane_id)
-                        .and_then(|r| r.committed.clone())
+                        .and_then(|r| r.committed.clone().or_else(|| r.unvalidated.clone()))
                         .or_else(|| t.fleet_result.clone()),
                     events,
                 });

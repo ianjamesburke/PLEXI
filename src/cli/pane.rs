@@ -373,6 +373,15 @@ pub fn pane_result_read_outcome(
                     error_code: "invalid_result".to_string(),
                     message: formatted,
                 }
+            } else if let Some(output) = refusal.fields["unvalidated_output"]
+                .as_object()
+                .and_then(|output| output.get("unvalidated_text").or_else(|| output.get("text")))
+                .and_then(serde_json::Value::as_str)
+            {
+                // Diagnostics for the person or agent reading the failure; stdout stays empty.
+                PaneResultReadOutcome::Failed(format!(
+                    "{formatted}\nfinal output (unvalidated):\n{output}"
+                ))
             } else {
                 PaneResultReadOutcome::Failed(formatted)
             }
@@ -1929,6 +1938,15 @@ mod pane_result_tests {
                 .to_vec(),
         )));
         assert_eq!(timeout.exit_code(), 2);
+
+        let unreported = pane_result_read_outcome(Ok(SlotReply::Err(
+            br#"{"ok":false,"error_code":"exited_unreported","error":"no result","unvalidated_output":{"unvalidated":true,"text":"last words"}}"#.to_vec(),
+        )));
+        assert_eq!(unreported.exit_code(), 1);
+        assert!(
+            matches!(&unreported, PaneResultReadOutcome::Failed(message) if message.contains("last words")),
+            "{unreported:?}"
+        );
 
         let plumbing = pane_result_read_outcome(Err(PollError::TimedOut));
         assert_eq!(plumbing.exit_code(), 1);

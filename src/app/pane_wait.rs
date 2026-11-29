@@ -1155,6 +1155,52 @@ impl PlexiApp {
         }
     }
 
+    /// The reply to a result read on a pane whose agent exited cleanly without
+    /// `agent done`: an error carrying its final output as diagnostics.
+    pub(crate) fn unreported_result_reply(&self, pane_id: u64) -> Option<Value> {
+        let state = self.pane_results.get(&pane_id)?;
+        let output = state.unvalidated.as_ref()?;
+        // An agent working in the pane again can still report.
+        let relaunched = self
+            .windows
+            .iter()
+            .find_map(|win| win.panes.get(&pane_id))
+            .and_then(|pane| pane.agent())
+            .is_some_and(|agent| agent.state != AgentState::ExitedUnreported);
+        if relaunched || state.committed.is_some() {
+            return None;
+        }
+        let rejected = state
+            .last_invalid_error
+            .as_deref()
+            .map(|reason| format!(" (last write rejected: {reason})"))
+            .unwrap_or_default();
+        Some(serde_json::json!({
+            "ok": false,
+            "timeout": false,
+            "error_code": "exited_unreported",
+            "error": format!(
+                "the agent in pane {pane_id} exited without a result{rejected}"
+            ),
+            "unvalidated_output": output,
+        }))
+    }
+
+    /// Answer every parked result wait on a pane whose agent exited without
+    /// `agent done`.
+    pub(crate) fn fail_result_waits_without_result(&mut self, pane_id: u64) {
+        let (ended, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_result_waits)
+            .into_iter()
+            .partition(|wait| wait.pane_id == pane_id);
+        self.pending_result_waits = live;
+        for wait in ended {
+            log::info!("pane_result_wait: pane_id={pane_id} exited without a result");
+            if let Some(reply) = self.unreported_result_reply(pane_id) {
+                crate::rpc::write_json_response(&format!("{}.err", wait.response_file), reply);
+            }
+        }
+    }
+
     /// Mark a child agent result as delivered/viewed so it does not remain
     /// queued in any parent pane's `pending_child_results`.
     pub(crate) fn mark_child_result_delivered(&mut self, child_id: u64) {
