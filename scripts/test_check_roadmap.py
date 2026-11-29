@@ -79,7 +79,7 @@ class CheckRules(unittest.TestCase):
         self.assertEqual(info, [])
 
     def test_done_and_named_on_ref_is_eligible_not_drift(self):
-        drift, info = self.run_check(roadmap(rel("now", "next", item("A", "in progress", "1001"))), stints(s1001="done"), frozenset({"1001"}))
+        drift, info = self.run_check(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "in progress", "1001")), current="old"), stints(s1001="done"), frozenset({"1001"}))
         self.assertEqual(drift, [])
         self.assertEqual(len(info), 1)
         self.assertIn("eligible", info[0])
@@ -87,6 +87,37 @@ class CheckRules(unittest.TestCase):
     def test_done_but_not_named_on_ref_is_reported(self):
         _, info = self.run_check(roadmap(rel("now", "next", item("A", "in progress", "1001"))), stints(s1001="done"))
         self.assertIn("no commit on origin/alpha names stint 1001", info[0])
+
+    def test_planned_item_with_an_active_stint_is_drift(self):
+        drift, _ = self.run_check(roadmap(rel("now", "next", item("A", "planned", "1001", "1002"))), stints(s1001="done", s1002="active"))
+        self.assertEqual(len(drift), 1)
+        self.assertIn("stint 1002 (title 1002) is active", drift[0])
+        self.assertIn("'in progress'", drift[0])
+
+    def test_done_item_in_a_published_release_must_be_shipped(self):
+        data = roadmap(rel("now", "shipped", item("A", "in progress", "1001")), rel("later", "next", item("B", "in progress", "1002")))
+        drift, info = self.run_check(data, stints(s1001="done", s1002="done"), frozenset({"1001", "1002"}))
+        self.assertEqual(len(drift), 1)
+        self.assertIn("published release 'now'", drift[0])
+        self.assertIn("Mark it 'shipped'", drift[0])
+        self.assertEqual(len(info), 1)
+        self.assertIn("eligible", info[0])
+
+    def test_unlinked_release_tagged_stints_are_info(self):
+        data = roadmap(rel("now", "next", item("A", "in progress", "1001")))
+        tagged = {"now": [cr.Stint("1001", "ready", "linked"), cr.Stint("1002", "backlog", "orphan")]}
+        drift, info = cr.check(data, stints(s1001="ready"), frozenset(), "origin/alpha", tagged)
+        self.assertEqual(drift, [])
+        self.assertEqual(len(info), 1)
+        self.assertIn("stint 1002 (orphan) (backlog) is tagged for this release", info[0])
+
+    def test_load_tagged_asks_stint_for_each_release_tag(self):
+        row = json.dumps([{"id": "1002", "state": "backlog", "title": "orphan"}])
+        def fake_run(cmd, **_):
+            hit = cmd[-1] == "r05-now"
+            return subprocess.CompletedProcess(cmd, 0, row if hit else "[]", "")
+        with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(cr.load_tagged(["now"]), {"now": [cr.Stint("1002", "backlog", "orphan")]})
 
     def test_open_planned_item_and_unlinked_item_are_silent(self):
         data = roadmap(rel("now", "next", item("A", "planned", "1001"), item("B", "planned")))
@@ -255,14 +286,14 @@ class PromoteMain(unittest.TestCase):
             path = repo / cr.EDIT_HINT
             path.parent.mkdir(parents=True)
             git("init", "-q", "-b", "alpha")
-            path.write_text(json.dumps(roadmap(rel("now", "next", item("A", "planned", "1001")))))
+            path.write_text(json.dumps(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "planned", "1001")), current="old")))
             git("add", "-A")
             git("commit", "-q", "-m", "feat: A (stint 1001)")
             git("branch", "beta")
-            path.write_text(json.dumps(roadmap(rel("now", "next", item("A", "in progress", "1001")))))
+            path.write_text(json.dumps(roadmap(rel("old", "shipped"), rel("now", "next", item("A", "in progress", "1001")), current="old")))
             git("commit", "-q", "-am", "docs(website): A is in progress")
             known = stints(s1001="done")
-            with mock.patch.object(cr, "REPO", repo), mock.patch.object(cr, "load_stints", return_value=known):
+            with mock.patch.object(cr, "REPO", repo), mock.patch.object(cr, "load_stints", return_value=known), mock.patch.object(cr, "load_tagged", return_value={}):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cr.main(["--roadmap-ref", "alpha", "--commits-ref", "beta"]), 0)
