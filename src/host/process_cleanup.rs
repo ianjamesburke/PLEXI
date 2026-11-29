@@ -881,20 +881,49 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let registration = PaneProcessGroup::record_for(child.0.id(), &marker);
+        let logs = crate::testing::test_log::capture();
         let start = Instant::now();
-        let report = stop_pane_processes_with_tmux(
-            &marker,
-            Duration::from_millis(30),
-            tmux.to_str().unwrap(),
-            TMUX_MIN_BUDGET,
+        let grace = Duration::from_millis(30);
+        let report =
+            stop_pane_processes_with_tmux(&marker, grace, tmux.to_str().unwrap(), TMUX_MIN_BUDGET);
+        let elapsed = start.elapsed();
+        let lines = logs.lines();
+        drop(logs);
+        // The cap is what cleanup is allocated, so assert the allocation:
+        // tmux gets what the pane processes left of it, or its minimum.
+        let budget = lines
+            .iter()
+            .find_map(|line| {
+                line.strip_prefix("quit: tmux cleanup budget ")?
+                    .strip_suffix("ms")?
+                    .parse()
+                    .ok()
+            })
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| panic!("no tmux budget in {lines:?}"));
+        let cap = Duration::from_millis(280);
+        let processes = report.scan + report.signal + report.grace_waited + report.kill;
+        assert!(
+            budget <= cap.saturating_sub(processes).max(TMUX_MIN_BUDGET),
+            "tmux was allocated {budget:?} of {cap:?} after {processes:?}"
         );
         assert!(
-            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_millis(450)),
-            "cleanup exceeded its 280ms cap"
+            lines.iter().any(|line| {
+                line.starts_with("quit: tmux session discovery failed")
+                    && line.contains("did not finish within")
+            }),
+            "tmux was not stopped at its limit: {lines:?}"
+        );
+        // The process scan and starting, killing and reaping tmux come on
+        // top of the allocation, at whatever the machine costs (stint 1855).
+        let machine = crate::testing::load_aware_timeout(Duration::from_secs(1));
+        assert!(
+            elapsed < cap + machine,
+            "cleanup exceeded its {cap:?} cap: {elapsed:?}"
         );
         assert!(
-            report.tmux < crate::testing::load_aware_timeout(Duration::from_millis(300)),
-            "tmux exceeded remaining budget: {:?}",
+            report.tmux < budget + machine,
+            "tmux exceeded remaining budget {budget:?}: {:?}",
             report.tmux
         );
         assert_eq!(report.groups, 1, "marked pane must be signaled before tmux");
