@@ -47,7 +47,7 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
-pub(crate) mod plugin_migration;
+pub(crate) mod retired_layout;
 pub(crate) mod python_env;
 pub(crate) mod quit;
 pub(crate) mod quit_state;

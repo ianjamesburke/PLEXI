@@ -2050,10 +2050,10 @@ mod tests {
         );
     }
 
-    /// Stint 1127: a valid workspace whose plugin migration fails must not be
+    /// Stint 1127: a valid workspace beside a retired plugin layout must not be
     /// replaced by the fresh session the host falls back to.
     #[test]
-    fn failed_plugin_migration_at_boot_never_saves_over_the_workspace() {
+    fn retired_plugin_layout_at_boot_never_saves_over_the_workspace() {
         let profile = tempfile::tempdir().unwrap();
         {
             let mut first =
@@ -2063,16 +2063,16 @@ mod tests {
         }
         let path = crate::workspace::workspace_path_in(profile.path());
         let original = std::fs::read(&path).unwrap();
-        // Both trees present is a classified migration failure.
         std::fs::create_dir_all(profile.path().join("apps/legacy")).unwrap();
-        std::fs::create_dir_all(profile.path().join("plugins")).unwrap();
         let mut h = crate::testing::HostHarness::from_profile_dir(profile.path().to_path_buf());
         let block = h
             .app
             .workspace_save_block()
-            .expect("a failed plugin migration blocks saves");
+            .expect("a retired plugin layout blocks saves");
         assert!(
-            block.contains("fix the plugin migration problem") && !block.contains("move the file"),
+            block.contains(&profile.path().join("apps").display().to_string())
+                && block.contains("Plexi 0.5.2")
+                && block.contains("the file itself is intact"),
             "an intact file must not be blamed: {block}"
         );
         h.add_test_pane();

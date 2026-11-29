@@ -98,7 +98,7 @@ impl ManifestError {
 /// Manifest keys that parsed and did nothing, removed by stint 1454:
 /// `(section, key, what to do)`. A manifest that still sets one is rejected
 /// with that text rather than silently ignored.
-pub(crate) const REMOVED_KEYS: &[(&str, &str, &str)] = &[
+const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     ("plugin", "watch", "hot reload is always on; delete the line"),
     (
         "plugin",
