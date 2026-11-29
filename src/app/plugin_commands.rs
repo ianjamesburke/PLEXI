@@ -5,7 +5,10 @@
 
 use super::PlexiApp;
 use crate::host::keys::{plugin_view_commands, DiscoveredCommand, PluginCommandTarget};
+use crate::host::pane::ViewRuntime;
+use crate::host::wasm_python::OutboundEventError;
 use plexi_host_model::picker::InputOrigin;
+use plexi_protocol::PlexiEvent;
 
 impl PlexiApp {
     /// Commands offered by plugin views open in `context_id`. When a plugin has
@@ -43,38 +46,65 @@ impl PlexiApp {
         commands
     }
 
-    /// Deliver a plugin command's handler to the view captured at discovery.
+    /// Deliver a plugin command to the view captured at discovery.
     /// Refuses when that pane closed or now runs another plugin, and refuses
     /// approval handlers from synthetic input.
     pub(crate) fn run_plugin_command(&mut self, target: PluginCommandTarget, origin: InputOrigin) {
         let id = crate::host::guest_text::shown(&target.command);
         let pane_id = target.pane_id;
-        let refusal = if matches!(origin, InputOrigin::Synthetic(_))
-            && super::plugin_call::is_approval_action(&target.handler)
-        {
-            Err("Approval commands need real keyboard input.".to_string())
-        } else {
-            match self
-                .windows
-                .iter_mut()
-                .find_map(|window| window.panes.get_mut(&pane_id))
-                .and_then(|pane| pane.as_view_mut())
-                .filter(|view| view.manifest_id == target.plugin)
-            {
-                None => Err(format!(
+        let result = self
+            .windows
+            .iter_mut()
+            .find_map(|window| window.panes.get_mut(&pane_id))
+            .and_then(|pane| pane.as_view_mut())
+            .filter(|view| view.manifest_id == target.plugin)
+            .ok_or_else(|| {
+                format!(
                     "{id} is unavailable: its view closed. Reopen the command palette to try again."
-                )),
-                Some(view) => view
-                    .runtime
-                    .send_plugin_action(target.handler.clone(), Vec::new()),
-            }
-        };
-        match refusal {
+                )
+            })
+            .and_then(|view| deliver_plugin_command(&mut view.runtime, target, origin));
+        match result {
             Ok(()) => log::info!("command: plugin dispatch id={id} pane={pane_id}"),
             Err(reason) => {
                 log::info!("command: rejected id={id} pane={pane_id} reason={reason}");
                 self.attention_queue.transient_hint = Some((reason, std::time::Instant::now()));
             }
         }
+    }
+}
+
+fn deliver_plugin_command(
+    runtime: &mut ViewRuntime,
+    target: PluginCommandTarget,
+    origin: InputOrigin,
+) -> Result<(), String> {
+    let handler = match &*runtime {
+        ViewRuntime::Python(app) => app
+            .origin()
+            .command_handlers()
+            .get(&target.command)
+            .ok_or_else(|| {
+                let id = crate::host::guest_text::shown(&target.command);
+                format!("{id} is unavailable: the view's plugin manifest does not declare it.")
+            })?,
+        _ => &target.handler,
+    };
+    if matches!(origin, InputOrigin::Synthetic(_))
+        && super::plugin_call::is_approval_action(handler)
+    {
+        return Err("Approval commands need real keyboard input.".to_string());
+    }
+
+    match runtime {
+        ViewRuntime::Python(app) => app
+            .try_queue_outbound_event(PlexiEvent::CommandInvoked {
+                command_id: target.command,
+                args: Default::default(),
+            })
+            .map_err(|error| match error {
+                OutboundEventError::Encode(reason) | OutboundEventError::Send(reason) => reason,
+            }),
+        _ => runtime.send_plugin_action(target.handler, Vec::new()),
     }
 }

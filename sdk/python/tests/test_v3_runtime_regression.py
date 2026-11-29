@@ -605,6 +605,33 @@ class TestEventDispatch:
         finally:
             proc.kill()
 
+    def test_command_invocation_resolves_only_declared_handlers(self, tmp_path, monkeypatch, capsys):
+        from plexi_sdk import events
+        from plexi_sdk._protocol import PROTOCOL_VERSION
+        from plexi_sdk._v3_runtime import PluginRuntime
+
+        runtime = PluginRuntime(self._app_that_echoes_event_type(tmp_path))
+        runtime._handle({
+            "type": "init",
+            "protocol": PROTOCOL_VERSION,
+            "command_handlers": {"fixture.check": "check_document"},
+        })
+        capsys.readouterr()
+        received = []
+        monkeypatch.setattr(runtime, "_dispatch", received.append)
+
+        runtime._handle({"type": "action", "action": "check_document"})
+        runtime._handle({"type": "command_invoked", "command_id": "fixture.unknown", "args": {}})
+        runtime._handle({"type": "command_invoked", "command_id": "fixture.check", "args": {"extra": 1}})
+        runtime._handle({"type": "command_invoked", "command_id": "fixture.check", "args": {}})
+
+        assert received == [events.CommandInvoked("check_document", "fixture.check", {})]
+        logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert len(logs) == 2
+        assert all(log["type"] == "log" for log in logs)
+        assert "unknown manifest command 'fixture.unknown'" in logs[0]["message"]
+        assert "arguments for manifest command 'fixture.check'" in logs[1]["message"]
+
     def test_ui_value_change_event(self, tmp_path):
         app = self._app_that_echoes_event_type(tmp_path)
         proc = _spawn_v3_app(app)

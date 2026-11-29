@@ -26,6 +26,7 @@
 //! sources and local folders install; git, marketplace and package-file
 //! sources are refused before anything is fetched. No setting turns them on.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::app::registry::{ManifestType, ResolvedPlugin};
@@ -280,6 +281,7 @@ pub(crate) struct GuestOrigin {
     root: PathBuf,
     entry: PathBuf,
     basis: Basis,
+    command_handlers: BTreeMap<String, String>,
 }
 
 impl GuestOrigin {
@@ -291,6 +293,11 @@ impl GuestOrigin {
     }
     pub(crate) fn entry(&self) -> &Path {
         &self.entry
+    }
+
+    /// Command IDs and handlers from the manifest admitted for this start.
+    pub(crate) fn command_handlers(&self) -> &BTreeMap<String, String> {
+        &self.command_handlers
     }
 
     /// Why this guest was admitted, for tests that assert or reuse it.
@@ -475,6 +482,12 @@ fn mint<'start>(
     basis: Basis,
     commit: Option<std::sync::MutexGuard<'start, ()>>,
 ) -> AdmittedPlugin<'start> {
+    let command_handlers = plugin
+        .installed
+        .iter()
+        .flat_map(|installed| &installed.contributes.commands)
+        .map(|command| (command.id.clone(), command.handler.clone()))
+        .collect();
     AdmittedPlugin {
         origin: GuestOrigin {
             owner: plugin.owner.clone(),
@@ -482,6 +495,7 @@ fn mint<'start>(
             root: plugin.root.clone(),
             entry: plugin.entry.clone(),
             basis,
+            command_handlers,
         },
         _commit: commit,
     }
@@ -707,6 +721,7 @@ impl GuestOrigin {
             root: root.to_path_buf(),
             entry: entry.to_path_buf(),
             basis,
+            command_handlers: BTreeMap::new(),
         }
     }
 }

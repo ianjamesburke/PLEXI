@@ -35,6 +35,14 @@ class UiAction:
 
 
 @dataclass
+class CommandInvoked(UiAction):
+    """A palette command delivered to the handler declared in the plugin manifest."""
+
+    command_id: str
+    args: dict[str, Any]
+
+
+@dataclass
 class UiValueChange:
     handler_id: str
     value: str

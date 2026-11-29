@@ -5380,6 +5380,7 @@ impl LivePythonPane {
             "state_scopes": self.scope_names(),
             "theme": {},
             "args": self.config.launch_args,
+            "command_handlers": self.origin.command_handlers(),
             "size": [size.0, size.1]
         })) {
             log::error!(

@@ -1866,7 +1866,7 @@ handler = "check_document"
     std::fs::write(
         plugin.join("main.py"),
         r#"from plexi_sdk import events, state
-from plexi_sdk.ui import Text
+from plexi_sdk.ui import Button, Column, Text
 
 
 def init(size, args):
@@ -1874,13 +1874,25 @@ def init(size, args):
 
 
 def update(event):
-    if isinstance(event, events.UiAction) and event.handler_id == "check_document":
-        return [state.set("checked", True)]
+    if isinstance(event, events.UiAction):
+        counter = {
+            "palette-spell.check": "command",
+            "check_document": "command",
+            "count_button": "button",
+            "private_handler": "private",
+        }.get(event.handler_id)
+        if counter:
+            return [state.set(counter, state.get(counter, 0) + 1)]
     return []
 
 
 def view():
-    return Text("Document checked" if state.get("checked", False) else "Document ready")
+    return Column([
+        Text(f"Command runs: {state.get('command', 0)}"),
+        Text(f"Button runs: {state.get('button', 0)}"),
+        Text(f"Private runs: {state.get('private', 0)}"),
+        Button("Count button", on_click="count_button"),
+    ])
 "#,
     )
     .unwrap();
@@ -2001,13 +2013,7 @@ fn palette_lists_plugin_commands_only_while_their_view_is_open() {
     );
 }
 
-#[test]
-fn palette_runs_command_in_real_python_view() {
-    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
-    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
-    install_spell_plugin(&root);
-    add_focused_pane(&mut h);
-
+fn open_python_spell_view(h: &mut PlexiUiHarness) -> PaneId {
     let pane = h.with_app_mut(|app| {
         app.launch_view_by_id_with_layout(SPELL_PLUGIN, Some("split_v".into()), &[], None)
             .expect("open registered Python plugin view");
@@ -2024,7 +2030,52 @@ fn palette_runs_command_in_real_python_view() {
     h.wait_for_view_frame(pane, Duration::from_secs(30))
         .expect("Python plugin rendered its first frame");
     h.run_steps(2);
-    assert!(h.pane_has_label(pane, "Document ready"));
+    assert_spell_runs(h, pane, 0, 0);
+    pane
+}
+
+fn assert_spell_runs(h: &mut PlexiUiHarness, pane: PaneId, command: usize, button: usize) {
+    assert!(
+        h.pane_has_label(pane, &format!("Command runs: {command}")),
+        "expected {command} command runs"
+    );
+    assert!(
+        h.pane_has_label(pane, &format!("Button runs: {button}")),
+        "expected {button} button runs"
+    );
+    assert!(
+        h.pane_has_label(pane, "Private runs: 0"),
+        "private handler ran"
+    );
+}
+
+fn wait_for_spell_label(h: &mut PlexiUiHarness, pane: PaneId, label: &str) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    loop {
+        h.step();
+        if h.pane_has_label(pane, label) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Python view never rendered {label:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn click_spell_button(h: &mut PlexiUiHarness, pane: PaneId, count: usize) {
+    h.harness().get_by_label("Count button").click();
+    wait_for_spell_label(h, pane, &format!("Button runs: {count}"));
+}
+
+#[test]
+fn palette_runs_command_in_real_python_view() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    let pane = open_python_spell_view(&mut h);
 
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
@@ -2035,16 +2086,139 @@ fn palette_runs_command_in_real_python_view() {
     assert!(painted_texts(&mut h).iter().any(|(_, text)| text == "run"));
     h.harness().key_press(egui::Key::Enter);
 
-    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
-    loop {
-        h.step();
-        if h.pane_has_label(pane, "Document checked") {
-            break;
+    wait_for_spell_label(&mut h, pane, "Command runs: 1");
+    click_spell_button(&mut h, pane, 1);
+    assert_spell_runs(&mut h, pane, 1, 1);
+}
+
+#[test]
+fn palette_spell_socket_actions_do_not_run_python_handlers() {
+    use crate::app::ui_mailbox::{RecordingWake, UiMailbox};
+    use crate::broker::caller::{PeerWitness, SocketCaller};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    // An authenticated pane caller needs a live PTY, but no user shell startup files.
+    let shell = root.join("caller-shell");
+    std::fs::write(&shell, "#!/bin/sh\nexec /usr/bin/env -i /bin/sh\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _shell = crate::host::shell::set_test_shell_override(shell.to_string_lossy());
+    let terminal = h.with_app_mut(|app| {
+        app.split_focused(true, None, false, false, Some(root))
+            .expect("terminal for the pane caller")
+    });
+    h.run_steps(2);
+    let shell = h.with_app(|app| {
+        app.terminal_incarnation(terminal)
+            .unwrap()
+            .backend
+            .child_pid()
+    });
+    let pane_peer = PeerWitness::for_live_pids(&[shell]);
+    let outside_peer = PeerWitness::capture(std::process::id());
+    h.with_app(|app| {
+        assert!(matches!(
+            app.classify_socket_peer(Some(&pane_peer)),
+            SocketCaller::Pane(caller) if caller.terminal_pane == terminal
+        ));
+        assert!(matches!(
+            app.classify_socket_peer(Some(&outside_peer)),
+            SocketCaller::External(_)
+        ));
+    });
+    let pane = open_python_spell_view(&mut h);
+    let (mailbox, rx) =
+        UiMailbox::channel(std::sync::Arc::new(RecordingWake::new()), "palette_spell");
+    let mut observed = Vec::new();
+    for (index, (caller, peer)) in [("pane", pane_peer), ("external", outside_peer)]
+        .iter()
+        .enumerate()
+    {
+        for action in ["private_handler", "palette-spell.check", "check_document"] {
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let profile = crate::config::config_dir();
+            let request = serde_json::to_string(&plexi_protocol::HostRequest::SendPaneAction {
+                pane_id: pane,
+                action: action.into(),
+                args: Vec::new(),
+                response_file: Some(crate::rpc::response_file_in(
+                    &profile,
+                    "palette-spell",
+                    "json",
+                )),
+            })
+            .unwrap();
+            crate::app::handle_socket_line_in(
+                &profile,
+                &request,
+                &mailbox,
+                Some(peer),
+                &mut server,
+            );
+            drop(server);
+            h.with_app_mut(|app| app.service_pane_ipc_message(rx.try_recv().unwrap()));
+            let reply = crate::testing::socket_policy_tests::read_client(client, action);
+            assert_eq!(
+                reply["ok"], true,
+                "{caller} socket action {action}: {reply}"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "Python view rendered, but its command handler did not update it after palette Enter"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+        // The button event follows the socket events on the same guest input queue.
+        click_spell_button(&mut h, pane, index + 1);
+        observed.push((
+            *caller,
+            h.pane_has_label(pane, "Command runs: 0"),
+            h.pane_has_label(pane, "Private runs: 0"),
+        ));
     }
+    assert_eq!(
+        observed,
+        [("pane", true, true), ("external", true, true)],
+        "(caller, zero command runs, zero private runs)"
+    );
+}
+
+#[test]
+fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
+    use crate::host::keys::PluginCommandTarget;
+    use plexi_host_model::picker::InputOrigin;
+
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    let pane = open_python_spell_view(&mut h);
+    let logs = crate::testing::test_log::capture();
+
+    h.with_app_mut(|app| {
+        app.run_plugin_command(
+            PluginCommandTarget {
+                command: "palette-spell.missing".into(),
+                handler: "check_document".into(),
+                plugin: SPELL_PLUGIN.into(),
+                pane_id: pane,
+            },
+            InputOrigin::Human,
+        );
+        let hint = app
+            .attention_queue
+            .transient_hint
+            .as_ref()
+            .map(|(hint, _)| hint.as_str());
+        assert!(
+            hint.is_some_and(
+                |hint| hint.contains("palette-spell.missing") && hint.contains("manifest")
+            ),
+            "expected a manifest refusal from the palette sink, got {hint:?}",
+        );
+    });
+    assert!(logs.lines().iter().any(|line| {
+        line.contains("command: rejected id=palette-spell.missing")
+            && line.contains("manifest does not declare")
+    }));
+    click_spell_button(&mut h, pane, 1);
+    assert_spell_runs(&mut h, pane, 0, 1);
 }

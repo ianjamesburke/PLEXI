@@ -5668,6 +5668,29 @@
           "type": "object"
         },
         {
+          "description": "A palette selection of a command declared by the target Python plugin.",
+          "properties": {
+            "args": {
+              "additionalProperties": true,
+              "description": "Named arguments. Current manifest commands accept only an empty object.",
+              "type": "object"
+            },
+            "command_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "command_invoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "command_id",
+            "args"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Response to a runtime CapabilityRequest.",
           "properties": {
             "capability": {

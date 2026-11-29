@@ -1681,6 +1681,15 @@ Semantic action dispatched by `plexi pane action <pane_id> <action> [args...]`. 
 | `action` | `string` | yes |
 | `args` | `string[]` | no |
 
+### `command_invoked`
+
+A palette selection of a command declared by the target Python plugin.
+
+| Field | Type | Required |
+|-------|------|----------|
+| `args` | `object` | yes |
+| `command_id` | `string` | yes |
+
 ### `capability_decision`
 
 Response to a runtime CapabilityRequest.

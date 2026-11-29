@@ -117,6 +117,12 @@ pub enum PlexiEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// A palette selection of a command declared by the target Python plugin.
+    CommandInvoked {
+        command_id: String,
+        /// Named arguments. Current manifest commands accept only an empty object.
+        args: std::collections::BTreeMap<String, serde_json::Value>,
+    },
     /// Response to a runtime CapabilityRequest.
     CapabilityDecision {
         request_id: String,
