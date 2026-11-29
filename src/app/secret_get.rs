@@ -1077,6 +1077,39 @@ mod list_tests {
     }
 
     #[test]
+    fn pane_inventory_approval_does_not_follow_a_changed_workspace_id() {
+        let mut h = HostHarness::new();
+        let root = h.workspace_root().canonicalize().unwrap();
+        let channel_dir = crate::config::workspace_channel_dir();
+        secrets::init_workspace(&root, &channel_dir).unwrap();
+        let config = root.join(channel_dir).join("workspace.toml");
+        let pane = h.add_focused_terminal();
+        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let frame = serde_json::json!({"type":"secret_list","cwd":root,"global":false});
+
+        let first = send(&mut h, frame.clone(), Some(peer.clone()));
+        assert_eq!(first["error_code"], "permission_denied", "{first}");
+        let request_a = pending_secret_list(&monitor).pending_request_id;
+        monitor
+            .approve_pending(&request_a, ApprovalChoice::Once)
+            .unwrap();
+
+        let id_b = uuid::Uuid::new_v4();
+        std::fs::write(config, format!("id = \"{id_b}\"\n")).unwrap();
+        let changed = send(&mut h, frame.clone(), Some(peer.clone()));
+        assert_eq!(changed["error_code"], "permission_denied", "{changed}");
+        assert!(changed.get("entries").is_none(), "{changed}");
+        let request_b = pending_secret_list(&monitor).pending_request_id;
+        assert_ne!(request_b, request_a);
+        monitor
+            .approve_pending(&request_b, ApprovalChoice::Once)
+            .unwrap();
+        let approved = send(&mut h, frame, Some(peer));
+        assert!(approved["entries"].is_array(), "{approved}");
+    }
+
+    #[test]
     fn pane_subdirectory_inventory_keeps_the_store_off_the_host_thread() {
         let mut h = HostHarness::new();
         let pane = h.add_focused_terminal();

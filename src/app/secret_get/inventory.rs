@@ -320,6 +320,9 @@ impl Inventory {
             "name": "secret names and usage metadata",
             "scope": scope.disclosure(),
         });
+        if let Some(id) = scope.workspace_id() {
+            input["workspace_id"] = id.into();
+        }
         if let Some(caller) = caller {
             input["caller"] = caller.into();
         }

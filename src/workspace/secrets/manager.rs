@@ -218,6 +218,13 @@ impl InventoryScope {
         })
     }
 
+    pub(crate) fn workspace_id(&self) -> Option<&str> {
+        self.targets.iter().find_map(|target| match target {
+            SecretTarget::Workspace { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn disclosure(&self) -> String {
         let mut scopes: Vec<_> = self.targets.iter().map(SecretTarget::label).collect();
         if let Some(folders) = &self.folders {
