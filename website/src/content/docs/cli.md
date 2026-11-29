@@ -1542,8 +1542,8 @@ For an ordinary shell command in a terminal pane, use `plexi pane command <id> "
 | `layout` | Show active workspace strip membership and geometry |
 | `zoom` | Focus a pane and toggle fullscreen zoom, or enter its sub-context |
 | `swap` | Focus a pane and swap it with a directional neighbor |
-| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked |
-| `events` | Follow brokered pane lifecycle records as NDJSON until interrupted |
+| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1 (poll with `pane list`, `pane state` or `pane slot wait` instead) |
+| `events` | Follow brokered pane lifecycle records as NDJSON until interrupted. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1 |
 | `new` | Open a terminal pane, the Agents pane (`agents`), or launch an agent with `--agent` |
 | `name` | Rename a pane |
 | `list` | List all open panes as a JSON array |
@@ -1603,7 +1603,7 @@ Focus a pane and swap it with a directional neighbor
 
 ### `plexi pane wait`
 
-Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked
+Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1 (poll with `pane list`, `pane state` or `pane slot wait` instead)
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1613,7 +1613,7 @@ Wait for current idle, blocked, or exited state; print its lifecycle record. Exi
 
 ### `plexi pane events`
 
-Follow brokered pane lifecycle records as NDJSON until interrupted
+Follow brokered pane lifecycle records as NDJSON until interrupted. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
