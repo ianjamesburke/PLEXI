@@ -24,13 +24,11 @@ mod windows_launch;
 
 use super::reply::HostReply;
 
-#[cfg(windows)]
-use crate::platform::ipc;
-use crate::platform::ipc::IpcStream;
+use crate::platform::ipc::{self, IpcStream};
 use plexi_distribution::host_presence::{self, endpoint_in, Presence};
 use serde::Deserialize;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1210,6 +1208,7 @@ fn restart_coordinator_command(
     parent_env: HostEnv,
     target: &HostTarget,
     old_pid: u32,
+    stop: IpcStream,
 ) -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,
@@ -1225,7 +1224,7 @@ fn restart_coordinator_command(
             parent_env,
             target.channel.as_deref(),
         ))
-        .stdin(std::process::Stdio::null())
+        .stdin(ipc::into_child_stdin(stop))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     command
@@ -1237,7 +1236,22 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
         Err(code) => return code,
     };
     if let Some(pid) = after_pid {
-        return restart_after_stop(&target, Some(pid.get()), json);
+        let stop = match ipc::inherited_stdin() {
+            Ok(stop) => Some(stop),
+            Err(error) => {
+                log::warn!(
+                    "host_restart: no stop connection, a cancelled stop goes unseen: {error}"
+                );
+                None
+            }
+        };
+        return restart_after_stop(
+            &target.socket(),
+            Some(pid.get()),
+            stop,
+            RESTART_EXIT_LIMIT,
+            || start_restarted_host(&target, json),
+        );
     }
     let socket = target.socket();
     // Settled once at startup against this target's endpoint identity.
@@ -1270,13 +1284,14 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
                     crate::rpc::DEFAULT_TIMEOUT,
                 )
             },
-            |old_pid| {
+            |old_pid, stop| {
                 let exe = std::env::current_exe()?;
                 let mut child = restart_coordinator_command(
                     &exe,
                     std::env::vars_os().collect(),
                     &target,
                     old_pid,
+                    stop,
                 );
                 spawn_restart_coordinator(&mut child)
             },
@@ -1327,7 +1342,9 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
                 return 1;
             }
         }
-        return restart_after_stop(&target, pid, json);
+        return restart_after_stop(&socket, pid, None, RESTART_EXIT_LIMIT, || {
+            start_restarted_host(&target, json)
+        });
     }
     if !json {
         println!("not running; starting");
@@ -1335,19 +1352,85 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
     start_restarted_host(&target, json)
 }
 
-fn restart_after_stop(target: &HostTarget, pid: Option<u32>, json: bool) -> i32 {
+/// How long a restart waits for the old host to exit.
+const RESTART_EXIT_LIMIT: Duration = Duration::from_secs(35);
+
+/// Run `relaunch` once the old host exits. `stop` is the connection on which
+/// the host accepted the stop; a cancellation on it ends the restart, so the
+/// relaunch cannot follow a later, unrelated exit.
+pub(crate) fn restart_after_stop(
+    socket: &Path,
+    pid: Option<u32>,
+    mut stop: Option<IpcStream>,
+    limit: Duration,
+    relaunch: impl FnOnce() -> i32,
+) -> i32 {
     let started = Instant::now();
     log::info!("host_restart: waiting old_pid={pid:?}");
-    if !wait_for_shutdown(pid, &target.socket(), Duration::from_secs(35)) {
-        log::error!("host_restart: old host did not exit before deadline old_pid={pid:?}");
-        eprintln!("error: previous host has not exited; restart aborted");
-        return 1;
+    if let Some(Err(error)) = stop
+        .as_ref()
+        .map(|stop| stop.set_read_timeout(Some(Duration::from_millis(10))))
+    {
+        // macOS rejects this once the host has closed; reads then end at once.
+        log::debug!("host_restart: could not set stop connection timeout: {error}");
+    }
+    loop {
+        // Sampled before the read: an exited host can send nothing more.
+        let exited = shutdown_complete(pid, socket);
+        if stop_cancelled(&mut stop) {
+            log::info!(
+                "host_restart: the host cancelled the stop; not relaunching old_pid={pid:?}"
+            );
+            eprintln!("error: the host cancelled the stop; restart aborted");
+            return 1;
+        }
+        if exited {
+            break;
+        }
+        if started.elapsed() >= limit {
+            log::error!("host_restart: old host did not exit before deadline old_pid={pid:?}");
+            eprintln!("error: previous host has not exited; restart aborted");
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     log::info!(
         "host_restart: old host exited after {}ms old_pid={pid:?}",
         started.elapsed().as_millis()
     );
-    start_restarted_host(target, json)
+    relaunch()
+}
+
+/// Whether the host has cancelled the stop it accepted. A connection that ends
+/// or fails is dropped from `stop`: the old host's exit decides from there.
+fn stop_cancelled(stop: &mut Option<IpcStream>) -> bool {
+    let Some(stream) = stop else {
+        return false;
+    };
+    let mut byte = [0];
+    match stream.read(&mut byte) {
+        Ok(1) if byte == crate::rpc::RESTART_CANCELLED => return true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ) => {}
+        Ok(0) => {
+            log::info!("host_restart: stop connection closed; waiting for the old host to exit");
+            *stop = None;
+        }
+        Ok(_) => {
+            log::warn!("host_restart: unexpected byte {byte:?} on the stop connection");
+            *stop = None;
+        }
+        Err(error) => {
+            log::warn!("host_restart: stop connection failed: {error}");
+            *stop = None;
+        }
+    }
+    false
 }
 
 fn start_restarted_host(target: &HostTarget, json: bool) -> i32 {
@@ -1387,7 +1470,7 @@ fn start_restarted_host(target: &HostTarget, json: bool) -> i32 {
 
 fn restart_from_pane(
     request_stop: impl FnOnce() -> std::io::Result<IpcStream>,
-    spawn: impl FnOnce(u32) -> std::io::Result<u32>,
+    spawn: impl FnOnce(u32, IpcStream) -> std::io::Result<u32>,
 ) -> std::io::Result<u32> {
     let stream = request_stop()?;
     // macOS can reject this on a peer that has already sent its refusal and closed.
@@ -1415,9 +1498,14 @@ fn restart_from_pane(
         .filter(super::reply::acknowledged)
         .and_then(|reply| reported_pid(&reply))
         .ok_or_else(|| std::io::Error::other("the host did not acknowledge the restart stop"))?;
-    let coordinator_pid = spawn(old_pid)?;
-    stream.get_mut().write_all(&crate::rpc::RESTART_READY)?;
-    stream.get_mut().flush()?;
+    // Anything after the acceptance would be lost to the coordinator.
+    if !stream.buffer().is_empty() {
+        return Err(std::io::Error::other("the host cancelled the restart stop"));
+    }
+    let mut stream = stream.into_inner();
+    let coordinator_pid = spawn(old_pid, stream.try_clone()?)?;
+    stream.write_all(&crate::rpc::RESTART_READY)?;
+    stream.flush()?;
     Ok(coordinator_pid)
 }
 
@@ -1428,10 +1516,64 @@ fn pane_restart_returns_stop_refusal_before_detaching() {
     host.write_all(br#"{"ok":false,"error_code":"unsaved_editor_changes","error":"Save or discard the changes in the editor for draft.md before stopping the host"}"#)
         .unwrap();
     drop(host);
-    let error = restart_from_pane(|| Ok(client), |_| Ok(123))
+    let error = restart_from_pane(|| Ok(client), |_, _| Ok(123))
         .expect_err("dirty editor must prevent a detached restart");
     assert!(error.to_string().contains("Save or discard"), "{error}");
     assert!(error.to_string().contains("draft.md"), "{error}");
+}
+
+/// Stint 1789: the coordinator holds the connection the stop was accepted on,
+/// so a cancellation reaches it after the restarting CLI has gone.
+#[cfg(all(test, unix))]
+#[test]
+fn a_detached_coordinator_hears_the_host_cancel_after_the_cli_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("coordinator");
+    let heard = dir.path().join("heard");
+    let script = format!(
+        "#!/bin/sh\n/usr/bin/head -c 1 > '{0}.tmp'\n/bin/mv '{0}.tmp' '{0}'\n",
+        heard.display()
+    );
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target = HostTarget::resolve(None, None, dir.path());
+    let (client, mut host) = IpcStream::pair().unwrap();
+    host.write_all(b"{\"ok\":true,\"pid\":42}\n").unwrap();
+    restart_from_pane(
+        || Ok(client),
+        |old_pid, stop| {
+            let mut command = restart_coordinator_command(&exe, Vec::new(), &target, old_pid, stop);
+            spawn_restart_coordinator(&mut command)
+        },
+    )
+    .unwrap();
+    let mut ready = [0];
+    host.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, crate::rpc::RESTART_READY);
+
+    host.write_all(&crate::rpc::RESTART_CANCELLED).unwrap();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while !heard.exists() {
+        assert!(Instant::now() < deadline, "the coordinator heard nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(&heard).unwrap(),
+        crate::rpc::RESTART_CANCELLED
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_stop_cancelled_before_detaching_spawns_no_coordinator() {
+    let (client, mut host) = IpcStream::pair().unwrap();
+    host.write_all(b"{\"ok\":true,\"pid\":42}\n").unwrap();
+    host.write_all(&crate::rpc::RESTART_CANCELLED).unwrap();
+    drop(host);
+    let error = restart_from_pane(|| Ok(client), |_, _| panic!("must not detach"))
+        .expect_err("a cancelled stop must not restart");
+    assert!(error.to_string().contains("cancelled"), "{error}");
 }
 
 /// Outer deadline for the start helper, beyond its readiness wait.
@@ -3242,7 +3384,9 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
             ("PATH".into(), "/usr/bin".into()),
         ];
         let target = HostTarget::resolve(Some("alpha".into()), None, Path::new("/home"));
-        let command = restart_coordinator_command(Path::new("/bin/true"), parent, &target, 42);
+        let (stop, _host) = IpcStream::pair().unwrap();
+        let command =
+            restart_coordinator_command(Path::new("/bin/true"), parent, &target, 42, stop);
         let env: std::collections::HashMap<_, _> = command
             .get_envs()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -3384,7 +3528,9 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
             Some("t1655".to_string()),
             Path::new("/home"),
         );
-        let command = restart_coordinator_command(Path::new("/bin/true"), Vec::new(), &target, 42);
+        let (stop, _host) = IpcStream::pair().unwrap();
+        let command =
+            restart_coordinator_command(Path::new("/bin/true"), Vec::new(), &target, 42, stop);
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["host", "restart", "--after-pid", "42", "--profile", "t1655"]);
     }

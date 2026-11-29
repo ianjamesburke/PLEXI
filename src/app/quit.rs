@@ -18,11 +18,14 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::quit_state::{AcceptedQuit, QuitState, SaveStage, UserQuitConfirmation, WindowHide};
+use super::quit_state::{
+    AcceptedQuit, QuitState, RestartCoordinator, RestartHandoff, SaveStage, UserQuitConfirmation,
+    WindowHide,
+};
 
 /// Schedules the relaunch into the installed build for an update restart.
 /// Production uses [`schedule_installed_restart`]; headless hosts use
@@ -138,7 +141,11 @@ fn quit_summary(
     )
 }
 
-fn await_restart_coordinator(mut stream: crate::platform::ipc::IpcStream) -> std::io::Result<()> {
+fn await_restart_coordinator(
+    stream: crate::platform::ipc::IpcStream,
+) -> std::io::Result<RestartCoordinator> {
+    let mut coordinator = RestartCoordinator(stream);
+    let stream = &mut coordinator.0;
     let timeout = Some(crate::rpc::DEFAULT_TIMEOUT);
     stream.set_write_timeout(timeout)?;
     stream.set_read_timeout(timeout)?;
@@ -152,7 +159,7 @@ fn await_restart_coordinator(mut stream: crate::platform::ipc::IpcStream) -> std
             "invalid restart coordinator acknowledgement",
         ));
     }
-    Ok(())
+    Ok(coordinator)
 }
 
 impl super::PlexiApp {
@@ -195,7 +202,7 @@ impl super::PlexiApp {
         match result {
             Ok(handoff) => {
                 if let Some(quit) = self.quit_coordinator.accepted_mut() {
-                    quit.restart_handoff = Some(handoff);
+                    quit.restart = Some(RestartHandoff::Detaching(handoff));
                 }
             }
             Err(error) => self.cancel_restart_shutdown(&error),
@@ -452,12 +459,14 @@ impl super::PlexiApp {
             return false;
         };
         let reason = quit.reason;
-        if let Some(received) = quit.restart_handoff.as_ref().map(Receiver::try_recv) {
-            match received {
-                Ok(Ok(())) => {
+        if let Some(RestartHandoff::Detaching(handoff)) = &quit.restart {
+            match handoff.try_recv() {
+                Ok(Ok(coordinator)) => {
                     log::info!("quit: restart coordinator detached; proceeding with stop");
                     if let Some(quit) = self.quit_coordinator.accepted_mut() {
-                        quit.restart_handoff = None;
+                        quit.restart = Some(RestartHandoff::Detached {
+                            _coordinator: coordinator,
+                        });
                     }
                 }
                 Err(TryRecvError::Empty) => return true,
