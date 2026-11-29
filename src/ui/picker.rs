@@ -259,19 +259,40 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     if state.showing_actions() {
         return actions(ui, state, max_height, colors);
     }
+    let notice = if state.is_partial() {
+        Some(state.active_stop().progress_text)
+    } else if state.is_capped() {
+        Some(CAPPED_TEXT)
+    } else {
+        None
+    };
     if state.rows().is_empty() {
+        let top = ui.cursor().top();
+        if !state.is_loading() {
+            line(ui, state.active_stop().empty_text, colors);
+        }
+        if let Some(notice) = notice {
+            line(ui, notice, colors);
+        }
         if state.is_loading() {
-            // The first answer arrives on the next logic pass: hold the
-            // list's height so the modal does not jump when it lands.
-            ui.add_space(max_height);
-        } else {
-            ui.scope(|ui| {
-                ui.set_max_width(ui.available_width());
-                crate::ui::labels::description_label(ui, state.active_stop().empty_text, colors);
-            });
+            // Rows may still arrive: hold the list's height so the modal
+            // does not jump when they land.
+            let used = ui.cursor().top() - top;
+            ui.add_space((max_height - used).max(0.0));
         }
         return out;
     }
+    // The notice line comes out of the list's height, so the modal keeps its
+    // size when the notice comes and goes.
+    let list_height = match notice {
+        Some(_) => {
+            let row_height = ui.fonts_mut(|fonts| {
+                fonts.row_height(&egui::FontId::proportional(style::TEXT_HINT))
+            });
+            max_height - row_height - ui.spacing().item_spacing.y
+        }
+        None => max_height,
+    };
     let reveal_id = ui.id().with("picker_reveal_epoch");
     let last_reveal = ui.ctx().data(|d| d.get_temp::<u64>(reveal_id));
     // Spent only when the selected row receives it: while a new query
@@ -282,8 +303,8 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
         // animated(false): required by scroll_row_into_view — see src/ui/list.rs.
         .animated(false)
         .id_salt("picker_results")
-        .max_height(max_height)
-        .min_scrolled_height(max_height)
+        .max_height(list_height)
+        .min_scrolled_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // available_width: the scroll area reserves a scrollbar gutter.
@@ -351,11 +372,21 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
                 }
             }
         });
-    if state.is_partial() {
-        // These rows came from the cache; the source is still walking.
-        crate::ui::typography::caption(ui, "Walking\u{2026}", colors);
+    if let Some(notice) = notice {
+        line(ui, notice, colors);
     }
     out
+}
+
+/// Shown below an answer whose source stopped at a limit.
+const CAPPED_TEXT: &str = "Index limit reached; some files may be missing";
+
+/// One line of dim text in the results column.
+fn line(ui: &mut egui::Ui, text: &str, colors: &Colors) {
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width());
+        crate::ui::labels::description_label(ui, text, colors);
+    });
 }
 
 /// The selected row's preview, filling the half it is given. `image` is the

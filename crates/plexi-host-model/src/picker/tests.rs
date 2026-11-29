@@ -9,6 +9,7 @@ const THREE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Grouped,
         placeholder: "",
         empty_text: "",
+        progress_text: "Working",
         preview: false,
     },
     Stop {
@@ -19,6 +20,7 @@ const THREE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Grouped,
         placeholder: "",
         empty_text: "",
+        progress_text: "Working",
         preview: false,
     },
     Stop {
@@ -29,6 +31,7 @@ const THREE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Grouped,
         placeholder: "",
         empty_text: "",
+        progress_text: "Working",
         preview: false,
     },
 ];
@@ -72,7 +75,7 @@ fn answer(state: &mut PickerState<()>, rows: Vec<PickerRow>) {
     state.apply(PickerCommand::Rows {
         generation,
         rows,
-        done: true,
+        coverage: Coverage::Complete,
     });
 }
 
@@ -109,7 +112,7 @@ fn deliver(state: &mut PickerState<()>, ids: &[&str], done: bool) -> Vec<PickerE
     state.apply(PickerCommand::Rows {
         generation,
         rows: rows(ids),
-        done,
+        coverage: Coverage::when(done),
     })
 }
 
@@ -244,7 +247,7 @@ fn stale_generation_rows_are_dropped() {
     state.apply(PickerCommand::Rows {
         generation: old,
         rows: vec![row("commands", "stale", 0, None)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(state.rows().is_empty());
     assert!(state.is_loading());
@@ -257,7 +260,7 @@ fn stale_generation_rows_are_dropped() {
     state.apply(PickerCommand::Rows {
         generation: before_switch,
         rows: vec![row("commands", "late", 0, None)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(state.rows().is_empty());
 }
@@ -353,7 +356,7 @@ fn closed_picker_ignores_rows_and_edits() {
     state.apply(PickerCommand::Rows {
         generation,
         rows: vec![row("commands", "a", 0, None)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(state.rows().is_empty());
     assert!(state
@@ -378,7 +381,7 @@ fn enter_while_rows_load_accepts_the_new_answer() {
     let effects = state.apply(PickerCommand::Rows {
         generation,
         rows: vec![row("commands", "new", 0, None)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert_eq!(activated(&effects), vec!["new"]);
     assert_eq!(effects.last(), Some(&PickerEffect::Closed));
@@ -475,7 +478,7 @@ fn pending_enter_freezes_the_moves_before_it() {
             .apply(PickerCommand::Rows {
                 generation,
                 rows: rows(&["a", "b", "c"]),
-                done: true,
+                coverage: Coverage::Complete,
             })
             .is_empty());
     }
@@ -542,7 +545,7 @@ fn new_query_and_close_cancel_a_pending_enter() {
         .apply(PickerCommand::Rows {
             generation,
             rows: rows(&["a"]),
-            done: true,
+            coverage: Coverage::Complete,
         })
         .is_empty());
     assert!(
@@ -611,7 +614,7 @@ fn identical_refresh_keeps_the_revision_and_reorder_advances_it() {
     state.apply(PickerCommand::Rows {
         generation,
         rows: cosmetic,
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert_eq!(
         state.rows_stamp(),
@@ -636,6 +639,7 @@ const FILES_STOP: &[Stop] = &[Stop {
     ranking: RankingPreset::Usage,
     placeholder: "",
     empty_text: "",
+    progress_text: "Working",
     preview: true,
 }];
 
@@ -705,7 +709,7 @@ fn preview_for_a_moved_selection_is_dropped() {
     let effects = state.apply(PickerCommand::Rows {
         generation,
         rows: vec![file("a", None, None, 2), file("b", None, None, 1)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     let a = RowKey::new("files", "a");
     let b = RowKey::new("files", "b");
@@ -752,7 +756,7 @@ fn reselecting_a_previewed_row_loads_nothing() {
     let effects = state.apply(PickerCommand::Rows {
         generation,
         rows: vec![file("a", Some(1), None, 1)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(effects.is_empty(), "{effects:?}");
 }
@@ -767,7 +771,7 @@ fn unsupported_rows_say_why_without_loading() {
             preview: Some(PreviewRef::Unsupported("Too large to preview")),
             ..file("big.png", None, None, 1)
         }],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(effects.is_empty(), "{effects:?}");
     assert_eq!(
@@ -820,7 +824,7 @@ fn stops_without_a_preview_never_load_one() {
     let effects = state.apply(PickerCommand::Rows {
         generation,
         rows: vec![row("commands", "a", 0, None)],
-        done: true,
+        coverage: Coverage::Complete,
     });
     assert!(effects.is_empty());
     assert_eq!(state.preview(), None);
@@ -877,7 +881,7 @@ fn cmd_enter_during_files_walk_keeps_the_requested_row() {
     state.apply(PickerCommand::Rows {
         generation: state.generation(),
         rows: files(),
-        done: false,
+        coverage: Coverage::Partial,
     });
     let requested = state.selected().cloned().expect("visible file");
 
@@ -904,7 +908,7 @@ fn cmd_enter_during_files_walk_cancels_when_the_requested_row_disappears() {
     state.apply(PickerCommand::Rows {
         generation: state.generation(),
         rows: vec![row("files", "a", 0, None), row("files", "b", 0, None)],
-        done: false,
+        coverage: Coverage::Partial,
     });
 
     state.apply(PickerCommand::ShowActions);
@@ -937,4 +941,52 @@ fn agents_waiting_on_you_sort_first() {
     });
     answer(&mut state, vec![recent, waiting]);
     assert_eq!(selected(&state), Some("agents:waiting"));
+}
+
+#[test]
+fn coverage_stays_with_the_presented_rows_and_resets_with_the_stop() {
+    let (mut state, _) = opened(THREE_STOPS);
+    assert!(
+        !state.is_partial() && !state.is_capped(),
+        "no answer, no claim"
+    );
+    let rows_with = |state: &mut PickerState<()>, coverage| {
+        let generation = state.generation();
+        state.apply(PickerCommand::Rows {
+            generation,
+            rows: rows(&["a"]),
+            coverage,
+        });
+    };
+    rows_with(&mut state, Coverage::Partial);
+    assert!(state.is_partial() && state.is_loading());
+    rows_with(&mut state, Coverage::Capped);
+    assert!(state.is_capped() && !state.is_partial());
+    assert!(!state.is_loading(), "a capped answer is the last one");
+
+    // The old rows stay while a new query loads, and so does their notice.
+    state.apply(PickerCommand::QueryEdited("a".into()));
+    assert!(state.is_loading() && state.is_capped());
+    rows_with(&mut state, Coverage::Complete);
+    assert!(!state.is_capped() && !state.is_partial());
+
+    rows_with(&mut state, Coverage::Capped);
+    state.apply(PickerCommand::NextStop);
+    assert!(!state.is_capped(), "another stop has its own coverage");
+    rows_with(&mut state, Coverage::Capped);
+    state.apply(PickerCommand::Close);
+    assert!(!state.is_capped());
+}
+
+#[test]
+fn pending_enter_runs_on_a_capped_answer() {
+    let (mut state, _) = opened(THREE_STOPS);
+    state.apply(PickerCommand::Accept(None, Default::default()));
+    let generation = state.generation();
+    let effects = state.apply(PickerCommand::Rows {
+        generation,
+        rows: rows(&["a"]),
+        coverage: Coverage::Capped,
+    });
+    assert_eq!(activated(&effects), ["a"]);
 }
