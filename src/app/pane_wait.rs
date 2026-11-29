@@ -342,6 +342,27 @@ impl PlexiApp {
             return;
         }
         let now = Instant::now();
+        let waits = std::mem::take(&mut self.pending_slot_waits);
+        let mut live = Vec::with_capacity(waits.len());
+        for wait in waits {
+            let Some(reason) = self.pane_end_reason(wait.pane_id) else {
+                live.push(wait);
+                continue;
+            };
+            log::info!(
+                "pane_slot_wait: pane_id={} slot={:?} ended before a match",
+                wait.pane_id,
+                wait.slot_name
+            );
+            crate::rpc::write_json_response(
+                &format!("{}.err", wait.response_file),
+                Self::pane_ended_reply(
+                    &reason,
+                    &format!("slot '{}' matched {:?}", wait.slot_name, wait.pattern.as_str()),
+                ),
+            );
+        }
+        self.pending_slot_waits = live;
         if self
             .pending_slot_waits
             .iter()
@@ -719,6 +740,71 @@ impl PlexiApp {
                     "error": "agent failed or ended its session before reporting ready",
                 }),
             );
+        }
+    }
+
+    /// Why nothing running in `pane_id` can still satisfy a wait on it, or
+    /// `None` while something can. Read on every pass, so a wait that arrives
+    /// after the end is answered like one that was parked before it.
+    pub(crate) fn pane_end_reason(&self, pane_id: u64) -> Option<String> {
+        let Some(pane) = self
+            .windows
+            .iter()
+            .find_map(|win| win.panes.get(&pane_id))
+        else {
+            return Some(format!("pane {pane_id} closed"));
+        };
+        let terminal = pane.as_terminal()?;
+        if terminal.exited {
+            let exit = terminal
+                .exit_status
+                .map_or_else(|| "exited".to_string(), |status| status.summary());
+            return Some(format!("the process in pane {pane_id} {exit}"));
+        }
+        // A supervised harness runs under a shell, so its own exit is the
+        // recorded child result until the harness is the PTY child (stint
+        // 1583). A relaunch reports a new state and ends this.
+        let stopped = pane.agent().is_some_and(|agent| {
+            matches!(
+                agent.state,
+                AgentState::Failed | AgentState::ExitedUnreported
+            )
+        });
+        let exit = self
+            .child_result_events
+            .get(&pane_id)
+            .filter(|event| stopped && event.status != "completed")?;
+        Some(format!(
+            "the agent in pane {pane_id} ended: {}",
+            exit.summary.as_deref().unwrap_or(&exit.status)
+        ))
+    }
+
+    /// The reply owed to a wait whose pane ended.
+    fn pane_ended_reply(reason: &str, waited_for: &str) -> Value {
+        serde_json::json!({
+            "ok": false,
+            "timeout": false,
+            "error_code": "pane_ended",
+            "error": format!("{reason} before {waited_for}"),
+        })
+    }
+
+    /// [`Self::pane_ended_reply`] for a result wait. A rejected last write
+    /// stays the typed reason.
+    pub(crate) fn result_ended_reply(&self, pane_id: u64, reason: &str) -> Value {
+        match self
+            .pane_results
+            .get(&pane_id)
+            .and_then(|state| state.last_invalid_error.as_deref())
+        {
+            Some(invalid) => serde_json::json!({
+                "ok": false,
+                "timeout": false,
+                "error_code": "invalid_result",
+                "error": format!("{reason} without a valid result (last write rejected: {invalid})"),
+            }),
+            None => Self::pane_ended_reply(reason, "writing a result"),
         }
     }
 
@@ -1193,11 +1279,11 @@ impl PlexiApp {
         if self
             .pending_result_waits
             .iter()
-            .any(|wait| now >= wait.expires_at || !self.pane_exists(wait.pane_id))
+            .any(|wait| now >= wait.expires_at || self.pane_end_reason(wait.pane_id).is_some())
         {
             let (done, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_result_waits)
                 .into_iter()
-                .partition(|wait| now >= wait.expires_at || !self.pane_exists(wait.pane_id));
+                .partition(|wait| now >= wait.expires_at || self.pane_end_reason(wait.pane_id).is_some());
             self.pending_result_waits = live;
             for wait in done {
                 if let Some(committed) = self
@@ -1215,50 +1301,26 @@ impl PlexiApp {
                     crate::rpc::write_response(&wait.response_file, &bytes);
                     continue;
                 }
-                let pane_alive = self.pane_exists(wait.pane_id);
-                let (timeout, error_code, error) = if pane_alive {
+                let Some(reason) = self.pane_end_reason(wait.pane_id) else {
                     log::info!("pane_result_wait: pane_id={} timed out", wait.pane_id);
-                    (
-                        true,
-                        "timeout",
-                        format!("timed out waiting for result on pane {}", wait.pane_id),
-                    )
-                } else if let Some(reason) = self
-                    .pane_results
-                    .get(&wait.pane_id)
-                    .and_then(|s| s.last_invalid_error.as_deref())
-                {
-                    log::info!(
-                        "pane_result_wait: pane_id={} closed after invalid result write: {reason}",
-                        wait.pane_id
+                    crate::rpc::write_json_response(
+                        &format!("{}.err", wait.response_file),
+                        serde_json::json!({
+                            "ok": false,
+                            "timeout": true,
+                            "error_code": "timeout",
+                            "error": format!("timed out waiting for result on pane {}", wait.pane_id),
+                        }),
                     );
-                    (
-                        false,
-                        "invalid_result",
-                        format!(
-                            "pane {} closed without a valid result (last write rejected: {reason})",
-                            wait.pane_id
-                        ),
-                    )
-                } else {
-                    log::info!(
-                        "pane_result_wait: pane_id={} closed before writing a result",
-                        wait.pane_id
-                    );
-                    (
-                        false,
-                        "no_result_yet",
-                        format!("pane {} closed before writing a result", wait.pane_id),
-                    )
+                    continue;
                 };
+                log::info!(
+                    "pane_result_wait: pane_id={} ended without a valid result",
+                    wait.pane_id
+                );
                 crate::rpc::write_json_response(
                     &format!("{}.err", wait.response_file),
-                    serde_json::json!({
-                        "ok": false,
-                        "timeout": timeout,
-                        "error_code": error_code,
-                        "error": error,
-                    }),
+                    self.result_ended_reply(wait.pane_id, &reason),
                 );
             }
         }
@@ -1397,15 +1459,7 @@ impl PlexiApp {
             self.child_parent_panes.insert(child_id, parent_id);
         }
 
-        let has_blocking_waiter = self
-            .pending_agent_waits
-            .iter()
-            .any(|w| w.pane_ids.contains(&child_id));
-        if has_blocking_waiter {
-            self.pulled_child_results.insert(child_id);
-            self.complete_agent_waits();
-            return;
-        }
+        self.complete_agent_waits();
         if self.pulled_child_results.contains(&child_id)
             || self.agent_tool_children.contains_key(&child_id)
         {
@@ -1553,19 +1607,27 @@ impl PlexiApp {
             );
             return;
         }
-        // Mark all requested child pane_ids as pulled so they are removed from any parent's
-        // pending_child_results queue and never delivered as a duplicate idle-batch turn.
-        for &cid in &pane_ids {
-            self.pulled_child_results.insert(cid);
+        // Every close is recorded in `pane_results`, so a pane this host has
+        // never had is told apart from one that closed.
+        if let Some(unknown) = pane_ids.iter().find(|&&cid| {
+            !self.pane_exists(cid)
+                && !self.child_result_events.contains_key(&cid)
+                && !self.pane_results.contains_key(&cid)
+        }) {
+            log::info!("agent_wait: pane_id={unknown} not found");
+            crate::rpc::write_json_response(
+                &response_file,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": "pane_not_found",
+                    "error": format!("pane {unknown} not found"),
+                }),
+            );
+            return;
         }
-        for win in &mut self.windows {
-            for pane in win.panes.values_mut() {
-                if let Some(term) = pane.as_terminal_mut() {
-                    term.pending_child_results
-                        .retain(|r| !pane_ids.contains(&r.child_pane_id));
-                }
-            }
-        }
+        // Results stay queued until this wait delivers them: one that times
+        // out consumed nothing. `flush_pending_child_results_if_idle` holds
+        // back every child a live wait is watching.
         let expires_at = Instant::now() + Duration::from_secs_f64(timeout_secs);
         self.pending_agent_waits.push(PendingAgentWait {
             pane_ids,
@@ -1629,7 +1691,16 @@ impl PlexiApp {
             .flat_map(|w| w.pane_ids.iter().copied())
             .collect();
         for cid in watched {
-            if !self.child_result_events.contains_key(&cid) && !self.pane_exists(cid) {
+            if self.child_result_events.contains_key(&cid) {
+                continue;
+            }
+            if let Some(reason) = self.pane_end_reason(cid) {
+                let summary = if self.pane_exists(cid) {
+                    format!("{reason} without agent done")
+                } else {
+                    "pane closed without agent done".to_string()
+                };
+                log::info!("agent_wait: pane_id={cid} ended without agent done");
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1640,7 +1711,7 @@ impl PlexiApp {
                         child_pane_id: cid,
                         child_agent: "agent".to_string(),
                         status: "exited_unreported".to_string(),
-                        summary: Some("pane closed without agent done".to_string()),
+                        summary: Some(summary),
                         result_json: "{}".to_string(),
                         finished_at_epoch_secs: now_secs,
                     },
@@ -1677,6 +1748,15 @@ impl PlexiApp {
                         "results": results,
                     }),
                 );
+                log::info!("agent_wait: panes={:?} timed out; results stay queued", wait.pane_ids);
+                let parents: std::collections::HashSet<u64> = wait
+                    .pane_ids
+                    .iter()
+                    .filter_map(|cid| self.child_parent_panes.get(cid).copied())
+                    .collect();
+                for parent in parents {
+                    let _ = self.flush_pending_child_results_if_idle(parent);
+                }
             }
         }
         let Some(next_expiry) = self.pending_agent_waits.iter().map(|w| w.expires_at).min() else {

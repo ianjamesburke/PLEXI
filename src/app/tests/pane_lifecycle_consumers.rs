@@ -471,3 +471,50 @@ fn pane_consumer_follow_filters_resource_and_timeout_cleans_up() {
     drop(wait);
     assert_eq!(subscriptions(caller), 0);
 }
+
+/// an agent whose process is gone can never become idle, so the
+/// wait ends at the exit instead of at its deadline.
+#[test]
+fn idle_wait_ends_when_the_process_exits() {
+    use crate::host::pane_lifecycle::{ExitStatus, PaneLifecycleEvent};
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let target = h.add_focused_terminal();
+    report(&mut h, target, "working", "UserPromptSubmit");
+    let connection = Connection::open(&mut h, wait_request(target, caller, "idle", 60.0));
+    let until = Instant::now() + Duration::from_secs(5);
+    while subscriptions(target) == 0 {
+        assert!(Instant::now() < until, "wait never registered");
+        h.hidden_frame();
+        while let Some(consent) = h.app.pending_event_consents.pop_front() {
+            h.app
+                .host_subscriptions
+                .resolve_consent(consent, ConsentChoice::AllowOnce);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.app.emit_pane_lifecycle(
+        target,
+        PaneLifecycleEvent::Exited { status: ExitStatus::Code(3) },
+    );
+    let reply = connection.next(&mut h);
+    assert_eq!(reply["type"], "error", "{reply}");
+    assert!(
+        reply["message"].as_str().is_some_and(|m| m.contains("exited")),
+        "{reply}"
+    );
+}
+
+/// the host deadline of `pane wait` is bounded and typed.
+#[test]
+fn idle_wait_on_a_working_agent_times_out_within_its_deadline() {
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let target = h.add_focused_terminal();
+    report(&mut h, target, "working", "UserPromptSubmit");
+    let started = Instant::now();
+    let connection = Connection::open(&mut h, wait_request(target, caller, "idle", 0.5));
+    let reply = connection.next(&mut h);
+    assert_eq!(reply["type"], "timeout", "{reply}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}

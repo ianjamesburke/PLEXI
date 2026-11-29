@@ -783,6 +783,20 @@ impl PluginTimeline {
                 })
             })
         };
+        // Nothing after its exit can make a pane idle or blocked.
+        let exited_last = record.is_some_and(|event| {
+            event
+                .payload
+                .as_ref()
+                .is_some_and(|payload| payload["kind"] == "exited")
+        });
+        if let Some(predicate @ ("idle" | "blocked")) = predicate {
+            if exited_last {
+                return Err(format!(
+                    "the process in pane {pane_id} exited before it was {predicate}"
+                ));
+            }
+        }
         Ok(record
             .filter(|event| {
                 sub.matches(PUBLISHER, event)

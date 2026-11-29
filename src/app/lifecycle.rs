@@ -2522,7 +2522,7 @@ impl PlexiApp {
                     );
                     return;
                 }
-                if *wait && pane_alive {
+                if *wait {
                     let expires_at = std::time::Instant::now()
                         + std::time::Duration::from_secs_f64(*timeout_secs);
                     log::info!("pane_result_read: pane_id={pane_id} parked for {timeout_secs}s");

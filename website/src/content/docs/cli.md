@@ -1540,7 +1540,7 @@ For an ordinary shell command in a terminal pane, use `plexi pane command <id> "
 | `layout` | Show active workspace strip membership and geometry |
 | `zoom` | Focus a pane and toggle fullscreen zoom, or enter its sub-context |
 | `swap` | Focus a pane and swap it with a directional neighbor |
-| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure |
+| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked |
 | `events` | Follow brokered pane lifecycle records as NDJSON until interrupted |
 | `new` | Open a terminal pane, the Agents pane (`agents`), or launch an agent with `--agent` |
 | `name` | Rename a pane |
@@ -1601,7 +1601,7 @@ Focus a pane and swap it with a directional neighbor
 
 ### `plexi pane wait`
 
-Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure
+Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1921,7 +1921,7 @@ Print raw bytes from a named pane slot
 
 Block until a slot's value matches a pattern, then print it.
 
-Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error. A slot whose current value already matches returns immediately.
+Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error or when the pane closes or its process ends first. A slot whose current value already matches returns immediately.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1992,7 +1992,7 @@ Read a pane's validated structured result.
 
 Spawners declare the JSON Schema at spawn (`plexi pane new --result-schema <schema>`). The agent returns its structured JSON once via `plexi agent done --result <json>`: the host validates it against the declared schema synchronously and rejects malformed or schema-violating payloads back to the agent (exit 1 with the validation error) so the agent can self-correct before any consumer sees it.
 
-Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet.
+Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet. With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane closed or its process ended without a result.
 
 | Subcommand | Description |
 |---|---|
@@ -2003,7 +2003,7 @@ Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints t
 
 Read a pane's validated structured result as JSON.
 
-Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected.
+Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected. With `--wait`, exits 1 (`pane_ended`) when the pane closed or its process ended first.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
