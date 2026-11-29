@@ -2164,7 +2164,7 @@ pub enum PaneCmd {
         /// and the created pane id go to stderr, stdout stays empty, and the
         /// exit code is 2 so the caller can close the pane.
         ///
-        /// Requires a running Plexi host (PLEXI_SOCKET).
+        /// Requires a running Plexi host.
         #[arg(long, value_name = "TIER_ALIAS")]
         agent: Option<String>,
         /// How long to wait for the agent to report ready, in seconds.

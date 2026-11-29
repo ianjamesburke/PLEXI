@@ -1633,7 +1633,7 @@ For plugins use `plexi view open`. For MCP servers use `plexi view open --mcp`.
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
 | `<cmd>` | string | no | Shell command to run, or `agents` to open the built-in Agents pane |
-| `--agent` | string | no | Launch an agent in the new pane and block until it reports ready-to-brief.  The value is a shell command — normally a size-tier alias such as `c-large` or `codex-small` — run in the new pane verbatim. The pane id is printed only once the agent has booted, so a successful id on stdout means the pane is ready to receive a brief via `plexi pane send <id> "<brief>" --submit`. On boot timeout the reason and the created pane id go to stderr, stdout stays empty, and the exit code is 2 so the caller can close the pane.  Requires a running Plexi host (PLEXI_SOCKET). |
+| `--agent` | string | no | Launch an agent in the new pane and block until it reports ready-to-brief.  The value is a shell command — normally a size-tier alias such as `c-large` or `codex-small` — run in the new pane verbatim. The pane id is printed only once the agent has booted, so a successful id on stdout means the pane is ready to receive a brief via `plexi pane send <id> "<brief>" --submit`. On boot timeout the reason and the created pane id go to stderr, stdout stays empty, and the exit code is 2 so the caller can close the pane.  Requires a running Plexi host. |
 | `--boot-timeout` | string | no | How long to wait for the agent to report ready, in seconds. Defaults to 60 when omitted (the host owns the default) |
 | `--name` / `-n` | string | no | Name the pane |
 | `--down` / `-d` | flag | no | Split below instead of right |
