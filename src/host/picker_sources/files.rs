@@ -7,10 +7,11 @@
 use super::preview::classify;
 use super::usage::UsageBook;
 use plexi_host_model::picker::{
-    usage_rank_key, FileMatchRank, PreviewRef, RowKey, UsageEntry, FILES_SOURCE, MAX_SOURCE_ROWS,
+    usage_rank_key, Coverage, FileMatchRank, PreviewRef, RowKey, UsageEntry, FILES_SOURCE,
+    MAX_SOURCE_ROWS,
 };
 use crate::search::{normalize_rel_path, score_candidate, CandidateInput, MatchScore, WalkConfig};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,35 +32,73 @@ pub(crate) struct IndexEntry {
     pub modified: Option<SystemTime>,
 }
 
+/// What a walk of one context root found.
+#[derive(Debug, Default)]
+pub(crate) struct FileWalk {
+    pub entries: Vec<IndexEntry>,
+    /// The walk left something out at its depth, directory or file budget.
+    pub capped: bool,
+}
+
 /// Walks one context root. Production uses [`walk_root`]; tests substitute
 /// a walk they can hold open.
-pub(crate) type WalkFn = Arc<dyn Fn(&Path) -> Result<Vec<IndexEntry>, String> + Send + Sync>;
+pub(crate) type WalkFn = Arc<dyn Fn(&Path) -> Result<FileWalk, String> + Send + Sync>;
+
+/// The most context roots whose index is kept. The least recently used one
+/// is dropped first; its next query walks it again.
+const MAX_CACHED_ROOTS: usize = 8;
 
 /// Index regular files under the canonical root, applying Git's ignore rules
 /// and the shared search prune list and budgets.
-pub(crate) fn walk_root(root: &Path) -> Result<Vec<IndexEntry>, String> {
+pub(crate) fn walk_root(root: &Path) -> Result<FileWalk, String> {
     let root = root
         .canonicalize()
         .map_err(|err| format!("resolve context root {}: {err}", root.display()))?;
     Ok(walk_files(&WalkConfig::new(&root)))
 }
 
-fn walk_files(config: &WalkConfig<'_>) -> Vec<IndexEntry> {
+/// The first `bound` names in order of all the names offered to it.
+struct FirstNames {
+    bound: usize,
+    names: BinaryHeap<String>,
+    dropped: bool,
+}
+
+impl FirstNames {
+    fn new(bound: usize) -> Self {
+        Self {
+            bound,
+            names: BinaryHeap::new(),
+            dropped: false,
+        }
+    }
+
+    fn offer(&mut self, name: String) {
+        if self.names.len() < self.bound {
+            self.names.push(name);
+            return;
+        }
+        self.dropped = true;
+        if let Some(mut last) = self.names.peek_mut() {
+            if name < *last {
+                *last = name;
+            }
+        }
+    }
+}
+
+fn walk_files(config: &WalkConfig<'_>) -> FileWalk {
     let root = config.root;
     let mut matcher = ignore::WalkBuilder::new(root)
         .build_matchers()
         .pop()
         .expect("one ignore matcher for the context root");
     let mut queue = VecDeque::from([(PathBuf::new(), 0)]);
-    let mut entries = Vec::new();
+    let mut walk = FileWalk::default();
     let mut dirs_visited = 0;
-    let mut budget_hit = false;
-    'walk: while let Some((dir, depth)) = queue.pop_front() {
-        if depth >= config.max_depth {
-            continue;
-        }
-        if dirs_visited >= config.max_dirs || entries.len() >= config.max_files {
-            budget_hit = true;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= config.max_depth || dirs_visited >= config.max_dirs {
+            walk.capped = true;
             break;
         }
         dirs_visited += 1;
@@ -70,18 +109,16 @@ fn walk_files(config: &WalkConfig<'_>) -> Vec<IndexEntry> {
         }) else {
             continue;
         };
-        let mut children: Vec<_> = children
-            .filter_map(|child| {
-                child
-                    .inspect_err(|err| {
-                        log::warn!("palette files: read entry in {}: {err}", path.display());
-                    })
-                    .ok()
-            })
-            .collect();
-        children.sort_by_cached_key(fs::DirEntry::file_name);
-
+        // Only what the remaining budgets can still index is held, however
+        // many entries the directory has.
+        let mut files = FirstNames::new(config.max_files - walk.entries.len());
+        let mut dirs = FirstNames::new(config.max_dirs - dirs_visited - queue.len());
         for child in children {
+            let Ok(child) = child.inspect_err(|err| {
+                log::warn!("palette files: read entry in {}: {err}", path.display());
+            }) else {
+                continue;
+            };
             let Ok(name) = child.file_name().into_string() else {
                 continue;
             };
@@ -98,15 +135,14 @@ fn walk_files(config: &WalkConfig<'_>) -> Vec<IndexEntry> {
             };
             let is_dir = kind.is_dir();
             if is_dir {
-                if depth + 1 >= config.max_depth || config.is_pruned_dir(&name) {
+                if config.is_pruned_dir(&name) {
                     continue;
                 }
             } else if !kind.is_file() {
                 continue;
             }
 
-            let relative_path = dir.join(&name);
-            let (matched, err) = matcher.matched_with_errors(&relative_path, is_dir);
+            let (matched, err) = matcher.matched_with_errors(dir.join(&name), is_dir);
             if let Some(err) = err {
                 log::warn!(
                     "palette files: ignore rules for {}: {err}",
@@ -116,44 +152,54 @@ fn walk_files(config: &WalkConfig<'_>) -> Vec<IndexEntry> {
             if matched.is_ignore() {
                 continue;
             }
-            if is_dir {
-                // Queue only directories that passed ignore checks. Their
-                // contents are opened once, when they reach the queue front.
-                queue.push_back((relative_path, depth + 1));
-                continue;
+            if !is_dir {
+                files.offer(name);
+            } else if depth + 1 >= config.max_depth {
+                walk.capped = true;
+            } else {
+                dirs.offer(name);
             }
+        }
 
-            let metadata = child
-                .metadata()
+        for name in files.names.into_sorted_vec() {
+            let relative_path = dir.join(&name);
+            let path = root.join(&relative_path);
+            let metadata = fs::symlink_metadata(&path)
                 .inspect_err(|err| {
-                    log::warn!(
-                        "palette files: metadata for {}: {err}",
-                        child.path().display()
-                    );
+                    log::warn!("palette files: metadata for {}: {err}", path.display());
                 })
                 .ok();
-            entries.push(IndexEntry {
+            walk.entries.push(IndexEntry {
                 rel_path: normalize_rel_path(&relative_path),
                 file_name: name,
                 depth: depth + 1,
-                path: child.path(),
+                path,
                 size: metadata.as_ref().map(fs::Metadata::len),
                 modified: metadata.and_then(|meta| meta.modified().ok()),
             });
-            if entries.len() == config.max_files {
-                budget_hit = true;
-                break 'walk;
-            }
+        }
+        // Queue only directories that passed ignore checks. Their contents
+        // are opened once, when they reach the queue front.
+        queue.extend(
+            dirs.names
+                .into_sorted_vec()
+                .into_iter()
+                .map(|name| (dir.join(name), depth + 1)),
+        );
+        walk.capped |= dirs.dropped;
+        if files.dropped {
+            walk.capped = true;
+            break;
         }
     }
-    if budget_hit {
+    if walk.capped {
         log::info!(
-            "palette files: walk of {} stopped at its budget ({} files)",
+            "palette files: walk of {} stopped at its budget ({} files, {dirs_visited} directories)",
             root.display(),
-            entries.len()
+            walk.entries.len()
         );
     }
-    entries
+    walk
 }
 
 /// How `score` ranks `entry`'s filename, or `None` when the name did not match.
@@ -199,13 +245,13 @@ pub(crate) struct FileHit {
     pub preview: PreviewRef,
 }
 
-/// One answer to a query. `done` is false while a walk of its root runs:
-/// the hits came from the cache (or there is no cache yet).
+/// One answer to a query. Coverage is `Partial` while a walk of its root
+/// runs: the hits came from the cache (or there is no cache yet).
 #[derive(Debug)]
 pub(crate) struct FilesAnswer {
     pub generation: u64,
     pub hits: Vec<FileHit>,
-    pub done: bool,
+    pub coverage: Coverage,
     /// The thread that walked the index these hits came from.
     #[cfg(test)]
     pub walked_on: Option<thread::ThreadId>,
@@ -231,16 +277,51 @@ enum Message {
     Query(Query),
     Walked {
         root: PathBuf,
-        result: Result<Vec<IndexEntry>, String>,
+        result: Result<FileWalk, String>,
         #[cfg(test)]
         thread: thread::ThreadId,
     },
 }
 
 struct Index {
-    entries: Vec<IndexEntry>,
+    walk: FileWalk,
     #[cfg(test)]
     walked_on: thread::ThreadId,
+}
+
+/// The indexes of the [`MAX_CACHED_ROOTS`] most recently used roots, oldest
+/// use first.
+#[derive(Default)]
+struct RootCache(VecDeque<(PathBuf, Index)>);
+
+impl RootCache {
+    fn get(&self, root: &Path) -> Option<&Index> {
+        self.0
+            .iter()
+            .find(|(cached, _)| cached == root)
+            .map(|(_, index)| index)
+    }
+
+    /// Mark `root` as just used. `false` when it is not cached.
+    fn touch(&mut self, root: &Path) -> bool {
+        let Some(at) = self.0.iter().position(|(cached, _)| cached == root) else {
+            return false;
+        };
+        let used = self.0.remove(at);
+        self.0.extend(used);
+        true
+    }
+
+    fn insert(&mut self, root: PathBuf, index: Index) {
+        self.0.retain(|(cached, _)| *cached != root);
+        self.0.push_back((root, index));
+        if self.0.len() > MAX_CACHED_ROOTS {
+            self.0.pop_front();
+            log::info!(
+                "palette files: dropped the least recently used root index (keeps {MAX_CACHED_ROOTS})"
+            );
+        }
+    }
 }
 
 /// The index worker. Owned by the host; dropping it stops the worker. A
@@ -266,7 +347,7 @@ impl FileIndex {
                     wake,
                     walk_tx,
                     answers: answer_tx,
-                    cache: HashMap::new(),
+                    cache: RootCache::default(),
                     walking: HashSet::new(),
                     latest: None,
                 }
@@ -315,7 +396,7 @@ struct Worker {
     wake: Arc<dyn crate::app::ui_mailbox::UiWake>,
     walk_tx: Sender<Message>,
     answers: Sender<FilesAnswer>,
-    cache: HashMap<PathBuf, Index>,
+    cache: RootCache,
     walking: HashSet<PathBuf>,
     latest: Option<Query>,
 }
@@ -327,7 +408,7 @@ impl Worker {
                 Message::Stop => return,
                 Message::Refresh(root) => self.start_walk(root),
                 Message::Query(query) => {
-                    if !self.cache.contains_key(&query.root) {
+                    if !self.cache.touch(&query.root) {
                         self.start_walk(query.root.clone());
                     }
                     self.answer(&query);
@@ -341,12 +422,12 @@ impl Worker {
                 } => {
                     self.walking.remove(&root);
                     match result {
-                        Ok(entries) => {
-                            log::info!("palette files: indexed {} file(s)", entries.len());
+                        Ok(walk) => {
+                            log::info!("palette files: indexed {} file(s)", walk.entries.len());
                             self.cache.insert(
                                 root.clone(),
                                 Index {
-                                    entries,
+                                    walk,
                                     #[cfg(test)]
                                     walked_on: thread,
                                 },
@@ -371,19 +452,21 @@ impl Worker {
         }
         let walk = Arc::clone(&self.walk);
         let done = self.walk_tx.clone();
+        let walked = root.clone();
         let spawned = thread::Builder::new()
             .name("plexi-palette-walk".to_owned())
             .spawn(move || {
-                let result = walk(&root);
+                let result = walk(&walked);
                 // The worker is gone only when the host shut the index down.
                 let _closed = done.send(Message::Walked {
-                    root,
+                    root: walked,
                     result,
                     #[cfg(test)]
                     thread: thread::current().id(),
                 });
             });
         if let Err(err) = spawned {
+            self.walking.remove(&root);
             log::warn!("palette files: spawn walk: {err}");
         }
     }
@@ -391,11 +474,17 @@ impl Worker {
     fn answer(&self, query: &Query) {
         let walking = self.walking.contains(&query.root);
         let index = self.cache.get(&query.root);
-        let hits = index.map_or_else(Vec::new, |index| rank(&index.entries, query));
+        let hits = index.map_or_else(Vec::new, |index| rank(&index.walk.entries, query));
         let answer = FilesAnswer {
             generation: query.generation,
             hits,
-            done: !walking,
+            coverage: if walking {
+                Coverage::Partial
+            } else if index.is_some_and(|index| index.walk.capped) {
+                Coverage::Capped
+            } else {
+                Coverage::Complete
+            },
             #[cfg(test)]
             walked_on: index.map(|index| index.walked_on),
         };
@@ -515,7 +604,7 @@ mod tests {
     #[test]
     fn files_rank_shallow_short_names_first() {
         let dir = readme_workspace();
-        let entries = walk_root(dir.path()).expect("walk");
+        let entries = walk_root(dir.path()).expect("walk").entries;
         for text in ["read", "readme"] {
             let hits = rank(
                 &entries,
@@ -537,7 +626,7 @@ mod tests {
     #[test]
     fn files_honour_gitignore_and_git_exclude() {
         let dir = readme_workspace();
-        let entries = walk_root(dir.path()).expect("walk");
+        let entries = walk_root(dir.path()).expect("walk").entries;
         let mut names: Vec<_> = entries
             .iter()
             .map(|entry| entry.rel_path.as_str())
@@ -565,12 +654,14 @@ mod tests {
         }
         std::fs::write(root.join("z/README.md"), "shallow").expect("shallow file");
 
-        let entries = walk_files(&WalkConfig::new(&root).with_max_files(2));
+        let walk = walk_files(&WalkConfig::new(&root).with_max_files(2));
+        let entries = walk.entries;
         let names: Vec<_> = entries
             .iter()
             .map(|entry| entry.rel_path.as_str())
             .collect();
         assert_eq!(names, ["z/README.md", "a/deep/0.txt"]);
+        assert!(walk.capped, "seven deep files were left out");
     }
 
     #[test]
@@ -586,9 +677,12 @@ mod tests {
             UsageBook::default(),
         );
         let first = answers.next();
-        assert!(!first.done && first.hits.is_empty(), "no cache: walking");
+        assert!(
+            first.coverage == Coverage::Partial && first.hits.is_empty(),
+            "no cache: walking"
+        );
         let walked = answers.next();
-        assert!(walked.done);
+        assert_eq!(walked.coverage, Coverage::Complete);
         assert_eq!(names(&walked), ["a.txt"]);
         let walked_on = walked.walked_on.expect("walk thread recorded");
         assert_ne!(walked_on, thread::current().id());
@@ -611,7 +705,7 @@ mod tests {
         )
         .expect("file link");
 
-        let entries = walk_root(&root).expect("walk");
+        let entries = walk_root(&root).expect("walk").entries;
         let canonical = root.canonicalize().expect("canonical root");
         assert_eq!(
             entries
@@ -646,14 +740,17 @@ mod tests {
                     // The second walk is slow: held until the test releases it.
                     let _released = release_rx.lock().expect("gate").recv();
                 }
-                Ok(vec![IndexEntry {
-                    path: root.join(format!("walk{n}.txt")),
-                    rel_path: format!("walk{n}.txt"),
-                    file_name: format!("walk{n}.txt"),
-                    depth: 1,
-                    size: Some(1),
-                    modified: None,
-                }])
+                Ok(FileWalk {
+                    entries: vec![IndexEntry {
+                        path: root.join(format!("walk{n}.txt")),
+                        rel_path: format!("walk{n}.txt"),
+                        file_name: format!("walk{n}.txt"),
+                        depth: 1,
+                        size: Some(1),
+                        modified: None,
+                    }],
+                    capped: false,
+                })
             })
         };
         let root = PathBuf::from("/ctx");
@@ -668,13 +765,165 @@ mod tests {
         index.query(root.clone(), String::new(), 2, UsageBook::default());
         let cached = answers.next();
         assert_eq!(cached.generation, 2);
-        assert!(!cached.done, "the walk is still running");
+        assert_eq!(
+            cached.coverage,
+            Coverage::Partial,
+            "the walk is still running"
+        );
         assert_eq!(names(&cached), ["walk1.txt"], "cached rows answer at once");
 
         release_tx.send(()).expect("release the walk");
         let fresh = answers.next();
-        assert!(fresh.done);
+        assert_eq!(fresh.coverage, Coverage::Complete);
         assert_eq!(names(&fresh), ["walk2.txt"]);
+    }
+
+    fn touch_files(dir: &Path, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            std::fs::write(dir.join(name), "x").expect("fixture file");
+        }
+    }
+
+    #[test]
+    fn capped_walk_reports_each_budget_and_an_exact_fit_does_not() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path().canonicalize().expect("canonical root");
+        std::fs::create_dir_all(root.join("a/b")).expect("directories");
+        touch_files(&root, ["1.txt".into(), "2.txt".into()]);
+        touch_files(&root.join("a/b"), ["3.txt".into()]);
+        let config = WalkConfig::new(&root);
+        // Three files in three directories, three levels deep.
+        let capped = |config: &WalkConfig<'_>| walk_files(config).capped;
+        assert!(!capped(&config));
+        assert!(!capped(&config.clone().with_max_files(3)));
+        assert!(capped(&config.clone().with_max_files(2)));
+        assert!(!capped(&config.clone().with_max_dirs(3)));
+        assert!(capped(&config.clone().with_max_dirs(2)));
+        assert!(!capped(&config.clone().with_max_depth(3)));
+        assert!(capped(&config.clone().with_max_depth(2)));
+
+        // What Git ignores was never going to be listed.
+        std::fs::create_dir(root.join(".git")).expect("git directory");
+        std::fs::write(root.join(".gitignore"), "/a/\n").expect("gitignore");
+        assert!(!capped(&config.with_max_files(2).with_max_dirs(1)));
+    }
+
+    #[test]
+    fn capped_walk_answers_capped_once_it_is_done() {
+        let walk: WalkFn = Arc::new(|root: &Path| {
+            Ok(FileWalk {
+                entries: vec![entry(&root.join("a.txt").to_string_lossy(), 1)],
+                capped: true,
+            })
+        });
+        let index = FileIndex::spawn(walk, Arc::new(NoWake)).expect("spawn");
+        let mut answers = Answers(&index, Default::default());
+        index.query(
+            PathBuf::from("/ctx"),
+            String::new(),
+            1,
+            UsageBook::default(),
+        );
+        assert_eq!(answers.next().coverage, Coverage::Partial);
+        assert_eq!(answers.next().coverage, Coverage::Capped);
+    }
+
+    #[test]
+    fn large_directory_never_buffers_past_its_bound() {
+        let mut first = FirstNames::new(3);
+        let mut most = 0;
+        for n in (0..10_000).rev() {
+            first.offer(format!("{n:05}"));
+            most = most.max(first.names.len());
+        }
+        assert_eq!(most, 3, "never holds more than its bound");
+        assert!(first.names.capacity() < 16, "{}", first.names.capacity());
+        assert!(first.dropped);
+        assert_eq!(first.names.into_sorted_vec(), ["00000", "00001", "00002"]);
+
+        let mut none = FirstNames::new(0);
+        none.offer("a".into());
+        assert!(none.dropped && none.names.is_empty());
+    }
+
+    #[test]
+    fn large_directory_walk_keeps_the_first_names_and_skips_ignored_ones() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path().canonicalize().expect("canonical root");
+        std::fs::create_dir(root.join(".git")).expect("git directory");
+        std::fs::write(root.join(".gitignore"), "*.log\n").expect("gitignore");
+        touch_files(&root, (0..2_000).map(|n| format!("{n:04}.log")));
+        touch_files(&root, (0..500).map(|n| format!("{n:04}.txt")));
+        let walk = walk_files(&WalkConfig::new(&root).with_max_files(3));
+        let names: Vec<_> = walk.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(names, ["0000.txt", "0001.txt", "0002.txt"]);
+        assert!(walk.capped);
+
+        // A directory of directories is bounded by the directories left.
+        for n in 0..50 {
+            std::fs::create_dir(root.join(format!("d{n:02}"))).expect("directory");
+            touch_files(&root.join(format!("d{n:02}")), ["inner.md".into()]);
+        }
+        std::fs::write(root.join(".gitignore"), "*.log\n*.txt\n").expect("gitignore");
+        let walk = walk_files(&WalkConfig::new(&root).with_max_dirs(3));
+        let names: Vec<_> = walk.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(names, ["d00/inner.md", "d01/inner.md"]);
+        assert!(walk.capped);
+    }
+
+    #[test]
+    fn root_cache_holds_a_bounded_number_and_evicts_the_least_recently_used() {
+        let index = || Index {
+            walk: FileWalk::default(),
+            walked_on: thread::current().id(),
+        };
+        let root = |n: usize| PathBuf::from(format!("/ctx{n}"));
+        let mut cache = RootCache::default();
+        for n in 0..MAX_CACHED_ROOTS {
+            cache.insert(root(n), index());
+        }
+        // Walked again: replaced, not added.
+        cache.insert(root(MAX_CACHED_ROOTS - 1), index());
+        assert_eq!(cache.0.len(), MAX_CACHED_ROOTS);
+        assert!(cache.touch(&root(0)), "the oldest root is used again");
+
+        cache.insert(root(MAX_CACHED_ROOTS), index());
+        assert_eq!(cache.0.len(), MAX_CACHED_ROOTS);
+        assert!(cache.get(&root(1)).is_none(), "now the least recently used");
+        assert!(cache.get(&root(0)).is_some());
+        assert!(cache.get(&root(MAX_CACHED_ROOTS)).is_some());
+        assert!(!cache.touch(&root(1)));
+    }
+
+    #[test]
+    fn evicted_root_is_walked_again() {
+        let walks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let walk: WalkFn = {
+            let walks = Arc::clone(&walks);
+            Arc::new(move |root: &Path| {
+                walks.lock().expect("walks").push(root.to_path_buf());
+                Ok(FileWalk::default())
+            })
+        };
+        let index = FileIndex::spawn(walk, Arc::new(NoWake)).expect("spawn");
+        let mut answers = Answers(&index, Default::default());
+        let root = |n: usize| PathBuf::from(format!("/ctx{n}"));
+        // Settle each root's walk before the next one is asked.
+        for n in 0..=MAX_CACHED_ROOTS {
+            index.query(root(n), String::new(), n as u64, UsageBook::default());
+            assert_eq!(answers.next().coverage, Coverage::Partial);
+            assert_eq!(answers.next().coverage, Coverage::Complete);
+        }
+        // Still cached: answered without a walk.
+        index.query(root(1), String::new(), 100, UsageBook::default());
+        assert_eq!(answers.next().coverage, Coverage::Complete);
+        // Evicted: walked again.
+        index.query(root(0), String::new(), 101, UsageBook::default());
+        assert_eq!(answers.next().coverage, Coverage::Partial);
+        assert_eq!(answers.next().coverage, Coverage::Complete);
+        let walks = walks.lock().expect("walks");
+        assert_eq!(walks.iter().filter(|walked| **walked == root(0)).count(), 2);
+        assert_eq!(walks.iter().filter(|walked| **walked == root(1)).count(), 1);
     }
 
     fn entry(name: &str, modified: u64) -> IndexEntry {

@@ -222,7 +222,7 @@ pub(crate) struct PaletteAnswer {
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
     queued_binding_edit: Option<PaletteCommand>,
-    files: Option<FileIndex>,
+    pub(crate) files: Option<FileIndex>,
     /// The context root this session's Files stop lists, fixed at its first
     /// Files query.
     root: Option<std::path::PathBuf>,
@@ -1517,7 +1517,7 @@ impl PlexiApp {
             self.apply_palette_command(PickerCommand::Rows {
                 generation,
                 rows,
-                done: answer.done,
+                coverage: answer.coverage,
             });
         }
     }
@@ -1593,7 +1593,7 @@ impl PlexiApp {
         self.apply_palette_command(PickerCommand::Rows {
             generation,
             rows,
-            done,
+            coverage: plexi_host_model::picker::Coverage::when(done),
         });
     }
 
@@ -1643,7 +1643,7 @@ impl PlexiApp {
         self.apply_palette_command(PickerCommand::Rows {
             generation,
             rows,
-            done,
+            coverage: plexi_host_model::picker::Coverage::when(done),
         });
     }
 
@@ -4814,7 +4814,7 @@ default = true
         state.apply(PickerCommand::Rows {
             generation,
             rows,
-            done: true,
+            coverage: plexi_host_model::picker::Coverage::Complete,
         });
     }
 

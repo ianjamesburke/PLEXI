@@ -321,8 +321,11 @@ pub fn config_check_report(
 
     for (cfg_path, cmds_path, scope_label) in &targets {
         total_files += 2;
-        diags.extend(crate::config::validate_from_path(cfg_path));
         if *scope_label == "workspace" {
+            diags.extend(crate::config::validate_workspace_from_path(
+                &crate::config::config_path(),
+                cfg_path,
+            ));
             if let Ok(data) = std::fs::read_to_string(cfg_path) {
                 if let Ok(table) = toml::from_str::<toml::Table>(&data) {
                     for key in [
@@ -340,6 +343,8 @@ pub fn config_check_report(
                     }
                 }
             }
+        } else {
+            diags.extend(crate::config::validate_from_path(cfg_path));
         }
         diags.extend(crate::config::validate_commands_from_path(cmds_path));
 
@@ -365,6 +370,12 @@ pub fn config_check_report(
         file_lines.push(format!(
             "✓ {} ({scope_label}): {cmds_status} ({cmd_count} commands)",
             cmds_path.display()
+        ));
+    }
+
+    if let [(workspace, _, "workspace"), (global, _, "global")] = targets.as_slice() {
+        diags.extend(crate::config::validate_merged_key_bindings(
+            global, workspace,
         ));
     }
 
@@ -1194,5 +1205,79 @@ mod tests {
             )),
             "misplaced [keys] in global commands.toml must point to {expected_global_cfg}:\n{global_report}"
         );
+    }
+
+    fn check_global_and_workspace(global: &str, workspace_text: &str) -> (String, i32) {
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let workspace = tempfile::tempdir().unwrap();
+        let ws_cfg = crate::config::workspace_config_path(workspace.path());
+        std::fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        std::fs::write(crate::config::config_path(), global).unwrap();
+        std::fs::write(&ws_cfg, workspace_text).unwrap();
+        for scope in [ConfigScope::Global, ConfigScope::Workspace] {
+            let (report, code) = config_check_report(scope, Some(workspace.path())).unwrap();
+            assert_eq!(code, 0, "each file must be valid alone:\n{report}");
+        }
+        config_check_report(ConfigScope::Effective, Some(workspace.path())).unwrap()
+    }
+
+    #[test]
+    fn config_check_rejects_shortcut_collisions_across_global_and_workspace() {
+        for (global, workspace, expected) in [
+            (
+                "[keybindings]\nquit = \"cmd+y\"\n",
+                "[keybindings]\nopen_changelog = \"cmd+y\"\n",
+                "'open_changelog' and 'quit' share the same key combo",
+            ),
+            (
+                "[keys]\n\"cmd+y\" = \"run:gs\"\n",
+                "[keybindings]\nopen_changelog = \"cmd+y\"\n",
+                "[keys] `cmd+y` (\"run:gs\") conflicts with reserved shortcut `open_changelog`",
+            ),
+        ] {
+            let (report, code) = check_global_and_workspace(global, workspace);
+            assert_eq!(code, 1, "{report}");
+            assert_eq!(report.matches(expected).count(), 1, "{report}");
+        }
+    }
+
+    #[test]
+    fn config_check_passes_when_the_workspace_overrides_without_colliding() {
+        let (report, code) = check_global_and_workspace(
+            "[keybindings]\nquit = \"cmd+y\"\n[keys]\n\"cmd+shift+y\" = \"run:gs\"\n",
+            "[keybindings]\nquit = \"cmd+alt+y\"\nopen_changelog = \"cmd+y\"\n[keys]\n\"cmd+shift+y\" = \"run:build\"\n",
+        );
+        assert_eq!(code, 0, "{report}");
+        assert!(report.contains("OK: 4 files checked"), "{report}");
+    }
+
+    #[test]
+    fn config_check_accepts_a_workspace_chord_the_global_config_freed() {
+        let (report, code) = check_global_and_workspace(
+            "[keybindings]\nquit = \"cmd+alt+y\"\n",
+            "[keybindings]\nopen_changelog = \"cmd+q\"\n",
+        );
+        assert_eq!(code, 0, "{report}");
+    }
+
+    #[test]
+    fn config_check_reports_a_workspace_collision_the_global_config_leaves_in_place_once() {
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let workspace = tempfile::tempdir().unwrap();
+        let ws_cfg = crate::config::workspace_config_path(workspace.path());
+        std::fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        std::fs::write(crate::config::config_path(), "font_size = 14.0\n").unwrap();
+        std::fs::write(&ws_cfg, "[keybindings]\nopen_changelog = \"cmd+q\"\n").unwrap();
+        for scope in [ConfigScope::Workspace, ConfigScope::Effective] {
+            let (report, code) = config_check_report(scope, Some(workspace.path())).unwrap();
+            assert_eq!(code, 1, "{report}");
+            let expected = format!(
+                "{}: 'open_changelog' and 'quit' share the same key combo",
+                ws_cfg.display()
+            );
+            assert_eq!(report.matches(&expected).count(), 1, "{report}");
+        }
     }
 }

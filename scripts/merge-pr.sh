@@ -295,6 +295,19 @@ join_by() {
     printf '%s\n' "$*"
 }
 
+# Advisory only (stint 1698): prints roadmap drift after a landing and never
+# changes the exit status, even when the check crashes or `just` is missing.
+report_roadmap_drift() {
+    local OUT RC=0
+    echo "==> Roadmap check (advisory, does not block)"
+    OUT=$(just check-roadmap 2>&1) || RC=$?
+    printf '%s\n' "$OUT" | grep -E 'DRIFT|^check-roadmap' || true
+    if [ "$RC" -ne 0 ]; then
+        echo "==> check-roadmap exited $RC; the merge is unaffected. Fix the roadmap in website/src/lib/roadmap.json or rerun: just check-roadmap" >&2
+    fi
+    return 0
+}
+
 # describe_closures <issue-or-empty> [stint-id ...]
 # "issue #N", "stint task(s) A, B", or both joined with " and ".
 describe_closures() {
@@ -763,6 +776,8 @@ case "$CMD" in
                 do_close_stints "$PR" "${STINT_ARGS[@]+"${STINT_ARGS[@]}"}" "${PARTIAL_ARGS[@]+"${PARTIAL_ARGS[@]}"}"
             fi
         fi
+
+        report_roadmap_drift || true
 
         VERSION=$(grep '^version' Cargo.toml | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
         echo ""
