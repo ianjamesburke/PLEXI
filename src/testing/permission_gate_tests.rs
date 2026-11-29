@@ -798,22 +798,28 @@ fn mcp_call(
 
 #[test]
 fn plugin_call_waits_for_human_then_dispatches_exactly_once() {
-    assert_waiting_plugin_call(ApprovalChoice::Once);
+    assert_waiting_plugin_call(Some(ApprovalChoice::Once));
 }
 
 #[test]
 fn view_call_wait_ends_on_human_denial_without_execution() {
-    assert_waiting_plugin_call(ApprovalChoice::Deny);
+    assert_waiting_plugin_call(Some(ApprovalChoice::Deny));
 }
 
-fn assert_waiting_plugin_call(choice: ApprovalChoice) {
+#[test]
+fn plugin_call_waiting_approval_refuses_a_scope_changed_after_admission() {
+    assert_waiting_plugin_call(None);
+}
+
+fn assert_waiting_plugin_call(choice: Option<ApprovalChoice>) {
     let mut h = HostHarness::new();
     let caller = h.add_focused_terminal();
     let target = h.add_test_pane();
+    let authority = h.app.pane_authority(caller).unwrap();
     let workspace = h.workspace_root();
     let context_id = h.app.windows[h.app.active_window].context_id;
     let mon = monitor();
-    let credential = mon.issue_pane_credential(&h.app.pane_authority(caller).unwrap());
+    let credential = mon.issue_pane_credential(&authority);
     let (tx, rx) = std::sync::mpsc::channel();
     tool_dispatch::register(
         target,
@@ -844,6 +850,21 @@ fn assert_waiting_plugin_call(choice: ApprovalChoice) {
         "wait_approved":true, "response_file":reply,
     }))
     .unwrap();
+    let Some(choice) = choice else {
+        let origin = h.app.socket_origin_for_pids(&[h.shell_pid(caller)]);
+        let moved_root = tempfile::tempdir().unwrap();
+        authority.publish_scope(moved_root.path().to_path_buf());
+        h.app.handle_pane_ipc_request(origin, request);
+        pump_until(&mut h, |_| reply.is_file());
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains("caller_revoked"), "{body}");
+        assert!(rx.try_recv().is_err());
+        assert!(mon.host_records().pending().is_empty());
+        tool_dispatch::unregister(target);
+        return;
+    };
     h.inject_from_pane(caller, request);
     pump_until(&mut h, |_| !mon.host_records().pending().is_empty());
     std::thread::sleep(Duration::from_millis(50));

@@ -659,6 +659,28 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    #[test]
+    fn caller_use_refuses_a_scope_changed_after_admission() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let origin = h.app.socket_origin_for_pids(&[h.shell_pid(pane)]);
+        let authority = h.app.pane_authority(pane).unwrap();
+        let new_root = tempfile::tempdir().unwrap();
+        authority.publish_scope(new_root.path().to_path_buf());
+
+        let error = h
+            .app
+            .admit_caller_use(
+                &origin,
+                "probe.use",
+                &json!({}),
+                new_root.path(),
+                authority.scope().context_id,
+            )
+            .unwrap_err();
+        assert!(error.contains("scope changed"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn agent_tool_message_cli_process() {

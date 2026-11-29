@@ -7483,6 +7483,15 @@ mod subscription_tests {
 
     #[test]
     fn socket_subscribe_refuses_a_scope_changed_after_admission() {
+        assert_socket_subscribe_after_root_publish(true);
+    }
+
+    #[test]
+    fn socket_subscribe_accepts_an_unchanged_scope_after_admission() {
+        assert_socket_subscribe_after_root_publish(false);
+    }
+
+    fn assert_socket_subscribe_after_root_publish(change_root: bool) {
         use crate::app::socket_caller::PaneIpcMessage;
         use crate::app::socket_policy::StreamFrame;
         use crate::broker::caller::PeerWitness;
@@ -7539,14 +7548,23 @@ mod subscription_tests {
             rx.try_recv().expect("subscription answered inline")
         };
 
-        let stale = admit(&mut h.app);
-        let new_root = tempfile::tempdir().unwrap();
-        authority.publish_scope(new_root.path().to_path_buf());
-        match subscribe(&mut h.app, stale) {
-            HostSubscribeReply::Err { message } => {
+        let caller = admit(&mut h.app);
+        let other_root = tempfile::tempdir().unwrap();
+        let root = if change_root {
+            other_root.path().to_path_buf()
+        } else {
+            h.workspace_root()
+        };
+        h.app.set_context_root(root, None);
+        match (change_root, subscribe(&mut h.app, caller)) {
+            (false, HostSubscribeReply::Ok { .. }) => return,
+            (false, HostSubscribeReply::Err { message }) => {
+                panic!("republishing the same root refused the subscription: {message}");
+            }
+            (true, HostSubscribeReply::Err { message }) => {
                 assert!(message.contains("scope changed"), "{message}");
             }
-            HostSubscribeReply::Ok { .. } => {
+            (true, HostSubscribeReply::Ok { .. }) => {
                 panic!("the pre-change socket admission registered a subscription");
             }
         }
