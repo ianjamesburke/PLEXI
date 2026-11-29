@@ -73,6 +73,21 @@ pub(crate) fn peer_connected(stream: &IpcStream) -> bool {
     stream.peer_connected()
 }
 
+/// Hand `stream` to a child process as its stdin; the child reopens it with
+/// [`inherited_stdin`].
+#[cfg(unix)]
+pub(crate) fn into_child_stdin(stream: IpcStream) -> std::process::Stdio {
+    std::os::fd::OwnedFd::from(stream).into()
+}
+
+/// The connection a parent handed over with [`into_child_stdin`]. A stdin that
+/// is not a connection fails its first read.
+#[cfg(unix)]
+pub(crate) fn inherited_stdin() -> std::io::Result<IpcStream> {
+    use std::os::fd::AsFd as _;
+    Ok(std::io::stdin().as_fd().try_clone_to_owned()?.into())
+}
+
 /// Unlink a leftover socket file before binding.
 ///
 /// A previous host that died without unlinking leaves a socket inode that
@@ -88,6 +103,9 @@ pub fn remove_stale_endpoint(endpoint: &Path) {
 
 #[cfg(windows)]
 pub use windows_impl::{connect_timeout, IpcListener, IpcStream};
+
+#[cfg(windows)]
+pub(crate) use windows_impl::{inherited_stdin, into_child_stdin};
 
 /// See the Unix counterpart. A named pipe has no filesystem entry, so there is
 /// nothing for a dead host to leave behind.
@@ -147,6 +165,21 @@ mod windows_impl {
         /// handle may call `DisconnectNamedPipe`; a client calling it is an
         /// error, so `shutdown` branches on this.
         is_server: bool,
+    }
+
+    /// See the Unix counterpart.
+    pub(crate) fn into_child_stdin(stream: IpcStream) -> std::process::Stdio {
+        stream.file.into()
+    }
+
+    /// See the Unix counterpart.
+    pub(crate) fn inherited_stdin() -> io::Result<IpcStream> {
+        use std::os::windows::io::AsHandle as _;
+        Ok(IpcStream {
+            file: std::io::stdin().as_handle().try_clone_to_owned()?.into(),
+            read_timeout: std::cell::Cell::new(None),
+            is_server: false,
+        })
     }
 
     impl IpcStream {

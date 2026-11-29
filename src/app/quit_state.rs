@@ -7,10 +7,12 @@
 //! it needs, so combinations such as "accepted while counting Cmd+Q presses"
 //! or "a save retry with no quit" cannot be written down.
 
+use std::io::Write as _;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use super::quit::ExitReason;
+use crate::platform::ipc::IpcStream;
 
 /// How long a Cmd+Q press counts toward the next one.
 const KEYBOARD_PRESS_WINDOW: Duration = Duration::from_millis(1500);
@@ -102,8 +104,8 @@ pub(crate) struct AcceptedQuit {
     /// `plexi host stop`'s reply token, answered by `exit_host` with the
     /// process's real exit outcome (stint 1430).
     pub(crate) stop_reply: Option<String>,
-    /// A restart stop holds pane cleanup until the CLI detaches its relaunch.
-    pub(crate) restart_handoff: Option<Receiver<std::io::Result<()>>>,
+    /// The relaunch of a `host restart` from a pane.
+    pub(crate) restart: Option<RestartHandoff>,
     pub(crate) restart_scheduled: bool,
     pub(crate) hide: WindowHide,
 }
@@ -114,9 +116,42 @@ impl AcceptedQuit {
             reason,
             save: SaveStage::Pending { failures: 0 },
             stop_reply,
-            restart_handoff: None,
+            restart: None,
             restart_scheduled: false,
             hide: WindowHide::NotRequested,
+        }
+    }
+}
+
+/// The relaunch coordinator of an accepted restart stop. It is part of the
+/// [`AcceptedQuit`], so leaving that stage cancels it.
+pub(crate) enum RestartHandoff {
+    /// Holds pane cleanup until the CLI detaches the coordinator.
+    Detaching(Receiver<std::io::Result<RestartCoordinator>>),
+    Detached {
+        _coordinator: RestartCoordinator,
+    },
+}
+
+/// The connection to a restart's detached coordinator. Dropping it in a live
+/// host cancels the relaunch; the process exit it waits for never drops.
+pub(crate) struct RestartCoordinator(pub(crate) IpcStream);
+
+impl Drop for RestartCoordinator {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A crash is not a cancellation: the restart still goes ahead.
+            return;
+        }
+        match self
+            .0
+            .write_all(&crate::rpc::RESTART_CANCELLED)
+            .and_then(|()| self.0.flush())
+        {
+            Ok(()) => log::info!("quit: restart cancelled; told its detached coordinator"),
+            Err(error) => {
+                log::warn!("quit: restart cancelled; could not tell its coordinator: {error}")
+            }
         }
     }
 }
@@ -417,7 +452,7 @@ impl QuitCoordinator {
 
     pub(crate) fn restart_handoff_pending(&self) -> bool {
         self.accepted()
-            .is_some_and(|quit| quit.restart_handoff.is_some())
+            .is_some_and(|quit| matches!(quit.restart, Some(RestartHandoff::Detaching(_))))
     }
 
     pub(crate) fn stop_reply(&self) -> Option<&str> {

@@ -22,6 +22,12 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A restart client sends this byte after its relaunch coordinator detaches.
 pub(crate) const RESTART_READY: [u8; 1] = [0x06];
 
+/// A host sends this byte on the same connection when it cancels the accepted
+/// stop, so the detached coordinator does not relaunch after a later exit. A
+/// connection that ends without it says nothing: the host exited, or never
+/// kept the connection.
+pub(crate) const RESTART_CANCELLED: [u8; 1] = [0x18];
+
 /// Fallback file-poll interval for unit tests that bypass `notify.sock`.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
