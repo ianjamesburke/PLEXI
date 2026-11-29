@@ -1395,14 +1395,6 @@ impl GrantStore {
         Ok(())
     }
 
-    pub(super) fn rollback_decided(&mut self, id: &str) {
-        if let Some(index) = self.records().iter().position(|row| row.grant_id == id) {
-            if self.records_mut().remove(index).is_durable() {
-                self.save();
-            }
-        }
-    }
-
     fn check_record(&self, record: &GrantRecord) -> Result<(), String> {
         self.ensure_owner_active(&record.owner())?;
         if record.actor.kind() == ActorType::Pane && self.retired_panes.contains(record.actor.id()) {
