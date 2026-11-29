@@ -235,6 +235,40 @@ pub(crate) fn validate_text(data: &str, path: &Path) -> Vec<ConfigDiagnostic> {
     parse_config_lenient(data, path).1
 }
 
+fn key_binding_errors(config: &PlexiConfig) -> Vec<String> {
+    let bindings = crate::host::keys::build_key_bindings(config.keybindings.as_ref());
+    let mut errors = bindings.conflicts();
+    if let Some(user_keys) = config.keys.as_ref() {
+        errors.extend(crate::host::keys::validate_user_keys(user_keys, &bindings));
+    }
+    errors
+}
+
+/// Key binding errors that exist only once `workspace` is overlaid on `global`.
+/// Errors either file has alone are left to [`validate_from_path`].
+pub fn validate_merged_key_bindings(global: &Path, workspace: &Path) -> Vec<ConfigDiagnostic> {
+    let mut merged = PlexiConfig::load_from_path(global).unwrap_or_default();
+    let overlay = PlexiConfig::load_from_path(workspace).unwrap_or_default();
+    let mut already_reported = key_binding_errors(&merged);
+    already_reported.extend(key_binding_errors(&overlay));
+    merged.overlay(overlay);
+    let diags: Vec<_> = key_binding_errors(&merged)
+        .into_iter()
+        .filter(|error| !already_reported.contains(error))
+        .map(|error| ConfigDiagnostic::InvalidKeyBinding {
+            path: format!("{} + {}", global.display(), workspace.display()),
+            error,
+        })
+        .collect();
+    log::info!(
+        "config: checked merged key bindings global={} workspace={} errors={}",
+        global.display(),
+        workspace.display(),
+        diags.len()
+    );
+    diags
+}
+
 pub fn validate_from_path(path: &Path) -> Vec<ConfigDiagnostic> {
     let path_str = path.display().to_string();
 
@@ -251,20 +285,11 @@ pub fn validate_from_path(path: &Path) -> Vec<ConfigDiagnostic> {
 
     let (parsed_cfg, mut diags) = parse_config_lenient(&data, path);
 
-    let bindings = crate::host::keys::build_key_bindings(parsed_cfg.keybindings.as_ref());
-    for error in bindings.conflicts() {
+    for error in key_binding_errors(&parsed_cfg) {
         diags.push(ConfigDiagnostic::InvalidKeyBinding {
             path: path_str.clone(),
             error,
         });
-    }
-    if let Some(ref user_keys) = parsed_cfg.keys {
-        for err in crate::host::keys::validate_user_keys(user_keys, &bindings) {
-            diags.push(ConfigDiagnostic::InvalidKeyBinding {
-                path: path_str.clone(),
-                error: err,
-            });
-        }
     }
 
     if let Some(models) = parsed_cfg.models.as_ref() {
