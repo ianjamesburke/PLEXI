@@ -802,11 +802,19 @@ mod tests {
             app.commit_add();
             assert!(app.form_open && app.status_msg.contains("environment variable name"));
         }
+        // A global entry sorts first, so a lost selection would land on it.
+        let decoy = crate::workspace::secrets::keychain_user_name("APP_TEST_DECOY");
+        let store = crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST);
+        store.set(&decoy, "fixture").unwrap();
         app.begin_add();
         app.new_key = "APP_TEST_TOKEN".into();
         *app.new_value = "canary-app-first".into();
         app.commit_add();
         assert!(!app.form_open, "{}", app.status_msg);
+        assert_eq!(
+            app.entries[app.selected].name, "APP_TEST_TOKEN",
+            "the saved secret stays selected for edit and delete"
+        );
         app.begin_edit();
         assert!(
             app.new_value.is_empty(),
@@ -823,9 +831,9 @@ mod tests {
             "canary-app-second"
         );
         app.delete_selected();
-        assert!(crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
-            .get(&account)
-            .is_none());
+        assert!(store.get(&account).is_none());
+        assert!(store.get(&decoy).is_some());
+        store.delete(&decoy).unwrap();
         let fixture = cwd.path().join("fixture.env");
         let bytes = b"IMPORTED_APP_TOKEN=canary-app-import\n";
         std::fs::write(&fixture, bytes).unwrap();
@@ -907,7 +915,7 @@ mod tests {
         let global = SecretTarget::Global;
         let workspace = SecretTarget::Workspace {
             id: cfg.id,
-            root: root.path().into(),
+            root: crate::platform::path::canonical_or_self(root.path()),
         };
         let folder = SecretTarget::Folder(crate::platform::path::canonical_or_self(root.path()));
         for (name, target) in [

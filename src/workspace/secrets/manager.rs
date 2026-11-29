@@ -84,8 +84,14 @@ pub struct SecretEntry {
     pub target: SecretTarget,
 }
 
+/// The canonical root, so every target for one workspace compares equal.
+fn workspace_root(cwd: &Path) -> Option<PathBuf> {
+    crate::app::registry::resolve_workspace_root(cwd)
+        .map(|root| crate::platform::path::canonical_or_self(&root))
+}
+
 pub fn workspace_target(cwd: &Path) -> Result<Option<SecretTarget>, String> {
-    let Some(root) = crate::app::registry::resolve_workspace_root(cwd) else {
+    let Some(root) = workspace_root(cwd) else {
         return Ok(None);
     };
     Ok(WorkspaceConfig::load(&root)?.map(|cfg| SecretTarget::Workspace { id: cfg.id, root }))
@@ -95,29 +101,20 @@ pub fn workspace_target(cwd: &Path) -> Result<Option<SecretTarget>, String> {
 /// diagnostic quotes the offending source line, so the error and the log name
 /// the file and never its contents.
 fn consent_workspace_target(cwd: &Path) -> Result<Option<SecretTarget>, String> {
-    let Some(root) = crate::app::registry::resolve_workspace_root(cwd) else {
-        return Ok(None);
-    };
-    WorkspaceConfig::load(&root)
-        .map(|cfg| {
-            cfg.map(|cfg| SecretTarget::Workspace {
-                id: cfg.id,
-                root: root.clone(),
-            })
-        })
-        .map_err(|_| {
-            let file = root
-                .join(crate::config::workspace_channel_dir())
-                .join("workspace.toml");
-            log::warn!(
-                "secret_inventory: workspace config {} is unreadable or invalid",
-                file.display()
-            );
-            format!(
-                "The workspace config {} is unreadable or invalid. Fix it, then rerun.",
-                file.display()
-            )
-        })
+    workspace_target(cwd).map_err(|_| {
+        let file = workspace_root(cwd)
+            .unwrap_or_else(|| cwd.to_path_buf())
+            .join(crate::config::workspace_channel_dir())
+            .join("workspace.toml");
+        log::warn!(
+            "secret_inventory: workspace config {} is unreadable or invalid",
+            file.display()
+        );
+        format!(
+            "The workspace config {} is unreadable or invalid. Fix it, then rerun.",
+            file.display()
+        )
+    })
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -194,7 +191,6 @@ impl InventoryScope {
             None
         } else {
             if let Some(SecretTarget::Workspace { id, root }) = consent_workspace_target(cwd)? {
-                let root = crate::platform::path::canonical_or_self(&root);
                 if let Some(pane_root) = pane_root.filter(|pane_root| !root.starts_with(pane_root))
                 {
                     skipped.push(SkippedSecrets::OutsidePaneContext {
