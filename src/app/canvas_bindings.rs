@@ -8,8 +8,8 @@
 
 use super::PlexiApp;
 use crate::host::pane::Pane;
-use crate::protocol::{ArtifactOpenMode, PathTokenMode, PlexiEvent};
-use crate::spatial::tiling::PaneId;
+use plexi_protocol::{ArtifactOpenMode, PathTokenMode, PlexiEvent};
+use plexi_host_model::model::PaneId;
 use egui_term::BackendCommand;
 use egui_tiles::Tile;
 

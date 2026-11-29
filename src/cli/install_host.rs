@@ -1293,7 +1293,7 @@ pub fn core_pack_ids() -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
-/// First-party plugins deliberately retired before the v3 SDK migration. An plugin
+/// First-party plugins deliberately retired before the v3 SDK migration. A plugin
 /// is a quarantine candidate only when its stable former-first-party id is in
 /// this set *and* its source still imports the removed v2 App/RenderContext
 /// surface. The intersection is intentional: a user or marketplace plugin with
@@ -1440,7 +1440,7 @@ pub fn apply_workspace_pack(
     cloner: &dyn Cloner,
 ) -> Result<Vec<InstallOutcome>, String> {
     let channel_dir = crate::config::workspace_channel_dir();
-    crate::app::plugin_migration::migrate(&workspace_root.join(&channel_dir))?;
+    crate::app::retired_layout::check(&workspace_root.join(&channel_dir))?;
     let plugins_toml = workspace_root.join(&channel_dir).join("plugins.toml");
     if !plugins_toml.exists() {
         return Err(

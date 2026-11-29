@@ -12,7 +12,7 @@ How Plexi is tested, which layer owns what, and how to add coverage.
 - Visible UI change: run the scene that shows it and look at the screenshot.
 - If a person needs to try it: open a PR and run `just pr-install <N>`.
 - On approval: `just merge-pr <N>`. Nothing is re-run after approval.
-- The nightly beta release runs the full suite, release build and packaging once (`scripts/RELEASE_CHANNELS.md`).
+- The beta release runs the full suite, release build and packaging once (`scripts/RELEASE_CHANNELS.md`).
 
 ## Wall-clock budgets
 
@@ -44,7 +44,7 @@ completes.
 
 ## Scenes
 
-A scene file is a list of steps: setup, actions, structured assertions, optional screenshots. **The scene file IS the test** — `scene_suite` globs `tests/scenes/*.toml`, so adding a file adds a regression test. Runner: `src/scenes.rs`.
+A scene file is a list of steps: setup, actions, structured assertions, optional screenshots. **The scene file IS the test** — build.rs generates one `scene_suite_<file>` test per `tests/scenes/*.toml`, so adding a file adds a parallel regression test. Runner: `src/scenes.rs`.
 
 Use `clear_seed = true` as the first step only when a scene needs an empty
 initial topology. Headless runs require an already-empty harness; live runs

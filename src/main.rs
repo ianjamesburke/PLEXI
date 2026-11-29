@@ -33,7 +33,6 @@ mod pane_ops;
 mod platform;
 mod plexi_ai;
 mod program_status;
-mod protocol;
 mod release;
 mod render;
 mod rpc;
@@ -254,9 +253,6 @@ fn main() -> eframe::Result {
         "cli_front: {} {surface_path:?}",
         if host_startup { "launch" } else { "run" }
     );
-    // A CLI command's migration ran inside `lock_profile_initialization`,
-    // before the logger.
-    crate::app::plugin_migration::replay_early_traces();
 
     // One host per profile (stint 1459). A host claims `host.lock` while it
     // holds the initialization lock and only then migrates and seeds the
@@ -283,15 +279,14 @@ fn main() -> eframe::Result {
             );
             (None, Some(host))
         }
-        // A second launch on a live host hands it the canonical path main
-        // resolved above (before the chdir) and exits 0 (stint 1543).
+        // A second launch hands off the canonical path and exits 0 once
+        // the existing host accepts it.
         LaunchProfile::Host(profile_init_lock) => {
+            let forward = crate::config::adopted_context_path().or_else(|| adopted_root.clone());
             let instance = match app::host_instance::claim(
                 &config::config_dir(),
                 &crate::platform::ipc::endpoint_path(),
-                crate::config::adopted_context_path()
-                    .or_else(|| adopted_root.clone())
-                    .as_deref(),
+                forward.as_deref(),
             ) {
                 Ok(app::host_instance::Launch::Host(instance)) => instance,
                 Ok(app::host_instance::Launch::HandedOff(line)) => {
@@ -302,7 +297,7 @@ fn main() -> eframe::Result {
                 Err(refusal) if refusal.is_another_host() => {
                     log::info!("host_startup: refused second host: {refusal}");
                     log::logger().flush();
-                    eprintln!("{refusal}");
+                    eprintln!("{}", refusal.launch_diagnostic(forward.as_deref()));
                     std::process::exit(app::host_instance::ALREADY_RUNNING_EXIT);
                 }
                 Err(failure) => {

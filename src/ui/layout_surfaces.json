@@ -263,10 +263,6 @@
       ]
     },
     {
-      "id": "src/render/view_chrome.rs",
-      "gap": "Unresolved: view_chrome has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
-    },
-    {
       "id": "src/render/view_pane.rs",
       "gap": "Unresolved: view_pane has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
@@ -414,6 +410,20 @@
     {
       "id": "src/ui/row.rs",
       "gap": "Unresolved: row has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
+    },
+    {
+      "id": "src/ui/scope_switcher.rs",
+      "fixture": {
+        "file": "tests/scenes/notes-picker-recency-filter.toml"
+      },
+      "additional_fixtures": [
+        {
+          "file": "src/ui_tests/tests/palette.rs",
+          "test": "screenshot_palette_scope_switcher_states"
+        }
+      ],
+      "states": "Both Notes scopes and all Cmd+P stops at normal and narrow widths and raised UI scale",
+      "minimum": "Icons keep their square hit cells inside the search box, and typed text stops before them. The footer Tab hint sits in the hint bar."
     },
     {
       "id": "src/ui/search_bar.rs",

@@ -26,8 +26,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use super::file_handlers::FileHandler;
 use super::PlexiApp;
-use crate::protocol::{ArtifactOpenMode, OpenPlacement};
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
+use plexi_protocol::{ArtifactOpenMode, OpenPlacement};
 
 /// The operation id both CLI spellings and every in-host entry point share.
 pub(crate) const OPERATION_ID: &str = "file.open";

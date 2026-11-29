@@ -1006,15 +1006,6 @@ impl HarnessAdapter {
         self.restore_command_with_flags_in(session_id, flags, dir.as_deref())
     }
 
-    #[allow(dead_code)]
-    pub fn restore_command_in(
-        &self,
-        session_id: Option<&str>,
-        session_store_root: Option<&Path>,
-    ) -> String {
-        self.restore_command_with_flags_in(session_id, &[], session_store_root)
-    }
-
     pub fn restore_command_with_flags_in(
         &self,
         session_id: Option<&str>,
@@ -1059,23 +1050,6 @@ impl HarnessAdapter {
         self.spawn_command_with_flags_and_extensions(task, model, append_system_prompt, &[], &[])
     }
 
-    #[allow(dead_code)]
-    pub fn spawn_command_with_extensions(
-        &self,
-        task: &str,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-        extensions: &[String],
-    ) -> String {
-        self.spawn_command_with_flags_and_extensions(
-            task,
-            model,
-            append_system_prompt,
-            &[],
-            extensions,
-        )
-    }
-
     pub fn spawn_command_with_flags_and_extensions(
         &self,
         task: &str,
@@ -1114,33 +1088,6 @@ impl HarnessAdapter {
     ///
     /// Never passes non-interactive print/exec flags (`-p`, `--print`, `exec`, `--prompt`)
     /// unless `self.harness == AgentHarness::Script`.
-    #[allow(dead_code)]
-    pub fn start_command(
-        &self,
-        message: Option<&str>,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-    ) -> String {
-        self.start_command_with_flags_and_extensions(message, model, append_system_prompt, &[], &[])
-    }
-
-    #[allow(dead_code)]
-    pub fn start_command_with_extensions(
-        &self,
-        message: Option<&str>,
-        model: Option<&str>,
-        append_system_prompt: Option<&str>,
-        extensions: &[String],
-    ) -> String {
-        self.start_command_with_flags_and_extensions(
-            message,
-            model,
-            append_system_prompt,
-            &[],
-            extensions,
-        )
-    }
-
     pub fn start_command_with_flags_and_extensions(
         &self,
         message: Option<&str>,
@@ -1177,10 +1124,7 @@ impl HarnessAdapter {
                 }
             }
         }
-        if let Some(m) = model.and_then(non_empty_string) {
-            parts.push("--model".to_string());
-            parts.push(shell_quote_arg(m));
-        }
+        parts.extend(model_args(model).iter().map(|arg| shell_quote_arg(arg)));
         if self.harness == AgentHarness::Codex {
             parts.extend(
                 [
@@ -1217,23 +1161,6 @@ impl HarnessAdapter {
     }
 
     /// Summarize the composed interactive CLI flags for logging without persona or message prose.
-    #[allow(dead_code)]
-    pub fn start_flags_summary(
-        &self,
-        model: Option<&str>,
-        has_append_system_prompt: bool,
-        has_initial_message: bool,
-        extensions: &[String],
-    ) -> String {
-        self.start_flags_summary_with_custom(
-            model,
-            has_append_system_prompt,
-            has_initial_message,
-            extensions,
-            &[],
-        )
-    }
-
     pub fn start_flags_summary_with_custom(
         &self,
         model: Option<&str>,
@@ -1269,10 +1196,7 @@ impl HarnessAdapter {
                 }
             }
         }
-        if let Some(m) = model.and_then(non_empty_string) {
-            parts.push("--model".to_string());
-            parts.push(shell_quote_arg(m));
-        }
+        parts.extend(model_args(model).iter().map(|arg| shell_quote_arg(arg)));
         if self.harness == AgentHarness::Codex {
             parts.extend(
                 [
@@ -1527,18 +1451,30 @@ pub fn resolved_session_harness_flags_in(
     let Some(config) = definition.harness else {
         return Vec::new();
     };
-    let configured_for_harness = harness_adapter(&config.cli)
-        .is_some_and(|adapter| adapter.harness == harness)
-        || config
-            .fallback
-            .as_deref()
-            .and_then(harness_adapter)
-            .is_some_and(|adapter| adapter.harness == harness);
-    if configured_for_harness {
-        config.flags
-    } else {
-        Vec::new()
+    let primary = harness_adapter(&config.cli).is_some_and(|adapter| adapter.harness == harness);
+    let fallback = config
+        .fallback
+        .as_deref()
+        .and_then(harness_adapter)
+        .is_some_and(|adapter| adapter.harness == harness);
+    if !(primary || fallback) {
+        return Vec::new();
     }
+    let mut flags = config.flags;
+    // The definition's model is part of its launch argv; a resume repeats it,
+    // or the harness falls back to its own default model (stint 1841).
+    if primary && harness != AgentHarness::Script {
+        flags.extend(model_args(config.model.as_deref()));
+    }
+    flags
+}
+
+/// The argv that selects `model`. One source for the start and resume commands.
+fn model_args(model: Option<&str>) -> Vec<String> {
+    model
+        .and_then(non_empty_string)
+        .map(|model| vec!["--model".to_string(), model.to_string()])
+        .unwrap_or_default()
 }
 
 fn tier_display_label(source: crate::agent::AgentSource) -> &'static str {
@@ -2591,25 +2527,42 @@ pub fn agent_wait_cli(pane_ids: &[u64], timeout_secs: f64, mode: OutputMode) -> 
         eprintln!("error: agent wait requires at least one pane id");
         return 1;
     }
+    if !timeout_secs.is_finite()
+        || timeout_secs <= 0.0
+        || timeout_secs > crate::app::pane_wait::MAX_WAIT_TIMEOUT_SECS
+    {
+        eprintln!(
+            "error: --timeout must be a number of seconds above 0 and at most {}, got {timeout_secs}",
+            crate::app::pane_wait::MAX_WAIT_TIMEOUT_SECS
+        );
+        return 1;
+    }
     let payload = serde_json::json!({
         "type": "agent_wait",
         "pane_ids": pane_ids,
         "timeout_secs": timeout_secs,
     });
-    let wait_dur = std::time::Duration::from_secs_f64(timeout_secs.max(1.0) + 5.0);
-    let content = match super::request_with(
-        payload,
-        "agent-wait-response",
-        "agent wait",
-        wait_dur,
-        mode,
-    ) {
-        Ok(c) => c,
+    let wait_dur = std::time::Duration::from_secs_f64(timeout_secs + 5.0);
+    let reply = match super::request_reply(payload, "agent-wait-response", "agent wait", wait_dur) {
+        Ok(reply) => reply,
         Err(code) => return code,
     };
+    let content = match reply {
+        super::reply::HostReply::Refused(refusal) if refusal.timed_out => {
+            log::info!("agent_wait:cli: panes={pane_ids:?} outcome=timeout");
+            refusal.report(mode);
+            return 2;
+        }
+        reply => match reply.payload_or_report("agent wait", mode) {
+            Ok(content) => content,
+            Err(code) => return code,
+        },
+    };
+    let code = agent_wait_exit_code(&content);
+    log::info!("agent_wait:cli: panes={pane_ids:?} exit={code}");
     if mode.is_json() {
         println!("{content}");
-        return 0;
+        return code;
     }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
         if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
@@ -2627,11 +2580,24 @@ pub fn agent_wait_cli(pane_ids: &[u64], timeout_secs: f64, mode: OutputMode) -> 
                     println!("#{pid} {agent} [{status}]: {summary}");
                 }
             }
-            return 0;
+            return code;
         }
     }
     println!("{content}");
-    0
+    code
+}
+
+/// 0 only when every child reported completion through `agent done`.
+fn agent_wait_exit_code(content: &str) -> i32 {
+    let done = serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|reply| {
+            reply["results"]
+                .as_array()
+                .map(|results| results.iter().all(|r| r["status"] == "completed"))
+        })
+        .unwrap_or(false);
+    i32::from(!done)
 }
 
 /// `plexi agent done --result <json> [--summary "<text>"] [--pane-id <id>]`
@@ -2736,7 +2702,7 @@ pub fn agent_report_cli(
     detail: Option<&str>,
     session_id: Option<&str>,
     event: Option<&str>,
-    blocked_reason: Option<crate::protocol::AgentBlockedReason>,
+    blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
 ) -> i32 {
     agent_report(
         state,
@@ -2755,7 +2721,7 @@ fn agent_report(
     detail: Option<&str>,
     session_id: Option<&str>,
     event: Option<&str>,
-    blocked_reason: Option<crate::protocol::AgentBlockedReason>,
+    blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     diagnostics: super::CliDiagnostics,
 ) -> i32 {
     log::info!(
@@ -2831,7 +2797,7 @@ fn agent_report(
             "blocked" | "needs_you" => (
                 Some(State::Blocked),
                 Some(match blocked_reason {
-                    Some(crate::protocol::AgentBlockedReason::PermissionPrompt) => "permission",
+                    Some(plexi_protocol::AgentBlockedReason::PermissionPrompt) => "permission",
                     _ => "question",
                 }),
             ),
@@ -5221,7 +5187,7 @@ mod agent_tests {
         let reply_dir = tempfile::tempdir().unwrap();
         let spawn_reply = reply_dir.path().join("spawn.json");
         payload["response_file"] = serde_json::json!(spawn_reply);
-        let request: crate::protocol::HostRequest = serde_json::from_value(payload).unwrap();
+        let request: plexi_protocol::HostRequest = serde_json::from_value(payload).unwrap();
         h.inject_in_process(request);
         h.hidden_frame();
         let spawned: serde_json::Value =
@@ -5233,14 +5199,14 @@ mod agent_tests {
             .panes
             .get_mut(&pane_id)
             .unwrap()
-            .set_agent(Some(crate::protocol::PaneAgentState {
+            .set_agent(Some(plexi_protocol::PaneAgentState {
                 pane_id,
-                state: crate::protocol::AgentState::Blocked,
+                state: plexi_protocol::AgentState::Blocked,
                 agent: "script".into(),
                 detail: None,
                 session_id: None,
             }));
-        let fleet = h.app.agents_view(crate::protocol::FleetFilter::All);
+        let fleet = h.app.agents_view(plexi_protocol::FleetFilter::All);
         assert!(fleet
             .tasks
             .iter()
@@ -5248,7 +5214,7 @@ mod agent_tests {
             .any(|row| row.pane_id == pane_id && row.role == "worker"));
         let next_reply = reply_dir.path().join("next.json");
         h.app
-            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::AgentNext {
+            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::AgentNext {
                 response_file: next_reply.to_string_lossy().into_owned(),
             });
         let next: serde_json::Value =
@@ -6480,7 +6446,7 @@ mod agent_tests {
 }
 
 /// Read the same host projection painted by the Agents pane.
-pub fn agent_fleet_cli(mode: OutputMode, filter: crate::protocol::FleetFilter) -> i32 {
+pub fn agent_fleet_cli(mode: OutputMode, filter: plexi_protocol::FleetFilter) -> i32 {
     let content = match super::request(
         serde_json::json!({"type":"agent_fleet", "filter":filter}),
         "plexi-agent-fleet",
@@ -6673,7 +6639,7 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
     // Build and stamp the protocol type before sending. Command-specific fields
     // must not leak into other deny_unknown_fields request variants.
     payload["response_file"] = "".into();
-    let mut request: crate::protocol::HostRequest = match serde_json::from_value(payload) {
+    let mut request: plexi_protocol::HostRequest = match serde_json::from_value(payload) {
         Ok(request) => request,
         Err(error) => {
             eprintln!("error: invalid agent tool request: {error}");
@@ -6681,10 +6647,10 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
         }
     };
     match &mut request {
-        crate::protocol::HostRequest::AgentCall {
+        plexi_protocol::HostRequest::AgentCall {
             call_credential, ..
         }
-        | crate::protocol::HostRequest::AgentMessage {
+        | plexi_protocol::HostRequest::AgentMessage {
             call_credential, ..
         } => {
             *call_credential = std::env::var("PLEXI_CALL_CREDENTIAL").ok();
@@ -6694,18 +6660,18 @@ pub fn agent_tool_cli(mut payload: serde_json::Value) -> i32 {
             return 1;
         }
     }
-    if let crate::protocol::HostRequest::AgentCall { cwd, .. } = &mut request {
+    if let plexi_protocol::HostRequest::AgentCall { cwd, .. } = &mut request {
         *cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
     }
     let timeout = if matches!(
         request,
-        crate::protocol::HostRequest::AgentCall {
+        plexi_protocol::HostRequest::AgentCall {
             asynchronous: false,
             handoff: false,
             ..
-        } | crate::protocol::HostRequest::AgentMessage { wait: true, .. }
+        } | plexi_protocol::HostRequest::AgentMessage { wait: true, .. }
     ) {
         std::time::Duration::from_secs(86405)
     } else {

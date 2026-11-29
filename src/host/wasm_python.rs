@@ -24,10 +24,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use wasmtime::{
-    Engine as WasmtimeEngine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
-    UpdateDeadline,
-};
+use wasmtime::{Engine as WasmtimeEngine, Linker, Module, Store, UpdateDeadline};
 use wasmtime_wasi::cli::{IsTerminal, StdinStream, StdoutStream};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
@@ -543,18 +540,6 @@ pub enum BuildKind {
 }
 
 impl BuildKind {
-    /// Packaged when this executable belongs to an installed Plexi package.
-    pub fn current() -> Self {
-        match crate::distribution::resources() {
-            Ok(Some(_)) => Self::Packaged,
-            Ok(None) => Self::Source,
-            Err(error) => {
-                log::info!("python_compat: build kind unknown ({error}); treating as source");
-                Self::Source
-            }
-        }
-    }
-
     /// The action that restores the CPython bundle for this build.
     pub fn bundle_fix(self) -> &'static str {
         match self {
@@ -589,159 +574,6 @@ fn cached_cpython_module(path: &Path) -> Result<(WasmtimeEngine, Module), String
 fn run_without_time_limit<T>(store: &mut Store<T>) {
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|_| Ok(UpdateDeadline::Continue(1)));
-}
-
-/// Resource bounds for one bundled-CPython script run (stint 1413).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ScriptLimits {
-    /// Largest linear memory the guest may grow to. A refused growth surfaces
-    /// in the guest as a CPython `MemoryError`.
-    pub(crate) memory_bytes: usize,
-    /// Wall-clock time from instantiation until the guest is interrupted.
-    pub(crate) time: std::time::Duration,
-}
-
-struct ScriptState {
-    wasi: WasiP1Ctx,
-    limits: StoreLimits,
-}
-
-/// A finished one-shot script run in the bundled CPython.
-pub(crate) struct ScriptRun {
-    pub(crate) exit_code: i32,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) compiled_in: std::time::Duration,
-}
-
-/// Why a one-shot script could not run at all. `Interpreter` means the bundle
-/// itself is unusable (missing, unreadable, or not a CPython module).
-pub(crate) enum ScriptError {
-    Interpreter(String),
-    Sandbox(String),
-}
-
-/// Run `python -S -B -c <script> <args>` in the bundled CPython WASI module.
-/// The guest sees only the read-only stdlib and the one writable `mount`
-/// directory at `guest_dir`; it has no environment, network, or other files.
-/// It runs within `limits`; exceeding the time limit is a `Sandbox` error.
-pub(crate) fn run_bundled_script(
-    script: &str,
-    args: &[&str],
-    mount: &Path,
-    guest_dir: &str,
-    limits: ScriptLimits,
-) -> Result<ScriptRun, ScriptError> {
-    let bundle = resolve_default_cpython_bundle()
-        .map_err(|error| ScriptError::Interpreter(error.to_string()))?;
-    let stdlib = bundle
-        .parent()
-        .ok_or_else(|| ScriptError::Interpreter("CPython bundle has no parent".to_string()))?
-        .join("Lib");
-    let compile_begin = std::time::Instant::now();
-    let (engine, module) = cached_cpython_module(&bundle).map_err(|error| {
-        ScriptError::Interpreter(format!("cannot load {}: {error}", bundle.display()))
-    })?;
-    let compiled_in = compile_begin.elapsed();
-    let sandbox = |error: wasmtime::Error| ScriptError::Sandbox(error.to_string());
-    let mut linker = Linker::<ScriptState>::new(&engine);
-    p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).map_err(sandbox)?;
-    let stdout = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(1 << 20);
-    let stderr = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(1 << 20);
-    let mut argv = vec!["python", "-S", "-B", "-c", script];
-    argv.extend_from_slice(args);
-    let mut builder = WasiCtxBuilder::new();
-    builder
-        .stdout(stdout.clone())
-        .stderr(stderr.clone())
-        .env("PYTHONHOME", "/usr/local")
-        .args(&argv)
-        .preopened_dir(
-            &stdlib,
-            "/usr/local/lib/python3.12",
-            DirPerms::READ,
-            FilePerms::READ,
-        )
-        .map_err(sandbox)?
-        .preopened_dir(mount, guest_dir, DirPerms::all(), FilePerms::all())
-        .map_err(sandbox)?;
-    let mut store = Store::new(
-        &engine,
-        ScriptState {
-            wasi: builder.build_p1(),
-            limits: StoreLimitsBuilder::new()
-                .memory_size(limits.memory_bytes)
-                .build(),
-        },
-    );
-    store.limiter(|state| &mut state.limits);
-    // The engine is shared with long-lived plugin guests, so this store
-    // decides from its own deadline whether an epoch tick ends it; the
-    // watchdog ticks once, at or after that deadline.
-    let deadline = std::time::Instant::now() + limits.time;
-    store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(move |_| {
-        Ok(if std::time::Instant::now() >= deadline {
-            UpdateDeadline::Interrupt
-        } else {
-            UpdateDeadline::Continue(1)
-        })
-    });
-    let (finished, wait) = std::sync::mpsc::channel::<()>();
-    let ticker = engine.clone();
-    let watchdog = std::thread::Builder::new()
-        .name("plexi-cpython-script-watchdog".to_string())
-        .spawn(move || {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(remaining) {
-                ticker.increment_epoch();
-            }
-        })
-        .map_err(|error| ScriptError::Sandbox(format!("cannot start script watchdog: {error}")))?;
-    let outcome = run_script_start(&linker, &mut store, &module);
-    drop(finished);
-    if watchdog.join().is_err() {
-        log::error!("python_compat: script watchdog thread panicked");
-    }
-    let exit_code = match outcome? {
-        Ok(()) => 0,
-        Err(error) => match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
-            Some(exit) => exit.0,
-            None if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) => {
-                log::info!(
-                    "python_compat: script interrupted at its {:?} time limit",
-                    limits.time
-                );
-                return Err(ScriptError::Sandbox(format!(
-                    "script exceeded its {} second time limit",
-                    limits.time.as_secs()
-                )));
-            }
-            None => return Err(ScriptError::Sandbox(format!("{error:#}"))),
-        },
-    };
-    Ok(ScriptRun {
-        exit_code,
-        stdout: String::from_utf8_lossy(&stdout.contents()).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr.contents()).into_owned(),
-        compiled_in,
-    })
-}
-
-/// Instantiate and call `_start`. The outer error means the module never
-/// started; the inner result is the guest's own exit.
-fn run_script_start(
-    linker: &Linker<ScriptState>,
-    store: &mut Store<ScriptState>,
-    module: &Module,
-) -> Result<wasmtime::Result<()>, ScriptError> {
-    let instance = linker
-        .instantiate(&mut *store, module)
-        .map_err(|error| ScriptError::Interpreter(error.to_string()))?;
-    let start = instance
-        .get_typed_func::<(), ()>(&mut *store, "_start")
-        .map_err(|error| ScriptError::Interpreter(error.to_string()))?;
-    Ok(start.call(store, ()))
 }
 
 #[derive(Debug, Error)]
@@ -983,7 +815,7 @@ fn python_init_payload(
     );
     Ok(json!({
         "type": "init",
-        "protocol": crate::protocol::PROTOCOL_VERSION,
+        "protocol": plexi_protocol::PROTOCOL_VERSION,
         "plugin_id": config.plugin_id,
         "workspace_root": config.workspace_root,
         "capabilities": config.capabilities,
@@ -998,9 +830,9 @@ fn python_init_payload(
 
 fn cache_python_theme_for_relaunch(
     config: &mut PythonLaunchConfig,
-    event: &crate::protocol::PlexiEvent,
+    event: &plexi_protocol::PlexiEvent,
 ) {
-    if let crate::protocol::PlexiEvent::Theme { colors } = event {
+    if let plexi_protocol::PlexiEvent::Theme { colors } = event {
         config.theme.clone_from(colors);
     }
 }
@@ -1625,7 +1457,9 @@ pub struct LivePythonPane {
     /// the renderer's host-owned edit buffers can tell a newly committed guest
     /// tree from a repaint of the same stale one (stint 0720).
     tree_seq: u64,
+    /// Trees staged for frame IDs still pending in `frame_scheduler`.
     pending_trees: HashMap<u64, Arc<PythonUiTree>>,
+    last_unexpected_tree_at: Option<std::time::Instant>,
     /// Launch epoch every node ref this pane mints is bound to
     /// (`crate::host::node_ref`). Renewed on relaunch, which clears `tree`,
     /// so no ref read before a hot reload resolves after it.
@@ -2361,8 +2195,10 @@ impl PythonFrameScheduler {
         }
     }
 
-    fn oldest_pending_frame_id(&self) -> Option<u64> {
-        self.pending.front().map(|(frame_id, _)| *frame_id)
+    fn is_pending(&self, frame_id: u64) -> bool {
+        self.pending
+            .iter()
+            .any(|(pending_id, _)| *pending_id == frame_id)
     }
 
     fn admission_deadline(&self) -> std::time::Instant {
@@ -3370,6 +3206,7 @@ impl LivePythonPane {
             epoch: uuid::Uuid::new_v4().as_u128(),
             focus_request: None,
             pending_trees: HashMap::new(),
+            last_unexpected_tree_at: None,
             initialized: false,
             ready: false,
             frame_scheduler: PythonFrameScheduler::new(std::time::Instant::now()),
@@ -3449,7 +3286,7 @@ impl LivePythonPane {
     /// Test hook: report this guest failed, as a fatal error would.
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, error: &str) {
-        self.error = Some(error.to_string());
+        self.set_error(error.to_string());
     }
 
     /// Test hook: whether the held intake's capacity wake has fired.
@@ -3522,7 +3359,7 @@ impl LivePythonPane {
     pub(crate) fn deliver_control(
         &self,
         slot: control_room::StdinSlot,
-        event: crate::protocol::PlexiEvent,
+        event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
         let line = control_line(event)?;
         self.runtime
@@ -3534,7 +3371,7 @@ impl LivePythonPane {
     /// Enqueue a control event into free room, failing when there is none.
     pub(crate) fn deliver_unreserved_control(
         &self,
-        event: crate::protocol::PlexiEvent,
+        event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
         let line = control_line(event)?;
         self.runtime
@@ -3667,7 +3504,7 @@ impl LivePythonPane {
                 .runtime
                 .send(&json!({"type": "resize", "width": size.x, "height": size.y}))
             {
-                self.error = Some(error.to_string());
+                self.set_error(error.to_string());
                 return;
             }
             self.frame_scheduler
@@ -3675,14 +3512,11 @@ impl LivePythonPane {
         }
         self.drain_runtime();
         if let Some(error) = &self.error {
-            // Fatal state: stop the frame scheduler so a dead guest no longer
-            // drives host repaints, and lead with the exception line.
-            self.frame_scheduler.stop();
             ui.colored_label(colors.danger, error);
             return;
         }
         if self.runtime.is_finished() {
-            self.frame_scheduler.stop();
+            self.stop_frame_scheduler();
             // No guest is left to service timers; firing them would send to a
             // dead runtime and misreport a clean exit as a failure.
             self.timers.clear();
@@ -3713,7 +3547,7 @@ impl LivePythonPane {
         if let Some(frame_id) = self.frame_scheduler.poll_render(now) {
             let timer_ids = std::mem::take(&mut self.pending_timer_events);
             if let Err(error) = self.runtime.send(&python_render_event(frame_id, timer_ids)) {
-                self.error = Some(error.to_string());
+                self.set_error(error.to_string());
                 if pending_click.is_some() {
                     log::error!(
                         "plugin::{}: dropping pending pane click — render request send failed: {error}",
@@ -3869,17 +3703,32 @@ impl LivePythonPane {
     /// forces paints — made the identical setup succeed in 3 s.
     pub fn service_external_io(&mut self, ctx: &egui::Context) {
         self.bind_repaint(ctx);
+        // Logic services this even for an occluded window, an inactive
+        // context, or a pane whose guest can no longer drain.
+        self.launch_admissions.summarize_due(Instant::now());
         if self.error.is_some() {
             // A fatal pane never drains again (`ui` early-returns the same
             // way); draining here would spam the decoder-disconnected error
             // every pass.
+            self.schedule_admission_summary();
             return;
         }
         self.drain_runtime();
-        // Runs in `App::logic` for every pane, occluded window or inactive
-        // context, so a plugin that stops polling still has its count written.
-        self.launch_admissions
-            .summarize_due(std::time::Instant::now());
+    }
+
+    fn schedule_admission_summary(&self) {
+        let Some(deadline) = self.launch_admissions.next_summary_deadline() else {
+            return;
+        };
+        let repaint = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ctx, viewport)) = repaint.as_ref() {
+            let predicted_frame =
+                Duration::from_secs_f32(ctx.input_for(*viewport, |input| input.predicted_dt));
+            ctx.request_repaint_after_for(
+                repaint_delay_until(deadline, Instant::now(), predicted_frame),
+                *viewport,
+            );
+        }
     }
 
     /// Write every pending launch-set admission count now. The quit path
@@ -3949,7 +3798,7 @@ impl LivePythonPane {
                             "plugin::{}: file pick {request_id}: no picked path could be granted; cancelling",
                             self.plugin_id, request_id = guest_text::shown(&request_id)
                         );
-                        self.queue_outbound_event(crate::protocol::PlexiEvent::FilePickCancelled {
+                        self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                             request_id,
                         });
                     } else {
@@ -3957,7 +3806,7 @@ impl LivePythonPane {
                             .iter()
                             .map(|path| path.display().to_string())
                             .collect();
-                        self.queue_outbound_event(crate::protocol::PlexiEvent::FilePicked {
+                        self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePicked {
                             request_id,
                             paths,
                         });
@@ -3969,7 +3818,7 @@ impl LivePythonPane {
                         self.plugin_id,
                         request_id = guest_text::shown(&request_id)
                     );
-                    self.queue_outbound_event(crate::protocol::PlexiEvent::FilePickCancelled {
+                    self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                         request_id,
                     });
                 }
@@ -3992,14 +3841,7 @@ impl LivePythonPane {
                     self.perf_json_decode += json_time;
                     self.perf_tree_decode += tree_time;
                     self.perf_stdout_bytes += bytes;
-                    let frame_id =
-                        frame_id.or_else(|| self.frame_scheduler.oldest_pending_frame_id());
-                    // A guest that reported a fatal error is finished: none
-                    // of its later frames are kept.
-                    if let Some(frame_id) = frame_id.filter(|_| self.dropped_after_fatal.is_none())
-                    {
-                        self.pending_trees.insert(frame_id, tree);
-                    }
+                    self.handle_decoded_tree(frame_id, tree);
                 }
                 Ok(DecodedOutput::Message {
                     value,
@@ -4022,7 +3864,7 @@ impl LivePythonPane {
                         "plugin::{}: decode CPython WASM message: {error}",
                         self.plugin_id
                     );
-                    self.error = Some(error);
+                    self.set_error(error);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -4053,6 +3895,9 @@ impl LivePythonPane {
             // finalizes a trailing partial line.
             self.refresh_guest_error();
         }
+        // Paint and background drains can admit requests after the logic
+        // pass. Arm the deadline where the requests were consumed.
+        self.schedule_admission_summary();
     }
 
     /// One host record per guest stderr line, each carrying the `plugin::<id>`
@@ -4096,6 +3941,55 @@ impl LivePythonPane {
         self.drain_runtime();
     }
 
+    fn stop_frame_scheduler(&mut self) {
+        self.frame_scheduler.stop();
+        self.pending_trees.clear();
+    }
+
+    fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.stop_frame_scheduler();
+    }
+
+    fn handle_decoded_tree(&mut self, frame_id: Option<u64>, tree: Arc<PythonUiTree>) {
+        if self.drop_after_fatal("tree") {
+            return;
+        }
+        if let Some(frame_id) = frame_id.filter(|&id| self.frame_scheduler.is_pending(id)) {
+            self.pending_trees.insert(frame_id, tree);
+            return;
+        }
+
+        // Report the first drop after a quiet minute so a sustained burst
+        // cannot fill the host log.
+        let now = std::time::Instant::now();
+        let after_quiet_minute = self
+            .last_unexpected_tree_at
+            .replace(now)
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60));
+        if after_quiet_minute {
+            log::info!(
+                "plugin::{}: dropping CPython WASM tree for inactive frame {frame_id:?}",
+                self.plugin_id
+            );
+        }
+    }
+
+    fn drop_after_fatal(&mut self, message_type: &str) -> bool {
+        let Some(dropped) = self.dropped_after_fatal.as_mut() else {
+            return false;
+        };
+        if *dropped == 0 {
+            log::info!(
+                "plugin::{}: dropping guest messages sent after its fatal_error (first: {})",
+                self.plugin_id,
+                guest_text::shown(message_type)
+            );
+        }
+        *dropped = dropped.saturating_add(1);
+        true
+    }
+
     /// Handle one non-tree bridge message. Tree framing (`component_tree` /
     /// `tree_delta`) is resolved on the decoder thread and never reaches here.
     fn handle_message(&mut self, message: Value) {
@@ -4105,15 +3999,7 @@ impl LivePythonPane {
             self.plugin_id,
             guest_text::shown(message_type.unwrap_or("<missing>"))
         );
-        if let Some(dropped) = self.dropped_after_fatal.as_mut() {
-            if *dropped == 0 {
-                log::info!(
-                    "plugin::{}: dropping guest messages sent after its fatal_error (first: {})",
-                    self.plugin_id,
-                    guest_text::shown(message_type.unwrap_or("<missing>"))
-                );
-            }
-            *dropped += 1;
+        if self.drop_after_fatal(message_type.unwrap_or("<missing>")) {
             return;
         }
         // Permission polls arrive every second from the Permissions plugin.
@@ -4258,7 +4144,7 @@ impl LivePythonPane {
                     "plugin::{}: guest entered failed state: {error}",
                     self.plugin_id
                 );
-                self.error = Some(error);
+                self.set_error(error);
                 self.dropped_after_fatal = Some(0);
             }
             _ => match plugin_command_from_python_message(&self.plugin_id, &message) {
@@ -4334,10 +4220,10 @@ impl LivePythonPane {
                                 {
                                     if let Err(error) = self.deliver_control(
                                         answer,
-                                        crate::protocol::PlexiEvent::DirectedPipeOpenRefused {
+                                        plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
                                             request_id,
                                             pipe_id,
-                                            reason: crate::protocol::PipeOpenRefusal::Denied,
+                                            reason: plexi_protocol::PipeOpenRefusal::Denied,
                                         },
                                     ) {
                                         log::warn!(
@@ -4734,7 +4620,7 @@ impl LivePythonPane {
                 "plugin::{}: open_file_picker missing request_id; cancelling",
                 self.plugin_id
             );
-            self.queue_outbound_event(crate::protocol::PlexiEvent::FilePickCancelled {
+            self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                 request_id,
             });
             return;
@@ -4745,7 +4631,7 @@ impl LivePythonPane {
                 self.plugin_id,
                 request_id = guest_text::shown(&request_id)
             );
-            self.queue_outbound_event(crate::protocol::PlexiEvent::FilePickCancelled {
+            self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                 request_id,
             });
             return;
@@ -4766,7 +4652,7 @@ impl LivePythonPane {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mode = match message.get("mode") {
-            None | Some(Value::Null) => crate::protocol::FilePickerMode::default(),
+            None | Some(Value::Null) => plexi_protocol::FilePickerMode::default(),
             Some(value) => match serde_json::from_value(value.clone()) {
                 Ok(mode) => mode,
                 Err(error) => {
@@ -4774,7 +4660,7 @@ impl LivePythonPane {
                         "plugin::{}: open_file_picker {request_id}: invalid mode {value}: {error}; cancelling",
                         self.plugin_id, request_id = guest_text::shown(&request_id), value = guest_text::shown(&value.to_string())
                     );
-                    self.queue_outbound_event(crate::protocol::PlexiEvent::FilePickCancelled {
+                    self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                         request_id,
                     });
                     return;
@@ -5485,7 +5371,7 @@ impl LivePythonPane {
         );
         if let Err(error) = self.runtime.send(&json!({
             "type": "init",
-            "protocol": crate::protocol::PROTOCOL_VERSION,
+            "protocol": plexi_protocol::PROTOCOL_VERSION,
             "plugin_id": self.plugin_id,
             "workspace_root": self.config.workspace_root,
             "capabilities": self.config.capabilities,
@@ -5500,7 +5386,7 @@ impl LivePythonPane {
                 "plugin::{}: Python init send failed: {error}",
                 self.plugin_id
             );
-            self.error = Some(error.to_string());
+            self.set_error(error.to_string());
         }
     }
 
@@ -5538,7 +5424,7 @@ impl LivePythonPane {
                     "plugin::{}: pane {pane_id} {kind} send failed: {error}",
                     self.plugin_id
                 );
-                self.error = Some(error.to_string());
+                self.set_error(error.to_string());
                 return;
             }
             log::info!(
@@ -5899,7 +5785,7 @@ impl LivePythonPane {
                     "plugin::{}: send key events to CPython WASM: {error}",
                     self.plugin_id
                 );
-                self.error = Some(error.to_string());
+                self.set_error(error.to_string());
             }
             crate::app::view_trait::KeyDisposition::Consumed
         }
@@ -5909,13 +5795,13 @@ impl LivePythonPane {
         self.wants_close
     }
 
-    pub fn queue_outbound_event(&mut self, event: crate::protocol::PlexiEvent) {
+    pub fn queue_outbound_event(&mut self, event: plexi_protocol::PlexiEvent) {
         let _ = self.try_queue_outbound_event(event);
     }
 
     pub(crate) fn try_queue_outbound_event(
         &mut self,
-        event: crate::protocol::PlexiEvent,
+        event: plexi_protocol::PlexiEvent,
     ) -> Result<(), OutboundEventError> {
         cache_python_theme_for_relaunch(&mut self.config, &event);
         match encode_python_host_event(event) {
@@ -5933,7 +5819,7 @@ impl LivePythonPane {
                             "plugin::{}: queue host event to Python runtime: {error}",
                             self.plugin_id
                         );
-                        self.error = Some(error.to_string());
+                        self.set_error(error.to_string());
                     }
                     return Err(OutboundEventError::Send(error.to_string()));
                 }
@@ -5943,7 +5829,7 @@ impl LivePythonPane {
                     "plugin::{}: serialize host event for Python runtime: {error}",
                     self.plugin_id
                 );
-                self.error = Some(error.to_string());
+                self.set_error(error.to_string());
                 return Err(OutboundEventError::Encode(error.to_string()));
             }
         }
@@ -5994,7 +5880,7 @@ impl LivePythonPane {
         self.drain_runtime();
         if self.error.is_none() {
             if self.runtime.is_finished() {
-                self.frame_scheduler.stop();
+                self.stop_frame_scheduler();
                 // No guest is left to service timers; firing them would
                 // send to a dead runtime and misreport a clean exit.
                 self.timers.clear();
@@ -6011,7 +5897,7 @@ impl LivePythonPane {
                                 "plugin::{}: background render send failed: {error}",
                                 self.plugin_id
                             );
-                            self.error = Some(error.to_string());
+                            self.set_error(error.to_string());
                         }
                     }
                 }
@@ -6181,7 +6067,7 @@ impl LivePythonPane {
                 "plugin::{}: guest entered failed state: {exception}",
                 self.plugin_id
             );
-            self.error = Some(exception);
+            self.set_error(exception);
         }
     }
 
@@ -6333,6 +6219,7 @@ impl LivePythonPane {
         self.tree = None;
         self.tree_seq += 1;
         self.pending_trees.clear();
+        self.last_unexpected_tree_at = None;
         self.initialized = false;
         self.presence = PanePresence::default();
         self.ready = false;
@@ -6375,35 +6262,35 @@ impl LivePythonPane {
 }
 
 fn encode_python_host_event(
-    event: crate::protocol::PlexiEvent,
+    event: plexi_protocol::PlexiEvent,
 ) -> Result<Value, serde_json::Error> {
     serde_json::to_value(event)
 }
 
 /// One control event as the stdin line the guest reads.
-fn control_line(event: crate::protocol::PlexiEvent) -> Result<Vec<u8>, String> {
+fn control_line(event: plexi_protocol::PlexiEvent) -> Result<Vec<u8>, String> {
     let mut line = serde_json::to_vec(&encode_python_host_event(event).map_err(|e| e.to_string())?)
         .map_err(|error| error.to_string())?;
     line.push(b'\n');
     Ok(line)
 }
 
-fn control_line_len(event: crate::protocol::PlexiEvent) -> usize {
+fn control_line_len(event: plexi_protocol::PlexiEvent) -> usize {
     control_line(event).map_or(usize::MAX, |line| line.len())
 }
 
 /// Room for the answer to open request `request_id` for `pipe_id`: the
 /// longest `DirectedPipeOpened` or `DirectedPipeOpenRefused` it can get.
 fn answer_room(request_id: &str, pipe_id: &str) -> usize {
-    let opened = control_line_len(crate::protocol::PlexiEvent::DirectedPipeOpened {
+    let opened = control_line_len(plexi_protocol::PlexiEvent::DirectedPipeOpened {
         request_id: request_id.to_string(),
         pipe_id: pipe_id.to_string(),
         generation: u64::MAX,
     });
-    crate::protocol::PipeOpenRefusal::ALL
+    plexi_protocol::PipeOpenRefusal::ALL
         .into_iter()
         .map(|reason| {
-            control_line_len(crate::protocol::PlexiEvent::DirectedPipeOpenRefused {
+            control_line_len(plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
                 request_id: request_id.to_string(),
                 pipe_id: pipe_id.to_string(),
                 reason,
@@ -6420,10 +6307,10 @@ pub(crate) fn open_room_for_test(request_id: &str, pipe_id: &str) -> usize {
 
 /// Room for the longest `PipeClosed` of a connection named `pipe_id`.
 fn close_room(pipe_id: &str) -> usize {
-    crate::protocol::PipeCloseReason::ALL
+    plexi_protocol::PipeCloseReason::ALL
         .into_iter()
         .map(|reason| {
-            control_line_len(crate::protocol::PlexiEvent::PipeClosed {
+            control_line_len(plexi_protocol::PlexiEvent::PipeClosed {
                 pipe_id: pipe_id.to_string(),
                 generation: u64::MAX,
                 reason,
@@ -6930,7 +6817,7 @@ fn required_capability_for_python_plugin_command(
         ViewCommand::SpawnView { .. } => Some(Capability::SpawnView.as_str()),
         ViewCommand::SpawnPane { .. } => Some(Capability::PanesSpawn.as_str()),
         ViewCommand::ForwardPaneRequest {
-            request: crate::protocol::HostRequest::FocusPane { .. },
+            request: plexi_protocol::HostRequest::FocusPane { .. },
             ..
         } => Some(Capability::PanesControl.as_str()),
         // Raw WASM capability string, not a `Capability` variant (same literal as WIT).
@@ -6988,6 +6875,15 @@ impl AdmissionRun {
 struct LaunchAdmissionMemo(std::cell::RefCell<HashMap<(String, String), AdmissionRun>>);
 
 impl LaunchAdmissionMemo {
+    fn next_summary_deadline(&self) -> Option<Instant> {
+        self.0
+            .borrow()
+            .values()
+            .filter(|run| run.suppressed > 0)
+            .map(|run| run.last_info + ADMISSION_REPEAT_SUMMARY_EVERY)
+            .min()
+    }
+
     /// Write the count of every run whose minute is up. Called from the
     /// runtime's servicing tick, so a plugin that stops polling still has its
     /// repeats counted.
@@ -7147,14 +7043,14 @@ fn plugin_command_from_python_message(
     // its request id; the older name-only shapes are rejected (stint 1681).
     match message_type {
         "pipe_send" | "pipe_open_directed" => {
-            let request = serde_json::from_value::<crate::protocol::HostRequest>(message.clone())
+            let request = serde_json::from_value::<plexi_protocol::HostRequest>(message.clone())
                 .map_err(|error| {
                     format!(
                         "{message_type} needs a connection generation (pipe_send) or a request id (pipe_open_directed): {error}"
                     )
                 })?;
             return match request {
-                crate::protocol::HostRequest::PipeSend {
+                plexi_protocol::HostRequest::PipeSend {
                     generation,
                     payload,
                 } => Ok(Some(ViewCommand::DeliverPipeMessage {
@@ -7163,7 +7059,7 @@ fn plugin_command_from_python_message(
                     payload,
                     emitter: None,
                 })),
-                crate::protocol::HostRequest::PipeOpenDirected {
+                plexi_protocol::HostRequest::PipeOpenDirected {
                     request_id,
                     pipe_id,
                     target_pane_id,
@@ -7209,7 +7105,7 @@ fn plugin_command_from_python_message(
                 .iter()
                 .map(|stream| {
                     let schema_json = stream.get("schema_json")?.as_str()?;
-                    Some(crate::protocol::EventStreamDecl {
+                    Some(plexi_protocol::EventStreamDecl {
                         name: stream.get("name")?.as_str()?.to_string(),
                         schema: serde_json::from_str(schema_json).ok()?,
                         description: stream
@@ -7220,7 +7116,7 @@ fn plugin_command_from_python_message(
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(ViewCommand::PluginEventRequest {
-                request: crate::protocol::HostRequest::DeclareEventStreams { streams },
+                request: plexi_protocol::HostRequest::DeclareEventStreams { streams },
                 pane_id: None,
             })
         }
@@ -7242,7 +7138,7 @@ fn plugin_command_from_python_message(
                 .transpose()
                 .ok()?;
             Some(ViewCommand::PluginEventRequest {
-                request: crate::protocol::HostRequest::EmitEvent {
+                request: plexi_protocol::HostRequest::EmitEvent {
                     event: text("event"),
                     actor,
                     actor_id: message
@@ -7290,7 +7186,7 @@ fn plugin_command_from_python_message(
             })
         }
         "subscribe_event_streams" => Some(ViewCommand::PluginEventRequest {
-            request: crate::protocol::HostRequest::SubscribePluginEvents {
+            request: plexi_protocol::HostRequest::SubscribePluginEvents {
                 request_id: text("request_id"),
                 plugin_id: text("plugin_id"),
                 event_names: message
@@ -7314,7 +7210,7 @@ fn plugin_command_from_python_message(
             pane_id: None,
         }),
         "unsubscribe_event_streams" => Some(ViewCommand::PluginEventRequest {
-            request: crate::protocol::HostRequest::UnsubscribePluginEvents {
+            request: plexi_protocol::HostRequest::UnsubscribePluginEvents {
                 request_id: text("request_id"),
                 subscription_id: text("subscription_id"),
             },
@@ -7339,7 +7235,7 @@ fn plugin_command_from_python_message(
             emitter: None,
         }),
         "focus_pane" => Some(ViewCommand::ForwardPaneRequest {
-            request: crate::protocol::HostRequest::FocusPane {
+            request: plexi_protocol::HostRequest::FocusPane {
                 pane_id: message
                     .get("pane_id")
                     .and_then(Value::as_u64)
@@ -7351,7 +7247,7 @@ fn plugin_command_from_python_message(
         }),
         "run_update" => Some(ViewCommand::DeliverRunUpdate {
             originator_type_id: text("originator_type_id"),
-            event: crate::protocol::PlexiEvent::Resume,
+            event: plexi_protocol::PlexiEvent::Resume,
         }),
         "show_notification" => Some(ViewCommand::ShowNotification {
             notify_id: text("notify_id"),
@@ -7359,13 +7255,13 @@ fn plugin_command_from_python_message(
             source_context_id: 0,
             title: text("title"),
             body: text("body"),
-            kind: crate::protocol::NotifyKind::Message,
+            kind: plexi_protocol::NotifyKind::Message,
             options: Vec::new(),
             input_prompt: None,
             required: false,
             // The bridge message carries no scope, so it takes the shared
             // default rather than an invented one.
-            scope: crate::protocol::NotifyScope::default(),
+            scope: plexi_protocol::NotifyScope::default(),
             image_inline: None,
             image_pipe_id: None,
             timeout_secs: None,
@@ -7378,7 +7274,7 @@ fn plugin_command_from_python_message(
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
             path: text("path"),
-            mode: crate::protocol::PathTokenMode::Append,
+            mode: plexi_protocol::PathTokenMode::Append,
         }),
         "command_preview" => Some(ViewCommand::RequestCommandPreview {
             sender_pane_id: 0,
@@ -8842,22 +8738,90 @@ mod tests {
         );
     }
 
-    /// A run whose plugin stops polling still reports its count once the
-    /// minute is up, from the runtime's own servicing tick.
     #[test]
-    fn a_due_summary_is_written_without_another_request() {
-        use crate::broker::principal::Principal;
-        let logs = crate::testing::test_log::capture();
-        let memo = LaunchAdmissionMemo::default();
-        let pane = Principal::plugin_in_pane("logs", 913_007);
-        let granted = vec!["logs.read".to_string()];
-        let t0 = std::time::Instant::now();
+    fn admission_summary_wakes_an_idle_pane() {
+        assert_admission_summary_wake(false);
+    }
+
+    #[test]
+    fn admission_summary_wakes_a_fatal_pane() {
+        assert_admission_summary_wake(true);
+    }
+
+    fn admission_test_pane(dir: &Path) -> LivePythonPane {
+        std::fs::create_dir_all(dir).expect("create fixture app directory");
+        std::fs::write(dir.join("main.py"), "def init(size, args): return []\n")
+            .expect("write fixture app");
+        let mut config = state_test_config(dir, "test.admission-summary");
+        config.capabilities = vec!["logs.read".to_string()];
+        LivePythonPane::launch_for_test(config).expect("launch fixture pane")
+    }
+
+    fn record_admission_repeats(pane: &LivePythonPane, at: Instant) {
         for _ in 0..3 {
-            launch_set_admits(&pane, &granted, "logs.read", &memo, t0);
+            assert!(launch_set_admits(
+                &pane.principal(),
+                &pane.config.capabilities,
+                "logs.read",
+                &pane.launch_admissions,
+                at,
+            ));
         }
-        memo.summarize_due(t0 + std::time::Duration::from_secs(30));
-        assert!(!summary_lines(&logs).iter().any(|l| l.contains("repeated")));
-        memo.summarize_due(t0 + std::time::Duration::from_secs(61));
+    }
+
+    fn assert_admission_summary_wake(fatal: bool) {
+        let dir = tempdir().expect("profile directory");
+        let _profile = crate::config::set_test_profile_dir(dir.path().join("profile"));
+        let _shared = crate::config::set_test_shared_dir(dir.path().join("shared"));
+        let mut pane = admission_test_pane(&dir.path().join("app"));
+        // Finish startup before observing the idle wake so decoder activity
+        // cannot supply the pass that should come from the admission deadline.
+        pane.ensure_initialized(HEADLESS_INIT_VIEWPORT);
+        let startup_deadline =
+            Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(30));
+        while !pane.ready {
+            pane.drain_runtime();
+            assert!(
+                pane.error.is_none(),
+                "guest startup failed: {:?}",
+                pane.error
+            );
+            assert!(
+                Instant::now() < startup_deadline,
+                "guest never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if fatal {
+            pane.fail_for_test("fatal admission test guest");
+        }
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            predicted_dt: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run_ui(input.clone(), |_| {});
+        }
+
+        let logs = crate::testing::test_log::capture();
+        let remaining = Duration::from_secs(1);
+        let deadline = Instant::now() + remaining;
+        record_admission_repeats(&pane, deadline - ADMISSION_REPEAT_SUMMARY_EVERY);
+        let service = |pane: &mut LivePythonPane| {
+            ctx.run_ui(input.clone(), |ui| pane.service_external_io(ui.ctx()))
+                .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        let delay = service(&mut pane);
+        assert!(summary_lines(&logs).is_empty(), "summary written early");
+        assert!(
+            !delay.is_zero() && delay <= remaining,
+            "expected a delayed wake within {remaining:?}, got {delay:?}"
+        );
+        std::thread::sleep(delay);
+        let next_delay = service(&mut pane);
         assert_eq!(
             summary_lines(&logs),
             [format!(
@@ -8865,30 +8829,89 @@ mod tests {
                 admission_lines(&logs)[0].1
             )]
         );
+        assert_eq!(next_delay, Duration::MAX, "an empty memo needs no wake");
     }
 
-    /// The quit path cannot rely on Drop (exit_host ends in _exit):
-    /// an explicit flush writes the pending count and leaves nothing pending.
     #[test]
-    fn flush_writes_pending_counts_and_leaves_nothing_pending() {
-        use crate::broker::principal::Principal;
-        let logs = crate::testing::test_log::capture();
-        let memo = LaunchAdmissionMemo::default();
-        let pane = Principal::plugin_in_pane("logs", 913_008);
-        let granted = vec!["logs.read".to_string()];
-        let t0 = std::time::Instant::now();
-        for _ in 0..4 {
-            launch_set_admits(&pane, &granted, "logs.read", &memo, t0);
+    fn admission_summary_flushes_on_host_stop() {
+        assert_admission_summary_flushes_on_quit(
+            "host::wasm_python::tests::admission_summary_flushes_on_host_stop",
+            false,
+        );
+    }
+
+    #[test]
+    fn admission_summary_flushes_on_backend_exit() {
+        assert_admission_summary_flushes_on_quit(
+            "host::wasm_python::tests::admission_summary_flushes_on_backend_exit",
+            true,
+        );
+    }
+
+    /// Both quit routes end the child without dropping the pane. Inspect
+    /// the actual log file after exit to require each route to flush it.
+    fn assert_admission_summary_flushes_on_quit(test: &str, backend_exit: bool) {
+        const CHILD_PROFILE: &str = "PLEXI_TEST_ADMISSION_QUIT_PROFILE";
+        use crate::app::quit::ExitReason;
+        use crate::host::pane::ViewRuntime;
+
+        if let Some(profile) = std::env::var_os(CHILD_PROFILE).map(PathBuf::from) {
+            {
+                let _profile = crate::config::set_test_profile_dir(profile.clone());
+                crate::platform::logging::init(log::LevelFilter::Info, 7, true);
+            }
+            let mut h = crate::testing::HostHarness::from_profile_dir(&profile);
+            let pane_id = h.add_test_pane();
+            let mut pane = admission_test_pane(&profile.join("app"));
+            pane.set_pipe_owner(crate::host::scope::Scope::Pane {
+                pane_id,
+                context_id: h.app.windows[0].context_id,
+            });
+            record_admission_repeats(&pane, Instant::now());
+            h.app.windows[0]
+                .panes
+                .get_mut(&pane_id)
+                .unwrap()
+                .as_view_mut()
+                .unwrap()
+                .runtime = ViewRuntime::Python(Box::new(pane));
+
+            if backend_exit {
+                eframe::App::on_exit(&mut h.app);
+            } else {
+                h.app.request_quit(ExitReason::HostStop);
+                for _ in 0..2 {
+                    h.app.service_quit(&eframe::Frame::_new_kittest());
+                }
+            }
+            panic!("quit returned without exiting");
         }
-        memo.flush(t0);
-        assert_eq!(summary_lines(&logs).len(), 1);
-        assert!(summary_lines(&logs)[0].starts_with("admission: repeated 3 times"));
-        memo.flush(t0);
-        drop(memo);
+
+        let dir = tempdir().expect("child profile");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD_PROFILE, dir.path())
+            .spawn()
+            .expect("start child test");
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("read child status") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("kill hung child");
+                child.wait().expect("reap hung child");
+                panic!("quit timed out");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let log = std::fs::read_to_string(dir.path().join("plexi.log")).expect("read child log");
+        assert!(status.success(), "quit exited with {status}\n{log}");
         assert_eq!(
-            summary_lines(&logs).len(),
+            log.matches("admission: repeated 2 times since the last trace:")
+                .count(),
             1,
-            "nothing left pending after a flush"
+            "quit must flush the pending count exactly once\n{log}",
         );
     }
 
@@ -9070,7 +9093,7 @@ mod tests {
         .expect("message decodes");
         assert!(
             matches!(supported, crate::app::view_trait::ViewCommand::ShowNotification {
-            kind: crate::protocol::NotifyKind::Message, options, image_inline: None, ..
+            kind: plexi_protocol::NotifyKind::Message, options, image_inline: None, ..
         } if options.is_empty())
         );
         let error = match plugin_command_from_python_message("test-plugin", &serde_json::json!({
@@ -9130,7 +9153,7 @@ mod tests {
         let payload = python_init_payload(&config, Some(json!({})), (480.0, 320.0))
             .expect("single-scope seed");
 
-        assert_eq!(payload["protocol"], crate::protocol::PROTOCOL_VERSION);
+        assert_eq!(payload["protocol"], plexi_protocol::PROTOCOL_VERSION);
     }
 
     #[test]
@@ -9141,7 +9164,7 @@ mod tests {
 
         cache_python_theme_for_relaunch(
             &mut config,
-            &crate::protocol::PlexiEvent::Theme {
+            &plexi_protocol::PlexiEvent::Theme {
                 colors: colors.clone(),
             },
         );
@@ -11132,13 +11155,13 @@ mod tests {
 
     #[test]
     fn python_host_event_wire_delivers_cross_runtime_plugin_events() {
-        let wire = encode_python_host_event(crate::protocol::PlexiEvent::PluginEvent {
+        let wire = encode_python_host_event(plexi_protocol::PlexiEvent::PluginEvent {
             subscription_id: "sub-1".to_string(),
             plugin_id: "wasm-counter".to_string(),
             event: "count.changed".to_string(),
             event_id: 7,
             resource_id: "counter-1".to_string(),
-            trigger_mode: crate::protocol::TriggerMode::Conversation,
+            trigger_mode: plexi_protocol::TriggerMode::Conversation,
             summary: Some("Count changed".to_string()),
             payload: Some(json!({"count": 2})),
             state_ref: None,
@@ -11168,7 +11191,7 @@ mod tests {
         assert!(matches!(
             subscribe,
             crate::app::view_trait::ViewCommand::PluginEventRequest {
-                request: crate::protocol::HostRequest::SubscribePluginEvents {
+                request: plexi_protocol::HostRequest::SubscribePluginEvents {
                     request_id,
                     plugin_id,
                     event_names,
@@ -11195,7 +11218,7 @@ mod tests {
         assert!(matches!(
             emit,
             crate::app::view_trait::ViewCommand::PluginEventRequest {
-                request: crate::protocol::HostRequest::EmitEvent {
+                request: plexi_protocol::HostRequest::EmitEvent {
                     event,
                     payload: Some(payload),
                     ..

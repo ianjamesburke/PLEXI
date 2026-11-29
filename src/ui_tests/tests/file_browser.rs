@@ -1,5 +1,64 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn file_browser_shift_down_clears_open_refusal() {
+    check_shift_down_open_refusal(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn screenshot_file_browser_shift_down_clears_open_refusal() {
+    check_shift_down_open_refusal(Some(&evidence_png!()));
+}
+
+#[cfg(unix)]
+fn check_shift_down_open_refusal(screenshot: Option<&str>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical fixture path");
+    let folder = root.join("explorer");
+    std::fs::create_dir(&folder).expect("create Explorer folder");
+    let outside = root.join("outside.md");
+    std::fs::write(&outside, "# Outside\n").expect("write outside file");
+    std::os::unix::fs::symlink(&outside, folder.join("a-link.md")).expect("create outgoing link");
+    // Explorer sorts by newest first by default.
+    std::fs::File::create(folder.join("b-local.md"))
+        .expect("create local file")
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .expect("sort the local file below the link");
+
+    let mut h = PlexiUiHarness::new_sized(720.0, 520.0);
+    h.open_file_browser(folder);
+    h.run_steps(3);
+
+    let warning = "The selected file is outside this folder";
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let paints = |h: &mut PlexiUiHarness, label| {
+        h.harness().output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+        })
+    };
+    assert!(paints(&mut h, warning), "the outgoing link must be refused");
+
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowDown);
+    h.run_steps(2);
+
+    assert!(
+        paints(&mut h, "2 items · selected:   2"),
+        "Shift+Down must extend the selection"
+    );
+    assert!(
+        !paints(&mut h, warning),
+        "the refusal must clear when Shift+Down moves to the local file"
+    );
+    if let Some(path) = screenshot {
+        h.save_screenshot(path)
+            .expect("render Explorer after Shift+Down");
+    }
+}
+
 #[test]
 fn screenshot_file_browser_middle_elision_distinguishes_suffixes() {
     let dir = tempfile::tempdir().unwrap();
@@ -93,7 +152,7 @@ fn pane_key_ipc_drives_native_file_browser_handle_key() {
     let rf_dir = tempfile::tempdir().expect("tempdir");
     let rf = rf_dir.path().join("key-response.json");
     h.with_app_mut(|app| {
-        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, crate::protocol::HostRequest::KeyPane {
+        app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::KeyPane {
             pane_id,
             key: "enter".to_string(),
             response_file: Some(rf.to_string_lossy().into_owned()),
@@ -183,7 +242,7 @@ fn explorer_with_one_file(
     PlexiUiHarness,
     tempfile::TempDir,
     std::path::PathBuf,
-    crate::spatial::tiling::PaneId,
+    plexi_host_model::model::PaneId,
 ) {
     explorer_with_one_file_after(width, height, |_| {})
 }
@@ -198,7 +257,7 @@ fn explorer_with_one_file_after(
     PlexiUiHarness,
     tempfile::TempDir,
     std::path::PathBuf,
-    crate::spatial::tiling::PaneId,
+    plexi_host_model::model::PaneId,
 ) {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join(format!(
@@ -1166,6 +1225,30 @@ fn screenshot_file_browser_action_palette_and_intent_preview_chip() {
     h.run_steps(2);
     h.save_screenshot(&evidence_png!("_search_todo"))
         .expect("render file_browser search with `todo`");
+}
+
+#[test]
+fn screenshot_file_browser_open_with_default_app_hint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("project-notes");
+    std::fs::create_dir(&root).expect("create project folder");
+    std::fs::write(root.join("meeting-notes.txt"), b"Project meeting notes\n")
+        .expect("write selected file");
+
+    let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
+    h.open_file_browser(root);
+    h.run_steps(3);
+    h.harness().key_press(egui::Key::Slash);
+    h.run_steps(2);
+    h.harness()
+        .input_mut()
+        .events
+        .push(egui::Event::Text("open-default".to_string()));
+    h.run_steps(2);
+
+    assert!(h.host_has_label("Open with default app: meeting-notes.txt [Enter]"));
+    h.save_screenshot(&evidence_png!())
+        .expect("render the default app intent hint");
 }
 
 #[test]

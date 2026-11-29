@@ -56,8 +56,8 @@ use crate::app::permissions::PluginPermissions;
 use crate::app::PlexiApp;
 use crate::config::set_test_profile_dir;
 use crate::host::pane::{Pane, ViewPane, ViewRuntime};
-use crate::protocol::HostRequest;
-use crate::spatial::tiling::PaneId;
+use plexi_protocol::HostRequest;
+use plexi_host_model::model::PaneId;
 use egui::RawInput;
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc};
@@ -187,7 +187,7 @@ pub(crate) fn scratch_context_root(label: &str) -> std::path::PathBuf {
 /// let pane = h.add_test_pane();
 /// h.inject_ipc(HostRequest::SetPipStatus {
 ///     pane_id: pane,
-///     status: crate::protocol::PipStatus::Green,
+///     status: plexi_protocol::PipStatus::Green,
 /// });
 /// h.run_frames(1);
 /// ```
@@ -1088,6 +1088,10 @@ mod flow_tests;
 mod harness_tests;
 #[cfg(test)]
 mod agent_chat_tests;
+#[cfg(all(test, unix))]
+mod agent_result_tests;
+#[cfg(all(test, unix))]
+mod agent_submission_tests;
 
 #[cfg(test)]
 mod agent_security_tests;

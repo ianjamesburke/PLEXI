@@ -225,7 +225,7 @@ fn config_chooser_disables_repo_row_outside_workspace() {
         .query_by_label("Open config: this repo")
         .is_some());
     h.with_app(|app| {
-        let picker = app.host.picker(crate::host::picker::PickerId::Palette).unwrap();
+        let picker = app.host.picker(plexi_host_model::picker::PickerId::Palette).unwrap();
         let row = picker
             .rows()
             .iter()
@@ -259,9 +259,9 @@ fn seed_palette_agent_panes(h: &mut PlexiUiHarness) -> (u64, u64, u64) {
                 pane_group: None,
                 linked_pane_id: None,
                 overlay_replaced: None,
-                agent: Some(crate::protocol::PaneAgentState {
+                agent: Some(plexi_protocol::PaneAgentState {
                     pane_id,
-                    state: crate::protocol::AgentState::Working,
+                    state: plexi_protocol::AgentState::Working,
                     agent: "claude-code".to_string(),
                     detail: None,
                     session_id: None,
@@ -376,11 +376,11 @@ fn palette_finds_agent_pane_by_name_with_default_config() {
         h.with_app_mut(|app| {
             let rows = app
                 .host
-                .picker(crate::host::picker::PickerId::Palette)
+                .picker(plexi_host_model::picker::PickerId::Palette)
                 .map_or(0, |picker| picker.rows().len());
             for _ in 0..rows {
-                app.apply_palette_command(crate::host::picker::PickerCommand::Move(
-                    crate::host::picker::Step::Up,
+                app.apply_palette_command(plexi_host_model::picker::PickerCommand::Move(
+                    plexi_host_model::picker::Step::Up,
                 ));
             }
         });
@@ -416,7 +416,7 @@ fn commands_stop_never_lists_files_or_agents() {
     h.with_app(|app| {
         let picker = app
             .host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker");
         assert_eq!(picker.active_stop().id, "commands");
     });
@@ -439,7 +439,7 @@ fn screenshot_command_palette_agent_fleet() {
         let agent_pane = |app: &mut crate::app::PlexiApp,
                           pane_name: &str,
                           agent: &str,
-                          state: crate::protocol::AgentState,
+                          state: plexi_protocol::AgentState,
                           detail: Option<&str>| {
             let pane_id = app.host.alloc_pane_id();
             let pane = Pane::View(Box::new(ViewPane {
@@ -456,7 +456,7 @@ fn screenshot_command_palette_agent_fleet() {
                 pane_group: None,
                 linked_pane_id: None,
                 overlay_replaced: None,
-                agent: Some(crate::protocol::PaneAgentState {
+                agent: Some(plexi_protocol::PaneAgentState {
                     pane_id,
                     state,
                     agent: agent.to_string(),
@@ -474,7 +474,7 @@ fn screenshot_command_palette_agent_fleet() {
             app,
             "codex",
             "reviewer",
-            crate::protocol::AgentState::Working,
+            plexi_protocol::AgentState::Working,
             Some("Read"),
         );
         let win = &mut app.windows[app.active_window];
@@ -506,13 +506,13 @@ fn screenshot_command_palette_agent_fleet() {
         let mut squad: Vec<(u64, Pane)> = [
             (
                 "claude-code",
-                crate::protocol::AgentState::Working,
+                plexi_protocol::AgentState::Working,
                 Some("Edit"),
             ),
-            ("claude-code", crate::protocol::AgentState::Idle, None),
+            ("claude-code", plexi_protocol::AgentState::Idle, None),
             (
                 "claude-code",
-                crate::protocol::AgentState::Blocked,
+                plexi_protocol::AgentState::Blocked,
                 Some("Bash(just pr-install)"),
             ),
         ]
@@ -758,7 +758,7 @@ fn palette_picker(h: &PlexiUiHarness) -> (String, &'static str, Option<String>) 
     h.with_app(|app| {
         let picker = app
             .host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker");
         (
             picker.query().to_owned(),
@@ -868,7 +868,7 @@ fn palette_activations() -> Vec<String> {
 fn palette_row_keys(h: &PlexiUiHarness) -> Vec<String> {
     h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .map(|picker| {
                 picker
                     .rows()
@@ -883,7 +883,7 @@ fn palette_row_keys(h: &PlexiUiHarness) -> Vec<String> {
 fn palette_row_title(h: &PlexiUiHarness, index: usize) -> String {
     h.with_app(|app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .expect("palette picker")
             .rows()[index]
             .title
@@ -1308,6 +1308,7 @@ fn palette_commands_stop() {
     );
     h.harness().get_by_label("CONTEXTS");
     h.harness().get_by_label("COMMANDS");
+    assert_layout_surface(&h, "scope_switcher");
     h.save_screenshot(&evidence_png!("_empty"))
         .expect("render failed");
 
@@ -1382,9 +1383,9 @@ fn wait_for_palette(h: &mut PlexiUiHarness, what: &str, done: impl Fn(&PlexiApp)
     }
 }
 
-fn palette_preview(app: &PlexiApp) -> Option<crate::host::picker::PreviewStatus> {
+fn palette_preview(app: &PlexiApp) -> Option<plexi_host_model::picker::PreviewStatus> {
     app.host
-        .picker(crate::host::picker::PickerId::Palette)
+        .picker(plexi_host_model::picker::PickerId::Palette)
         .and_then(|picker| picker.preview().cloned())
 }
 
@@ -1420,12 +1421,171 @@ fn seed_files_workspace(root: &std::path::Path) {
         .expect("write photo");
 }
 
+/// The three scope icons sit inside the search box, name their scope, and a
+/// long query stops showing before the first icon at every size.
+#[test]
+fn palette_scope_icons_sit_in_the_search_box_clear_of_typed_text() {
+    for (width, scale) in [(1168.0, 1.0), (360.0, 1.0), (1168.0, 1.5)] {
+        let mut h = PlexiUiHarness::new_sized_scaled(width, 800.0, scale);
+        add_focused_pane(&mut h);
+        reopen_palette(&mut h);
+        type_palette_text(&mut h, &"k".repeat(60));
+        h.run_steps(2);
+        let tabs: Vec<_> = ["Commands", "Files", "Agents"]
+            .map(|name| {
+                h.harness()
+                    .get_by_role_and_label(egui::accesskit::Role::Tab, name)
+                    .rect()
+            })
+            .into();
+        let field = h
+            .harness()
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .map(|node| node.rect())
+            .find(|rect| rect.contains_rect(tabs[0]))
+            .expect("a search box holds the icons");
+        for tab in &tabs {
+            assert!(field.contains_rect(*tab), "{width}x{scale}: {tab:?} in {field:?}");
+            assert!(tab.width() >= 20.0 && tab.height() >= 20.0, "{tab:?}");
+        }
+        assert!(tabs.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+        let text_right = painted_text_clip_right(&mut h, "kkkk");
+        assert!(
+            text_right <= tabs[0].left(),
+            "{width}x{scale}: typed text shows to {text_right}, icons start {}",
+            tabs[0].left()
+        );
+    }
+}
+
+#[test]
+fn palette_scope_switcher_preserves_focus_and_query() {
+    let mut h = palette_harness();
+    reopen_palette(&mut h);
+    type_palette_text(&mut h, "keyboard");
+    h.run_steps(2);
+    assert_layout_surface(&h, "scope_switcher");
+    h.harness().get_by_label("files");
+    let trace = crate::testing::test_log::capture();
+    h.harness().key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert_eq!(palette_picker(&h).1, "files");
+    h.harness().get_by_label("agents");
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    h.run_steps(2);
+    assert_eq!(palette_picker(&h).1, "commands");
+    h.harness()
+        .get_by_role_and_label(egui::accesskit::Role::Tab, "Agents")
+        .click();
+    h.run_steps(2);
+    let (query, stop, _) = palette_picker(&h);
+    assert_eq!((query.as_str(), stop), ("keyboard", "agents"));
+    h.with_app(|app| {
+        assert_eq!(
+            app.ctx.memory(|memory| memory.focused()),
+            Some(egui::Id::new("palette_search")),
+        );
+    });
+    let stops: Vec<_> = trace
+        .records()
+        .into_iter()
+        .filter(|(_, line)| line.starts_with("picker: stop '"))
+        .collect();
+    assert_eq!(
+        stops,
+        ["files", "commands", "agents"].map(|stop| (
+            log::Level::Info,
+            format!("picker: stop '{stop}'"),
+        )),
+    );
+
+    wait_for_palette(&mut h, "Agents results settled", |app| {
+        app.palette_agents_load_count() >= 1
+    });
+    let commands = h
+        .harness()
+        .get_by_role_and_label(egui::accesskit::Role::Tab, "Commands")
+        .rect()
+        .center();
+    press_at(&mut h, commands);
+    assert_eq!(palette_picker(&h).1, "commands");
+    wait_for_palette(&mut h, "Commands results restored", |app| {
+        app.palette_selected_key().as_deref() == Some("commands:cmd/toggle_shortcuts")
+    });
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    h.harness().get_by_label("back");
+    assert!(h.harness().query_by_label("Scope").is_none());
+}
+
+fn check_palette_scope_switcher_states(mut capture: impl FnMut(&mut PlexiUiHarness, &str, &str)) {
+    use plexi_host_model::picker::PreviewStatus;
+    use egui_kittest::kittest::by;
+
+    for (name, width, height, scale) in [
+        ("normal", 1168.0, 800.0, 1.0),
+        ("narrow", 360.0, 680.0, 1.0),
+        ("raised", 1168.0, 900.0, 1.5),
+    ] {
+        let mut h = PlexiUiHarness::new_sized_scaled(width, height, scale);
+        let root = root_context_in_workspace(&mut h);
+        seed_files_workspace(&root);
+        seed_palette_waiting_agent(&mut h);
+        h.step();
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+        h.run_steps(3);
+        for (stop, label) in [("commands", "Commands"), ("files", "Files"), ("agents", "Agents")] {
+            assert_eq!(palette_picker(&h).1, stop);
+            if stop == "files" {
+                wait_for_palette(&mut h, "seeded Files results", |app| {
+                    matches!(palette_preview(app), Some(PreviewStatus::Ready { .. }))
+                });
+            } else if stop == "agents" {
+                wait_for_palette(&mut h, "seeded Agents results", |app| {
+                    app.palette_agents_load_count() == 1
+                });
+                assert!(h
+                    .harness()
+                    .query_all_by_label("release-reviewer")
+                    .next()
+                    .is_some());
+            }
+            assert!(palette_picker(&h).2.is_some(), "{name} {stop} has results");
+            h.harness().get(
+                by().role(egui::accesskit::Role::Tab)
+                    .label(label)
+                    .predicate(|node| node.is_selected() == Some(true)),
+            );
+            assert_layout_surface(&h, "scope_switcher");
+            capture(&mut h, name, stop);
+            h.harness().key_press(egui::Key::Tab);
+            h.run_steps(2);
+        }
+    }
+}
+
+#[test]
+fn palette_scope_switcher_states() {
+    check_palette_scope_switcher_states(|_, _, _| {});
+}
+
+#[test]
+fn screenshot_palette_scope_switcher_states() {
+    check_palette_scope_switcher_states(|h, size, stop| {
+        h.save_screenshot(&evidence_png!(format!("_{size}_{stop}")))
+            .expect("render failed");
+    });
+}
+
 /// Stint 1392: Tab from Commands lists the active context's files with an
 /// always-on preview: text, an image, the empty state, and no preview half
 /// below the compact modal width.
 #[test]
 fn palette_files_stop_with_preview() {
-    use crate::host::picker::{PreviewBody, PreviewStatus};
+    use plexi_host_model::picker::{PreviewBody, PreviewStatus};
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let root = root_context_in_workspace(&mut h);
     seed_files_workspace(&root);
@@ -1467,7 +1627,7 @@ fn palette_files_stop_with_preview() {
     h.with_app_mut(|app| app.set_palette_query("zzzqqq"));
     wait_for_palette(&mut h, "empty answer", |app| {
         app.host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .is_some_and(|picker| !picker.is_loading() && picker.rows().is_empty())
     });
     h.harness().get_by_label("No matching files");
@@ -1502,7 +1662,7 @@ fn palette_files_stop_with_preview() {
 
 #[test]
 fn palette_files_read_shows_root_readme_first() {
-    use crate::host::picker::{PickerId, PreviewBody, PreviewStatus};
+    use plexi_host_model::picker::{PickerId, PreviewBody, PreviewStatus};
 
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let root = root_context_in_workspace(&mut h);
@@ -1543,10 +1703,8 @@ fn palette_files_read_shows_root_readme_first() {
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
 
-#[test]
-fn palette_agents_stop_with_preview() {
-    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
-    add_focused_pane(&mut h);
+fn seed_palette_waiting_agent(h: &mut PlexiUiHarness) {
+    add_focused_pane(h);
     h.with_app_mut(|app| {
         let id = app.host.alloc_pane_id();
         let mut term = TerminalPane::fixture(
@@ -1587,6 +1745,12 @@ fn palette_agents_stop_with_preview() {
             })
             .unwrap();
     });
+}
+
+#[test]
+fn palette_agents_stop_with_preview() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
+    seed_palette_waiting_agent(&mut h);
     reopen_palette(&mut h);
     for _ in 0..2 {
         h.harness().key_press(egui::Key::Tab);

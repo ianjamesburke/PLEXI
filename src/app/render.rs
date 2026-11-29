@@ -1,7 +1,8 @@
 //! Rendering helpers extracted from the main `eframe::App::update()` loop.
 
 use super::{ClickFlash, PlexiApp};
-use crate::spatial::tiling::{PaneId, PlexiBehavior};
+use plexi_host_model::model::PaneId;
+use crate::spatial::tiling::PlexiBehavior;
 use egui::{Stroke, StrokeKind};
 use egui_tiles::Tile;
 use std::collections::HashMap;
@@ -129,19 +130,17 @@ impl PlexiApp {
         crate::platform::logging::time_drain("drain_pane_cmd_channel", || {
             self.drain_pane_cmd_channel()
         });
-        if self.shutdown_requested {
+        if let Some((reply, restart)) = self.quit_coordinator.take_host_stop() {
             crate::app::quit::trace("host_stop_received");
-            self.shutdown_requested = false;
-            self.request_quit(crate::app::quit::ExitReason::HostStop);
+            self.request_host_stop(reply, restart);
             return;
         }
         self.drain_update_events();
         crate::platform::logging::time_drain("refresh_command_palette", || {
             self.refresh_command_palette()
         });
-        if self.update_quit_pending {
+        if self.quit_coordinator.take_update_restart() {
             crate::app::quit::trace("update_restart_received");
-            self.update_quit_pending = false;
             // Plexi starts this quit itself, so it asks about unsaved work and
             // working agents the way Cmd+Q does (stint 1538).
             let reason = crate::app::quit::ExitReason::UpdateRestart;
@@ -239,7 +238,7 @@ impl PlexiApp {
             })
             .collect();
         for (win_idx, pid, child_ctx_id) in targets {
-            let state = crate::host::context_state::ContextState::compute(
+            let state = crate::host::context_state::compute_context_state(
                 child_ctx_id,
                 self.router.as_slice(),
                 &self.windows,
@@ -367,14 +366,14 @@ impl PlexiApp {
                 // have zero portal panes; when the list is empty ALL portal work
                 // below is skipped (#2023).
                 let active_win = self.active_window;
-                let portal_panes: Vec<(crate::spatial::tiling::PaneId, u64)> = self.windows[active_win]
+                let portal_panes: Vec<(plexi_host_model::model::PaneId, u64)> = self.windows[active_win]
                     .panes
                     .iter()
                     .filter_map(|(pid, p)| p.portal_target().map(|cid| (*pid, cid)))
                     .collect();
 
                 // Build portal preview data before taking the mutable ctx borrow.
-                let portal_info: std::collections::HashMap<crate::spatial::tiling::PaneId, crate::spatial::tiling::PortalPreview> = {
+                let portal_info: std::collections::HashMap<plexi_host_model::model::PaneId, crate::spatial::tiling::PortalPreview> = {
                     let mut map = std::collections::HashMap::new();
                     for &(pane_id, child_ctx_id) in &portal_panes {
                         let ctx_entry = self.router.iter().find(|c| c.context_id == child_ctx_id);
@@ -434,14 +433,14 @@ impl PlexiApp {
                                                     .is_some_and(|s| s.is_failure())
                                         });
                                     let activity = if is_error_exit {
-                                        Some(crate::protocol::AgentState::Interrupted)
+                                        Some(plexi_protocol::AgentState::Interrupted)
                                     } else {
                                         pane_ref
                                             .and_then(|p| {
                                                 p.effective_activity().cloned().or_else(|| {
                                                     p.as_terminal().and_then(|t| {
                                                         t.standby_session.as_ref().map(|_| {
-                                                            crate::protocol::AgentState::NeedsYou
+                                                            plexi_protocol::AgentState::NeedsYou
                                                         })
                                                     })
                                                 })
@@ -466,7 +465,7 @@ impl PlexiApp {
                                 })
                             })
                             .collect();
-                        let computed_state = crate::host::context_state::ContextState::compute(
+                        let computed_state = crate::host::context_state::compute_context_state(
                             child_ctx_id,
                             self.router.as_slice(),
                             &self.windows,
@@ -480,7 +479,7 @@ impl PlexiApp {
                             && computed_state.pane_count == 0
                             && matches!(
                                 computed_state.status,
-                                crate::host::context_state::ContextStatus::Idle
+                                plexi_protocol::ContextStatus::Idle
                             ) {
                             existing_state.cloned().unwrap_or(computed_state)
                         } else {
@@ -516,7 +515,7 @@ impl PlexiApp {
                 // the active window has no portal panes.
                 crate::platform::ui_profile::time("portal_state", || {
                     for &(pid, child_ctx_id) in &portal_panes {
-                        let computed = crate::host::context_state::ContextState::compute(
+                        let computed = crate::host::context_state::compute_context_state(
                             child_ctx_id,
                             self.router.as_slice(),
                             &self.windows,
@@ -530,7 +529,7 @@ impl PlexiApp {
                                 && computed.pane_count == 0
                                 && matches!(
                                     computed.status,
-                                    crate::host::context_state::ContextStatus::Idle
+                                    plexi_protocol::ContextStatus::Idle
                                 )
                                 && portal.context_state.is_some()
                             {
@@ -1042,7 +1041,7 @@ impl PlexiApp {
                 let context_id = self.router.active().context_id;
                 self.ensure_authoritative_strip(context_id);
                 let layout = self.active_strip_layout();
-                self.host.set_strip_layout(context_id, layout);
+                self.publish_strip_layout(context_id, layout);
 
                 // ── Pane swap animation overlays ────────────────────────────────────────
                 {
@@ -1178,7 +1177,7 @@ impl PlexiApp {
         self.draw_config_notice(&ctx);
 
         // Quit confirmation overlay
-        if self.confirm_quit() && self.quit_press_count > 0 {
+        if self.confirm_quit() && self.quit_coordinator.keyboard_presses() > 0 {
             if self.keyboard_quit_timed_out(std::time::Instant::now()) {
                 self.reset_keyboard_quit_confirmation();
             } else {

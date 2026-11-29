@@ -6,7 +6,7 @@ use crate::host::command::Placement;
 use crate::host::context::{replace_child, Window};
 use crate::host::keys::Direction;
 use crate::host::pane::{Pane, TerminalPane};
-use crate::spatial::tiling::PaneId;
+use plexi_host_model::model::PaneId;
 use egui_term::BackendCommand;
 use egui_tiles::{Container, Tile, TileId};
 use std::collections::{HashMap, HashSet};
@@ -74,7 +74,7 @@ impl PlexiApp {
                 },
                 plugin_id.clone(),
             )],
-            crate::protocol::PipeCloseReason::PeerClosed,
+            plexi_protocol::PipeCloseReason::PeerClosed,
         );
         // No router lookup here, so the event is global-only.
         crate::host::event_log::emit_scoped(
@@ -87,6 +87,26 @@ impl PlexiApp {
             },
             None,
         );
+        // An ephemeral terminal that exited while covered gets its exit rule now.
+        if let Some(term) = self.windows[win_idx]
+            .panes
+            .get(&pane_id)
+            .and_then(Pane::as_terminal)
+            .filter(|term| term.exited && term.ephemeral)
+        {
+            use crate::host::pane_lifecycle::ExitStatus;
+            use egui_term::PtyExitStatus;
+            let status = match term.exit_status {
+                Some(ExitStatus::Code(code)) => PtyExitStatus::Code(code),
+                Some(ExitStatus::Signal(signal)) => PtyExitStatus::Signal(signal),
+                Some(ExitStatus::Unknown) | None => PtyExitStatus::Unknown,
+            };
+            log::info!("pty: pane {pane_id} uncovered after its exit; applying the exit rule");
+            if let Err(error) = self.pty_event_tx.send((pane_id, egui_term::PtyEvent::Exit(status))) {
+                log::error!("pty: pane {pane_id} exit rule not queued: {error}");
+            }
+            self.ctx.request_repaint();
+        }
         true
     }
 }
@@ -101,7 +121,7 @@ fn overlay_close_ids(manifest_id: &str, runtime_type_id: &str) -> (String, Strin
     (manifest_id.to_string(), runtime_type_id.to_string())
 }
 
-/// Pick the default [`crate::protocol::SubContextLayout`] from `pane_count`
+/// Pick the default [`plexi_protocol::SubContextLayout`] from `pane_count`
 /// when `--layout` is omitted in `plexi context sub`.
 ///
 /// `egui_tiles::Grid` (and the portal minimap's `collect_tile_rects`) arranges
@@ -109,20 +129,20 @@ fn overlay_close_ids(manifest_id: &str, runtime_type_id: &str) -> (String, Strin
 /// which only fills a multi-row rectangle without empty cells when `pane_count`
 /// is a perfect square (`4` → 2×2, `9` → 3×3, `16` → 4×4, …). Any non-square
 /// multi-pane count (`2`, `3`, `5`, `6`, `7`, `8`, …) would leave dead cells in
-/// a 2D grid, so it defaults to [`crate::protocol::SubContextLayout::Columns`]
+/// a 2D grid, so it defaults to [`plexi_protocol::SubContextLayout::Columns`]
 /// (N equal full-height columns, zero empty cells). A single pane has no
 /// container wrapper in [`build_squad_tree`] regardless of layout.
-pub(crate) fn default_squad_layout(pane_count: usize) -> crate::protocol::SubContextLayout {
+pub(crate) fn default_squad_layout(pane_count: usize) -> plexi_protocol::SubContextLayout {
     if pane_count >= 4 {
         let root = (pane_count as f64).sqrt() as usize;
         if root * root == pane_count {
-            return crate::protocol::SubContextLayout::Tiled;
+            return plexi_protocol::SubContextLayout::Tiled;
         }
     }
     if pane_count <= 1 {
-        crate::protocol::SubContextLayout::Tiled
+        plexi_protocol::SubContextLayout::Tiled
     } else {
-        crate::protocol::SubContextLayout::Columns
+        plexi_protocol::SubContextLayout::Columns
     }
 }
 
@@ -143,7 +163,7 @@ pub(crate) fn default_squad_pane_name(context_name: &str, idx: usize) -> String 
 /// rootless window is not a state the host can render.
 pub(crate) fn build_squad_tree(
     pane_ids: &[PaneId],
-    layout: crate::protocol::SubContextLayout,
+    layout: plexi_protocol::SubContextLayout,
 ) -> (egui_tiles::Tree<PaneId>, TileId) {
     assert!(
         !pane_ids.is_empty(),
@@ -156,8 +176,8 @@ pub(crate) fn build_squad_tree(
         first_tile
     } else {
         match layout {
-            crate::protocol::SubContextLayout::Tiled => tiles.insert_grid_tile(pane_tiles),
-            crate::protocol::SubContextLayout::Columns => tiles.insert_horizontal_tile(pane_tiles),
+            plexi_protocol::SubContextLayout::Tiled => tiles.insert_grid_tile(pane_tiles),
+            plexi_protocol::SubContextLayout::Columns => tiles.insert_horizontal_tile(pane_tiles),
         }
     };
     (egui_tiles::Tree::new("plexi", root, tiles), first_tile)
@@ -836,7 +856,7 @@ impl PlexiApp {
         // are reachable.
         self.retire_directed_pipes_in_slots(
             &[closing],
-            crate::protocol::PipeCloseReason::PeerClosed,
+            plexi_protocol::PipeCloseReason::PeerClosed,
         );
         // Resolved up front, before Phase 3 takes a mutable borrow of
         // `self.windows[ctx_idx]` that would otherwise conflict with a
@@ -1018,7 +1038,7 @@ impl PlexiApp {
             if self.pane_mailboxes.remove(&pane_id).is_some() {
                 log::info!("pane_mailbox: pane_id={pane_id} cleared reason=closed");
             }
-            self.pane_results.entry(pane_id).or_default().pane_closed = true;
+            self.mark_panes_closed(&[pane_id]);
             self.reclaim_pane_worktree(pane_id);
             for name in self.scheduler.reap_pane(pane_id) {
                 log::info!("scheduler: routine '{name}' run ended — pane {pane_id} closed");
@@ -1948,7 +1968,7 @@ impl PlexiApp {
         self.adjust_active_or_remembered_pane_font_size(delta);
     }
 
-    /// Asks the focused plugin whether a user-initiated close may proceed. An plugin
+    /// Asks the focused plugin whether a user-initiated close may proceed. A plugin
     /// with unsaved work vetoes and shows its own prompt.
     pub(crate) fn focused_view_vetoes_close(&mut self) -> bool {
         let active = self.active_window;
@@ -2705,7 +2725,7 @@ mod insert_split_tile_tests {
 #[cfg(test)]
 mod squad_tree_tests {
     use super::build_squad_tree;
-    use crate::protocol::SubContextLayout;
+    use plexi_protocol::SubContextLayout;
 
     /// `--layout tiled` (the `context sub` default) builds a Grid container, so
     /// an agent squad renders as a near-square block rather than a strip.

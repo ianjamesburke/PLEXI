@@ -1,11 +1,11 @@
 [workspace]
-members = ["deps/eframe-0.34.3", "deps/egui-wgpu-0.34.3", "crates/distribution", "tools/gen_schema", "tools/gen_cli_docs", "tools/gen_config_docs", "sdk/wasm", "crates/daw-model", "crates/daw-engine", "crates/daw-bundle", "crates/daw-tools", "crates/video-model"]
+members = ["deps/eframe-0.34.3", "deps/egui-wgpu-0.34.3", "crates/distribution", "crates/plexi-protocol", "crates/plexi-host-model", "tools/gen_schema", "tools/gen_cli_docs", "tools/gen_config_docs", "sdk/wasm", "crates/daw-model", "crates/daw-engine", "crates/daw-bundle", "crates/daw-tools", "crates/video-model"]
 exclude = ["plugins/wasm-poc"]
 resolver = "2"
 
 [package]
 name = "plexi"
-version = "0.6.2"
+version = "0.6.5"
 edition = "2021"
 
 [package.metadata.bundle]
@@ -29,6 +29,8 @@ tempfile = "3"
 ignore = "0.4.35"
 trash = "5"
 plexi-distribution = { path = "crates/distribution" }
+plexi-protocol = { path = "crates/plexi-protocol" }
+plexi-host-model = { path = "crates/plexi-host-model" }
 anstream = "1"
 clap = { version = "4", features = ["derive", "string"] }
 clap_complete = "4"
@@ -58,7 +60,6 @@ serde_json = "1"
 toml = "0.8"
 toml_edit = "0.22"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-# Base64 decode for inline notification image attachments (#74).
 base64 = "0.22"
 crossbeam-queue = "0.3"
 include_dir = "0.7"
@@ -98,8 +99,6 @@ taffy = "0.5"
 # Single-app package artifact `.plexipkg` (stint 0015): gzipped tar + sha256 manifest.
 tar = "0.4"
 flate2 = "1"
-# Copies file and directory times when staging the plugin migration (stint 1413).
-filetime = "0.2"
 sha2 = "0.10"
 wasmtime = "43.0.2"
 wasmtime-wasi = "43.0.2"
@@ -208,7 +207,34 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 
+# Wasm guests are compiled by Cranelift inside tests. Unoptimized Cranelift
+# dominated the host suite (stint 1839); the dependencies that compile and
+# validate wasm are optimized in dev and test builds. Release is unchanged.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+[profile.dev.package.regalloc2]
+opt-level = 3
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+[profile.dev.package.wasmparser]
+opt-level = 3
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+[profile.dev.package.wasmtime]
+opt-level = 3
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+
 [dev-dependencies]
+plexi-host-model = { path = "crates/plexi-host-model", features = ["test-support"] }
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = "1"
 serde_yaml = "0.9"

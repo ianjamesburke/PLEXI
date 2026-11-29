@@ -7,12 +7,11 @@
 //! description, status summary and counts live in the body's hover tooltip,
 //! so no free-running text competes for the tile's width.
 
-use crate::host::context_state::ContextStatus;
-use crate::protocol::AgentState;
+use plexi_protocol::ContextStatus;
+use plexi_protocol::AgentState;
 use crate::render::terminal_pane::{render_name_bar_and_tabs, NameBarParams};
-use crate::spatial::tiling::{
-    paint_portal_minimap, PaneId, PortalPreview, TabBarAction, TabGroupInfo,
-};
+use plexi_host_model::model::PaneId;
+use crate::spatial::tiling::{paint_portal_minimap, PortalPreview, TabBarAction, TabGroupInfo};
 use crate::ui::style;
 use crate::ui::theme::Colors;
 use egui_tiles::TileId;

@@ -954,6 +954,8 @@ Wait for one or more child agent panes to finish via `plexi agent done` and pull
 
 Blocks until every specified child pane has reported completion (or exited/failed) or `--timeout` expires. Results pulled via `agent wait` are consumed so the host does not re-deliver them as a duplicate idle-batch turn to the parent pane.
 
+Exits 0 when every child reported `completed`, 1 when any child failed or exited without `agent done`, or on error; results print on both. Exits 2 when the host's `--timeout` expires, with nothing on stdout (with `--json`, the host's timeout reply): run the same wait again. No answer from the host at all is an error, exit 1.
+
 Example: plexi agent wait 42 43 --timeout 300
 
 | Flag / Arg | Type | Required | Description |
@@ -1540,7 +1542,7 @@ For an ordinary shell command in a terminal pane, use `plexi pane command <id> "
 | `layout` | Show active workspace strip membership and geometry |
 | `zoom` | Focus a pane and toggle fullscreen zoom, or enter its sub-context |
 | `swap` | Focus a pane and swap it with a directional neighbor |
-| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure |
+| `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked |
 | `events` | Follow brokered pane lifecycle records as NDJSON until interrupted |
 | `new` | Open a terminal pane, the Agents pane (`agents`), or launch an agent with `--agent` |
 | `name` | Rename a pane |
@@ -1601,7 +1603,7 @@ Focus a pane and swap it with a directional neighbor
 
 ### `plexi pane wait`
 
-Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure
+Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1921,7 +1923,7 @@ Print raw bytes from a named pane slot
 
 Block until a slot's value matches a pattern, then print it.
 
-Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error. A slot whose current value already matches returns immediately.
+Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error or when the pane closes or its process ends first. A slot whose current value already matches returns immediately.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1992,7 +1994,7 @@ Read a pane's validated structured result.
 
 Spawners declare the JSON Schema at spawn (`plexi pane new --result-schema <schema>`). The agent returns its structured JSON once via `plexi agent done --result <json>`: the host validates it against the declared schema synchronously and rejects malformed or schema-violating payloads back to the agent (exit 1 with the validation error) so the agent can self-correct before any consumer sees it.
 
-Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet.
+Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet. An agent that exited without `agent done` has no result: exits 1 with `error_code: "exited_unreported"` and prints its final output on stderr as unvalidated. With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane closed or its process ended without a result.
 
 | Subcommand | Description |
 |---|---|
@@ -2003,7 +2005,7 @@ Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints t
 
 Read a pane's validated structured result as JSON.
 
-Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected.
+Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected, or (`exited_unreported`) when the agent exited without `agent done`. With `--wait`, exits 1 (`pane_ended`) when the pane closed or its process ended first.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|

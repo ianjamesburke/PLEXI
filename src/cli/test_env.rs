@@ -16,6 +16,14 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+/// A fixture host keeps the caller's connection as the real socket listener
+/// does, so its reply goes out on that connection.
+pub(crate) fn hold_reply_stream(request: &serde_json::Value, stream: crate::platform::ipc::IpcStream) {
+    if let Some(token) = request["response_file"].as_str() {
+        assert!(crate::rpc::ReplyRegistry::register(token, stream));
+    }
+}
+
 /// The process-wide variables this guard owns.
 const OWNED: [&str; 3] = ["PLEXI_SOCKET", "PLEXI_PANE_ID", "PLEXI_CONTEXT_ROOT"];
 
