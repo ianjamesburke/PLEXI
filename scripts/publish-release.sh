@@ -3,17 +3,16 @@
 set -euo pipefail
 tag="${1:?release tag required}"
 dist="${2:?artifact directory required}"
+if [[ "$tag" == *-alpha.* ]]; then
+  echo "Alpha is installed from source. Release publication refused for $tag." >&2
+  exit 1
+fi
 assets=()
-alpha_only=false
-[[ "$tag" != *-alpha.* ]] || alpha_only=true
 platforms=(macos-arm64)
 for platform in "${platforms[@]}"; do
   ext=tar.gz; exe=''
   if [[ "$platform" == windows-* ]]; then ext=zip; exe=.exe; fi
-  names=("plexi-$platform.$ext" "plexi-$platform-alpha.$ext" "plexi-$platform-beta.$ext" "plexi-installer-$platform$exe")
-  if [[ "$alpha_only" == true ]]; then
-    names=("plexi-$platform-alpha.$ext" "plexi-installer-$platform$exe")
-  fi
+  names=("plexi-$platform.$ext" "plexi-$platform-beta.$ext" "plexi-installer-$platform$exe")
   valid=true
   for name in "${names[@]}"; do
     if [[ ! -s "$dist/$name" || ! -s "$dist/$name.sha256" ]]; then
@@ -37,8 +36,12 @@ for platform in "${platforms[@]}"; do
   fi
   for name in "${names[@]}"; do assets+=("$dist/$name" "$dist/$name.sha256"); done
 done
-existing="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
-if [[ "$existing" == false ]]; then echo "Published release $tag is immutable. Cut a new version." >&2; exit 1; fi
+existing="$(gh release view "$tag" --json isDraft,assets --jq '.isDraft, .assets[].name' 2>/dev/null || true)"
+if [[ "${existing%%$'\n'*}" == false ]]; then echo "Published release $tag is immutable. Cut a new version." >&2; exit 1; fi
+if grep -qE '^plexi-.*-alpha\.' <<< "$existing"; then
+  echo "Draft release $tag already contains alpha assets. Remove them before retrying." >&2
+  exit 1
+fi
 prerelease=false; latest=true
 if [[ "$tag" == *-* ]]; then prerelease=true; latest=false; fi
 if [[ -z "$existing" ]]; then

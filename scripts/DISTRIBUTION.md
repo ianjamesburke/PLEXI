@@ -20,10 +20,8 @@ irm https://plexiapp.com/install.ps1 | iex
 
 The bootstrap pins the installer and its checksum to one released tag.
 `PLEXI_BOOTSTRAP_TAG`, then a user `--tag`, override selection without any
-API request. Otherwise `--channel` / `-Channel` `alpha` and `beta` follow
-`release::resolve` (`crates/distribution/src/release.rs`): alpha prefers the
-newest alpha tag, then beta, then stable, and beta takes the greatest SemVer
-among beta and stable. The default and `stable` use GitHub's latest release.
+API request. On macOS, `--channel beta` selects the newest beta tag that
+carries the installer. The default and `stable` use GitHub's latest release.
 Resolution reads `releases/latest`, the tag refs and single releases by tag,
 never the paginated release list, and retries GitHub server errors and
 timeouts a bounded number of times. Neither public entrypoint downloads executable code from
@@ -31,9 +29,8 @@ a development branch. Deploy these website entrypoints only after the first
 package-based release has passed publication gates and contains the installer
 assets; a code merge alone does not publish those assets.
 
-Use `--channel alpha` or `--channel beta` with the Unix command, or `-Channel`
-with PowerShell, to select a prerelease channel. `--install-only` / `-InstallOnly`
-verifies and installs without launching a host. The default runs the absolute
+`--install-only` / `-InstallOnly` verifies and installs without launching a host.
+The default runs the absolute
 installed executable's `host start` and waits for readiness. The current shell
 may need the printed PATH command; new shells read the idempotent PATH block.
 
@@ -81,8 +78,7 @@ Native Python is not required for the WASI app runtime. User-authored external
 commands may have their own system dependencies.
 
 The builder assembles channel-specific Mac bundle names, executable names and
-identifiers before signing. A stable release contains separate alpha and beta
-variants so those channels can consume it without changing a signed bundle.
+identifiers before signing.
 `PLEXI_SIGN_IDENTITY` selects an available signing identity; local builds may
 fall back to ad-hoc signing. A public release build may not: release CI imports
 the protected persistent `Plexi Dev` PKCS#12 identity and compares its leaf
@@ -112,18 +108,19 @@ removal APIs, which can block on authorization even during cancellation.
 The temporary Keychain is prepended to the runner's search list for codesign's
 internal identity lookup; cleanup restores the saved original list.
 
-For Alpha releases, `scripts/test-macos-keychain-continuity.py` installs distinct A and B packages
-into temporary destinations, files a question under A, and requires the same
-sealed Needs-you record under B without key recreation, rotation, or recovery.
+During alpha package verification, `scripts/test-macos-keychain-continuity.py`
+installs distinct A and B packages into temporary destinations, files a question
+under A, and requires the same sealed Needs-you record under B without key
+recreation, rotation, or recovery.
 It uses a disposable private Keychain and checks that the user's default
 Keychain and search list are unchanged. CI rebuilds B with a different compiled
 build tag; identical executable bytes are rejected as insufficient evidence.
 
 For CI qualification without publication, dispatch `release.yml` with
 `verify_only=true` and `tag` set to the source ref to test. This runs the real
-package/signing acceptance with a synthetic Alpha build tag, then skips the
-publish job. Add `verify_stable=true` to exercise the stable matrix and
-all three consumer channels with a synthetic stable tag; signing then waits for
+package, GUI and signing checks with a synthetic alpha build tag, then skips the
+publish job. Add `verify_stable=true` to exercise the stable and beta packages
+with a synthetic stable tag. Signing then waits for
 [stable approval](RELEASE_CHANNELS.md#stable-approval). It creates neither a Git tag nor a GitHub Release.
 For a fast credential check, use `signing_only=true` instead: it imports the
 same identity, signs a disposable executable, verifies the fingerprint and
@@ -235,22 +232,18 @@ An explicit tag remains exact. Selection paginates releases, orders candidates
 semantically within that policy, excludes drafts, and requires both the correct
 channel/platform archive and checksum. The installation channel stays fixed.
 
-All releases require macOS Apple Silicon. Alpha releases also attempt Linux x64.
-Beta and stable releases attempt Linux x64, Windows x64 and Intel Mac; each is
-optional. The publisher logs each omitted optional platform and publishes a
-platform only when its complete asset set and checksums pass. Archive names come
-from `release::archive_name`, with channel suffixes for alpha and beta.
+Beta and stable releases publish for Apple Silicon. Each includes the unsuffixed
+stable archive, the `-beta` archive and the native installer, with a SHA-256
+checksum for each. Archive names come from `release::archive_name`.
 
-Pull requests use the Alpha matrix. `build-windows.yml` runs on Windows feature
-branches and on demand. Package jobs run host tests and Clippy for release tags.
+`build-windows.yml` runs on Windows feature branches and on demand.
 
 `distribution.yml` runs host tests, lint/build gates, native transaction fixtures
-and real package installation/GUI checks for Alpha on Alpha releases, and
-for every consumer channel on Beta/stable releases. Publication
+and real package installation/GUI checks for the channels it packages. Publication
 requires that workflow, checks the exact required artifact set, creates a draft,
 attaches verified assets and only then publishes. Published tags and assets are
-immutable. Retry a failed draft only after inspecting its existing assets;
-publication never clobbers them.
+immutable. Before retrying a failed draft, inspect its existing assets and
+remove any alpha archives and checksums. Publication never clobbers assets.
 
 SDK publication and the agent-skill mirror are ancillary to desktop availability.
 Their separate workflows do not substitute for package gates. Signing credentials,

@@ -99,7 +99,7 @@ jobs:
         run: sudo apt-get install -y xvfb xauth
       - name: Assemble and exercise supported consumer channels
         env:
-          PACKAGE_CHANNELS: ${{ (inputs.tag != '' && !contains(inputs.tag, '-alpha.')) && 'stable beta alpha' || 'alpha' }}
+          PACKAGE_CHANNELS: ${{ (inputs.tag != '' && !contains(inputs.tag, '-alpha.')) && 'stable beta' || 'alpha' }}
         shell: bash
         run: |
           set -euo pipefail
