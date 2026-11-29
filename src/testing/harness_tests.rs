@@ -597,7 +597,7 @@ fn register_top_view_tool(h: &HostHarness, pane_id: u64, plugin_id: &str, tool: 
 /// Cover `pane_id` with a builtin view the way `place_view_pane` does for
 /// `hint = "overlay"`: the overlay reuses the pane id and stashes the covered
 /// pane in `overlay_replaced`.
-fn overlay_view_on(h: &mut HostHarness, pane_id: u64, manifest_id: &str) {
+pub(super) fn overlay_view_on(h: &mut HostHarness, pane_id: u64, manifest_id: &str) {
     let cwd = h.workspace_root();
     let covered = h.app.windows[0].push_overlay(pane_id, |covered| {
         crate::host::pane::Pane::View(Box::new(crate::host::pane::ViewPane {

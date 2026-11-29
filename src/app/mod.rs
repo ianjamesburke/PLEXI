@@ -957,15 +957,10 @@ pub(crate) fn handle_socket_line_in(
                 plexi_protocol::HostRequest::Notify { .. }
                     | plexi_protocol::HostRequest::DismissNotification { .. }
             ) || reply_token.is_none();
-            if needs_identity_ack {
-                // The witness was captured synchronously in the accept loop,
-                // before this connection reached a thread. A fire-and-forget
-                // CLI (`plexi notify`) blocks on this byte before exiting, so
-                // it cannot exit before the host read its lineage. A write
-                // failure is logged, not fatal: the request is still queued.
-                if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
-                    log::warn!("pane_ipc: peer identity ack write failed: {e}");
-                }
+            // A reply is written on the same connection, so there the ack goes
+            // first; with no reply it follows the queueing below.
+            if needs_identity_ack && reply_token.is_some() {
+                write_identity_ack(ack_writer);
             }
             if let Some(ref token) = reply_token {
                 if let Some(reply_stream) = ack_writer.clone_reply_stream() {
@@ -1007,6 +1002,11 @@ pub(crate) fn handle_socket_line_in(
             };
             if mailbox.send(message).is_ok() {
                 log::debug!("pane_ipc: request queued — mailbox wakes idle UI thread");
+                // Queued first: the sender may exit on this byte, and its
+                // process exit must not overtake what it reported.
+                if needs_identity_ack && reply_token.is_none() {
+                    write_identity_ack(ack_writer);
+                }
             } else if let Some(ref token) = reply_token {
                 crate::rpc::ReplyRegistry::remove(token);
             }
@@ -1070,6 +1070,16 @@ pub(crate) fn handle_socket_line_in(
                 }
             }
         }
+    }
+}
+
+/// The witness was captured synchronously in the accept loop, before this
+/// connection reached a thread. A fire-and-forget CLI (`plexi notify`) blocks
+/// on this byte before exiting, so it cannot exit before the host read its
+/// lineage. A write failure is logged, not fatal: the request is still queued.
+fn write_identity_ack(ack_writer: &mut impl SocketAckWriter) {
+    if let Err(e) = ack_writer.write_all(PEER_IDENTITY_ACK) {
+        log::warn!("pane_ipc: peer identity ack write failed: {e}");
     }
 }
 
