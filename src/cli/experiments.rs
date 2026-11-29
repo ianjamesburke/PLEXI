@@ -85,16 +85,26 @@ fn set_at(path: &Path, name: &str, enable: bool) -> i32 {
     }
     log::info!("experiments: {verb} name={name} path={}", path.display());
     println!("{name}: {}", if enable { "on" } else { "off" });
-    if feature.requires_restart() {
-        println!("restart required: run `plexi host restart`");
-    }
-    println!("Rerun `plexi skill install` and `plexi completions` to refresh their snapshots.");
+    println!("{}", follow_up(feature, &crate::cli::setup::cli_name()));
     0
+}
+
+/// What to run after toggling `feature`, as commands of the binary `bin`.
+fn follow_up(feature: ReleaseFeature, bin: &str) -> String {
+    let restart = if feature.requires_restart() {
+        format!("restart required: run `{bin} host restart`\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "{restart}Rerun `{bin} skill install --agent all` and `{bin} completions` to refresh their snapshots."
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     const FIXTURE: &str = "# my config\nfont_size = 14.0 # big\n\n[ai.local]\n# local backend\nurl = \"http://127.0.0.1:3456\"\n\n[experiments]\n# keep me\nledger = true\n";
 
@@ -163,5 +173,35 @@ mod tests {
         assert!(!ReleaseFeature::Ledger.requires_restart());
         assert!(ReleaseFeature::Assistant.requires_restart());
         assert!(rows.iter().filter(|(_, on)| *on).count() == 1);
+    }
+
+    #[test]
+    fn follow_up_commands_parse_and_name_the_channel_binary() {
+        for (channel, bin) in [
+            ("main", "plexi"),
+            ("beta", "plexi-beta"),
+            ("alpha", "plexi-alpha"),
+            ("pr-1767", "plexi-pr-1767"),
+        ] {
+            let _channel = crate::config::set_test_channel(channel);
+            for feature in ReleaseFeature::ALL {
+                let text = follow_up(*feature, &crate::cli::setup::cli_name());
+                let commands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+                assert_eq!(
+                    commands.len(),
+                    if feature.requires_restart() { 3 } else { 2 },
+                    "{text}"
+                );
+                for command in commands {
+                    let mut words = command.split_whitespace();
+                    assert_eq!(words.next(), Some(bin), "{command}");
+                    if let Err(e) =
+                        crate::cli::args::Cli::try_parse_from(std::iter::once(bin).chain(words))
+                    {
+                        panic!("`{command}` does not run as written: {e}");
+                    }
+                }
+            }
+        }
     }
 }
