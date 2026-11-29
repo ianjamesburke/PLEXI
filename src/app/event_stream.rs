@@ -110,7 +110,7 @@ impl Drop for Connection {
 }
 
 /// What `pane wait` and `pane events` tell a caller outside every pane.
-const OUTSIDE_LIFECYCLE_REFUSAL: &str = "pane wait and pane events are for callers inside a Plexi pane; this process is outside every pane, and the host does not stream pane lifecycle to outside callers. Run it from a Plexi pane, or poll from here with `plexi pane list`, `plexi pane state <id>` or `plexi pane slot wait <id> <slot>`.";
+const OUTSIDE_LIFECYCLE_REFUSAL: &str = "pane wait and pane events are for callers inside a Plexi pane; this process is outside every pane, and the host does not stream pane lifecycle to outside callers. Run it from a Plexi pane, or poll from here with `plexi pane list`, `plexi pane state <id>` or `plexi pane slot wait <slot> --pane-id <id> --until <regex>`.";
 
 fn send(socket: &mut IpcStream, value: Value) -> bool {
     if let Err(error) = writeln!(socket, "{value}").and_then(|()| socket.flush()) {
@@ -643,6 +643,27 @@ mod tests {
             let reply: Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(reply["type"], "error", "{frame}");
             assert_eq!(reply["message"], OUTSIDE_LIFECYCLE_REFUSAL, "{frame}");
+        }
+    }
+
+    /// Every command the refusal recommends parses as written.
+    #[test]
+    fn the_outside_refusal_recommends_commands_that_parse() {
+        use clap::Parser as _;
+        let commands: Vec<&str> = OUTSIDE_LIFECYCLE_REFUSAL
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        for command in commands {
+            let line = command
+                .replace("<id>", "7")
+                .replace("<slot>", "status")
+                .replace("<regex>", "done");
+            if let Err(error) = crate::cli::args::Cli::try_parse_from(line.split_whitespace()) {
+                panic!("{command}: {error}");
+            }
         }
     }
 }
