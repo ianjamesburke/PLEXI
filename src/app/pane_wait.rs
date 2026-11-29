@@ -173,6 +173,9 @@ pub(crate) struct PendingResultWait {
 pub(crate) struct PendingAgentWait {
     pub pane_ids: Vec<u64>,
     pub response_file: String,
+    /// The caller's reply stream was registered when this parked. Once it is
+    /// not connected, or pruned as disconnected, nobody is waiting.
+    pub has_stream: bool,
     pub expires_at: Instant,
 }
 
@@ -1664,6 +1667,7 @@ impl PlexiApp {
         // back every child a live wait is watching.
         let expires_at = Instant::now() + Duration::from_secs_f64(timeout_secs);
         self.pending_agent_waits.push(PendingAgentWait {
+            has_stream: crate::rpc::ReplyRegistry::connected(&response_file).is_some(),
             pane_ids,
             response_file,
             expires_at,
@@ -1676,7 +1680,10 @@ impl PlexiApp {
     fn drop_dead_agent_waits(&mut self) -> Vec<u64> {
         let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
             .into_iter()
-            .partition(|wait| crate::rpc::ReplyRegistry::connected(&wait.response_file) == Some(false));
+            .partition(|wait| {
+                wait.has_stream
+                    && crate::rpc::ReplyRegistry::connected(&wait.response_file) != Some(true)
+            });
         self.pending_agent_waits = live;
         let mut parents = Vec::new();
         for wait in dead {

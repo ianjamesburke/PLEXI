@@ -634,3 +634,62 @@ fn dismissing_a_failed_childs_item_does_not_revive_it() {
     h.run_frames(1);
     assert_eq!(read_json_response(&reply)["results"][0]["status"], "failed");
 }
+
+/// A dead caller's stream is pruned once it is old; its wait is dead all the same.
+#[test]
+fn a_killed_waiter_whose_stream_was_pruned_holds_nothing_back() {
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let (child, running) = (h.add_focused_terminal(), h.add_focused_terminal());
+    set_agent(&mut h, parent, AgentState::Idle);
+    let token = crate::rpc::response_file("pruned-waiter", "json");
+    let (host, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    crate::rpc::ReplyRegistry::register_aged(&token, host, Duration::from_secs(660));
+    h.inject_ipc(HostRequest::AgentWait {
+        pane_ids: vec![child, running], timeout_secs: 3600.0, response_file: token.clone(),
+    });
+    h.run_frames(1);
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(client);
+    let (other, _other_client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let prune = crate::rpc::response_file("prune", "json");
+    assert!(crate::rpc::ReplyRegistry::register(prune, other));
+    assert_eq!(crate::rpc::ReplyRegistry::connected(&token), None, "pruned");
+    h.app.record_child_agent_result(Some(parent), child_result(child));
+    assert!(h.app.pending_agent_waits.is_empty(), "the pruned wait is dropped");
+    assert_eq!(h.app.delivered_child_batches.get(&parent).map(Vec::len), Some(1));
+}
+
+/// An ephemeral worker that exited under an overlay follows its exit rule once
+/// the overlay closes: gone on a clean exit, kept on a failure.
+#[test]
+fn an_ephemeral_exit_under_an_overlay_is_settled_when_it_closes() {
+    for (code, stays) in [(0, false), (3, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = HostHarness::new();
+        let _keep = h.add_focused_terminal();
+        let pane = scripted_terminal(&mut h, tmp.path(), &format!("read -r line\nexit {code}"));
+        let terminal =
+            h.app.windows[0].panes.get_mut(&pane).unwrap().as_terminal_mut().unwrap();
+        terminal.ephemeral = true;
+        terminal.agent_harness = Some("codex".into());
+        super::harness_tests::overlay_view_on(&mut h, pane, "cover");
+        h.app.windows[0]
+            .panes
+            .get_mut(&pane)
+            .and_then(Pane::terminal_incarnation_mut)
+            .unwrap()
+            .backend
+            .process_command(egui_term::BackendCommand::Write(b"\n".to_vec()));
+        assert!(pump(&mut h, Duration::from_secs(8), |h| h
+            .app
+            .terminal_incarnation(pane)
+            .is_none_or(|terminal| terminal.exited)));
+        h.run_frames(2);
+        assert!(h.app.windows[0].panes[&pane].as_view().is_some(), "the overlay stays open");
+        assert!(h.app.restore_overlay_replacement(0, pane));
+        h.run_frames(3);
+        let open = h.app.windows.iter().any(|window| window.panes.contains_key(&pane));
+        assert_eq!(open, stays, "exit {code}");
+    }
+}

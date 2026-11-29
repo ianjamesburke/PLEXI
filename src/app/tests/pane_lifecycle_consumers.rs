@@ -546,24 +546,22 @@ fn a_result_sent_before_the_exit_is_not_lost_to_it() {
         .unwrap(),
     );
     h.hidden_frame();
-    let pid = h.shell_pid(pane);
     h.terminal_backend(pane)
         .process_command(egui_term::BackendCommand::Write(b"\n".to_vec()));
-    let until = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
-    // Exited, reaped or not: a zombie still answers signal 0.
-    let running = || {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        !stat.is_empty() && !stat.starts_with('Z')
-    };
-    while running() {
-        assert!(Instant::now() < until, "fixture never exited");
-        std::thread::sleep(Duration::from_millis(10));
+    // Hold the events back until the exit is among them, then put them back.
+    let until = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    let mut held = Vec::new();
+    while !held
+        .iter()
+        .any(|(id, event)| *id == pane && matches!(event, egui_term::PtyEvent::Exit(_)))
+    {
+        assert!(Instant::now() < until, "the exit was never reported");
+        held.extend(h.app.pty_event_rx.try_iter());
+        std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(300));
+    for event in held {
+        h.app.pty_event_tx.send(event).unwrap();
+    }
     h.inject_ipc(
         serde_json::from_value(json!({"type":"pane_result_write","pane_id":pane,
             "payload":"{\"verdict\":\"PASS\"}","response_file":dir.path().join("write.json")}))
