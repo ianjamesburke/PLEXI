@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use super::plugin_state::{self, CommitError, PluginState, Revision};
+use super::state_scope::{StateFormat, StateScope};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::{Engine as WasmtimeEngine, Linker, Module, Store, UpdateDeadline};
@@ -631,21 +634,6 @@ pub enum WasmPythonError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("read persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ReadState {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("parse persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ParseState {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    #[error("persisted plugin state at {path} must be a JSON object, got {found}")]
-    #[cfg(test)]
-    StateNotObject { path: PathBuf, found: &'static str },
     #[error("invalid seed state: {0}")]
     HeadlessSeed(String),
     #[error("bridge JSON error: {0}")]
@@ -2221,162 +2209,61 @@ impl PythonFrameScheduler {
     }
 }
 
-/// SHA-256 of a state file's bytes: the identity foreign-write detection compares.
-type StateDigest = [u8; 32];
-
-/// One scope's in-memory state plus the file identity it was last synced
-/// against. `digest` (SHA-256 of the file bytes) is `None` until the backing
-/// file has been seen on disk — content, not `(mtime, len)`, so a same-length
-/// write inside the filesystem's mtime granularity is still detected; `error` is set when the file exists but could not be decoded — the
-/// scope then refuses to persist until an external read clears it, so a
-/// corrupt file is never silently reset to `{}`.
+/// One scope's last valid snapshot and the revision read from disk. A scope
+/// with a file error retains its valid values and refuses saves until reloaded.
 #[derive(Debug, Clone, Default)]
 struct ScopeState {
     values: serde_json::Map<String, Value>,
-    digest: Option<StateDigest>,
+    revision: Option<Revision>,
     error: Option<String>,
+    // Advances when the host replaces the guest's snapshot. Saves already
+    // queued by the guest still name the old snapshot, even after a reload.
+    generation: u64,
 }
 
-/// Name a JSON value's kind for a user-facing "expected an object, got X"
-/// message. Article-prefixed so it reads inside a sentence.
-fn json_value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a bool",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-#[cfg(test)]
-fn ensure_python_state_gitignore(config: &PythonLaunchConfig) {
-    if let Err(error) =
-        crate::workspace::secrets::ensure_plugin_state_gitignore(&config.workspace_root)
-    {
-        log::warn!(
-            "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-            config.plugin_id,
-            config.workspace_root.display()
-        );
-    }
-}
-
-/// Encode a scope's values for disk in the plugin's declared format.
-///
-/// JSON is pretty-printed. Markdown keeps the host format-blind: the plugin's
-/// `document` value (which must be a string) is written verbatim — no JSON
-/// envelope, no escaping.
-fn encode_state_file(
-    values: &serde_json::Map<String, Value>,
-    format: crate::host::state_scope::StateFormat,
-) -> Result<Vec<u8>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            serde_json::to_vec_pretty(&Value::Object(values.clone()))
-                .map_err(|error| format!("serialize state JSON: {error}"))
-        }
-        crate::host::state_scope::StateFormat::Markdown => match values.get("document") {
-            Some(Value::String(document)) => Ok(document.as_bytes().to_vec()),
-            Some(other) => Err(format!(
-                "markdown state requires a string 'document' value, got {}",
-                json_value_kind(other)
-            )),
-            None => {
-                Err("markdown state requires a 'document' key carrying the file text".to_string())
-            }
-        },
-    }
-}
-
-/// Decode a state file's bytes in the plugin's declared format. The inverse of
-/// [`encode_state_file`]: markdown text arrives as `{"document": "<file text>"}`.
-pub(crate) fn decode_state_file(
-    bytes: &[u8],
-    format: crate::host::state_scope::StateFormat,
-) -> Result<serde_json::Map<String, Value>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(Value::Object(state)) => Ok(state),
-                Ok(other) => Err(format!(
-                    "state file is not a JSON object (got {})",
-                    json_value_kind(&other)
-                )),
-                Err(error) => Err(format!("parse state JSON: {error}")),
-            }
-        }
-        crate::host::state_scope::StateFormat::Markdown => {
-            let text = String::from_utf8(bytes.to_vec())
-                .map_err(|error| format!("markdown state is not valid UTF-8: {error}"))?;
-            let mut map = serde_json::Map::new();
-            map.insert("document".to_string(), Value::String(text));
-            Ok(map)
-        }
-    }
-}
-
-/// Read one scope's state file into a [`ScopeState`]. A missing file is an
-/// empty map — indistinguishable from first launch by design. A file that
-/// exists but fails to decode sets `error` and leaves `values` empty; the
-/// caller decides whether to keep previously-known values.
-fn read_python_state_file(
+fn read_python_state(
     plugin_id: &str,
-    scope: crate::host::state_scope::StateScope,
-    path: &Path,
-    format: crate::host::state_scope::StateFormat,
+    scope: StateScope,
+    format: StateFormat,
+    root: &Path,
 ) -> ScopeState {
-    let read = std::fs::read(path);
-    let digest = read.as_ref().ok().map(|bytes| Sha256::digest(bytes).into());
-    match read {
-        Ok(bytes) => match decode_state_file(&bytes, format) {
+    let resource = PluginState::resolve(scope, plugin_id, format, root);
+    let (resource, snapshot) = match resource.and_then(|resource| {
+        let snapshot = resource.read()?;
+        Ok((resource, snapshot))
+    }) {
+        Ok(read) => read,
+        Err(error) => {
+            return ScopeState {
+                error: Some(error),
+                ..ScopeState::default()
+            }
+        }
+    };
+    let mut state = ScopeState {
+        revision: Some(snapshot.revision),
+        ..ScopeState::default()
+    };
+    let hit = if let Some(bytes) = snapshot.bytes {
+        match plugin_state::decode(&bytes, format) {
             Ok(values) => {
-                log::info!(
-                    "{}",
-                    format_python_state_load_trace(
-                        plugin_id,
-                        scope,
-                        format,
-                        path,
-                        Some((bytes.len(), values.len())),
-                    )
-                );
-                ScopeState {
-                    values,
-                    digest,
-                    error: None,
-                }
+                let hit = Some((bytes.len(), values.len()));
+                state.values = values;
+                hit
             }
             Err(error) => {
-                log::error!(
-                    "plugin::{plugin_id}: state {} is unreadable ({error}) — state is NOT reset; \
-                     persists are blocked until the file is fixed",
-                    path.display()
-                );
-                ScopeState {
-                    values: serde_json::Map::new(),
-                    digest,
-                    error: Some(error),
-                }
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(plugin_id, scope, format, path, None)
-            );
-            ScopeState::default()
-        }
-        Err(error) => {
-            let message = format!("read state {}: {error}", path.display());
-            log::error!("plugin::{plugin_id}: {message} — state is NOT reset");
-            ScopeState {
-                values: serde_json::Map::new(),
-                digest,
-                error: Some(message),
+                state.error = Some(format!("state file {}: {error}", resource.path.display()));
+                return state;
             }
         }
-    }
+    } else {
+        None
+    };
+    log::info!(
+        "{}",
+        format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
+    );
+    state
 }
 
 fn format_python_state_load_trace(
@@ -2418,143 +2305,40 @@ fn format_python_state_persist_trace(
     )
 }
 
-/// Content digest of a state file's current bytes. `None` when the file does
-/// not exist (or cannot be read).
-fn state_file_digest(path: &Path) -> Option<StateDigest> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| Sha256::digest(bytes).into())
-}
-
-/// Test-only convenience wrapping `load_python_states` down to "the one
-/// scope this config declares" — production code always goes through
-/// `load_python_states`/`read_python_state_file`, which is scope-aware by
-/// construction; this exists only so pre-scope-resolver tests didn't all
-/// need rewriting to enumerate `config.state_scopes` themselves. See
-/// `state_test_config`, which always declares exactly one scope.
 #[cfg(test)]
-fn load_python_state(
-    config: &PythonLaunchConfig,
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    ensure_python_state_gitignore(config);
-    let scope = config
-        .state_scopes
-        .first()
-        .copied()
-        .unwrap_or(crate::host::state_scope::StateScope::Global);
-    let path = crate::host::state_scope::state_file(
-        scope,
+fn load_python_state(config: &PythonLaunchConfig) -> Result<serde_json::Map<String, Value>, String> {
+    let scope = config.state_scopes[0];
+    let state = read_python_state(
         &config.plugin_id,
+        scope,
         config.state_format,
         &config.context_root,
-    )
-    .expect("resolve state path");
-    match read_python_state_bytes(&path)? {
-        Some(bytes) => {
-            let state = parse_python_state(&path, &bytes)?;
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    Some((bytes.len(), state.len())),
-                )
-            );
-            Ok(state)
-        }
-        None => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    None,
-                )
-            );
-            Ok(serde_json::Map::new())
-        }
-    }
-}
-
-#[cfg(test)]
-fn read_python_state_bytes(path: &Path) -> Result<Option<Vec<u8>>, WasmPythonError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(None)
-                }
-                Err(source) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            }
-        }
-        Err(source) => Err(WasmPythonError::ReadState {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-#[cfg(test)]
-fn parse_python_state(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    let value =
-        serde_json::from_slice::<Value>(bytes).map_err(|source| WasmPythonError::ParseState {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    match value {
-        Value::Object(state) => Ok(state),
-        other => Err(WasmPythonError::StateNotObject {
-            path: path.to_path_buf(),
-            found: json_value_kind(&other),
-        }),
+    );
+    match state.error {
+        Some(error) => Err(error),
+        None => Ok(state.values),
     }
 }
 
 /// Load every declared scope's state file. A missing file is an empty map —
 /// indistinguishable from first launch by design.
-fn load_python_states(
-    config: &PythonLaunchConfig,
-) -> HashMap<crate::host::state_scope::StateScope, ScopeState> {
+fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeState> {
     config
         .state_scopes
         .iter()
         .map(|&scope| {
-            let state = match crate::host::state_scope::state_file(
-                scope,
+            let state = read_python_state(
                 &config.plugin_id,
+                scope,
                 config.state_format,
                 &config.context_root,
-            ) {
-                Ok(path) => {
-                    read_python_state_file(&config.plugin_id, scope, &path, config.state_format)
-                }
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: cannot resolve state path for scope {}: {error}",
-                        config.plugin_id,
-                        scope.as_str()
-                    );
-                    ScopeState {
-                        error: Some(error),
-                        ..ScopeState::default()
-                    }
-                }
-            };
+            );
+            if let Some(error) = &state.error {
+                log::error!(
+                    "plugin::{}: {error}; persists blocked until the file is fixed",
+                    config.plugin_id
+                );
+            }
             (scope, state)
         })
         .collect()
@@ -3439,6 +3223,9 @@ impl LivePythonPane {
                 root.display()
             );
             self.context_root = root.to_path_buf();
+            if self.config.state_scopes.contains(&StateScope::Context) {
+                self.refresh_state(StateScope::Context, "retarget");
+            }
         }
     }
 
@@ -4127,9 +3914,14 @@ impl LivePythonPane {
                 }
             }
             Some("close_self") => self.wants_close = true,
-            Some("save_plugin_state") => {
-                self.save_state(message.get("scope"), message.get("payload"))
-            }
+            Some("save_plugin_state") => self.save_state(
+                message.get("scope"),
+                message.get("payload"),
+                message
+                    .get("state_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            ),
             Some("file_read") => self.handle_file_read(&message),
             Some("file_write") => self.handle_file_write(&message),
             Some("open_file_picker") => self.handle_open_file_picker(&message),
@@ -5504,230 +5296,127 @@ impl LivePythonPane {
         }
     }
 
-    /// Tell the runtime a scope's state changed outside its own persist flow
-    /// (an external edit, or a persist that lost to one). The SDK replaces
-    /// the scope's values wholesale and dispatches `events.StateChanged`.
-    fn send_state_changed(
-        &self,
-        scope: crate::host::state_scope::StateScope,
-        values: &serde_json::Map<String, Value>,
-        error: Option<&str>,
-    ) {
-        self.send_to_runtime(&json!({
-            "type": "state_changed",
-            "scope": scope.as_str(),
-            "payload": Value::Object(values.clone()),
-            "error": error,
-            "source": "external",
-        }));
+    fn send_state_changed(&self, scope: StateScope, source: &str, error: Option<&str>) {
+        if let Some(state) = self
+            .persisted_states
+            .get(&scope)
+            .filter(|_| self.initialized)
+        {
+            self.send_to_runtime(&json!({
+                "type": "state_changed",
+                "scope": scope.as_str(),
+                "payload": state.values,
+                "error": error.or(state.error.as_deref()),
+                "source": source,
+                "state_generation": state.generation,
+            }));
+        }
     }
 
-    /// Re-read one scope's state file after an external change notification.
-    ///
-    /// No-ops when the file's content digest matches the cached digest
-    /// — this is what suppresses watcher echoes of our own atomic writes. On
-    /// a real change the on-disk values replace the scope's values wholesale
-    /// (disk wins; deleted keys vanish) and the plugin is notified via
-    /// `state_changed`. On a decode failure the previous values are kept, the
-    /// scope's `error` is set (blocking persists), and the plugin is notified
-    /// with the error attached.
-    pub fn apply_external_state(&mut self, scope: crate::host::state_scope::StateScope) {
-        if !self.config.state_scopes.contains(&scope) {
+    /// Reload the newest snapshot after a watcher notification, a stale save,
+    /// or a context address change. Only watcher echoes may be skipped.
+    fn refresh_state(&mut self, scope: StateScope, source: &str) {
+        let mut fresh = read_python_state(
+            &self.plugin_id,
+            scope,
+            self.config.state_format,
+            &self.context_root,
+        );
+        let cached = self.persisted_states.entry(scope).or_default();
+        if source == "external" && fresh.revision == cached.revision && fresh.error == cached.error
+        {
+            return;
+        }
+        if let Some(error) = &fresh.error {
+            log::error!(
+                "plugin::{}: {error}; persists blocked until the file is fixed",
+                self.plugin_id
+            );
+            if source != "retarget" {
+                fresh.values = std::mem::take(&mut cached.values);
+            }
+        }
+        fresh.generation = cached.generation + u64::from(self.initialized);
+        *cached = fresh;
+        self.send_state_changed(scope, source, None);
+    }
+
+    /// Re-read one declared scope after a watcher notification.
+    pub fn apply_external_state(&mut self, scope: StateScope) {
+        if self.config.state_scopes.contains(&scope) {
+            self.refresh_state(scope, "external");
+        } else {
             log::warn!(
                 "plugin::{}: external state change for undeclared scope '{}' ignored",
                 self.plugin_id,
                 scope.as_str()
             );
-            return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: cannot resolve state path for scope {}: {error}",
-                    self.plugin_id,
-                    scope.as_str()
-                );
-                return;
-            }
-        };
-        let digest = state_file_digest(&path);
-        let cached = self.persisted_states.entry(scope).or_default();
-        let unchanged_existing = digest.is_some() && digest == cached.digest;
-        let still_absent = digest.is_none() && cached.digest.is_none() && cached.error.is_none();
-        if unchanged_existing || still_absent {
-            log::debug!(
-                "plugin::{}: external state notification for scope {} matches cached identity — \
-                 self-write echo, ignoring",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        }
-        let fresh = read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-        match &fresh.error {
-            None => {
-                log::info!(
-                    "plugin::{}: state scope={} changed on disk ({}) — replacing in-memory state \
-                     and notifying plugin",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                *cached = fresh;
-                let values = cached.values.clone();
-                self.send_state_changed(scope, &values, None);
-            }
-            Some(error) => {
-                log::error!(
-                    "plugin::{}: external change to state scope={} ({}) is unreadable: {error} — \
-                     keeping previous values; persists blocked until the file is fixed",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                cached.error = Some(error.clone());
-                cached.digest = fresh.digest;
-                let values = cached.values.clone();
-                let message = error.clone();
-                self.send_state_changed(scope, &values, Some(&message));
-            }
         }
     }
 
-    fn save_state(&mut self, scope_raw: Option<&Value>, payload: Option<&Value>) {
+    fn save_state(&mut self, scope_raw: Option<&Value>, payload: Option<&Value>, generation: u64) {
         let Some(payload) = payload.and_then(Value::as_object) else {
             return;
         };
-        // Missing scope on the wire means the plugin's default scope. A scope
-        // the plugin did not declare is an error — never a silent fallback to
-        // another scope's file.
-        let scope = match scope_raw.and_then(Value::as_str) {
-            None => self.default_scope(),
-            Some(raw) => match crate::host::state_scope::StateScope::parse(raw) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                        self.plugin_id
-                    );
-                    return;
-                }
-            },
-        };
-        if !self.config.state_scopes.contains(&scope) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — scope '{}' is not declared in \
-                 [state] scopes {:?}; state NOT persisted",
-                self.plugin_id,
-                scope.as_str(),
-                self.scope_names()
-            );
-            return;
-        }
-        if let Some(error) = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.error.as_ref())
+        let scope = match scope_raw
+            .and_then(Value::as_str)
+            .map(StateScope::parse)
+            .transpose()
         {
+            Ok(scope) => scope.unwrap_or_else(|| self.default_scope()),
+            Err(error) => {
+                log::error!(
+                    "plugin::{}: save_plugin_state rejected: {error}",
+                    self.plugin_id
+                );
+                return;
+            }
+        };
+        let Some(cached) = self.persisted_states.get(&scope) else {
             log::error!(
-                "plugin::{}: save_plugin_state refused — scope '{}' has an unresolved file error \
-                 ({error}); fix the file on disk, a successful re-read clears this",
+                "plugin::{}: save_plugin_state rejected: scope '{}' is not declared",
                 self.plugin_id,
                 scope.as_str()
             );
             return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
         };
-        // Read-back-before-write (disk wins): if the file changed since we
-        // last synced with it, an external writer got there first — drop
-        // this persist, reload from disk, and tell the plugin so it can
-        // re-apply its change on top of the fresh state.
-        let disk_digest = state_file_digest(&path);
-        let cached_digest = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.digest);
-        if disk_digest.is_some() && disk_digest != cached_digest {
+        if generation != cached.generation {
             log::info!(
-                "plugin::{}: state scope={} ({}) changed on disk since this instance last synced \
-                 — reloading instead of overwriting; persist dropped, plugin notified",
+                "plugin::{}: save from superseded state snapshot rejected for scope={}",
                 self.plugin_id,
-                scope.as_str(),
-                path.display()
+                scope.as_str()
             );
-            let fresh =
-                read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-            let error = fresh.error.clone();
-            let values = fresh.values.clone();
-            self.persisted_states.insert(scope, fresh);
-            self.send_state_changed(scope, &values, error.as_deref());
+            self.send_state_changed(scope, "conflict", None);
             return;
         }
-        let replaced = disk_digest.is_some();
-        let bytes = match encode_state_file(payload, self.config.state_format) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
+        if cached.error.is_some() {
+            self.send_state_changed(scope, "write_error", None);
+            return;
+        }
+        let Some(expected) = cached.revision else {
+            return;
         };
-        if let Err(error) = crate::host::state_scope::assert_within_scope(
-            &path,
-            scope,
-            crate::host::state_scope::UserDataKind::PluginStates,
-            &self.context_root,
-        ) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                self.plugin_id
-            );
-            return;
-        }
-        if scope == crate::host::state_scope::StateScope::Context {
-            // A user must never be able to accidentally commit their plugin
-            // state with a project (standing ruling; personal local data).
-            if let Err(error) =
-                crate::workspace::secrets::ensure_plugin_state_gitignore(&self.context_root)
-            {
-                log::warn!(
-                    "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-                    self.plugin_id,
-                    self.context_root.display()
-                );
-            }
-        }
-        match crate::platform::fs::atomic_write(&path, &bytes) {
-            Ok(()) => {
-                // Cache the digest of the bytes we just wrote so our own
-                // watcher echo reads as unchanged rather than external.
+        let result = (|| {
+            let resource = PluginState::resolve(
+                scope,
+                &self.plugin_id,
+                self.config.state_format,
+                &self.context_root,
+            )
+            .map_err(CommitError::Failed)?;
+            let bytes =
+                plugin_state::encode(payload, resource.format).map_err(CommitError::Failed)?;
+            let revision = resource.commit(expected, &bytes)?;
+            Ok((resource.path, revision, bytes.len()))
+        })();
+        match result {
+            Ok((path, revision, byte_count)) => {
                 self.persisted_states.insert(
                     scope,
                     ScopeState {
                         values: payload.clone(),
-                        digest: Some(Sha256::digest(&bytes).into()),
+                        revision: Some(revision),
+                        generation,
                         error: None,
                     },
                 );
@@ -5738,17 +5427,30 @@ impl LivePythonPane {
                         scope,
                         self.config.state_format,
                         &path,
-                        bytes.len(),
-                        replaced,
+                        byte_count,
+                        expected != Revision::Missing,
                     )
                 );
             }
-            Err(error) => log::error!(
-                "plugin::{}: write state {}: {error}",
-                self.plugin_id,
-                path.display()
-            ),
+            Err(CommitError::Conflict) => self.refresh_state(scope, "conflict"),
+            Err(CommitError::Failed(error)) => {
+                log::error!(
+                    "plugin::{}: save_plugin_state failed: {error}",
+                    self.plugin_id
+                );
+                self.send_state_changed(scope, "write_error", Some(&error));
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn save_synced_state(&mut self, scope: Option<&Value>, payload: Option<&Value>) {
+        let generation = scope
+            .and_then(Value::as_str)
+            .and_then(|name| StateScope::parse(name).ok())
+            .and_then(|scope| self.persisted_states.get(&scope))
+            .map_or(0, |state| state.generation);
+        self.save_state(scope, payload, generation);
     }
 
     fn fire_due_timers(&mut self) {
@@ -9554,50 +9256,34 @@ mod tests {
     }
 
     #[test]
-    fn python_state_load_failures_are_typed() {
+    fn python_state_load_failures_identify_the_file_and_reason() {
         let workspace = tempdir().expect("workspace");
         let config = state_test_config(workspace.path(), "todo");
         let canonical = python_state_path_for_config(&config);
         std::fs::create_dir_all(canonical.parent().expect("canonical parent")).expect("mkdir");
+        let assert_load_error = |reason: &str| {
+            let error = load_python_state(&config).unwrap_err();
+            assert!(error.contains(&*canonical.to_string_lossy()), "{error}");
+            assert!(error.contains(reason), "{error}");
+        };
 
         std::fs::create_dir(&canonical).expect("unreadable state path");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ReadState { .. })
-        ));
+        assert_load_error("not a regular file");
         std::fs::remove_dir(&canonical).expect("remove state dir");
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("missing-target", &canonical)
                 .expect("dangling canonical symlink");
-            assert!(matches!(
-                load_python_state(&config),
-                Err(WasmPythonError::ReadState { .. })
-            ));
+            assert_load_error("not a regular file");
             std::fs::remove_file(&canonical).expect("remove dangling symlink");
         }
 
         std::fs::write(&canonical, b"{not-json").expect("invalid json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ParseState { .. })
-        ));
-        // `LivePythonPane::launch` no longer round-trips this error: stints
-        // 0651/0652 replaced the single-scope `load_python_state` on the
-        // launch path with `load_python_states`, which loads every declared
-        // scope independently and treats a corrupt or unreadable scope file
-        // the same as a missing one — log a warning, seed that scope empty —
-        // rather than failing the whole launch over one bad file. See
-        // `load_python_states`'s doc comment. The typed-error path above
-        // (`load_python_state`) still exists and is still exercised for
-        // direct callers; only the launch-time behavior changed.
+        assert_load_error("parse state JSON");
 
         std::fs::write(&canonical, b"[1,2,3]").expect("non-object json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::StateNotObject { .. })
-        ));
+        assert_load_error("not a JSON object");
     }
 
     #[test]
@@ -11710,7 +11396,7 @@ mod tests {
 
         // Context-scoped persist lands inside the launching context root and
         // ensures the plugin_states gitignore so the state cannot be committed.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         let file_a = root_a
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11728,7 +11414,7 @@ mod tests {
         // Resolution follows a context root change at runtime — the next
         // persist lands under the NEW root, not the launch-captured one.
         pane.set_context_root(root_b.path());
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let file_b = root_b
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11766,7 +11452,7 @@ mod tests {
         };
         let mut global_pane =
             LivePythonPane::launch_for_test(global_only).expect("launch global-only");
-        global_pane.save_state(Some(&json!("context")), Some(&json!({"k": 3})));
+        global_pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 3})));
         assert!(
             !undeclared_root
                 .path()
@@ -11836,7 +11522,7 @@ mod tests {
         )
         .expect("external write");
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"app": "would-clobber"})),
         );
@@ -11859,10 +11545,87 @@ mod tests {
         );
 
         // A follow-up persist now syncs cleanly (identity was re-cached).
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
         let retried: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(retried, json!({"app": "retry"}));
+    }
+
+    #[test]
+    fn persist_does_not_recreate_state_deleted_since_load() {
+        let app = tempdir().expect("plugin dir");
+        let root = tempdir().expect("context root");
+        let file = context_state_file(root.path(), "test.deleted-state", "json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, br#"{"before":1}"#).unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.deleted-state",
+            root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
+
+        std::fs::remove_file(&file).unwrap();
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"stale": true})));
+
+        assert!(
+            !file.exists(),
+            "a stale save must not recreate a deleted file"
+        );
+        assert_eq!(pane.states_json(), json!({"context": {}}));
+    }
+
+    #[test]
+    fn background_state_retarget_rejects_a_save_from_the_old_root() {
+        let app = tempdir().unwrap();
+        let old_root = tempdir().unwrap();
+        let new_root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.state-retarget",
+            old_root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let original = br#"{"value":"same in both roots"}"#;
+        let old_file = context_state_file(old_root.path(), &config.plugin_id, "json");
+        let new_file = context_state_file(new_root.path(), &config.plugin_id, "json");
+        for file in [&old_file, &new_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, original).unwrap();
+        }
+        std::fs::write(
+            &config.entry,
+            "from plexi_sdk.effects import SetTitle\n\
+             from plexi_sdk.events import StateChanged\n\
+             from plexi_sdk.ui import Text\n\
+             def init(size, args): return []\n\
+             def update(event):\n\
+             \x20   if isinstance(event, StateChanged):\n\
+             \x20       return [SetTitle(event.source + ':' + event.values['value'])]\n\
+             def view(): return Text('state')\n",
+        )
+        .unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        pane.set_context_root(new_root.path());
+        pane.handle_message(json!({
+            "type": "save_plugin_state", "scope": "context", "state_generation": 0,
+            "payload": {"value": "stale"}
+        }));
+
+        assert_eq!(std::fs::read(&old_file).unwrap(), original);
+        assert_eq!(std::fs::read(&new_file).unwrap(), original);
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+        while pane.title.as_deref() != Some("conflict:same in both roots")
+            && std::time::Instant::now() < deadline
+        {
+            assert!(pane.error.is_none(), "{:?}", pane.error);
+            pane.background_tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict:same in both roots"));
     }
 
     /// Stint 0681: two live panes of one plugin share one state file. The pane
@@ -11884,12 +11647,12 @@ mod tests {
         let mut first = LivePythonPane::launch_for_test(config()).expect("launch first");
         let mut second = LivePythonPane::launch_for_test(config()).expect("launch second");
 
-        first.save_state(
+        first.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk"]})),
         );
         // The second pane still holds its empty launch-time map and persists.
-        second.save_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
+        second.save_synced_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
 
         let file = context_state_file(root.path(), "test.two-panes", "json");
         let on_disk: Value =
@@ -11907,7 +11670,7 @@ mod tests {
         );
 
         // Reloaded, the second pane can now persist on top of what it saw.
-        second.save_state(
+        second.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk", "eggs"]})),
         );
@@ -11944,7 +11707,7 @@ mod tests {
             .and_then(|f| f.set_modified(mtime))
             .expect("restore mtime");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             br#"{"a":"2222"}"#,
@@ -11963,7 +11726,7 @@ mod tests {
             crate::host::state_scope::StateFormat::Json,
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
 
         let file = context_state_file(root.path(), "test.atomic", "json");
         let on_disk: Value =
@@ -12004,7 +11767,7 @@ mod tests {
 
         // Persists are refused while the error stands — the corrupt file is
         // never silently replaced with `{}` or the plugin's payload.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             b"{not json at all",
@@ -12027,7 +11790,7 @@ mod tests {
             Value::Object(scope_state.values.clone()),
             json!({"fixed": true})
         );
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let on_disk: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(
@@ -12088,7 +11851,7 @@ mod tests {
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         let document = "# Checklist\n\n- [ ] first\n- [x] second\n";
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"document": document})),
         );
@@ -12127,8 +11890,8 @@ mod tests {
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"document": 42})));
-        pane.save_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"document": 42})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
 
         let file = context_state_file(root.path(), "test.markdown-bad", "md");
         assert!(
@@ -12163,11 +11926,11 @@ mod tests {
         assert!(
             pane.persisted_states
                 .get(&scope)
-                .is_some_and(|s| s.values.is_empty() && s.digest.is_none()),
+                .is_some_and(|s| s.values.is_empty() && s.revision == Some(Revision::Missing)),
             "miss load starts with empty state and no digest"
         );
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
         let first_bytes = std::fs::read(&file).expect("first persist bytes");
         assert_eq!(
             format_python_state_persist_trace(
@@ -12185,7 +11948,7 @@ mod tests {
             )
         );
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["a", "b"], "count": 2})),
         );
@@ -12642,11 +12405,11 @@ def view():
         let root = tempdir().expect("context root");
         std::fs::write(
             app.path().join("main.py"),
-            "from plexi_sdk.effects import PersistState\n\
+            "from plexi_sdk.effects import PersistState, SetState\n\
              from plexi_sdk.ui import Column, Text\n\
              \n\
              def init(size, args):\n\
-             \x20   return [PersistState({'items': ['persisted-by-sdk']})]\n\
+             \x20   return [SetState({'draft': 'pane-only'}), PersistState({'items': ['persisted-by-sdk']})]\n\
              \n\
              def update(event):\n\
              \x20   return []\n\

@@ -17,19 +17,10 @@
 //! own state files for a plugin that declared `[state]`.
 
 use super::reply::OutputMode;
+use crate::host::plugin_state::{decode, PluginState};
 use crate::host::state_scope::{StateFormat, StateScope};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// Everything resolving an invocation produced: which file, in which format,
-/// under which scope.
-#[derive(Debug)]
-struct ResolvedState {
-    path: PathBuf,
-    scope: StateScope,
-    format: StateFormat,
-    context_root: PathBuf,
-}
 
 /// Who is driving. Only used for the log line — a caller that exports neither
 /// pane nor context identity is `external`, which is a normal case (a plain
@@ -123,7 +114,7 @@ fn resolve(
     scope_raw: Option<&str>,
     registry: &crate::app::registry::PluginRegistry,
     mode: OutputMode,
-) -> Result<ResolvedState, String> {
+) -> Result<PluginState, String> {
     let installed = registry
         .get(plugin_id)
         .ok_or_else(|| super::plugin::plugin_lookup_error(registry, plugin_id))?;
@@ -160,19 +151,7 @@ fn resolve(
         StateScope::Context => cli_context_root(mode)?,
         StateScope::Global => PathBuf::new(),
     };
-    let path = crate::host::state_scope::state_file(scope, plugin_id, format, &context_root)?;
-    crate::host::state_scope::assert_within_scope(
-        &path,
-        scope,
-        crate::host::state_scope::UserDataKind::PluginStates,
-        &context_root,
-    )?;
-    Ok(ResolvedState {
-        path,
-        scope,
-        format,
-        context_root,
-    })
+    PluginState::resolve(scope, plugin_id, format, &context_root)
 }
 
 /// The document a plugin with no state file yet should read as. A missing file is
@@ -205,58 +184,43 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
             return 1;
         }
     };
-    match std::fs::read(&resolved.path) {
-        Ok(bytes) => {
-            // Read-back proves the file is decodable in the declared format;
-            // a corrupted file is surfaced, never printed as if it were state.
-            if let Err(error) = crate::host::wasm_python::decode_state_file(&bytes, resolved.format)
-            {
-                log::info!(
-                    "app_state: get plugin={plugin_id} scope={} caller={} path={} rejected — {error}",
-                    resolved.scope.as_str(),
-                    caller_label(),
-                    resolved.path.display()
-                );
-                eprintln!(
-                    "error: state file {} is not valid {}: {error}",
-                    resolved.path.display(),
-                    resolved.format.as_str()
-                );
-                return 1;
-            }
+    match read_document(&resolved) {
+        Ok(document) => {
             log::info!(
-                "app_state: get plugin={plugin_id} scope={} format={} caller={} path={} accepted bytes={}",
+                "app_state: get plugin={plugin_id} scope={} caller={} path={} accepted bytes={}",
                 resolved.scope.as_str(),
-                resolved.format.as_str(),
                 caller_label(),
                 resolved.path.display(),
-                bytes.len()
+                document.len()
             );
-            print!("{}", String::from_utf8_lossy(&bytes));
-            0
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            log::info!(
-                "app_state: get plugin={plugin_id} scope={} format={} caller={} path={} accepted (no file yet)",
-                resolved.scope.as_str(),
-                resolved.format.as_str(),
-                caller_label(),
-                resolved.path.display()
-            );
-            print!("{}", empty_document(resolved.format));
+            print!("{document}");
             0
         }
         Err(error) => {
             log::info!(
-                "app_state: get plugin={plugin_id} scope={} caller={} path={} rejected — read failed: {error}",
+                "app_state: get plugin={plugin_id} scope={} caller={} path={} rejected — {error}",
                 resolved.scope.as_str(),
                 caller_label(),
                 resolved.path.display()
             );
-            eprintln!("error: read {}: {error}", resolved.path.display());
+            eprintln!("error: {error}");
             1
         }
     }
+}
+
+fn read_document(resource: &PluginState) -> Result<String, String> {
+    let Some(bytes) = resource.read()?.bytes else {
+        return Ok(empty_document(resource.format).into());
+    };
+    decode(&bytes, resource.format).map_err(|error| {
+        format!(
+            "state file {} is not valid {}: {error}",
+            resource.path.display(),
+            resource.format.as_str()
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 /// `plexi plugin state set <plugin> [FILE] [--scope ...]`
@@ -265,16 +229,6 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
 /// is deliberately no partial/merge update — get/set proves the capability, and
 /// the right merge semantics are clearer once something real is using it.
 pub fn set(plugin_id: &str, file: Option<&Path>, scope: Option<&str>, mode: OutputMode) -> i32 {
-    let input: Box<dyn Read> = match file {
-        Some(path) => match std::fs::File::open(path) {
-            Ok(file) => Box::new(file),
-            Err(error) => {
-                eprintln!("error: open {}: {error}", path.display());
-                return 1;
-            }
-        },
-        None => Box::new(std::io::stdin()),
-    };
     let registry = match cli_registry(mode) {
         Ok(registry) => registry,
         Err(error) => {
@@ -283,13 +237,23 @@ pub fn set(plugin_id: &str, file: Option<&Path>, scope: Option<&str>, mode: Outp
             return 1;
         }
     };
-    set_from(plugin_id, input, scope, &registry, mode)
+    let open_input = || -> Result<Box<dyn Read>, String> {
+        match file {
+            Some(path) => {
+                let file = std::fs::File::open(path)
+                    .map_err(|error| format!("open {}: {error}", path.display()))?;
+                Ok(Box::new(file))
+            }
+            None => Ok(Box::new(std::io::stdin())),
+        }
+    };
+    set_from(plugin_id, open_input, scope, &registry, mode)
 }
 
 /// `set` with its input factored out so tests can drive it without a real stdin.
-fn set_from(
+fn set_from<R: Read>(
     plugin_id: &str,
-    mut input: impl Read,
+    open_input: impl FnOnce() -> Result<R, String>,
     scope: Option<&str>,
     registry: &crate::app::registry::PluginRegistry,
     mode: OutputMode,
@@ -305,59 +269,20 @@ fn set_from(
             return 1;
         }
     };
-    let mut bytes = Vec::new();
-    if let Err(error) = input.read_to_end(&mut bytes) {
-        log::info!(
-            "app_state: set plugin={plugin_id} scope={} caller={} rejected — read input: {error}",
-            resolved.scope.as_str(),
-            caller_label()
-        );
-        eprintln!("error: read input: {error}");
-        return 1;
-    }
-    // Validate before writing: a rejected document must never reach disk, or
-    // the plugin wakes to a corrupt file it did not cause.
-    if let Err(error) = crate::host::wasm_python::decode_state_file(&bytes, resolved.format) {
-        log::info!(
-            "app_state: set plugin={plugin_id} scope={} format={} caller={} path={} rejected — {error}",
-            resolved.scope.as_str(),
-            resolved.format.as_str(),
-            caller_label(),
-            resolved.path.display()
-        );
-        eprintln!(
-            "error: input is not valid {} state: {error}",
-            resolved.format.as_str()
-        );
-        return 1;
-    }
-    if resolved.scope == StateScope::Context {
-        // A user must never be able to accidentally commit their plugin state with
-        // a project — same standing ruling the host's own write path follows.
-        if let Err(error) =
-            crate::workspace::secrets::ensure_plugin_state_gitignore(&resolved.context_root)
-        {
-            log::warn!(
-                "app_state: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-                resolved.context_root.display()
-            );
-        }
-    }
-    match crate::platform::fs::atomic_write(&resolved.path, &bytes) {
-        Ok(()) => {
+    match replace_document(&resolved, open_input) {
+        Ok(bytes) => {
             log::info!(
-                "app_state: set plugin={plugin_id} scope={} format={} caller={} path={} accepted bytes={}",
+                "app_state: set plugin={plugin_id} scope={} format={} caller={} path={} accepted bytes={bytes}",
                 resolved.scope.as_str(),
                 resolved.format.as_str(),
                 caller_label(),
-                resolved.path.display(),
-                bytes.len()
+                resolved.path.display()
             );
             0
         }
         Err(error) => {
             log::info!(
-                "app_state: set plugin={plugin_id} scope={} caller={} path={} rejected — write failed: {error}",
+                "app_state: set plugin={plugin_id} scope={} caller={} path={} rejected — {error}",
                 resolved.scope.as_str(),
                 caller_label(),
                 resolved.path.display()
@@ -366,6 +291,22 @@ fn set_from(
             1
         }
     }
+}
+
+fn replace_document<R: Read>(
+    resource: &PluginState,
+    open_input: impl FnOnce() -> Result<R, String>,
+) -> Result<usize, String> {
+    // Capture the revision before opening or consuming the input stream.
+    let expected = resource.read()?.revision;
+    let mut bytes = Vec::new();
+    open_input()?
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read input: {error}"))?;
+    resource
+        .commit(expected, &bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes.len())
 }
 
 #[cfg(test)]
@@ -596,6 +537,114 @@ mod tests {
     const CONTEXT_ONLY: &str = "\n[state]\nscopes = [\"context\"]\n";
 
     #[test]
+    fn set_reports_a_revision_changed_while_reading_input() {
+        let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
+        let root = tempdir().expect("context root");
+        let path = root.path().join(".plexi/app_states/test.state.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let initial = br#"{"version":1}"#;
+        let winner = br#"{"version":2}"#;
+        std::fs::write(&path, initial).unwrap();
+
+        struct ConcurrentInput<F>(Option<F>);
+        impl<F: FnOnce()> Read for ConcurrentInput<F> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                let Some(change) = self.0.take() else {
+                    return Ok(0);
+                };
+                change();
+                (&br#"{"version":3}"#[..]).read(output)
+            }
+        }
+
+        with_context_root(root.path(), || {
+            let resource = resolve("test.state", None, &registry, OutputMode::Text).unwrap();
+            let input = ConcurrentInput(Some(|| std::fs::write(&path, winner).unwrap()));
+            let error = replace_document(&resource, || Ok(input)).unwrap_err();
+            assert!(error.contains("state changed since it was read"), "{error}");
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), winner);
+    }
+
+    #[test]
+    fn cli_and_python_view_observe_each_others_commits() {
+        use crate::host::wasm_python::{LivePythonPane, PythonLaunchConfig};
+        use crate::testing::load_aware_timeout;
+        use std::time::{Duration, Instant};
+
+        let (_plugins, registry) = install_plugin(Some(CONTEXT_ONLY));
+        let root = tempdir().unwrap();
+        let app = tempdir().unwrap();
+        let resource = with_context_root(root.path(), || {
+            resolve("test.state", None, &registry, OutputMode::Text).unwrap()
+        });
+        std::fs::create_dir_all(resource.path.parent().unwrap()).unwrap();
+        let seed = r#"{"count":1}"#;
+        std::fs::write(&resource.path, seed).unwrap();
+        assert_eq!(read_document(&resource).unwrap(), seed);
+
+        let entry = app.path().join("main.py");
+        std::fs::write(
+            &entry,
+            "from plexi_sdk import state\n\
+             from plexi_sdk.effects import PersistState, SetTitle\n\
+             from plexi_sdk.events import StateChanged\n\
+             from plexi_sdk.ui import Text\n\
+             def init(size, args): return [SetTitle(str(state.get('count')))]\n\
+             def update(event):\n\
+             \x20   if isinstance(event, StateChanged):\n\
+             \x20       return [PersistState({'seen_by_python': state.get('count')})]\n\
+             def view(): return Text('state')\n",
+        )
+        .unwrap();
+        let mut pane = LivePythonPane::launch_for_test(PythonLaunchConfig {
+            plugin_id: "test.state".into(),
+            plugin_dir: app.path().to_path_buf(),
+            entry,
+            module_name: "main".into(),
+            launch_args: Vec::new(),
+            workspace_root: app.path().to_path_buf(),
+            capabilities: Vec::new(),
+            declared_capabilities: Vec::new(),
+            allowed_hosts: Vec::new(),
+            theme: Default::default(),
+            state_scopes: vec![StateScope::Context],
+            state_format: StateFormat::Json,
+            context_root: root.path().to_path_buf(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + load_aware_timeout(Duration::from_secs(60));
+        while pane.display_name() != "1" && Instant::now() < deadline {
+            pane.background_tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pane.display_name(), "1");
+
+        assert_eq!(
+            pane.state_paths(),
+            vec![(StateScope::Context, resource.path.clone())]
+        );
+        let sibling = resource.path.with_file_name("other.plugin.json");
+        let sibling_state = br#"{"count":999}"#;
+        std::fs::write(&sibling, sibling_state).unwrap();
+        replace_document(&resource, || Ok(&br#"{"count":2}"#[..])).unwrap();
+        // Exercise the host's notice handler separately from OS event delivery.
+        pane.apply_external_state(StateScope::Context);
+        let deadline = Instant::now() + load_aware_timeout(Duration::from_secs(10));
+        loop {
+            pane.background_tick();
+            let document = read_document(&resource).unwrap();
+            let values: serde_json::Value = serde_json::from_str(&document).unwrap();
+            if values == serde_json::json!({"count":2, "seen_by_python":2}) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "last CLI read: {document}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sibling).unwrap(), sibling_state);
+    }
+
+    #[test]
     fn set_writes_the_document_to_the_apps_declared_state_file() {
         let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
         let root = tempdir().expect("context root");
@@ -603,7 +652,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "test.state",
-                    &br#"{"items":["buy milk"]}"#[..],
+                    || Ok(&br#"{"items":["buy milk"]}"#[..]),
                     None,
                     &registry,
                     OutputMode::Text
@@ -624,7 +673,13 @@ mod tests {
         let root = tempdir().expect("context root");
         with_context_root(root.path(), || {
             assert_eq!(
-                set_from("test.state", &b"{}"[..], None, &registry, OutputMode::Text),
+                set_from(
+                    "test.state",
+                    || Ok(&b"{}"[..]),
+                    None,
+                    &registry,
+                    OutputMode::Text
+                ),
                 1,
                 "a plugin that declared no [state] must be refused"
             );
@@ -651,7 +706,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "test.state",
-                    &b"{}"[..],
+                    || Ok(&b"{}"[..]),
                     Some("global"),
                     &registry,
                     OutputMode::Text
@@ -669,7 +724,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "test.state",
-                    &b"not json at all"[..],
+                    || Ok(&b"not json at all"[..]),
                     None,
                     &registry,
                     OutputMode::Text
@@ -680,7 +735,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "test.state",
-                    &b"[1,2,3]"[..],
+                    || Ok(&b"[1,2,3]"[..]),
                     None,
                     &registry,
                     OutputMode::Text
@@ -705,7 +760,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "../../etc/passwd",
-                    &b"{}"[..],
+                    || Ok(&b"{}"[..]),
                     None,
                     &registry,
                     OutputMode::Text
@@ -737,7 +792,13 @@ mod tests {
         let missing = root.path().join("no-such-context");
         with_context_root(&missing, || {
             assert_eq!(
-                set_from("test.state", &b"{}"[..], None, &registry, OutputMode::Text),
+                set_from(
+                    "test.state",
+                    || Ok(&b"{}"[..]),
+                    None,
+                    &registry,
+                    OutputMode::Text
+                ),
                 1
             );
         });
@@ -758,7 +819,7 @@ mod tests {
             assert_eq!(
                 set_from(
                     "test.state",
-                    document.as_bytes(),
+                    || Ok(document.as_bytes()),
                     None,
                     &registry,
                     OutputMode::Text
@@ -785,7 +846,13 @@ mod tests {
             .expect("symlink app_states");
         with_context_root(root.path(), || {
             assert_eq!(
-                set_from("test.state", &b"{}"[..], None, &registry, OutputMode::Text),
+                set_from(
+                    "test.state",
+                    || Ok(&b"{}"[..]),
+                    None,
+                    &registry,
+                    OutputMode::Text
+                ),
                 1,
                 "a redirected app_states directory must be refused, not followed"
             );

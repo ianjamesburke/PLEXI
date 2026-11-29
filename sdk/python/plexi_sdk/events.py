@@ -412,9 +412,11 @@ class StateChanged:
     ``values`` is the scope's full value set after the change; the runtime
     has already replaced the scope wholesale (deleted keys are gone — never a
     merge) before dispatching this event, so ``state.get`` reads are fresh
-    inside ``update()``. When ``error`` is set the file could not be decoded:
-    the previous values are kept and persists to the scope are blocked until
-    a successful re-read.
+    inside ``update()``. ``source="conflict"`` reports a rejected stale save.
+    ``source="retarget"`` reports a context root change. When a file cannot
+    be read, ``error`` carries the reason and the last valid values for that
+    resource are kept until a successful re-read. ``source="write_error"``
+    reports other save failures.
     """
     scope: str
     values: dict

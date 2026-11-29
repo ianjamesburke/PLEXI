@@ -97,6 +97,23 @@ def test_persist_explicit_scope_targets_only_that_scope(tmp_path):
         proc.kill()
 
 
+def test_persist_does_not_include_pane_only_values(tmp_path):
+    app = _write_app(
+        tmp_path,
+        'SetState({"draft": "typing", "saved": "local override"}), '
+        'PersistState({"committed": True})',
+    )
+    proc = _spawn_v3_app(app)
+    try:
+        events = _init_scoped(proc, states={"global": {"saved": "on disk"}})
+        events += _render(proc)
+        saves = _find_events(events, "save_plugin_state")
+        assert len(saves) == 1
+        assert saves[0]["payload"] == {"saved": "on disk", "committed": True}
+    finally:
+        proc.kill()
+
+
 def test_scoped_state_reads_resolve_per_scope(tmp_path):
     app = _write_app(
         tmp_path,

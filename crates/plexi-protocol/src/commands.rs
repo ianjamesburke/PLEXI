@@ -395,8 +395,14 @@ pub enum HostRequest {
         #[serde(default)]
         extensions: Vec<String>,
     },
-    /// Save plugin state. Host writes to workspace or global JSON file.
-    SavePluginState { payload: serde_json::Value },
+    /// Save the plugin's durable snapshot in its declared format.
+    SavePluginState {
+        payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_generation: Option<u64>,
+    },
     /// Request to start a run. Host surfaces in Run palette (Cmd+R).
     RunGet {
         intent: String,

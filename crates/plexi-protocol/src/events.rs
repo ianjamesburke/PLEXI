@@ -269,6 +269,8 @@ pub enum PlexiEvent {
         #[serde(default)]
         error: Option<String>,
         source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_generation: Option<u64>,
     },
     /// DEPRECATED: superseded by the `state` field on Init.
     /// Kept for backwards compatibility with older SDK versions. The headless

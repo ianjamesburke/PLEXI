@@ -908,9 +908,23 @@
         },
         {
           "additionalProperties": false,
-          "description": "Save plugin state. Host writes to workspace or global JSON file.",
+          "description": "Save the plugin's durable snapshot in its declared format.",
           "properties": {
             "payload": true,
+            "scope": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "type": {
               "const": "save_plugin_state",
               "type": "string"
@@ -6286,6 +6300,14 @@
             },
             "source": {
               "type": "string"
+            },
+            "state_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "type": {
               "const": "state_changed",

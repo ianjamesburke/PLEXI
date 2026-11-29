@@ -11,6 +11,7 @@ and async responses (http_response, capability_decision) arrive as events.
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import importlib.util
 import json
 import math
@@ -140,6 +141,8 @@ class PluginRuntime:
         # the default scope's dict.
         self._scopes: list[str] = ["global"]
         self._scoped_values: dict[str, dict] = {"global": {}}
+        self._durable_values: dict[str, dict] = {"global": {}}
+        self._state_generations: dict[str, int] = {}
         self._last_render_time: float | None = None
         self._last_tree: dict | None = None
         self._force_full_tree = True
@@ -510,13 +513,24 @@ class PluginRuntime:
             return
         payload = ev.get("payload")
         error = ev.get("error")
+        source = str(ev.get("source", "external"))
+        generation = ev.get("state_generation")
+        previous_generation = self._state_generations.get(scope, 0)
+        if generation is not None:
+            self._state_generations[scope] = generation
         values = dict(payload) if isinstance(payload, dict) else {}
-        if error is None:
+        # Several queued saves may lose to the same refresh. Every conflict
+        # is reported, but applying the snapshot twice could discard a save
+        # the plugin already issued after the first notification.
+        refresh = error is None if generation is None else generation != previous_generation
+        if refresh and (error is None or source == "retarget"):
             self._scoped_values[scope] = values
+        if refresh or source == "write_error":
+            self._durable_values[scope] = deepcopy(values)
         self._dispatch(events.StateChanged(
             scope=scope,
             values=dict(self._scoped_values[scope]),
-            source=str(ev.get("source", "external")),
+            source=source,
             error=error,
         ))
 
@@ -556,6 +570,7 @@ class PluginRuntime:
                 scoped_state = states.get(scope_name)
                 if isinstance(scoped_state, dict):
                     self._scoped_values[scope_name] = dict(scoped_state)
+        self._durable_values = deepcopy(self._scoped_values)
 
         _emit({
             "type": "ready",
@@ -982,11 +997,14 @@ class PluginRuntime:
                 scope_name = self._resolve_scope(getattr(effect, "scope", None))
                 scoped = self._scoped_values[scope_name]
                 self._merge_state_effect(scoped, effect.data)
+                durable = self._durable_values[scope_name]
+                self._merge_state_effect(durable, deepcopy(effect.data))
                 state_changed = True
                 _emit({
                     "type": "save_plugin_state",
                     "scope": scope_name,
-                    "payload": dict(scoped),
+                    "state_generation": self._state_generations.get(scope_name, 0),
+                    "payload": dict(durable),
                 })
             elif isinstance(effect, effects.SetStatus):
                 _emit({"type": "status_summary", "text": effect.text})

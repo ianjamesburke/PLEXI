@@ -234,11 +234,13 @@ List a directory through the native WASM plugin runtime host. Requires `fs.read`
 
 ### `save_plugin_state`
 
-Save plugin state. Host writes to workspace or global JSON file.
+Save the plugin's durable snapshot in its declared format.
 
 | Field | Type | Required |
 |-------|------|----------|
 | `payload` | `any` | yes |
+| `scope` | `string?` | no |
+| `state_generation` | `integer?` | no |
 
 ### `run_get`
 
@@ -1923,6 +1925,7 @@ A state scope's backing file changed outside the plugin's own persist flow — a
 | `payload` | `any` | yes |
 | `scope` | `string` | yes |
 | `source` | `string` | yes |
+| `state_generation` | `integer?` | no |
 
 ### `render_seed`
 

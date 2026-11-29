@@ -6,8 +6,9 @@ from typing import Any, Optional
 
 @dataclass
 class SetState:
-    """Merge ``data`` into in-memory state. ``scope`` selects which declared
-    state scope receives the keys; ``None`` means the app's default scope
+    """Merge ``data`` into pane-local state. Later persists exclude these
+    values unless they are explicitly passed to ``PersistState``. ``scope``
+    selects which declared state scope receives the keys. ``None`` means the app's default scope
     (the first entry of the manifest's ``[state] scopes``). Using a scope the
     app did not declare raises at apply time — never a silent fallback."""
     data: dict
@@ -16,18 +17,18 @@ class SetState:
 
 @dataclass
 class PersistState:
-    """Merge ``data`` into a scope's state and persist that scope's snapshot
-    to disk. The host owns path construction: ``global`` state lives in
+    """Merge ``data`` into a scope's durable snapshot and write it to disk.
+    The same values are also available in the pane. The host owns path
+    construction: ``global`` state lives in
     ``~/.plexi/app_states/``, ``context`` state in
     ``<context_root>/.plexi/app_states/`` — resolved against the pane's
     context root at call time. ``scope=None`` targets the default scope.
 
     Read-back rule (disk wins): the host checks the file before writing. A
-    persist that loses to a concurrent external write is dropped — the host
-    reloads the on-disk state instead and answers with an
-    ``events.StateChanged``, so re-apply your change from that event rather
-    than assuming the persist landed. Writes are atomic (temp + rename) in
-    both directions; a reader never sees a partial file."""
+    persist based on an outdated snapshot is dropped. The host answers with
+    ``events.StateChanged`` with ``source="conflict"``. To retry, compute the
+    change again against the refreshed values. Plexi writes state atomically
+    using a temporary file and rename."""
     data: dict
     scope: str | None = None
 
