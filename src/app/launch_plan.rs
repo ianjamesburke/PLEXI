@@ -3725,16 +3725,11 @@ mod tests {
     /// The broker's answer to a cross-context secret inventory asked by
     /// `pid`'s pane: `true` when the names were listed without admission.
     fn lists_other_context(h: &mut HostHarness, context: &str, pid: u32) -> bool {
-        let response_file = crate::rpc::response_file("grant-1632-list", "json");
-        let request = HostRequest::PaneSecretList {
-            context: context.into(),
-            response_file: response_file.clone(),
-        };
-        let line = serde_json::to_string(&request).unwrap();
-        crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[pid]), &mut Vec::new());
-        h.hidden_frame();
-        let body: Value =
-            serde_json::from_str(&std::fs::read_to_string(response_file).unwrap()).unwrap();
+        let body = crate::testing::socket_policy_tests::send(
+            h,
+            json!({"type":"pane_secret_list", "context":context}),
+            Some(crate::broker::caller::PeerWitness::for_live_pids(&[pid])),
+        );
         body["entries"]
             .as_array()
             .is_some_and(|e| e.iter().any(|entry| entry["name"] == "GRANT_1632"))
