@@ -254,6 +254,8 @@ mod notify_tests {
             use std::io::Write;
             let _ = (&stream).write_all(&[0x06]);
             tx.send(payload).ok();
+            // The host holds the connection until the caller is done with it.
+            let _ = reader.read_line(&mut line);
         });
 
         let code = run_cli();
@@ -374,17 +376,7 @@ mod notify_tests {
             let payload: Value = serde_json::from_str(&line).expect("notify payload json");
             use std::io::Write;
             let _ = (&stream).write_all(&[0x06]);
-            let response_file = payload["response_file"]
-                .as_str()
-                .expect("blocking choice response_file")
-                .to_string();
-            std::fs::create_dir_all(
-                std::path::Path::new(&response_file)
-                    .parent()
-                    .expect("response file parent"),
-            )
-            .expect("create response dir");
-            std::fs::write(&response_file, "talk").expect("write response");
+            (&stream).write_all(b"talk").expect("write response");
             payload
         });
 

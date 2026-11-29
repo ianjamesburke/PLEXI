@@ -6568,12 +6568,14 @@ steps = [
 
         while !cli_handle.is_finished() {
             if let Ok((stream, _)) = listener.accept() {
-                let mut reader = std::io::BufReader::new(stream);
+                let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                     if let Ok(req) =
                         serde_json::from_str::<plexi_protocol::HostRequest>(line.trim())
                     {
+                        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        crate::cli::test_env::hold_reply_stream(&frame, stream);
                         // Classify the peer the way the socket entry does: the
                         // CLI runs on a thread of this test process.
                         let origin = h.app.socket_origin_for_pids(&[std::process::id()]);
@@ -7156,12 +7158,14 @@ steps = [
         let mut seen_from_ids = Vec::new();
         while !cli_handle.is_finished() {
             if let Ok((stream, _)) = listener.accept() {
-                let mut reader = std::io::BufReader::new(stream);
+                let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                     if let Ok(req) =
                         serde_json::from_str::<plexi_protocol::HostRequest>(line.trim())
                     {
+                        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        crate::cli::test_env::hold_reply_stream(&frame, stream);
                         if let plexi_protocol::HostRequest::SpawnPane { from_pane_id, .. } = &req {
                             seen_from_ids.push(*from_pane_id);
                         }

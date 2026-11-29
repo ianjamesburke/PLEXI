@@ -2521,25 +2521,42 @@ pub fn agent_wait_cli(pane_ids: &[u64], timeout_secs: f64, mode: OutputMode) -> 
         eprintln!("error: agent wait requires at least one pane id");
         return 1;
     }
+    if !timeout_secs.is_finite()
+        || timeout_secs <= 0.0
+        || timeout_secs > crate::app::pane_wait::MAX_WAIT_TIMEOUT_SECS
+    {
+        eprintln!(
+            "error: --timeout must be a number of seconds above 0 and at most {}, got {timeout_secs}",
+            crate::app::pane_wait::MAX_WAIT_TIMEOUT_SECS
+        );
+        return 1;
+    }
     let payload = serde_json::json!({
         "type": "agent_wait",
         "pane_ids": pane_ids,
         "timeout_secs": timeout_secs,
     });
-    let wait_dur = std::time::Duration::from_secs_f64(timeout_secs.max(1.0) + 5.0);
-    let content = match super::request_with(
-        payload,
-        "agent-wait-response",
-        "agent wait",
-        wait_dur,
-        mode,
-    ) {
-        Ok(c) => c,
+    let wait_dur = std::time::Duration::from_secs_f64(timeout_secs + 5.0);
+    let reply = match super::request_reply(payload, "agent-wait-response", "agent wait", wait_dur) {
+        Ok(reply) => reply,
         Err(code) => return code,
     };
+    let content = match reply {
+        super::reply::HostReply::Refused(refusal) if refusal.timed_out => {
+            log::info!("agent_wait:cli: panes={pane_ids:?} outcome=timeout");
+            refusal.report(mode);
+            return 2;
+        }
+        reply => match reply.payload_or_report("agent wait", mode) {
+            Ok(content) => content,
+            Err(code) => return code,
+        },
+    };
+    let code = agent_wait_exit_code(&content);
+    log::info!("agent_wait:cli: panes={pane_ids:?} exit={code}");
     if mode.is_json() {
         println!("{content}");
-        return 0;
+        return code;
     }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
         if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
@@ -2557,11 +2574,24 @@ pub fn agent_wait_cli(pane_ids: &[u64], timeout_secs: f64, mode: OutputMode) -> 
                     println!("#{pid} {agent} [{status}]: {summary}");
                 }
             }
-            return 0;
+            return code;
         }
     }
     println!("{content}");
-    0
+    code
+}
+
+/// 0 only when every child reported completion through `agent done`.
+fn agent_wait_exit_code(content: &str) -> i32 {
+    let done = serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|reply| {
+            reply["results"]
+                .as_array()
+                .map(|results| results.iter().all(|r| r["status"] == "completed"))
+        })
+        .unwrap_or(false);
+    i32::from(!done)
 }
 
 /// `plexi agent done --result <json> [--summary "<text>"] [--pane-id <id>]`
