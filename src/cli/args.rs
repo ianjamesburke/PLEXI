@@ -1269,7 +1269,8 @@ pub struct NotifyPostArgs {
     /// How many seconds before the notification disappears (0 = stays until dismissed)
     #[arg(long, default_value = "0")]
     pub timeout: u64,
-    /// How many seconds to wait for a choice response (0 = wait indefinitely)
+    /// How many seconds to wait for a choice response (0 = wait indefinitely).
+    /// Exits 2 when it expires, 1 when Plexi closes the connection first.
     #[arg(long, default_value = "0")]
     pub wait_timeout: u64,
     /// Which panes see this notification: window, context, or global
@@ -3439,6 +3440,11 @@ pub enum AgentCmd {
     /// Blocks until every specified child pane has reported completion (or exited/failed) or `--timeout`
     /// expires. Results pulled via `agent wait` are consumed so the host does not re-deliver them as a
     /// duplicate idle-batch turn to the parent pane.
+    ///
+    /// Exits 0 when every child reported `completed`, 1 when any child failed or exited without
+    /// `agent done`, or on error; results print on both. Exits 2 when the host's `--timeout`
+    /// expires, with nothing on stdout (with `--json`, the host's timeout reply): run the same wait
+    /// again. No answer from the host at all is an error, exit 1.
     ///
     /// Example: plexi agent wait 42 43 --timeout 300
     Wait {

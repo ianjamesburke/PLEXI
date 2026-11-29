@@ -1315,6 +1315,7 @@ fn running_build_identity_is_available_while_hidden_and_ignores_profile_tag() {
     h.hidden_frame();
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
     assert_eq!(value["build_id"], env!("PLEXI_BUILD_ID"));
+    assert_eq!(value["refusals_framed"], true);
     assert_ne!(value["tag"], "v999.0.0");
 }
 

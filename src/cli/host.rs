@@ -2497,8 +2497,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let stream = listener.incoming().next().unwrap().unwrap();
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).unwrap();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            crate::cli::test_env::hold_reply_stream(&request, stream);
             std::thread::sleep(Duration::from_millis(200));
             let response = request["response_file"].as_str().unwrap();
             crate::rpc::write_json_response(response, serde_json::json!([{"id": 1}]));
@@ -2920,10 +2921,14 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
             loop {
                 let stream = listener.incoming().next().unwrap().unwrap();
                 let mut line = String::new();
-                BufReader::new(stream).read_line(&mut line).unwrap();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
                 if line.trim() == "stop" {
                     break;
                 }
+                crate::cli::test_env::hold_reply_stream(
+                    &serde_json::from_str(&line).unwrap(),
+                    stream,
+                );
                 let request: plexi_protocol::HostRequest =
                     serde_json::from_str(&line).unwrap();
                 host.inject_in_process(request);
