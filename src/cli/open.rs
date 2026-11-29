@@ -237,8 +237,11 @@ pub fn pane_new_cli(args: PaneNewCliArgs<'_>) -> i32 {
     };
     let cwd = cwd.or_else(|| caller_cwd.as_deref().and_then(std::path::Path::to_str));
 
-    // Socket path — inside a Plexi pane
-    if super::command_socket_available() {
+    // Socket path: inside a Plexi pane. `--agent` waits for a booted pane, which
+    // the queue cannot answer, so it asks any host this invocation names.
+    if super::command_socket_available()
+        || (agent.is_some() && super::resolve_command_socket().is_some())
+    {
         let mut payload = serde_json::json!({
             "type": "spawn_pane",
             "type_id": type_id,
@@ -301,10 +304,10 @@ pub fn pane_new_cli(args: PaneNewCliArgs<'_>) -> i32 {
     }
 
     // `--agent` never queues: its whole contract is that the printed pane id
-    // is a live, booted pane, and a queued spawn has no pane and no reply.
+    // is a live, booted pane.
     if agent.is_some() {
-        log::warn!("pane_new:cli: --agent requires PLEXI_SOCKET; refusing to queue");
-        eprintln!("error: --agent requires a running Plexi host (PLEXI_SOCKET)");
+        log::warn!("pane_new:cli: --agent has no command socket; refusing to queue");
+        eprintln!("{}", super::NO_COMMAND_SOCKET);
         return 1;
     }
 
@@ -950,6 +953,89 @@ mod agent_boot_tests {
         });
 
         assert_eq!(code, 1);
+    }
+
+    /// Stint 1745: outside every pane, with the host named by `--profile`, the
+    /// request goes to that host and its answer is the command's answer.
+    #[test]
+    fn agent_outside_a_pane_gets_the_named_hosts_answer() {
+        const CHILD: &str = "PLEXI_1745_OUTSIDE_AGENT_CHILD";
+        const TEST_NAME: &str =
+            "cli::open::agent_boot_tests::agent_outside_a_pane_gets_the_named_hosts_answer";
+        if std::env::var_os(CHILD).is_some() {
+            let _channel = crate::config::set_test_channel("pr-1745");
+            crate::config::set_profile(crate::config::ProfileSelection::parse("review").unwrap());
+            let agent = AgentBootRequest {
+                command: "c-large".to_string(),
+                timeout_secs: Some(5.0),
+            };
+            std::process::exit(pane_new_cli(PaneNewCliArgs {
+                agent: Some(&agent),
+                ..Default::default()
+            }));
+        }
+        for (body, code, stdout, stderr) in [
+            (r#"{"pane_id":4242}"#, 0, "4242", ""),
+            (
+                r#"{"error":"refused by the fixture host"}"#,
+                1,
+                "",
+                "refused by the fixture host",
+            ),
+        ] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let profile = home.path().join(".plexi-review");
+            std::fs::create_dir(&profile).unwrap();
+            let listener = UnixListener::bind(profile.join("notify.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env_remove("PLEXI_SOCKET")
+                .env_remove("PLEXI_CHANNEL")
+                .env_remove("PLEXI_PANE_ID")
+                .env_remove("PLEXI_CONTEXT_ID")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if child.try_wait().unwrap().is_some()
+                            || std::time::Instant::now() >= deadline
+                        {
+                            let _ = child.kill();
+                            let output = child.wait_with_output().unwrap();
+                            panic!("the CLI never asked the host: {output:?}");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["type"], "spawn_pane");
+            assert_eq!(request["agent_cmd"], "c-large");
+            std::io::Write::write_all(&mut stream, body.as_bytes()).unwrap();
+            drop(stream);
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(stdout),
+                "{output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(stderr),
+                "{output:?}"
+            );
+        }
     }
 
     /// End to end over a real socket: the flags reach the host as
