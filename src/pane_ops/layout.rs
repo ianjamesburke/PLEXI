@@ -87,6 +87,26 @@ impl PlexiApp {
             },
             None,
         );
+        // An ephemeral terminal that exited while covered gets its exit rule now.
+        if let Some(term) = self.windows[win_idx]
+            .panes
+            .get(&pane_id)
+            .and_then(Pane::as_terminal)
+            .filter(|term| term.exited && term.ephemeral)
+        {
+            use crate::host::pane_lifecycle::ExitStatus;
+            use egui_term::PtyExitStatus;
+            let status = match term.exit_status {
+                Some(ExitStatus::Code(code)) => PtyExitStatus::Code(code),
+                Some(ExitStatus::Signal(signal)) => PtyExitStatus::Signal(signal),
+                Some(ExitStatus::Unknown) | None => PtyExitStatus::Unknown,
+            };
+            log::info!("pty: pane {pane_id} uncovered after its exit; applying the exit rule");
+            if let Err(error) = self.pty_event_tx.send((pane_id, egui_term::PtyEvent::Exit(status))) {
+                log::error!("pty: pane {pane_id} exit rule not queued: {error}");
+            }
+            self.ctx.request_repaint();
+        }
         true
     }
 }

@@ -7107,7 +7107,7 @@ impl PlexiApp {
                                 if t.ephemeral {
                                     if covered {
                                         // Closing the slot would take the person's overlay with it.
-                                        log::info!("pty: pane {id} exited under an overlay; left open");
+                                        log::info!("pty: pane {id} exited under an overlay; its exit rule waits for the overlay to close");
                                     } else if status.is_failure() && is_agent_or_subcontext {
                                         t.agent = None;
                                         t.observed_agent = None;
