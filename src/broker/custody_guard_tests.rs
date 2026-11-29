@@ -11,7 +11,7 @@
 //! code, and `unsafe` code elsewhere in the crate could still forge a
 //! zero-sized value.
 
-use crate::testing::source_tree::{crate_sources, is_cfg_test};
+use crate::testing::source_tree::{crate_sources, is_cfg_test, member_sources};
 use syn::visit::Visit;
 
 const TYPE: &str = "HostProcess";
@@ -347,35 +347,121 @@ fn guard_fails_for_default_or_unsafe_in_custody() {
     );
 }
 
+/// Names that open a secret store, or run an operation on one.
+const STORE_OPENERS: &[&str] = &[
+    "host_process",
+    "system_store",
+    "folder_store",
+    "platform_folder_store",
+    "global_secret_stored",
+    "reconcile_index_with_keychain",
+    "secret_inventory",
+    "inventory_for_caller",
+    "backend_label",
+    "security_framework",
+    "security_framework_sys",
+];
+
+/// Store openers named in production code of one file, including inside macro
+/// calls and macro definitions. A macro defined in another file that expands to
+/// one is not seen.
+#[derive(Default)]
+struct StoreGuard {
+    openers: Vec<String>,
+}
+
+impl StoreGuard {
+    fn openers(source: &str) -> Vec<String> {
+        let mut guard = Self::default();
+        guard.visit_file(&syn::parse_file(source).unwrap());
+        guard.openers
+    }
+
+    fn check(&mut self, ident: &proc_macro2::Ident) {
+        let name = ident.to_string();
+        if STORE_OPENERS.contains(&name.as_str()) {
+            self.openers.push(name);
+        }
+    }
+
+    fn check_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(ident) => self.check(&ident),
+                proc_macro2::TokenTree::Group(group) => self.check_tokens(group.stream()),
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for StoreGuard {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_cfg_test(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !is_cfg_test(&item.attrs) {
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.check(ident);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        syn::visit::visit_macro(self, mac);
+        self.check_tokens(mac.tokens.clone());
+    }
+}
+
 #[test]
 fn cli_commands_never_open_a_secret_store() {
-    struct StoreGuard;
-    impl<'ast> Visit<'ast> for StoreGuard {
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            if !is_cfg_test(&item.attrs) {
-                syn::visit::visit_item_mod(self, item);
-            }
-        }
-
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if !is_cfg_test(&item.attrs) {
-                syn::visit::visit_item_fn(self, item);
-            }
-        }
-
-        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-            assert!(!matches!(
-                ident.to_string().as_str(),
-                "host_process" | "system_store" | "folder_store" | "platform_folder_store"
-                    | "global_secret_stored" | "reconcile_index_with_keychain"
-                    | "secret_inventory" | "inventory_for_caller" | "backend_label"
-            ), "CLI must request secret store operations from the host: {ident}");
-        }
-
+    let cli: Vec<_> = crate_sources()
+        .into_iter()
+        .filter(|(path, _, test)| path.starts_with("cli/") && !test)
+        .collect();
+    assert!(!cli.is_empty(), "no CLI sources found");
+    for (path, source, _) in cli {
+        assert_eq!(
+            StoreGuard::openers(&source),
+            Vec::<String>::new(),
+            "src/{path} must request secret store operations from the host"
+        );
     }
-    for (path, source, test) in crate_sources() {
-        if path.starts_with("cli/") && !test {
-            StoreGuard.visit_file(&syn::parse_file(&source).unwrap());
-        }
+}
+
+#[test]
+fn workspace_members_and_build_scripts_never_open_a_secret_store() {
+    let sources = member_sources();
+    for needed in ["build.rs", "crates/plexi-host-model/src/lib.rs", "tools/gen_cli_docs/src/main.rs"] {
+        assert!(sources.iter().any(|(path, _)| path == needed), "{needed} is not guarded");
     }
+    for (path, source) in sources {
+        assert_eq!(
+            StoreGuard::openers(&source),
+            Vec::<String>::new(),
+            "{path} must not open a secret store"
+        );
+    }
+}
+
+#[test]
+fn store_guard_reads_macro_bodies_and_skips_test_code() {
+    for bad in [
+        "fn f() { crate::workspace::secrets::system_store(&host); }",
+        "use crate::workspace::secrets::{folder_store as open};",
+        r#"fn f() { println!("{:?}", system_store(&host).get("A")); }"#,
+        "macro_rules! open { () => { { folder_store(&host) } }; }",
+        "fn f() { vec![(1, [host_process()])]; }",
+    ] {
+        assert_eq!(StoreGuard::openers(bad).len(), 1, "{bad}");
+    }
+    assert!(StoreGuard::openers(
+        "#[cfg(test)] mod tests { fn f() { assert!(system_store(h).get(a).is_none()); } }"
+    )
+    .is_empty());
 }

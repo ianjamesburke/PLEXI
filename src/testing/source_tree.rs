@@ -77,23 +77,49 @@ fn collect_test_children(
     }
 }
 
-/// Every `.rs` file under `src/` as `(path relative to src, source,
-/// whole-file-is-test)`. A file is test-only when a `#[cfg(test)] mod`
-/// declares it, directly or through a test-only parent.
-pub(crate) fn crate_sources() -> Vec<(String, String, bool)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+fn rust_files(root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let mut stack = vec![root.clone()];
+    let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                if !path.ends_with("target") {
+                    stack.push(path);
+                }
             } else if path.extension().is_some_and(|e| e == "rs") {
                 paths.push(path);
             }
         }
     }
+    paths
+}
+
+/// Every `.rs` file of the other workspace members, plus the root build
+/// script, as `(path relative to the repository root, source)`.
+pub(crate) fn member_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest: toml::Table =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let mut paths = vec![root.join("build.rs")];
+    for member in manifest["workspace"]["members"].as_array().unwrap() {
+        paths.extend(rust_files(&root.join(member.as_str().unwrap())));
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let rel = path.strip_prefix(root).unwrap().display().to_string();
+            (rel, std::fs::read_to_string(&path).unwrap())
+        })
+        .collect()
+}
+
+/// Every `.rs` file under `src/` as `(path relative to src, source,
+/// whole-file-is-test)`. A file is test-only when a `#[cfg(test)] mod`
+/// declares it, directly or through a test-only parent.
+pub(crate) fn crate_sources() -> Vec<(String, String, bool)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let paths = rust_files(&root);
     let mut parsed = Vec::new();
     let mut test_files = std::collections::BTreeSet::new();
     for path in &paths {
