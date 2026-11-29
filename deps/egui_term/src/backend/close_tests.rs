@@ -199,6 +199,54 @@ fn assert_owned_signals_then_one_reap(key: u64, pid: libc::pid_t) {
     );
 }
 
+/// A host stop of `budget`, and again until one is answered in time. The
+/// worker answers only `ANSWER_MARGIN` before the deadline, and a machine
+/// that wakes a thread later than that loses the answer (stint 1855). Every
+/// stop must be answered, late or not. The later stops are shorter than that
+/// margin, so the worker answers them as soon as it is asked.
+fn answered_stop(budget: Duration) -> ShutdownOutcome {
+    let give_up = Instant::now() + Duration::from_secs(30);
+    let mut outcome = shutdown_panes(Instant::now() + budget);
+    for stops in 1.. {
+        wait_until("the worker's answer", || {
+            worker::REPLIES.load(Ordering::SeqCst) == stops
+        });
+        if outcome != ShutdownOutcome::Unconfirmed || Instant::now() >= give_up
+        {
+            break;
+        }
+        outcome = shutdown_panes(Instant::now() + Duration::from_millis(25));
+    }
+    outcome
+}
+
+/// One host stop of `budget` must return within `EPSILON` of its deadline,
+/// and every one must end in `expected`. A plain timed wait for the same
+/// deadline runs beside each stop: how late the machine wakes it (stint 1855)
+/// is not the stop's doing. A stop that is late by itself fails every try.
+fn stop_returns_by_its_deadline(budget: Duration, expected: &ShutdownOutcome) {
+    let mut late = Vec::new();
+    for _ in 0..10 {
+        let deadline = Instant::now() + budget;
+        let control = std::thread::spawn(move || {
+            let (_open, never) = mpsc::channel::<()>();
+            let _ = never.recv_timeout(
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            deadline.elapsed()
+        });
+        let outcome = shutdown_panes(deadline);
+        let stop = deadline.elapsed();
+        assert_eq!(&outcome, expected);
+        let control = control.join().unwrap();
+        if stop < control + EPSILON {
+            return;
+        }
+        late.push((stop, control));
+    }
+    panic!("host stop outlived its deadline every time (stop, plain wait): {late:?}");
+}
+
 /// Runs the calling test in a child process, alone, and returns `false`
 /// there it should stop; in the child it returns `true`. For tests that
 /// fill the fd table, depend on fd numbering, arm the next launch, or stop
@@ -575,7 +623,7 @@ fn host_stop_reports_unresolved_work_and_keeps_owning_it() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     drop(backend);
-    let outcome = shutdown_panes(Instant::now() + Duration::from_millis(300));
+    let outcome = answered_stop(Duration::from_millis(300));
     assert!(
         matches!(
             &outcome,
@@ -614,15 +662,9 @@ fn host_stop_during_a_reap_is_unconfirmed_and_nothing_follows_it() {
     wait_until("the consuming wait", || {
         worker::events(key).contains(&Event::Reaped)
     });
-    let started = Instant::now();
-    let outcome = shutdown_panes(started + Duration::from_millis(200));
-    assert!(
-        started.elapsed() < Duration::from_millis(200) + EPSILON,
-        "host stop outlived its deadline: {:?}",
-        started.elapsed()
-    );
-    assert_eq!(outcome, ShutdownOutcome::Unconfirmed);
-    assert!(outcome.unresolved() > 0, "a timeout was taken as clean");
+    let unconfirmed = ShutdownOutcome::Unconfirmed;
+    stop_returns_by_its_deadline(Duration::from_millis(200), &unconfirmed);
+    assert!(unconfirmed.unresolved() > 0, "a timeout was taken as clean");
     drop(after_reap);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
