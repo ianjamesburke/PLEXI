@@ -125,15 +125,6 @@ pub struct QueueBar {
     pub source: QueueSource,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DecisionVerdict {
-    pub ask_id: String,
-    pub pane_id: u64,
-    pub option_idx: usize,
-    pub option_key: String,
-    pub option_label: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttentionDestination {
     DecisionOverlay(String),
@@ -356,8 +347,6 @@ pub struct AttentionQueueState {
     pub answered_ask_ids: HashSet<String>,
     /// A desktop notification choice awaiting the next logic pass.
     pub pending_notification_decision: Option<(String, usize)>,
-    /// Recorded verdicts sent from the Decision Overlay (for tests and audit).
-    pub verdicts: Vec<DecisionVerdict>,
     /// Open Decision Overlay state (`None` unless explicitly opened).
     pub decision_overlay: Option<DecisionOverlayState>,
     /// Armed for the ask the overlay shows; issues its decision's evidence.
@@ -2296,24 +2285,16 @@ impl PlexiApp {
             }
         }
 
-        let verdict = DecisionVerdict {
-            ask_id: overlay.ask_id.clone(),
-            pane_id: overlay.pane_id,
-            option_idx,
-            option_key: option.key.clone(),
-            option_label: option.label.clone(),
-        };
         // The broker already logs the Needs You outcome without the answer.
         if !matches!(overlay.source, QueueSource::NeedsYou { .. }) {
             log::info!(
                 "decision_overlay: host decision recorded ask_id={} pane_id={} option={}:{}",
-                verdict.ask_id,
-                verdict.pane_id,
-                verdict.option_idx,
-                verdict.option_key
+                overlay.ask_id,
+                overlay.pane_id,
+                option_idx,
+                option.key
             );
         }
-        self.attention_queue.verdicts.push(verdict);
         self.record_agent_interaction(overlay.pane_id, "answer");
         self.attention_queue.decision_overlay = None;
         self.sync_attention_queue_layer();
@@ -3774,10 +3755,6 @@ mod tests {
                 "{origin}: a grant or denial was minted"
             );
             assert!(
-                self.h.app.attention_queue.verdicts.is_empty(),
-                "{origin}: host verdict recorded"
-            );
-            assert!(
                 self.h.app.attention_queue.answered_ask_ids.is_empty(),
                 "{origin}: ask marked answered"
             );
@@ -4101,9 +4078,17 @@ mod tests {
                 "overlay stayed open after decision"
             );
             assert_eq!(
-                self.h.app.attention_queue.verdicts.len(),
+                self.monitor
+                    .host_records()
+                    .audit()
+                    .iter()
+                    .filter(|fact| {
+                        fact.call_id == "overlay-call"
+                            && matches!(fact.kind.as_str(), "grant" | "deny")
+                    })
+                    .count(),
                 1,
-                "exactly one verdict"
+                "exactly one decision reached the broker"
             );
             let entry_kind = self
                 .monitor
@@ -4345,7 +4330,13 @@ mod tests {
             h.app.attention_queue.decision_overlay.is_none(),
             "navigation must close the previous decision"
         );
-        assert!(h.app.attention_queue.verdicts.is_empty());
+        let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+        assert!(monitor
+            .host_records()
+            .question(&bar.id)
+            .unwrap()
+            .resolution
+            .is_none());
     }
 
     #[test]
@@ -4398,7 +4389,6 @@ mod tests {
             .unwrap()
             .resolution
             .is_none());
-        assert!(h.app.attention_queue.verdicts.is_empty());
     }
 
     #[test]
@@ -4475,7 +4465,15 @@ mod tests {
         assert!(h.app.open_decision_overlay_for_ask(&id));
         h.app.arm_decision_overlay_for_test();
         assert!(!h.app.pick_decision_overlay_option(0));
-        assert!(h.app.attention_queue.verdicts.is_empty());
+        assert_eq!(
+            h.app
+                .attention_queue
+                .decision_overlay
+                .as_ref()
+                .unwrap()
+                .ask_id,
+            id
+        );
         assert!(h
             .app
             .approval_keyboard
@@ -4544,7 +4542,11 @@ mod tests {
             .app
             .open_decision_overlay_for_ask("notify-broken-response"));
         assert!(!h.app.pick_decision_overlay_option(0));
-        assert!(h.app.attention_queue.verdicts.is_empty());
+        assert!(h
+            .app
+            .pending_notifications
+            .iter()
+            .any(|n| n.notify_id == "broken-response" && n.delivery_unknown));
         assert!(h.app.approval_keyboard.last_error.is_some());
     }
 
@@ -4693,7 +4695,11 @@ mod tests {
             Some(source),
             "retry must not replay host action"
         );
-        assert!(h.app.attention_queue.verdicts.is_empty());
+        assert!(h
+            .app
+            .pending_notifications
+            .iter()
+            .any(|n| n.notify_id == "partial" && n.delivery_unknown));
         let dir = tempfile::tempdir().unwrap();
         let snapshot = dir.path().join("notifications.json");
         crate::app::notifications::save_pending_notifications_to(
@@ -4749,7 +4755,11 @@ mod tests {
             .open_decision_overlay_for_ask("notify-persist-failure"));
         assert!(!h.app.pick_decision_overlay_option(0));
         assert_eq!(h.app.active_focused_pane_id(), Some(source));
-        assert!(h.app.attention_queue.verdicts.is_empty());
+        assert!(h
+            .app
+            .pending_notifications
+            .iter()
+            .any(|n| n.notify_id == "persist-failure" && !n.delivery_unknown));
         assert!(h
             .app
             .approval_keyboard
@@ -5048,8 +5058,17 @@ mod tests {
         assert!(h.app.open_decision_overlay_for_ask("notify-stale"));
         h.app.pending_notifications.clear();
         assert!(!h.app.pick_decision_overlay_option(0));
-        assert!(h.app.attention_queue.verdicts.is_empty());
-        assert!(h.app.approval_keyboard.last_error.is_some());
+        let (error_id, message) = h.app.approval_keyboard.last_error.as_ref().unwrap();
+        assert_eq!(error_id, "notify-stale");
+        assert!(
+            message.to_string().contains("no longer available"),
+            "expected unavailable error, got {message}"
+        );
+        assert!(!h
+            .app
+            .attention_queue
+            .answered_ask_ids
+            .contains("notify-stale"));
     }
 
     fn needs_you_failed_audit_is_retryable(with_choices: bool) {
@@ -5135,7 +5154,6 @@ mod tests {
             "failed audit must not report a successful decision"
         );
         assert!(!h.app.attention_queue.answered_ask_ids.contains(&id));
-        assert!(h.app.attention_queue.verdicts.is_empty());
         assert_eq!(
             h.app
                 .attention_queue
@@ -5181,7 +5199,16 @@ mod tests {
         }
         assert!(h.app.approval_keyboard.last_error.is_none());
         assert!(h.app.attention_queue.decision_overlay.is_none());
-        assert_eq!(h.app.attention_queue.verdicts.len(), 1);
+        assert_eq!(
+            monitor
+                .host_records()
+                .audit()
+                .iter()
+                .filter(|fact| fact.kind == "needs_you" && fact.operation_id == id)
+                .count(),
+            1,
+            "exactly one decision reached the broker"
+        );
 
         // Agent state remains an observed signal, not a second approval endpoint.
         h.app.sync_attention_queue();
