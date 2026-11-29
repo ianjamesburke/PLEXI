@@ -620,6 +620,11 @@ fn permissions_request_with_removed_fields_gets_a_clear_error() {
             .contains("unknown field"),
         "{value}"
     );
+    assert_eq!(
+        value["host"]["version_text"],
+        crate::distribution::version_text(),
+        "the refusal names the host build: {value}"
+    );
 }
 
 /// Stint 1272: a raw `set_permission` socket line, from a pane process or from

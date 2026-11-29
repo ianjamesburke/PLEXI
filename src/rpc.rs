@@ -189,6 +189,9 @@ pub(crate) fn response_file_in(profile_dir: &Path, prefix: &str, ext: &str) -> S
 pub(crate) enum PollError {
     /// No response arrived within the timeout.
     TimedOut,
+    /// The host closed the connection without writing a reply, so none can
+    /// still arrive.
+    Closed,
     /// The response stream or fallback file could not be read.
     Unreadable(std::io::Error),
 }
@@ -197,6 +200,7 @@ impl std::fmt::Display for PollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PollError::TimedOut => write!(f, "timed out waiting for response"),
+            PollError::Closed => write!(f, "Plexi closed the connection without answering"),
             PollError::Unreadable(e) => write!(f, "could not read response file: {e}"),
         }
     }
@@ -251,8 +255,7 @@ fn read_stream_to_end(
                 buf.remove(0);
             }
             if buf.is_empty() || buf.as_slice() == [0x06] {
-                // Peer closed the socket without writing a stream reply (e.g.,
-                // a unit-test mock listener that writes to the fallback file).
+                // Peer closed the socket without writing a stream reply.
                 Ok(None)
             } else {
                 Ok(Some(std::mem::take(&mut *buf)))
@@ -299,7 +302,7 @@ pub(crate) fn poll_bytes(
         match read_stream_to_end(stream, timeout)? {
             Some(bytes) if bytes.as_slice() == SLOT_EMPTY_SENTINEL => return Ok(Vec::new()),
             Some(bytes) => return Ok(bytes),
-            None => {}
+            None => return Err(closed_without_reply()),
         }
     }
     let path = PathBuf::from(response_file);
@@ -323,6 +326,11 @@ pub(crate) fn poll_string(
     poll_bytes(response_file, timeout).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+fn closed_without_reply() -> PollError {
+    log::info!("rpc: host closed the connection without a reply");
+    PollError::Closed
+}
+
 /// A slot-read round trip answers with either raw payload bytes or a JSON
 /// error (`<response_file>.err`).
 pub(crate) enum SlotReply {
@@ -338,15 +346,16 @@ pub(crate) fn poll_slot_reply(
 ) -> Result<SlotReply, PollError> {
     let deadline = timeout.map(|t| Instant::now() + t);
     if let Some(stream) = take_client_stream(response_file) {
-        if let Some(bytes) = read_stream_to_end(stream, timeout)? {
-            if let Some(err_bytes) = bytes.strip_prefix(SLOT_ERR_PREFIX) {
-                return Ok(SlotReply::Err(err_bytes.to_vec()));
-            }
-            if bytes.as_slice() == SLOT_EMPTY_SENTINEL {
-                return Ok(SlotReply::Data(Vec::new()));
-            }
-            return Ok(SlotReply::Data(bytes));
+        let Some(bytes) = read_stream_to_end(stream, timeout)? else {
+            return Err(closed_without_reply());
+        };
+        if let Some(err_bytes) = bytes.strip_prefix(SLOT_ERR_PREFIX) {
+            return Ok(SlotReply::Err(err_bytes.to_vec()));
         }
+        if bytes.as_slice() == SLOT_EMPTY_SENTINEL {
+            return Ok(SlotReply::Data(Vec::new()));
+        }
+        return Ok(SlotReply::Data(bytes));
     }
     let data_path = PathBuf::from(response_file);
     let err_path = PathBuf::from(format!("{response_file}.err"));

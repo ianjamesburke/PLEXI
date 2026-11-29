@@ -1045,13 +1045,20 @@ pub(crate) fn handle_socket_line_in(
             // A caller waiting on a reply (an older or newer CLI sending a
             // field this host does not accept) gets the reason, not a timeout.
             if crate::rpc::extract_response_file_token(line).is_some() {
+                let host = crate::distribution::build_info();
+                let error = e.to_string();
+                // The list of every known request name buries the reason.
+                let reason = error.split(", expected one of").next().unwrap_or(&error);
+                log::info!("pane_ipc: refused unreadable request outcome=invalid_request");
                 let reply = serde_json::json!({
                     "ok": false,
                     "error_code": "invalid_request",
                     "error": format!(
-                        "this Plexi host could not read the request ({e}); the CLI and host \
-                         versions differ, so use the plexi-<channel> CLI that matches this host"
+                        "this Plexi host ({}) could not read the request ({reason}); the CLI and \
+                         host versions differ, so use the plexi-<channel> CLI that matches this host",
+                        crate::distribution::version_text()
                     ),
+                    "host": host,
                 });
                 if let Err(error) = ack_writer.write_all(reply.to_string().as_bytes()) {
                     log::warn!("pane_ipc: could not report the parse error: {error}");

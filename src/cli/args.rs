@@ -3440,6 +3440,9 @@ pub enum AgentCmd {
     /// expires. Results pulled via `agent wait` are consumed so the host does not re-deliver them as a
     /// duplicate idle-batch turn to the parent pane.
     ///
+    /// Exits 0 when every child reported `completed`, 2 when `--timeout` expires, 1 when any child
+    /// failed or exited without `agent done`, or on error. Results print on 0 and 1.
+    ///
     /// Example: plexi agent wait 42 43 --timeout 300
     Wait {
         /// Child pane IDs or names to wait for

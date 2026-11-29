@@ -381,7 +381,9 @@ pub fn pane_result_read_outcome(
             "no response from host within the pane result wait window — the host may not be running"
                 .to_string(),
         ),
-        HostReply::Transport(e) => PaneResultReadOutcome::Failed(e.to_string()),
+        HostReply::Transport(e) => {
+            PaneResultReadOutcome::Failed(super::reply::transport_reason(&e))
+        }
     }
 }
 
@@ -1541,10 +1543,11 @@ mod capture_and_status_tests {
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
             let mut line = String::new();
-            BufReader::new(stream)
+            BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("read payload");
             let payload: serde_json::Value = serde_json::from_str(&line).expect("payload json");
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             crate::rpc::write_json_response(
                 payload["response_file"].as_str().expect("response_file"),
                 response,
@@ -1705,10 +1708,11 @@ mod submit_tests {
             let handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().expect("accept");
                 let mut line = String::new();
-                BufReader::new(stream)
+                BufReader::new(&stream)
                     .read_line(&mut line)
                     .expect("read payload");
                 let payload: serde_json::Value = serde_json::from_str(&line).expect("payload json");
+                crate::cli::test_env::hold_reply_stream(&payload, stream);
                 // Answer as the host would, so the CLI does not sit on its poll
                 // window: this test is about the request, not the wait.
                 crate::rpc::write_json_response(
@@ -1763,10 +1767,11 @@ mod pane_message_tests {
             let handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().expect("accept");
                 let mut line = String::new();
-                BufReader::new(stream)
+                BufReader::new(&stream)
                     .read_line(&mut line)
                     .expect("read payload");
                 let payload: serde_json::Value = serde_json::from_str(&line).expect("payload json");
+                crate::cli::test_env::hold_reply_stream(&payload, stream);
                 crate::rpc::write_json_response(
                     payload["response_file"].as_str().expect("response_file"),
                     serde_json::json!({
@@ -1822,10 +1827,11 @@ mod pane_message_tests {
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
             let mut line = String::new();
-            BufReader::new(stream)
+            BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("read payload");
             let payload: serde_json::Value = serde_json::from_str(&line).expect("payload json");
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
             let rf = payload["response_file"].as_str().expect("response_file");
             crate::rpc::write_json_response(
                 &format!("{rf}.err"),
@@ -1946,8 +1952,9 @@ mod pane_result_tests {
             // 2. Read while last write is invalid -> sidecar .err with invalid_result (exit 1)
             let (stream, _) = listener.accept().expect("accept 2");
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).expect("read 2");
+            BufReader::new(&stream).read_line(&mut line).expect("read 2");
             let p2: serde_json::Value = serde_json::from_str(&line).expect("json 2");
+            crate::cli::test_env::hold_reply_stream(&p2, stream);
             assert_eq!(p2["type"], "pane_result_read");
             let rf2 = p2["response_file"].as_str().unwrap();
             crate::rpc::write_json_response(
@@ -1963,8 +1970,9 @@ mod pane_result_tests {
             // 3. Read when no result yet -> sidecar .err with no_result_yet (exit 2)
             let (stream, _) = listener.accept().expect("accept 3");
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).expect("read 3");
+            BufReader::new(&stream).read_line(&mut line).expect("read 3");
             let p3: serde_json::Value = serde_json::from_str(&line).expect("json 3");
+            crate::cli::test_env::hold_reply_stream(&p3, stream);
             let rf3 = p3["response_file"].as_str().unwrap();
             crate::rpc::write_json_response(
                 &format!("{rf3}.err"),
@@ -1979,8 +1987,9 @@ mod pane_result_tests {
             // 5. Read committed result (exit 0)
             let (stream, _) = listener.accept().expect("accept 5");
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).expect("read 5");
+            BufReader::new(&stream).read_line(&mut line).expect("read 5");
             let p5: serde_json::Value = serde_json::from_str(&line).expect("json 5");
+            crate::cli::test_env::hold_reply_stream(&p5, stream);
             let rf5 = p5["response_file"].as_str().unwrap();
             crate::rpc::write_json_response(rf5, serde_json::json!({ "status": "pass" }));
         });
@@ -2012,8 +2021,9 @@ mod pane_result_tests {
             for step in 0..10 {
                 let (stream, _) = listener.accept().expect("accept");
                 let mut line = String::new();
-                BufReader::new(stream).read_line(&mut line).expect("read");
+                BufReader::new(&stream).read_line(&mut line).expect("read");
                 let payload: serde_json::Value = serde_json::from_str(&line).expect("json");
+                crate::cli::test_env::hold_reply_stream(&payload, stream);
                 let ty = payload["type"].as_str().unwrap_or("");
                 match ty {
                     "list_contexts" => {

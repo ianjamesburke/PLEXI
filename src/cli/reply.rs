@@ -56,7 +56,15 @@ impl Refusal {
             self.code,
             self.timed_out
         );
-        format!("error: {}", self.coded_reason())
+        let reason = self.coded_reason();
+        // Only the socket listener's parse refusal names the host build.
+        match self.fields["host"]["version_text"].as_str() {
+            Some(_) => format!(
+                "error: {reason}; this CLI is {}",
+                crate::distribution::version_text()
+            ),
+            None => format!("error: {reason}"),
+        }
     }
 
     pub(crate) fn json_body(&self) -> &str {
@@ -178,12 +186,49 @@ impl<T> HostReply<T> {
             }
             Self::Transport(error) => {
                 log::warn!("{label}:cli: {error}");
-                eprintln!("error: {error}");
+                eprintln!("error: {}", transport_reason(&error));
                 Err(1)
             }
         }
     }
 }
+
+/// A transport failure as the caller reads it. A host that closed without
+/// answering is asked once which build it is, so the caller can tell a quit
+/// host from one that does not know the request.
+pub(super) fn transport_reason(error: &PollError) -> String {
+    if !matches!(error, PollError::Closed) {
+        return error.to_string();
+    }
+    let cli = crate::distribution::version_text();
+    let host = super::resolve_command_socket().and_then(|socket| {
+        crate::rpc::request_json(
+            &socket,
+            serde_json::json!({"type": "get_build_info"}),
+            HOST_IDENTITY_TIMEOUT,
+        )
+        .inspect_err(|error| log::info!("cli: host identity unavailable: {error}"))
+        .ok()
+    });
+    let host = host.as_ref().and_then(|info| info["version_text"].as_str());
+    log::info!("cli: reply connection closed; cli={cli} host={host:?}");
+    match host {
+        Some(host) if host != cli => format!(
+            "{error}; this CLI is {cli} and the running host is {host}, so restart Plexi to \
+             match, or use the plexi-<channel> CLI that matches that host"
+        ),
+        Some(host) => format!(
+            "{error}; the host now running is {host}, the same build as this CLI. If it \
+             restarted, run the command again"
+        ),
+        None => format!(
+            "{error}; this CLI is {cli} and no host answered. Check `plexi host status`"
+        ),
+    }
+}
+
+/// How long [`transport_reason`] waits for the host to name its build.
+const HOST_IDENTITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Some acknowledgement-only commands require an explicit success marker.
 pub(super) fn acknowledged(value: &Value) -> bool {
@@ -392,6 +437,9 @@ mod waiter_tests {
             "slot delete" => pane::pane_slot_delete_cli("result", Some(42), mode),
             "close" => pane::pane_close_cli(42, mode),
             "submit" => pane::pane_send_cli(42, "fixture", true, false),
+            "slot wait long" => pane::pane_slot_wait_cli("result", Some(42), ".*", 20.0),
+            "agent wait" => crate::cli::agent::agent_wait_cli(&[42], 1.0, mode),
+            "agent wait huge" => crate::cli::agent::agent_wait_cli(&[42], 1e308, mode),
             "boot" => open::pane_new_cli(open::PaneNewCliArgs {
                 agent: Some(&boot),
                 ..spawn
@@ -548,6 +596,142 @@ mod waiter_tests {
         })
         .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// a host deadline is the branchable exit 2 on every wait verb.
+    #[test]
+    fn agent_wait_timeout_exits_two() {
+        let (output, _) = run_against_host(
+            "agent wait",
+            r#"{"ok":false,"timeout":true,"error":"timed out waiting for agent panes [42]","results":[]}"#,
+            false,
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+
+    /// a child that failed or left without `agent done` is not success.
+    #[test]
+    fn agent_wait_does_not_exit_zero_for_a_child_without_a_validated_result() {
+        let mismatches: Vec<_> = ["failed", "exited_unreported"]
+            .into_iter()
+            .filter_map(|status| {
+                let body = format!(
+                    r#"{{"ok":true,"results":[{{"pane_id":42,"agent":"a","status":"{status}","summary":"s","result":{{}}}}]}}"#
+                );
+                let (output, _) = run_against_host("agent wait", &body, false);
+                (output.status.code() == Some(0)).then(|| format!("{status}: exit 0"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    /// an out-of-range timeout is a usage error, not a panic.
+    #[test]
+    fn agent_wait_oversized_timeout_is_a_usage_error() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD, "--exact", "--nocapture", "--test-threads=2"])
+            .env("PLEXI_REPLY_TEST_ENTRY", "agent wait huge")
+            .env("PLEXI_SOCKET", "/nonexistent/s1130.sock")
+            .env("PLEXI_PANE_ID", "7")
+            .env_remove("PLEXI_CHANNEL")
+            .current_dir(tempfile::tempdir().unwrap().path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(stderr.contains("timeout"), "{stderr}");
+    }
+
+    /// the host went away mid-wait (quit, or an older build that
+    /// dropped the request). Nothing can answer any more, so the caller must
+    /// not sit out its whole timeout.
+    #[test]
+    fn slot_wait_ends_when_the_host_closes_without_a_reply() {
+        let started = std::time::Instant::now();
+        let (output, _) = run_against_host("slot wait long", "", false);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}: {output:?}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(crate::distribution::version_text()) && stderr.contains("host status"),
+            "names this CLI and the next action: {stderr}"
+        );
+    }
+
+    /// A live host of another build that drops the request: both builds and
+    /// the next action are named, inside the identity query's own bound.
+    #[test]
+    fn a_dropped_request_names_both_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accept = move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        break stream;
+                    }
+                    Err(_) if std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the CLI never connected: {error}"),
+                }
+            }
+        };
+        let host = std::thread::spawn(move || {
+            let dropped = accept();
+            let mut line = String::new();
+            BufReader::new(&dropped).read_line(&mut line).unwrap();
+            drop(dropped);
+            let mut asked = accept();
+            let mut line = String::new();
+            BufReader::new(&asked).read_line(&mut line).unwrap();
+            assert!(line.contains("get_build_info"), "{line}");
+            asked
+                .write_all(br#"{"version_text":"0.5.2 (old1234)"}"#)
+                .unwrap();
+        });
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD, "--exact", "--nocapture", "--test-threads=2"])
+            .env("PLEXI_REPLY_TEST_ENTRY", "slot wait long")
+            .env("PLEXI_SOCKET", &socket)
+            .env("PLEXI_PANE_ID", "7")
+            .env_remove("PLEXI_CHANNEL")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        host.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            stderr.contains(crate::distribution::version_text())
+                && stderr.contains("0.5.2 (old1234)")
+                && stderr.contains("restart Plexi"),
+            "{stderr}"
+        );
+    }
+
+    /// The host's parse refusal names its build; the CLI adds its own.
+    #[test]
+    fn an_unreadable_request_refusal_names_the_cli_build() {
+        let (output, _) = run_against_host(
+            "close",
+            r#"{"ok":false,"error_code":"invalid_request","error":"host (0.5.2) could not read it","host":{"version_text":"0.5.2 (old1234)"}}"#,
+            false,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.contains(crate::distribution::version_text()) && stderr.contains("0.5.2"),
+            "{stderr}"
+        );
     }
 
     macro_rules! refusal_test {
