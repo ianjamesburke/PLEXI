@@ -772,15 +772,25 @@ impl PlexiApp {
     /// outcome answers no further wait, and the new lifetime's result is owed
     /// to the parent.
     pub(crate) fn note_agent_relaunched(&mut self, pane_id: u64) {
-        if self
-            .child_result_events
-            .get(&pane_id)
-            .is_none_or(|event| event.status == "completed")
+        let had_output = self
+            .pane_results
+            .get_mut(&pane_id)
+            .is_some_and(|state| state.unvalidated.take().is_some());
+        if !had_output
+            && self
+                .child_result_events
+                .get(&pane_id)
+                .is_none_or(|event| event.status == "completed")
         {
             return;
         }
-        self.child_result_events.remove(&pane_id);
+        self.child_result_events
+            .retain(|id, event| *id != pane_id || event.status == "completed");
         self.pulled_child_results.remove(&pane_id);
+        // Dismissing the earlier outcome does not hide the next one.
+        self.attention_queue
+            .dismissed_ids
+            .remove(&format!("child-result-{pane_id}"));
         log::info!("pane_wait: pane_id={pane_id} relaunched; earlier unfinished outcome cleared");
     }
 
@@ -1277,6 +1287,55 @@ impl PlexiApp {
         }
     }
 
+    /// The reply to a result read on a pane whose agent exited cleanly without
+    /// `agent done`: an error carrying its final output as diagnostics.
+    pub(crate) fn unreported_result_reply(&self, pane_id: u64) -> Option<Value> {
+        let state = self.pane_results.get(&pane_id)?;
+        // Cleared by `note_agent_relaunched` and by a committed result, so its
+        // presence is the fact; no shown or stored state is consulted.
+        let output = state.unvalidated.as_ref()?;
+        let rejected = state
+            .last_invalid_error
+            .as_deref()
+            .map(|reason| format!(" (last write rejected: {reason})"))
+            .unwrap_or_default();
+        Some(serde_json::json!({
+            "ok": false,
+            "timeout": false,
+            "error_code": "exited_unreported",
+            "error": format!(
+                "the agent in pane {pane_id} exited without a result{rejected}"
+            ),
+            "unvalidated_output": output,
+        }))
+    }
+
+    /// The reply to a result wait whose pane ended: what the agent left behind
+    /// when it exited unreported, else why the pane ended.
+    pub(crate) fn ended_result_reply(&self, pane_id: u64, reason: &str) -> Value {
+        self.unreported_result_reply(pane_id)
+            .unwrap_or_else(|| self.result_ended_reply(pane_id, reason))
+    }
+
+    /// Answer every parked result wait on a pane whose agent exited without
+    /// `agent done`.
+    pub(crate) fn fail_result_waits_without_result(&mut self, pane_id: u64) {
+        let (ended, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_result_waits)
+            .into_iter()
+            .partition(|wait| wait.pane_id == pane_id);
+        self.pending_result_waits = live;
+        for wait in ended {
+            log::info!("pane_result_wait: pane_id={pane_id} exited without a result");
+            if crate::rpc::write_json_response(
+                &format!("{}.err", wait.response_file),
+                self.ended_result_reply(pane_id, &format!("the agent in pane {pane_id} exited")),
+            ) {
+                // This caller has the outcome; it is not also queued for the parent.
+                self.mark_child_result_delivered(pane_id);
+            }
+        }
+    }
+
     /// Mark a child agent result as delivered/viewed so it does not remain
     /// queued in any parent pane's `pending_child_results`.
     pub(crate) fn mark_child_result_delivered(&mut self, child_id: u64) {
@@ -1356,7 +1415,7 @@ impl PlexiApp {
                 );
                 crate::rpc::write_json_response(
                     &format!("{}.err", wait.response_file),
-                    self.result_ended_reply(wait.pane_id, &reason),
+                    self.ended_result_reply(wait.pane_id, &reason),
                 );
             }
         }
@@ -1441,6 +1500,12 @@ impl PlexiApp {
         (id, delivered)
     }
 
+    /// Whether a queued outcome carries an exited agent's output, not a result.
+    /// The status says so; a committed result may hold any JSON.
+    fn is_unvalidated(outcome: &crate::workspace::QueuedChildResult) -> bool {
+        outcome.status == "exited_unreported" && outcome.result_json.trim() != "{}"
+    }
+
     /// Format queued child results into a single batched turn for an idle parent agent.
     pub(crate) fn format_batched_child_results(
         results: &[crate::workspace::QueuedChildResult],
@@ -1459,7 +1524,12 @@ impl PlexiApp {
                 }
             }
             if !r.result_json.trim().is_empty() && r.result_json.trim() != "{}" {
-                entry.push_str(&format!(" -> {}", r.result_json.trim()));
+                let label = if Self::is_unvalidated(r) {
+                    "unvalidated output, not a result: "
+                } else {
+                    ""
+                };
+                entry.push_str(&format!(" -> {label}{}", r.result_json.trim()));
             }
             lines.push(entry);
         }
@@ -1604,14 +1674,20 @@ impl PlexiApp {
     fn format_child_result_json(r: &crate::workspace::QueuedChildResult) -> serde_json::Value {
         let parsed_result = serde_json::from_str::<serde_json::Value>(&r.result_json)
             .unwrap_or_else(|_| serde_json::Value::String(r.result_json.clone()));
-        serde_json::json!({
+        let mut reply = serde_json::json!({
             "pane_id": r.child_pane_id,
             "agent": r.child_agent,
             "status": r.status,
             "summary": r.summary,
-            "result": parsed_result,
             "finished_at_epoch_secs": r.finished_at_epoch_secs,
-        })
+        });
+        if Self::is_unvalidated(r) {
+            reply["result"] = serde_json::Value::Null;
+            reply["unvalidated_output"] = parsed_result;
+        } else {
+            reply["result"] = parsed_result;
+        }
+        reply
     }
 
     /// Handle `HostRequest::AgentWait`: consume any matching queued results from the parent pane

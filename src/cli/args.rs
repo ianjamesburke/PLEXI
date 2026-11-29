@@ -2585,8 +2585,11 @@ pub enum PaneCmd {
     /// `error_code: "no_result_yet"` when no result has been written yet (or on
     /// `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when
     /// the last attempted write was rejected and no valid result has been
-    /// committed yet. With `--wait`, exits 1 with `error_code: "pane_ended"`
-    /// when the pane closed or its process ended without a result.
+    /// committed yet. An agent that exited without `agent done` has no result:
+    /// exits 1 with `error_code: "exited_unreported"` and prints its final
+    /// output on stderr as unvalidated.
+    /// With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane
+    /// closed or its process ended without a result.
     #[command(args_conflicts_with_subcommands = true)]
     Result {
         #[command(subcommand)]
@@ -2613,8 +2616,10 @@ pub enum PaneResultCmd {
     /// Exits 0 and prints the validated JSON object when committed, exits 2
     /// (`no_result_yet` or `--wait` `timeout`) when no result has been written
     /// yet, or exits 1 (`invalid_result`) when the last write was rejected by
-    /// schema validation and not yet corrected. With `--wait`, exits 1
-    /// (`pane_ended`) when the pane closed or its process ended first.
+    /// schema validation and not yet corrected, or (`exited_unreported`) when
+    /// the agent exited without `agent done`.
+    /// With `--wait`, exits 1 (`pane_ended`) when the pane closed or its
+    /// process ended first.
     Read {
         /// Pane id or name (positional form). Defaults to PLEXI_PANE_ID.
         #[arg(conflicts_with = "pane_id_flag")]

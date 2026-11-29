@@ -2511,6 +2511,11 @@ impl PlexiApp {
                     write_response(response_file, &bytes);
                     return;
                 }
+                if let Some(reply) = self.unreported_result_reply(*pane_id) {
+                    log::info!("pane_result_read: pane_id={pane_id} exited without a result");
+                    write_json_response(&format!("{response_file}.err"), reply);
+                    return;
+                }
                 let pane_alive = self.find_pane_in_any_window(*pane_id).is_some();
                 let known_state = self.pane_results.get(pane_id);
                 if !pane_alive && known_state.is_none() {
@@ -4791,11 +4796,12 @@ impl PlexiApp {
                     detail.is_some()
                 );
                 if event.as_deref() == Some("HarnessExit") {
+                    let has_terminal = self.terminal_incarnation(*pane_id).is_some();
                     let (tail, parent_pane_id, child_agent) = self
                         .windows
                         .iter()
                         .find_map(|w| w.panes.get(pane_id))
-                        .and_then(|p| p.as_terminal())
+                        .and_then(|p| p.terminal_incarnation())
                         .map(|t| {
                             let label = t
                                 .agent_role
@@ -4829,16 +4835,30 @@ impl PlexiApp {
                             })
                         };
                         // A clean harness exit has no second turn to repair a schema mismatch.
-                        // Retain its final text for async callers without representing it as validated.
-                        result_state.committed = Some(fallback.clone());
-                        result_state.last_invalid_error = None;
-                        result_state.last_validation_errors.clear();
-                        self.complete_result_waits(*pane_id);
+                        // Its final text is kept as diagnostics and never becomes the result.
+                        // A repeat of the same exit refreshes it; only the parent is
+                        // told once. A relaunch clears it, so a second exit is new.
+                        // With no terminal left to read, the saved output stands.
+                        let saved = result_state.unvalidated.take();
+                        let repeat = saved.is_some();
+                        let fallback = match saved {
+                            Some(saved) if !has_terminal => saved,
+                            _ => fallback,
+                        };
+                        result_state.unvalidated = Some(fallback.clone());
+                        log::info!(
+                            "pane_result: pane_id={pane_id} harness exited without a result; final output kept as unvalidated repeat={repeat}"
+                        );
                         self.finish_agent_tool_waits(
                             *pane_id,
                             serde_json::json!({
-                                "ok": true, "pane_id": pane_id, "status": "exited_unreported",
-                                "result": fallback,
+                                "ok": false, "pane_id": pane_id, "status": "exited_unreported",
+                                "error_code": "exited_unreported",
+                                "error": format!(
+                                    "the agent in pane {pane_id} exited without agent done"
+                                ),
+                                "result": null,
+                                "unvalidated_output": fallback,
                             }),
                         );
                         self.mark_agent_exited_unreported(
@@ -4847,6 +4867,10 @@ impl PlexiApp {
                                 .as_deref()
                                 .unwrap_or("harness exited without agent done"),
                         );
+                        self.fail_result_waits_without_result(*pane_id);
+                        if repeat {
+                            return;
+                        }
                         self.record_child_agent_result(
                             parent_pane_id,
                             crate::workspace::QueuedChildResult {
@@ -4865,6 +4889,10 @@ impl PlexiApp {
                             },
                         );
                         return;
+                    }
+                    // A failure is its own outcome; an earlier exit's output is not its.
+                    if let Some(state) = self.pane_results.get_mut(pane_id) {
+                        state.unvalidated = None;
                     }
                     let reason = format!(
                         "{}{}",

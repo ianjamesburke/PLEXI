@@ -1994,7 +1994,7 @@ Read a pane's validated structured result.
 
 Spawners declare the JSON Schema at spawn (`plexi pane new --result-schema <schema>`). The agent returns its structured JSON once via `plexi agent done --result <json>`: the host validates it against the declared schema synchronously and rejects malformed or schema-violating payloads back to the agent (exit 1 with the validation error) so the agent can self-correct before any consumer sees it.
 
-Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet. With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane closed or its process ended without a result.
+Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints the validated JSON object to stdout and exits 0, or exits 2 with `error_code: "no_result_yet"` when no result has been written yet (or on `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when the last attempted write was rejected and no valid result has been committed yet. An agent that exited without `agent done` has no result: exits 1 with `error_code: "exited_unreported"` and prints its final output on stderr as unvalidated. With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane closed or its process ended without a result.
 
 | Subcommand | Description |
 |---|---|
@@ -2005,7 +2005,7 @@ Reading via `plexi pane result <id>` (or `plexi pane result read <id>`) prints t
 
 Read a pane's validated structured result as JSON.
 
-Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected. With `--wait`, exits 1 (`pane_ended`) when the pane closed or its process ended first.
+Exits 0 and prints the validated JSON object when committed, exits 2 (`no_result_yet` or `--wait` `timeout`) when no result has been written yet, or exits 1 (`invalid_result`) when the last write was rejected by schema validation and not yet corrected, or (`exited_unreported`) when the agent exited without `agent done`. With `--wait`, exits 1 (`pane_ended`) when the pane closed or its process ended first.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|

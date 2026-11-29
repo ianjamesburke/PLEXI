@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn scripted_terminal(h: &mut HostHarness, dir: &Path, body: &str) -> PaneId {
+pub(super) fn scripted_terminal(h: &mut HostHarness, dir: &Path, body: &str) -> PaneId {
     let script = dir.join("fixture-shell.sh");
     std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -17,7 +17,7 @@ fn scripted_terminal(h: &mut HostHarness, dir: &Path, body: &str) -> PaneId {
     h.add_focused_terminal()
 }
 
-fn pump(h: &mut HostHarness, limit: Duration, mut done: impl FnMut(&mut HostHarness) -> bool) -> bool {
+pub(super) fn pump(h: &mut HostHarness, limit: Duration, mut done: impl FnMut(&mut HostHarness) -> bool) -> bool {
     let until = Instant::now() + crate::testing::load_aware_timeout(limit);
     while Instant::now() < until {
         h.run_frames(1);
@@ -43,7 +43,7 @@ fn any_reply(path: &str) -> Option<String> {
         .find_map(|p| std::fs::read_to_string(p).ok())
 }
 
-fn set_agent(h: &mut HostHarness, pane: PaneId, state: AgentState) {
+pub(super) fn set_agent(h: &mut HostHarness, pane: PaneId, state: AgentState) {
     h.app.windows[0]
         .panes
         .get_mut(&pane)
@@ -57,7 +57,7 @@ fn set_agent(h: &mut HostHarness, pane: PaneId, state: AgentState) {
         }));
 }
 
-fn harness_exit(h: &mut HostHarness, pane: PaneId, state: &str) {
+pub(super) fn harness_exit(h: &mut HostHarness, pane: PaneId, state: &str) {
     h.inject_ipc(
         serde_json::from_value(json!({
             "type":"set_agent_state","pane_id":pane,"state":state,"agent":"script",
@@ -243,7 +243,7 @@ fn waits_that_arrive_after_the_process_exited_end_at_once() {
     assert_eq!(reply["results"][0]["status"], "exited_unreported", "{reply}");
 }
 
-fn hook(h: &mut HostHarness, pane: PaneId, state: &str, event: &str) {
+pub(super) fn hook(h: &mut HostHarness, pane: PaneId, state: &str, event: &str) {
     h.inject_ipc(
         serde_json::from_value(json!({
             "type":"set_agent_state","pane_id":pane,"state":state,"agent":"codex","event":event,
@@ -515,7 +515,7 @@ fn a_child_lost_with_its_context_has_exited_not_vanished() {
 
 /// A terminal that prints the bytes of each file named on its input, so a
 /// report reaches the host through the PTY as `agent report` writes it.
-fn reporting_terminal(h: &mut HostHarness, dir: &Path) -> PaneId {
+pub(super) fn reporting_terminal(h: &mut HostHarness, dir: &Path) -> PaneId {
     let pane = scripted_terminal(
         h,
         dir,
@@ -533,7 +533,7 @@ fn reporting_terminal(h: &mut HostHarness, dir: &Path) -> PaneId {
 
 /// The OSC 7501 `error` that `agent report` writes to its tty for `failed`,
 /// `interrupted` and `exited_unreported`.
-fn osc_error(h: &mut HostHarness, dir: &Path, pane: PaneId) {
+pub(super) fn osc_error(h: &mut HostHarness, dir: &Path, pane: PaneId) {
     let file = dir.join("osc");
     std::fs::write(
         &file,
