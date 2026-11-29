@@ -10,6 +10,9 @@ Drift (exit 1):
   - a linked stint is archived, or does not exist
   - an item or release is "shipped" in a release after the current one
     (`currentSlug`, the release a visitor can install today)
+  - an item is "planned" while a linked stint is active
+  - an item in a published release (at or before `currentSlug`) is not
+    "shipped" although every linked stint is done and named on the commits ref
 
 Information (exit 0): items whose linked stints are all done and named in a
 commit message on the commits ref, so they ship with the release cut from it.
@@ -55,6 +58,16 @@ STINT_RUN = re.compile(r"\bstints?:?\s+(\d{4}(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\
 ID_TOKEN = re.compile(r"\d{4}")
 
 
+SUBPROCESS_TIMEOUT = 30  # seconds per `stint` or `git` call; a hung call is an exit-2 error, never a hang
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT, **kw)
+    except subprocess.TimeoutExpired as e:
+        raise CheckError(f"`{' '.join(cmd)}` did not finish within {SUBPROCESS_TIMEOUT}s; check that the tool is not waiting on a lock or a prompt") from e
+
+
 class CheckError(Exception):
     """The check could not run. The message names what failed and where to fix it."""
 
@@ -80,7 +93,7 @@ def load_roadmap(path: Path) -> dict:
 def load_roadmap_at(ref: str, repo: Path | None = None) -> dict:
     spec = f"{ref}:{EDIT_HINT}"
     try:
-        proc = subprocess.run(["git", "-C", str(repo or REPO), "show", spec], capture_output=True, text=True, check=False)
+        proc = run(["git", "-C", str(repo or REPO), "show", spec])
     except OSError as e:
         raise CheckError(f"`git show {spec}` failed to start: {e}") from e
     if proc.returncode != 0:
@@ -118,7 +131,7 @@ def load_stints() -> dict[str, Stint]:
     if exe is None:
         raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint) and run from the release owner's checkout")
     try:
-        proc = subprocess.run([exe, "list", "--all", "--json"], cwd=REPO, capture_output=True, text=True, check=False)
+        proc = run([exe, "list", "--all", "--json"], cwd=REPO)
     except OSError as e:
         raise CheckError(f"`stint list --all --json` failed to start: {e}") from e
     if proc.returncode != 0:
@@ -143,7 +156,7 @@ def parse_stints(text: str) -> dict[str, Stint]:
 
 def stints_named_on(ref: str, repo: Path | None = None) -> set[str]:
     try:
-        proc = subprocess.run(["git", "-C", str(repo or REPO), "log", "--format=%B%x00", ref, "--"], capture_output=True, text=True, check=False)
+        proc = run(["git", "-C", str(repo or REPO), "log", "--format=%B%x00", ref, "--"])
     except OSError as e:
         raise CheckError(f"`git log {ref}` failed to start: {e}") from e
     if proc.returncode != 0:
@@ -188,6 +201,10 @@ def check(data: dict, stints: dict[str, Stint], named: AbstractSet[str], ref: st
                 for s in open_:
                     drift.append(f"{at} is 'shipped' but {s.label()} is {s.state}. Set the item to 'in progress' in {EDIT_HINT}, or finish the stint.")
                 continue
+            if status == "planned":
+                for s in open_:
+                    if s.state == "active":
+                        drift.append(f"{at} is 'planned' but {s.label()} is active. Set the item to 'in progress' in {EDIT_HINT}.")
             if missing or open_ or any(s.state == "archived" for s in known):
                 continue
             if status == "planned":
@@ -195,6 +212,8 @@ def check(data: dict, stints: dict[str, Stint], named: AbstractSet[str], ref: st
             unnamed = [s for s in known if s.id not in named]
             if unnamed:
                 info.append(f"{at}: all linked stints are done, but no commit on {ref} names {', '.join(s.label() for s in unnamed)}; confirm the work is in this release before marking it shipped.")
+            elif index <= current and status != "shipped":
+                drift.append(f"{at} is '{status}' in published release '{rel['slug']}', and every linked stint is done and on {ref}. Mark it 'shipped' in {EDIT_HINT}.")
             else:
                 info.append(f"{at}: eligible. All linked stints are done and on {ref}; mark it 'shipped' in {EDIT_HINT} once the release cut from {ref} is published.")
     return drift, info
