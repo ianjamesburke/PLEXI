@@ -64,6 +64,28 @@ class ChangelogSinceRelease(unittest.TestCase):
         self.bump('0.1.1')
         self.assertEqual(self.sections(), {'0.1.1': ['fix: second (#2)', 'fix: first (#1)']})
 
+    def test_a_long_history_below_the_release_does_not_break_the_lookup(self):
+        # The release is at the top with a long history under it, so a lookup that
+        # quits early on a pipe is killed by SIGPIPE. A body line or a longer
+        # subject is not a release.
+        stream = ''
+        for n in range(30000):
+            message = f'fix: bulk {n:05d}\n'
+            stream += (f'commit refs/heads/alpha\ncommitter t <t@t> {1700000000 + n} +0000\n'
+                       f'data {len(message)}\n{message}'
+                       + ('from refs/heads/alpha^0\n' if n == 0 else '') + '\n')
+        subprocess.run(['git', 'fast-import', '--quiet'], cwd=self.repo, env=self.env,
+                       input=stream, text=True, check=True)
+        self.git('reset', '-q', '--hard', 'alpha')
+        self.git('commit', '-q', '--allow-empty', '-m', 'fix: decoy (#9)', '-m', 'chore: release v9.9.9')
+        self.git('commit', '-q', '--allow-empty', '-m', 'chore: release notes')
+        self.commit('chore: release v0.1.1')
+        self.git('commit', '-q', '--allow-empty', '-m', 'fix: after (#10)')
+        run = subprocess.run(['bash', 'scripts/changelog-since-release.sh', '--tag', 'v0.1.2'],
+                             cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-300:])
+        self.assertEqual(re.findall(r'^- (.+)$', run.stdout, flags=re.M), ['fix: after (#10)'])
+
     def test_refuses_a_history_with_no_release_commit(self):
         self.git('commit', '-q', '--amend', '-m', 'initial')
         run = subprocess.run(['bash', 'scripts/changelog-since-release.sh'], cwd=self.repo,

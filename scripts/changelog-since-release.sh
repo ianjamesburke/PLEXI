@@ -5,6 +5,9 @@
 set -euo pipefail
 
 command -v git-cliff >/dev/null 2>&1 || { echo "error: git-cliff not found; brew install git-cliff" >&2; exit 1; }
-last_release=$(git log --format='%H %s' | awk '$2 == "chore:" && $3 == "release" { print $1; exit }')
+# Subject-anchored, and read from a variable: awk quitting early on a pipe
+# would SIGPIPE git log under pipefail on a long history.
+subjects=$(git log --format='%H %s')
+last_release=$(awk '$2 == "chore:" && $3 == "release" && $4 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $1; exit }' <<<"$subjects")
 [[ -n "$last_release" ]] || { echo "error: no 'chore: release' commit in this history; cannot tell where the next release starts" >&2; exit 1; }
 exec git-cliff --config cliff.toml "$@" "$last_release..HEAD"
