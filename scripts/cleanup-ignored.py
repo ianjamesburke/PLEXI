@@ -39,7 +39,9 @@ def main() -> None:
         if disposable(root, path):
             print(f'cleanup: recognized generated artifact: {path}', file=sys.stderr)
         else:
-            print(path)
+            # One visible line per entry: callers read "no output" as "nothing
+            # to lose", and a shell strips newlines from captured output.
+            print(path if path.isprintable() else ascii(path))
 
 
 if __name__ == '__main__':

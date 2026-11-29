@@ -27,6 +27,31 @@ fn split_account(account: &str) -> Option<(&str, &str)> {
     account.strip_prefix("plexi:")?.split_once(':')
 }
 
+/// Replace the index file at `path`, readable by its owner only. Atomic: a
+/// reader that met a torn file would see no accounts. The path is the
+/// caller's, so a test binary still has no route to the real index.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn write_index_file(
+    path: &std::path::Path,
+    entries: &[String],
+) -> Result<(), SecretError> {
+    let serialized = serde_json::to_string_pretty(entries)
+        .map_err(|e| SecretError::Backend(format!("serialize secrets index: {e}")))?;
+    crate::platform::fs::atomic_write_with_mode(path, serialized.as_bytes(), 0o600)
+        .map_err(SecretError::Backend)
+}
+
+/// The scanned accounts the index lists: namespaced, sorted, each once.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn indexable(scanned: &[String]) -> Vec<String> {
+    let accounts: BTreeSet<_> = scanned
+        .iter()
+        .filter(|account| split_account(account).is_some())
+        .cloned()
+        .collect();
+    accounts.into_iter().collect()
+}
+
 /// The canonical spelling for a friendly name, or `None` when `friendly` is
 /// already canonical. The single authority for legacy spellings — every code
 /// path that interprets a persisted friendly name (keychain accounts, route
@@ -260,8 +285,10 @@ pub(super) fn reconcile(
 /// Scan the store backend, reconcile `secrets-index.json` against it, and
 /// persist the result. Called when the Secrets plugin loads or is refreshed.
 #[cfg(all(target_os = "macos", not(test)))]
-pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
-    let store = system_store();
+pub fn reconcile_index_with_keychain(
+    host: &crate::broker::custody::HostProcess,
+) -> Result<ReconcileReport, SecretError> {
+    let store = system_store(host);
     let scanned = store.scan_accounts()?;
     let index = index_read();
     let report = reconcile(&scanned, &index, store);
@@ -286,8 +313,10 @@ pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
 /// enumerates the backend directly, so the scan is already authoritative and
 /// a sidecar could only go stale. Either way the scan is the whole truth.
 #[cfg(all(target_os = "linux", not(test)))]
-pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
-    let store = system_store();
+pub fn reconcile_index_with_keychain(
+    host: &crate::broker::custody::HostProcess,
+) -> Result<ReconcileReport, SecretError> {
+    let store = system_store(host);
     let scanned = store.scan_accounts()?;
     Ok(reconcile(&scanned, &scanned, store))
 }
@@ -296,8 +325,10 @@ pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
     all(any(target_os = "macos", target_os = "linux"), test),
     all(windows, not(test))
 ))]
-pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
-    let store = system_store();
+pub fn reconcile_index_with_keychain(
+    host: &crate::broker::custody::HostProcess,
+) -> Result<ReconcileReport, SecretError> {
+    let store = system_store(host);
     let scanned = store.scan_accounts()?;
     Ok(reconcile(&scanned, &[], store))
 }
@@ -306,6 +337,46 @@ pub fn reconcile_index_with_keychain() -> Result<ReconcileReport, SecretError> {
 mod tests {
     use super::*;
     use crate::workspace::secrets::{accounts, InMemoryKeychain, SecretStore};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_rewrite_leaves_an_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets-index.json");
+        let entries = accounts(&["plexi:user:NAME"]);
+        for mode in [0o600, 0o644] {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            write_index_file(&path, &entries).unwrap();
+            let left = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(left, 0o600, "rewrite of a {mode:o} index left {left:o}");
+            let stored: Vec<String> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(stored, entries);
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_index_keeps_every_live_spelling_and_matches_reconcile() {
+        let scanned = accounts(&[
+            "plexi:user:openrouter-api-key",
+            "unrelated",
+            "plexi:folder:2f:NAME",
+            "plexi:user:openrouter-api-key",
+        ]);
+        let rebuilt = indexable(&scanned);
+        assert_eq!(
+            rebuilt,
+            accounts(&["plexi:folder:2f:NAME", "plexi:user:openrouter-api-key"]),
+            "no alias is migrated"
+        );
+        // The store holds no legacy value to migrate, so reconcile agrees.
+        assert_eq!(
+            reconcile(&scanned, &[], &InMemoryKeychain::new()).index,
+            rebuilt
+        );
+    }
 
     #[test]
     fn reconcile_adopts_keychain_accounts_missing_from_index() {

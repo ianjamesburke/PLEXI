@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::store::{DeleteOutcome, SecretStore};
+use super::store::{DeleteOutcome, NonDestructiveStore, SecretStore};
 use crate::broker::gate::{AdmitRequest, PermissionMonitor, UseDecision};
 use crate::broker::{ActorScope, ActorType, TargetType};
 
@@ -166,13 +166,41 @@ pub fn list_folder_secrets(store: &dyn SecretStore) -> Vec<FolderSecretMeta> {
     metas
 }
 
+/// Folder bindings read from the store itself, which rebuilds the index the
+/// event thread reads. Worker threads only.
+pub(crate) fn scan_folder_secrets(
+    store: &dyn NonDestructiveStore,
+) -> Result<Vec<FolderSecretMeta>, String> {
+    let accounts = store.rescan_accounts().map_err(|error| {
+        log::warn!("folder_secrets: account scan failed: {error}");
+        format!("Could not scan the secret store: {error}")
+    })?;
+    Ok(accounts
+        .iter()
+        .filter_map(|account| parse_account(account))
+        .collect())
+}
+
+/// A folder bound below `pane_root` isolates itself and its subtree from panes
+/// rooted above it.
+pub(crate) fn binding_isolates(
+    bindings: &[FolderSecretMeta],
+    pane_root: &Path,
+    target: &Path,
+) -> bool {
+    bindings.iter().any(|meta| {
+        let folder = crate::platform::path::canonical_or_self(&meta.folder);
+        folder != pane_root && folder.starts_with(pane_root) && target.starts_with(&folder)
+    })
+}
+
 pub(crate) fn folders_for_cwd(
+    bindings: Vec<FolderSecretMeta>,
     cwd: &Path,
     pane_root: Option<&Path>,
-    store: &dyn SecretStore,
 ) -> std::collections::BTreeMap<String, PathBuf> {
     let mut best: HashMap<String, (usize, PathBuf)> = HashMap::new();
-    for meta in list_folder_secrets(store) {
+    for meta in bindings {
         if !cwd.starts_with(&meta.folder) || pane_root.is_some_and(|root| root != meta.folder) {
             continue;
         }
@@ -197,7 +225,7 @@ pub fn env_for_cwd(
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let cwd = canonical_folder(cwd)?;
     let mut out = Vec::new();
-    for (name, folder) in folders_for_cwd(&cwd, None, store) {
+    for (name, folder) in folders_for_cwd(list_folder_secrets(store), &cwd, None) {
         let account = account_name(&folder, &name);
         let Some(value) = store
             .get_interactive(&account)
@@ -755,7 +783,13 @@ mod tests {
         std::fs::create_dir(&folder_b).unwrap();
         let name = "PLEXI_FOLDER_SECRET_BUILD_ENV";
         let value = "folder-secret-unit-value-9f3c2a";
-        set_folder_secret(super::super::folder_store(), name, &folder_a, value).unwrap();
+        set_folder_secret(
+            super::super::folder_store(crate::broker::custody::TEST_HOST),
+            name,
+            &folder_a,
+            value,
+        )
+        .unwrap();
         let inside = crate::host::shell::build_env(Some(&folder_a));
         assert_eq!(inside.get(name).map(String::as_str), Some(value));
         assert!(!profile
@@ -1016,7 +1050,7 @@ mod lazy_startup_tests {
         std::fs::create_dir(&folder).unwrap();
         super::super::init_workspace(&folder, &crate::config::workspace_channel_dir()).unwrap();
         set_folder_secret(
-            super::super::folder_store(),
+            super::super::folder_store(crate::broker::custody::TEST_HOST),
             "DEMO_TOKEN_0957",
             &folder,
             "test-only",
@@ -1045,7 +1079,7 @@ mod lazy_startup_tests {
                 "disabled bindings and withheld agent secrets need names only"
             );
         }
-        super::super::folder_store()
+        super::super::folder_store(crate::broker::custody::TEST_HOST)
             .delete(&account_name(&folder, "DEMO_TOKEN_0957"))
             .unwrap();
     }

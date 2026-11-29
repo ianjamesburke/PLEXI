@@ -3062,7 +3062,7 @@ mod tests {
         let home = dirs::home_dir().expect("home");
         let sentinel = "PLEXI_HOME_ONLY_SENTINEL_1632";
         crate::workspace::secrets::set_folder_secret(
-            crate::workspace::secrets::folder_store(),
+            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
             sentinel,
             &home,
             "home-only-1632",
@@ -3202,7 +3202,7 @@ mod tests {
         let _ = launched.pane;
 
         crate::workspace::secrets::remove_folder_secret(
-            crate::workspace::secrets::folder_store(),
+            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
             sentinel,
             &home,
         )
@@ -3716,7 +3716,7 @@ mod tests {
         )
         .unwrap();
         let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "GRANT_1632");
-        crate::workspace::secrets::system_store()
+        crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "not-for-output")
             .unwrap();
         id
@@ -3725,16 +3725,11 @@ mod tests {
     /// The broker's answer to a cross-context secret inventory asked by
     /// `pid`'s pane: `true` when the names were listed without admission.
     fn lists_other_context(h: &mut HostHarness, context: &str, pid: u32) -> bool {
-        let response_file = crate::rpc::response_file("grant-1632-list", "json");
-        let request = HostRequest::PaneSecretList {
-            context: context.into(),
-            response_file: response_file.clone(),
-        };
-        let line = serde_json::to_string(&request).unwrap();
-        crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[pid]), &mut Vec::new());
-        h.hidden_frame();
-        let body: Value =
-            serde_json::from_str(&std::fs::read_to_string(response_file).unwrap()).unwrap();
+        let body = crate::testing::socket_policy_tests::send(
+            h,
+            json!({"type":"pane_secret_list", "context":context}),
+            Some(crate::broker::caller::PeerWitness::for_live_pids(&[pid])),
+        );
         body["entries"]
             .as_array()
             .is_some_and(|e| e.iter().any(|entry| entry["name"] == "GRANT_1632"))

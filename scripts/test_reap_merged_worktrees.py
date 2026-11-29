@@ -1,32 +1,58 @@
-"""reap-merged-worktrees.sh: never removes live work. Local fixtures, stubbed gh and wtp."""
+"""reap-merged-worktrees.sh fixtures in temporary repositories with stubbed gh and wtp."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / 'reap-merged-worktrees.sh'
 CLASSIFIER = SCRIPT.parent / 'cleanup-ignored.py'
 
+# Like wtp 2.10.3, select the first managed worktree whose branch, basename,
+# or name relative to the configured base matches. Record what would be removed.
+WTP_STUB = """
+import os, subprocess, sys
+from pathlib import Path
+
+name = sys.argv[-1] if '--' in sys.argv else sys.argv[2]
+listing = subprocess.check_output(['git', 'worktree', 'list', '--porcelain'], text=True)
+blocks = [b.split('\\n') for b in listing.strip().split('\\n\\n')]
+base = Path(blocks[0][0].removeprefix('worktree ')) / 'worktrees'
+for block in blocks[1:]:
+    path = Path(block[0].removeprefix('worktree '))
+    if not path.is_relative_to(base):
+        continue
+    branch = block[2].removeprefix('branch refs/heads/')
+    if name in (branch, path.name, str(path.relative_to(base))):
+        with open(os.environ['REMOVED_FILE'], 'a') as log:
+            print(path, file=log)
+        sys.exit(0)
+sys.exit(f'worktree not found: {name}')
+"""
+
 
 class Reap(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.repo = root / 'repo'
         self.bin = root / 'bin'
         self.bin.mkdir()
         (self.repo / 'scripts').mkdir(parents=True)
         for source in (SCRIPT, CLASSIFIER):
             (self.repo / 'scripts' / source.name).write_text(source.read_text())
+        shutil.copy(SCRIPT.parent.parent / '.wtp.yml', self.repo / '.wtp.yml')
         self.removed = root / 'removed.log'
         self.env = {**os.environ, 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
                     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
-                    'PRS_FILE': str(root / 'prs.tsv')}
+                    'PRS_FILE': str(root / 'prs.tsv'), 'REMOVED_FILE': str(self.removed)}
         (root / 'prs.tsv').write_text('')
         self.stub('gh', 'cat "$PRS_FILE"')
-        self.stub('wtp', f'echo "$@" >> {self.removed}')
+        (root / 'wtp.py').write_text(WTP_STUB)
+        self.stub('wtp', f'exec "{sys.executable}" "{root}/wtp.py" "$@"')
         self.git(self.repo, 'init', '-q', '-b', 'alpha')
         self.git(self.repo, 'remote', 'add', 'origin', str(root / 'nowhere.git'))
         (self.repo / '.gitignore').write_text('/worktrees/\n/target/\n/.stint/\n*.secret\n')
@@ -60,14 +86,15 @@ class Reap(unittest.TestCase):
         with open(self.env['PRS_FILE'], 'a') as f:
             f.write(f'{name}\t{state}\t{oid}\n')
 
-    def reap(self):
-        r = subprocess.run(['bash', str(self.repo / 'scripts' / SCRIPT.name)], env=self.env,
-                           capture_output=True, text=True)
+    def reap(self, *args):
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / SCRIPT.name), *args], env=self.env,
+                           capture_output=True, text=True, cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.stderr = r.stderr
         return r.stdout
 
-    def was_removed(self):
-        return self.removed.exists() and self.removed.read_text()
+    def removal_targets(self):
+        return self.removed.read_text().splitlines() if self.removed.exists() else []
 
     def test_dirty_tree_is_kept(self):
         path = self.worktree('feature/1-dirty', True)
@@ -75,27 +102,32 @@ class Reap(unittest.TestCase):
         (path / 'wip.txt').write_text('uncommitted')
         out = self.reap()
         self.assertIn('KEEP  feature/1-dirty', out)
-        self.assertFalse(self.was_removed())
+        self.assertEqual(self.removal_targets(), [])
 
     def test_no_commits_and_no_pr_is_kept(self):
         self.worktree('feature/2-empty', False)
         out = self.reap()
         self.assertIn('KEEP  feature/2-empty', out)
         self.assertIn('no commits of its own', out)
-        self.assertFalse(self.was_removed())
+        self.assertEqual(self.removal_targets(), [])
 
     def test_no_commits_with_old_merged_pr_of_same_name_is_kept(self):
         self.worktree('feature/3-reused', False)
         self.pr('feature/3-reused', 'MERGED', 'f' * 40)
         self.reap()
-        self.assertFalse(self.was_removed())
+        self.assertEqual(self.removal_targets(), [])
 
     def test_clean_merged_pr_is_removed(self):
         path = self.worktree('feature/4-done', True)
         self.pr('feature/4-done', 'MERGED', self.git(path, 'rev-parse', 'HEAD'))
         out = self.reap()
         self.assertIn('reap  feature/4-done', out)
-        self.assertIn('feature/4-done', self.was_removed())
+        self.assertEqual(self.removal_targets(), [str(path)])
+
+    def test_dry_run_removes_nothing(self):
+        self.merged_worktree('feature/4-dry')
+        self.assertIn('REAP  feature/4-dry', self.reap('dry-run'))
+        self.assertEqual(self.removal_targets(), [])
 
     def merged_worktree(self, name):
         path = self.worktree(name, True)
@@ -117,14 +149,14 @@ class Reap(unittest.TestCase):
         self.assertIn('KEEP  feature/5-ignored', out)
         self.assertIn('          .stint/\n          notes/\n', out)
         self.assertNotIn('target/', out)
-        self.assertFalse(self.was_removed())
+        self.assertEqual(self.removal_targets(), [])
 
     def test_only_generated_artifacts_is_removed(self):
         path = self.merged_worktree('feature/6-generated')
         self.ignored_file(path, 'target/debug/out')
         out = self.reap()
         self.assertIn('reap  feature/6-generated', out)
-        self.assertIn('feature/6-generated', self.was_removed())
+        self.assertEqual(self.removal_targets(), [str(path)])
 
     def test_failing_classifier_keeps_the_worktree(self):
         self.merged_worktree('feature/7-unclassified')
@@ -132,7 +164,43 @@ class Reap(unittest.TestCase):
         out = self.reap()
         self.assertIn('KEEP  feature/7-unclassified', out)
         self.assertIn('could not be classified', out)
-        self.assertFalse(self.was_removed())
+        self.assertEqual(self.removal_targets(), [])
+
+    def test_ambiguous_wtp_name_keeps_both_worktrees(self):
+        other = self.worktree('feature/stint-old', True)
+        self.ignored_file(other, 'only-copy.secret')
+        done = self.merged_worktree('stint-old')
+        listed = self.git(self.repo, 'worktree', 'list', '--porcelain')
+        self.assertLess(listed.index(f'worktree {other}\n'), listed.index(f'worktree {done}\n'))
+        out = self.reap()
+        self.assertEqual(self.removal_targets(), [])
+        self.assertIn('KEEP  stint-old', out)
+        self.assertIn('ambiguous wtp name', out)
+
+    # A scan that cannot answer, or whose answer is invisible, keeps the worktree.
+
+    def test_ignored_file_named_only_with_newlines_is_kept(self):
+        path = self.merged_worktree('feature/14-newline')
+        exclude = self.repo / '.git/info/exclude'
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text('/??\n')
+        self.ignored_file(path, '\n\n')
+        out = self.reap()
+        self.assertIn('KEEP  feature/14-newline', out)
+        self.assertIn(r"          '\n\n'", out)
+        self.assertTrue((path / '\n\n').is_file())
+        self.assertEqual(self.removal_targets(), [])
+
+    def test_failing_status_is_kept_and_reported(self):
+        self.merged_worktree('feature/15-status')
+        real = shutil.which('git')
+        self.stub('git', f'case " $* " in *" status "*) echo "status broke" >&2; exit 128;; esac\nexec "{real}" "$@"')
+        out = self.reap()
+        (self.bin / 'git').unlink()
+        self.assertIn('KEEP  feature/15-status', out)
+        self.assertIn('git status failed', out)
+        self.assertIn('status broke', self.stderr)
+        self.assertEqual(self.removal_targets(), [])
 
 
 if __name__ == '__main__':
