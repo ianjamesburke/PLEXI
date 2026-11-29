@@ -99,11 +99,7 @@ echo "Skill: plexi_version → $new"
 # ── update CHANGELOG via git-cliff ───────────────────────────────────────────
 
 echo "Generating changelog..."
-(cd "$TREE" && git-cliff \
-    --config cliff.toml \
-    --unreleased \
-    --tag "v$new" \
-    --prepend CHANGELOG.md)
+(cd "$TREE" && bash scripts/changelog-since-release.sh --tag "v$new" --prepend CHANGELOG.md)
 
 # ── update generated docs ─────────────────────────────────────────────────────
 

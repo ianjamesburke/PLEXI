@@ -92,13 +92,14 @@ class LandingSafety(unittest.TestCase):
             'Cargo.lock': 'lock\n',
             'website/src/content/docs/cli.md': 'cli\n',
             'scripts/gen-doc-safe.sh': 'exit 0\n',
+            'scripts/changelog-since-release.sh': (SCRIPTS / 'changelog-since-release.sh').read_text(),
         }
         for name, text in files.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         self.run_cmd('git', 'add', *files)
-        self.run_cmd('git', 'commit', '-m', 'bump fixture')
+        self.run_cmd('git', 'commit', '-m', 'chore: release v1.0.0')
         self.run_cmd('git', 'push', 'origin', 'alpha')
         for tool in ('cargo', 'uv', 'git-cliff'):
             self.stub(tool, 'exit 0')
