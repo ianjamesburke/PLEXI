@@ -119,6 +119,16 @@ class CheckRules(unittest.TestCase):
         with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=fake_run):
             self.assertEqual(cr.load_tagged(["now"]), {"now": [cr.Stint("1002", "backlog", "orphan")]})
 
+    def test_hung_stint_call_is_a_bounded_exit_2_error(self):
+        def hang(cmd, **kw):
+            self.assertIsNotNone(kw.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        err = io.StringIO()
+        with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=hang), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cr.main(["--roadmap", str(REAL_ROADMAP)]), 2)
+        self.assertIn("did not finish within", err.getvalue())
+
     def test_open_planned_item_and_unlinked_item_are_silent(self):
         data = roadmap(rel("now", "next", item("A", "planned", "1001"), item("B", "planned")))
         self.assertEqual(self.run_check(data, stints(s1001="ready")), ([], []))

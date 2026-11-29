@@ -295,8 +295,6 @@ join_by() {
     printf '%s\n' "$*"
 }
 
-# describe_closures <issue-or-empty> [stint-id ...]
-# "issue #N", "stint task(s) A, B", or both joined with " and ".
 # Advisory only (stint 1698): prints roadmap drift after a landing and never
 # changes the exit status, even when the check crashes or `just` is missing.
 report_roadmap_drift() {
@@ -310,6 +308,8 @@ report_roadmap_drift() {
     return 0
 }
 
+# describe_closures <issue-or-empty> [stint-id ...]
+# "issue #N", "stint task(s) A, B", or both joined with " and ".
 describe_closures() {
     local ISSUE="${1:-}"
     shift || true
