@@ -1000,12 +1000,20 @@ impl PlexiApp {
     }
 
     fn reload_config_inner(&mut self, active_workspace: Option<&Path>, report_shadows: bool) {
-        let mut all_diags = crate::config::validate_from_path(&crate::config::config_path());
-        if let Some(root) = active_workspace {
-            let project_path = root
-                .join(crate::config::workspace_channel_dir())
-                .join("config.toml");
-            all_diags.extend(crate::config::validate_from_path(&project_path));
+        let global_path = crate::config::config_path();
+        let mut all_diags = crate::config::validate_from_path(&global_path);
+        let workspace_path = active_workspace
+            .map(crate::config::workspace_config_path)
+            .filter(|path| *path != global_path);
+        if let Some(path) = workspace_path {
+            all_diags.extend(crate::config::validate_workspace_from_path(
+                &global_path,
+                &path,
+            ));
+            all_diags.extend(crate::config::validate_merged_key_bindings(
+                &global_path,
+                &path,
+            ));
         }
 
         let has_errors = all_diags.iter().any(|d| d.is_error());
@@ -1653,5 +1661,89 @@ impl PlexiApp {
         self.context_visit_history.retain(|&id| id != context_id);
         self.context_visit_history.insert(0, context_id);
         self.context_visit_history.truncate(50);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::HostHarness;
+    use std::path::Path;
+
+    /// Hot-reload `global` and `workspace` together, as a save of either does.
+    fn reload(h: &mut HostHarness, root: &Path, global: &str, workspace: &str) {
+        let workspace_path = crate::config::workspace_config_path(root);
+        std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+        std::fs::write(crate::config::config_path(), global).unwrap();
+        std::fs::write(workspace_path, workspace).unwrap();
+        h.app.reload_config_for_workspace(Some(root));
+    }
+
+    fn config_errors(h: &HostHarness) -> Vec<&str> {
+        h.app
+            .pending_notifications
+            .iter()
+            .filter(|n| n.title == "Config Error")
+            .map(|n| n.body.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn reload_keeps_current_config_when_global_and_workspace_shortcuts_collide() {
+        for (global, workspace, expected) in [
+            (
+                "[keybindings]\nquit = \"cmd+y\"\n",
+                "font_size = 20.0\n[keybindings]\nopen_changelog = \"cmd+y\"\n",
+                "'open_changelog' and 'quit' share the same key combo",
+            ),
+            (
+                "[keys]\n\"cmd+y\" = \"run:gs\"\n",
+                "font_size = 20.0\n[keybindings]\nopen_changelog = \"cmd+y\"\n",
+                "[keys] `cmd+y` (\"run:gs\") conflicts with reserved shortcut `open_changelog`",
+            ),
+        ] {
+            let mut h = HostHarness::new();
+            h.app.notifications_enabled = true;
+            let root = tempfile::tempdir().unwrap();
+            reload(&mut h, root.path(), global, "font_size = 13.0\n");
+            assert_eq!(h.app.config.font_size, Some(13.0));
+            assert!(config_errors(&h).is_empty());
+
+            reload(&mut h, root.path(), global, workspace);
+            assert_eq!(h.app.config.font_size, Some(13.0), "current config is kept");
+            assert_eq!(h.app.key_bindings.chord_for_id("open_changelog"), None);
+            let errors = config_errors(&h);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].matches(expected).count(), 1, "{errors:?}");
+
+            // The host and `config check` reject the same pair of files.
+            let (report, code) = crate::cli::config_cli::config_check_report(
+                crate::cli::args::ConfigScope::Effective,
+                Some(root.path()),
+            )
+            .unwrap();
+            assert_eq!(code, 1, "{report}");
+            assert!(report.contains(errors[0]), "{report}\n{errors:?}");
+
+            reload(&mut h, root.path(), global, "font_size = 14.0\n");
+            assert_eq!(h.app.config.font_size, Some(14.0), "fixing it reloads");
+        }
+    }
+
+    #[test]
+    fn reload_accepts_a_workspace_chord_the_global_config_freed() {
+        let mut h = HostHarness::new();
+        h.app.notifications_enabled = true;
+        let root = tempfile::tempdir().unwrap();
+        let quit_default = h.app.key_bindings.chord_for_id("quit");
+        reload(
+            &mut h,
+            root.path(),
+            "[keybindings]\nquit = \"cmd+alt+y\"\n",
+            "font_size = 20.0\n[keybindings]\nopen_changelog = \"cmd+q\"\n",
+        );
+        assert!(config_errors(&h).is_empty(), "{:?}", config_errors(&h));
+        assert_eq!(h.app.config.font_size, Some(20.0));
+        assert_eq!(h.app.key_bindings.chord_for_id("open_changelog"), quit_default);
+        assert_ne!(h.app.key_bindings.chord_for_id("quit"), quit_default);
     }
 }
