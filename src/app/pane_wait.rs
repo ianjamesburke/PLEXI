@@ -1500,13 +1500,13 @@ impl PlexiApp {
         (id, delivered)
     }
 
-    /// Format queued child results into a single batched turn for an idle parent agent.
     /// Whether a queued outcome carries an exited agent's output, not a result.
     /// The status says so; a committed result may hold any JSON.
     fn is_unvalidated(outcome: &crate::workspace::QueuedChildResult) -> bool {
         outcome.status == "exited_unreported" && outcome.result_json.trim() != "{}"
     }
 
+    /// Format queued child results into a single batched turn for an idle parent agent.
     pub(crate) fn format_batched_child_results(
         results: &[crate::workspace::QueuedChildResult],
     ) -> String {
