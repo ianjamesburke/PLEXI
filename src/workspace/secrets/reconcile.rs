@@ -27,6 +27,17 @@ fn split_account(account: &str) -> Option<(&str, &str)> {
     account.strip_prefix("plexi:")?.split_once(':')
 }
 
+/// The scanned accounts the index lists: namespaced, sorted, each once.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn indexable(scanned: &[String]) -> Vec<String> {
+    let accounts: BTreeSet<_> = scanned
+        .iter()
+        .filter(|account| split_account(account).is_some())
+        .cloned()
+        .collect();
+    accounts.into_iter().collect()
+}
+
 /// The canonical spelling for a friendly name, or `None` when `friendly` is
 /// already canonical. The single authority for legacy spellings — every code
 /// path that interprets a persisted friendly name (keychain accounts, route
@@ -312,6 +323,27 @@ pub fn reconcile_index_with_keychain(
 mod tests {
     use super::*;
     use crate::workspace::secrets::{accounts, InMemoryKeychain, SecretStore};
+
+    #[test]
+    fn a_rebuilt_index_keeps_every_live_spelling_and_matches_reconcile() {
+        let scanned = accounts(&[
+            "plexi:user:openrouter-api-key",
+            "unrelated",
+            "plexi:folder:2f:NAME",
+            "plexi:user:openrouter-api-key",
+        ]);
+        let rebuilt = indexable(&scanned);
+        assert_eq!(
+            rebuilt,
+            accounts(&["plexi:folder:2f:NAME", "plexi:user:openrouter-api-key"]),
+            "no alias is migrated"
+        );
+        // The store holds no legacy value to migrate, so reconcile agrees.
+        assert_eq!(
+            reconcile(&scanned, &[], &InMemoryKeychain::new()).index,
+            rebuilt
+        );
+    }
 
     #[test]
     fn reconcile_adopts_keychain_accounts_missing_from_index() {

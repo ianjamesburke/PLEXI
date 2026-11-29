@@ -60,7 +60,7 @@ pub(crate) use store::SecretError;
 
 #[cfg(test)]
 pub use store::{
-    set_test_listing, take_test_store_calls, take_test_value_reads, test_listing, DeleteOnlyStore,
+    set_test_listing, share_test_listing, take_test_store_calls, take_test_value_reads, test_listing, DeleteOnlyStore,
     InMemoryKeychain, TestListing,
 };
 

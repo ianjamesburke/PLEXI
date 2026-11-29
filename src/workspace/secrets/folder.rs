@@ -166,12 +166,12 @@ pub fn list_folder_secrets(store: &dyn SecretStore) -> Vec<FolderSecretMeta> {
     metas
 }
 
-/// Folder bindings read from the store itself. The profile index can be
-/// missing or stale, so it cannot decide isolation.
+/// Folder bindings read from the store itself, which rebuilds the index the
+/// event thread reads. Worker threads only.
 pub(crate) fn scan_folder_secrets(
     store: &dyn NonDestructiveStore,
 ) -> Result<Vec<FolderSecretMeta>, String> {
-    let accounts = store.scan_accounts().map_err(|error| {
+    let accounts = store.rescan_accounts().map_err(|error| {
         log::warn!("folder_secrets: account scan failed: {error}");
         format!("Could not scan the secret store: {error}")
     })?;
@@ -195,12 +195,12 @@ pub(crate) fn binding_isolates(
 }
 
 pub(crate) fn folders_for_cwd(
+    bindings: Vec<FolderSecretMeta>,
     cwd: &Path,
     pane_root: Option<&Path>,
-    store: &dyn SecretStore,
 ) -> std::collections::BTreeMap<String, PathBuf> {
     let mut best: HashMap<String, (usize, PathBuf)> = HashMap::new();
-    for meta in list_folder_secrets(store) {
+    for meta in bindings {
         if !cwd.starts_with(&meta.folder) || pane_root.is_some_and(|root| root != meta.folder) {
             continue;
         }
@@ -225,7 +225,7 @@ pub fn env_for_cwd(
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let cwd = canonical_folder(cwd)?;
     let mut out = Vec::new();
-    for (name, folder) in folders_for_cwd(&cwd, None, store) {
+    for (name, folder) in folders_for_cwd(list_folder_secrets(store), &cwd, None) {
         let account = account_name(&folder, &name);
         let Some(value) = store
             .get_interactive(&account)

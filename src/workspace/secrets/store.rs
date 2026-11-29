@@ -62,6 +62,12 @@ pub trait NonDestructiveStore: Send + Sync {
     /// `SecKeychainFindGenericPassword`, drops the password immediately, and
     /// does not log it.
     fn scan_accounts(&self) -> Result<Vec<String>, SecretError>;
+    /// [`Self::scan_accounts`], then rebuild the index cache from the result,
+    /// so event-thread readers of the index see what the caller saw. Reads no
+    /// value and migrates no alias. Blocks on the backend: worker threads only.
+    fn rescan_accounts(&self) -> Result<Vec<String>, SecretError> {
+        self.scan_accounts()
+    }
 }
 
 /// The full store surface. Adds the destructive ops — upsert and
@@ -373,6 +379,15 @@ impl NonDestructiveStore for MacKeychain {
         );
         Ok(accounts)
     }
+
+    /// The lock spans the scan and the index write, so a concurrent set or
+    /// delete cannot be lost from the index.
+    fn rescan_accounts(&self) -> Result<Vec<String>, SecretError> {
+        let _lock = keychain_call_lock();
+        let accounts = super::mac_keychain::scan(&super::mac_keychain::SecurityFramework)?;
+        super::index::index_rebuild(&accounts)?;
+        Ok(accounts)
+    }
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -646,14 +661,15 @@ pub fn take_test_value_reads() -> usize {
     TEST_VALUE_READS.with(|count| count.replace(0))
 }
 
-/// How [`InMemoryKeychain`] answers account listing on this thread. The
-/// default has no index, so listing and scan agree.
+/// How [`InMemoryKeychain`] answers account listing for one test. Its host
+/// thread and secret workers share the state, as they share one index file.
 #[cfg(test)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum TestListing {
     #[default]
     Exact,
-    /// The profile index is missing: the accounts exist but are not listed.
+    /// The profile index is missing: the accounts exist but are not listed
+    /// until a scan rebuilds it.
     StaleIndex,
     /// The backend scan fails.
     ScanFails,
@@ -661,27 +677,39 @@ pub enum TestListing {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_LISTING: std::cell::Cell<TestListing> =
-        const { std::cell::Cell::new(TestListing::Exact) };
+    static TEST_LISTING: std::cell::RefCell<SharedListing> = Default::default();
 }
 
 #[cfg(test)]
-pub fn test_listing() -> TestListing {
-    TEST_LISTING.get()
+pub type SharedListing = std::sync::Arc<std::sync::Mutex<TestListing>>;
+
+#[cfg(test)]
+pub fn test_listing() -> SharedListing {
+    TEST_LISTING.with_borrow(Clone::clone)
 }
 
 #[cfg(test)]
-pub struct TestListingGuard(TestListing);
+fn listing_is(listing: TestListing) -> bool {
+    *test_listing().lock().unwrap() == listing
+}
+
+#[cfg(test)]
+pub struct TestListingGuard(SharedListing);
 
 #[cfg(test)]
 impl Drop for TestListingGuard {
     fn drop(&mut self) {
-        TEST_LISTING.set(self.0);
+        TEST_LISTING.set(self.0.clone());
     }
 }
 
 #[cfg(test)]
 pub fn set_test_listing(listing: TestListing) -> TestListingGuard {
+    share_test_listing(std::sync::Arc::new(std::sync::Mutex::new(listing)))
+}
+
+#[cfg(test)]
+pub fn share_test_listing(listing: SharedListing) -> TestListingGuard {
     TestListingGuard(TEST_LISTING.replace(listing))
 }
 
@@ -817,7 +845,7 @@ impl NonDestructiveStore for InMemoryKeychain {
 
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         note_test_store_call();
-        if test_listing() == TestListing::StaleIndex {
+        if listing_is(TestListing::StaleIndex) {
             return Vec::new();
         }
         let g = match self.store.lock() {
@@ -832,7 +860,7 @@ impl NonDestructiveStore for InMemoryKeychain {
 
     fn scan_accounts(&self) -> Result<Vec<String>, SecretError> {
         note_test_store_call();
-        if test_listing() == TestListing::ScanFails {
+        if listing_is(TestListing::ScanFails) {
             return Err(SecretError::Backend("scan refused by test store".into()));
         }
         let g = self
@@ -840,6 +868,12 @@ impl NonDestructiveStore for InMemoryKeychain {
             .lock()
             .map_err(|e| SecretError::Backend(format!("mutex poisoned: {e}")))?;
         Ok(g.keys().cloned().collect())
+    }
+
+    fn rescan_accounts(&self) -> Result<Vec<String>, SecretError> {
+        let accounts = self.scan_accounts()?;
+        *test_listing().lock().unwrap() = TestListing::Exact;
+        Ok(accounts)
     }
 }
 

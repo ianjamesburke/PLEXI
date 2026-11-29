@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub(super) struct Bundle {
     cwd: PathBuf,
     // A folder account shadows a workspace route with the same name.
-    names: BTreeMap<String, Option<PathBuf>>,
+    pub(super) names: BTreeMap<String, Option<PathBuf>>,
     workspace: Option<(WorkspaceConfig, WorkspaceSecrets)>,
     definition: Option<BundleDefinition>,
     input: String,
@@ -85,8 +85,8 @@ impl Bundle {
                         .map(|name| (name, None)),
                 );
             }
-            for (name, folder) in secrets::folders_for_cwd(&cwd, pane_root, secrets::folder_store(host))
-            {
+            let bindings = secrets::scan_folder_secrets(secrets::folder_store(host))?;
+            for (name, folder) in secrets::folders_for_cwd(bindings, &cwd, pane_root) {
                 names.insert(name, Some(folder));
             }
             None

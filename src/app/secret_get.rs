@@ -365,9 +365,9 @@ impl SecretAsk {
             Self::Folder(path) => Ok(SecretScope::Folder { path }),
             Self::DiscoverFolder(cwd) => {
                 let cwd = crate::workspace::secrets::canonical_folder(&cwd)?;
-                let folders: Vec<_> = crate::workspace::secrets::list_folder_secrets(
+                let folders: Vec<_> = crate::workspace::secrets::scan_folder_secrets(
                     crate::workspace::secrets::folder_store(host),
-                )
+                )?
                 .into_iter()
                 .filter(|meta| {
                     meta.name == name && discovery_root.is_none_or(|root| root == meta.folder)
@@ -807,7 +807,7 @@ mod worker_test {
         let worker = std::thread::Builder::new()
             .name(tool.into())
             .spawn(move || {
-                let _listing = crate::workspace::secrets::set_test_listing(listing);
+                let _listing = crate::workspace::secrets::share_test_listing(listing);
                 let _profile = crate::config::set_test_profile_dir(profile);
                 let _experiments = crate::release::set_test_experiments(&features);
                 TIMING.replace(timing);
@@ -1144,6 +1144,80 @@ mod list_tests {
         assert!(monitor.host_records().pending().is_empty());
         secrets::remove_folder_secret(secrets::folder_store(host), &hidden, &nested).unwrap();
         secrets::system_store(host).delete(&account).unwrap();
+    }
+
+    /// Listing a name must leave every other reader able to see it: the event
+    /// thread reads only the index, so the scan behind a listing rebuilds it.
+    #[test]
+    fn a_secret_list_rebuilds_the_index_the_host_thread_reads() {
+        let mut h = HostHarness::new();
+        let root = h.workspace_root().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let store = secrets::folder_store(crate::broker::custody::TEST_HOST);
+        let name = format!("INDEXED_{}", uuid::Uuid::new_v4().simple());
+        secrets::set_folder_secret(store, &name, &nested, "fixture").unwrap();
+        let pane = h.add_focused_terminal();
+        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let isolated = |h: &HostHarness| {
+            !h.app.scope_may_access(&root, &nested)
+                && crate::app::context_scope::check_context_scope(root.clone(), &nested).is_err()
+        };
+        // At the root only the inventory scan runs; below it the scope check scans too.
+        for cwd in [&root, &nested] {
+            let _listing = secrets::set_test_listing(secrets::TestListing::StaleIndex);
+            assert!(!isolated(&h), "the fixture index must start stale");
+            let frame = serde_json::json!({"type":"secret_list","cwd":cwd,"global":false});
+            send(&mut h, frame.clone(), Some(peer.clone()));
+            monitor
+                .approve_pending(&pending_secret_list(&monitor).pending_request_id, ApprovalChoice::Once)
+                .unwrap();
+            assert!(send(&mut h, frame, Some(peer.clone()))["entries"].is_array());
+            super::worker_test::join();
+            assert!(isolated(&h), "{} listed but left unisolated", cwd.display());
+        }
+        secrets::remove_folder_secret(store, &name, &nested).unwrap();
+    }
+
+    /// Folder discovery and exec run on the worker, so a stale index hides
+    /// nothing from them and an unreadable store is an error, not "not found".
+    #[test]
+    fn folder_readers_on_the_worker_use_the_store_not_the_index() {
+        use secrets::TestListing::{ScanFails, StaleIndex};
+
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let _on =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let host = crate::broker::custody::TEST_HOST;
+        let store = secrets::folder_store(host);
+        let name = format!("WORKER_{}", uuid::Uuid::new_v4().simple());
+        secrets::set_folder_secret(store, &name, &root, "fixture").unwrap();
+        let discover = || {
+            super::SecretAsk::DiscoverFolder(root.clone())
+                .target_for("secret.read", name.clone(), None, host)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        };
+        let exec = || {
+            super::Bundle::discover(root.clone(), None, None, host)
+                .map(|bundle| bundle.names.contains_key(&name))
+                .map_err(|error| error.to_string())
+        };
+        for reader in ["read", "exec"] {
+            let _listing = secrets::set_test_listing(StaleIndex);
+            match reader {
+                "read" => assert_eq!(discover(), Ok(())),
+                _ => assert_eq!(exec(), Ok(true)),
+            }
+        }
+        let _listing = secrets::set_test_listing(ScanFails);
+        assert!(discover().unwrap_err().contains("scan"));
+        assert!(exec().unwrap_err().contains("scan"));
+        secrets::remove_folder_secret(store, &name, &root).unwrap();
     }
 
     /// The binding can appear between the click's scope and the scan.

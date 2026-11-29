@@ -254,7 +254,7 @@ fn inventory_for_scope(
     let accounts = if requester.is_some() {
         Some(
             super::system_store(&host)
-                .scan_accounts()
+                .rescan_accounts()
                 .map_err(|error| error.to_string())?,
         )
     } else {

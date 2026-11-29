@@ -33,15 +33,23 @@ pub(super) fn index_read() -> Vec<String> {
 
 pub(super) fn index_write(entries: &[String]) -> Result<(), SecretError> {
     let path = index_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            SecretError::Backend(format!("create config dir {}: {e}", parent.display()))
-        })?;
-    }
     let serialized = serde_json::to_string_pretty(entries)
         .map_err(|e| SecretError::Backend(format!("serialize secrets index: {e}")))?;
-    std::fs::write(&path, serialized)
-        .map_err(|e| SecretError::Backend(format!("write {}: {e}", path.display())))
+    // Atomic: a reader that met a torn file would see no accounts.
+    crate::platform::fs::atomic_write(&path, serialized.as_bytes()).map_err(SecretError::Backend)
+}
+
+/// Make the index exactly the namespaced accounts of one backend scan.
+pub(super) fn index_rebuild(scanned: &[String]) -> Result<(), SecretError> {
+    let entries = super::reconcile::indexable(scanned);
+    if entries != index_read() {
+        index_write(&entries)?;
+        log::info!(
+            "workspace_secrets: rebuilt the index from a scan, {} account(s)",
+            entries.len()
+        );
+    }
+    Ok(())
 }
 
 /// Index maintenance that rides along with a Keychain write. The value is
