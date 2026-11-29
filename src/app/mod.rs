@@ -47,14 +47,8 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
-<<<<<<< HEAD
 mod plugin_commands;
-pub(crate) mod plugin_migration;
-||||||| 9ac2cc5e0
-pub(crate) mod plugin_migration;
-=======
 pub(crate) mod retired_layout;
->>>>>>> origin/feature/1151-command-registry
 pub(crate) mod python_env;
 pub(crate) mod quit;
 pub(crate) mod quit_state;

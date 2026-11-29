@@ -185,18 +185,12 @@ const fn cmd_shift_ctrl() -> egui::Modifiers {
 }
 #[path = "command_registry.rs"]
 mod command_registry;
-<<<<<<< HEAD
-pub(crate) use command_registry::{
-    commands, discover_commands, plugin_view_commands, DiscoveredCommand, PluginCommandTarget,
-};
-||||||| 9ac2cc5e0
-pub(crate) use command_registry::{commands, discover_commands, DiscoveredCommand};
-=======
 pub(crate) use command_registry::commands;
 #[path = "command_discovery.rs"]
 mod command_discovery;
-pub(crate) use command_discovery::{discover_commands, DiscoveredCommand};
->>>>>>> origin/feature/1151-command-registry
+pub(crate) use command_discovery::{
+    discover_commands, plugin_view_commands, DiscoveredCommand, PluginCommandTarget,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandTarget {

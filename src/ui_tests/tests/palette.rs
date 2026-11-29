@@ -1814,7 +1814,7 @@ fn palette_agents_stop_with_preview() {
 }
 
 /// A view that records the events the host delivers to it.
-struct PluginCommandRecorder(std::sync::Arc<std::sync::Mutex<Vec<crate::protocol::PlexiEvent>>>);
+struct PluginCommandRecorder(std::sync::Arc<std::sync::Mutex<Vec<plexi_protocol::PlexiEvent>>>);
 
 impl crate::app::view_trait::View for PluginCommandRecorder {
     fn type_id(&self) -> &'static str {
@@ -1831,7 +1831,7 @@ impl crate::app::view_trait::View for PluginCommandRecorder {
 
     fn ui(&mut self, _ui: &mut egui::Ui, _ctx: &crate::app::view_trait::ViewRenderContext<'_>) {}
 
-    fn queue_outbound_event(&mut self, event: crate::protocol::PlexiEvent) {
+    fn queue_outbound_event(&mut self, event: plexi_protocol::PlexiEvent) {
         self.0.lock().expect("recorder events").push(event);
     }
 }
@@ -1872,7 +1872,7 @@ fn open_spell_view(
     root: &std::path::Path,
 ) -> (
     PaneId,
-    std::sync::Arc<std::sync::Mutex<Vec<crate::protocol::PlexiEvent>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<plexi_protocol::PlexiEvent>>>,
 ) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let pane_id = h.with_app_mut(|app| {
@@ -1910,14 +1910,14 @@ fn open_spell_view(
 }
 
 fn spell_actions(
-    events: &std::sync::Arc<std::sync::Mutex<Vec<crate::protocol::PlexiEvent>>>,
+    events: &std::sync::Arc<std::sync::Mutex<Vec<plexi_protocol::PlexiEvent>>>,
 ) -> Vec<String> {
     events
         .lock()
         .unwrap()
         .iter()
         .filter_map(|event| match event {
-            crate::protocol::PlexiEvent::Action { action, .. } => Some(action.clone()),
+            plexi_protocol::PlexiEvent::Action { action, .. } => Some(action.clone()),
             _ => None,
         })
         .collect()
@@ -1958,7 +1958,7 @@ fn palette_lists_plugin_commands_only_while_their_view_is_open() {
     h.with_app(|app| {
         let row = app
             .host
-            .picker(crate::host::picker::PickerId::Palette)
+            .picker(plexi_host_model::picker::PickerId::Palette)
             .unwrap()
             .rows()
             .iter()

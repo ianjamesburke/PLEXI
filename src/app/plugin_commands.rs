@@ -5,7 +5,7 @@
 
 use super::PlexiApp;
 use crate::host::keys::{plugin_view_commands, DiscoveredCommand, PluginCommandTarget};
-use crate::host::picker::InputOrigin;
+use plexi_host_model::picker::InputOrigin;
 
 impl PlexiApp {
     /// Commands offered by plugin views open in `context_id`. When a plugin has
