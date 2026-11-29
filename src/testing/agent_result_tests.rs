@@ -109,6 +109,7 @@ fn unvalidated_final_output_is_never_a_successful_result() {
         let parked = w.read_result("parked", true);
         w.exit();
         unreported(&parked, &w.case);
+        assert!(w.take_queue().is_empty(), "{}: told by the wait and the queue", w.case);
         for (name, wait) in [("late", false), ("late-wait", true)] {
             let late = w.read_result(name, wait);
             unreported(&late, &w.case);
@@ -151,11 +152,14 @@ fn a_second_exit_after_a_relaunch_is_reported() {
         let mut w = worker(reporter);
         w.exit();
         assert_eq!(w.take_queue().len(), 1, "{}", w.case);
+        let item = format!("child-result-{}", w.pane);
+        w.h.app.attention_queue.dismissed_ids.insert(item.clone());
         hook(&mut w.h, w.pane, "working", "SessionStart");
+        assert!(!w.h.app.attention_queue.dismissed_ids.contains(&item), "{}", w.case);
         let parked = w.read_result("parked", true);
         assert!(!Path::new(&format!("{parked}.err")).exists(), "{}: still dead", w.case);
+        w.h.app.pending_result_waits.clear();
         harness_exit(&mut w.h, w.pane, "exited_unreported");
-        unreported(&parked, &w.case);
         let queued = w.take_queue();
         assert_eq!(queued.len(), 1, "{}: the second exit was dropped", w.case);
     }
@@ -256,4 +260,82 @@ fn an_unreported_exit_outranks_the_pane_ending() {
     let reply = w.h.app.pending_result_waits[0].response_file.clone();
     w.h.run_frames(1);
     unreported(&reply, &w.case);
+}
+
+/// The status decides, not the JSON: a committed result may say anything.
+#[test]
+fn a_committed_result_that_says_unvalidated_is_a_result() {
+    for reporter in REPORTERS {
+        let mut w = worker(reporter);
+        let odd = json!({"unvalidated": true});
+        let done = temp_response(w.tmp.path(), "done");
+        w.h.inject_ipc(HostRequest::AgentDone {
+            pane_id: w.pane,
+            result: Some(odd.to_string()),
+            summary: None,
+            response_file: done.clone(),
+        });
+        w.h.run_frames(1);
+        assert_eq!(read_json_response(&done)["ok"], true);
+        let row = fleet_row(&w);
+        assert_eq!((row.result, row.result_unvalidated), (Some(odd.clone()), false), "{}", w.case);
+        let batch = crate::app::PlexiApp::format_batched_child_results(&w.take_queue());
+        assert!(!batch.contains("not a result"), "{batch}");
+        let wait = temp_response(w.tmp.path(), "wait");
+        w.h.inject_ipc(HostRequest::AgentWait {
+            pane_ids: vec![w.pane],
+            timeout_secs: 30.0,
+            response_file: wait.clone(),
+        });
+        w.h.run_frames(1);
+        let outcome = read_json_response(&wait)["results"][0].clone();
+        assert_eq!(outcome["result"], odd, "{outcome}");
+        assert!(outcome.get("unvalidated_output").is_none(), "{outcome}");
+    }
+}
+
+fn fleet_row(w: &Worker) -> crate::agent::fleet::AgentRow {
+    w.h.app
+        .agents_view(plexi_protocol::FleetFilter::All)
+        .tasks
+        .iter()
+        .flat_map(|task| task.rows.iter())
+        .find(|row| row.pane_id == w.pane)
+        .cloned()
+        .expect("the worker's row")
+}
+
+#[test]
+fn the_fleet_row_says_its_value_is_output() {
+    let mut w = worker((true, true));
+    w.exit();
+    assert!(fleet_row(&w).result_unvalidated);
+}
+
+/// A failed exit is its own outcome, without an earlier exit's output.
+#[test]
+fn a_failed_exit_drops_an_earlier_exits_output() {
+    for reporter in REPORTERS {
+        let mut w = worker(reporter);
+        w.exit();
+        harness_exit(&mut w.h, w.pane, "failed");
+        assert!(w.h.app.pane_results[&w.pane].unvalidated.is_none(), "{}", w.case);
+        let late = w.read_result("late", true);
+        let reply = read_json_response(&format!("{late}.err"));
+        assert_eq!(reply["error_code"], "pane_ended", "{}: {reply}", w.case);
+    }
+}
+
+/// A repeat that finds no terminal keeps the output already saved.
+#[test]
+fn a_repeat_without_a_terminal_keeps_the_saved_output() {
+    let mut w = worker((true, true));
+    w.exit();
+    w.h.app.pane_results.get_mut(&w.pane).unwrap().unvalidated =
+        Some(json!({"unvalidated": true, "text": "last words"}));
+    w.h.inject_ipc(HostRequest::ClosePane { pane_id: w.pane, response_file: None });
+    w.h.run_frames(2);
+    harness_exit(&mut w.h, w.pane, "exited_unreported");
+    let saved = w.h.app.pane_results[&w.pane].unvalidated.clone();
+    assert_eq!(saved.unwrap()["text"], "last words");
 }

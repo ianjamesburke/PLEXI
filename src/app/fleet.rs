@@ -346,6 +346,10 @@ impl PlexiApp {
                     } else {
                         t.capture_tail_preview()
                     },
+                    result_unvalidated: self
+                        .pane_results
+                        .get(&pane_id)
+                        .is_some_and(|r| r.committed.is_none() && r.unvalidated.is_some()),
                     result: self
                         .pane_results
                         .get(&pane_id)
@@ -400,6 +404,7 @@ impl PlexiApp {
                     .or_else(|| record.summary.clone()),
                 tail: record.tail_preview.clone(),
                 result: record.result.clone(),
+                result_unvalidated: false,
                 events: vec![],
             });
         }

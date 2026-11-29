@@ -787,6 +787,10 @@ impl PlexiApp {
         self.child_result_events
             .retain(|id, event| *id != pane_id || event.status == "completed");
         self.pulled_child_results.remove(&pane_id);
+        // Dismissing the earlier outcome does not hide the next one.
+        self.attention_queue
+            .dismissed_ids
+            .remove(&format!("child-result-{pane_id}"));
         log::info!("pane_wait: pane_id={pane_id} relaunched; earlier unfinished outcome cleared");
     }
 
@@ -1322,10 +1326,13 @@ impl PlexiApp {
         self.pending_result_waits = live;
         for wait in ended {
             log::info!("pane_result_wait: pane_id={pane_id} exited without a result");
-            crate::rpc::write_json_response(
+            if crate::rpc::write_json_response(
                 &format!("{}.err", wait.response_file),
                 self.ended_result_reply(pane_id, &format!("the agent in pane {pane_id} exited")),
-            );
+            ) {
+                // This caller has the outcome; it is not also queued for the parent.
+                self.mark_child_result_delivered(pane_id);
+            }
         }
     }
 
@@ -1495,9 +1502,9 @@ impl PlexiApp {
 
     /// Format queued child results into a single batched turn for an idle parent agent.
     /// Whether a queued outcome carries an exited agent's output, not a result.
-    fn is_unvalidated(result_json: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(result_json)
-            .is_ok_and(|value| value["unvalidated"] == true)
+    /// The status says so; a committed result may hold any JSON.
+    fn is_unvalidated(outcome: &crate::workspace::QueuedChildResult) -> bool {
+        outcome.status == "exited_unreported" && outcome.result_json.trim() != "{}"
     }
 
     pub(crate) fn format_batched_child_results(
@@ -1517,7 +1524,7 @@ impl PlexiApp {
                 }
             }
             if !r.result_json.trim().is_empty() && r.result_json.trim() != "{}" {
-                let label = if Self::is_unvalidated(&r.result_json) {
+                let label = if Self::is_unvalidated(r) {
                     "unvalidated output, not a result: "
                 } else {
                     ""
@@ -1674,7 +1681,7 @@ impl PlexiApp {
             "summary": r.summary,
             "finished_at_epoch_secs": r.finished_at_epoch_secs,
         });
-        if Self::is_unvalidated(&r.result_json) {
+        if Self::is_unvalidated(r) {
             reply["result"] = serde_json::Value::Null;
             reply["unvalidated_output"] = parsed_result;
         } else {
