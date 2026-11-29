@@ -86,6 +86,15 @@ class ChangelogSinceRelease(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-300:])
         self.assertEqual(re.findall(r'^- (.+)$', run.stdout, flags=re.M), ['fix: after (#10)'])
 
+    def test_every_argument_shape_gets_the_range(self):
+        self.git('tag', 'v0.1.0')  # --bump needs a stable tag to count from, as the real repo has
+        self.commit('fix: first (#1)')
+        for args in ([], ['--bump'], ['--tag', 'v0.1.1', '--prepend', 'CHANGELOG.md']):
+            run = subprocess.run(['bash', 'scripts/changelog-since-release.sh', *args],
+                                 cwd=self.repo, env=self.env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f'{args}: {run.stderr[-300:]}')
+        self.assertEqual(self.sections(), {'0.1.1': ['fix: first (#1)']})
+
     def test_refuses_a_history_with_no_release_commit(self):
         self.git('commit', '-q', '--amend', '-m', 'initial')
         run = subprocess.run(['bash', 'scripts/changelog-since-release.sh'], cwd=self.repo,

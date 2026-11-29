@@ -1,7 +1,7 @@
 [changelog]
 header = "# Changelog\n\nNewest releases appear first.\n"
 body = """
-## [{{ version | default(value="Unreleased") | trim_start_matches(pat="v") }}] — {{ timestamp | date(format="%Y-%m-%d") }}
+## [{{ version | default(value="Unreleased") | trim_start_matches(pat="v") }}] — {{ timestamp | default(value=now()) | date(format="%Y-%m-%d") }}
 
 ### Changes
 {% for commit in commits -%}
