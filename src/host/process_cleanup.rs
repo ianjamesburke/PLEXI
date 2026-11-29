@@ -724,7 +724,7 @@ fn refresh_owned_alive(
 /// succeeds, and reports the zombie as running. A process killed at quit
 /// stayed "alive" until the deadline and the quit was stamped unclean.
 #[cfg(target_os = "macos")]
-fn process_is_zombie(pid: u32) -> bool {
+pub(super) fn process_is_zombie(pid: u32) -> bool {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: `info` is a correctly sized, writable proc_bsdinfo buffer.
@@ -745,7 +745,7 @@ fn process_is_zombie(pid: u32) -> bool {
 
 /// Elsewhere sysinfo reads the process state fresh on every refresh.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn process_is_zombie(_pid: u32) -> bool {
+pub(super) fn process_is_zombie(_pid: u32) -> bool {
     false
 }
 

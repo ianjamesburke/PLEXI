@@ -29,6 +29,13 @@ inputs:
     required: false
     default: 'false'
 
+  cache-on-failure:
+    description: >
+      "true" to save the cargo cache even when a later step fails or the job is
+      cancelled. Off by default so release-path callers keep save-on-success.
+    required: false
+    default: 'false'
+
 runs:
   using: composite
   steps:
@@ -70,7 +77,7 @@ runs:
 
     # Swatinem/rust-cache over a hand-rolled actions/cache block: it keys on the
     # rustc version as well as Cargo.lock, prunes stale artifacts out of target/
-    # instead of growing without bound, and saves only on success. The doc-check
+    # instead of growing without bound, and saves only on success by default. The doc-check
     # workflows already used it; the heavy jobs did not, and their hand-written
     # key was shared across three jobs holding different artifact kinds, so only
     # one write ever survived. `prefix-key` restores the per-job namespace.
@@ -85,6 +92,11 @@ runs:
       with:
         prefix-key: plexi-${{ inputs.cache-key }}
         save-if: ${{ github.event_name != 'pull_request' }}
+        # Save in the post step even when a later step failed or the job was
+        # cancelled. Without this a run cut off at its limit never saved, so
+        # the next run built cold again (stint 1824). The build is the costly
+        # part and is valid regardless of test outcome.
+        cache-on-failure: ${{ inputs.cache-on-failure }}
 
     # Pins the exact verified release. Bump both keys when
     # scripts/fetch-cpython-bundle.sh changes VERSION/WASI_SDK.
