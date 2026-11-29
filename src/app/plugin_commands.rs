@@ -18,7 +18,7 @@ impl PlexiApp {
         context_id: u64,
         focused_pane: Option<u64>,
     ) -> Vec<DiscoveredCommand> {
-        let mut views: Vec<(u64, String, std::path::PathBuf)> = self
+        let mut views: Vec<_> = self
             .windows
             .iter()
             .filter(|window| window.context_id == context_id)
@@ -27,6 +27,7 @@ impl PlexiApp {
             .map(|view| {
                 (
                     view.id,
+                    view.incarnation,
                     view.manifest_id.clone(),
                     view.workspace_root.clone(),
                 )
@@ -35,19 +36,19 @@ impl PlexiApp {
         views.sort_by_key(|(pane_id, ..)| (Some(*pane_id) != focused_pane, *pane_id));
         let mut seen = std::collections::HashSet::new();
         let mut commands = Vec::new();
-        for (pane_id, plugin_id, root) in views {
+        for (pane_id, incarnation, plugin_id, root) in views {
             if !seen.insert(plugin_id.clone()) {
                 continue;
             }
             if let Some(plugin) = self.registries.view_for_root(&root).get(&plugin_id) {
-                commands.extend(plugin_view_commands(plugin, pane_id));
+                commands.extend(plugin_view_commands(plugin, pane_id, incarnation));
             }
         }
         commands
     }
 
     /// Deliver a plugin command to the view captured at discovery.
-    /// Refuses when that pane closed or now runs another plugin, and refuses
+    /// Refuses when that view closed or was replaced, and refuses
     /// approval handlers from synthetic input.
     pub(crate) fn run_plugin_command(&mut self, target: PluginCommandTarget, origin: InputOrigin) {
         let id = crate::host::guest_text::shown(&target.command);
@@ -57,10 +58,12 @@ impl PlexiApp {
             .iter_mut()
             .find_map(|window| window.panes.get_mut(&pane_id))
             .and_then(|pane| pane.as_view_mut())
-            .filter(|view| view.manifest_id == target.plugin)
+            .filter(|view| {
+                view.incarnation == target.incarnation && view.manifest_id == target.plugin
+            })
             .ok_or_else(|| {
                 format!(
-                    "{id} is unavailable: its view closed. Reopen the command palette to try again."
+                    "{id} is unavailable: its view closed or was replaced. Reopen the command palette to try again."
                 )
             })
             .and_then(|view| deliver_plugin_command(&mut view.runtime, target, origin));
@@ -97,6 +100,12 @@ fn deliver_plugin_command(
     }
 
     match runtime {
+        ViewRuntime::Python(app) if !app.can_receive_host_events() => {
+            let id = crate::host::guest_text::shown(&target.command);
+            Err(format!(
+                "{id} is unavailable: its Python view is initializing or has stopped."
+            ))
+        }
         ViewRuntime::Python(app) => app
             .try_queue_outbound_event(PlexiEvent::CommandInvoked {
                 command_id: target.command,

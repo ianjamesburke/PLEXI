@@ -2547,7 +2547,7 @@ impl ViewRuntime {
     pub(crate) fn is_directed_pipe_endpoint(&self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.accepts_directed_pipe_events(),
-            ViewRuntime::Python(app) => app.is_directed_pipe_endpoint(),
+            ViewRuntime::Python(app) => app.can_receive_host_events(),
             ViewRuntime::Wasm(app) => app.is_running(),
         }
     }

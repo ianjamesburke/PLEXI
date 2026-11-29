@@ -3302,11 +3302,11 @@ impl LivePythonPane {
         self.on_intake_held_for_test = Some(hook);
     }
 
-    /// Whether this guest can take directed-pipe control events now: it has
+    /// Whether this guest can take host events now: it has
     /// been sent `init`, so an event queued now reaches its app after init;
     /// the host does not report it failed; and its stdin is open, which it
     /// stops being when the guest thread exits, however it exits.
-    pub(crate) fn is_directed_pipe_endpoint(&self) -> bool {
+    pub(crate) fn can_receive_host_events(&self) -> bool {
         self.initialized && self.error.is_none() && self.runtime.stdin.is_open()
     }
 

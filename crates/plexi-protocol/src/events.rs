@@ -1,6 +1,7 @@
 use super::primitives::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
@@ -37,6 +38,10 @@ pub enum PlexiEvent {
         /// backward compatibility. Empty when no args were provided.
         #[serde(default)]
         args: Vec<String>,
+        /// Manifest command IDs mapped to their Python handler names.
+        /// The SDK uses this map to resolve CommandInvoked events after Init.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        command_handlers: BTreeMap<String, String>,
         /// Pre-seeded plugin state for headless rendering (--state flag).
         /// When present, the SDK populates self.state before calling on_init.
         /// Omitted in live (non-headless) Init events.
@@ -721,6 +726,7 @@ mod tests {
             regular_threshold: 480.0,
             theme: std::collections::HashMap::new(),
             args: vec![],
+            command_handlers: BTreeMap::new(),
             state: None,
             width: 800.0,
             height: 450.0,
@@ -729,6 +735,31 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["width"], 800.0);
         assert_eq!(v["height"], 450.0);
+    }
+
+    #[test]
+    fn init_event_round_trips_optional_command_handlers() {
+        let mut wire = serde_json::json!({
+            "type": "init",
+            "protocol": "pgap/5",
+            "plugin_id": "spell",
+            "workspace_root": "/tmp",
+            "capabilities": [],
+            "feature_flags": [],
+        });
+        let old_init: PlexiEvent = serde_json::from_value(wire.clone()).unwrap();
+        assert!(serde_json::to_value(old_init)
+            .unwrap()
+            .get("command_handlers")
+            .is_none());
+
+        let handlers = serde_json::json!({"spell.check": "check_document"});
+        wire["command_handlers"] = handlers.clone();
+        let init: PlexiEvent = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            serde_json::to_value(init).unwrap()["command_handlers"],
+            handlers
+        );
     }
 
     #[test]

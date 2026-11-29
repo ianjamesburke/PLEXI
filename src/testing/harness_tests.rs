@@ -6601,7 +6601,7 @@ fn a_python_target_is_an_endpoint_only_between_init_and_failure() {
     let mut h = HostHarness::new();
     let target = launch_pipe_probe(&mut h, dir.path(), &[]);
     assert!(
-        !python_runtime_mut(&mut h, target).is_directed_pipe_endpoint(),
+        !python_runtime_mut(&mut h, target).can_receive_host_events(),
         "a guest not yet sent init is no endpoint"
     );
     let win = h.app.active_window;
@@ -6610,7 +6610,7 @@ fn a_python_target_is_an_endpoint_only_between_init_and_failure() {
     run_until(&mut h, "the target is ready", &|h| {
         python_pane_title(h, target).as_deref() == Some("target:ready")
     });
-    assert!(python_runtime_mut(&mut h, target).is_directed_pipe_endpoint());
+    assert!(python_runtime_mut(&mut h, target).can_receive_host_events());
 
     python_runtime_mut(&mut h, target).fail_for_test("stint 1681 probe failure");
     let refused = request_directed_pipe(&mut h, opener, target, PIPE);

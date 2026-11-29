@@ -4592,7 +4592,10 @@ impl PlexiApp {
             self.attention_queue.transient_hint = Some((reason.into(), std::time::Instant::now()));
             return;
         }
-        log::info!("command: dispatch id={command_id} context={context_id} window={window_id} pane={pane_id:?}");
+        // Plugin delivery records its own outcome after validating the live view.
+        if !matches!(&action, Action::RunPluginCommand(_)) {
+            log::info!("command: dispatch id={command_id} context={context_id} window={window_id} pane={pane_id:?}");
+        }
         // A wildcard arm is forbidden here. The palette routes every host row
         // through this match, and the test
         // `every_registered_palette_host_command_reaches_shared_dispatcher`

@@ -1579,6 +1579,7 @@ Sent exactly once on startup. App must reply with DrawCommand::Ready.
 |-------|------|----------|
 | `args` | `string[]` | no |
 | `capabilities` | `string[]` | yes |
+| `command_handlers` | `object` | no |
 | `compact_threshold` | `number` | no |
 | `feature_flags` | `string[]` | yes |
 | `height` | `number` | no |

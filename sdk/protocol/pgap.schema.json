@@ -5344,6 +5344,13 @@
               },
               "type": "array"
             },
+            "command_handlers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Manifest command IDs mapped to their Python handler names.\nThe SDK uses this map to resolve CommandInvoked events after Init.",
+              "type": "object"
+            },
             "compact_threshold": {
               "default": 280.0,
               "description": "compact/regular threshold sent to SDK so ctx.size_class matches host behaviour.\nDefaults match SDK constants COMPACT_DEFAULT (280) / REGULAR_DEFAULT (480).",

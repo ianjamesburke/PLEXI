@@ -2013,6 +2013,49 @@ fn palette_lists_plugin_commands_only_while_their_view_is_open() {
     );
 }
 
+#[test]
+fn palette_refuses_command_after_its_listed_view_closes() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    let third = add_focused_pane(&mut h);
+    let (listed, _) = open_spell_view(&mut h, &root);
+    let (survivor, events) = open_spell_view(&mut h, &root);
+    h.focus_pane(third).unwrap();
+    h.with_app_mut(|app| app.open_command_palette("palette-spell.check"));
+    h.run_steps(2);
+    assert_eq!(palette_picker(&h).2.as_deref(), Some(SPELL_ROW));
+
+    let logs = crate::testing::test_log::capture();
+    h.with_app_mut(|app| app.close_pane_by_id(listed));
+    h.run_steps(2);
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        spell_actions(&events).is_empty(),
+        "the surviving view {survivor} must not run the closed view's command"
+    );
+    assert!(!h.with_app(|app| app.command_palette_open()));
+    h.with_app(|app| {
+        let (hint, _) = app
+            .attention_queue
+            .transient_hint
+            .as_ref()
+            .expect("visible refusal");
+        assert!(
+            hint.contains("palette-spell.check") && hint.contains("closed"),
+            "{hint}"
+        );
+    });
+    assert!(painted_texts(&mut h).iter().any(|(_, text)| {
+        text.contains("palette-spell.check") && text.contains("view closed")
+    }));
+    assert!(logs
+        .lines()
+        .iter()
+        .any(|line| line.contains("command: rejected id=palette-spell.check")));
+}
+
 fn open_python_spell_view(h: &mut PlexiUiHarness) -> PaneId {
     let pane = h.with_app_mut(|app| {
         app.launch_view_by_id_with_layout(SPELL_PLUGIN, Some("split_v".into()), &[], None)
@@ -2089,6 +2132,58 @@ fn palette_runs_command_in_real_python_view() {
     wait_for_spell_label(&mut h, pane, "Command runs: 1");
     click_spell_button(&mut h, pane, 1);
     assert_spell_runs(&mut h, pane, 1, 1);
+}
+
+#[test]
+fn palette_spell_refuses_before_reloaded_python_view_init() {
+    use plexi_host_model::picker::PickerCommand;
+
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    let pane = open_python_spell_view(&mut h);
+    let logs = crate::testing::test_log::capture();
+
+    h.with_app_mut(|app| {
+        assert!(app.reload_view_pane(pane, "test"));
+        // No paint or background tick between the reload and the Enter
+        // action, so discovery targets the new guest before it receives Init.
+        app.open_command_palette("palette-spell.check");
+        app.refresh_command_palette();
+        assert_eq!(app.palette_selected_key().as_deref(), Some(SPELL_ROW));
+        app.apply_palette_command(PickerCommand::Accept(None, Default::default()));
+    });
+    let lines = logs.lines();
+    assert!(
+        !lines.iter().any(|line| {
+            line.contains("command: dispatch id=plugin/palette-spell.check")
+                || line.contains("command: plugin dispatch id=palette-spell.check")
+        }),
+        "pre-Init command was reported as dispatched: {lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .any(|line| line.contains("command: rejected id=palette-spell.check")));
+    h.with_app(|app| {
+        let (hint, _) = app
+            .attention_queue
+            .transient_hint
+            .as_ref()
+            .expect("visible refusal");
+        assert!(
+            hint.contains("palette-spell.check") && hint.contains("initializing"),
+            "{hint}"
+        );
+    });
+
+    h.step();
+    assert!(painted_texts(&mut h).iter().any(|(_, text)| {
+        text.contains("palette-spell.check") && text.contains("initializing")
+    }));
+    wait_for_spell_label(&mut h, pane, "Command runs: 0");
+    click_spell_button(&mut h, pane, 1);
+    assert_spell_runs(&mut h, pane, 0, 1);
 }
 
 #[test]
@@ -2183,7 +2278,7 @@ fn palette_spell_socket_actions_do_not_run_python_handlers() {
 
 #[test]
 fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
-    use crate::host::keys::PluginCommandTarget;
+    use crate::host::keys::Action;
     use plexi_host_model::picker::InputOrigin;
 
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -2194,15 +2289,19 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
     let logs = crate::testing::test_log::capture();
 
     h.with_app_mut(|app| {
-        app.run_plugin_command(
-            PluginCommandTarget {
-                command: "palette-spell.missing".into(),
-                handler: "check_document".into(),
-                plugin: SPELL_PLUGIN.into(),
-                pane_id: pane,
-            },
-            InputOrigin::Human,
-        );
+        let context = app.windows[app.active_window].context_id;
+        let mut target = app
+            .context_plugin_commands(context, Some(pane))
+            .into_iter()
+            .find_map(|entry| match entry.action {
+                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                    Some(target)
+                }
+                _ => None,
+            })
+            .expect("discovered command");
+        target.command = "palette-spell.missing".into();
+        app.run_plugin_command(target, InputOrigin::Human);
         let hint = app
             .attention_queue
             .transient_hint

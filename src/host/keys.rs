@@ -1045,6 +1045,7 @@ mod tests {
                 handler: "sample".into(),
                 plugin: "sample".into(),
                 pane_id: 1,
+                incarnation: Default::default(),
             }),
         ];
         assert!(dynamic
