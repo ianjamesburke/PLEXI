@@ -3258,9 +3258,6 @@ mod layout_finding_tests {
         size: (u32, u32),
         finding: &'static str,
         fix_stint: &'static str,
-        /// False for a finding that depends on random plugin state (where the
-        /// balls spawn): it is allowed, and not required to reproduce.
-        every_run: bool,
     }
 
     const fn known(
@@ -3274,39 +3271,15 @@ mod layout_finding_tests {
             size,
             finding,
             fix_stint,
-            every_run: true,
         }
     }
 
-    const fn sometimes(
-        plugin: &'static str,
-        size: (u32, u32),
-        finding: &'static str,
-        fix_stint: &'static str,
-    ) -> KnownLayoutFinding {
-        KnownLayoutFinding {
-            plugin,
-            size,
-            finding,
-            fix_stint,
-            every_run: false,
-        }
-    }
-
-    const KNOWN_CORE_LAYOUT_FINDINGS: &[KnownLayoutFinding] = &[
-        known(
-            "sudoku",
-            (320, 240),
-            "SurfaceHeader \"Sudoku\" and Canvas",
-            STINT_CANVAS_OVER_HEADER,
-        ),
-        sometimes(
-            "balls",
-            (320, 240),
-            "SurfaceHeader \"Balls\" and Canvas",
-            STINT_CANVAS_OVER_HEADER,
-        ),
-    ];
+    const KNOWN_CORE_LAYOUT_FINDINGS: &[KnownLayoutFinding] = &[known(
+        "sudoku",
+        (320, 240),
+        "SurfaceHeader \"Sudoku\" and Canvas",
+        STINT_CANVAS_OVER_HEADER,
+    )];
 
     /// The maintained set (`packs/core.toml`) is clean under the layout pass
     /// except for `KNOWN_CORE_LAYOUT_FINDINGS`, at the smallest size each
@@ -3405,7 +3378,7 @@ mod layout_finding_tests {
             .iter()
             .zip(&reproduced)
             .filter(|(known, reproduced)| {
-                known.every_run && !**reproduced && checked_ids.iter().any(|id| *id == known.plugin)
+                !**reproduced && checked_ids.iter().any(|id| *id == known.plugin)
             })
             .map(|(known, _)| {
                 format!(

@@ -32,11 +32,17 @@ fn claimed_state(pane: &Pane) -> Option<serde_json::Value> {
 
 /// True when `pid` names a live process. Best-effort: a `kill(pid, 0)` that
 /// fails with `EPERM` (process exists, no permission) would misreport, but
-/// every pid this module checks is a host-spawned child, so permission is
+/// every pid this module checks runs as the host's own user, so permission is
 /// never the failure mode in practice.
+///
+/// `kill(pid, 0)` also succeeds for a zombie (exited, not yet reaped), so the
+/// process state is read too. `waitid(WNOWAIT)` would answer only for the
+/// host's own children; callers also ask about socket peers and other hosts.
 #[cfg(unix)]
 pub(crate) fn pid_is_alive(pid: u32) -> bool {
-    pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    pid != 0
+        && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        && !super::process_cleanup::process_is_zombie(pid)
 }
 
 /// Windows has no signal-0 probe. `OpenProcess` for the query-limited right
@@ -260,9 +266,66 @@ pub fn compute(pane: &Pane, stale_after_secs: Option<u64>) -> serde_json::Value 
     })
 }
 
+/// Block until `pid`, a child of this process, has exited, leaving it unreaped
+/// (`WNOWAIT`). Panics if that takes longer than the load-aware limit.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_until_exited_unreaped(pid: u32) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a valid out-parameter; WNOWAIT reaps nothing.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = sender.send(result);
+    });
+    receiver
+        .recv_timeout(crate::testing::load_aware_timeout(
+            std::time::Duration::from_secs(10),
+        ))
+        .unwrap_or_else(|error| panic!("pid {pid} did not exit: {error}"))
+        .unwrap_or_else(|error| panic!("waitid for pid {pid}: {error}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 1826: a child that exited but is not reaped still answers
+    /// signal 0, and is not alive.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_unreaped_child_is_not_alive() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let running = pid_is_alive(pid);
+        child.kill().unwrap();
+        wait_until_exited_unreaped(pid);
+        let answers_signal_zero = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+        let zombie = pid_is_alive(pid);
+        child.wait().unwrap();
+        assert!(running, "a running child is alive");
+        assert!(answers_signal_zero, "the child must still be a zombie here");
+        assert!(!zombie, "a zombie read as alive");
+        assert!(!pid_is_alive(pid), "a reaped child is not alive");
+    }
 
     /// Stint 1626: a pgrep that hangs is stopped at its limit and the
     /// inventory comes back empty, instead of holding the host loop.

@@ -1253,12 +1253,15 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
         .expect("terminal pane")
         .backend
         .child_pid();
+    // Held, the shell's owner neither reports the exit nor reaps the shell,
+    // so it stays a zombie while the host answers (stint 1826).
+    let owner_held = egui_term::pane_close_testing::HOLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         libc::kill(shell_pid as libc::pid_t, libc::SIGKILL);
     }
-    // Give the kernel a moment to actually reap/mark the process dead before
-    // asserting liveness against it.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    crate::host::pane_liveness::wait_until_exited_unreaped(shell_pid);
 
     let response_file = temp_response(tmp.path(), "pane-liveness-dead-process");
     h.inject_ipc(HostRequest::GetPaneState {
@@ -1267,6 +1270,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
         stale_after_secs: None,
     });
     h.run_hidden_frames(1);
+    drop(owner_held);
 
     let response = read_json_response(&response_file);
     assert_eq!(
