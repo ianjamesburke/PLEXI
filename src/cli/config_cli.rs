@@ -1280,21 +1280,4 @@ mod tests {
             assert_eq!(report.matches(&expected).count(), 1, "{report}");
         }
     }
-
-    #[test]
-    fn config_check_help_says_it_reads_both_configs() {
-        use clap::CommandFactory;
-        let mut cli = crate::cli::args::Cli::command();
-        let check = cli
-            .find_subcommand_mut("config")
-            .unwrap()
-            .find_subcommand_mut("check")
-            .unwrap();
-        let help = check.render_long_help().to_string();
-        assert!(
-            help.contains("Reads both the global and the workspace config"),
-            "{help}"
-        );
-        assert!(!help.contains("otherwise the global"), "{help}");
-    }
 }

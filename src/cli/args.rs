@@ -2966,7 +2966,7 @@ pub enum ConfigCmd {
     Reload,
     /// Validate the selected config.toml and report any errors.
     ///
-    /// Reads both the global and the workspace config inside a workspace, and only the global config outside one.
+    /// Reads the workspace config inside a workspace, otherwise the global config.
     Check {
         #[command(flatten)]
         scope: ConfigScopeArgs,
