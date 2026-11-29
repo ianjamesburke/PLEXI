@@ -112,10 +112,17 @@ move_worktree() {
 }
 
 # remove_worktree PATH HEAD: prints the reason and returns 1 when PATH is kept.
-# Exits the script when the worktree could be neither removed nor put back.
+# Returns 2, which stops the script, when PATH was neither removed nor put back.
 remove_worktree() {
   local path="$1" oid="$2" aside="$1.reaping" reason
-  move_worktree "$path" "$aside" || { echo "could not be moved aside; error on stderr"; return 1; }
+  if ! move_worktree "$path" "$aside"; then
+    if [[ ! -d "$path" ]]; then
+      echo "ERROR: worktree $path was moved aside but is not confirmed there; inspect $aside" >&2
+      return 2
+    fi
+    echo "could not be moved aside; error on stderr"
+    return 1
+  fi
   if reason=$(no_changes "$aside" && still_at "$aside" "$oid" && no_ignored_work "$aside"); then
     git -C "$REPO_ROOT" worktree remove "$aside" && return 0
     reason="git refused the removal; error on stderr"
