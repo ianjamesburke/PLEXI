@@ -1743,7 +1743,10 @@ mod tests {
         );
         assert!(config_errors(&h).is_empty(), "{:?}", config_errors(&h));
         assert_eq!(h.app.config.font_size, Some(20.0));
-        assert_eq!(h.app.key_bindings.chord_for_id("open_changelog"), quit_default);
+        assert_eq!(
+            h.app.key_bindings.chord_for_id("open_changelog"),
+            quit_default
+        );
         assert_ne!(h.app.key_bindings.chord_for_id("quit"), quit_default);
     }
 }
