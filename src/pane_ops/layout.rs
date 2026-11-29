@@ -1747,7 +1747,6 @@ impl PlexiApp {
         self.windows[self.active_window].simplify_and_reconcile();
         self.context_active_window.insert(ws_id, win_id);
         self.record_context_visit(win_id);
-        self.minimap.visible = true;
 
         true
     }

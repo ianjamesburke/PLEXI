@@ -831,7 +831,6 @@ impl PlexiApp {
         self.router.activate_last();
         self.active_window = new_idx;
         self.context_active_window.insert(ctx_id, win_id);
-        self.minimap.visible = false;
         self.apply_context_transition_effects();
 
         self.mark_workspace_dirty();
@@ -963,7 +962,6 @@ impl PlexiApp {
         self.router.activate_last();
         self.active_window = new_idx;
         self.context_active_window.insert(ctx_id, win_id);
-        self.minimap.visible = false;
         self.apply_context_transition_effects();
         self.mark_workspace_dirty();
         let register_duration = register_start.elapsed();
@@ -1083,7 +1081,6 @@ impl PlexiApp {
         self.active_window = self.windows.len() - 1;
         self.context_active_window.insert(context_id, win_id);
         log::info!("window: created window={win_id} context={context_id}");
-        self.minimap.visible = true;
         pane_id
     }
 
@@ -1329,6 +1326,7 @@ impl PlexiApp {
             .retain(|context_id, _| !deleted.contains(context_id));
         for &ctx_id in &deleted {
             self.remove_strip(ctx_id);
+            self.host.forget_minimap_choice(ctx_id);
         }
 
         // 5b. Emit ContextRemoved AFTER the router mutation above, not
@@ -1371,19 +1369,6 @@ impl PlexiApp {
                 self.current_notify_id = None;
             }
         }
-
-        // 9. Restore minimap state for the context we landed on.
-        let new_ws_id = self.router.active().context_id;
-        let page_count = self
-            .windows
-            .iter()
-            .filter(|c| c.context_id == new_ws_id)
-            .count();
-        self.minimap.visible = self
-            .minimap_visible_per_context
-            .get(&new_ws_id)
-            .copied()
-            .unwrap_or(page_count > 1);
     }
 
     /// A closing pane may leave a portal as the only remaining owned pane of
@@ -1612,10 +1597,6 @@ impl PlexiApp {
             last_window.then_some(removed_ws_id),
         );
 
-        // Save current minimap state before deletion so it's always fresh.
-        self.minimap_visible_per_context
-            .insert(removed_ws_id, self.minimap.visible);
-
         for pane in self.windows[index].panes.values() {
             self.record_closed_agent_pane(removed_ws_id, &self.windows[index].path, pane);
         }
@@ -1645,6 +1626,7 @@ impl PlexiApp {
         if !ws_has_windows {
             if let Some(ws_idx) = self.router.position(|w| w.context_id == removed_ws_id) {
                 self.router.remove_at(ws_idx);
+                self.host.forget_minimap_choice(removed_ws_id);
             }
         }
 
@@ -1667,24 +1649,6 @@ impl PlexiApp {
 
         // ── Compact the grid: shift columns left if a column becomes empty ──
         self.compact_workspace_grid(removed_ws_id);
-
-        // Minimap: if we stayed in the same context, preserve the current
-        // visibility state (the render loop hides it when page_count < 2). If
-        // the deletion caused a context switch (context was fully deleted), restore
-        // the saved state for the new context.
-        let ws_id = self.router.active().context_id;
-        if ws_id != removed_ws_id {
-            let page_count = self
-                .windows
-                .iter()
-                .filter(|c| c.context_id == ws_id)
-                .count();
-            self.minimap.visible = self
-                .minimap_visible_per_context
-                .get(&ws_id)
-                .copied()
-                .unwrap_or(page_count > 1);
-        }
     }
 
     /// After a deletion, compact each row independently: within each row,
@@ -1734,12 +1698,7 @@ impl PlexiApp {
         }
     }
 
-    /// Switch the active context to `new_ctx_idx`, saving the current
-    /// context's minimap state and restoring the target context's saved state.
-    /// Falls back to `visible = (page count > 1)` on first visit.
-    ///
-    /// This is the standard path for context navigation. Focus-history traversal
-    /// has its own save/restore path because it targets a specific pane tile.
+    /// Switch the active context to `new_ctx_idx` and restore its last focused pane.
     pub(crate) fn switch_workspace(&mut self, new_ctx_idx: usize) {
         if new_ctx_idx != self.router.active_idx() {
             self.cancel_context_rename("context switch");
@@ -1751,20 +1710,18 @@ impl PlexiApp {
             self.push_focus_history(old_window_id, old_focus);
         }
 
-        // Save current context's active window + minimap state + last focused pane.
+        // Save the current context's active window and last focused pane.
         let old_ctx_id = self.router.active().context_id;
         if let Some(old_pane_id) = self.active_focused_pane_id() {
             self.zoom.context_last_pane.insert(old_ctx_id, old_pane_id);
         }
         self.context_active_window
             .insert(old_ctx_id, self.windows[self.active_window].window_id);
-        self.minimap_visible_per_context
-            .insert(old_ctx_id, self.minimap.visible);
 
         self.router.set_active(new_ctx_idx);
         self.pick_active_context_from_workspace();
 
-        // Restore minimap state and last focused pane for the new context (R36).
+        // Restore the new context's last focused pane (R36).
         let new_ctx_id = self.router.active().context_id;
         if let Some(target_pid) = self.resolve_remembered_pane_for_context(new_ctx_id) {
             if let Some((win_idx, tile_id)) = self.find_pane_in_any_window(target_pid) {
@@ -1791,16 +1748,6 @@ impl PlexiApp {
                 strip.reveal_column_with_viewport(col_idx, viewport_w, gap);
             }
         }
-        let page_count = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == new_ctx_id)
-            .count();
-        self.minimap.visible = self
-            .minimap_visible_per_context
-            .get(&new_ctx_id)
-            .copied()
-            .unwrap_or(page_count > 1);
 
         self.apply_context_transition_effects();
         self.sync_attention_queue();
@@ -2138,6 +2085,7 @@ impl PlexiApp {
             crate::app::attention_queue::retire_requester_approvals(self, &[], Some(child_ctx_id));
             self.context_active_window.remove(&child_ctx_id);
             self.remove_strip(child_ctx_id);
+            self.host.forget_minimap_choice(child_ctx_id);
             self.router.retain_depth_stack(|cid| cid != child_ctx_id);
             return;
         };
@@ -2263,6 +2211,7 @@ impl PlexiApp {
         self.context_active_window
             .insert(parent_ctx_id, parent_window_id);
         self.remove_strip(child_ctx_id);
+        self.host.forget_minimap_choice(child_ctx_id);
 
         let before_depth = self.router.depth_stack.len();
         self.router.retain_depth_stack(|cid| cid != child_ctx_id);
@@ -2318,25 +2267,6 @@ impl PlexiApp {
             if !still_present {
                 self.current_notify_id = None;
             }
-        }
-
-        let page_count = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == parent_ctx_id)
-            .count();
-        let restored_minimap_visible = self
-            .minimap_visible_per_context
-            .get(&parent_ctx_id)
-            .copied()
-            .unwrap_or(page_count > 1);
-        let show_promoted_windows = promoted_child_window_count > 0 && page_count > 1;
-        self.minimap.visible = restored_minimap_visible || show_promoted_windows;
-        if show_promoted_windows {
-            self.minimap_visible_per_context.insert(parent_ctx_id, true);
-            log::info!(
-                "dissolve_portal: parent ctx={parent_ctx_id} now has {page_count} windows; showing minimap"
-            );
         }
     }
 

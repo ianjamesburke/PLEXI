@@ -1,5 +1,94 @@
 use super::*;
 
+fn minimap_two_window_fixture() -> (PlexiUiHarness, u64) {
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    let root = h.workspace_root().to_path_buf();
+    std::fs::create_dir(root.join("design")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("project-notes.md"), "# Project notes\n").unwrap();
+    h.open_file_browser(root);
+    h.run_steps(3);
+    let first_pane = h.with_app(|app| app.active_focused_pane_id().unwrap());
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+    h.run_steps(3);
+    let second_window = h.with_app(|app| {
+        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.active_window, 1);
+        app.windows[1].window_id
+    });
+    h.focus_pane(first_pane).unwrap();
+    h.run_steps(3);
+    (h, second_window)
+}
+
+fn show_minimap_with_shortcut(h: &mut PlexiUiHarness) {
+    h.harness().key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::M,
+    );
+    h.run_steps(3);
+}
+
+#[test]
+fn screenshot_minimap_opt_in() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let (mut h, _) = minimap_two_window_fixture();
+    assert!(h.with_app(|app| !app.minimap_visible()));
+    h.save_screenshot(&evidence_png!("_hidden")).unwrap();
+    show_minimap_with_shortcut(&mut h);
+    assert!(h.with_app(|app| app.minimap_visible()));
+    h.save_screenshot(&evidence_png!("_shown")).unwrap();
+}
+
+#[test]
+fn minimap_opt_in_click_switch_and_palette_toggle() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let (mut h, second_window) = minimap_two_window_fixture();
+
+    let second_cell = egui::Id::new(("minimap_cell", 1usize));
+    assert!(h.with_app(|app| app.ctx.read_response(second_cell).is_none()));
+    show_minimap_with_shortcut(&mut h);
+    let cell = h.with_app(|app| app.ctx.read_response(second_cell).unwrap().rect);
+
+    let pos = cell.center();
+    h.harness()
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.harness()
+            .input_mut()
+            .events
+            .push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        h.step();
+    }
+    assert_eq!(
+        h.with_app(|app| app.windows[app.active_window].window_id),
+        second_window,
+        "clicking the second cell switches to its window"
+    );
+
+    for visible in [false, true] {
+        h.with_app_mut(|app| app.open_command_palette("toggle minimap"));
+        h.run_steps(3);
+        h.harness().get_by_label("Toggle minimap");
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(
+            h.with_app(|app| app.ctx.read_response(second_cell).is_some()),
+            visible,
+            "the palette command toggles the overlay"
+        );
+    }
+}
+
 /// Renders realistic seeded screenshots of crowded Atlas at scales 1.0 and 1.3 for visual verification.
 #[test]
 fn screenshot_crowded_atlas_scales() {
