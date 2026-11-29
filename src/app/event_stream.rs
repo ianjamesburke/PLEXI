@@ -414,7 +414,12 @@ pub(super) fn handle_events_subscribe(
             continue;
         }
         if let Some(pane) = consumer.pane() {
-            if let Err(message) = pending.lifecycle_snapshot(&subscription_id, pane, None) {
+            let predicate = match &consumer {
+                Consumer::Wait { predicate, .. } => Some(predicate.as_str()),
+                _ => None,
+            };
+            if let Err(message) = pending.lifecycle_snapshot(&subscription_id, pane, predicate) {
+                log::info!("pane_wait: pane={pane} refused: {message}");
                 error(&mut socket, message);
                 return;
             }

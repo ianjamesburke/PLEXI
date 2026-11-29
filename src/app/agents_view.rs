@@ -103,6 +103,16 @@ impl AgentsPaneView {
         }
     }
 }
+/// What a row's stored value is: an agent that exited without `agent done`
+/// left output, not a result.
+fn result_heading(value: &serde_json::Value) -> &'static str {
+    if value["unvalidated"] == true {
+        "Unvalidated output (no result)"
+    } else {
+        "Result"
+    }
+}
+
 impl View for AgentsPaneView {
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -478,7 +488,7 @@ impl View for AgentsPaneView {
                                         }
                                         if let Some(result) = &row.result {
                                             ui.separator();
-                                            ui.strong("Result");
+                                            ui.strong(result_heading(result));
                                             ui.monospace(
                                                 serde_json::to_string_pretty(result)
                                                     .unwrap_or_else(|e| {
@@ -525,6 +535,16 @@ fn agent_row(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_exited_agents_output_is_not_headed_result() {
+        use serde_json::json;
+        assert_eq!(super::result_heading(&json!({"verdict":"PASS"})), "Result");
+        assert_eq!(
+            super::result_heading(&json!({"unvalidated":true,"text":"last words"})),
+            "Unvalidated output (no result)"
+        );
+    }
+
     #[test]
     fn agent_rows_keep_their_state_colour() {
         let host = crate::testing::HostHarness::new();

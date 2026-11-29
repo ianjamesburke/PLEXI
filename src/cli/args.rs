@@ -2113,7 +2113,8 @@ pub enum PaneCmd {
         pane_id: Option<PaneTarget>,
     },
     /// Wait for current idle, blocked, or exited state; print its lifecycle record.
-    /// Exit 0 on match, 2 on timeout, 1 on invalid predicate or plumbing failure.
+    /// Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that
+    /// closes or exits before it is idle or blocked.
     Wait {
         /// Target pane id or name. Defaults to the current pane (PLEXI_PANE_ID).
         pane_id: Option<PaneTarget>,
@@ -2586,6 +2587,8 @@ pub enum PaneCmd {
     /// committed yet. An agent that exited without `agent done` has no result:
     /// exits 1 with `error_code: "exited_unreported"` and prints its final
     /// output on stderr as unvalidated.
+    /// With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane
+    /// closed or its process ended without a result.
     #[command(args_conflicts_with_subcommands = true)]
     Result {
         #[command(subcommand)]
@@ -2614,6 +2617,8 @@ pub enum PaneResultCmd {
     /// yet, or exits 1 (`invalid_result`) when the last write was rejected by
     /// schema validation and not yet corrected, or (`exited_unreported`) when
     /// the agent exited without `agent done`.
+    /// With `--wait`, exits 1 (`pane_ended`) when the pane closed or its
+    /// process ended first.
     Read {
         /// Pane id or name (positional form). Defaults to PLEXI_PANE_ID.
         #[arg(conflicts_with = "pane_id_flag")]
@@ -2707,7 +2712,8 @@ pub enum PaneSlotCmd {
     },
     /// Block until a slot's value matches a pattern, then print it.
     ///
-    /// Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error.
+    /// Exits 0 on a match, 2 on timeout (nothing on stdout), 1 on error or when the pane closes or
+    /// its process ends first.
     /// A slot whose current value already matches returns immediately.
     Wait {
         /// Slot name

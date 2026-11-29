@@ -1233,6 +1233,7 @@ impl PlexiApp {
                 Some(*context_id),
             );
         }
+        self.mark_panes_closed(&doomed_pane_ids);
         self.retire_directed_pipes_in_slots(
             &doomed_pane_ids,
             plexi_protocol::PipeCloseReason::PeerClosed,
@@ -1618,6 +1619,7 @@ impl PlexiApp {
         for pane in self.windows[index].panes.values() {
             self.record_closed_agent_pane(removed_ws_id, &self.windows[index].path, pane);
         }
+        self.mark_panes_closed(&pane_ids);
         self.retire_directed_pipes_in_slots(
             &pane_ids,
             plexi_protocol::PipeCloseReason::PeerClosed,
