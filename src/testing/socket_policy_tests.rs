@@ -442,6 +442,26 @@ fn a_team_run_claiming_a_caller_pane_is_refused_by_name() {
     assert!(h.app.team_runs.is_empty(), "nothing started");
 }
 
+/// Stint 1745: `pane new --agent` from outside every pane is admitted and its
+/// reply is parked on the boot, so the CLI has no refusal of its own to add.
+#[test]
+fn an_outside_process_may_open_an_agent_pane() {
+    let mut h = HostHarness::new();
+    h.add_test_pane();
+    let token = crate::rpc::response_file("socket-policy-test", "json");
+    let request = serde_json::json!({"type": "spawn_pane", "type_id": "terminal", "args": [],
+        "agent_cmd": "sleep 30", "boot_timeout_secs": 60.0, "response_file": token});
+    let _client = open_request(&h, &request.to_string(), Some(&outside()));
+    h.run_frames(2);
+    let parked: Vec<_> = h
+        .app
+        .pending_agent_boots
+        .iter()
+        .map(|boot| boot.agent_cmd.as_str())
+        .collect();
+    assert_eq!(parked, ["sleep 30"]);
+}
+
 /// Inventory 8: an outside process types into a pane as itself, like
 /// `pane new` (ruling 192); a pane the person opened is brokered like any
 /// pane; a caller with no identity sends nothing.
@@ -761,6 +781,23 @@ fn permission_inventory_and_needs_you_lists_are_scoped_to_the_caller() {
     assert!(!ids.contains(&numbered.as_str()), "{listed}");
     let inventory = send(&mut h, serde_json::json!({"type": "list_permissions"}), Some(peer));
     assert_eq!(inventory["permissions"], serde_json::json!([]), "{inventory}");
+}
+
+/// Stint 1840: `pane list` and `pane state`, which a refused outside `pane wait`
+/// is pointed to, answer a caller outside every pane. `slot_wait` parks until its
+/// timeout, so its outside admission is the Operator row in SOCKET_OPERATIONS.
+#[test]
+fn the_outside_alternatives_to_pane_wait_answer_an_outside_caller() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    for request in [
+        serde_json::json!({"type": "list_panes"}),
+        serde_json::json!({"type": "get_pane_state", "pane_id": pane}),
+    ] {
+        let reply = send(&mut h, request.clone(), Some(outside()));
+        assert_ne!(reply["error_code"], "permission_denied", "{request}: {reply}");
+        assert_ne!(reply["error_code"], "unidentified_caller", "{request}: {reply}");
+    }
 }
 
 // ── SOCKET_OPERATIONS: one row per socket operation ──────────────────────

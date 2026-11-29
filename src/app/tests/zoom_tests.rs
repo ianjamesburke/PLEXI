@@ -2,13 +2,57 @@
 //! Attention Queue Focus-Lock Rule, Decision Overlay, Context Restore, and Strict Input Ownership
 //! (`SPEC.md` R31–R42).
 
-use crate::app::attention_queue::{QueueCategory, QueueOption, OVERLAY_QUESTION};
+use crate::app::attention_queue::{QueueCategory, QueueOption, QueueSource, OVERLAY_QUESTION};
 use crate::app::input_router::PlexiInput;
 use crate::app::zoom::ZoomLevel;
+use crate::broker::gate::{Admission, AdmitRequest, ApprovalChoice, PermissionMonitor};
+use crate::broker::principal::Principal;
+use crate::broker::{ActorScope, TargetType};
 use plexi_host_model::strip::ColumnWidthPreset;
 use crate::testing::HostHarness;
 use crate::ui::style;
 use egui::{Color32, Event, Key, Modifiers, Pos2, Rect, Vec2};
+
+/// File a real broker request and show it on `pane` with `options`.
+fn enqueue_broker_ask(
+    h: &mut HostHarness,
+    pane: u64,
+    command_text: &str,
+    options: Vec<QueueOption>,
+) -> (std::sync::Arc<PermissionMonitor>, String) {
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let principal = Principal::agent("agent:overlay-fixture").unwrap();
+    let Admission::Required {
+        pending_request_id: id,
+    } = monitor.admit(AdmitRequest {
+        call_id: "overlay-call",
+        tool: "pane.send",
+        input_json: r#"{"pane_id":42,"operation_id":"overlay-call"}"#,
+        principal: &principal,
+        actor_scope: ActorScope::User,
+        trust_origin: "host",
+        workspace_root: &h.workspace_root(),
+        context_id: h.app.router.active().context_id,
+        package_id: "",
+        instance_id: 0,
+        target_type: TargetType::Capability,
+    })
+    else {
+        panic!("expected approval")
+    };
+    h.app
+        .enqueue_ask(id.clone(), pane, command_text, 1_000, options);
+    h.app.attention_queue.synthetic_items[0].source = QueueSource::BrokerPending {
+        request_id: id.clone(),
+    };
+    h.app.sync_attention_queue();
+    (monitor, id)
+}
+
+fn assert_broker_undecided(monitor: &PermissionMonitor, id: &str) {
+    assert!(monitor.host_records().pending_id(id).is_some());
+    assert!(monitor.approval_resolution(id).is_none());
+}
 
 fn send_key(h: &mut HostHarness, modifiers: Modifiers, key: Key) {
     let ev = Event::Key {
@@ -434,13 +478,7 @@ fn decision_overlay_verdict_and_esc_handling_r39() {
             recommended: false,
         },
     ];
-    h.app.enqueue_ask(
-        "ask-overlay-1",
-        pane_a,
-        "curl https://plexiapp.com",
-        1_000,
-        options,
-    );
+    let (monitor, ask) = enqueue_broker_ask(&mut h, pane_a, "curl https://plexiapp.com", options);
 
     // Summon via Cmd+Alt+B.
     h.app.summon_decision_overlay();
@@ -461,30 +499,40 @@ fn decision_overlay_verdict_and_esc_handling_r39() {
     send_key(&mut h, Modifiers::NONE, Key::Escape);
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 1);
-    assert!(h.app.attention_queue.verdicts.is_empty());
+    assert_broker_undecided(&monitor, &ask);
 
     // Re-open via Cmd+Alt+B; Cmd+Esc alias also closes the overlay leaving the ask queued.
     h.app.summon_decision_overlay();
     send_key(&mut h, Modifiers::COMMAND, Key::Escape);
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 1);
-    assert!(h.app.attention_queue.verdicts.is_empty());
+    assert_broker_undecided(&monitor, &ask);
 
     // Re-open via Cmd+Alt+B and press `Enter` to pick the pre-selected recommended option (idx 1).
     h.app.summon_decision_overlay();
+    h.app.arm_decision_overlay_for_test();
     send_key(&mut h, Modifiers::NONE, Key::Enter);
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 0);
-    assert_eq!(h.app.attention_queue.verdicts.len(), 1);
-    assert_eq!(h.app.attention_queue.verdicts[0].ask_id, "ask-overlay-1");
     assert_eq!(
-        h.app.attention_queue.verdicts[0].option_key,
-        "allow_session"
+        monitor.approval_resolution(&ask),
+        Some(ApprovalChoice::Session)
     );
 
     // Attempting to pick again on the same ask ID is a no-op (at most one verdict per ask).
     assert!(!h.app.pick_decision_overlay_option(0));
-    assert_eq!(h.app.attention_queue.verdicts.len(), 1);
+    assert_eq!(
+        monitor
+            .host_records()
+            .audit()
+            .iter()
+            .filter(|fact| {
+                fact.call_id == "overlay-call" && matches!(fact.kind.as_str(), "grant" | "deny")
+            })
+            .count(),
+        1,
+        "exactly one decision reached the broker"
+    );
 }
 
 /// R40: Strict input ownership across zoom levels and overlays, and R41/R42 checks.
@@ -634,15 +682,14 @@ fn esc_closes_decision_overlay_without_verdict() {
     h.app.set_context_columns(ctx_id, vec![vec![pane]]);
     h.app.focus_pane_in_strip(pane);
 
-    h.app
-        .enqueue_ask("ask-ov-esc", pane, "rm -rf /tmp/build", 1_000, Vec::new());
+    let (monitor, ask) = enqueue_broker_ask(&mut h, pane, "rm -rf /tmp/build", Vec::new());
     h.app.summon_decision_overlay();
     assert!(h.app.attention_queue.decision_overlay.is_some());
 
     send_key(&mut h, Modifiers::NONE, Key::Escape);
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 1);
-    assert!(h.app.attention_queue.verdicts.is_empty());
+    assert_broker_undecided(&monitor, &ask);
 }
 
 #[test]
@@ -655,13 +702,7 @@ fn esc_swallowed_when_overlay_open() {
     h.app.set_context_columns(ctx_id, vec![vec![pane]]);
     h.app.focus_pane_in_strip(pane);
 
-    h.app.enqueue_ask(
-        "ask-swallow-esc",
-        pane,
-        "git push --force",
-        1_000,
-        Vec::new(),
-    );
+    let (monitor, ask) = enqueue_broker_ask(&mut h, pane, "git push --force", Vec::new());
     h.app.summon_decision_overlay();
     assert!(h.app.attention_queue.decision_overlay.is_some());
 
@@ -683,7 +724,7 @@ fn esc_swallowed_when_overlay_open() {
     );
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 1);
-    assert!(h.app.attention_queue.verdicts.is_empty());
+    assert_broker_undecided(&monitor, &ask);
 
     // Also verify via full frame (press_key) that the underlying builtin view pane is NOT closed by Esc.
     h.app.summon_decision_overlay();

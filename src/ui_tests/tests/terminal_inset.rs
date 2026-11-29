@@ -43,14 +43,12 @@ fn install_inset_fixture_terminal(h: &mut PlexiUiHarness, pane: u64) {
     }
 }
 
-/// Ask the shell itself for its tty size (rows, cols). The marker is short and on its own
-/// line so a narrow wrapped terminal cannot split it.
+/// Ask the shell itself for its tty size (rows, cols). The answer goes to a file, never the
+/// screen: a resize that lands after the answer is drawn makes the shell redraw its prompt,
+/// and a prompt that wrapped is redrawn over the line above it (stint 1855).
 fn pty_reported_size(h: &mut PlexiUiHarness, pane: u64) -> (usize, usize) {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let marker = format!(
-        "Q{}",
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let answer = dir.path().join("size");
     h.with_app_mut(|app| {
         app.windows[app.active_window]
             .panes
@@ -60,37 +58,34 @@ fn pty_reported_size(h: &mut PlexiUiHarness, pane: u64) -> (usize, usize) {
             .unwrap()
             .backend
             .process_command(egui_term::BackendCommand::Write(
-                format!("printf '{marker}\\n'; stty size\n").into_bytes(),
+                format!("stty size > '{}'\n", answer.display()).into_bytes(),
             ))
     });
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
     loop {
         h.run_steps(3);
-        let lines = h.with_app_mut(|app| {
-            app.windows[app.active_window]
-                .panes
-                .get_mut(&pane)
-                .unwrap()
-                .as_terminal_mut()
-                .unwrap()
-                .backend
-                .capture_lines(200)
-        });
-        if let Some(index) = lines.iter().position(|line| line.trim() == marker) {
-            let actual: Vec<usize> = lines[index + 1..]
-                .iter()
-                .flat_map(|line| line.split_whitespace())
+        let text = std::fs::read_to_string(&answer).unwrap_or_default();
+        if text.ends_with('\n') {
+            let size: Vec<usize> = text
+                .split_whitespace()
                 .filter_map(|word| word.parse().ok())
-                .take(2)
                 .collect();
-            if actual.len() == 2 {
-                return (actual[0], actual[1]);
-            }
+            assert_eq!(size.len(), 2, "stty size answered {text:?}");
+            return (size[0], size[1]);
         }
-        assert!(
-            Instant::now() < deadline,
-            "PTY size fixture timed out: {lines:?}"
-        );
+        if Instant::now() >= deadline {
+            let lines = h.with_app_mut(|app| {
+                app.windows[app.active_window]
+                    .panes
+                    .get_mut(&pane)
+                    .unwrap()
+                    .as_terminal_mut()
+                    .unwrap()
+                    .backend
+                    .capture_lines(200)
+            });
+            panic!("PTY size fixture timed out: {lines:?}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }

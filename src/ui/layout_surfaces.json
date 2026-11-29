@@ -394,12 +394,20 @@
         "file": "src/ui_tests/tests/palette.rs",
         "test": "palette_commands_stop"
       },
-      "states": "Commands stop on an empty query (group headers, first row selected) and on a typed query; Files stop with a text preview, an image preview, the empty state and a narrow window; Dusk",
+      "states": "Commands stop on an empty query (group headers, first row selected) and on a typed query; Files stop with a text preview, an image preview, the empty state, a narrow window, a cold index and a capped index; Dusk",
       "minimum": "Field over a scroll body of ListRows; rows elide through ListRow; the list keeps a minimum scroll height; the preview half drops below MODAL_WIDTH_MD",
       "additional_fixtures": [
         {
           "file": "src/ui_tests/tests/palette.rs",
           "test": "palette_files_stop_with_preview"
+        },
+        {
+          "file": "src/ui_tests/tests/palette_files.rs",
+          "test": "palette_files_cold_build_shows_indexing"
+        },
+        {
+          "file": "src/ui_tests/tests/palette_files.rs",
+          "test": "palette_files_capped_walk_shows_truncation_notice"
         }
       ]
     },

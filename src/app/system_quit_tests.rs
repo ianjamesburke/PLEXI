@@ -8,6 +8,7 @@ use crate::platform::system_quit::{take_cancels, SystemQuitReason};
 use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn unsaved_editor() -> (
     tempfile::TempDir,
@@ -171,6 +172,118 @@ fn host_stop_refuses_an_edit_made_during_workspace_save_retry() {
         std::fs::read_to_string(document).unwrap(),
         "original bytes\n"
     );
+}
+
+/// Ask for a restart the way `host restart` in a pane does and take it through
+/// the coordinator handoff. Returns the coordinator's end of the connection.
+#[cfg(unix)]
+fn accept_restart(h: &mut HostHarness) -> std::os::unix::net::UnixStream {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let timeout = crate::testing::load_aware_timeout(Duration::from_secs(2));
+    let token = crate::rpc::response_file_in(h.profile_dir(), "restart-handoff", "json");
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(timeout)).unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(token.clone(), server));
+    h.inject_ipc(plexi_protocol::HostRequest::ShutdownForRestart {
+        response_file: token,
+    });
+    h.hidden_frame();
+    let mut client = BufReader::new(client);
+    let mut accepted = String::new();
+    client.read_line(&mut accepted).unwrap();
+    let accepted: serde_json::Value = serde_json::from_str(&accepted).unwrap();
+    assert_eq!(accepted["ok"], true);
+    let mut client = client.into_inner();
+    client.write_all(&crate::rpc::RESTART_READY).unwrap();
+    let deadline = Instant::now() + timeout;
+    while h.app.quit_coordinator.restart_handoff_pending() {
+        assert!(
+            Instant::now() < deadline,
+            "restart handoff was not serviced"
+        );
+        h.hidden_frame();
+        std::thread::yield_now();
+    }
+    client
+}
+
+/// A process standing in for the old host; closing its stdin ends it.
+#[cfg(unix)]
+fn stand_in_host() -> std::process::Child {
+    std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn coordinator_relaunches(
+    pid: u32,
+    stop: &std::os::unix::net::UnixStream,
+    limit: Duration,
+) -> bool {
+    let mut relaunched = false;
+    crate::cli::host::restart_after_stop(
+        Path::new("/nonexistent/notify.sock"),
+        Some(pid),
+        Some(stop.try_clone().unwrap()),
+        limit,
+        || {
+            relaunched = true;
+            0
+        },
+    );
+    relaunched
+}
+
+/// Stint 1789: the edit that cancels an accepted restart also ends its
+/// detached coordinator, so a later quit is only a quit.
+#[cfg(unix)]
+#[test]
+fn a_restart_cancelled_by_an_edit_does_not_relaunch_after_a_later_quit() {
+    let mut h = HostHarness::new();
+    let document = h.profile_dir().join("document.txt");
+    let pane = open_editor(&mut h, &document);
+    let workspace = crate::workspace::workspace_path_in(h.profile_dir());
+    std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
+    std::fs::write(&workspace, b"invalid workspace").unwrap();
+    let stop = accept_restart(&mut h);
+    assert!(h.app.quit_coordinator.retry_pending());
+
+    h.text_editor_mut(pane)
+        .test_set_unsaved("edit during retry");
+    std::fs::remove_file(workspace).unwrap();
+    h.app.quit_coordinator.make_retry_due();
+    h.hidden_frame();
+    assert!(!h.app.quit_coordinator.is_active());
+
+    h.text_editor_mut(pane).test_discard_unsaved();
+    h.app.request_quit(ExitReason::WindowClosed);
+    h.hidden_frame();
+    assert!(h.app.quit_coordinator.hide_requested());
+    let mut host = stand_in_host();
+    drop(host.stdin.take());
+    host.wait().unwrap();
+    assert!(
+        !coordinator_relaunches(host.id(), &stop, Duration::ZERO),
+        "a quit after the cancelled restart relaunched the host"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restart_nobody_cancels_relaunches_once_the_old_host_exits() {
+    let mut h = HostHarness::new();
+    let stop = accept_restart(&mut h);
+    assert!(h.app.quit_coordinator.hide_requested());
+    let mut host = stand_in_host();
+    // A separate connection: this probe must not read what the host sent.
+    let (idle, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!coordinator_relaunches(host.id(), &idle, Duration::ZERO));
+    // The next pass exits the process, which drops nothing in the host.
+    drop(host.stdin.take());
+    host.wait().unwrap();
+    assert!(coordinator_relaunches(host.id(), &stop, Duration::ZERO));
 }
 
 fn tap_cmd_q(h: &mut HostHarness) {

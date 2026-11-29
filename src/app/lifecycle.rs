@@ -7418,6 +7418,64 @@ mod subscription_tests {
             Err(mpsc::TryRecvError::Empty)
         ));
     }
+
+    /// The timeline is process-global and shared by parallel tests, so the
+    /// other context is one no test declares a stream in.
+    const UNUSED_CONTEXT: u64 = u64::MAX - 1840;
+
+    fn pane_watch(
+        app: &mut PlexiApp,
+        authority: &std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>,
+        watcher: u64,
+        target: u64,
+        context: Option<u64>,
+    ) -> mpsc::Receiver<HostSubscribeReply> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        app.admit_subscribe_request(HostSubscribeRequest {
+            publisher_plugin_id: PUBLISHER.into(),
+            event_names: vec![STREAM.into()],
+            payload_mode: PayloadMode::Full,
+            trigger_mode: TriggerMode::Conversation,
+            resource_id: Some(target.to_string()),
+            from_pane_id: Some(watcher),
+            subscriber_override: Some(format!("watch-{target}")),
+            principal: Principal::Pane(authority.principal()),
+            workspace_root_override: Some(authority.scope().workspace_root),
+            subscriber_authority: SubscriberAuthority::Pane(AdmittedScope::of(authority)),
+            context_id_override: context,
+            socket_caller: None,
+            cancelled: None,
+            reply,
+        });
+        rx
+    }
+
+    /// Stint 1840: an in-pane wait on a pane of its own context reaches the
+    /// broker (consent pending, no grant assumed); a pane with no grant on a
+    /// pane of another context is refused outright.
+    #[test]
+    fn an_in_pane_wait_reaches_the_broker_and_another_contexts_pane_is_refused() {
+        let mut h = HostHarness::new();
+        let watcher = h.add_focused_terminal();
+        let sibling = h.add_focused_terminal();
+        h.app.observe_pane_spawns();
+        let authority = h.app.pane_authority(watcher).unwrap();
+        let context = h.app.windows[0].context_id;
+
+        let own = pane_watch(&mut h.app, &authority, watcher, sibling, Some(context));
+        assert!(
+            matches!(own.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "an own-context wait is neither refused nor answered before consent"
+        );
+        assert_eq!(h.app.pending_event_consents.len(), 1);
+
+        let foreign = pane_watch(&mut h.app, &authority, watcher, sibling, Some(UNUSED_CONTEXT));
+        assert!(
+            matches!(foreign.try_recv(), Ok(HostSubscribeReply::Err { .. })),
+            "a pane with no grant on another context's pane is refused"
+        );
+        assert_eq!(h.app.pending_event_consents.len(), 1, "no consent was raised for it");
+    }
 }
 
 #[cfg(test)]

@@ -126,6 +126,8 @@ pub struct Stop {
     pub placeholder: &'static str,
     /// Shown when an answer has no rows.
     pub empty_text: &'static str,
+    /// Shown while an answer is [`Coverage::Partial`].
+    pub progress_text: &'static str,
     /// The stop shows the selected row's preview beside the results.
     pub preview: bool,
 }
@@ -149,6 +151,7 @@ pub const PALETTE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Grouped,
         placeholder: "Jump to context or launch plugin...",
         empty_text: "No matching contexts or plugins",
+        progress_text: "Loading\u{2026}",
         preview: false,
     },
     Stop {
@@ -159,6 +162,7 @@ pub const PALETTE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Usage,
         placeholder: "Find a file in this context...",
         empty_text: "No matching files",
+        progress_text: "Indexing files\u{2026}",
         preview: true,
     },
     Stop {
@@ -169,6 +173,7 @@ pub const PALETTE_STOPS: &[Stop] = &[
         ranking: RankingPreset::Attention,
         placeholder: "Search agents...",
         empty_text: "No matching agents",
+        progress_text: "Loading agents\u{2026}",
         preview: true,
     },
 ];
@@ -342,6 +347,27 @@ impl<C> std::fmt::Debug for ActivationInput<C> {
     }
 }
 
+/// How much of what a source could list its answer covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// The source is still working: another answer follows.
+    Partial,
+    Complete,
+    /// The source finished, but stopped at a limit and left items out.
+    Capped,
+}
+
+impl Coverage {
+    /// A source without limits: `Complete` once `done`.
+    pub fn when(done: bool) -> Self {
+        if done {
+            Self::Complete
+        } else {
+            Self::Partial
+        }
+    }
+}
+
 /// Commands are applied one at a time, in input order; each binds to the
 /// state the commands before it left.
 #[derive(Debug, Clone, PartialEq)]
@@ -374,7 +400,7 @@ pub enum PickerCommand<C> {
     Rows {
         generation: u64,
         rows: Vec<PickerRow>,
-        done: bool,
+        coverage: Coverage,
     },
     /// A source's answer to `PickerEffect::LoadPreview`.
     Preview {
@@ -455,6 +481,9 @@ pub struct PickerState<C> {
     /// The current generation has an answer (`rows` belong to it).
     answered: bool,
     loading: bool,
+    /// Coverage of the presented rows; like them, the previous answer's
+    /// while a new query loads. `None` until the stop's first answer.
+    coverage: Option<Coverage>,
     pending: Option<(PendingEnter, ActivationInput<C>)>,
     /// Bumped when the keyboard moves the selection, so the results painter
     /// scrolls the selected row into view exactly once.
@@ -484,6 +513,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             next_revision: 1,
             answered: false,
             loading: false,
+            coverage: None,
             pending: None,
             reveal: 0,
             preview: None,
@@ -562,9 +592,14 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.loading
     }
 
-    /// The presented rows are the current query's, and more may follow.
+    /// The source of the presented rows was still working when it answered.
     pub fn is_partial(&self) -> bool {
-        self.answered && self.loading
+        self.coverage == Some(Coverage::Partial)
+    }
+
+    /// The source of the presented rows left items out at a limit.
+    pub fn is_capped(&self) -> bool {
+        self.coverage == Some(Coverage::Capped)
     }
 
     pub fn reveal_epoch(&self) -> u64 {
@@ -656,6 +691,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 self.query = query;
                 self.actions = None;
                 self.rows.clear();
+                self.coverage = None;
                 self.reveal += 1;
                 log::info!("picker: opened on stop '{stop}'");
                 vec![self.requery()]
@@ -758,8 +794,8 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             PickerCommand::Rows {
                 generation,
                 rows,
-                done,
-            } => self.answer(generation, rows, done),
+                coverage,
+            } => self.answer(generation, rows, coverage),
             PickerCommand::Preview { row, body } => {
                 match &mut self.preview {
                     Some((key, status @ PreviewStatus::Loading)) if *key == row => {
@@ -781,6 +817,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.actions = None;
         self.pending_actions = None;
         self.rows.clear();
+        self.coverage = None;
         self.selection = Selection::Initial(Vec::new());
         self.loading = false;
         self.answered = false;
@@ -802,6 +839,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         }
         self.active = index;
         self.rows.clear();
+        self.coverage = None;
         self.reveal += 1;
         log::info!("picker: stop '{}'", self.active_stop().id);
         vec![self.requery()]
@@ -854,7 +892,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         &mut self,
         generation: u64,
         rows: Vec<PickerRow>,
-        done: bool,
+        coverage: Coverage,
     ) -> Vec<PickerEffect<C>> {
         if !self.open || generation != self.generation {
             log::debug!(
@@ -881,6 +919,14 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         }
         self.rows = ranked;
         self.answered = true;
+        if coverage != Coverage::Complete && self.coverage != Some(coverage) {
+            log::info!(
+                "picker: '{}' rows are {coverage:?}",
+                self.active_stop().source
+            );
+        }
+        self.coverage = Some(coverage);
+        let done = coverage != Coverage::Partial;
         self.loading = !done;
         self.reconcile_selection();
         if self.selected().is_none() {

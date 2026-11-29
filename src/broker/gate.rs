@@ -796,6 +796,14 @@ pub struct PermissionMonitor {
     /// not yet settled), so a test can observe what that window exposes.
     #[cfg(test)]
     allow_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Stands in for the host dying between a decision's audit row and its
+    /// grant save: the decision stops there and nothing after it runs.
+    #[cfg(test)]
+    die_mid_decision: AtomicBool,
+    /// Runs once after an audited allow could not be stored, before the row
+    /// that voids it, so a test can contend for the locks at that point.
+    #[cfg(test)]
+    unsaved_grant_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The host token this monitor was opened with. `None` for an ephemeral
     /// monitor, which never touches disk (stint 1291).
     custody: Option<super::custody::HostProcess>,
@@ -1343,6 +1351,10 @@ impl PermissionMonitor {
             now_override: AtomicI64::new(0),
             #[cfg(test)]
             allow_swap_hook: Mutex::new(None),
+            #[cfg(test)]
+            die_mid_decision: AtomicBool::new(false),
+            #[cfg(test)]
+            unsaved_grant_hook: Mutex::new(None),
             custody,
         }
     }
@@ -1398,6 +1410,11 @@ impl PermissionMonitor {
     #[cfg(test)]
     pub fn fail_audit(&self, fail: bool) {
         self.fail_audit.store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn die_mid_decision(&self, die: bool) {
+        self.die_mid_decision.store(die, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -2216,11 +2233,12 @@ impl PermissionMonitor {
             || (binding.target_type == TargetType::CliOperation
                 && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always));
         let evidence = evidence.ok_or("an allow needs the person's decision")?;
-        self.store()
-            .save_decisions(vec![record], evidence)
-            .inspect_err(|error| {
-                log::error!("permission_monitor: {error}");
-            })?;
+        // A grant the store would refuse writes no audit row.
+        self.store().check_record(&record).inspect_err(|error| {
+            log::error!("permission_monitor: {error}");
+        })?;
+        let durable = record.is_durable();
+        let actor = binding.owner();
         let trace_extra = serde_json::json!({
             "context_id": binding.context_id,
             "pending_request_id": pending_id,
@@ -2232,11 +2250,15 @@ impl PermissionMonitor {
                 ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
             },
         });
-        if let Err(error) = self.audit_with(
+        // The audit row is written before the grant exists (stint 1850). A
+        // host that dies between the two leaves a row and no grant, and the
+        // ask is put again. Saved first, the grant came back at the next
+        // start with no row.
+        self.audit_with(
             &AuditFact {
                 kind: "grant".to_string(),
-                actor: binding.owner(),
-                call_id: binding.call_id,
+                actor: actor.clone(),
+                call_id: binding.call_id.clone(),
                 grant_id: grant_id.clone(),
                 resource_id: binding.resource_id.unwrap_or_default(),
                 args_fingerprint: binding.args_fingerprint,
@@ -2253,8 +2275,59 @@ impl PermissionMonitor {
                 revision_after: String::new(),
             },
             trace_extra,
-        ) {
-            self.store().rollback_decided(&grant_id);
+        )
+        .map_err(|error| {
+            if durable {
+                grant_not_saved(&error)
+            } else {
+                error
+            }
+        })?;
+        #[cfg(test)]
+        if self.die_mid_decision.load(Ordering::SeqCst) {
+            return Err("injected: the host died between the decision's writes".to_string());
+        }
+        // Its own statement, so the store guard is gone before the arm below
+        // audits: auditing takes `admission`, and an admission takes
+        // `admission` and then the store.
+        let saved = self.store().save_decisions(vec![record], evidence);
+        if let Err(error) = saved {
+            log::error!("permission_monitor: {grant_id} was audited and then not stored: {error}");
+            #[cfg(test)]
+            {
+                let hook = self
+                    .unsaved_grant_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // The row above names a grant that does not stand. This one
+            // carries the same call id, so a trace filtered by call keeps both.
+            if let Err(unvoided) = self.audit_with(
+                &AuditFact {
+                    kind: "revoke".to_string(),
+                    actor,
+                    call_id: binding.call_id,
+                    grant_id: grant_id.clone(),
+                    resource_id: String::new(),
+                    args_fingerprint: String::new(),
+                    operation_id: String::new(),
+                    decision: "not_saved".to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                },
+                serde_json::json!({
+                    "context_id": binding.context_id,
+                    "pending_request_id": pending_id,
+                }),
+            ) {
+                log::warn!(
+                    "permission_monitor: the not_saved correction for {grant_id}, which is not stored, could not be confirmed: {unvoided}"
+                );
+            }
             return Err(error);
         }
         self.pending
@@ -6052,7 +6125,6 @@ impl PermissionMonitor {
             );
             return Err("audit write failed".to_string());
         }
-        self.remember_audit(fact.clone());
         if let Some(path) = &self.audit_path {
             // Stamp the persisted event once. AuditFact is also serialized by
             // the live audit API, where serialization time is not event time.
@@ -6082,6 +6154,8 @@ impl PermissionMonitor {
                 }
             }
         }
+        // After the append: the window never shows a row the sealed log lacks.
+        self.remember_audit(fact.clone());
         self.trace_audit(fact, &extra);
         trace_gate(format!(
             "permission_monitor: audit {} actor={} call_id={} grant_id={} resource={} op={}",
@@ -10640,6 +10714,268 @@ mod tests {
                 .any(|row| row.pending_request_id == pending_request_id),
             "the ask stays open so the person can retry"
         );
+    }
+
+    fn ask_to_read_files(
+        monitor: &PermissionMonitor,
+        workspace: &Path,
+        call_id: &str,
+    ) -> Admission {
+        monitor.admit(AdmitRequest {
+            call_id,
+            tool: "host.files.read",
+            input_json: "{}",
+            principal: &crate::broker::principal::Principal::agent("agent:test")
+                .expect("named agent"),
+            actor_scope: ActorScope::User,
+            trust_origin: "host",
+            workspace_root: workspace,
+            context_id: 1,
+            package_id: "",
+            instance_id: 0,
+            target_type: TargetType::HostTool,
+        })
+    }
+
+    fn grant_ids(monitor: &PermissionMonitor) -> std::collections::BTreeSet<String> {
+        monitor
+            .store()
+            .records()
+            .iter()
+            .map(|record| record.grant_id.clone())
+            .collect()
+    }
+
+    /// Stint 1850: the host dies between the two durable writes of an Allow
+    /// always. Every grant the restarted host holds is in the sealed audit
+    /// log, and the decision that never finished is asked again.
+    #[test]
+    fn a_host_death_mid_always_decision_leaves_no_unaudited_grant() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let known = grant_ids(&monitor);
+        let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-dies"));
+        monitor.die_mid_decision(true);
+        monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect_err("the host died mid-decision");
+        drop(monitor);
+
+        let restarted = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let audit_path = dir.path().join("permission-audit.jsonl");
+        crate::broker::seal::verify_audit(TEST_HOST, &audit_path)
+            .expect("the audit log still verifies after the death");
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        let unaudited: Vec<String> = grant_ids(&restarted)
+            .into_iter()
+            .filter(|id| !known.contains(id) && !audit.contains(id.as_str()))
+            .collect();
+        assert!(
+            unaudited.is_empty(),
+            "the restarted host holds grants the audit log never recorded: {unaudited:?}"
+        );
+        assert!(
+            matches!(
+                ask_to_read_files(&restarted, ws.path(), "c-after"),
+                Admission::Required { .. }
+            ),
+            "the decision that never finished is asked again"
+        );
+    }
+
+    /// Every fact in the sealed audit log, oldest first.
+    fn sealed_audit_facts(dir: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("permission-audit.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                serde_json::from_str(envelope["fact"].as_str().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    /// A directory in the file's place fails the sealed write's rename. The
+    /// audit log is another file and still appends.
+    fn make_grants_unwritable(dir: &Path) {
+        let grants = dir.join("grants.toml");
+        std::fs::remove_file(&grants).unwrap();
+        std::fs::create_dir(&grants).unwrap();
+    }
+
+    /// Stint 1850: for every allow, the audit row is on disk before the grant
+    /// exists anywhere. Stopped between the two, the row is there and the
+    /// store holds nothing new, so no use can rest on an unaudited grant.
+    #[test]
+    fn an_allow_is_in_the_audit_log_before_the_grant_exists() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        for (choice, label) in [
+            (ApprovalChoice::Once, "allow_once"),
+            (ApprovalChoice::Session, "allow_session"),
+            (ApprovalChoice::Always, "allow_until"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir().unwrap();
+            seal_profile_grant(dir.path(), ws.path());
+            let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+            let known = grant_ids(&monitor);
+            let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-order"));
+            monitor.die_mid_decision(true);
+            monitor
+                .approve_pending(&pending, choice)
+                .expect_err("stopped between the writes");
+            assert!(
+                sealed_audit_facts(dir.path())
+                    .iter()
+                    .any(|fact| fact["kind"] == "grant" && fact["decision"] == label),
+                "{label}: the row is written first"
+            );
+            assert_eq!(
+                grant_ids(&monitor),
+                known,
+                "{label}: no grant exists before its row"
+            );
+        }
+    }
+
+    /// Stint 1850, the failure on the other side: the row is written and then
+    /// the grant cannot be stored. The log says so, nothing is honoured, and
+    /// the ask stays open.
+    #[test]
+    fn an_audited_always_that_cannot_be_stored_is_voided_and_not_honoured() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let known = grant_ids(&monitor);
+        let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-unstored"));
+        make_grants_unwritable(dir.path());
+
+        let error = monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect_err("the grant file cannot be replaced");
+        assert!(error.contains("grant was not saved"), "{error}");
+        assert!(error.contains("not denied"), "{error}");
+
+        let facts = sealed_audit_facts(dir.path());
+        let granted = facts
+            .iter()
+            .position(|fact| fact["kind"] == "grant" && fact["decision"] == "allow_until")
+            .expect("the allow was audited before the save was tried");
+        let allow = &facts[granted];
+        let void = facts[granted + 1..]
+            .iter()
+            .find(|fact| {
+                fact["kind"] == "revoke"
+                    && fact["grant_id"] == allow["grant_id"]
+                    && fact["decision"] == "not_saved"
+            })
+            .unwrap_or_else(|| panic!("no later row voids the unstored grant: {facts:?}"));
+        assert_eq!(allow["call_id"], "c-unstored");
+        assert_eq!(
+            void["call_id"], allow["call_id"],
+            "a trace filtered by call keeps the allow and its correction together"
+        );
+        crate::broker::seal::verify_audit(TEST_HOST, &dir.path().join("permission-audit.jsonl"))
+            .expect("the audit log verifies");
+        assert_eq!(grant_ids(&monitor), known, "nothing is honoured in memory");
+        assert!(
+            monitor
+                .list_pending()
+                .iter()
+                .any(|row| row.pending_request_id == pending),
+            "the ask stays open so the person can retry"
+        );
+    }
+
+    /// Stint 1850 (Codex on #3433): the row that voids an unstored grant
+    /// takes `admission`, and an admission takes `admission` and then the
+    /// store. A decision still holding the store there waits on the admission
+    /// for good, and the admission on it. The contender stands in for that
+    /// admission and gives up after a bound.
+    #[test]
+    fn voiding_an_unstored_grant_never_holds_the_store_against_an_admission() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-contended"));
+        make_grants_unwritable(dir.path());
+
+        let (save_failed, on_save_failed) = std::sync::mpsc::channel::<()>();
+        let (admission_held, on_admission_held) = std::sync::mpsc::channel::<()>();
+        *monitor.unsaved_grant_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = save_failed.send(());
+            let _ = on_admission_held.recv();
+        }));
+        let bound = crate::testing::load_aware_timeout(Duration::from_secs(2));
+        let worker = monitor.clone_for_test();
+        let contender = thread::spawn(move || {
+            on_save_failed
+                .recv_timeout(bound)
+                .expect("the save failed and the decision reached its void row");
+            let admission = worker.hold_admission();
+            admission_held.send(()).unwrap();
+            let deadline = std::time::Instant::now() + bound;
+            let mut store_free = false;
+            while !store_free && std::time::Instant::now() < deadline {
+                store_free = !matches!(
+                    worker.store.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                if !store_free {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(admission);
+            store_free
+        });
+        // The decision runs here: the test keychain belongs to this thread.
+        let error = monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect_err("the grant file cannot be replaced");
+        assert!(error.contains("grant was not saved"), "{error}");
+        assert!(
+            contender.join().unwrap(),
+            "the decision held the store while it waited for admission"
+        );
+        assert!(
+            sealed_audit_facts(dir.path())
+                .iter()
+                .any(|fact| fact["kind"] == "revoke" && fact["decision"] == "not_saved"),
+            "the void row is written once the admission lets go"
+        );
+    }
+
+    /// An allow whose audit row cannot be written is not shown as granted by
+    /// the in-memory audit window either.
+    #[test]
+    fn an_allow_the_audit_log_cannot_take_is_not_remembered_as_granted() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let known = grant_ids(&monitor);
+        let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-unwritten"));
+        let _denied = crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
+        monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect_err("an unreadable key cannot seal the audit row");
+        assert!(
+            monitor
+                .audit_records()
+                .iter()
+                .all(|fact| fact.kind != "grant"),
+            "the window shows a grant row the sealed log does not hold"
+        );
+        assert_eq!(grant_ids(&monitor), known);
     }
 
     /// A keychain that blocks in SetAccess, or in every call, must not keep
