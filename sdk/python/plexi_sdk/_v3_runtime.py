@@ -305,6 +305,9 @@ class PluginRuntime:
             self._handle_capability_decision(ev)
         elif t == "ui_action":
             self._handle_ui_action(ev)
+        elif t == "action" and not ev.get("args"):
+            # Manifest commands name an existing UI handler and take no arguments.
+            self._handle_ui_action({"handler_id": ev.get("action")})
         elif t == "focus_changed":
             self._handle_focus_changed(ev)
         elif t == "focus_gained":

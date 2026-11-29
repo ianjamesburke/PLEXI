@@ -1479,4 +1479,3 @@ mod recommend_tests {
         assert!(ask_recommend_error(&good).is_none());
     }
 }
-

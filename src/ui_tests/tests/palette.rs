@@ -719,6 +719,7 @@ fn screenshot_command_palette_user_commands() {
             row.secondary
         );
     });
+    assert!(painted_texts(&mut h).iter().any(|(_, text)| text == "run"));
     h.save_screenshot(&evidence_png!()).expect("render failed");
     println!("Screenshot saved to {}", evidence_png!());
 }
@@ -1862,7 +1863,27 @@ handler = "check_document"
 "#,
     )
     .unwrap();
-    std::fs::write(plugin.join("main.py"), "print('spell fixture')\n").unwrap();
+    std::fs::write(
+        plugin.join("main.py"),
+        r#"from plexi_sdk import events, state
+from plexi_sdk.ui import Text
+
+
+def init(size, args):
+    return []
+
+
+def update(event):
+    if isinstance(event, events.UiAction) and event.handler_id == "check_document":
+        return [state.set("checked", True)]
+    return []
+
+
+def view():
+    return Text("Document checked" if state.get("checked", False) else "Document ready")
+"#,
+    )
+    .unwrap();
     crate::host::plugin_admission::trust_workspace_plugins_for_test(root);
 }
 
@@ -1978,4 +1999,52 @@ fn palette_lists_plugin_commands_only_while_their_view_is_open() {
         spell_actions(&first_events).is_empty(),
         "the unfocused view {first} receives nothing"
     );
+}
+
+#[test]
+fn palette_runs_command_in_real_python_view() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+
+    let pane = h.with_app_mut(|app| {
+        app.launch_view_by_id_with_layout(SPELL_PLUGIN, Some("split_v".into()), &[], None)
+            .expect("open registered Python plugin view");
+        app.windows[app.active_window]
+            .panes
+            .values()
+            .filter_map(Pane::as_view)
+            .find(|view| {
+                view.manifest_id == SPELL_PLUGIN && matches!(view.runtime, ViewRuntime::Python(_))
+            })
+            .expect("real Python plugin pane")
+            .id
+    });
+    h.wait_for_view_frame(pane, Duration::from_secs(30))
+        .expect("Python plugin rendered its first frame");
+    h.run_steps(2);
+    assert!(h.pane_has_label(pane, "Document ready"));
+
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(2);
+    type_palette_text(&mut h, "palette-spell.check");
+    h.run_steps(2);
+    assert_eq!(palette_picker(&h).2.as_deref(), Some(SPELL_ROW));
+    assert!(painted_texts(&mut h).iter().any(|(_, text)| text == "run"));
+    h.harness().key_press(egui::Key::Enter);
+
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    loop {
+        h.step();
+        if h.pane_has_label(pane, "Document checked") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Python view rendered, but its command handler did not update it after palette Enter"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

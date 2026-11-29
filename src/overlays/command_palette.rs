@@ -106,6 +106,7 @@ impl CommandRowId {
                 }
             }
             CommandRowId::Command(PaletteCommand::RunUserCommand(..))
+            | CommandRowId::Command(PaletteCommand::RunPluginCommand(..))
             | CommandRowId::UpdateReady(_) => RowAction {
                 id: "run",
                 label: "run",
