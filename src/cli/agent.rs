@@ -2594,7 +2594,6 @@ fn agent_wait_exit_code(content: &str) -> i32 {
     i32::from(!done)
 }
 
-
 /// `plexi agent done --result <json> [--summary "<text>"] [--pane-id <id>]`
 pub fn agent_done_cli(result: &str, summary: Option<&str>, pane_id_flag: Option<u64>) -> i32 {
     let Some(pane_id) = pane_id_flag.or_else(|| {

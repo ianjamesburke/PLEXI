@@ -645,8 +645,6 @@ mod open_cli_tests {
             let payload: Value = serde_json::from_str(&line).expect("open payload json");
             crate::cli::test_env::hold_reply_stream(&payload, stream);
             if let Some(response_file) = payload.get("response_file").and_then(|v| v.as_str()) {
-                // The CLI returns as soon as the path exists. A plain write can
-                // be observed empty; the host's atomic rename is the contract.
                 assert!(
                     crate::rpc::write_response(response_file, br#"{"pane_id":123}"#),
                     "write open response"

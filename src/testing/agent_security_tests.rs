@@ -627,6 +627,52 @@ fn permissions_request_with_removed_fields_gets_a_clear_error() {
     );
 }
 
+/// A verb answered with the writer's own bytes reads a refusal only from the
+/// error frame: parse, removed field and duplicate label refusals.
+#[cfg(unix)]
+#[test]
+fn raw_bytes_verbs_get_framed_refusals() {
+    use crate::rpc::{poll_slot_reply, SlotReply};
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let requests = [
+        serde_json::json!({"type":"slot_read","pane_id":pane,"slot_name":"s"}),
+        serde_json::json!({"type":"slot_wait","pane_id":pane,"slot_name":"s","pattern":"x","timeout_secs":1.0}),
+        serde_json::json!({"type":"pane_message_recv","pane_id":pane,"wait":false,"timeout_secs":1.0}),
+        serde_json::json!({"type":"pane_result_read","pane_id":pane,"wait":false,"timeout_secs":1.0}),
+    ];
+    for request in requests {
+        for (extra, code) in [
+            ("an_unknown_field", "invalid_request"),
+            ("source_pane_id", "removed_field"),
+            ("", "duplicate_reply_registration"),
+        ] {
+            let token = crate::rpc::response_file("framed-refusal", "json");
+            let mut request = request.clone();
+            request["response_file"] = serde_json::json!(token);
+            if !extra.is_empty() {
+                request[extra] = serde_json::json!(1);
+            }
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            crate::rpc::register_client_stream(token.clone(), client);
+            // Holds the label the third case asks for a second time.
+            let (held, _held_client) = std::os::unix::net::UnixStream::pair().unwrap();
+            if extra.is_empty() {
+                assert!(crate::rpc::ReplyRegistry::register(token.clone(), held));
+            }
+            crate::app::handle_socket_line(&request.to_string(), &h.ipc_tx, Some(&[999_999]), &mut server);
+            drop(server);
+            h.run_frames(1);
+            let reply = poll_slot_reply(&token, Some(std::time::Duration::from_secs(2)));
+            let Ok(SlotReply::Err(body)) = reply else {
+                panic!("{code} for {request} was not framed");
+            };
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error_code"], code, "{body}");
+        }
+    }
+}
+
 /// Stint 1272: a raw `set_permission` socket line, from a pane process or from
 /// a process with no pane, writes no grant anywhere and is told what replaced it.
 #[test]

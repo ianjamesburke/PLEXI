@@ -131,7 +131,7 @@ pub fn pane_slot_read_cli(name: &str, pane_id: Option<u64>) -> i32 {
         Ok(response_file) => response_file,
         Err(code) => return code,
     };
-    let reply = HostReply::decode_slot(crate::rpc::poll_slot_reply(
+    let reply = HostReply::decode_slot(super::reply::poll_slot(
         &response_file,
         Some(crate::rpc::DEFAULT_TIMEOUT),
     ));
@@ -200,7 +200,7 @@ pub fn pane_slot_wait_cli(name: &str, pane_id: Option<u64>, until: &str, timeout
     };
     let deadline = std::time::Duration::from_secs_f64(timeout) + SLOT_WAIT_REPLY_MARGIN;
     let content = match slot_wait_payload(
-        crate::rpc::poll_slot_reply(&response_file, Some(deadline)),
+        super::reply::poll_slot(&response_file, Some(deadline)),
         "pane slot wait",
     ) {
         Ok(content) => content,
@@ -315,7 +315,7 @@ pub fn pane_message_recv_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> 
         crate::rpc::DEFAULT_TIMEOUT
     };
     match slot_wait_payload(
-        crate::rpc::poll_slot_reply(&response_file, Some(deadline)),
+        super::reply::poll_slot(&response_file, Some(deadline)),
         "pane message recv",
     ) {
         Ok(content) => print_json_output(&String::from_utf8_lossy(&content)),
@@ -422,7 +422,7 @@ pub fn pane_result_read_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> i
         crate::rpc::DEFAULT_TIMEOUT
     };
     let outcome =
-        pane_result_read_outcome(crate::rpc::poll_slot_reply(&response_file, Some(deadline)));
+        pane_result_read_outcome(super::reply::poll_slot(&response_file, Some(deadline)));
     match &outcome {
         PaneResultReadOutcome::Validated(content) => {
             return print_json_output(&String::from_utf8_lossy(content));
