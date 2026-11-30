@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare the public roadmap with the stints that deliver it (stint 1437).
 
-Reads website/src/lib/roadmap.json and the stints through the `stint` CLI
-(`stint list --all --json`), never the files under .stint/.
+Reads the roadmap and commit history from the checkout that holds this script.
+It queries stints through `stint list --all --json` in Git's main checkout,
+which holds the release owner's .stint/.
 
 Drift (exit 1):
   - every linked stint is done but the item is still "planned"
@@ -26,8 +27,8 @@ Two inputs, read separately:
 Either one omitted: the working tree roadmap, or commits on HEAD.
 --roadmap PATH reads that file instead of either roadmap source (tests).
 
-Errors (exit 2): no `stint` on PATH, no .stint/ above the repo, unreadable
-or wrongly shaped roadmap or `stint list` output, unknown ref.
+Errors (exit 2): no `stint` on PATH, no main checkout or no .stint/ there,
+unreadable or wrongly shaped roadmap or `stint list` output, unknown ref.
 
 Usage: check_roadmap.py [--roadmap-ref REF] [--commits-ref REF] [--roadmap PATH]
 """
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -63,7 +65,8 @@ SUBPROCESS_TIMEOUT = 30  # seconds per `stint` or `git` call; a hung call is an 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT, **kw)
+        kw.setdefault("text", True)
+        return subprocess.run(cmd, capture_output=True, check=False, timeout=SUBPROCESS_TIMEOUT, **kw)
     except subprocess.TimeoutExpired as e:
         raise CheckError(f"`{' '.join(cmd)}` did not finish within {SUBPROCESS_TIMEOUT}s; check that the tool is not waiting on a lock or a prompt") from e
 
@@ -126,16 +129,41 @@ def parse_roadmap(text: str, path: str) -> dict:
     return data
 
 
+def main_checkout() -> Path:
+    try:
+        proc = run(["git", "-C", str(REPO), "worktree", "list", "--porcelain", "-z"], text=False)
+    except (CheckError, OSError) as e:
+        raise CheckError(f"cannot locate the main checkout from {REPO}: {e}") from e
+    if proc.returncode != 0:
+        raise CheckError(f"cannot locate the main checkout from {REPO}: `git worktree list` exited {proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
+
+    # Git lists the main worktree first. NUL delimiters keep paths unquoted.
+    record = proc.stdout.split(b"\0\0", 1)[0].split(b"\0")
+    path = Path(os.fsdecode(record[0]).removeprefix("worktree "))
+    if not record[0].startswith(b"worktree ") or not path.is_absolute() or b"bare" in record[1:]:
+        raise CheckError(f"cannot locate the main checkout from {REPO}: Git did not list a main working tree")
+    try:
+        has_stint_dir = (path / ".stint").is_dir()
+    except OSError as e:
+        raise CheckError(f"cannot access .stint/ in the main checkout {path}: {e}") from e
+    if not has_stint_dir:
+        raise CheckError(f"main checkout {path} has no .stint/ directory; the roadmap check needs the release owner's stints")
+    return path
+
+
 def load_stints() -> dict[str, Stint]:
     exe = shutil.which("stint")
+    if exe is not None:
+        exe = os.path.join(os.getcwd(), exe)  # no normalisation: abspath would collapse `..` before symlinks resolve; the call runs in the main checkout; a relative PATH hit must not re-resolve there
     if exe is None:
-        raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint) and run from the release owner's checkout")
+        raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint)")
+    checkout = main_checkout()
     try:
-        proc = run([exe, "list", "--all", "--json"], cwd=REPO)
+        proc = run([exe, "list", "--all", "--json"], cwd=checkout)
     except OSError as e:
-        raise CheckError(f"`stint list --all --json` failed to start: {e}") from e
+        raise CheckError(f"`stint list --all --json` failed to start in {checkout}: {e}") from e
     if proc.returncode != 0:
-        raise CheckError(f"`stint list --all --json` exited {proc.returncode} in {REPO}: {proc.stderr.strip()} (the roadmap check needs the .stint/ directory of the release owner's checkout)")
+        raise CheckError(f"`stint list --all --json` exited {proc.returncode} in {checkout}: {proc.stderr.strip()}")
     return parse_stints(proc.stdout)
 
 
