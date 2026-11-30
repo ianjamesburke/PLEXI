@@ -785,8 +785,18 @@ class PluginRuntime:
 
     def _handle_ui_action(self, ev: dict) -> None:
         handler_id = ev.get("handler_id", "")
+        args = ev.get("args", {})
+        if args != {}:
+            _host_log("warn", "refused arguments for UI action")
+            return
         if handler_id:
-            self._dispatch(events.UiAction(handler_id=handler_id))
+            self._dispatch(events.UiAction(
+                handler_id=handler_id,
+                node_key=ev.get("node_key"),
+                action_id=ev.get("action_id"),
+                item_key=ev.get("item_key"),
+                args=args,
+            ))
 
     def _handle_command_invoked(self, ev: dict) -> None:
         command_id = ev.get("command_id")

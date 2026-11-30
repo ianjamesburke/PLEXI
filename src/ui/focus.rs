@@ -28,6 +28,8 @@ pub(crate) enum SurfaceKey {
 pub(crate) struct SurfaceRegistry {
     /// `(key, id, is_default)` in registration order.
     pub(crate) surfaces: Vec<(SurfaceKey, Id, bool)>,
+    /// Declarative action buttons share pane focus ownership with text fields.
+    pub(crate) actions: Vec<(SurfaceKey, Id)>,
     /// Explicit focus claims; the last claim whose key matches the frame's
     /// input owner wins.
     pub(crate) claims: Vec<(SurfaceKey, Id)>,
@@ -40,10 +42,15 @@ impl SurfaceRegistry {
     /// True if `id` is registered (under any key).
     pub(crate) fn contains(&self, id: Id) -> bool {
         self.surfaces.iter().any(|(_, sid, _)| *sid == id)
+            || self.actions.iter().any(|(_, sid)| *sid == id)
     }
 
     /// True if `id` is registered under `key`.
     pub(crate) fn is_surface_of(&self, key: SurfaceKey, id: Id) -> bool {
+        self.is_text_surface_of(key, id) || self.actions.contains(&(key, id))
+    }
+
+    pub(crate) fn is_text_surface_of(&self, key: SurfaceKey, id: Id) -> bool {
         self.surfaces
             .iter()
             .any(|(skey, sid, _)| *skey == key && *sid == id)
@@ -98,6 +105,10 @@ pub(crate) fn register_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id
 /// default registered for a key wins.
 pub(crate) fn register_default_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
     register(ctx, key, id, true);
+}
+
+pub(crate) fn register_action_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
+    with_registry(ctx, |registry| registry.actions.push((key, id)));
 }
 
 fn register(ctx: &egui::Context, key: SurfaceKey, id: Id, is_default: bool) {

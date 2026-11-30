@@ -61,3 +61,17 @@ impl TextRole {
         }
     }
 }
+
+impl From<super::super::wasm_view::bindings::plexi::platform::types::TextTone> for TextRole {
+    fn from(tone: super::super::wasm_view::bindings::plexi::platform::types::TextTone) -> Self {
+        use super::super::wasm_view::bindings::plexi::platform::types::TextTone;
+        match tone {
+            TextTone::Body => Self::Primary,
+            TextTone::Muted => Self::Muted,
+            TextTone::Accent => Self::Accent,
+            TextTone::Success => Self::Success,
+            TextTone::Warning => Self::Warning,
+            TextTone::Danger => Self::Danger,
+        }
+    }
+}

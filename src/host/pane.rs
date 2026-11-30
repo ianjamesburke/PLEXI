@@ -112,6 +112,7 @@ impl SemanticPaneNode {
             ),
             UiNodeData::Row(_) => ("row", None, None),
             UiNodeData::Column(_) => ("column", None, None),
+            UiNodeData::ViewRoot(root) => ("view_root", root.title.clone(), root.subtitle.clone()),
             UiNodeData::ProgressBar(progress) => (
                 "progress_bar",
                 progress.label.clone(),

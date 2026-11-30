@@ -29,6 +29,7 @@ from ._types import (
 )
 from ._protocol import AiResponse, MidiPortInfo, MidiDeviceList, AudioDeviceInfo, AudioDeviceList, PROTOCOL_VERSION
 from .ui import (
+    Action, ViewRoot,
     Tabs as Tabs,
     Grid as Grid,
     Toggle as Toggle,

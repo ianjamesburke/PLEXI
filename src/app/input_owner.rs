@@ -287,7 +287,7 @@ impl PlexiApp {
         if let Some(focused_id) = ctx.memory(|m| m.focused()) {
             let owned = owner_key.is_some_and(|key| registry.is_surface_of(key, focused_id));
             let known = registry.contains(focused_id)
-                || previous.iter().any(|(_, id, _)| *id == focused_id);
+                || previous.contains(focused_id);
             if known && !owned {
                 log::info!(
                     "input_owner: surrendering egui focus {focused_id:?} — owner is {owner:?}"
@@ -380,7 +380,7 @@ pub(crate) fn focused_pane_text_surface(ctx: &egui::Context, pane_id: PaneId) ->
         memory
             .data
             .get_temp::<SurfaceRegistry>(id)
-            .is_some_and(|registry| registry.is_surface_of(SurfaceKey::Pane(pane_id), focused))
+            .is_some_and(|registry| registry.is_text_surface_of(SurfaceKey::Pane(pane_id), focused))
     })
 }
 
@@ -404,7 +404,7 @@ pub(crate) fn pane_receives_ipc_text(ctx: &egui::Context, pane_id: PaneId) -> bo
         let registry = memory.data.get_temp::<SurfaceRegistry>(surfaces_id);
         let registered = registry
             .as_ref()
-            .is_some_and(|r| r.is_surface_of(SurfaceKey::Pane(pane_id), focused));
+            .is_some_and(|r| r.is_text_surface_of(SurfaceKey::Pane(pane_id), focused));
         let unknown = registry.as_ref().is_none_or(|r| !r.contains(focused));
         let owned_last_frame = memory
             .data
@@ -412,6 +412,13 @@ pub(crate) fn pane_receives_ipc_text(ctx: &egui::Context, pane_id: PaneId) -> bo
             == Some(InputOwner::Pane(pane_id));
         registered || (unknown && owned_last_frame)
     })
+}
+
+pub(crate) fn focused_pane_action(ctx: &egui::Context, pane_id: PaneId) -> bool {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    take_previous_surfaces(ctx).actions.contains(&(SurfaceKey::Pane(pane_id), focused))
 }
 
 const PREVIOUS_SURFACES_ID: &str = "plexi_text_surfaces_previous_frame";
@@ -466,15 +473,8 @@ fn store_previous_owner(ctx: &egui::Context, owner: InputOwner) {
     });
 }
 
-fn take_previous_surfaces(ctx: &egui::Context) -> Vec<(SurfaceKey, Id, bool)> {
-    let id = Id::new(PREVIOUS_SURFACES_ID);
-    ctx.memory_mut(|memory| {
-        memory
-            .data
-            .get_temp::<SurfaceRegistry>(id)
-            .map(|registry| registry.surfaces)
-            .unwrap_or_default()
-    })
+fn take_previous_surfaces(ctx: &egui::Context) -> SurfaceRegistry {
+    ctx.memory(|memory| memory.data.get_temp(Id::new(PREVIOUS_SURFACES_ID)).unwrap_or_default())
 }
 
 fn store_previous_surfaces(ctx: &egui::Context, registry: SurfaceRegistry) {

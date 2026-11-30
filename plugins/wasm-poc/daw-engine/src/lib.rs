@@ -1813,6 +1813,7 @@ impl View {
         self.nid(
             key,
             UiNodeData::Text(TextNode {
+                tone: None,
                 text,
                 size: Some(size),
                 bold,
@@ -2773,7 +2774,7 @@ impl Guest for Component {
             InputEvent::Key(KeyEvent {
                 key, pressed: true, ..
             }) => a.on_key(&key, &mut effects),
-            InputEvent::UiAction(UiActionEvent { handler_id }) => {
+            InputEvent::UiAction(UiActionEvent { handler_id, .. }) => {
                 a.on_action(&handler_id, &mut effects)
             }
             InputEvent::Mouse(mouse) => a.on_mouse(mouse, &mut effects),

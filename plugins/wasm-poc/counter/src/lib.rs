@@ -8,8 +8,8 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
-    StateSnapshot, TextNode, UiNodeData, UiTree,
+    Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
+    StateSnapshot, TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
 
 const INCREMENT_HANDLER: &str = "increment";
@@ -17,6 +17,8 @@ const INCREMENT_HANDLER: &str = "increment";
 struct Counter {
     count: u32,
     next_id: u32,
+    recovery: bool,
+    bad_view: Option<&'static str>,
 }
 
 impl Counter {
@@ -24,6 +26,8 @@ impl Counter {
         Counter {
             count: 0,
             next_id: 0,
+            recovery: false,
+            bad_view: None,
         }
     }
 
@@ -39,6 +43,27 @@ impl Counter {
 
     fn handle(&mut self, event: InputEvent) -> Vec<Effect> {
         match event {
+            InputEvent::UiAction(action)
+                if self.recovery
+                    && action.node_key.as_deref() == Some("recovery")
+                    && action.action_id.as_deref() == Some("restore")
+                    && action.item_key.is_none()
+                    && action.args.is_empty() =>
+            {
+                self.count += 1;
+                vec![]
+            }
+            InputEvent::Key(key) if self.recovery && key.pressed => {
+                if matches!(key.key.as_str(), "enter" | "space") {
+                    self.count += 100;
+                }
+                self.bad_view = match key.key.as_str() {
+                    "m" => Some("malformed"),
+                    "o" => Some("oversized"),
+                    _ => None,
+                };
+                vec![]
+            }
             InputEvent::UiAction(action) if action.handler_id == INCREMENT_HANDLER => {
                 self.count += 1;
                 vec![]
@@ -47,13 +72,50 @@ impl Counter {
         }
     }
 
+    fn recovery_tree(&mut self) -> UiTree {
+        self.next_id = 0;
+        let mut text = vec![format!("Restored: {}", self.count)];
+        text.extend((1..=24).map(|n| format!("Deleted project notes {n:02}")));
+        if self.bad_view == Some("oversized") {
+            text[0] = "x".repeat(5 * 1024 * 1024);
+        }
+        let mut nodes = text.into_iter().enumerate().map(|(i, text)| {
+            self.node(&format!("recovery/{i}"), UiNodeData::Text(TextNode {
+                text,
+                tone: Some(TextTone::Body),
+                size: Some(13.0),
+                bold: false,
+                color: None,
+                truncate: false,
+                align: Alignment::Start,
+            }))
+        }).collect::<Vec<_>>();
+        let root = self.node("recovery", UiNodeData::ViewRoot(ViewRoot {
+            title: Some("Recently deleted".into()),
+            subtitle: Some("Review before restoring".into()),
+            body: nodes.iter().map(|node| node.id).collect(),
+            actions: vec![Action {
+                id: "restore".into(),
+                label: if self.bad_view == Some("malformed") { " ".into() } else { "Restore".into() },
+                unavailable_reason: None,
+            }],
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if self.recovery {
+            return self.recovery_tree();
+        }
         self.next_id = 0;
         let mut nodes = Vec::new();
 
         let title = self.node(
             "title",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: "WASM Counter".to_string(),
                 size: Some(18.0),
                 bold: true,
@@ -68,6 +130,7 @@ impl Counter {
         let count = self.node(
             "count",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: format!("Count: {}", self.count),
                 size: Some(14.0),
                 bold: false,
@@ -120,10 +183,12 @@ fn app() -> &'static mut Counter {
 }
 
 impl Guest for Component {
-    fn init(_state: StateSnapshot, _size: (f32, f32), _args: Vec<String>) -> Vec<Effect> {
+    fn init(_state: StateSnapshot, _size: (f32, f32), args: Vec<String>) -> Vec<Effect> {
         host_log::info("counter: init");
         unsafe {
-            APP = Some(Counter::new());
+            let mut counter = Counter::new();
+            counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
+            APP = Some(counter);
         }
         vec![]
     }
@@ -166,6 +231,10 @@ mod tests {
         let mut app = Counter::new();
         let effects = app.handle(InputEvent::UiAction(UiActionEvent {
             handler_id: INCREMENT_HANDLER.to_string(),
+            node_key: None,
+            action_id: None,
+            item_key: None,
+            args: Vec::new(),
         }));
         assert!(effects.is_empty());
         assert!(tree_text(&app.build_tree()).contains("Count: 1"));

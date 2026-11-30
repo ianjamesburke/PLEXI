@@ -120,6 +120,34 @@ pub(crate) fn centered_text(bounds: Rect, center_x: f32, size: egui::Vec2) -> Op
     ))
 }
 
+/// Paint one complete, noninteractive fallback message if it fits the bounds.
+pub(crate) fn insufficient_space_label(
+    ui: &mut egui::Ui,
+    bounds: Rect,
+    label: &str,
+    colors: &super::theme::Colors,
+    backdrop: egui::Color32,
+) {
+    use super::foreground::{Role, Surface};
+
+    let foreground = Surface::over(backdrop, egui::Color32::TRANSPARENT)
+        .foreground(colors.text_primary, Role::SmallText);
+    let text = egui::WidgetText::from(
+        egui::RichText::new(label)
+            .size(super::style::TEXT_HINT)
+            .color(foreground),
+    );
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    if let Some(rect) = centered_text(bounds, bounds.center().x, galley.size()) {
+        ui.place(rect, egui::Label::new(galley).selectable(false).extend());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

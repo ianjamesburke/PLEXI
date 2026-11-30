@@ -20,6 +20,7 @@ from plexi_sdk._adapter import _encode_uitree
 # matches (its match arms accept both PascalCase and lower-case/kebab
 # aliases). Keep in sync with that match by hand.
 ACCEPTED_NODE_TYPES = frozenset({
+    "view_root",
     "Empty",
     "Text", "text", "label",
     "SurfaceHeader", "surface_header", "app-bar",
@@ -58,6 +59,7 @@ _TOKENS = {
 # Exported symbols that are not themselves tree-node widgets -- each has a
 # documented reason they can't/shouldn't go through `to_node()`.
 _NOT_A_WIDGET = {
+    "Action",  # described inside ViewRoot, with no standalone node
     "Component",  # abstract base; never instantiated directly, to_node() is None by design
     "ensure_visible",  # scroll-math helper function
     "move_cursor",  # list-cursor helper function
@@ -72,6 +74,7 @@ _NOT_A_WIDGET = {
 # `_TOKENS` -- `test_every_export_is_classified` fails loudly otherwise, so
 # a newly exported widget can't slip past this guardrail untested.
 _FACTORIES = {
+    "ViewRoot": lambda: ui.ViewRoot([ui.Text("Body")], key="root", actions=[ui.Action("restore", "Restore")]),
     "Column": lambda: ui.Column([]),
     "Keyed": lambda: ui.Keyed(ui.Label("content"), key="content"),
     "Card": lambda: ui.Card([]),

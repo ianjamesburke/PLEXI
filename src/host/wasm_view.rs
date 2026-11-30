@@ -12,6 +12,9 @@
 
 use std::collections::HashMap;
 
+#[path = "wasm_view_admission.rs"]
+pub(crate) mod admission;
+
 use crate::host::guest_text;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +58,11 @@ impl UiTree {
         self.nodes
             .iter()
             .filter_map(|n| match &n.data {
+                UiNodeData::ViewRoot(root) => Some(
+                    root.title.iter().chain(&root.subtitle)
+                        .chain(root.actions.iter().map(|action| &action.label))
+                        .map(String::as_str).collect::<Vec<_>>().join("\n"),
+                ),
                 UiNodeData::Text(t) => Some(t.text.clone()),
                 UiNodeData::Button(b) => Some(b.label.clone()),
                 UiNodeData::Badge(b) => Some(b.text.clone()),
@@ -74,6 +82,7 @@ impl UiTree {
 /// `test_container_table_covers_host_decoder` reads that boundary).
 pub(crate) fn children(data: &UiNodeData) -> &[u32] {
     match data {
+        UiNodeData::ViewRoot(root) => &root.body,
         UiNodeData::Row(row) => &row.children,
         UiNodeData::Column(column) => &column.children,
         UiNodeData::ListView(list) => &list.items,
@@ -756,6 +765,7 @@ pub struct WasmView {
     origin: crate::host::plugin_admission::GuestOrigin,
     store: Store<HostCtx>,
     lifecycle: LifecycleGuest,
+    last_admitted_view: Option<UiTree>,
     // Some only when the component exports `audio-rt-process` (audio/full worlds).
     audio: Option<AudioProcessGuest>,
 }
@@ -1010,6 +1020,7 @@ impl WasmView {
             origin,
             store,
             lifecycle,
+            last_admitted_view: None,
             audio,
         })
     }
@@ -1030,6 +1041,12 @@ impl WasmView {
     }
 
     pub fn update(&mut self, event: &InputEvent) -> wasmtime::Result<Vec<Effect>> {
+        if let InputEvent::UiAction(action) = event {
+            admission::action_args(action).map_err(|reason| {
+                log::info!("plugin::{}: UI action refused: {reason}", self.plugin_id());
+                wasmtime::Error::msg(reason)
+            })?;
+        }
         self.lifecycle.call_update(&mut self.store, event)
     }
 
@@ -1038,7 +1055,14 @@ impl WasmView {
     }
 
     pub fn view(&mut self) -> wasmtime::Result<UiTree> {
-        self.lifecycle.call_view(&mut self.store)
+        let tree = self.lifecycle.call_view(&mut self.store)?;
+        match admission::admit(&tree) {
+            Ok(()) => {
+                self.last_admitted_view = Some(tree.clone());
+                Ok(tree)
+            }
+            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+        }
     }
 
     /// Pull one buffer of output samples from the guest's RT `process-output`
@@ -1388,6 +1412,41 @@ mod tests {
             }),
             "the rejected SDK version must be logged"
         );
+    }
+
+    #[test]
+    fn view_root_refuses_previous_wit_package_before_activation() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/wasm-fixtures/timer-only-sdk-0.5.wasm");
+        let error = WasmView::load_with_grants_for_test(
+            "test.old-sdk", &path, StateStore::ephemeral(), Grants::default(),
+        ).err().expect("the immediately preceding package must be refused");
+        let message = error.to_string();
+        assert!(message.contains("plexi:platform@0.5.0"), "{message}");
+        assert!(message.contains("plexi:platform@0.6.0"), "{message}");
+        assert!(message.contains("rebuild against the current SDK"), "{message}");
+    }
+
+    #[test]
+    fn view_root_native_rejected_update_retains_last_admitted_tree() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/wasm-fixtures/counter.wasm");
+        let mut app = WasmView::load_with_grants_for_test(
+            "test.recovery", &path, StateStore::ephemeral(), Grants::default(),
+        ).expect("load native recovery fixture");
+        app.init(&StateSnapshot { entries: Vec::new() }, (320.0, 240.0), &["view-root".into()])
+            .expect("start recovery fixture");
+        let valid = app.view().unwrap().visible_text();
+        let capture = crate::testing::test_log::capture();
+        for (key, reason) in [("m", "single-line label"), ("o", "byte limit")] {
+            app.update(&InputEvent::Key(KeyEvent {
+                key: key.into(),
+                modifiers: Modifiers { ctrl: false, shift: false, alt: false, meta: false },
+                pressed: true,
+            })).unwrap();
+            assert_eq!(app.view().unwrap().visible_text(), valid);
+            assert!(capture.lines().iter().any(|line| line.contains(reason)), "{reason}");
+        }
     }
 
     #[test]

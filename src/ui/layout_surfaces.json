@@ -281,7 +281,15 @@
     },
     {
       "id": "src/ui/bounded.rs",
-      "gap": "Unresolved: bounded has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
+      "fixture": {
+        "file": "tests/scenes/view-root-restore.toml"
+      },
+      "additional_fixtures": [
+        {"file": "tests/scenes/view-root-below-minimum.toml"},
+        {"file": "src/ui_tests/tests/plugin_views.rs", "test": "screenshot_view_root_actions_and_below_minimum"}
+      ],
+      "states": "ViewRoot normal, narrow and below minimum with a named Restore action",
+      "minimum": "Complete action rectangles or a named overflow. Below the reported minimum, show the noninteractive fallback only when it fully fits."
     },
     {
       "id": "src/ui/button.rs",

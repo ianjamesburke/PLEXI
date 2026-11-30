@@ -42,10 +42,10 @@ use super::wasm_view::bindings::plexi::platform::types::{
     FileReadEffect, FileWriteEffect, HttpFetchEffect, HttpResponse as WitHttpResponse,
     OpenFilePickerEffect, PipeIncomingEvent, PipeMessageEvent, PipeOpenRefusedEvent,
     PipeOpenedEvent, PipePayload, PluginEventEvent, SubscribeEventStreamsEffect, ToolCallEvent,
-    ToolResultEffect, UiActionEvent, UiValueChangeEvent, UnsubscribeEventStreamsEffect,
+    ToolResultEffect, UiValueChangeEvent, UnsubscribeEventStreamsEffect,
 };
 use super::wasm_view::{
-    Effect, InputEvent, KeyEvent, Modifiers, MouseButton, MouseEvent, Point, StateSnapshot,
+    admission::legacy_action, Effect, InputEvent, KeyEvent, Modifiers, MouseButton, MouseEvent, Point, StateSnapshot,
     SurfaceEvent, SystemStats, UiNodeData, UiTree, WasmView,
 };
 
@@ -717,7 +717,7 @@ impl WasmPane {
             handler_id = guest_text::shown(&handler_id)
         );
         self.queue
-            .push_back(InputEvent::UiAction(UiActionEvent { handler_id }));
+            .push_back(InputEvent::UiAction(legacy_action(handler_id)));
         self.drain(now_ms)
     }
 
@@ -736,7 +736,7 @@ impl WasmPane {
         );
         let effects = self
             .app
-            .update(&InputEvent::UiAction(UiActionEvent { handler_id }))?;
+            .update(&InputEvent::UiAction(legacy_action(handler_id)))?;
         for effect in effects {
             self.exec(effect, now_ms);
         }
@@ -1052,7 +1052,11 @@ impl WasmPane {
                 handler_id = guest_text::shown(&handler_id)
             );
             self.queue
-                .push_back(InputEvent::UiAction(UiActionEvent { handler_id }));
+                .push_back(InputEvent::UiAction(legacy_action(handler_id)));
+            queued = true;
+        }
+        for action in result.root_actions {
+            self.queue.push_back(InputEvent::UiAction(action));
             queued = true;
         }
         for (handler_id, value) in result.value_changes {
@@ -3396,9 +3400,7 @@ mod tests {
         let increment = NodeRef::parse(&increment).expect("minted ref parses");
 
         live.inner.complete_host_effect(InputEvent::UiAction(
-            crate::host::wasm_view::bindings::plexi::platform::types::UiActionEvent {
-                handler_id: "increment".to_string(),
-            },
+            legacy_action("increment".to_string()),
         ));
         let refused = live
             .activate_node(&increment)

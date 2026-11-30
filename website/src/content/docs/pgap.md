@@ -1700,6 +1700,18 @@ Semantic action dispatched by `plexi pane action <pane_id> <action> [args...]`. 
 | `action` | `string` | yes |
 | `args` | `string[]` | no |
 
+### `ui_action`
+
+A widget callback or activation of a named view action.
+
+| Field | Type | Required |
+|-------|------|----------|
+| `action_id` | `string?` | no |
+| `args` | `object` | no |
+| `handler_id` | `string` | yes |
+| `item_key` | `string?` | no |
+| `node_key` | `string?` | no |
+
 ### `command_invoked`
 
 A palette selection of a command declared by the target Python plugin.

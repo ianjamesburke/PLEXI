@@ -1,5 +1,139 @@
 use super::*;
 
+#[test]
+fn view_root_restore_fixture_is_admitted() {
+    let tree = serde_json::json!({
+        "root": 0,
+        "nodes": [
+            {"id": 0, "key": "recovery", "data": {
+                "type": "view_root", "title": "Recently deleted", "subtitle": "Review before restoring",
+                "body": [1], "actions": [{"id": "restore", "label": "Restore"}]
+            }},
+            {"id": 1, "key": "summary", "data": {
+                "type": "text", "text": "Project notes", "tone": "body"
+            }}
+        ]
+    });
+    crate::host::wasm_python::decode_ui_tree(&tree.to_string())
+        .expect("admit the recovery fixture before rendering its body and action");
+}
+
+fn recovery_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["view-root".to_string()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open recovery fixture through its normal pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first recovery frame");
+    h.focus_pane(pane).expect("recovery pane owns input");
+    h.run_steps(3);
+    pane
+}
+
+fn wait_for_recovery_count(h: &mut PlexiUiHarness, pane: u64, count: u32) {
+    let expected = format!("Restored: {count}");
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    loop {
+        let actual = h.with_app(|app| {
+            app.windows[app.active_window].panes[&pane]
+                .as_view()
+                .unwrap()
+                .semantic_state()
+                .nodes
+                .into_iter()
+                .filter_map(|node| node.label)
+                .find(|label| label.starts_with("Restored: "))
+        });
+        if actual.as_deref() == Some(&expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wanted {expected}, got {actual:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+}
+
+#[test]
+fn view_root_restore_pointer_keyboard_and_scroll_match_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(320.0, 240.0);
+        let pane = recovery_fixture(&mut h, native);
+        wait_for_recovery_count(&mut h, pane, 0);
+        let restore = h
+            .harness()
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Restore");
+        let action_rect = restore.rect();
+        restore.click();
+        h.run_steps(3);
+        wait_for_recovery_count(&mut h, pane, 1);
+        for _ in 0..16 {
+            if focused_label(&mut h, &["Restore"]).is_some() {
+                break;
+            }
+            h.harness().key_press(egui::Key::Tab);
+            h.step();
+        }
+        assert_eq!(
+            focused_label(&mut h, &["Restore"]).as_deref(),
+            Some("Restore"),
+            "Tab must reach the named action",
+        );
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(3);
+        wait_for_recovery_count(&mut h, pane, 2);
+
+        let label = "Restored: 2";
+        let top = h.harness().get_by_label(label).rect();
+        h.harness().input_mut().events.extend([
+            egui::Event::PointerMoved(top.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -110.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ]);
+        h.run_steps(8);
+        let moved = h.harness().query_by_label(label).map(|node| node.rect());
+        assert!(
+            moved.is_none_or(|after| after.top() < top.top()),
+            "body must scroll in {native:?}: before={top:?} after={moved:?}",
+        );
+        assert_eq!(h.harness().get_by_label("Restore").rect(), action_rect);
+        assert_layout_surface(&mut h, "view_root");
+        wait_for_recovery_count(&mut h, pane, 2);
+    }
+}
+
+#[test]
+fn screenshot_view_root_actions_and_below_minimum() {
+    for (size, expected) in [
+        ([800.0, 600.0], "Restore"),
+        ([320.0, 240.0], "Restore"),
+        ([320.0, 115.0], "Pane too small"),
+    ] {
+        let mut h = PlexiUiHarness::new_sized(size[0], size[1]);
+        let pane = recovery_fixture(&mut h, true);
+        assert!(h.pane_has_label(pane, expected));
+        if expected == "Pane too small" {
+            assert!(!h.pane_has_label(pane, "Restore"));
+            assert!(!h.pane_has_label(pane, "Recently deleted"));
+        }
+        assert_layout_surface(&mut h, "view_root");
+        h.save_screenshot(&evidence_png!(&format!("_{}x{}", size[0], size[1])))
+            .expect("seeded ViewRoot screenshot");
+    }
+}
+
 /// A plugin view of rows that hand out their width (stints 1358, 1363),
 /// decoded from the wire as a Python plugin's view arrives.
 struct RowLayoutFixture;

@@ -318,10 +318,20 @@ pub mod ui {
             self.push(key, UiNodeData::Empty)
         }
         pub fn text(&mut self, key: impl Into<String>, text: impl Into<String>) -> u32 {
+            self.text_with_tone(key, text, None)
+        }
+
+        pub fn text_with_tone(
+            &mut self,
+            key: impl Into<String>,
+            text: impl Into<String>,
+            tone: impl Into<Option<TextTone>>,
+        ) -> u32 {
             self.push(
                 key,
                 UiNodeData::Text(TextNode {
                     text: text.into(),
+                    tone: tone.into(),
                     size: None,
                     bold: false,
                     color: None,
@@ -330,6 +340,11 @@ pub mod ui {
                 }),
             )
         }
+        /// Declare the root. The body scrolls independently of its actions.
+        pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
+            self.push(key, UiNodeData::ViewRoot(root))
+        }
+
         pub fn button(
             &mut self,
             key: impl Into<String>,

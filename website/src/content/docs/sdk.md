@@ -374,8 +374,15 @@ MouseEvent(x: float, y: float, button: Optional[str] = None, pressed: bool = Fal
 ### `UiAction`
 
 ```python
-UiAction(handler_id: str)
+UiAction(handler_id: str, *, node_key: str | None = None, action_id: str | None = None, item_key: str | None = None, args: dict[str, Any] = dict())
 ```
+
+A widget callback or activation of a named view action.
+
+A root action provides `node_key` and `action_id`. Root actions have no
+`item_key` and the Python runtime refuses nonempty `args`.
+Native WIT encodes named arguments as unique name/value pairs with each
+value encoded as one RFC 8259 JSON value. Entry order has no meaning.
 
 ### `CommandInvoked`
 
@@ -855,6 +862,25 @@ Keyed(child: Component, key: str)
 
 Give a component a stable explicit key for lists and local state.
 
+### `Action`
+
+```python
+Action(id: str, label: str, unavailable_reason: str | None = None)
+```
+
+A named action. An unavailable action displays its reason and cannot activate.
+
+### `ViewRoot`
+
+```python
+ViewRoot(body: list[Component], key: str, title: str | None = None, subtitle: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+```
+
+A view with a scrolling body and a fixed region for named actions.
+
+Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
+keyword. The host preserves the action names as available space changes.
+
 ### `Column`
 
 ```python
@@ -951,7 +977,10 @@ Single-line or body text label with optional semantic ``tone`` or ``color``.
 Text(text: str = '', size: float = 13.0, color: str = '', bold: bool = False, italic: bool = False, monospace: bool = False, truncate: bool = False, align: str = 'left', tone: str = '')
 ```
 
-Declarative text primitive with font size, styling, color, truncation, and alignment.
+Readable text with optional semantic tone.
+
+Tones are `body`, `muted`, `accent`, `success`, `warning`, and `danger`.
+The host resolves their foreground against the painted background.
 
 ### `Spacer`
 

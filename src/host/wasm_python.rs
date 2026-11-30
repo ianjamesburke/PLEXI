@@ -32,17 +32,18 @@ use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
 use crate::app::registry::RuntimeExecution;
 
 use super::wasm_frame::repaint_delay_until;
+use super::wasm_view::admission;
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
     ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
     ScrollNode, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
-    TextNode, UiNodeData, UiTree,
+    TextNode, UiActionEvent, UiNodeData, UiTree, ViewRoot,
 };
 #[cfg(test)]
 use super::wasm_view::bindings::plexi::platform::types::{
     DeclareToolsEffect, FileReadEffect, FileWriteEffect, HttpFetchEffect, InputEvent, KeyEvent,
-    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect, UiActionEvent, UiValueChangeEvent,
+    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect, UiValueChangeEvent,
 };
 use super::wasm_view::{Alignment, Justify};
 #[cfg(test)]
@@ -1026,6 +1027,11 @@ impl WasmPythonRuntime {
         while let Some(newline) = self.partial_stdout.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.partial_stdout.drain(..=newline).collect();
             let line = &line[..line.len().saturating_sub(1)];
+            if oversized_ui_bridge_frame(line) {
+                let reason = "oversized UI bridge frame";
+                log::info!("plugin::{}: refused {reason}", self.plugin_id);
+                return Err(WasmPythonError::BridgeJson(reason.into()));
+            }
             if !line.is_empty() {
                 messages.push(
                     serde_json::from_slice(line)
@@ -1779,6 +1785,7 @@ fn decode_loop(
 ) {
     let mut partial: Vec<u8> = Vec::new();
     let mut last_tree: Option<Arc<PythonUiTree>> = None;
+    let mut has_admitted_tree = false;
     let mut awaiting_full = false;
     while let Some(bytes) = stdout.wait_and_drain() {
         partial.extend(bytes);
@@ -1795,7 +1802,18 @@ fn decode_loop(
             }
             let bytes = line.len() + 1;
             let json_started = std::time::Instant::now();
-            let value: Value = match serde_json::from_slice(line) {
+            let value: Value = match if oversized_ui_bridge_frame(line) {
+                let reason = "UI bridge frame exceeds its byte limit";
+                log::info!("plugin::{plugin_id}: refused oversized UI bridge frame");
+                last_tree = None;
+                awaiting_full = false;
+                if has_admitted_tree {
+                    continue;
+                }
+                Err(reason.into())
+            } else {
+                serde_json::from_slice(line).map_err(|error| error.to_string())
+            } {
                 Ok(value) => value,
                 Err(error) => {
                     // Count before sending, never after: the paint side may take
@@ -1803,10 +1821,7 @@ fn decode_loop(
                     // beat its increment would underflow the unsigned counter
                     // into "always busy".
                     queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if tx
-                        .send(DecodedOutput::DecodeError(error.to_string()))
-                        .is_err()
-                    {
+                    if tx.send(DecodedOutput::DecodeError(error)).is_err() {
                         queued.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     }
                     produced = true;
@@ -1818,14 +1833,20 @@ fn decode_loop(
             let output = match message_type {
                 Some("component_tree") => {
                     let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
-                    if matches!(output, Some(DecodedOutput::DecodeError(_))) {
-                        // A malformed full tree is a guest bug, not state drift.
-                        // Surface it to the pane; requesting another full tree would
-                        // only repeat the same invalid payload.
-                        last_tree = None;
+                    if let Some(DecodedOutput::DecodeError(reason)) = &output {
+                        log::info!("plugin::{plugin_id}: refused full UI tree: {}",
+                            guest_text::shown(reason));
+                        // Keep the last admitted view, but do not apply further deltas
+                        // until the guest sends a new full base.
+                        if has_admitted_tree {
+                            last_tree = None;
+                            awaiting_full = false;
+                            continue;
+                        }
                     }
                     output
                 }
+                Some("tree_delta") if awaiting_full => None,
                 Some("tree_delta") => {
                     match decode_tree_delta(&value, json_time, bytes, &last_tree) {
                         Ok(output) => {
@@ -1835,20 +1856,12 @@ fn decode_loop(
                             Some(output)
                         }
                         Err(reason) => {
-                            last_tree = None;
-                            if !awaiting_full {
-                                awaiting_full = true;
-                                log::warn!(
-                                    "plugin::{plugin_id}: tree delta could not be applied ({reason}); requesting full-tree resync"
-                                );
-                                if let Err(error) =
-                                    stdin.push_json_line(&json!({"type": "request_full_tree"}))
-                                {
-                                    log::error!(
-                                        "plugin::{plugin_id}: failed to request full-tree resync: {error}"
-                                    );
-                                }
-                            }
+                            awaiting_full = true;
+                            log::info!(
+                                "plugin::{plugin_id}: refused UI tree delta: {}; requesting full-tree resync",
+                                guest_text::shown(&reason)
+                            );
+                            request_full_tree(&stdin, &plugin_id);
                             None
                         }
                     }
@@ -1861,6 +1874,7 @@ fn decode_loop(
             };
             if let Some(output) = output {
                 if matches!(output, DecodedOutput::Tree { .. }) {
+                    has_admitted_tree = true;
                     awaiting_full = false;
                 }
                 if !is_frame_cadence_output(&output) {
@@ -1895,6 +1909,27 @@ fn decode_loop(
                 }
             }
         }
+    }
+}
+
+// Large operation and event messages have their own limits. Scan the envelope
+// without materializing its payload before applying the narrower tree cap.
+fn oversized_ui_bridge_frame(line: &[u8]) -> bool {
+    if line.len() <= admission::MAX_FRAME_BYTES {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_slice::<Envelope>(line)
+        .is_ok_and(|message| matches!(message.kind.as_str(), "component_tree" | "tree_delta"))
+}
+
+fn request_full_tree(stdin: &AppendableStdin, plugin_id: &str) {
+    if let Err(error) = stdin.push_json_line(&json!({"type": "request_full_tree"})) {
+        log::error!("plugin::{plugin_id}: failed to request full-tree resync: {error}");
     }
 }
 
@@ -1977,6 +2012,11 @@ fn apply_tree_delta(
     added: Option<&Vec<Value>>,
     removed: Option<&Vec<Value>>,
 ) -> Result<PythonUiTree, WasmPythonError> {
+    if changed.len() + added.map_or(0, Vec::len) + removed.map_or(0, Vec::len)
+        > admission::MAX_UPDATE_ENTRIES
+    {
+        return Err(WasmPythonError::BridgeJson("ui delta exceeds its update limit".into()));
+    }
     let mut tree = base.tree.clone();
     let mut canvas_fits = base.canvas_fits.clone();
     for patch in changed {
@@ -1997,6 +2037,10 @@ fn apply_tree_delta(
                     "tree_delta commands_changed on non-canvas node {id}"
                 )));
             };
+            if commands_changed.len() > canvas.commands.len() {
+                return Err(WasmPythonError::BridgeJson("ui delta exceeds its canvas update limit".into()));
+            }
+            let mut updated = std::collections::HashSet::new();
             for entry in commands_changed {
                 let pair = entry.as_array().ok_or_else(|| {
                     WasmPythonError::BridgeJson(
@@ -2008,6 +2052,9 @@ fn apply_tree_delta(
                         "commands_changed entry missing integer index".to_string(),
                     )
                 })? as usize;
+                if !updated.insert(command_index) || pair.len() != 2 {
+                    return Err(WasmPythonError::BridgeJson("invalid or duplicate canvas update".into()));
+                }
                 let command_value = pair.get(1).ok_or_else(|| {
                     WasmPythonError::BridgeJson(
                         "commands_changed entry missing command payload".to_string(),
@@ -3581,6 +3628,12 @@ impl LivePythonPane {
                     action = guest_text::shown(&action)
                 );
                 self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
+            }
+            for action in result.root_actions {
+                match encode_ui_action(&action, "ui_action") {
+                    Ok(event) => self.send_to_runtime(&event),
+                    Err(error) => log::info!("plugin UI action refused: {error}"),
+                }
             }
             for (handler_id, value) in result.value_changes {
                 self.send_to_runtime(&json!({
@@ -7550,6 +7603,19 @@ pub fn encode_state(snapshot: &StateSnapshot) -> Value {
     Value::Object(out)
 }
 
+fn encode_ui_action(event: &UiActionEvent, kind: &str) -> Result<Value, WasmPythonError> {
+    let args = admission::action_args(event).map_err(WasmPythonError::BridgeJson)?;
+    let mut value = serde_json::to_value(plexi_protocol::PlexiEvent::UiAction {
+        handler_id: event.handler_id.clone(),
+        node_key: event.node_key.clone(),
+        action_id: event.action_id.clone(),
+        item_key: event.item_key.clone(),
+        args,
+    }).map_err(|error| WasmPythonError::BridgeJson(error.to_string()))?;
+    value["type"] = json!(kind);
+    Ok(value)
+}
+
 #[cfg(test)]
 pub fn encode_input_event(event: &InputEvent) -> Result<Value, WasmPythonError> {
     let value = match event {
@@ -7568,9 +7634,7 @@ pub fn encode_input_event(event: &InputEvent) -> Result<Value, WasmPythonError> 
             },
             "pressed": pressed,
         }),
-        InputEvent::UiAction(UiActionEvent { handler_id }) => {
-            json!({ "type": "UiAction", "handler_id": handler_id })
-        }
+        InputEvent::UiAction(action) => encode_ui_action(action, "UiAction")?,
         InputEvent::UiValueChange(UiValueChangeEvent { handler_id, value }) => {
             json!({ "type": "UiValueChange", "handler_id": handler_id, "value": value })
         }
@@ -7712,7 +7776,7 @@ fn decode_set_state(value: Value) -> Result<Vec<(String, Vec<u8>)>, WasmPythonEr
 pub fn decode_ui_tree(json_text: &str) -> Result<UiTree, WasmPythonError> {
     let value = serde_json::from_str::<Value>(json_text)
         .map_err(|e| WasmPythonError::BridgeJson(e.to_string()))?;
-    decode_ui_tree_value(&value)
+    decode_python_ui_tree_value(&value).map(|decoded| decoded.tree)
 }
 
 fn decode_ui_tree_value(value: &Value) -> Result<UiTree, WasmPythonError> {
@@ -7720,8 +7784,11 @@ fn decode_ui_tree_value(value: &Value) -> Result<UiTree, WasmPythonError> {
     let nodes = value
         .get("nodes")
         .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?
-        .iter()
+        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?;
+    if nodes.len() > admission::MAX_NODES {
+        return Err(WasmPythonError::BridgeJson("ui tree exceeds its node limit".into()));
+    }
+    let nodes = nodes.iter()
         .map(decode_indexed_node)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(UiTree { root, nodes })
@@ -7748,27 +7815,7 @@ fn decode_python_ui_tree_value(value: &Value) -> Result<PythonUiTree, WasmPython
 /// Treat violations as bridge desyncs so the decoder asks the guest for a full
 /// frame instead of letting the renderer silently skip missing nodes.
 fn validate_python_ui_tree(tree: &UiTree) -> Result<(), WasmPythonError> {
-    let ids: std::collections::HashSet<u32> = tree.nodes.iter().map(|node| node.id).collect();
-    if ids.len() != tree.nodes.len() {
-        return Err(WasmPythonError::BridgeJson(
-            "ui tree contains duplicate node ids".to_string(),
-        ));
-    }
-    if !ids.contains(&tree.root) {
-        return Err(WasmPythonError::BridgeJson(
-            "ui tree root is not present in its arena".to_string(),
-        ));
-    }
-    for node in &tree.nodes {
-        let references = super::wasm_view::children(&node.data);
-        if references.iter().any(|id| !ids.contains(id)) {
-            return Err(WasmPythonError::BridgeJson(format!(
-                "ui tree node {} references a missing child",
-                node.id
-            )));
-        }
-    }
-    Ok(())
+    admission::admit(tree).map_err(WasmPythonError::BridgeJson)
 }
 
 /// The `CanvasFit` an encoded node maps to, or `None` when it is not a canvas.
@@ -7902,9 +7949,7 @@ fn decode_text_role(
 ) -> Result<Option<super::wasm_render::TextRole>, WasmPythonError> {
     use super::wasm_render::TextRole;
     match value.get("color") {
-        None | Some(Value::Null) if value.get("tone").and_then(Value::as_str) == Some("hint") => {
-            Ok(Some(TextRole::Muted))
-        }
+        None | Some(Value::Null) if value.get("tone").and_then(Value::as_str) == Some("hint") => Ok(Some(TextRole::Muted)),
         Some(Value::String(raw)) if !raw.is_empty() && !raw.starts_with('#') => {
             TextRole::parse(raw).map(Some).ok_or_else(|| {
                 WasmPythonError::BridgeJson(format!(
@@ -7928,6 +7973,53 @@ fn decode_text_color(value: &Value) -> Result<Option<Color>, WasmPythonError> {
     }
 }
 
+fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
+    use super::wasm_view::bindings::plexi::platform::types::Action;
+
+    fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
+        match value.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => required_string(value, key).map(Some),
+        }
+    }
+
+    let actions = value.get("actions").and_then(Value::as_array).ok_or_else(|| {
+        WasmPythonError::BridgeJson("ViewRoot requires an actions array".into())
+    })?;
+    let actions = actions.iter().map(|action| {
+        Ok(Action {
+            id: required_string(action, "id")?,
+            label: required_string(action, "label")?,
+            unavailable_reason: optional_text(action, "unavailable_reason")?,
+        })
+    }).collect::<Result<Vec<_>, WasmPythonError>>()?;
+    Ok(ViewRoot {
+        title: optional_text(value, "title")?,
+        subtitle: optional_text(value, "subtitle")?,
+        body: u32_list(value, "body")?,
+        actions,
+    })
+}
+
+fn decode_text_tone(
+    data: &Value,
+) -> Option<super::wasm_view::bindings::plexi::platform::types::TextTone> {
+    use super::wasm_view::bindings::plexi::platform::types::TextTone;
+    // Preserve the existing color override and the legacy hint spelling.
+    if data.get("color").and_then(Value::as_str).is_some_and(|color| !color.is_empty()) {
+        return None;
+    }
+    Some(match data.get("tone")?.as_str()? {
+        "body" => TextTone::Body,
+        "muted" => TextTone::Muted,
+        "accent" => TextTone::Accent,
+        "success" => TextTone::Success,
+        "warning" => TextTone::Warning,
+        "danger" => TextTone::Danger,
+        _ => return None,
+    })
+}
+
 fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
     let kind = value
         .get("type")
@@ -7935,8 +8027,10 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
         .ok_or_else(|| WasmPythonError::BridgeJson("ui node missing string 'type'".to_string()))?;
     match kind {
         "Empty" => Ok(UiNodeData::Empty),
+        "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
         "Text" | "text" | "label" => Ok(UiNodeData::Text(TextNode {
             text: required_string(value, "text")?,
+            tone: decode_text_tone(value),
             size: optional_f32(value, "size")?.or(optional_f32(value, "font_size")?),
             bold: value.get("bold").and_then(Value::as_bool).unwrap_or(false),
             color: decode_text_color(value)?,
@@ -13739,9 +13833,7 @@ default = true
         assert!(view.visible_text().contains("Count: 0"));
 
         let update = app
-            .update(&InputEvent::UiAction(UiActionEvent {
-                handler_id: "increment".to_string(),
-            }))
+            .update(&InputEvent::UiAction(admission::legacy_action("increment".to_string())))
             .expect("shim update");
         assert!(update.is_empty());
         let view = app.view().expect("updated shim view");
@@ -14004,6 +14096,43 @@ default = true
             tree.canvas_fits.get(&2),
             Some(&super::super::wasm_render::CanvasFit::Fill)
         );
+    }
+
+    #[test]
+    fn view_root_python_rejected_patches_leave_the_last_frame_intact() {
+        let row = |text: String| json!({
+            "id": 1, "key": "summary", "data": {"type": "text", "text": text},
+        });
+        let root = |label: &str| json!({
+            "id": 0, "key": "recovery",
+            "data": {"type": "view_root", "body": [1], "actions": [
+                {"id": "restore", "label": label}
+            ]},
+        });
+        let full = |label, text| json!({"tree": {"root": 0, "nodes": [root(label), row(text)]}});
+        let mut admitted = None;
+        let valid = full("Restore", "Project notes".into());
+        decode_full_tree(&valid, Default::default(), 0, &mut admitted);
+        let base = admitted.as_ref().unwrap().clone();
+        let failure = apply_tree_delta(&base, &[row("x".repeat(5 * 1024 * 1024))], None, None)
+            .err().expect("check resulting tree, even for one changed node");
+        assert!(failure.to_string().contains("byte limit"), "{failure}");
+        let failure = decode_full_tree(
+            &full(" ", "Project notes".into()), Default::default(), 0, &mut admitted,
+        );
+        assert!(matches!(failure, Some(DecodedOutput::DecodeError(reason)) if reason.contains("single-line label")));
+        assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
+        assert!(base.tree.visible_text().contains("Project notes"));
+    }
+
+    #[test]
+    fn view_root_action_args_reject_duplicate_names() {
+        let mut event = admission::legacy_action(String::new());
+        event.args = vec![("example".into(), "[1,true,null]".into())];
+        let map = admission::action_args(&event).expect("decode named JSON");
+        assert_eq!(map["example"], json!([1, true, null]));
+        event.args.push(("example".into(), "2".into()));
+        assert!(admission::action_args(&event).unwrap_err().contains("duplicate"));
     }
 
     #[test]
@@ -14493,6 +14622,43 @@ default = true
 
         stdout.close();
         handle.join().expect("decoder thread");
+    }
+
+    #[test]
+    fn view_root_decoder_recovers_after_rejected_full_update() {
+        let stdout = DrainableOutput::default();
+        let input = AppendableStdin::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = stdout.clone();
+        let stdin = input.clone();
+        let thread = std::thread::spawn(move || {
+            decode_loop(
+                reader,
+                stdin,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                Arc::new(Mutex::new(WakeScheduleState::default())),
+            );
+        });
+        let full = |frame_id| {
+            let view = json!({
+                "type": "component_tree", "frame_id": frame_id, "tree": encoded_value(FULL_TREE_JSON),
+            });
+            stdout.push_bytes(format!("{view}\n").as_bytes());
+        };
+        let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(2));
+        full(1);
+        assert!(matches!(rx.recv_timeout(timeout), Ok(DecodedOutput::Tree { frame_id: Some(1), .. })));
+        stdout.push_bytes(b"{\"type\":\"component_tree\",\"frame_id\":2}\n");
+        stdout.push_bytes(b"{\"type\":\"tree_delta\",\"frame_id\":3,\"changed\":[]}\n");
+        assert!(drain_appendable_stdin(&input, timeout).contains("request_full_tree"));
+        assert!(rx.try_recv().is_err(), "only the admitted view is sent to paint");
+        full(4);
+        assert!(matches!(rx.recv_timeout(timeout), Ok(DecodedOutput::Tree { frame_id: Some(4), .. })));
+        stdout.close();
+        thread.join().unwrap();
     }
 
     #[test]

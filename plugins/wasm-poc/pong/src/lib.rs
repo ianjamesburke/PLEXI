@@ -393,6 +393,7 @@ impl Pong {
         let score = self.nid(
             "score",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: format!("{}  —  {}", self.score_left, self.score_right),
                 size: Some(22.0),
                 bold: true,
@@ -418,6 +419,7 @@ impl Pong {
         let hint = self.nid(
             "hint",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: "W/S — left   ↑/↓ — right   q to quit".to_string(),
                 size: Some(11.0),
                 bold: false,

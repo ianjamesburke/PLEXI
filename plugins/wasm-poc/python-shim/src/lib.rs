@@ -130,7 +130,7 @@ fn current_count(arg: &Value) -> u64 {
 
 fn encode_event(event: &InputEvent) -> Value {
     match event {
-        InputEvent::UiAction(UiActionEvent { handler_id }) => {
+        InputEvent::UiAction(UiActionEvent { handler_id, .. }) => {
             json!({"type":"UiAction","handler_id":handler_id})
         }
         InputEvent::Key(KeyEvent {
@@ -206,6 +206,7 @@ fn decode_indexed_node(value: &Value) -> Result<IndexedNode, String> {
 fn decode_node_data(value: &Value) -> Result<UiNodeData, String> {
     match value["type"].as_str().unwrap_or_default() {
         "Text" => Ok(UiNodeData::Text(TextNode {
+            tone: None,
             text: required_string(value, "text")?,
             size: optional_f32(value, "size")?,
             bold: value["bold"].as_bool().unwrap_or(false),
@@ -246,6 +247,7 @@ fn error_tree(message: &str) -> UiTree {
             id: 0,
             key: "error".to_string(),
             data: UiNodeData::Text(TextNode {
+                tone: None,
                 text: message.to_string(),
                 size: Some(13.0),
                 bold: false,

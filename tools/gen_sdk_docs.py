@@ -145,7 +145,7 @@ def _dataclass_params(cls: ast.ClassDef, class_map: dict[str, ast.ClassDef]) -> 
     override's annotation/default. Bases are resolved within the same module
     (the SDK keeps each dataclass hierarchy in one file).
     """
-    ordered: dict[str, str] = {}
+    ordered: dict[str, tuple[str, bool]] = {}
 
     def collect(node: ast.ClassDef) -> None:
         for base in node.bases:
@@ -163,10 +163,19 @@ def _dataclass_params(cls: ast.ClassDef, class_map: dict[str, ast.ClassDef]) -> 
             rendered = f"{name}: {annotation}"
             if stmt.value is not None:
                 rendered += f" = {_fmt_field_default(stmt.value)}"
-            ordered[name] = rendered
+            kw_only = (
+                isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "field"
+                and any(kw.arg == "kw_only" and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True for kw in stmt.value.keywords)
+            )
+            ordered[name] = (rendered, kw_only)
 
     collect(cls)
-    return list(ordered.values())
+    positional = [param for param, kw_only in ordered.values() if not kw_only]
+    keywords = [param for param, kw_only in ordered.values() if kw_only]
+    return [*positional, "*", *keywords] if keywords else positional
 
 
 def _class_constructor_sig(
@@ -174,7 +183,11 @@ def _class_constructor_sig(
 ) -> str | None:
     """The class's construction signature, or None when it has no public one."""
     if _is_dataclass(cls):
-        return f"{cls.name}({', '.join(_dataclass_params(cls, class_map))})"
+        params = _dataclass_params(cls, class_map)
+        if "*" not in params:
+            return f"{cls.name}({', '.join(params)})"
+        explicit_init = next((m for m in _iter_methods(cls) if m.name == "__init__"), None)
+        return f"{cls.name}({', '.join(_params(explicit_init.args) if explicit_init else params)})"
     for method in _iter_methods(cls):
         if method.name == "__init__":
             return f"{cls.name}({', '.join(_params(method.args))})"

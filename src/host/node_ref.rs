@@ -433,6 +433,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
     match data {
         UiNodeData::Empty => h.tag(0),
         UiNodeData::Text(TextNode {
+            tone,
             text,
             size,
             bold,
@@ -447,6 +448,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.opt(color.as_ref(), FieldHasher::color);
             h.bool(*truncate);
             h.tag(*align as u8);
+            h.opt(*tone, |h, tone| h.tag(tone as u8));
         }
         UiNodeData::Button(ButtonNode {
             label,
@@ -627,6 +629,17 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.tag(18);
             h.str(label);
         }
+        UiNodeData::ViewRoot(root) => {
+            h.tag(23);
+            h.opt(root.title.as_deref(), FieldHasher::str);
+            h.opt(root.subtitle.as_deref(), FieldHasher::str);
+            h.u32(root.actions.len() as u32);
+            for action in &root.actions {
+                h.str(&action.id);
+                h.str(&action.label);
+                h.opt(action.unavailable_reason.as_deref(), FieldHasher::str);
+            }
+        }
     }
 }
 
@@ -716,6 +729,7 @@ mod tests {
 
     fn text(value: &str) -> UiNodeData {
         UiNodeData::Text(TextNode {
+            tone: None,
             text: value.to_string(),
             size: None,
             bold: false,

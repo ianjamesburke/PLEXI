@@ -31,15 +31,30 @@ class MouseEvent:
 
 @dataclass
 class UiAction:
+    """A widget callback or activation of a named view action.
+
+    A root action provides `node_key` and `action_id`. Root actions have no
+    `item_key` and the Python runtime refuses nonempty `args`.
+    Native WIT encodes named arguments as unique name/value pairs with each
+    value encoded as one RFC 8259 JSON value. Entry order has no meaning.
+    """
+
     handler_id: str
+    node_key: str | None = field(default=None, kw_only=True)
+    action_id: str | None = field(default=None, kw_only=True)
+    item_key: str | None = field(default=None, kw_only=True)
+    args: dict[str, Any] = field(default_factory=dict, kw_only=True)
 
 
-@dataclass
+@dataclass(init=False)
 class CommandInvoked(UiAction):
     """A palette command delivered to the handler declared in the plugin manifest."""
 
     command_id: str
-    args: dict[str, Any]
+
+    def __init__(self, handler_id: str, command_id: str, args: dict[str, Any]) -> None:
+        super().__init__(handler_id, args=args)
+        self.command_id = command_id
 
 
 @dataclass

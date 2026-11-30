@@ -17,7 +17,7 @@ Usage::
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from collections.abc import Sequence
 from typing import Any, Literal, TypeAlias
 
@@ -183,6 +183,52 @@ def _validate_component_list(items: Any, container_name: str) -> None:
                 f"{container_name} children[{i}] must subclass Component, "
                 f"got {type(item).__name__}: {item!r}"
             )
+
+
+@dataclass(frozen=True)
+class Action:
+    """A named action. An unavailable action displays its reason and cannot activate."""
+
+    id: str
+    label: str
+    unavailable_reason: str | None = None
+
+
+class ViewRoot(Component):
+    """A view with a scrolling body and a fixed region for named actions.
+
+    Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
+    keyword. The host preserves the action names as available space changes.
+    """
+
+    def __init__(
+        self,
+        body: list[Component],
+        *,
+        key: str,
+        title: str | None = None,
+        subtitle: str | None = None,
+        actions: tuple[Action, ...] | list[Action] = (),
+    ) -> None:
+        _validate_component_list(body, "ViewRoot")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("ViewRoot key must be a nonblank string")
+        if any(not isinstance(action, Action) for action in actions):
+            raise TypeError("ViewRoot actions must contain Action instances")
+        self.body = body
+        self.key = key
+        self.title = title
+        self.subtitle = subtitle
+        self.actions = actions
+
+    def to_node(self) -> dict:
+        return {
+            "type": "view_root",
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "body": [child for component in self.body if (child := component.to_node()) is not None],
+            "actions": [asdict(action) for action in self.actions],
+        }
 
 
 # ── Layout Containers ─────────────────────────────────────────────────────────
@@ -544,7 +590,11 @@ class Label(Component):
 
 @dataclass
 class Text(Component):
-    """Declarative text primitive with font size, styling, color, truncation, and alignment."""
+    """Readable text with optional semantic tone.
+
+    Tones are `body`, `muted`, `accent`, `success`, `warning`, and `danger`.
+    The host resolves their foreground against the painted background.
+    """
 
     text: str = ""
     size: float = 13.0
@@ -1809,6 +1859,7 @@ class Canvas(Component):
 
 
 __all__ = [
+    "Action", "ViewRoot",
     # Design tokens
     "SPACE_XS", "SPACE_SM", "SPACE_MD", "SPACE_LG", "SPACE_XL",
     "TEXT_HINT", "TEXT_CAPTION", "TEXT_BODY", "TEXT_HEADING",

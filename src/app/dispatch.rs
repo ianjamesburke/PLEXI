@@ -195,7 +195,21 @@ impl PlexiApp {
         // re-fire CloseView for keys the plugin already handled — e.g. Escape
         // exiting search mode in the file browser rather than closing the
         // pane, or ArrowUp recalling a prior message in the assistant.
-        let disposition = view_pane.runtime.handle_key(input);
+        let guest_input;
+        let input_for_guest = if crate::app::input_owner::focused_pane_action(ctx, pane_id) {
+            // The focused kit button handles activation in the egui pass.
+            // Leave those events in the router but deliver no raw duplicate.
+            guest_input = crate::app::input_router::PlexiInput::synthetic(
+                input.events().iter().filter(|event| !matches!(event,
+                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, .. }
+                )).cloned().collect(),
+                input.modifiers(),
+            );
+            &guest_input
+        } else {
+            &*input
+        };
+        let disposition = view_pane.runtime.handle_key(input_for_guest);
         if disposition == crate::app::view_trait::KeyDisposition::Consumed {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);

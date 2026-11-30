@@ -185,6 +185,8 @@ def _encode_uitree(root: Any) -> dict[str, Any]:
             data["type"] = type(node).__name__
         else:
             raise TypeError(f"Unknown UINode type: {type(node).__name__}")
+        if data.get("type") == "view_root" and own_key:
+            explicit_key = own_key
         data = _normalize_node_data(data, explicit_key, flatten)
         arena[node_id] = {"id": node_id, "key": explicit_key, "data": data}
         return node_id
@@ -195,6 +197,11 @@ def _encode_uitree(root: Any) -> dict[str, Any]:
 
 def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, Any]:
     node_type = data.get("type") or data.get("kind")
+    if node_type == "view_root":
+        return {
+            **data,
+            "body": [flatten(child, f"{key}/{idx}") for idx, child in enumerate(data["body"])],
+        }
     if node_type == "pinned":
         child = data.get("child")
         if not isinstance(child, dict):
