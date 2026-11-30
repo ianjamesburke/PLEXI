@@ -762,9 +762,12 @@ impl PermissionStore {
     pub fn save(&self) {
         let label = self.file.label();
         let result = match self.custody.as_ref() {
-            Some(host) => {
-                crate::broker::seal::write_toml(host, &self.file.path, label, &self.file.data)
-            }
+            Some(host) => crate::broker::seal::write_permissions_toml(
+                host,
+                &self.file.path,
+                label,
+                &self.file.data,
+            ),
             None if self.file.path.as_os_str().is_empty() => Ok(()),
             None => Err(crate::broker::custody::NotHostProcess.to_string()),
         };
@@ -1558,11 +1561,13 @@ mod tests {
 
         // Write entry with raw key directly to the TOML file.
         let raw_key = format!("my-app::{}::fs.read", raw_path.display());
-        let toml_content = format!("[entries]\n\"{raw_key}\" = \"green\"\n");
-        crate::broker::seal::write_sealed(
+        let entries: toml::Table =
+            toml::from_str(&format!("[entries]\n\"{raw_key}\" = \"green\"\n")).unwrap();
+        crate::broker::seal::write_permissions_toml(
             &crate::broker::custody::HostProcess::for_test(),
             &config_tmp.path().join("permissions.toml"),
-            toml_content.as_bytes(),
+            "test",
+            &entries,
         )
         .expect("seal legacy permissions file");
 
