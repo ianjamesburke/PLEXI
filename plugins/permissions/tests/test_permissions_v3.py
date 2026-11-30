@@ -4,7 +4,7 @@ import plexi_sdk as sdk
 import pytest
 from plexi_sdk import _v3_state
 from plexi_sdk.effects import PermissionDecision, ReadPermissionDecisions, SetState
-from plexi_sdk.events import KeyEvent, PermissionInventory, UiAction
+from plexi_sdk.events import KeyEvent, PermissionInventory, UiAction, UiValueChange
 
 import main as permissions
 
@@ -98,8 +98,10 @@ def test_back_node_survives_inventory_rebuild_after_revoke() -> None:
     # Choose the remaining grant explicitly. A later poll can add a denial
     # before it. Back still denotes
     # navigation, while none of the prior decision's actions may be retargeted.
-    _set_state(_state_effect(permissions.update(KeyEvent("down"))))
-    _set_state(_state_effect(permissions.update(KeyEvent("enter"))))
+    list_state = permissions._state()
+    list_state["mode"] = "list"
+    _set_state(list_state)
+    _set_state(_state_effect(permissions.update(UiAction("permissions:detail", item_key="timer"))))
     after = runtime._stabilize_tree_ids(_encode_uitree(permissions.view()))
     back = next(node for node in after["nodes"] if node["data"].get("label") == "Back")
     runtime._last_tree = after
@@ -177,14 +179,10 @@ def test_inventory_replaces_entries() -> None:
 def test_revoke_reset_and_allow_ask_the_host() -> None:
     _set_state(_sample_state())
 
-    effects = permissions.update(UiAction('permissions:select:["grant-allow", "grant-deny"]:1'))
+    effects = permissions.update(UiValueChange("permissions:selection", "grant-deny"))
     data = _state_effect(effects)
     assert data["selected"] == 1
-
-    _set_state(_sample_state())
-    effects = permissions.update(KeyEvent("down"))
-    data = _state_effect(effects)
-    assert data["selected"] == 1
+    assert data["mode"] == "list"
 
     _set_state(data)
     effects = permissions.update(UiAction("permissions:reset:grant-deny"))
@@ -333,19 +331,20 @@ def test_rendered_open_and_row_selection_bind_entry_across_poll(removed) -> None
     _set_state(data)
     open_handler = _rendered_action("Open")
     tree = _encode_uitree(permissions.view())
-    first_row = next(
-        n["data"]["on_select"] for n in tree["nodes"] if n["data"]["type"] == "ListItem"
-    )
+    item = next(n["data"]["items"][0] for n in tree["nodes"] if n["data"]["type"] == "select_list")
+    assert item["key"] == "grant-allow"
+    assert item["actions"] == [{"id": "permissions:detail", "label": "Open", "unavailable_reason": None}]
     entries = data["entries"][1:] if removed else data["entries"][::-1]
     polled = _state_effect(permissions.update(PermissionInventory(entries=entries)))
-    for handler in [open_handler, first_row]:
+    for event in [UiAction(open_handler), UiAction("permissions:detail", item_key=item["key"])]:
         _set_state(polled)
-        result = _state_effect(permissions.update(UiAction(handler)))
+        result = _state_effect(permissions.update(event))
         if removed:
             assert result["selected_id"] is None
             assert result["notice"]
         else:
             assert result["selected_id"] == "grant-allow"
+            assert result["mode"] == "detail"
 
 
 @pytest.mark.parametrize("kind", ["deny", "pending"])

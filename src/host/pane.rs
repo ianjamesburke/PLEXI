@@ -82,7 +82,7 @@ pub(crate) struct SemanticPaneNode {
     pub value: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<String>,
-    /// A `list_item` or `table_row` the plugin marked selected.
+    /// A selected `list_item` or `table_row`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
     /// A `table`'s column headers or a `table_row`'s cells.
@@ -120,6 +120,7 @@ impl SemanticPaneNode {
             ),
             UiNodeData::Badge(badge) => ("badge", Some(badge.text.clone()), None),
             UiNodeData::ListView(_) => ("list_view", None, None),
+            UiNodeData::SelectList(_) => ("select_list", None, None),
             UiNodeData::ListItem(item) => {
                 selected = item.selected;
                 ("list_item", None, None)
@@ -268,16 +269,47 @@ impl SemanticPaneState {
 
     /// The semantics of a plugin pane's committed tree, with a node ref for
     /// every node minted for the pane whose launch epoch is `epoch`.
-    pub(crate) fn from_wasm_tree(tree: &crate::host::wasm_view::UiTree, epoch: u128) -> Self {
-        let refs = crate::host::node_ref::refs(tree, epoch);
-        let nodes = tree
-            .nodes
-            .iter()
-            .map(|node| SemanticPaneNode {
+    pub(crate) fn from_wasm_tree(
+        tree: &crate::host::wasm_view::UiTree,
+        epoch: u128,
+        selections: &crate::host::wasm_view::ListSelections,
+    ) -> Self {
+        use crate::host::{node_ref, wasm_view::UiNodeData};
+
+        let refs = node_ref::refs(tree, epoch);
+        let mut nodes = Vec::with_capacity(tree.nodes.len());
+        let mut list_items = Vec::new();
+        for node in &tree.nodes {
+            let mut semantic = SemanticPaneNode {
                 r#ref: refs.get(&node.id).map(ToString::to_string),
                 ..SemanticPaneNode::from_indexed(node)
-            })
-            .collect();
+            };
+            if let UiNodeData::SelectList(list) = &node.data {
+                for (index, item) in list.items.iter().enumerate() {
+                    let id = format!("{}/item/{index}", node.id);
+                    semantic.children.push(id.clone());
+                    list_items.push(SemanticPaneNode {
+                        id,
+                        r#ref: semantic
+                            .r#ref
+                            .as_ref()
+                            .map(|_| node_ref::list_item_ref(node, list, item, epoch).to_string()),
+                        role: "list_item".to_owned(),
+                        disabled: false,
+                        label: Some(item.label.clone()),
+                        value: None,
+                        children: Vec::new(),
+                        selected: selections.item_selected(&node.key, list, &item.key),
+                        cells: Vec::new(),
+                        bounds: None,
+                        canvas_commands: Vec::new(),
+                    });
+                }
+            }
+            nodes.push(semantic);
+        }
+        // Canvas metadata is joined to the arena prefix in arena order.
+        nodes.extend(list_items);
         Self {
             schema_version: SEMANTIC_PANE_STATE_SCHEMA_VERSION,
             runtime_kind: "wasm".to_string(),

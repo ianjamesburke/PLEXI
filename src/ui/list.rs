@@ -222,6 +222,7 @@ pub(crate) struct ListRowPips {
 }
 
 pub struct ListRow<'a> {
+    id: Option<egui::Id>,
     body: &'a str,
     secondary: Option<&'a str>,
     chip: Option<&'a str>,
@@ -240,6 +241,7 @@ pub struct ListRow<'a> {
 impl<'a> ListRow<'a> {
     pub fn new(body: &'a str) -> Self {
         Self {
+            id: None,
             body,
             secondary: None,
             chip: None,
@@ -254,6 +256,11 @@ impl<'a> ListRow<'a> {
             dense: false,
             body_color: None,
         }
+    }
+
+    pub(crate) fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// Preferred colour for the primary line (a state colour). It is still
@@ -367,22 +374,17 @@ impl<'a> ListRow<'a> {
         } else {
             base_h
         };
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
+        let size = Vec2::new(ui.available_width(), row_h);
+        let (rect, response) = if let Some(id) = self.id {
+            let (_, rect) = ui.allocate_space(size);
+            let response = ui.interact(rect, id, egui::Sense::click());
+            (rect, response)
+        } else {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
+            (rect, response)
+        };
         let primary_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), base_h));
-        let mut capture = super::layout_report::Capture::begin(ui.painter(), "list");
-        capture.scrolling();
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                self.selected,
-                self.body,
-            )
-        });
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
         let trailing_rect = action_size.map(|size| {
             if stacked {
                 egui::Rect::from_min_size(
@@ -402,6 +404,31 @@ impl<'a> ListRow<'a> {
                 )
             }
         });
+        let trailing = trailing_rect.map(|hit| {
+            ui.interact(
+                hit,
+                response.id.with("_trailing_action"),
+                egui::Sense::click(),
+            )
+        });
+        if self.id.is_some() && !ui.is_rect_visible(rect) {
+            // The response still exists for a press on a row that moved out
+            // of the viewport and for scrolling a keyboard target into view.
+            return ListRowResponse { row: response, trailing };
+        }
+        let mut capture = super::layout_report::Capture::begin(ui.painter(), "list");
+        capture.scrolling();
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                self.selected,
+                self.body,
+            )
+        });
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let trailing_hovered = trailing_rect.is_some_and(|r| ui.rect_contains_pointer(r));
         let background = if self.selected {
             paint_selection(ui.painter(), rect, colors);
@@ -438,13 +465,8 @@ impl<'a> ListRow<'a> {
         }
         readable.text_dim = surface.foreground(colors.text_dim, super::foreground::Role::SmallText);
         let mut actions = Vec::new();
-        let mut trailing_clicked = false;
-        if let Some(((label, galley), hit)) = self.trailing.zip(action).zip(trailing_rect) {
-            let action_response = ui.interact(
-                hit,
-                response.id.with("_trailing_action"),
-                egui::Sense::click(),
-            );
+        if let Some(((label, galley), action_response)) = self.trailing.zip(action).zip(trailing.as_ref()) {
+            let hit = action_response.rect;
             action_response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
             });
@@ -460,7 +482,6 @@ impl<'a> ListRow<'a> {
                 galley,
                 color,
             );
-            trailing_clicked = action_response.clicked();
             actions.push(super::layout_report::Action {
                 id: "action".into(),
                 name: label.into(),
@@ -540,7 +561,7 @@ impl<'a> ListRow<'a> {
         capture.finish(ui.painter(), rect, colors.bg_sidebar, actions, vec![]);
         ListRowResponse {
             row: response,
-            trailing_clicked,
+            trailing,
         }
     }
 
@@ -688,12 +709,16 @@ impl<'a> ListRow<'a> {
 
 pub struct ListRowResponse {
     row: Response,
-    trailing_clicked: bool,
+    trailing: Option<Response>,
 }
 
 impl ListRowResponse {
     pub(crate) fn response(&self) -> egui::Response {
         self.row.clone()
+    }
+
+    pub(crate) fn trailing_response(&self) -> Option<&Response> {
+        self.trailing.as_ref()
     }
 
     #[cfg(test)]
@@ -702,7 +727,7 @@ impl ListRowResponse {
     }
 
     pub fn row_clicked(&self) -> bool {
-        self.row.clicked() || self.trailing_clicked
+        self.row.clicked() || self.trailing.as_ref().is_some_and(Response::clicked)
     }
 
     pub fn row_hovered(&self) -> bool {

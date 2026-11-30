@@ -8,14 +8,13 @@
 //! whole tree. A keyed descendant inside a scope contributes only its key, so
 //! a change inside one keyed row leaves the refs of its siblings alone.
 //!
-//! [`resolve`] and [`activation`] are the whole activation contract: a caller
-//! resolves the ref on the tree it is about to deliver to, and delivers what
-//! [`activation`] derives. The renderer derives a pointer click's action from
-//! the same [`activation`], so the two can never mean different things.
+//! [`resolve_activation`] checks a click against the current tree. Legacy
+//! interactive nodes share [`activation`] with the renderer. A keyed list
+//! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
-    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItemNode, ListNode,
-    PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode, SpaceNode, SpinnerNode,
+    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItem, ListItemNode, ListNode,
+    PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode,
     SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode, TextInputNode, TextNode,
 };
 use super::wasm_view::{IndexedNode, UiNodeData, UiTree};
@@ -57,6 +56,16 @@ pub(crate) enum Activation {
     Action(String),
     /// Host focus on the text input with this arena id.
     Focus(u32),
+    /// A pointer-equivalent click that changes a keyed list's selection.
+    SelectListItem(ListItemClick),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListItemClick {
+    pub list_key: String,
+    pub item_key: String,
+    pub initial_selection: Option<String>,
+    pub handler_id: Option<String>,
 }
 
 /// Why an activation did not complete. A refusal is decided before anything
@@ -325,20 +334,29 @@ pub(crate) fn refs(tree: &UiTree, epoch: u128) -> HashMap<u32, NodeRef> {
 /// Identity decides; the id only explains a miss.
 pub(crate) fn resolve(tree: &UiTree, epoch: u128, reference: &NodeRef) -> Result<u32, String> {
     let index = TreeIndex::new(tree.root, &tree.nodes);
+    find_indexed_ref(&index, epoch, reference)?.ok_or_else(|| stale_indexed_ref(&index, reference))
+}
+
+fn find_indexed_ref(
+    index: &TreeIndex<'_>,
+    epoch: u128,
+    reference: &NodeRef,
+) -> Result<Option<u32>, String> {
     let digests = index.digests(epoch);
     let mut matches = digests
         .iter()
         .filter(|(_, digest)| **digest == reference.digest)
         .map(|(id, _)| *id);
     match (matches.next(), matches.next()) {
-        (Some(id), None) => return Ok(id),
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "ref {reference} is ambiguous: more than one node has its identity. Re-read pane state."
-            ))
-        }
-        (None, _) => {}
+        (Some(_), Some(_)) => Err(format!(
+            "ref {reference} is ambiguous: more than one node has its identity. Re-read pane state."
+        )),
+        (Some(id), None) => Ok(Some(id)),
+        (None, _) => Ok(None),
     }
+}
+
+fn stale_indexed_ref(index: &TreeIndex<'_>, reference: &NodeRef) -> String {
     let now = match index.nodes.get(&reference.id) {
         Some(_) if index.ambiguous.contains(&reference.id) => {
             "is ambiguous (shared key, id or parent) and has no ref".to_string()
@@ -352,10 +370,65 @@ pub(crate) fn resolve(tree: &UiTree, epoch: u128, reference: &NodeRef) -> Result
         }
         None => "is gone".to_string(),
     };
-    Err(format!(
+    format!(
         "ref {reference} is stale: node {} {now}. Re-read pane state.",
         reference.id
-    ))
+    )
+}
+
+/// List items live inside the WIT record, outside the node arena. Like other
+/// explicitly keyed nodes, a row's ref follows its identity across reordering.
+pub(crate) fn list_item_ref(
+    node: &IndexedNode,
+    list: &SelectList,
+    item: &ListItem,
+    epoch: u128,
+) -> NodeRef {
+    let mut h = FieldHasher::default();
+    h.0.update(epoch.to_le_bytes());
+    h.tag(b'L');
+    h.str(&node.key);
+    h.opt(list.on_selection_change.as_deref(), FieldHasher::str);
+    hash_list_item(&mut h, item);
+    NodeRef {
+        id: node.id,
+        digest: u64::from_le_bytes(h.0.finalize()[..8].try_into().expect("SHA-256 prefix")),
+    }
+}
+
+pub(crate) fn resolve_activation(
+    tree: &UiTree,
+    epoch: u128,
+    reference: &NodeRef,
+) -> Result<Activation, String> {
+    let index = TreeIndex::new(tree.root, &tree.nodes);
+    let mut matched_row = None;
+    for node in index.nodes.values() {
+        let UiNodeData::SelectList(list) = &node.data else {
+            continue;
+        };
+        if index.ambiguous.contains(&node.id) {
+            continue;
+        }
+        for item in &list.items {
+            if list_item_ref(node, list, item, epoch).digest == reference.digest
+                && matched_row.replace((*node, list, item)).is_some()
+            {
+                return Err(format!("ref {reference} is ambiguous. Re-read pane state."));
+            }
+        }
+    }
+    match (find_indexed_ref(&index, epoch, reference)?, matched_row) {
+        (Some(id), None) => activation_indexed(&index, id),
+        (Some(_), Some(_)) => Err(format!("ref {reference} is ambiguous. Re-read pane state.")),
+        (None, Some((node, list, item))) => Ok(Activation::SelectListItem(ListItemClick {
+            list_key: node.key.clone(),
+            item_key: item.key.clone(),
+            initial_selection: list.initial_selection.clone(),
+            handler_id: list.on_selection_change.clone(),
+        })),
+        (None, None) => Err(stale_indexed_ref(&index, reference)),
+    }
 }
 
 /// What activating node `id` of the tree rooted at `root` delivers. Every
@@ -363,6 +436,10 @@ pub(crate) fn resolve(tree: &UiTree, epoch: u128, reference: &NodeRef) -> Result
 /// a parent or a position.
 pub(crate) fn activation(root: u32, nodes: &[IndexedNode], id: u32) -> Result<Activation, String> {
     let index = TreeIndex::new(root, nodes);
+    activation_indexed(&index, id)
+}
+
+fn activation_indexed(index: &TreeIndex<'_>, id: u32) -> Result<Activation, String> {
     let Some(node) = index.nodes.get(&id) else {
         return Err(format!("node {id} is not in the rendered tree"));
     };
@@ -640,6 +717,33 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
                 h.opt(action.unavailable_reason.as_deref(), FieldHasher::str);
             }
         }
+        UiNodeData::SelectList(list) => {
+            h.tag(24);
+            h.opt(list.initial_selection.as_deref(), FieldHasher::str);
+            h.opt(list.on_selection_change.as_deref(), FieldHasher::str);
+            h.u32(list.items.len() as u32);
+            for item in &list.items {
+                hash_list_item(h, item);
+            }
+        }
+    }
+}
+
+fn hash_list_item(h: &mut FieldHasher, item: &ListItem) {
+    let ListItem {
+        key,
+        label,
+        detail,
+        actions,
+    } = item;
+    h.str(key);
+    h.str(label);
+    h.opt(detail.as_deref(), FieldHasher::str);
+    h.u32(actions.len() as u32);
+    for action in actions {
+        h.str(&action.id);
+        h.str(&action.label);
+        h.opt(action.unavailable_reason.as_deref(), FieldHasher::str);
     }
 }
 

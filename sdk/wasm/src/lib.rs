@@ -345,6 +345,24 @@ pub mod ui {
             self.push(key, UiNodeData::ViewRoot(root))
         }
 
+        /// Declare a keyed list whose selection and navigation are owned by the host.
+        pub fn select_list(&mut self, key: impl Into<String>, list: SelectList) -> Result<u32, String> {
+            let key = key.into();
+            if key.trim().is_empty() {
+                return Err("SelectList requires a nonblank key".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for item in &list.items {
+                if item.key.trim().is_empty() {
+                    return Err("ListItem requires a nonblank key".into());
+                }
+                if !seen.insert(&item.key) {
+                    return Err(format!("SelectList has duplicate item key {:?}", item.key));
+                }
+            }
+            Ok(self.push(key, UiNodeData::SelectList(list)))
+        }
+
         pub fn button(
             &mut self,
             key: impl Into<String>,
@@ -607,5 +625,29 @@ pub mod ui {
                 nodes: self.nodes,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListItem, SelectList, ui::Tree};
+
+    #[test]
+    fn select_list_refuses_duplicate_item_keys_before_adding_a_node() {
+        let item = ListItem {
+            key: "grant:1".into(),
+            label: "Allow".into(),
+            detail: None,
+            actions: Vec::new(),
+        };
+        let mut tree = Tree::default();
+        let result = tree.select_list("grants", SelectList {
+            items: vec![item.clone(), item],
+            initial_selection: None,
+            on_selection_change: None,
+        });
+        assert!(result.unwrap_err().contains("duplicate item key \"grant:1\""));
+        let root = tree.text("root", "Still empty");
+        assert_eq!(root, 0);
     }
 }

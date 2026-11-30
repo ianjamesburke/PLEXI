@@ -379,8 +379,8 @@ UiAction(handler_id: str, *, node_key: str | None = None, action_id: str | None 
 
 A widget callback or activation of a named view action.
 
-A root action provides `node_key` and `action_id`. Root actions have no
-`item_key` and the Python runtime refuses nonempty `args`.
+A named action provides `node_key` and `action_id`. An item action also
+provides `item_key`. The Python runtime refuses nonempty `args`.
 Native WIT encodes named arguments as unique name/value pairs with each
 value encoded as one RFC 8259 JSON value. Entry order has no meaning.
 
@@ -397,6 +397,8 @@ A palette command delivered to the handler declared in the plugin manifest.
 ```python
 UiValueChange(handler_id: str, value: str)
 ```
+
+An edited value or the selected item key from a keyed SelectList.
 
 ### `Resize`
 
@@ -1108,15 +1110,34 @@ DateTimePicker(node_id: str, value: str = '', mode: str = 'date', disabled: bool
 
 Date/time input field.
 
+### `ListItem`
+
+```python
+ListItem(key: str, label: str, detail: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+```
+
+A keyed item with a label, optional detail, and named actions.
+
+The first action is the default activation. Keys are opaque, nonblank,
+and unique within a list. Keep the key when an item moves or changes label.
+
 ### `SelectList`
 
 ```python
-SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None)
+SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None, key: str | None = None, initial_selection: str | None = None, on_selection_change: str | None = None)
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
 
-``items`` may be:
+Pass ``ListItem`` values with a stable list ``key`` to let the host own
+selection and keyboard movement. ``initial_selection`` seeds a new list.
+Clicking a row selects it. Enter on a row invokes its first action.
+``on_selection_change`` receives a ``UiValueChange`` with the selected
+item key as its value (empty when cleared). Activating a named item
+action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
+and ``action_id``.
+
+Existing positional lists also accept:
 - ``list[dict]`` with ``name`` (or ``label``) and optional ``description``,
   ``leading``, ``trailing``
 - ``list[str]`` of row labels

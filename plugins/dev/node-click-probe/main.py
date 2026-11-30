@@ -12,8 +12,8 @@ place in the tree, so a ref read before the swap must be refused after it.
 
 from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
-from plexi_sdk.events import KeyEvent, UiAction
-from plexi_sdk.ui import Action, Button, Column, Text, ViewRoot
+from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
+from plexi_sdk.ui import Action, Button, Column, ListItem, SelectList, Text, ViewRoot
 
 INCREMENT = "increment"
 APPROVE = "approve"
@@ -31,11 +31,30 @@ def init(_size, args):
             "recovery": args[:1] == ["view-root"],
             "bad_view": args[:2] == ["view-root", "malformed"],
             "restored": 0,
+            "keyed_list": args[:1] == ["keyed-list"],
+            "list_mode": args[1] if args[:1] == ["keyed-list"] and len(args) > 1 else "normal",
+            "selected_key": "a",
+            "activation": "",
         }),
     ]
 
 
 def update(event):
+    if state.get("keyed_list", False):
+        if isinstance(event, UiValueChange) and event.handler_id == "selection":
+            return [SetState({"selected_key": event.value})]
+        if isinstance(event, UiAction) and (
+            event.node_key == "keyed-list/@grants" and event.action_id == "open"
+            and event.handler_id == "open" and event.item_key and event.args == {}
+        ):
+            return [SetState({"activation": f"{state.get('activation', '')}/{event.item_key}"})]
+        if isinstance(event, KeyEvent) and event.pressed:
+            mode = {"s": "reorder", "d": "remove", "m": "duplicate"}.get(event.key)
+            if mode:
+                return [SetState({"list_mode": mode})]
+            if event.key in {"enter", "space", "up", "down"}:
+                return [SetState({"activation": "unexpected raw key"})]
+        return []
     if state.get("recovery", False):
         if isinstance(event, UiAction) and (
             event.node_key == "recovery" and event.action_id == "restore"
@@ -57,6 +76,21 @@ def update(event):
 
 
 def view():
+    if state.get("keyed_list", False):
+        mode = state.get("list_mode", "normal")
+        keys = [f"{index:04}" for index in range(4000)] if mode == "large" else {
+            "reorder": ["c", "a", "b"], "remove": ["a", "c"],
+            "duplicate": ["a", "a"], "empty": [],
+        }.get(mode, ["a", "b", "c"])
+        rows = [ListItem(key, f"Grant {key}", f"Workspace permission {key}",
+                         actions=[Action("open", "Open entry")]) for key in keys]
+        return ViewRoot([
+            Text(f"Selection: {state.get('selected_key', '')}"),
+            Text(f"Activations: {state.get('activation', '')}"),
+            Text(f"Inventory: {mode}"),
+            SelectList(rows, key="grants", initial_selection="a" if mode != "large" else "0000",
+                       on_selection_change="selection"),
+        ], key="keyed-list", title="Permission inventory")
     if state.get("recovery", False):
         summary = f"Restored: {state.get('restored', 0)}"
         return ViewRoot(

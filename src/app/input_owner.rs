@@ -300,11 +300,22 @@ impl PlexiApp {
         // owner surface, else the owner's default.
         if let Some(key) = owner_key {
             let current = ctx.memory(|m| m.focused());
+            let owner_changed = ctx.data(|data| {
+                data.get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID)) != Some(owner)
+            });
             let target = registry.claim_for(key).or_else(|| {
                 if current.is_some_and(|id| registry.is_surface_of(key, id)) {
                     current
                 } else {
-                    registry.default_for(key)
+                    registry.default_for(key).or_else(|| {
+                        let list_appeared = !previous.list_defaults.iter().any(|(owner, _)| *owner == key);
+                        if current.is_some() && !owner_changed && !list_appeared {
+                            return None;
+                        }
+                        registry.list_defaults.iter().find_map(|(owner, id)| {
+                            (*owner == key).then_some(*id)
+                        })
+                    })
                 }
             });
             if let Some(target) = target {
@@ -419,6 +430,13 @@ pub(crate) fn focused_pane_action(ctx: &egui::Context, pane_id: PaneId) -> bool 
         return false;
     };
     take_previous_surfaces(ctx).actions.contains(&(SurfaceKey::Pane(pane_id), focused))
+}
+
+pub(crate) fn focused_pane_list_row(ctx: &egui::Context, pane_id: PaneId) -> bool {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    take_previous_surfaces(ctx).list_rows.contains(&(SurfaceKey::Pane(pane_id), focused))
 }
 
 const PREVIOUS_SURFACES_ID: &str = "plexi_text_surfaces_previous_frame";

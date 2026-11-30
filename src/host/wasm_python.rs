@@ -34,18 +34,18 @@ use crate::app::registry::RuntimeExecution;
 use super::wasm_frame::repaint_delay_until;
 use super::wasm_view::admission;
 use super::wasm_view::bindings::plexi::platform::types::{
-    BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
+    Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
-    ScrollNode, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
-    TextNode, UiActionEvent, UiNodeData, UiTree, ViewRoot,
+    ListItem, ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
+    ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
 use super::wasm_view::bindings::plexi::platform::types::{
     DeclareToolsEffect, FileReadEffect, FileWriteEffect, HttpFetchEffect, InputEvent, KeyEvent,
-    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect, UiValueChangeEvent,
+    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect,
 };
-use super::wasm_view::{Alignment, Justify};
+use super::wasm_view::{Alignment, Justify, ListSelections};
 #[cfg(test)]
 use super::wasm_view::{Effect, Grants, StateStore, WasmView};
 
@@ -1454,6 +1454,11 @@ pub struct LivePythonPane {
     plugin_id: String,
     title: Option<String>,
     tree: Option<Arc<PythonUiTree>>,
+    list_selections: ListSelections,
+    semantic_list_selections: ListSelections,
+    /// Frames already requested when we sent the last selection event can
+    /// still contain controls from before the guest handled that selection.
+    list_selection_after_frame: Option<u64>,
     /// Monotonic generation of `tree`. Bumped on every swap (commit, reset) so
     /// the renderer's host-owned edit buffers can tell a newly committed guest
     /// tree from a repaint of the same stale one (stint 0720).
@@ -3200,6 +3205,9 @@ impl LivePythonPane {
             tree: None,
             tree_seq: 0,
             epoch: uuid::Uuid::new_v4().as_u128(),
+            list_selections: ListSelections::default(),
+            semantic_list_selections: ListSelections::default(),
+            list_selection_after_frame: None,
             focus_request: None,
             pending_trees: HashMap::new(),
             last_unexpected_tree_at: None,
@@ -3568,6 +3576,7 @@ impl LivePythonPane {
                 focus_node,
                 Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
                 self.tree_seq,
+                &self.list_selections,
             );
             self.perf_ui_render += render_started.elapsed();
             self.perf_canvas_render += result.canvas_time;
@@ -3579,7 +3588,12 @@ impl LivePythonPane {
                 );
                 self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
             }
-            for action in result.root_actions {
+            let sent_selection = !result.selection_changes.is_empty();
+            for event in result.selection_changes {
+                self.send_to_runtime(&ui_value_change_message(event));
+            }
+            self.publish_list_selection(sent_selection);
+            for action in result.named_actions {
                 match encode_ui_action(&action, "ui_action") {
                     Ok(event) => self.send_to_runtime(&event),
                     Err(error) => log::info!("plugin UI action refused: {error}"),
@@ -4101,6 +4115,13 @@ impl LivePythonPane {
                     self.perf_guest_roundtrip += sent_at.elapsed();
                     if self.tree_seq != previous_tree_seq {
                         self.view_refusal = None;
+                        if self
+                            .list_selection_after_frame
+                            .is_some_and(|last| completed_frame.is_some_and(|frame| frame > last))
+                        {
+                            self.list_selection_after_frame = None;
+                            self.publish_list_selection(false);
+                        }
                     }
                 } else {
                     log::warn!(
@@ -5960,7 +5981,19 @@ impl LivePythonPane {
     }
 
     pub(crate) fn semantic_state(&self) -> crate::host::pane::SemanticPaneState {
-        python_semantic_state(self.tree.as_deref(), self.epoch)
+        python_semantic_state(
+            self.tree.as_deref(),
+            self.epoch,
+            &self.semantic_list_selections,
+        )
+    }
+
+    fn publish_list_selection(&mut self, sent_selection: bool) {
+        if sent_selection {
+            self.list_selection_after_frame = Some(self.frame_scheduler.next_frame_id);
+        } else if self.list_selection_after_frame.is_none() {
+            self.semantic_list_selections = self.list_selections.clone();
+        }
     }
 
     /// Resolve `reference` on the committed tree, after draining what the
@@ -5998,8 +6031,7 @@ impl LivePythonPane {
     ) -> Result<crate::host::node_ref::Activation, crate::host::node_ref::ActivationFailure> {
         use crate::host::node_ref::Activation;
         let tree = self.committed_tree()?;
-        let id = crate::host::node_ref::resolve(&tree.tree, self.epoch, reference)?;
-        let activation = crate::host::node_ref::activation(tree.tree.root, &tree.tree.nodes, id)?;
+        let activation = crate::host::node_ref::resolve_activation(&tree.tree, self.epoch, reference)?;
         match &activation {
             Activation::Action(action) => {
                 // A failed send wrote nothing to the guest: a refusal.
@@ -6016,6 +6048,19 @@ impl LivePythonPane {
                     self.plugin_id,
                     action = guest_text::shown(action)
                 );
+            }
+            Activation::SelectListItem(click) => {
+                let sent_selection = self.list_selections.select_by_ref(click, |event| {
+                    self.runtime
+                        .send(&ui_value_change_message(event))
+                        .map_err(|error| {
+                            format!(
+                                "plugin {}: sending list selection to the guest failed: {error}",
+                                self.plugin_id
+                            )
+                        })
+                })?;
+                self.publish_list_selection(sent_selection);
             }
             Activation::Focus(_) => self.focus_request = Some(*reference),
         }
@@ -6258,6 +6303,9 @@ impl LivePythonPane {
         // A new guest gets a new epoch: every ref read from the old tree is
         // stale from here on, and a pending focus request with it.
         self.epoch = uuid::Uuid::new_v4().as_u128();
+        self.list_selections = ListSelections::default();
+        self.semantic_list_selections = ListSelections::default();
+        self.list_selection_after_frame = None;
         self.focus_request = None;
         if let Some(dropped) = self.pending_click_carry.take() {
             // A pointer sample aimed at the old guest's layout: the layout is
@@ -6338,11 +6386,13 @@ fn close_room(pipe_id: &str) -> usize {
 fn python_semantic_state(
     tree: Option<&PythonUiTree>,
     epoch: u128,
+    list_selections: &ListSelections,
 ) -> crate::host::pane::SemanticPaneState {
     let Some(tree) = tree else {
         return crate::host::pane::SemanticPaneState::empty("python-wasm");
     };
-    let mut state = crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch);
+    let mut state =
+        crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch, list_selections);
     state.runtime_kind = "python-wasm".to_string();
     state.expose_canvas_commands(&tree.tree);
     for node in &mut state.nodes {
@@ -7564,6 +7614,10 @@ pub fn encode_state(snapshot: &StateSnapshot) -> Value {
     Value::Object(out)
 }
 
+fn ui_value_change_message(event: UiValueChangeEvent) -> Value {
+    json!({"type": "text_submitted", "id": event.handler_id, "value": event.value})
+}
+
 fn encode_ui_action(event: &UiActionEvent, kind: &str) -> Result<Value, WasmPythonError> {
     let args = admission::action_args(event).map_err(WasmPythonError::BridgeJson)?;
     let mut value = serde_json::to_value(plexi_protocol::PlexiEvent::UiAction {
@@ -7931,31 +7985,51 @@ fn decode_text_color(value: &Value) -> Result<Option<Color>, WasmPythonError> {
     }
 }
 
-fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
-    use super::wasm_view::bindings::plexi::platform::types::Action;
-
-    fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
-        match value.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(_) => required_string(value, key).map(Some),
-        }
+fn optional_ui_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => required_string(value, key).map(Some),
     }
+}
 
+fn decode_ui_actions(value: &Value, owner: &str) -> Result<Vec<Action>, WasmPythonError> {
     let actions = value.get("actions").and_then(Value::as_array).ok_or_else(|| {
-        WasmPythonError::BridgeJson("ViewRoot requires an actions array".into())
+        WasmPythonError::BridgeJson(format!("{owner} requires an actions array"))
     })?;
-    let actions = actions.iter().map(|action| {
+    actions.iter().map(|action| {
         Ok(Action {
             id: required_string(action, "id")?,
             label: required_string(action, "label")?,
-            unavailable_reason: optional_text(action, "unavailable_reason")?,
+            unavailable_reason: optional_ui_text(action, "unavailable_reason")?,
+        })
+    }).collect()
+}
+
+fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
+    Ok(ViewRoot {
+        title: optional_ui_text(value, "title")?,
+        subtitle: optional_ui_text(value, "subtitle")?,
+        body: u32_list(value, "body")?,
+        actions: decode_ui_actions(value, "ViewRoot")?,
+    })
+}
+
+fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
+    let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
+        WasmPythonError::BridgeJson("SelectList requires an items array".into())
+    })?;
+    let items = items.iter().map(|item| {
+        Ok(ListItem {
+            key: required_string(item, "key")?,
+            label: required_string(item, "label")?,
+            detail: optional_ui_text(item, "detail")?,
+            actions: decode_ui_actions(item, "ListItem")?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
-    Ok(ViewRoot {
-        title: optional_text(value, "title")?,
-        subtitle: optional_text(value, "subtitle")?,
-        body: u32_list(value, "body")?,
-        actions,
+    Ok(SelectList {
+        items,
+        initial_selection: optional_ui_text(value, "initial_selection")?,
+        on_selection_change: optional_ui_text(value, "on_selection_change")?,
     })
 }
 
@@ -7986,6 +8060,7 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
     match kind {
         "Empty" => Ok(UiNodeData::Empty),
         "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
+        "select_list" => Ok(UiNodeData::SelectList(decode_select_list(value)?)),
         "Text" | "text" | "label" => Ok(UiNodeData::Text(TextNode {
             text: required_string(value, "text")?,
             tone: decode_text_tone(value),
@@ -14821,7 +14896,7 @@ default = true
         .expect("valid JSON"))
         .expect("tree");
 
-        let state = python_semantic_state(Some(&tree), 0);
+        let state = python_semantic_state(Some(&tree), 0, &ListSelections::default());
         assert_eq!(state.runtime_kind, "python-wasm");
         assert_eq!(state.roots, ["0"]);
         assert_eq!(state.nodes.len(), 3);

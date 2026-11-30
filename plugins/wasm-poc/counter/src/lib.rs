@@ -9,7 +9,7 @@ use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
     Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
-    StateSnapshot, TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
+    ListItem, SelectList, StateSnapshot, TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
 
 const INCREMENT_HANDLER: &str = "increment";
@@ -19,6 +19,9 @@ struct Counter {
     next_id: u32,
     recovery: bool,
     bad_view: Option<&'static str>,
+    list_mode: Option<String>,
+    selected_key: String,
+    activation: String,
 }
 
 impl Counter {
@@ -28,6 +31,9 @@ impl Counter {
             next_id: 0,
             recovery: false,
             bad_view: None,
+            list_mode: None,
+            selected_key: "a".into(),
+            activation: String::new(),
         }
     }
 
@@ -42,6 +48,31 @@ impl Counter {
     }
 
     fn handle(&mut self, event: InputEvent) -> Vec<Effect> {
+        if self.list_mode.is_some() {
+            match event {
+                InputEvent::UiValueChange(change) if change.handler_id == "selection" => {
+                    self.selected_key = change.value;
+                }
+                InputEvent::UiAction(event) if event.node_key.as_deref() == Some("grants")
+                    && event.action_id.as_deref() == Some("open") && event.handler_id == "open"
+                    && event.args.is_empty() =>
+                {
+                    if let Some(key) = event.item_key {
+                        self.activation.push('/');
+                        self.activation.push_str(&key);
+                    }
+                }
+                InputEvent::Key(key) if key.pressed => match key.key.as_str() {
+                    "s" => self.list_mode = Some("reorder".into()),
+                    "d" => self.list_mode = Some("remove".into()),
+                    "m" => self.list_mode = Some("duplicate".into()),
+                    "enter" | "space" | "up" | "down" => self.activation = "unexpected raw key".into(),
+                    _ => {}
+                },
+                _ => {}
+            }
+            return vec![];
+        }
         match event {
             InputEvent::UiAction(action)
                 if self.recovery
@@ -70,6 +101,40 @@ impl Counter {
             }
             _ => vec![],
         }
+    }
+
+    fn list_tree(&mut self, mode: &str) -> UiTree {
+        self.next_id = 0;
+        let keys: Vec<String> = match mode {
+            "reorder" => ["c", "a", "b"].map(str::to_owned).to_vec(),
+            "remove" => ["a", "c"].map(str::to_owned).to_vec(),
+            "duplicate" => ["a", "a"].map(str::to_owned).to_vec(),
+            "empty" => vec![],
+            "large" => (0..4000).map(|index| format!("{index:04}")).collect(),
+            _ => ["a", "b", "c"].map(str::to_owned).to_vec(),
+        };
+        let mut nodes = [format!("Selection: {}", self.selected_key), format!("Activations: {}", self.activation), format!("Inventory: {mode}")]
+            .into_iter().enumerate().map(|(index, text)| {
+                self.node(&format!("summary/{index}"), UiNodeData::Text(TextNode {
+                    text, tone: Some(TextTone::Body), size: None, bold: false,
+                    color: None, truncate: false, align: Alignment::Start,
+                }))
+            }).collect::<Vec<_>>();
+        nodes.push(self.node("grants", UiNodeData::SelectList(SelectList {
+            items: keys.into_iter().map(|key| ListItem {
+                label: format!("Grant {key}"), detail: Some(format!("Workspace permission {key}")),
+                key, actions: vec![Action { id: "open".into(), label: "Open entry".into(), unavailable_reason: None }],
+            }).collect(),
+            initial_selection: Some(if mode == "large" { "0000" } else { "a" }.into()),
+            on_selection_change: Some("selection".into()),
+        })));
+        let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
+            title: Some("Permission inventory".into()), subtitle: None,
+            body: nodes.iter().map(|node| node.id).collect(), actions: vec![],
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
     }
 
     fn recovery_tree(&mut self) -> UiTree {
@@ -106,6 +171,9 @@ impl Counter {
     }
 
     fn build_tree(&mut self) -> UiTree {
+        if let Some(mode) = self.list_mode.clone() {
+            return self.list_tree(&mode);
+        }
         if self.recovery {
             return self.recovery_tree();
         }
@@ -188,6 +256,9 @@ impl Guest for Component {
         unsafe {
             let mut counter = Counter::new();
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
+            if args.first().is_some_and(|arg| arg == "keyed-list") {
+                counter.list_mode = Some(args.get(1).cloned().unwrap_or_else(|| "normal".into()));
+            }
             APP = Some(counter);
         }
         vec![]

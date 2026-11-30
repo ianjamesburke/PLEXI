@@ -600,7 +600,7 @@ class PluginRuntime:
             if root is not None:
                 from ._adapter import _encode_uitree
                 self._emit_tree(frame_id, _encode_uitree(root))
-        except _v3_errors.NonFiniteNumberError as error:
+        except (_v3_errors.NonFiniteNumberError, _v3_errors.InvalidSelectListError) as error:
             _host_log("warn", f"refused UI update: {error}")
 
         _emit({"type": "frame_done", "frame_id": frame_id})

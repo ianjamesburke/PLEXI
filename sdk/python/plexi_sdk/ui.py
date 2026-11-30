@@ -23,6 +23,7 @@ from typing import Any, Literal, TypeAlias
 
 from ._keys import normalize_key
 from ._v3_errors import NonFiniteNumberError as _NonFiniteNumberError
+from ._v3_errors import InvalidSelectListError as _InvalidSelectListError
 
 # ── Design Tokens ─────────────────────────────────────────────────────────────
 
@@ -1108,10 +1109,32 @@ class DateTimePicker(Component):
 # ── Lists, Navigation & Tables ────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class ListItem:
+    """A keyed item with a label, optional detail, and named actions.
+
+    The first action is the default activation. Keys are opaque, nonblank,
+    and unique within a list. Keep the key when an item moves or changes label.
+    """
+
+    key: str
+    label: str
+    detail: str | None = None
+    actions: tuple[Action, ...] | list[Action] = ()
+
+
 class SelectList(Component):
     """Scrollable, selectable list view with keyboard and click navigation.
 
-    ``items`` may be:
+    Pass ``ListItem`` values with a stable list ``key`` to let the host own
+    selection and keyboard movement. ``initial_selection`` seeds a new list.
+    Clicking a row selects it. Enter on a row invokes its first action.
+    ``on_selection_change`` receives a ``UiValueChange`` with the selected
+    item key as its value (empty when cleared). Activating a named item
+    action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
+    and ``action_id``.
+
+    Existing positional lists also accept:
     - ``list[dict]`` with ``name`` (or ``label``) and optional ``description``,
       ``leading``, ``trailing``
     - ``list[str]`` of row labels
@@ -1133,11 +1156,36 @@ class SelectList(Component):
         *,
         selected: int | None = None,
         on_select: str | None = None,
+        key: str | None = None,
+        initial_selection: str | None = None,
+        on_selection_change: str | None = None,
     ) -> None:
         if not isinstance(items, list):
             raise TypeError(
                 f"SelectList items must be a list, got {type(items).__name__}."
             )
+        if selected_idx is not None:
+            _require_finite("SelectList.selected_idx", selected_idx)
+        if selected is not None:
+            _require_finite("SelectList.selected", selected)
+        self.scroll_height = float(_require_finite("SelectList.scroll_height", scroll_height))
+        self.key = key
+        self.initial_selection = initial_selection
+        self.on_selection_change = on_selection_change
+        if key is not None or any(isinstance(item, ListItem) for item in items):
+            if not isinstance(key, str) or not key.strip():
+                raise _InvalidSelectListError("SelectList requires a nonblank list key")
+            if on_select is not None or selected is not None or selected_idx != 0 or scroll_height != 0:
+                raise _InvalidSelectListError("Keyed SelectList accepts initial_selection and on_selection_change")
+            if initial_selection is not None and (not isinstance(initial_selection, str) or not initial_selection.strip()):
+                raise _InvalidSelectListError("SelectList initial_selection must be a nonblank item key")
+            if on_selection_change is not None and (not isinstance(on_selection_change, str) or not on_selection_change.strip()):
+                raise _InvalidSelectListError("SelectList on_selection_change must be a nonblank handler ID")
+            self.items = list(items)
+            self._validate_keyed_items()
+            return
+        if initial_selection is not None or on_selection_change is not None:
+            raise _InvalidSelectListError("Keyed selection options require a list key")
         for i, item in enumerate(items):
             if isinstance(item, (str, Component)):
                 continue
@@ -1153,14 +1201,26 @@ class SelectList(Component):
                 f"got {type(item).__name__}: {item!r}"
             )
         self.items = items
-        if selected_idx is not None:
-            _require_finite("SelectList.selected_idx", selected_idx)
-        if selected is not None:
-            _require_finite("SelectList.selected", selected)
         resolved_sel = selected if selected is not None else selected_idx
         self.selected_idx = int(resolved_sel) if resolved_sel is not None else 0
-        self.scroll_height = float(_require_finite("SelectList.scroll_height", scroll_height))
         self.on_select = on_select
+
+    def _validate_keyed_items(self) -> None:
+        keys = set()
+        for item in self.items:
+            if not isinstance(item, ListItem):
+                raise _InvalidSelectListError("Keyed SelectList items must be ListItem instances")
+            if not isinstance(item.key, str) or not item.key.strip():
+                raise _InvalidSelectListError("ListItem requires a nonblank key")
+            if item.key in keys:
+                raise _InvalidSelectListError(f"SelectList has duplicate item key {item.key!r}")
+            keys.add(item.key)
+            if not isinstance(item.label, str) or not item.label.strip():
+                raise _InvalidSelectListError("ListItem requires a nonblank label")
+            if item.detail is not None and not isinstance(item.detail, str):
+                raise _InvalidSelectListError("ListItem detail must be text")
+            if not isinstance(item.actions, (tuple, list)) or any(not isinstance(action, Action) for action in item.actions):
+                raise _InvalidSelectListError("ListItem actions must contain Action instances")
 
     def handle_key(self, event_or_key: Any, count: int | None = None, selected: int = 0) -> Any:
         """Move selection for ``j``/``k``/``up``/``down``/``g``/``G``/``home``/``end``.
@@ -1172,6 +1232,8 @@ class SelectList(Component):
         """
         if count is not None:
             return move_cursor(event_or_key, count, selected)
+        if self.key is not None:
+            return False
         nxt = move_cursor(event_or_key, len(self.items), self.selected_idx)
         if nxt is None or nxt == self.selected_idx:
             return False
@@ -1179,6 +1241,15 @@ class SelectList(Component):
         return True
 
     def to_node(self) -> dict:
+        if self.key is not None:
+            self._validate_keyed_items()
+            return {
+                "type": "keyed_select_list",
+                "_plexi_key": self.key,
+                "items": [asdict(item) for item in self.items],
+                "initial_selection": self.initial_selection,
+                "on_selection_change": self.on_selection_change,
+            }
         return {
             "type": "select_list",
             "items": self.items,
@@ -1922,7 +1993,7 @@ __all__ = [
     "Button", "Actions", "ActionBar", "TextInput", "TextEdit", "FormField",
     "Checkbox", "Toggle", "Switch", "Radio", "Slider", "Select", "DateTimePicker",
     # Lists, navigation & tables
-    "SelectList", "Breadcrumb", "Tabs", "TabBar", "Pagination",
+    "SelectList", "ListItem", "Breadcrumb", "Tabs", "TabBar", "Pagination",
     "DataTable", "Table",
     # Feedback & status
     "Banner", "ProgressBar", "Progress", "Spinner", "Skeleton", "Pending",

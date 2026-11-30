@@ -253,7 +253,7 @@ fn action_response(
         register_action(ui, env, &response);
     }
     if action.unavailable_reason.is_none() && response.clicked() {
-        out.root_actions.push(UiActionEvent {
+        out.named_actions.push(UiActionEvent {
             handler_id: action.id.clone(),
             node_key: Some(key.to_owned()),
             action_id: Some(action.id.clone()),

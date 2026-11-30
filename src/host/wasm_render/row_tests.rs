@@ -50,6 +50,7 @@ fn run_frame(ctx: &egui::Context, tree: &UiTree, events: Vec<egui::Event>) -> Fr
                         None,
                         None,
                         0,
+                        &ListSelections::default(),
                         RenderResult {
                             node_paint: Some(Vec::new()),
                             ..RenderResult::default()
@@ -102,7 +103,7 @@ fn press_at(tree: &UiTree, pos: impl Fn(&Frame) -> egui::Pos2) -> Vec<String> {
 fn node_click(tree: &UiTree, id: u32) -> Vec<String> {
     match crate::host::node_ref::activation(tree.root, &tree.nodes, id) {
         Ok(crate::host::node_ref::Activation::Action(action)) => vec![action],
-        Ok(crate::host::node_ref::Activation::Focus(_)) | Err(_) => Vec::new(),
+        _ => Vec::new(),
     }
 }
 

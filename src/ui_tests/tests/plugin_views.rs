@@ -150,6 +150,204 @@ fn view_root_cold_open_names_the_invalid_action_label() {
     assert!(h.harness().query_by_label("Restore").is_none());
 }
 
+fn keyed_list_fixture(h: &mut PlexiUiHarness, native: bool, mode: &str) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["keyed-list".to_owned(), mode.to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }.expect("open a keyed list through the pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15)).expect("first committed list frame");
+    h.focus_pane(pane).expect("list pane owns input");
+    h.run_steps(3);
+    pane
+}
+
+fn wait_for_keyed_list_label(h: &mut PlexiUiHarness, pane: u64, label: &str) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while !h.pane_has_label(pane, label) {
+        assert!(Instant::now() < deadline, "missing keyed list label {label:?}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn keyed_list_node_click_selects_and_enter_activates() {
+    use plexi_protocol::HostRequest;
+
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        let row = |h: &PlexiUiHarness| {
+            h.with_app(|app| {
+                app.windows[app.active_window].panes[&pane]
+                    .as_view()
+                    .expect("plugin pane")
+                    .semantic_state()
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.role == "list_item" && node.label.as_deref() == Some("Grant b"))
+                    .expect("pane state exposes the keyed row as a list item")
+            })
+        };
+        let reference = row(&h).r#ref.expect("keyed row has a ref");
+        let response_dir = tempfile::tempdir().expect("node click response directory");
+        let response = response_dir.path().join("click.json");
+        let click = |h: &mut PlexiUiHarness| -> serde_json::Value {
+            h.with_app_mut(|app| {
+                app.handle_pane_ipc_request(
+                    crate::broker::caller::RequestOrigin::HostSystem,
+                    HostRequest::ClickPaneNode {
+                        pane_id: pane,
+                        node_ref: reference.clone(),
+                        response_file: Some(response.to_string_lossy().into_owned()),
+                    },
+                );
+            });
+            serde_json::from_reader(std::fs::File::open(&response).unwrap()).unwrap()
+        };
+
+        h.harness().key_press(egui::Key::S);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+        assert_eq!(click(&mut h), serde_json::json!({"ok": true}));
+        assert_eq!(row(&h).selected, native, "Python selection awaits its guest frame");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        assert!(row(&h).selected);
+        assert!(h.pane_has_label(pane, "Activations: "));
+
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b");
+
+        h.harness().key_press(egui::Key::D);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        let refused = click(&mut h);
+        assert_eq!(refused["delivered"], false);
+        assert!(refused["error"].as_str().unwrap().contains("stale"));
+        assert!(h.pane_has_label(pane, "Activations: /b"));
+    }
+}
+
+#[test]
+fn keyed_list_keyboard_selection_action_and_refused_update_match_both_runtimes() {
+    for native in [true, false] {
+        let capture = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        assert!(h.pane_has_label(pane, "Activations: "));
+
+        h.harness().key_press(egui::Key::S);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+        assert!(h.pane_has_label(pane, "Selection: b"));
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b");
+
+        h.harness().key_press(egui::Key::M);
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !capture.lines().iter().any(|line| line.contains("duplicate item key")) {
+            assert!(Instant::now() < deadline, "the duplicate update was never refused");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.pane_has_label(pane, "Inventory: reorder"));
+        assert!(h.pane_has_label(pane, "Selection: b"));
+        h.harness().key_press(egui::Key::D);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        assert!(h.pane_has_label(pane, "Activations: /b"));
+    }
+}
+
+#[test]
+fn keyed_list_pointer_release_checks_the_presented_item_after_refresh() {
+    for native in [true, false] {
+        for (key, inventory, activation) in [
+            (egui::Key::S, "Inventory: reorder", "Activations: /b"),
+            (egui::Key::D, "Inventory: remove", "Activations: "),
+        ] {
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyed_list_fixture(&mut h, native, "normal");
+            let row = h.harness().get_by_label("Grant b").rect();
+            let action = h.harness().query_all_by_label("Open entry")
+                .find(|node| row.contains(node.rect().center())).expect("Grant b action").rect();
+            let pos = action.center() / h.with_app(|app| app.ctx.pixels_per_point());
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            // The harness advances 250ms per step, including each synthetic
+            // key edge. Keep the press within egui's click window while the
+            // guest asynchronously delivers the refreshed inventory.
+            let press_time = h.with_app(|app| app.ctx.input(|input| input.time)) + 0.01;
+            h.harness().input_mut().time = Some(press_time);
+            h.harness().input_mut().events.extend([egui::Event::PointerMoved(pos), button(true)]);
+            h.step();
+            h.harness().key_press(key);
+            h.step();
+            wait_for_keyed_list_label(&mut h, pane, inventory);
+            h.harness().input_mut().time = Some(press_time + 0.01);
+            h.harness().input_mut().events.push(button(false));
+            h.step();
+            h.harness().input_mut().time = None;
+            if key == egui::Key::D {
+                // Wait for a guest frame produced after the release, even
+                // when the activation count is supposed to stay at zero.
+                h.harness().key_press(egui::Key::S);
+                h.step();
+                wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+            }
+            wait_for_keyed_list_label(&mut h, pane, activation);
+            assert!(h.pane_has_label(pane, activation));
+        }
+    }
+}
+
+#[test]
+fn keyed_list_renders_empty_and_thousands_of_items_on_both_runtimes() {
+    for native in [true, false] {
+        for mode in ["empty", "large"] {
+            let mut h = PlexiUiHarness::new_sized(320.0, 240.0);
+            let pane = keyed_list_fixture(&mut h, native, mode);
+            assert!(h.pane_has_label(pane, &format!("Inventory: {mode}")));
+            if mode == "large" {
+                assert!(h.pane_has_label(pane, "Grant 0000"));
+                h.harness().key_press(egui::Key::End);
+                h.step();
+                wait_for_keyed_list_label(&mut h, pane, "Selection: 3999");
+                wait_for_keyed_list_label(&mut h, pane, "Grant 3999");
+            } else {
+                assert!(!h.pane_has_label(pane, "Open entry"));
+            }
+        }
+    }
+}
+
+#[test]
+fn screenshot_keyed_select_list_at_normal_and_narrow_width() {
+    for (width, height) in [(800.0, 600.0), (320.0, 240.0)] {
+        let mut h = PlexiUiHarness::new_sized(width, height);
+        let pane = keyed_list_fixture(&mut h, true, "normal");
+        assert!(h.pane_has_label(pane, "Grant a"));
+        assert!(h.pane_has_label(pane, "Open entry"));
+        assert_layout_surface(&mut h, "list");
+        h.save_screenshot(&evidence_png!(&format!("_{width}x{height}")))
+            .expect("keyed select list screenshot");
+    }
+}
+
 /// A plugin view of rows that hand out their width (stints 1358, 1363),
 /// decoded from the wire as a Python plugin's view arrives.
 struct RowLayoutFixture;

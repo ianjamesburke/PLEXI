@@ -109,6 +109,16 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         UiNodeData::ListItem(i) => serde_json::json!({
             "type": "ListItem", "child": i.child, "selected": i.selected, "on_select": i.on_select
         }),
+        UiNodeData::SelectList(list) => serde_json::json!({
+            "type": "select_list", "initial_selection": list.initial_selection,
+            "on_selection_change": list.on_selection_change,
+            "items": list.items.iter().map(|item| serde_json::json!({
+                "key": item.key, "label": item.label, "detail": item.detail,
+                "actions": item.actions.iter().map(|action| serde_json::json!({
+                    "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }),
         UiNodeData::Table(t) => {
             serde_json::json!({"type": "Table", "columns": t.columns, "rows": t.rows})
         }
@@ -1004,6 +1014,7 @@ fn describe_node(node: &crate::host::wasm_view::IndexedNode) -> String {
         UiNodeData::Badge(b) => ("Badge", Some(b.text.as_str())),
         UiNodeData::ListView(_) => ("ListView", None),
         UiNodeData::ListItem(_) => ("ListItem", None),
+        UiNodeData::SelectList(_) => ("SelectList", None),
         UiNodeData::Table(_) => ("Table", None),
         UiNodeData::TableRow(r) => ("TableRow", r.cells.first().map(String::as_str)),
         UiNodeData::Scroll(_) => ("Scroll", None),
