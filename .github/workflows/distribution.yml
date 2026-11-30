@@ -52,6 +52,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
+      - name: Test the SDK and every bundled plugin (pytest)
+        shell: bash
+        run: bash scripts/test-python-suites.sh
       - name: Import the persistent public macOS signing identity
         if: runner.os == 'macOS' && inputs.tag != ''
         timeout-minutes: 2

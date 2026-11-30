@@ -10,12 +10,16 @@
 // the runtime core validated by the G3 (effect roundtrip) and G5 (state
 // persistence) gates against the sysmon POC, with no subprocess involved.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[path = "wasm_view_admission.rs"]
 pub(crate) mod admission;
+#[path = "wasm_list_input.rs"]
+pub(crate) mod list_input;
 
 use crate::host::guest_text;
+use plexi_host_model::picker::RowKey;
 use std::path::{Path, PathBuf};
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
@@ -41,10 +45,99 @@ use bindings::exports::plexi::platform::lifecycle::{
 use bindings::plexi::platform::{audio_rt_control, gpu, host_log, host_state, pipes, types};
 
 pub use types::{
-    Alignment, BadgeColor, ButtonStyle, Color, Effect, IndexedNode, InputEvent, Justify, KeyEvent,
+    Action, Alignment, BadgeColor, ButtonStyle, Color, Effect, IndexedNode, InputEvent, Justify, KeyEvent,
     Modifiers, MouseButton, MouseEvent, Point, StateSnapshot, SurfaceEvent, SystemStats,
     UiNodeData, UiTree,
 };
+
+/// Host-owned selection for the keyed lists in one plugin launch.
+#[derive(Clone, Default)]
+pub(crate) struct ListSelections(RefCell<HashMap<String, ListSelection>>);
+
+#[derive(Clone)]
+pub(crate) struct ListSelection {
+    pub key: Option<RowKey>,
+    pub index: Option<usize>,
+    pub claim_focus: bool,
+}
+
+impl ListSelections {
+    pub fn retain(&self, tree: &UiTree) {
+        if self.0.borrow().is_empty() {
+            return;
+        }
+        let reachable = super::node_ref::TreeIndex::new(tree.root, &tree.nodes);
+        self.0.borrow_mut().retain(|key, _| {
+            reachable.nodes.values().any(|node| {
+                node.key == *key && matches!(node.data, UiNodeData::SelectList(_))
+            })
+        });
+    }
+
+    pub fn get(&self, list_key: &str) -> Option<ListSelection> {
+        self.0.borrow().get(list_key).cloned()
+    }
+
+    pub fn store(&self, list_key: &str, selection: ListSelection) {
+        self.0.borrow_mut().insert(list_key.to_owned(), selection);
+    }
+
+    pub fn item_selected(&self, list_key: &str, list: &types::SelectList, item_key: &str) -> bool {
+        match self.0.borrow().get(list_key) {
+            Some(selection) => selection.key.as_ref().map(RowKey::stable_id) == Some(item_key),
+            None => list.initial_selection.as_deref() == Some(item_key),
+        }
+    }
+
+    pub fn selected_key(&self, list_key: &str, list: &types::SelectList) -> Option<String> {
+        match self.0.borrow().get(list_key) {
+            Some(selection) => selection.key.as_ref().map(|key| key.stable_id().to_owned()),
+            None => list.initial_selection.clone(),
+        }
+    }
+
+    pub fn select_by_ref<E>(
+        &self,
+        click: &super::node_ref::ListItemClick,
+        deliver: impl FnOnce(types::UiValueChangeEvent) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let previous = self.get(&click.list_key);
+        let old_key = match &previous {
+            Some(selection) => selection.key.as_ref().map(RowKey::stable_id),
+            None => click.initial_selection.as_deref(),
+        };
+        let event = list_selection_change(
+            click.handler_id.as_deref(),
+            old_key,
+            Some(&click.item_key),
+        );
+        let delivered = event.is_some();
+        if let Some(event) = event {
+            deliver(event)?;
+        }
+        self.store(
+            &click.list_key,
+            ListSelection {
+                key: Some(RowKey::new("item", &click.item_key)),
+                index: None,
+                claim_focus: true,
+            },
+        );
+        Ok(delivered)
+    }
+}
+
+pub(crate) fn list_selection_change(
+    handler_id: Option<&str>,
+    old_key: Option<&str>,
+    new_key: Option<&str>,
+) -> Option<types::UiValueChangeEvent> {
+    let handler_id = handler_id?;
+    (old_key != new_key).then(|| types::UiValueChangeEvent {
+        handler_id: handler_id.to_owned(),
+        value: new_key.unwrap_or_default().to_owned(),
+    })
+}
 
 impl UiTree {
     /// Every human-readable label in the tree — text, button, and badge nodes —
@@ -68,6 +161,7 @@ impl UiTree {
                 UiNodeData::Badge(b) => Some(b.text.clone()),
                 UiNodeData::Table(t) if !t.columns.is_empty() => Some(t.columns.join("\n")),
                 UiNodeData::TableRow(r) if !r.cells.is_empty() => Some(r.cells.join("\n")),
+                UiNodeData::SelectList(list) => Some(list.items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>().join("\n")),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -104,6 +198,7 @@ pub(crate) fn children(data: &UiNodeData) -> &[u32] {
         | UiNodeData::SurfaceHeader(_)
         | UiNodeData::FooterKeys(_)
         | UiNodeData::Spinner(_)
+        | UiNodeData::SelectList(_)
         | UiNodeData::TableRow(_) => &[],
     }
 }
@@ -1055,13 +1150,20 @@ impl WasmView {
     }
 
     pub fn view(&mut self) -> wasmtime::Result<UiTree> {
+        match self.admitted_view()? {
+            Ok(tree) => Ok(tree),
+            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+        }
+    }
+
+    pub(super) fn admitted_view(&mut self) -> wasmtime::Result<Result<UiTree, String>> {
         let tree = self.lifecycle.call_view(&mut self.store)?;
         match admission::admit(&tree) {
             Ok(()) => {
                 self.last_admitted_view = Some(tree.clone());
-                Ok(tree)
+                Ok(Ok(tree))
             }
-            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+            Err(reason) => Ok(Err(reason)),
         }
     }
 
@@ -1415,15 +1517,30 @@ mod tests {
     }
 
     #[test]
-    fn view_root_refuses_previous_wit_package_before_activation() {
+    fn keyed_select_list_refuses_duplicate_item_keys() {
+        let tree = crate::host::wasm_python::decode_ui_tree(
+            r#"{"root":0,"nodes":[{"id":0,"key":"grants","data":{
+                "type":"select_list","items":[
+                    {"key":"grant:1","label":"Allow","actions":[]},
+                    {"key":"grant:1","label":"Deny","actions":[]}
+                ]
+            }}]}"#,
+        );
+        let reason = tree.unwrap_err().to_string();
+        assert!(reason.contains("duplicate item key") && reason.contains("grant:1"), "{reason}");
+    }
+
+    #[test]
+    fn keyed_select_list_refuses_previous_wit_package_before_activation() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/wasm-fixtures/timer-only-sdk-0.5.wasm");
+            .join("tests/wasm-fixtures/timer-only-sdk-0.6.wasm");
         let error = WasmView::load_with_grants_for_test(
             "test.old-sdk", &path, StateStore::ephemeral(), Grants::default(),
         ).err().expect("the immediately preceding package must be refused");
         let message = error.to_string();
-        assert!(message.contains("plexi:platform@0.5.0"), "{message}");
         assert!(message.contains("plexi:platform@0.6.0"), "{message}");
+        assert!(message.contains("plexi:platform@0.7.0"), "{message}");
+        assert!(message.contains("test.old-sdk"), "{message}");
         assert!(message.contains("rebuild against the current SDK"), "{message}");
     }
 

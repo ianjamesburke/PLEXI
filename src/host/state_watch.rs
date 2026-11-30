@@ -26,7 +26,7 @@
 //! - Notices arrive exclusively through the channel handed out by
 //!   `StateWatcher::new`. No other side effects.
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -51,6 +51,31 @@ pub struct StateChangedNotice {
     pub scope: StateScope,
 }
 
+#[cfg(not(test))]
+type StateFileWatcher = notify::RecommendedWatcher;
+#[cfg(test)]
+type StateFileWatcher = Box<dyn Watcher + Send>;
+
+fn state_file_watcher(handler: impl notify::EventHandler) -> notify::Result<StateFileWatcher> {
+    #[cfg(not(test))]
+    {
+        notify::recommended_watcher(handler)
+    }
+    #[cfg(test)]
+    {
+        // The restricted agent runner cannot start native FSEvents streams.
+        // A filesystem poll still exercises filename filtering and delivery.
+        if std::env::var_os("PLEXI_TEST_POLL_STATE_WATCH").is_some() {
+            let config = notify::Config::default()
+                .with_poll_interval(Duration::from_millis(50))
+                .with_compare_contents(true);
+            Ok(Box::new(notify::PollWatcher::new(handler, config)?))
+        } else {
+            Ok(Box::new(notify::recommended_watcher(handler)?))
+        }
+    }
+}
+
 /// Owns the lifetime of one pane's watchers + debouncer thread.
 struct WatcherHandle {
     /// Cancellation flag — set to true to signal the debouncer thread to exit.
@@ -58,7 +83,7 @@ struct WatcherHandle {
     /// Debouncer thread join handle. Joined on drop best-effort.
     thread: Option<JoinHandle<()>>,
     /// One notify watcher per watched parent directory. Held for drop.
-    _watchers: Vec<RecommendedWatcher>,
+    _watchers: Vec<StateFileWatcher>,
     /// The exact `(scope, path)` set registered, so callers can detect when a
     /// pane's resolved paths drift (e.g. `plexi context set-root`) and
     /// re-register.
@@ -155,44 +180,43 @@ impl StateWatcher {
             }
             let scope = *scope;
             let tx = raw_tx.clone();
-            let mut watcher =
-                match notify::recommended_watcher(move |res: notify::Result<Event>| {
-                    match res {
-                        Ok(ev) => {
-                            // Content changes only; macOS FSEvents reports
-                            // `Any` for many save flows — accept those too.
-                            if !matches!(
-                                ev.kind,
-                                EventKind::Modify(_)
-                                    | EventKind::Create(_)
-                                    | EventKind::Remove(_)
-                                    | EventKind::Any
-                            ) {
-                                return;
-                            }
-                            // Shared dir: only this plugin's file counts. An
-                            // atomic rename reports the destination path, so
-                            // matching the final file name is sufficient.
-                            if ev
-                                .paths
-                                .iter()
-                                .any(|p| p.file_name() == Some(file_name.as_os_str()))
-                            {
-                                let _ = tx.send(scope);
-                            }
+            let mut watcher = match state_file_watcher(move |res: notify::Result<Event>| {
+                match res {
+                    Ok(ev) => {
+                        // Content changes only; macOS FSEvents reports
+                        // `Any` for many save flows — accept those too.
+                        if !matches!(
+                            ev.kind,
+                            EventKind::Modify(_)
+                                | EventKind::Create(_)
+                                | EventKind::Remove(_)
+                                | EventKind::Any
+                        ) {
+                            return;
                         }
-                        Err(e) => log::warn!("state_watch: watcher error: {e}"),
+                        // Shared dir: only this plugin's file counts. An
+                        // atomic rename reports the destination path, so
+                        // matching the final file name is sufficient.
+                        if ev
+                            .paths
+                            .iter()
+                            .any(|p| p.file_name() == Some(file_name.as_os_str()))
+                        {
+                            let _ = tx.send(scope);
+                        }
                     }
-                }) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        log::error!(
-                            "state_watch: failed to create watcher for pane {pane_id} at {}: {e}",
-                            parent.display()
-                        );
-                        continue;
-                    }
-                };
+                    Err(e) => log::warn!("state_watch: watcher error: {e}"),
+                }
+            }) {
+                Ok(w) => w,
+                Err(e) => {
+                    log::error!(
+                        "state_watch: failed to create watcher for pane {pane_id} at {}: {e}",
+                        parent.display()
+                    );
+                    continue;
+                }
+            };
             // NonRecursive parent-dir watch: survives atomic rename (which
             // replaces the file's inode) and never descends into siblings.
             if let Err(e) = watcher.watch(&parent, RecursiveMode::NonRecursive) {

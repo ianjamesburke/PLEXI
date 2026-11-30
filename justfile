@@ -322,6 +322,10 @@ install: regen-if-stale
 sdk-dev:
     uv pip install -e sdk/python
 
+# SDK suite plus every bundled plugin suite, one result line each; needs uv only.
+python-suites:
+    bash scripts/test-python-suites.sh
+
 # Headless SDK/app contract smoke: Init -> Ready -> Render -> FrameDone.
 # Pin to the bundled runtime's minor version so uv never falls back to a
 # system Python (e.g. CommandLineTools 3.9) that predates the SDK's floor.

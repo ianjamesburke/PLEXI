@@ -70,11 +70,13 @@ pub(crate) enum Family {
     Pipes,
     Notify,
     HostRead,
+    /// A client connection to an MCP server the person configured.
+    Mcp,
     PluginTools,
 }
 
 impl Family {
-    pub(crate) const ALL: [Family; 13] = [
+    pub(crate) const ALL: [Family; 14] = [
         Family::FsRead,
         Family::FsWrite,
         Family::Network,
@@ -87,6 +89,7 @@ impl Family {
         Family::Pipes,
         Family::Notify,
         Family::HostRead,
+        Family::Mcp,
         Family::PluginTools,
     ];
 }
@@ -151,13 +154,11 @@ pub(crate) enum Mech {
     /// The manifest declaration itself: `materialize_capability_ids`
     /// auto-minted an allow row (`GrantSource::Workspace`).
     ManifestAsGrant,
-    /// `LivePythonPane::has_capability`: the id is absent from the launch
-    /// snapshot and Python has no runtime consent path.
-    PythonLaunchSet,
     /// `WasmPane`'s own `pending_capability_prompts` queue.
     WasmQueue,
-    /// `consent::gate`'s pre-checks (stint 1489): a Python consent capability
-    /// the manifest does not declare is refused before the broker is asked.
+    /// The checks in `consent.rs` that no exact grant answers: an undeclared
+    /// capability is refused before the broker is asked (stint 1489), and a
+    /// capability implicit when declared meets only a standing denial.
     PythonConsent,
     /// `PermissionMonitor::admit*` exact evaluation.
     MonitorAdmit,
@@ -227,8 +228,6 @@ pub(crate) struct Line {
 }
 
 const ROW: Mech = Mech::LaunchRow;
-const MINT: Mech = Mech::ManifestAsGrant;
-const PYSET: Mech = Mech::PythonLaunchSet;
 const PYCON: Mech = Mech::PythonConsent;
 const QUEUE: Mech = Mech::WasmQueue;
 const ADMIT: Mech = Mech::MonitorAdmit;
@@ -237,33 +236,14 @@ const ATTACH: Mech = Mech::AgentAttachment;
 
 const ONCE_REPLAY: &str = "ask: a consumed one-shot must not authorize again";
 const STALE_SESSION: &str = "ask: a grant from an earlier host session must not authorize";
-const REMINT: &str = "ask: the manifest must not re-mint an allow after revoke or expiry";
-const MANIFEST_MINT: &str = "ask: a manifest declaration must not mint an allow";
-const PY_NO_ASK: &str = "ask (waiting_for_approval): Python has no consent path and hard-denies";
 const RUNTIME_QUEUE: &str = "ask through a broker pending request, not the WasmPane queue";
 
 // Column order for every row below (see STATES):
 //   none, once, once used, session, stale session, remembered, denied, revoked, expired, manifest-only
 
-// Declared non-sensitive manifest capability, Python.
-// CUTOVER: once-used, stale session, revoked, expired and manifest-only admit.
-#[rustfmt::skip]
-const PY_NON_SENSITIVE: [Cell; 10] = [
-    deny(PYSET), admit(ROW), admit(ROW).cut(ONCE_REPLAY), admit(ROW), admit(ROW).cut(STALE_SESSION),
-    admit(ROW), deny(ROW), admit(MINT).cut(REMINT), admit(MINT).cut(REMINT), admit(MINT).cut(MANIFEST_MINT),
-];
-
-// Declared sensitive manifest capability, Python.
-// CUTOVER: once-used and stale session admit; revoked, expired and manifest-only hard-deny.
-#[rustfmt::skip]
-const PY_SENSITIVE: [Cell; 10] = [
-    deny(PYSET), admit(ROW), admit(ROW).cut(ONCE_REPLAY), admit(ROW), admit(ROW).cut(STALE_SESSION),
-    admit(ROW), deny(ROW), deny(PYSET).cut(PY_NO_ASK), deny(PYSET).cut(PY_NO_ASK), deny(PYSET).cut(PY_NO_ASK),
-];
-
-// Python consent capability (`net.http`, `fs.write`; stint 1489). Undeclared
-// is refused by the pane's gate; every declared use is an exact broker
-// request (`admit_plugin_capability`), so a once grant is spent, a stale
+// Python consent capability (`consent::CONSENT_CAPABILITIES`; stints 1489 and
+// 1238). Undeclared is refused by the pane's gate; every declared use is an
+// exact broker request (`admit_plugin_use`), so a once grant is spent, a stale
 // session grant does not answer, and revoked, expired and manifest-only ask
 // through a broker pending request. Matches the design.
 #[rustfmt::skip]
@@ -272,22 +252,22 @@ const PY_CONSENT: [Cell; 10] = [
     admit(ADMIT), deny(ADMIT), ask(ADMIT), ask(ADMIT), ask(ADMIT),
 ];
 
-// `notify` is a raw WASM id, not a `Capability`, so it can never enter the
-// Python launch set: `ShowNotification` is denied in every state, even with a
-// stored allow. Not a widening, so not marked; reported as a finding.
+// `notify` is a raw WASM id, not a `Capability`, so no Python manifest can
+// declare it: `ShowNotification` is refused as undeclared in every state, even
+// with a stored allow.
 #[rustfmt::skip]
 const PY_NOTIFY: [Cell; 10] = [
-    deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET),
-    deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET),
+    deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON),
+    deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON),
 ];
 
-// Python typed CLI operation: `cli.operations` must be in the launch set
-// (stage 1, auto-minted when declared because it only lets the plugin ask),
-// then each invocation is admitted by the monitor against the exact operation
-// binding (stage 2). Grant states apply to the stage-2 operation grant.
+// Python typed CLI operation: `cli.operations` is implicit when declared
+// (stage 1, because it only lets the plugin ask), then each invocation is
+// admitted by the monitor against the exact operation binding (stage 2). Grant
+// states apply to the stage-2 operation grant.
 #[rustfmt::skip]
 const PY_CLI_OPERATION: [Cell; 10] = [
-    deny(PYSET), admit(ADMIT), ask(ADMIT), admit(ADMIT), ask(ADMIT),
+    deny(PYCON), admit(ADMIT), ask(ADMIT), admit(ADMIT), ask(ADMIT),
     admit(ADMIT), deny(ADMIT), ask(ADMIT), ask(ADMIT), ask(ADMIT),
 ];
 
@@ -330,9 +310,9 @@ const SKIP_EVENT: Cell = Cell {
     cutover: None,
 };
 
+// An open Python pane's next file read after a revoke asks the live broker.
+const PYTHON_OPEN_AFTER_REVOKE: Cell = ask(ADMIT);
 // CUTOVER: the open pane keeps using its launch-time authority today.
-const PYTHON_OPEN_AFTER_REVOKE: Cell =
-    admit(PYSET).cut("ask through live broker admission (slice 4)");
 const WASM_OPEN_AFTER_REVOKE: Cell =
     admit(Mech::WasmAccessPolicy).cut("ask through live broker admission (slice 5)");
 
@@ -362,10 +342,10 @@ const fn na(runtime: Runtime, family: Family, reason: &'static str) -> Line {
 use Family as F;
 use Runtime as R;
 
-/// The matrix. 3 runtimes x 13 families x 10 grant states.
+/// The matrix. 3 runtimes x 14 families x 10 grant states.
 pub(crate) const TABLE: &[Line] = &[
     // ── Python plugin (LivePythonPane) ───────────────────────────────────────
-    line(R::Python, F::FsRead, &["fs.read", "fs.pick"], PY_NON_SENSITIVE),
+    line(R::Python, F::FsRead, &["fs.read", "fs.pick"], PY_CONSENT),
     line(R::Python, F::FsWrite, &["fs.write"], PY_CONSENT),
     line(R::Python, F::Network, &["net.http"], PY_CONSENT),
     na(R::Python, F::Secrets, "secrets.get is declarable but LivePythonPane has no secret effect; nothing reaches admission"),
@@ -377,11 +357,12 @@ pub(crate) const TABLE: &[Line] = &[
         R::Python,
         F::Panes,
         &["panes.read", "panes.control", "panes.spawn", "spawn.plugin", "terminal.bindings", "permissions.manage"],
-        PY_SENSITIVE,
+        PY_CONSENT,
     ),
-    line(R::Python, F::Pipes, &["pipe.open"], PY_NON_SENSITIVE),
+    line(R::Python, F::Pipes, &["pipe.open"], PY_CONSENT),
     line(R::Python, F::Notify, &["notify"], PY_NOTIFY),
-    line(R::Python, F::HostRead, &["logs.read", "mcp.client"], PY_NON_SENSITIVE),
+    line(R::Python, F::HostRead, &["logs.read"], PY_CONSENT),
+    line(R::Python, F::Mcp, &["mcp.client"], PY_CONSENT),
     na(R::Python, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── Native WASM plugin (WasmPane) ────────────────────────────────────────
     line(R::Wasm, F::FsRead, &["fs:read:<ws>"], WASM_CONSENT),
@@ -395,7 +376,8 @@ pub(crate) const TABLE: &[Line] = &[
     line(R::Wasm, F::Panes, &["open-pane", "spawn.plugin"], WASM_CONSENT),
     na(R::Wasm, F::Pipes, "pipe.open is granted at load through Grants (manifest pipe.open), not request-capability"),
     line(R::Wasm, F::Notify, &["notify"], WASM_CONSENT),
-    na(R::Wasm, F::HostRead, "the WIT surface has no host log or MCP effect"),
+    na(R::Wasm, F::HostRead, "the WIT surface has no host log effect"),
+    na(R::Wasm, F::Mcp, "the WIT surface has no MCP effect"),
     na(R::Wasm, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── CLI/agent adapter (ActorType::Agent) ─────────────────────────────────
     na(R::Agent, F::FsRead, "the harness reads files natively; no brokered read tool exists"),
@@ -410,6 +392,7 @@ pub(crate) const TABLE: &[Line] = &[
     na(R::Agent, F::Pipes, "agents have no directed-pipe effect; pipes are plugin-to-plugin"),
     na(R::Agent, F::Notify, "plexi notify has no admission call site"),
     na(R::Agent, F::HostRead, "plexi log reads have no admission call site"),
+    na(R::Agent, F::Mcp, "agents hold their own MCP connections; no brokered connection exists"),
     line(R::Agent, F::PluginTools, &["probe.add"], EXACT),
 ];
 
@@ -427,7 +410,7 @@ pub(crate) const INSTALL_YES: &[(Runtime, Family, &[&str], Cell)] = &[
         R::Python,
         F::Panes,
         &["spawn.plugin"],
-        deny(PYSET).cut(PY_NO_ASK),
+        ask(ADMIT),
     ),
     (
         R::Wasm,
@@ -454,7 +437,7 @@ pub(crate) const PYTHON_UNPROBED: &[(&str, &str)] = &[
     ),
     (
         "timer",
-        "not consulted through LivePythonPane::has_capability",
+        "implicit when declared (consent::IMPLICIT_CAPABILITIES); pinned by consent_tests",
     ),
     (
         "audio.record",
@@ -508,7 +491,7 @@ pub(crate) const WASM_UNPROBED: &[(&str, &str)] = &[
 /// (runtime, family) pairs each driver observes. The coverage test checks
 /// this against the table, so a line no driver checks fails loudly.
 pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
-    // The live FileRead driver covers fs.read. fs.pick uses the launch-set driver.
+    // The live FileRead driver covers fs.read. fs.pick uses the gate driver.
     (R::Python, F::FsRead, "python_file_read_admission_matrix"),
     (R::Python, F::FsWrite, "python_runtime_admission_matrix"),
     (R::Python, F::Network, "python_runtime_admission_matrix"),
@@ -517,6 +500,7 @@ pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
     (R::Python, F::Pipes, "python_runtime_admission_matrix"),
     (R::Python, F::Notify, "python_runtime_admission_matrix"),
     (R::Python, F::HostRead, "python_runtime_admission_matrix"),
+    (R::Python, F::Mcp, "python_runtime_admission_matrix"),
     (R::Wasm, F::FsRead, "wasm_runtime_admission_matrix"),
     // The live FileWrite driver covers remembered and revoked grants.
     // The request driver covers the other grant states.
@@ -677,7 +661,8 @@ pub(crate) fn drive_exact(
             .records_mut()
             .iter_mut()
             .find(|record| {
-                record.target_id == tool
+                record.binding_schema >= 1
+                    && record.target_id == tool
                     && record.decision == Decision::Allow
                     && record.duration == duration
             })
@@ -767,7 +752,7 @@ fn matrix_has_one_line_per_runtime_and_family_and_every_line_is_driven() {
             }
         }
     }
-    assert_eq!(TABLE.len(), 39);
+    assert_eq!(TABLE.len(), 42);
 }
 
 #[test]
@@ -1035,7 +1020,7 @@ fn subscription_timeline() -> Arc<Mutex<PluginTimeline>> {
 }
 
 fn subscription_service() -> HostSubscriptionService {
-    HostSubscriptionService::new_for_test(GrantStore::default(), subscription_timeline())
+    HostSubscriptionService::new_for_test([], subscription_timeline())
 }
 
 fn classify_subscription(
@@ -1393,6 +1378,7 @@ def view():
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    // `Ask` is a parked read: the prompt waits and no reply reached the guest.
     let read = |pane: &mut LivePythonPane, number: usize| {
         let input = PlexiInput::synthetic(
             vec![egui::Event::Key {
@@ -1406,29 +1392,45 @@ def view():
         );
         pane.handle_key(&input);
         let prefix = format!("read {number}: ");
-        let title = wait_for_title(pane, &prefix);
-        match &title[prefix.len()..] {
-            "00ff2a" => Outcome::Admit,
-            "missing capability fs.read" => Outcome::Deny,
-            result => panic!("unexpected Python file-read result: {result}"),
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
+        loop {
+            pane.background_tick();
+            let title = pane.display_name();
+            if pane.has_pending_capability_prompt() {
+                assert!(
+                    !title.starts_with(&prefix),
+                    "a parked read answered: {title}"
+                );
+                return Outcome::Ask;
+            }
+            if let Some(result) = title.strip_prefix(&prefix) {
+                return match result {
+                    "00ff2a" => Outcome::Admit,
+                    "missing capability fs.read" => Outcome::Deny,
+                    denied if denied.starts_with("fs.read is denied for ") => Outcome::Deny,
+                    result => panic!("unexpected Python file-read result: {result}"),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no read result; title is {title:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     };
 
-    let instance = super::principal::PluginInstance::new(PLUGIN, Some(4));
-    for (state, cell) in STATES.into_iter().zip(PY_NON_SENSITIVE) {
+    for (state, cell) in STATES.into_iter().zip(PY_CONSENT) {
         let profile = ws.join(format!("profile-{state:?}"));
+        // The monitor is cached by the canonical path, so the folder exists first.
+        std::fs::create_dir_all(&profile).unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.clone());
         let monitor = PermissionMonitor::for_profile(&profile).unwrap();
-        let declared = if plugin_declares(state) {
-            std::collections::HashSet::from([Capability::FsRead])
-        } else {
-            std::collections::HashSet::new()
-        };
-        seed_plugin_capability(&monitor, PLUGIN, ws, "fs.read", state);
-        let (permissions, mint) = monitor.plan_plugin_permissions(&instance, ws, &declared, vec![]);
-        let ids = |set: &std::collections::HashSet<Capability>| {
-            set.iter().map(|cap| cap.as_str().to_string()).collect()
-        };
+        let declared: Vec<String> = plugin_declares(state)
+            .then(|| Capability::FsRead.as_str().to_string())
+            .into_iter()
+            .collect();
+        // A coarse row of the kind the launch mint wrote. It authorises nothing.
+        seed_plugin_capability(&monitor, PLUGIN, ws, "fs.read", GrantState::Remembered);
         let mut pane = LivePythonPane::launch_for_test(PythonLaunchConfig {
             plugin_id: PLUGIN.into(),
             plugin_dir: ws.to_path_buf(),
@@ -1436,8 +1438,9 @@ def view():
             module_name: "main".into(),
             launch_args: vec![],
             workspace_root: ws.to_path_buf(),
-            capabilities: ids(&permissions.capabilities),
-            declared_capabilities: ids(&declared),
+            // Even a launch snapshot naming the capability admits nothing.
+            capabilities: declared.clone(),
+            declared_capabilities: declared,
             allowed_hosts: vec![],
             theme: Default::default(),
             state_scopes: vec![crate::host::state_scope::StateScope::Context],
@@ -1449,17 +1452,29 @@ def view():
             pane_id: 4,
             context_id: 9,
         });
-        monitor.commit_capability_mint(mint);
         wait_for_title(&mut pane, "ready");
+        if state != GrantState::None {
+            let message = serde_json::json!({"type": "file_read", "path": "probe.bin"});
+            let decided = drive_exact(&monitor, state, "fs.read", &|_posture| {
+                pane.admit_for_test("fs.read", &message)
+            });
+            assert_eq!(decided, cell.outcome, "fs.read {state:?} at the broker");
+        }
         assert_eq!(read(&mut pane, 1), cell.outcome, "fs.read {state:?}");
         if state == GrantState::Remembered {
-            let grant_id = monitor.store().records()[0].grant_id.clone();
+            let grant_id = monitor
+                .store()
+                .records()
+                .iter()
+                .find(|record| record.binding_schema == 1)
+                .expect("the remembered allow")
+                .grant_id
+                .clone();
             assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
-            // CUTOVER (slice 4): the open pane should ask on the next read.
             assert_eq!(
                 read(&mut pane, 2),
                 PYTHON_OPEN_AFTER_REVOKE.outcome,
-                "open pane retains fs.read"
+                "the open pane's next read asks"
             );
         }
     }
@@ -1624,13 +1639,6 @@ fn cutover_cells_are_enumerated() {
         &WASM_OPEN_AFTER_REVOKE,
     );
 
-    const PYTHON_STATES: &[&str] = &[
-        "OnceUsed",
-        "SessionStale",
-        "Revoked",
-        "Expired",
-        "ManifestOnly",
-    ];
     const WASM_STATES: &[&str] = &[
         "None",
         "OnceUsed",
@@ -1640,10 +1648,6 @@ fn cutover_cells_are_enumerated() {
         "ManifestOnly",
     ];
     let expected = [
-        ("Python/FsRead/fs.read, fs.pick", PYTHON_STATES),
-        ("Python/Panes/panes.read, panes.control, panes.spawn, spawn.plugin, terminal.bindings, permissions.manage", PYTHON_STATES),
-        ("Python/Pipes/pipe.open", PYTHON_STATES),
-        ("Python/HostRead/logs.read, mcp.client", PYTHON_STATES),
         ("Wasm/FsRead/fs:read:<ws>", WASM_STATES),
         ("Wasm/FsWrite/fs:write:<ws>", WASM_STATES),
         ("Wasm/Network/net:fetch:api.test", WASM_STATES),
@@ -1651,9 +1655,7 @@ fn cutover_cells_are_enumerated() {
         ("Wasm/Clipboard/clipboard.read, clipboard.write", WASM_STATES),
         ("Wasm/Panes/open-pane, spawn.plugin", WASM_STATES),
         ("Wasm/Notify/notify", WASM_STATES),
-        ("Python/Panes/spawn.plugin", &["InstallYes"]),
         ("Wasm/Panes/open-pane, spawn.plugin", &["InstallYes"]),
-        ("Python/FsRead/fs.read", &["OpenPaneAfterRevoke"]),
         ("Wasm/FsWrite/fs:write:<ws>", &["OpenPaneAfterRevoke"]),
     ]
     .into_iter()
@@ -1734,23 +1736,25 @@ fn install_yes_probe() {
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
         for probe in *ids {
             let outcome = match runtime {
+                // A declared consent capability is decided at each use.
                 Runtime::Python => {
-                    let cap = crate::app::permissions::Capability::try_from(*probe).unwrap();
-                    let declared = std::iter::once(cap).collect();
-                    let granted = monitor
-                        .materialize_plugin_permissions(
-                            &super::principal::PluginInstance::new(id.as_str(), None),
-                            &cwd,
-                            &declared,
-                            Vec::new(),
-                        )
-                        .capabilities
-                        .contains(&cap);
-                    if granted {
-                        Outcome::Admit
-                    } else {
-                        Outcome::Deny
-                    }
+                    assert!(crate::host::wasm_python::is_consent_capability(probe));
+                    outcome_of(&monitor.admit_plugin_capability(
+                        AdmitRequest {
+                            call_id: "install-yes",
+                            tool: probe,
+                            input_json: "{}",
+                            principal: &Principal::plugin_in_pane(id.as_str(), 4),
+                            actor_scope: ActorScope::User,
+                            trust_origin: "host",
+                            workspace_root: &cwd,
+                            context_id: 9,
+                            package_id: "",
+                            instance_id: 4,
+                            target_type: TargetType::Capability,
+                        },
+                        "install --yes probe",
+                    ))
                 }
                 _ => {
                     let declared = std::iter::once(probe.to_string()).collect();

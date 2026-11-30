@@ -1,5 +1,207 @@
 use super::*;
 
+fn toggle_minimap(h: &mut HostHarness) {
+    h.app
+        .dispatch_host_action(crate::host::keys::Action::ToggleMinimap, &h.ctx);
+}
+
+fn minimap_child_context(h: &mut HostHarness) -> usize {
+    let parent = h.app.router.active();
+    let child = h
+        .app
+        .new_child_context(crate::pane_ops::ChildContextSpec::single_terminal(
+            None,
+            parent.name.to_string(),
+            parent.root.clone(),
+            true,
+            false,
+            None,
+        ))
+        .expect("create a Portal-backed child context");
+    h.app
+        .router
+        .position(|context| context.context_id == child.context_id)
+        .unwrap()
+}
+
+#[test]
+fn minimap_opt_in_startup_restore() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    h.add_focused_terminal();
+    h.app.new_page_right();
+    assert_eq!(h.app.windows.len(), 2);
+    if !h.app.minimap_visible() {
+        toggle_minimap(&mut h);
+    }
+    assert!(h.app.save_workspace_now());
+
+    let restored = HostHarness::from_profile_dir(h.profile_dir());
+    assert_eq!(restored.app.windows.len(), 2);
+    assert!(
+        !restored.app.minimap_visible(),
+        "a fresh session starts hidden"
+    );
+}
+
+#[test]
+fn minimap_opt_in_new_window() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    h.add_test_pane();
+    h.app.new_page_right();
+    assert_eq!(h.app.windows.len(), 2);
+    assert!(
+        !h.app.minimap_visible(),
+        "a new window keeps the default hidden"
+    );
+
+    toggle_minimap(&mut h);
+    h.app.new_page_right();
+    assert!(
+        h.app.minimap_visible(),
+        "a new window keeps an explicit show"
+    );
+    toggle_minimap(&mut h);
+    h.app.new_page_right();
+    assert!(
+        !h.app.minimap_visible(),
+        "a new window keeps an explicit hide"
+    );
+    assert_eq!(h.app.windows.len(), 4);
+}
+
+#[test]
+fn minimap_opt_in_move_pane_to_new_window() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    let moved = h.add_focused_terminal();
+    assert!(h.app.move_focused_pane_to_row_boundary(true));
+    assert_eq!(h.app.windows.len(), 2);
+    assert_eq!(h.app.active_focused_pane_id(), Some(moved));
+    assert!(
+        !h.app.minimap_visible(),
+        "moving a pane keeps the default hidden"
+    );
+    toggle_minimap(&mut h);
+    assert!(h.app.move_focused_pane_to_row_boundary(false));
+    assert!(
+        h.app.minimap_visible(),
+        "moving a pane keeps an explicit show"
+    );
+    toggle_minimap(&mut h);
+    assert!(h.app.move_focused_pane_to_row_boundary(true));
+    assert!(
+        !h.app.minimap_visible(),
+        "moving a pane keeps an explicit hide"
+    );
+}
+
+#[test]
+fn minimap_opt_in_context_switch() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    let parent_pane = h.add_assistant_pane();
+    h.focus_pane(parent_pane);
+    let child = minimap_child_context(&mut h);
+    let context = h.app.router.get(child);
+    // Seed a second child window before visiting the context.
+    h.app.windows.push(crate::host::context::Window {
+        name: String::new(),
+        path: context.root.clone(),
+        tree: egui_tiles::Tree::empty("minimap-opt-in-child-second-window"),
+        panes: Default::default(),
+        focused_pane: None,
+        zoomed_pane: None,
+        grid_x: 1,
+        grid_y: 0,
+        window_id: h.app.next_window_id,
+        context_id: context.context_id,
+        tree_history: Default::default(),
+    });
+    h.app.next_window_id += 1;
+
+    h.app.switch_workspace(child);
+    assert!(
+        !h.app.minimap_visible(),
+        "first visit to a multi-window context starts hidden"
+    );
+    toggle_minimap(&mut h);
+    h.app.switch_workspace(0);
+    assert!(!h.app.minimap_visible());
+    h.app.switch_workspace(child);
+    assert!(h.app.minimap_visible());
+    toggle_minimap(&mut h);
+    h.app.switch_workspace(0);
+    toggle_minimap(&mut h);
+    h.app.switch_workspace(child);
+    assert!(!h.app.minimap_visible());
+    h.app.switch_workspace(0);
+    assert!(h.app.minimap_visible());
+}
+
+#[test]
+fn minimap_opt_in_portal_dissolve() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane();
+    h.focus_pane(pane);
+    toggle_minimap(&mut h);
+    toggle_minimap(&mut h);
+    let child = minimap_child_context(&mut h);
+    let child_id = h.app.router.get(child).context_id;
+    h.app.switch_workspace(child);
+    h.app.new_page_right();
+    assert_eq!(h.app.windows.len(), 3);
+
+    h.app.dissolve_portal(child_id);
+    assert_eq!(h.app.router.len(), 1);
+    assert_eq!(h.app.windows.len(), 2);
+    assert!(
+        !h.app.minimap_visible(),
+        "promoted windows keep the parent's explicit hide"
+    );
+}
+
+#[test]
+fn minimap_opt_in_close_window() {
+    let _experiments = crate::release::set_test_experiments(&[]);
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane();
+    h.focus_pane(pane);
+    let child = minimap_child_context(&mut h);
+    h.app.switch_workspace(child);
+    h.app.new_page_right();
+    assert_eq!(h.app.windows.len(), 3);
+    let background_window = h.app.active_window;
+    if !h.app.minimap_visible() {
+        toggle_minimap(&mut h);
+    }
+    toggle_minimap(&mut h);
+    h.app.switch_workspace(0);
+    toggle_minimap(&mut h);
+    assert!(h.app.minimap_visible());
+
+    h.app.delete_window(background_window);
+    assert_eq!(h.app.windows.len(), 2);
+    assert!(
+        h.app.minimap_visible(),
+        "closing a background window keeps the active choice"
+    );
+    h.app.switch_workspace(child);
+    assert!(
+        !h.app.minimap_visible(),
+        "closing a background window keeps its context's choice"
+    );
+
+    h.app.delete_window(h.app.active_window);
+    assert_eq!(h.app.router.len(), 1);
+    assert!(
+        h.app.minimap_visible(),
+        "closing the last child window restores the parent's choice"
+    );
+}
+
 #[test]
 fn minimap_shortcut_without_experiments_toggles_bottom_right() {
     let _experiments = crate::release::set_test_experiments(&[]);
@@ -19,7 +221,7 @@ fn minimap_shortcut_without_experiments_toggles_bottom_right() {
     };
     frame_with_events(&mut h, vec![press()]);
     assert!(
-        h.app.minimap.visible,
+        h.app.minimap_visible(),
         "shortcut must show minimap without experiments"
     );
     let rect = crate::render::minimap::minimap_panel_rect(
@@ -47,7 +249,7 @@ fn minimap_shortcut_without_experiments_toggles_bottom_right() {
         }],
     );
     frame_with_events(&mut h, vec![press()]);
-    assert!(!h.app.minimap.visible, "shortcut must hide minimap");
+    assert!(!h.app.minimap_visible(), "shortcut must hide minimap");
 }
 
 #[test]
@@ -6192,6 +6394,7 @@ fn a_refused_python_open_drops_its_waiting_sends() {
         )
         .expect("launch opener plugin")
         .expect("opener pane id");
+    python_runtime_mut(&mut h, opener).remember_declared_for_test();
     let refused = format!("opener:refused:{PIPE}:in_use");
     let start = std::time::Instant::now();
     while python_pane_title(&h, opener).as_deref() != Some(refused.as_str()) {
@@ -6247,12 +6450,16 @@ fn write_pipe_probe_app(dir: &std::path::Path, id: &str, capabilities: &[&str], 
     std::fs::write(dir.join("main.py"), main_py).expect("write probe main.py");
 }
 
+/// Launch the probe with every capability it declares already allowed.
 fn launch_pipe_probe(h: &mut HostHarness, dir: &std::path::Path, args: &[String]) -> u64 {
     h.app.trust_plugin_path_for_test(&dir.to_string_lossy());
-    h.app
+    let pane = h
+        .app
         .launch_view_by_path_with_layout_no_review_modal(&dir.to_string_lossy(), None, None, args)
         .expect("launch probe plugin")
-        .expect("probe pane id")
+        .expect("probe pane id");
+    python_runtime_mut(h, pane).remember_declared_for_test();
+    pane
 }
 
 fn python_runtime_mut(
@@ -7271,6 +7478,7 @@ fn python_relaunch_retires_the_old_guests_directed_pipes() {
         )
         .expect("launch sender plugin")
         .expect("sender pane id");
+    python_runtime_mut(&mut h, sender).remember_declared_for_test();
     let (receiver_pane, receiver_inbox) = pipe_test_view(receiver);
     h.app.windows[win]
         .panes
@@ -11993,6 +12201,7 @@ fn mcp_reply_reaches_guest_while_window_hidden() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
 
     // `display_name` surfaces the guest's `set_title` (falling back to the
     // plugin id before the first one lands) — host-side state updated on
@@ -12158,8 +12367,9 @@ fn guest_title_log_and_stderr_text_are_escaped_and_capped() {
     );
 }
 
-/// Write a Python fixture plugin whose `init` runs `body` (indented code).
-fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str) {
+/// Write a Python fixture whose `init` runs `body` (indented code) and whose
+/// `view()` returns the given expression.
+fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str, view: &str) {
     std::fs::write(
         dir.join("manifest.toml"),
         format!(
@@ -12178,7 +12388,7 @@ fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str) {
              def update(event):\n\
              \x20   return []\n\n\
              def view():\n\
-             \x20   return Column([])\n"
+             \x20   return {view}\n"
         ),
     )
     .expect("write main.py");
@@ -12209,8 +12419,8 @@ fn wait_for_pane_error(h: &mut HostHarness, pane_id: PaneId, needle: &str) -> St
     }
 }
 
-/// Stint 1344: a decoder error that quotes the guest's own value (an unknown
-/// node type) reaches the pane and the log escaped and capped.
+/// A rejected tree can quote the guest's unknown node type. The pane keeps
+/// the refusal escaped and capped and leaves the fatal error empty.
 #[test]
 fn guest_decode_error_is_escaped_before_it_reaches_the_pane() {
     let tmp = tempfile::tempdir().expect("plugin dir");
@@ -12218,23 +12428,48 @@ fn guest_decode_error_is_escaped_before_it_reaches_the_pane() {
         tmp.path(),
         "decode-error-probe",
         "\x20   _emit({'type': 'component_tree', 'frame_id': 1, 'tree': {'root': 0, 'nodes': [{'id': 0, 'key': 'k', 'data': {'type': 'EVIL\\x1b[31m\\n' + 'B' * 5000}}]}})",
+        // A valid tree commit would clear the refusal before the test reads it.
+        "None",
     );
     let mut h = HostHarness::new();
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
-    let error = wait_for_pane_error(&mut h, pane_id, "unsupported CPython-WASM UINode type");
+    let start = std::time::Instant::now();
+    let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+    let refusal = loop {
+        h.run_frames(1);
+        let pane = python_runtime_mut(&mut h, pane_id);
+        assert_eq!(
+            pane.error(),
+            None,
+            "a refused view must keep the pane running"
+        );
+        if let Some(refusal) = pane.view_refusal() {
+            break refusal.to_owned();
+        }
+        assert!(start.elapsed() < timeout, "view refusal never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     assert!(
-        !error
+        refusal.contains("unsupported CPython-WASM UINode type"),
+        "{:?}",
+        refusal.chars().take(120).collect::<String>()
+    );
+    assert!(
+        !refusal
             .chars()
             .any(crate::host::guest_text::is_unsafe_to_print),
         "{:?}",
-        error.chars().take(80).collect::<String>()
+        refusal.chars().take(80).collect::<String>()
     );
     assert!(
-        error.contains("EVIL\\u{1b}[31m\\n"),
+        refusal.contains("EVIL\\u{1b}[31m\\n"),
         "{:?}",
-        error.chars().take(120).collect::<String>()
+        refusal.chars().take(120).collect::<String>()
     );
-    assert!(error.ends_with(crate::host::guest_text::TRUNCATED));
+    assert!(
+        refusal.ends_with(crate::host::guest_text::TRUNCATED),
+        "view refusal must end with [truncated]"
+    );
 }
 
 /// Stint 1344: the exception line read from a guest traceback on stderr is
@@ -12247,6 +12482,7 @@ fn guest_stderr_exception_is_escaped_before_it_reaches_the_pane() {
         "stderr-exception-probe",
         "\x20   sys.stderr.write('Traceback (most recent call last):\\n  File \"main.py\", line 1, in init\\nRuntimeError: EXCMARK\\x1b]0;forged\\x07' + 'C' * 5000 + '\\n')\n\
          \x20   sys.stderr.flush()",
+        "Column([])",
     );
     let mut h = HostHarness::new();
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
@@ -12338,6 +12574,7 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
          \x20   sys.stderr.write('ERR' + H + '\\n')\n\
          \x20   sys.stderr.flush()\n\
          \x20   _emit({'type': 'set_title', 'title': 'DONE'})",
+        "Column([])",
     );
     // Declare what a plugin may declare, so the messages get past their
     // capability gates and reach the host's own handling and its log lines.
@@ -12388,14 +12625,15 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
                     .expect("remember consent grant");
                 continue;
             }
-            let mut store = monitor.store();
-            store.record(crate::broker::GrantRecord::plugin_capability(
-                "hostile-messages-probe",
-                tmp.path(),
-                crate::app::permissions::Capability::try_from(capability).expect(capability),
-                crate::broker::Decision::Allow,
-            ));
-            store.save();
+            monitor.seed_grants_for_test(
+                [crate::broker::GrantRecord::plugin_capability(
+                    "hostile-messages-probe",
+                    tmp.path(),
+                    crate::app::permissions::Capability::try_from(capability).expect(capability),
+                    crate::broker::Decision::Allow,
+                )],
+                crate::broker::gate::TestGrantSeed::Seal,
+            );
         }
     }
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
@@ -12425,11 +12663,12 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
         "spawn.plugin",
         "panes.spawn",
         "panes.control",
+        "fs.read",
         "fs.write",
         "net.http",
     ] {
         // Stint 1489: consent capabilities are exact broker requests.
-        let mechanism = if matches!(effect, "fs.write" | "net.http") {
+        let mechanism = if crate::host::wasm_python::is_consent_capability(effect) {
             "grant_store"
         } else {
             "python_launch_set"
@@ -12790,6 +13029,7 @@ fn experiment_off_blocks_mcp_client_and_spawns_no_server_process() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
     let python_title = |h: &HostHarness| -> Option<String> {
         h.app.windows[h.app.active_window]
             .panes
@@ -12868,6 +13108,7 @@ fn experiment_on_allows_mcp_client_and_spawns_the_server_process() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
     let python_title = |h: &HostHarness| -> Option<String> {
         h.app.windows[h.app.active_window]
             .panes
@@ -17512,7 +17753,7 @@ mod attention_review {
         let mut h = HostHarness::new();
         h.run_frames(2);
         let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
-        let grants_before = monitor.store().records().len();
+        let grants_before = monitor.grant_store().records().len();
 
         let ask_file =
             crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-ask", "json");
@@ -17578,7 +17819,7 @@ mod attention_review {
                 .as_deref(),
             Some("9:16")
         );
-        assert_eq!(monitor.store().records().len(), grants_before);
+        assert_eq!(monitor.grant_store().records().len(), grants_before);
 
         // Complete continuation and reconcile by session_id
         let comp_file =
@@ -19718,6 +19959,7 @@ fn real_python_apps_open_and_exchange_directed_pipe_end_to_end() {
         )
         .expect("launch receiver plugin")
         .expect("receiver pane id");
+    python_runtime_mut(&mut h, receiver_pane_id).remember_declared_for_test();
 
     let start = std::time::Instant::now();
     while python_pane_title(&h, receiver_pane_id).as_deref() != Some("receiver:ready") {
@@ -19745,6 +19987,7 @@ fn real_python_apps_open_and_exchange_directed_pipe_end_to_end() {
         )
         .expect("launch sender plugin")
         .expect("sender pane id");
+    python_runtime_mut(&mut h, sender_pane_id).remember_declared_for_test();
 
     let start = std::time::Instant::now();
     loop {
@@ -20114,6 +20357,7 @@ fn python_and_wasm_views_open_exchange_refuse_and_close_directed_pipes() {
         )
         .expect("launch python peer")
         .expect("python pane id");
+    python_runtime_mut(&mut h, python).remember_declared_for_test();
     // Installed after the launch rebuilt the layout; hidden frames only, so
     // no render pass prunes these tiles.
     insert_wasm_fixture_pane(&mut h, win, wasm, "pipe-peer");

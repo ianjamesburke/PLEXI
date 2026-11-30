@@ -4113,7 +4113,7 @@ impl PlexiApp {
                 // in this step against the pane's committed tree. No paint
                 // runs in between, so a hidden window still gets its answer.
                 use crate::host::node_ref::{Activation, ActivationFailure};
-                let result: Result<Activation, ActivationFailure> = (|| {
+                let result: Result<Option<Activation>, ActivationFailure> = (|| {
                     let reference = crate::host::node_ref::NodeRef::parse(node_ref)?;
                     let Some((win_idx, _tile_id)) = self.find_pane_in_any_window(*pane_id) else {
                         return Err(format!("pane {pane_id} not found").into());
@@ -4138,11 +4138,11 @@ impl PlexiApp {
                         )
                         .into());
                     }
-                    let activation = view_pane.runtime.activate_node(&reference)?;
+                    let activation = view_pane.runtime.activate_node(&reference, response_file.as_deref())?;
                     // Focus is host input state: the field can only take it
                     // while its pane owns input. If the pane cannot take
                     // input, the focus request is withdrawn and refused.
-                    if matches!(activation, Activation::Focus(_)) && !self.pane_navigate(*pane_id) {
+                    if matches!(activation, Some(Activation::Focus(_))) && !self.pane_navigate(*pane_id) {
                         if let Some(view_pane) = self.windows[win_idx]
                             .panes
                             .get_mut(pane_id)
@@ -4156,7 +4156,8 @@ impl PlexiApp {
                     Ok(activation)
                 })();
                 let json = match &result {
-                    Ok(activation) => {
+                    Ok(None) => return, // The Python checkpoint owns the reply.
+                    Ok(Some(activation)) => {
                         log::info!(
                             "pane_ipc: click_pane_node activated pane_id={pane_id} ref={node_ref} activation={activation:?}"
                         );

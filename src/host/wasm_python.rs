@@ -6,7 +6,7 @@
 //! subprocess path when the CPython WASM bundle is unavailable.
 
 use crate::host::guest_text;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(test)]
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use super::plugin_state::{self, CommitError, PluginState, Revision};
+use super::state_scope::{StateFormat, StateScope};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::{Engine as WasmtimeEngine, Linker, Module, Store, UpdateDeadline};
@@ -33,19 +36,20 @@ use crate::app::registry::RuntimeExecution;
 
 use super::wasm_frame::repaint_delay_until;
 use super::wasm_view::admission;
+use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
-    BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
+    Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
-    ScrollNode, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
-    TextNode, UiActionEvent, UiNodeData, UiTree, ViewRoot,
+    ListItem, ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
+    ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
 use super::wasm_view::bindings::plexi::platform::types::{
     DeclareToolsEffect, FileReadEffect, FileWriteEffect, HttpFetchEffect, InputEvent, KeyEvent,
-    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect, UiValueChangeEvent,
+    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect,
 };
-use super::wasm_view::{Alignment, Justify};
+use super::wasm_view::{Alignment, Justify, ListSelections};
 #[cfg(test)]
 use super::wasm_view::{Effect, Grants, StateStore, WasmView};
 
@@ -631,21 +635,6 @@ pub enum WasmPythonError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("read persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ReadState {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("parse persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ParseState {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    #[error("persisted plugin state at {path} must be a JSON object, got {found}")]
-    #[cfg(test)]
-    StateNotObject { path: PathBuf, found: &'static str },
     #[error("invalid seed state: {0}")]
     HeadlessSeed(String),
     #[error("bridge JSON error: {0}")]
@@ -1454,6 +1443,9 @@ pub struct LivePythonPane {
     plugin_id: String,
     title: Option<String>,
     tree: Option<Arc<PythonUiTree>>,
+    list_selections: ListSelections,
+    list_action_serial: u64,
+    list_action_checks: HashMap<u64, ListActionCheck>,
     /// Monotonic generation of `tree`. Bumped on every swap (commit, reset) so
     /// the renderer's host-owned edit buffers can tell a newly committed guest
     /// tree from a repaint of the same stale one (stint 0720).
@@ -1504,10 +1496,16 @@ pub struct LivePythonPane {
     perf_ui_render: std::time::Duration,
     perf_canvas_render: std::time::Duration,
     /// Per-scope in-memory copy of persisted state, keyed by declared scope.
-    /// Each entry also caches a content digest of the backing file from the last
-    /// successful read/write so a persist can detect an external write that
-    /// landed since (disk wins — see `save_state`).
-    persisted_states: HashMap<crate::host::state_scope::StateScope, ScopeState>,
+    persisted_states: HashMap<StateScope, ScopeState>,
+    state_save_tx: crate::app::ui_mailbox::UiMailbox<StateSaveCompletion>,
+    state_save_rx: crate::app::ui_mailbox::MailboxReceiver<StateSaveCompletion>,
+    state_saves: VecDeque<PendingStateSave>,
+    state_save_history: HashMap<u64, StateSaveReceipt>,
+    /// Evictable receipts keyed by submission sequence, with guest IDs as values.
+    resolved_state_save_receipts: BTreeMap<u64, u64>,
+    highest_state_save_id: Option<u64>,
+    next_state_save: u64,
+    deferred_state_notices: HashSet<StateScope>,
     /// The root of this pane's context, refreshed by the host on every `ui`
     /// pass. State paths resolve against this at persist time, so
     /// `plexi context set-root` redirects where context-scoped state lands
@@ -1517,7 +1515,7 @@ pub struct LivePythonPane {
     http_rx: std::sync::mpsc::Receiver<(String, crate::host::services::HttpResponse)>,
     /// Live MCP server processes this pane opened (stint 0382), keyed by the
     /// configured server id. Dropped with the pane, which kills every child.
-    mcp_connections: HashMap<String, crate::host::mcp_client::McpConnection>,
+    mcp_connections: connections::McpLinks,
     /// User-owned `mcp_servers.toml`, loaded on first connect. `None` until
     /// then so a pane that never touches MCP never reads the file.
     mcp_registry: Option<crate::host::mcp_client::McpServerRegistry>,
@@ -1569,7 +1567,10 @@ pub struct LivePythonPane {
     /// per-pane, live for the pane's lifetime (deliberately kept across
     /// hot-reload `relaunch`), and are never persisted.
     granted_fs_roots: Vec<PathBuf>,
-    pending_commands: Vec<crate::app::view_trait::ViewCommand>,
+    /// Commands the host has not drained, with what the drain commits.
+    pending_commands: Vec<(crate::app::view_trait::ViewCommand, CommandProof)>,
+    /// The admissions this guest's directed pipe connections hold.
+    pipe_permits: connections::PipePermits,
     /// Stint 0426: `ui()`'s caller (`tiling.rs`/`render.rs`) removes a queued
     /// `PendingPaneClick` from `PlexiApp::pending_pane_clicks` *before*
     /// calling `ui()`, so this is the pane's only chance to consume it. `ui()`
@@ -1610,6 +1611,29 @@ pub struct LivePythonPane {
     capability_guard: crate::broker::consent::ConsentGuard,
 }
 
+struct ListActionCheck {
+    target: TargetedAction,
+    response_file: Option<String>,
+}
+
+impl ListActionCheck {
+    fn reply(&mut self, result: Result<(), String>) {
+        if let Some(file) = self.response_file.take() {
+            let response = match result {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => json!({"error": error, "delivered": false}),
+            };
+            crate::rpc::write_json_response(&file, response);
+        }
+    }
+}
+
+impl Drop for ListActionCheck {
+    fn drop(&mut self) {
+        self.reply(Err("stale list action: the guest ended or relaunched".into()));
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PythonUiTree {
     tree: UiTree,
@@ -1641,6 +1665,24 @@ enum DecodedOutput {
 /// lazily on the first `ui()` call (egui's `Context` only exists then) and
 /// shared across `relaunch` so a fresh decoder inherits it immediately.
 type RepaintHook = Arc<Mutex<Option<(egui::Context, egui::ViewportId)>>>;
+
+struct StateSaveWake(RepaintHook);
+
+impl crate::app::ui_mailbox::UiWake for StateSaveWake {
+    fn wake(&self, _source: &'static str) {
+        let target = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some((ctx, viewport)) = target {
+            let frame = ctx.input_for(viewport, |input| input.predicted_dt);
+            let delay = Duration::try_from_secs_f32(frame).unwrap_or_default()
+                + crate::app::ui_mailbox::IPC_WAKE_DELAY;
+            ctx.request_repaint_after_for(delay, viewport);
+        }
+    }
+}
 
 /// The repaint the paint thread has already scheduled, published for the
 /// decoder thread so a frame arrival does not request a second wake for a paint
@@ -2221,162 +2263,220 @@ impl PythonFrameScheduler {
     }
 }
 
-/// SHA-256 of a state file's bytes: the identity foreign-write detection compares.
-type StateDigest = [u8; 32];
-
-/// One scope's in-memory state plus the file identity it was last synced
-/// against. `digest` (SHA-256 of the file bytes) is `None` until the backing
-/// file has been seen on disk — content, not `(mtime, len)`, so a same-length
-/// write inside the filesystem's mtime granularity is still detected; `error` is set when the file exists but could not be decoded — the
-/// scope then refuses to persist until an external read clears it, so a
-/// corrupt file is never silently reset to `{}`.
+/// One scope's last valid snapshot and the revision read from disk. A scope
+/// with a file error retains its valid values and refuses saves until reloaded.
 #[derive(Debug, Clone, Default)]
 struct ScopeState {
     values: serde_json::Map<String, Value>,
-    digest: Option<StateDigest>,
+    revision: Option<Revision>,
     error: Option<String>,
+    generation: u64,
+    binding: String,
+    resource: Option<PluginState>,
 }
 
-/// Name a JSON value's kind for a user-facing "expected an object, got X"
-/// message. Article-prefixed so it reads inside a sentence.
-fn json_value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a bool",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-#[cfg(test)]
-fn ensure_python_state_gitignore(config: &PythonLaunchConfig) {
-    if let Err(error) =
-        crate::workspace::secrets::ensure_plugin_state_gitignore(&config.workspace_root)
-    {
-        log::warn!(
-            "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-            config.plugin_id,
-            config.workspace_root.display()
-        );
-    }
+struct PendingStateSave {
+    sequence: u64,
+    scope: String,
+    save_id: u64,
+    predecessor_save_id: Option<u64>,
+    base: ScopeState,
+    outcome: Option<StateSaveOutcome>,
 }
 
-/// Encode a scope's values for disk in the plugin's declared format.
-///
-/// JSON is pretty-printed. Markdown keeps the host format-blind: the plugin's
-/// `document` value (which must be a string) is written verbatim — no JSON
-/// envelope, no escaping.
-fn encode_state_file(
-    values: &serde_json::Map<String, Value>,
-    format: crate::host::state_scope::StateFormat,
-) -> Result<Vec<u8>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            serde_json::to_vec_pretty(&Value::Object(values.clone()))
-                .map_err(|error| format!("serialize state JSON: {error}"))
+/// A pane has at most 16 unsettled receipts and at most 16 pinned predecessors
+/// because each admitted save can pin one predecessor through ordered delivery.
+const MAX_PENDING_STATE_SAVES: usize = 16;
+/// Keep up to 256 settled, unpinned receipts for late children.
+const MAX_RESOLVED_STATE_SAVE_RECEIPTS: usize = 256;
+
+struct StateSaveReceipt {
+    sequence: u64,
+    pending_dependents: usize,
+    scope: String,
+    binding: String,
+    observed: Option<Revision>,
+    committed: Arc<OnceLock<Option<Revision>>>,
+}
+
+struct StateSaveCompletion {
+    epoch: u128,
+    sequence: u64,
+    outcome: StateSaveOutcome,
+}
+
+enum StateSaveOutcome {
+    Saved(Revision, serde_json::Map<String, Value>, usize),
+    Conflict(String, Option<Box<ScopeState>>),
+    WriteError(String),
+}
+
+impl StateSaveOutcome {
+    fn saved_revision(&self) -> Option<Revision> {
+        match self {
+            Self::Saved(revision, ..) => Some(*revision),
+            _ => None,
         }
-        crate::host::state_scope::StateFormat::Markdown => match values.get("document") {
-            Some(Value::String(document)) => Ok(document.as_bytes().to_vec()),
-            Some(other) => Err(format!(
-                "markdown state requires a string 'document' value, got {}",
-                json_value_kind(other)
-            )),
-            None => {
-                Err("markdown state requires a 'document' key carrying the file text".to_string())
+    }
+
+    fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Conflict(reason, _) | Self::WriteError(reason) => Some(reason),
+            Self::Saved(..) => None,
+        }
+    }
+
+    fn commit_after(
+        resource: PluginState,
+        observed: Revision,
+        predecessor: Option<Arc<OnceLock<Option<Revision>>>>,
+        payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let expected = match predecessor {
+            None => observed,
+            Some(predecessor) => match predecessor.get() {
+                Some(Some(revision)) => *revision,
+                // Matching predecessors share this directory's FIFO. A missing
+                // result can only occur while a panicked worker is retiring.
+                _ => {
+                    let confirmed = resource
+                        .read()
+                        .map(|snapshot| Box::new(decode_python_state(&resource, snapshot)))
+                        .map_err(|error| {
+                            log::error!("plugin_state: read after failed predecessor: {error}")
+                        })
+                        .ok();
+                    return Self::Conflict(
+                        "An earlier state save failed. Review and retry.".into(),
+                        confirmed,
+                    );
+                }
+            },
+        };
+        Self::commit(resource, expected, payload)
+    }
+
+    fn commit(
+        resource: PluginState,
+        expected: Revision,
+        mut payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let bytes = match plugin_state::encode(&payload, resource.format) {
+            Ok(bytes) => bytes,
+            Err(error) => return Self::WriteError(error),
+        };
+        if resource.format == StateFormat::Markdown {
+            payload.retain(|key, _| key == "document");
+        }
+        match resource.commit(expected, &bytes) {
+            Ok(revision) => Self::Saved(revision, payload, bytes.len()),
+            Err(CommitError::Failed(error)) => {
+                Self::WriteError(state_file_error(
+                    "Could not save state.",
+                    &error,
+                    &resource.display_path(),
+                ))
             }
-        },
+            Err(CommitError::Conflict(snapshot)) => Self::Conflict(
+                plugin_state::CONFLICT_REASON.into(),
+                Some(Box::new(decode_python_state(&resource, snapshot))),
+            ),
+        }
     }
 }
 
-/// Decode a state file's bytes in the plugin's declared format. The inverse of
-/// [`encode_state_file`]: markdown text arrives as `{"document": "<file text>"}`.
-pub(crate) fn decode_state_file(
-    bytes: &[u8],
-    format: crate::host::state_scope::StateFormat,
-) -> Result<serde_json::Map<String, Value>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(Value::Object(state)) => Ok(state),
-                Ok(other) => Err(format!(
-                    "state file is not a JSON object (got {})",
-                    json_value_kind(&other)
-                )),
-                Err(error) => Err(format!("parse state JSON: {error}")),
+fn decode_python_state(resource: &PluginState, snapshot: plugin_state::Snapshot) -> ScopeState {
+    let mut state = ScopeState {
+        revision: Some(snapshot.revision),
+        ..ScopeState::default()
+    };
+    if let Some(bytes) = snapshot.bytes {
+        match plugin_state::decode(&bytes, resource.format) {
+            Ok(values) => state.values = values,
+            Err(error) => {
+                log::error!("plugin_state: decode {}: {error}", resource.path.display());
+                state.error = Some(format!("{error} ({})", resource.display_path()));
             }
         }
-        crate::host::state_scope::StateFormat::Markdown => {
-            let text = String::from_utf8(bytes.to_vec())
-                .map_err(|error| format!("markdown state is not valid UTF-8: {error}"))?;
-            let mut map = serde_json::Map::new();
-            map.insert("document".to_string(), Value::String(text));
-            Ok(map)
-        }
     }
+    state
 }
 
-/// Read one scope's state file into a [`ScopeState`]. A missing file is an
-/// empty map — indistinguishable from first launch by design. A file that
-/// exists but fails to decode sets `error` and leaves `values` empty; the
-/// caller decides whether to keep previously-known values.
-fn read_python_state_file(
+/// The state file as shown to the plugin and the user: relative to the
+/// context root when inside it, else the bare file name. The host log keeps the
+/// absolute address through the service's own diagnostic.
+fn state_file_label(path: &Path, context_root: &Path) -> String {
+    path.strip_prefix(context_root)
+        .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
+        .display()
+        .to_string()
+}
+
+fn state_file_error(action: &str, error: &str, file: &str) -> String {
+    log::error!("plugin_state: {file}: {error}");
+    let os_error = error
+        .rsplit_once(" (os error ")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse().ok());
+    if let Some(code) = os_error {
+        return format!("{action} {} ({file})", std::io::Error::from_raw_os_error(code));
+    }
+    if error.ends_with("is not a regular file") {
+        return format!("{action} The state file is not a regular file ({file}).");
+    }
+    if error.contains("escapes its ") {
+        return format!("{action} The state directory resolves outside its scope ({file}).");
+    }
+    format!("{action} ({file})")
+}
+
+fn read_python_state(
     plugin_id: &str,
-    scope: crate::host::state_scope::StateScope,
-    path: &Path,
-    format: crate::host::state_scope::StateFormat,
+    scope: StateScope,
+    format: StateFormat,
+    root: &Path,
 ) -> ScopeState {
-    let read = std::fs::read(path);
-    let digest = read.as_ref().ok().map(|bytes| Sha256::digest(bytes).into());
-    match read {
-        Ok(bytes) => match decode_state_file(&bytes, format) {
-            Ok(values) => {
+    let resource = match PluginState::resolve(scope, plugin_id, format, root) {
+        Ok(resource) => resource,
+        Err(error) => {
+            return ScopeState {
+                error: Some(state_file_error(
+                    "Could not read state.",
+                    &error,
+                    &state_file_label(
+                        &crate::host::state_scope::state_file(scope, plugin_id, format, root)
+                            .unwrap_or_default(),
+                        root,
+                    ),
+                )),
+                ..ScopeState::default()
+            }
+        }
+    };
+    let mut state = match resource.read() {
+        Ok(snapshot) => {
+            let byte_count = snapshot.bytes.as_ref().map(Vec::len);
+            let state = decode_python_state(&resource, snapshot);
+            if state.error.is_none() {
+                let hit = byte_count.map(|count| (count, state.values.len()));
                 log::info!(
                     "{}",
-                    format_python_state_load_trace(
-                        plugin_id,
-                        scope,
-                        format,
-                        path,
-                        Some((bytes.len(), values.len())),
-                    )
+                    format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
                 );
-                ScopeState {
-                    values,
-                    digest,
-                    error: None,
-                }
             }
-            Err(error) => {
-                log::error!(
-                    "plugin::{plugin_id}: state {} is unreadable ({error}) — state is NOT reset; \
-                     persists are blocked until the file is fixed",
-                    path.display()
-                );
-                ScopeState {
-                    values: serde_json::Map::new(),
-                    digest,
-                    error: Some(error),
-                }
-            }
+            state
+        }
+        Err(error) => ScopeState {
+            error: Some(state_file_error(
+                "Could not read state.",
+                &error,
+                &state_file_label(&resource.path, root),
+            )),
+            ..ScopeState::default()
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(plugin_id, scope, format, path, None)
-            );
-            ScopeState::default()
-        }
-        Err(error) => {
-            let message = format!("read state {}: {error}", path.display());
-            log::error!("plugin::{plugin_id}: {message} — state is NOT reset");
-            ScopeState {
-                values: serde_json::Map::new(),
-                digest,
-                error: Some(message),
-            }
-        }
-    }
+    };
+    state.resource = Some(resource);
+    state
 }
 
 fn format_python_state_load_trace(
@@ -2418,143 +2518,41 @@ fn format_python_state_persist_trace(
     )
 }
 
-/// Content digest of a state file's current bytes. `None` when the file does
-/// not exist (or cannot be read).
-fn state_file_digest(path: &Path) -> Option<StateDigest> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| Sha256::digest(bytes).into())
-}
-
-/// Test-only convenience wrapping `load_python_states` down to "the one
-/// scope this config declares" — production code always goes through
-/// `load_python_states`/`read_python_state_file`, which is scope-aware by
-/// construction; this exists only so pre-scope-resolver tests didn't all
-/// need rewriting to enumerate `config.state_scopes` themselves. See
-/// `state_test_config`, which always declares exactly one scope.
 #[cfg(test)]
-fn load_python_state(
-    config: &PythonLaunchConfig,
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    ensure_python_state_gitignore(config);
-    let scope = config
-        .state_scopes
-        .first()
-        .copied()
-        .unwrap_or(crate::host::state_scope::StateScope::Global);
-    let path = crate::host::state_scope::state_file(
-        scope,
+fn load_python_state(config: &PythonLaunchConfig) -> Result<serde_json::Map<String, Value>, String> {
+    let scope = config.state_scopes[0];
+    let state = read_python_state(
         &config.plugin_id,
+        scope,
         config.state_format,
         &config.context_root,
-    )
-    .expect("resolve state path");
-    match read_python_state_bytes(&path)? {
-        Some(bytes) => {
-            let state = parse_python_state(&path, &bytes)?;
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    Some((bytes.len(), state.len())),
-                )
-            );
-            Ok(state)
-        }
-        None => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    None,
-                )
-            );
-            Ok(serde_json::Map::new())
-        }
-    }
-}
-
-#[cfg(test)]
-fn read_python_state_bytes(path: &Path) -> Result<Option<Vec<u8>>, WasmPythonError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(None)
-                }
-                Err(source) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            }
-        }
-        Err(source) => Err(WasmPythonError::ReadState {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-#[cfg(test)]
-fn parse_python_state(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    let value =
-        serde_json::from_slice::<Value>(bytes).map_err(|source| WasmPythonError::ParseState {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    match value {
-        Value::Object(state) => Ok(state),
-        other => Err(WasmPythonError::StateNotObject {
-            path: path.to_path_buf(),
-            found: json_value_kind(&other),
-        }),
+    );
+    match state.error {
+        Some(error) => Err(error),
+        None => Ok(state.values),
     }
 }
 
 /// Load every declared scope's state file. A missing file is an empty map —
 /// indistinguishable from first launch by design.
-fn load_python_states(
-    config: &PythonLaunchConfig,
-) -> HashMap<crate::host::state_scope::StateScope, ScopeState> {
+fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeState> {
     config
         .state_scopes
         .iter()
         .map(|&scope| {
-            let state = match crate::host::state_scope::state_file(
-                scope,
+            let mut state = read_python_state(
                 &config.plugin_id,
+                scope,
                 config.state_format,
                 &config.context_root,
-            ) {
-                Ok(path) => {
-                    read_python_state_file(&config.plugin_id, scope, &path, config.state_format)
-                }
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: cannot resolve state path for scope {}: {error}",
-                        config.plugin_id,
-                        scope.as_str()
-                    );
-                    ScopeState {
-                        error: Some(error),
-                        ..ScopeState::default()
-                    }
-                }
-            };
+            );
+            if let Some(error) = &state.error {
+                log::error!(
+                    "plugin::{}: {error}; persists blocked until the file is fixed",
+                    config.plugin_id
+                );
+            }
+            state.binding = uuid::Uuid::new_v4().to_string();
             (scope, state)
         })
         .collect()
@@ -2587,11 +2585,22 @@ struct McpHeldLine {
     arm_token: Option<LowWaterToken>,
 }
 
+/// What [`LivePythonPane::take_pending_commands`] commits before a command is
+/// handed to the dispatcher.
+enum CommandProof {
+    /// The command is not protected.
+    None,
+    /// This use's own admission.
+    Use(consent::Admitted),
+    /// The admission its directed pipe connection holds.
+    Pipe(u64),
+}
+
 fn pump_mcp_inbound(
     plugin_id: &str,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
     stdin: &AppendableStdin,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     held: &mut Option<McpHeldLine>,
     wake: &StdinWake,
     closed_logged: &mut bool,
@@ -2634,7 +2643,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2644,7 +2653,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2659,7 +2668,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2673,7 +2682,7 @@ fn pump_mcp_inbound(
             pending.line,
             rx,
             stdin,
-            connections,
+            links,
             closed_logged,
         ) {
             McpDelivery::Delivered => {}
@@ -2704,25 +2713,38 @@ fn deliver_mcp_line(
     line: crate::host::mcp_client::McpLine,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
     stdin: &AppendableStdin,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     closed_logged: &mut bool,
 ) -> McpDelivery {
-    let event = match &line {
-        crate::host::mcp_client::McpLine::Message(message_json) => json!({
-            "type": "mcp_message",
-            "server_id": server_id,
-            "message": message_json,
-        }),
-        crate::host::mcp_client::McpLine::Closed(reason) => json!({
-            "type": "mcp_closed",
-            "server_id": server_id,
-            "reason": reason,
-        }),
+    let mut line = line;
+    let pushed = links
+        .commit(&server_id)
+        .map(|_live| stdin.push_json_line(&mcp_event(&server_id, &line)));
+    let pushed = match pushed {
+        Ok(pushed) => pushed,
+        Err(connections::NotLive::Gone) => {
+            log::debug!(
+                "plugin::{plugin_id}: dropped a late line of closed MCP server {}",
+                guest_text::shown(&server_id)
+            );
+            return McpDelivery::Delivered;
+        }
+        // Nothing more of this server's reaches the guest: close it, and say
+        // why where its line would have been.
+        Err(connections::NotLive::Withdrawn(refusal)) => {
+            links.remove(&server_id);
+            line = crate::host::mcp_client::McpLine::Closed(consent::refusal_text(
+                plugin_id,
+                crate::app::permissions::Capability::McpClient.as_str(),
+                &refusal,
+            ));
+            stdin.push_json_line(&mcp_event(&server_id, &line))
+        }
     };
-    match stdin.push_json_line(&event) {
+    match pushed {
         Ok(()) => {
             if let crate::host::mcp_client::McpLine::Closed(reason) = &line {
-                connections.remove(&server_id);
+                links.remove(&server_id);
                 log::info!(
                     "plugin::{plugin_id}: mcp server {server_id} closed: {reason}",
                     server_id = guest_text::shown(&server_id)
@@ -2734,7 +2756,7 @@ fn deliver_mcp_line(
             drop_undeliverable_mcp_backlog(
                 plugin_id,
                 rx,
-                connections,
+                links,
                 Some((server_id, line)),
                 closed_logged,
             );
@@ -2744,6 +2766,21 @@ fn deliver_mcp_line(
             log::error!("plugin::{plugin_id}: deliver MCP line to guest failed — dropped: {error}");
             McpDelivery::Delivered
         }
+    }
+}
+
+fn mcp_event(server_id: &str, line: &crate::host::mcp_client::McpLine) -> Value {
+    match line {
+        crate::host::mcp_client::McpLine::Message(message_json) => json!({
+            "type": "mcp_message",
+            "server_id": server_id,
+            "message": message_json,
+        }),
+        crate::host::mcp_client::McpLine::Closed(reason) => json!({
+            "type": "mcp_closed",
+            "server_id": server_id,
+            "reason": reason,
+        }),
     }
 }
 
@@ -2757,7 +2794,7 @@ fn deliver_mcp_line(
 fn drop_undeliverable_mcp_backlog(
     plugin_id: &str,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     in_hand: Option<(String, crate::host::mcp_client::McpLine)>,
     closed_logged: &mut bool,
 ) {
@@ -2766,7 +2803,7 @@ fn drop_undeliverable_mcp_backlog(
     while let Some((sid, l)) = next {
         dropped += 1;
         if let crate::host::mcp_client::McpLine::Closed(reason) = &l {
-            connections.remove(&sid);
+            links.remove(&sid);
             log::info!(
                 "plugin::{plugin_id}: mcp server {sid} closed: {reason}",
                 sid = guest_text::shown(&sid)
@@ -2774,7 +2811,7 @@ fn drop_undeliverable_mcp_backlog(
         }
         next = rx.try_recv().ok();
     }
-    connections.clear();
+    links.clear();
     if !*closed_logged {
         *closed_logged = true;
         log::error!(
@@ -3167,6 +3204,10 @@ impl LivePythonPane {
         let runtime = WasmPythonRuntime::launch(&config)?;
         drop(start);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
+        let (state_save_tx, state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&repaint))),
+            "plugin_state_save",
+        );
         let wake_schedule: WakeSchedule = Arc::new(Mutex::new(WakeScheduleState::default()));
         let decoder = PythonOutputDecoder::spawn(
             &runtime,
@@ -3216,6 +3257,9 @@ impl LivePythonPane {
             tree: None,
             tree_seq: 0,
             epoch: uuid::Uuid::new_v4().as_u128(),
+            list_selections: ListSelections::default(),
+            list_action_serial: 0,
+            list_action_checks: HashMap::new(),
             focus_request: None,
             pending_trees: HashMap::new(),
             last_unexpected_tree_at: None,
@@ -3244,10 +3288,18 @@ impl LivePythonPane {
             perf_ui_render: std::time::Duration::ZERO,
             perf_canvas_render: std::time::Duration::ZERO,
             persisted_states,
+            state_save_tx,
+            state_save_rx,
+            state_saves: VecDeque::new(),
+            state_save_history: HashMap::new(),
+            resolved_state_save_receipts: BTreeMap::new(),
+            highest_state_save_id: None,
+            next_state_save: 0,
+            deferred_state_notices: HashSet::new(),
             context_root,
             http_tx,
             http_rx,
-            mcp_connections: HashMap::new(),
+            mcp_connections: connections::McpLinks::default(),
             mcp_registry: None,
             mcp_tx,
             mcp_rx,
@@ -3260,6 +3312,7 @@ impl LivePythonPane {
             picker_rx,
             granted_fs_roots: Vec::new(),
             pending_commands: Vec::new(),
+            pipe_permits: connections::PipePermits::default(),
             pending_click_carry: None,
             stderr_classifier: GuestStderrClassifier::new(),
             unhandled_warned_at: HashMap::new(),
@@ -3370,27 +3423,31 @@ impl LivePythonPane {
 
     /// Enqueue a control event into the room `slot` holds for it.
     pub(crate) fn deliver_control(
-        &self,
+        &mut self,
         slot: control_room::StdinSlot,
         event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
-        let line = control_line(event)?;
+        let line = control_line(event.clone())?;
         self.runtime
             .stdin
             .push_reserved(slot, &line)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.pipe_permits.told(&event);
+        Ok(())
     }
 
     /// Enqueue a control event into free room, failing when there is none.
     pub(crate) fn deliver_unreserved_control(
-        &self,
+        &mut self,
         event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
-        let line = control_line(event)?;
+        let line = control_line(event.clone())?;
         self.runtime
             .stdin
             .push(&line)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.pipe_permits.told(&event);
+        Ok(())
     }
 
     /// Record directed pipe `pipe_id` in this instance's registry, a cache of
@@ -3424,8 +3481,9 @@ impl LivePythonPane {
     }
 
     /// Close a host-retired directed pipe on this Python instance's registry.
-    pub fn close_directed_pipe(&mut self, pipe_id: &str) {
+    pub fn close_directed_pipe(&mut self, pipe_id: &str, generation: u64) {
         self.pipes.close_json(pipe_id);
+        self.pipe_permits.closed(generation);
     }
 
     /// Refresh the live context root this pane resolves state paths against.
@@ -3439,6 +3497,10 @@ impl LivePythonPane {
                 root.display()
             );
             self.context_root = root.to_path_buf();
+            if self.config.state_scopes.contains(&StateScope::Context) {
+                self.deferred_state_notices.remove(&StateScope::Context);
+                self.refresh_state(StateScope::Context, "retarget");
+            }
         }
     }
 
@@ -3584,6 +3646,8 @@ impl LivePythonPane {
                 focus_node,
                 Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
                 self.tree_seq,
+                &self.list_selections,
+                self.epoch,
             );
             self.perf_ui_render += render_started.elapsed();
             self.perf_canvas_render += result.canvas_time;
@@ -3595,10 +3659,18 @@ impl LivePythonPane {
                 );
                 self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
             }
-            for action in result.root_actions {
+            for event in result.selection_changes {
+                self.send_to_runtime(&ui_value_change_message(event));
+            }
+            for action in result.named_actions {
                 match encode_ui_action(&action, "ui_action") {
                     Ok(event) => self.send_to_runtime(&event),
                     Err(error) => log::info!("plugin UI action refused: {error}"),
+                }
+            }
+            for action in result.targeted_actions {
+                if let Err(error) = self.check_list_action(action, None) {
+                    log::info!("plugin UI action refused: {error}");
                 }
             }
             for (handler_id, value) in result.value_changes {
@@ -3793,6 +3865,7 @@ impl LivePythonPane {
     }
 
     fn drain_runtime(&mut self) {
+        self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
         while let Ok((request_id, response)) = self.http_rx.try_recv() {
@@ -4052,13 +4125,8 @@ impl LivePythonPane {
                     )
                 })
             }
-            Some("set_timer" | "cancel_timer") if !self.has_capability("timer") => {
-                log::info!(
-                    "plugin::{}: {} denied: missing capability timer",
-                    self.plugin_id,
-                    guest_text::shown(message_type.unwrap_or("<missing>"))
-                );
-            }
+            // Refused and answered; `cancel_timer` needs no capability.
+            Some("set_timer") if !self.timer_admitted(&message) => {}
             Some("set_timer") => {
                 if let (Some(id), Some(after_ms)) = (
                     message.get("timer_id").and_then(Value::as_str),
@@ -4117,6 +4185,9 @@ impl LivePythonPane {
                     self.perf_guest_roundtrip += sent_at.elapsed();
                     if self.tree_seq != previous_tree_seq {
                         self.view_refusal = None;
+                        if let Some(tree) = &self.tree {
+                            self.list_selections.retain(&tree.tree);
+                        }
                     }
                 } else {
                     log::warn!(
@@ -4126,10 +4197,9 @@ impl LivePythonPane {
                     );
                 }
             }
+            Some("list_action_tree") => self.complete_list_action(&message),
             Some("close_self") => self.wants_close = true,
-            Some("save_plugin_state") => {
-                self.save_state(message.get("scope"), message.get("payload"))
-            }
+            Some("save_plugin_state") => self.save_state(&message),
             Some("file_read") => self.handle_file_read(&message),
             Some("file_write") => self.handle_file_write(&message),
             Some("open_file_picker") => self.handle_open_file_picker(&message),
@@ -4229,47 +4299,10 @@ impl LivePythonPane {
                     if let Some(capability) =
                         required_capability_for_python_plugin_command(&command)
                     {
-                        if !self.has_capability(capability) {
-                            log::info!(
-                                "plugin::{}: {} denied: missing capability {capability}",
-                                self.plugin_id,
-                                guest_text::shown(message_type.unwrap_or("<missing>"))
-                            );
-                            // An open is a request; the guest is answered in
-                            // the room it holds.
-                            if let crate::app::view_trait::ViewCommand::OpenDirectedPipe {
-                                request_id,
-                                pipe_id,
-                                admission: Some(admission),
-                                ..
-                            } = command
-                            {
-                                if let crate::host::pane::ControlSlot::Stdin(answer) =
-                                    admission.answer
-                                {
-                                    if let Err(error) = self.deliver_control(
-                                        answer,
-                                        plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
-                                            request_id,
-                                            pipe_id,
-                                            reason: plexi_protocol::PipeOpenRefusal::Denied,
-                                        },
-                                    ) {
-                                        log::warn!(
-                                            "plugin::{}: refusal of a denied open undelivered: {error}",
-                                            self.plugin_id
-                                        );
-                                    }
-                                }
-                            }
-                            return;
-                        }
+                        self.consent_command(capability, &message, command);
+                        return;
                     }
-                    // Python notifications are denied for every plugin today
-                    // (admission matrix row Python/Notify); should that change,
-                    // the text is already made safe here.
-                    sanitize_guest_notification(&self.plugin_id, &mut command);
-                    self.pending_commands.push(command);
+                    self.pending_commands.push((command, CommandProof::None));
                 }
                 Ok(None) => self.warn_unhandled_cpython_message(&message),
                 Err(error) => log::warn!(
@@ -4287,12 +4320,16 @@ impl LivePythonPane {
     }
 
     /// The principal is this pane's plugin and the host-stamped pane owner
-    /// (`set_pipe_owner`), the same identity `cli_identity` uses. Launch-set
-    /// capabilities only: a consent capability (`consent.rs`) is admitted by
-    /// `consent_gate` at each use, never by the launch snapshot.
+    /// (`set_pipe_owner`), the same identity `cli_identity` uses. A consent
+    /// capability (`consent.rs`) is admitted by `consent_gate` at each use and
+    /// never here; an implicit one is decided live; the rest come from the
+    /// launch snapshot.
     fn has_capability(&self, capability: &str) -> bool {
         if consent::is_consent_capability(capability) {
             return false;
+        }
+        if consent::is_implicit_capability(capability) {
+            return self.implicit_decide(capability).is_ok();
         }
         launch_set_admits(
             &self.principal(),
@@ -4301,6 +4338,36 @@ impl LivePythonPane {
             &self.launch_admissions,
             std::time::Instant::now(),
         )
+    }
+
+    /// Decide one use of a capability that is implicit when declared, traced
+    /// like a launch-set check: a plugin may re-arm a timer at any rate.
+    fn implicit_decide(&self, capability: &str) -> Result<(), consent::Refusal> {
+        let decided = consent::implicit(
+            self.consent.monitor.as_ref(),
+            &self.consent_request(capability, &Value::Null, ""),
+        );
+        trace_admission(
+            &self.principal(),
+            capability,
+            decided.is_ok(),
+            "python_implicit",
+            &self.launch_admissions,
+            std::time::Instant::now(),
+        );
+        decided
+    }
+
+    /// Whether this `set_timer` may arm. A refusal is answered.
+    fn timer_admitted(&mut self, message: &Value) -> bool {
+        let capability = crate::app::permissions::Capability::Timer.as_str();
+        match self.implicit_decide(capability) {
+            Ok(()) => true,
+            Err(refusal) => {
+                self.refuse_consent(capability, message, None, &refusal);
+                false
+            }
+        }
     }
 
     fn principal(&self) -> crate::broker::principal::Principal {
@@ -4313,53 +4380,148 @@ impl LivePythonPane {
     /// Gate one guest request for a consent capability through the broker.
     /// `Some` runs the effect now. `None` means the request waits on an ask
     /// (polled by `poll_consent`) or was refused and already answered.
-    fn consent_gate(&mut self, capability: &str, message: &Value) -> Option<consent::Admitted> {
+    /// `command` is the parsed command it waits with.
+    fn consent_gate(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: &mut Option<crate::app::view_trait::ViewCommand>,
+    ) -> Option<consent::Admitted> {
         let call_id = format!("pycap_{}", uuid::Uuid::new_v4().simple());
-        match self.consent_decide(capability, message, &call_id) {
-            consent::Gate::Admitted(admitted) => Some(admitted),
-            consent::Gate::Waiting(pending_id) => {
-                log::info!(
-                    "plugin::{}: {capability} waits for consent pending={pending_id}",
-                    self.plugin_id
-                );
-                self.consent.waiting.push(consent::Waiting {
-                    pending_id,
-                    prompt_seq: crate::broker::consent::next_consent_request_id(),
-                    capability: capability.to_string(),
-                    message: message.clone(),
-                    call_id,
-                });
-                self.request_repaint();
-                None
+        let pending_id = if self.consent.behind(message, self.consent.waiting.len()) {
+            if self.consent.asks() >= consent::MAX_PARKED {
+                // An earlier request of this kind still waits for its answer.
+                let refusal =
+                    consent::refuse_backlog(&self.consent_request(capability, message, &call_id));
+                log::info!("plugin::{}: {capability} refused in turn: {refusal:?}", self.plugin_id);
+                self.consent.refuse_in_turn(capability, message);
+                return None;
             }
-            consent::Gate::Refused(refusal) => {
-                self.refuse_consent(capability, message, &refusal);
-                None
+            None
+        } else {
+            match self.consent_decide(capability, message, &call_id) {
+                consent::Gate::Admitted(admitted) => return Some(admitted),
+                consent::Gate::Waiting(pending_id) => Some(pending_id),
+                consent::Gate::Refused(refusal) => {
+                    self.refuse_consent(capability, message, command.take(), &refusal);
+                    return None;
+                }
             }
-        }
+        };
+        log::info!(
+            "plugin::{}: {capability} waits for consent pending={}",
+            self.plugin_id,
+            pending_id.as_deref().unwrap_or("behind an earlier request")
+        );
+        self.consent.waiting.push(consent::Waiting {
+            pending_id,
+            prompt_seq: crate::broker::consent::next_consent_request_id(),
+            capability: capability.to_string(),
+            message: message.clone(),
+            command: command.take(),
+            call_id,
+            refused: 0,
+        });
+        self.request_repaint();
+        None
     }
 
     fn consent_decide(&self, capability: &str, message: &Value, call_id: &str) -> consent::Gate {
         consent::gate(
-            self.consent.monitor.as_deref(),
-            &consent::Request {
-                plugin_id: &self.plugin_id,
-                owner: self.pane_owner,
-                workspace_root: &self.config.workspace_root,
-                declared: &self.config.declared_capabilities,
-                allowed_hosts: &self.config.allowed_hosts,
-                capability,
-                message,
-                call_id,
-                waiting: self.consent.waiting.len(),
-            },
+            self.consent.monitor.as_ref(),
+            &self.consent_request(capability, message, call_id),
+        )
+    }
+
+    fn consent_request<'a>(
+        &'a self,
+        capability: &'a str,
+        message: &'a Value,
+        call_id: &'a str,
+    ) -> consent::Request<'a> {
+        consent::Request {
+            plugin_id: &self.plugin_id,
+            owner: self.pane_owner,
+            workspace_root: &self.config.workspace_root,
+            declared: &self.config.declared_capabilities,
+            allowed_hosts: &self.config.allowed_hosts,
+            capability,
+            message,
+            call_id,
+            waiting: self.consent.asks(),
+        }
+    }
+
+    /// Store what "Always allow" stores for each consent capability this pane
+    /// declares, so a test about something else starts with them allowed.
+    #[cfg(test)]
+    pub(crate) fn remember_declared_for_test(&self) {
+        let monitor = self.consent.monitor.as_deref().expect("monitor");
+        for capability in &self.config.declared_capabilities {
+            if let Some(resource) = consent_grant_resource(capability, &self.config.allowed_hosts) {
+                monitor
+                    .remember_plugin_capability(
+                        &self.plugin_id,
+                        &self.config.workspace_root,
+                        capability,
+                        resource,
+                    )
+                    .expect("remember");
+            }
+        }
+    }
+
+    /// The broker's decision on this pane's exact request, claiming nothing.
+    #[cfg(test)]
+    pub(crate) fn admit_for_test(
+        &self,
+        capability: &str,
+        message: &Value,
+    ) -> crate::broker::gate::Admission {
+        let (pane_id, context_id) = self.pane_owner.expect("pane owner");
+        consent::admit_request(
+            self.consent.monitor.as_deref().expect("monitor"),
+            &self.consent_request(capability, message, "pycap_matrix"),
+            pane_id,
+            context_id,
         )
     }
 
     /// Answer a refused consent request in the shape its message expects.
-    fn refuse_consent(&mut self, capability: &str, message: &Value, refusal: &consent::Refusal) {
+    fn refuse_consent(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        refusal: &consent::Refusal,
+    ) {
         let text = consent::refusal_text(&self.plugin_id, capability, refusal);
         log::info!("plugin::{}: {capability} refused: {text}", self.plugin_id);
+        // An open is a request; the guest is answered in the room it holds.
+        if let Some(crate::app::view_trait::ViewCommand::OpenDirectedPipe {
+            request_id,
+            pipe_id,
+            admission: Some(admission),
+            ..
+        }) = command
+        {
+            if let crate::host::pane::ControlSlot::Stdin(answer) = admission.answer {
+                if let Err(error) = self.deliver_control(
+                    answer,
+                    plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
+                        request_id,
+                        pipe_id,
+                        reason: plexi_protocol::PipeOpenRefusal::Denied,
+                    },
+                ) {
+                    log::warn!(
+                        "plugin::{}: refusal of a denied open undelivered: {error}",
+                        self.plugin_id
+                    );
+                }
+            }
+            return;
+        }
         let reply = match message.get("type").and_then(Value::as_str) {
             Some("http_request") => json!({
                 "type": "http_response",
@@ -4367,27 +4529,149 @@ impl LivePythonPane {
                 "error": text,
                 "refused": capability,
             }),
+            Some("file_read") => json!({"type": "file_read_result", "error": text}),
             Some("file_write") => json!({"type": "file_write_result", "error": text}),
+            Some("mcp_connect") => json!({
+                "type": "mcp_connected",
+                "request_id": message.get("request_id").cloned().unwrap_or(Value::Null),
+                "server_id": message.get("server_id").cloned().unwrap_or(Value::Null),
+                "error": text,
+            }),
+            Some("read_host_log") => json!({
+                "type": "host_log_result",
+                "error": text,
+                "refused": capability,
+                "path": crate::platform::logging::log_path().display().to_string(),
+            }),
+            Some("open_file_picker") => {
+                self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
+                    request_id: message
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+                return;
+            }
             _ => json!({"type": "capability_decision", "capability": capability, "granted": false}),
         };
         self.send_to_runtime(&reply);
     }
 
-    /// Run an admitted consent request's effect.
-    fn run_consented(&mut self, message: &Value, admitted: &consent::Admitted) {
-        match message.get("type").and_then(Value::as_str) {
-            Some("http_request") => self.run_http_request(message, admitted),
-            Some("file_write") => self.run_file_write(message, admitted),
-            _ => {
-                let capability = message
-                    .get("capability")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+    /// Gate one guest request and run its effect if it is admitted now.
+    fn consent_then_run(
+        &mut self,
+        capability: crate::app::permissions::Capability,
+        message: &Value,
+    ) {
+        if let Some(admitted) = self.consent_gate(capability.as_str(), message, &mut None) {
+            self.run_consented(capability.as_str(), message, None, admitted);
+        }
+    }
+
+    /// Gate one protected command and queue it for the dispatcher if it is
+    /// admitted now. A send is admitted with its connection, so its payload is
+    /// no part of what is asked.
+    fn consent_command(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: crate::app::view_trait::ViewCommand,
+    ) {
+        use crate::app::view_trait::ViewCommand;
+        let send;
+        let message = match &command {
+            ViewCommand::DeliverPipeMessage { generation, .. } => {
+                if !self.pipe_permits.holds(*generation) {
+                    log::warn!(
+                        "plugin::{}: send on connection {generation} dropped: this guest does not hold it",
+                        self.plugin_id
+                    );
+                    return;
+                }
+                send = json!({"type": "pipe_send", "generation": generation});
+                if self.pipe_permits.is_admitted(*generation)
+                    && !self.consent.behind(&send, self.consent.waiting.len())
+                {
+                    let proof = CommandProof::Pipe(*generation);
+                    self.pending_commands.push((command, proof));
+                    return;
+                }
+                &send
+            }
+            _ => message,
+        };
+        let mut command = Some(command);
+        if let Some(admitted) = self.consent_gate(capability, message, &mut command) {
+            self.run_consented(capability, message, command, admitted);
+        }
+    }
+
+    /// Run an admitted consent request's effect. A grant withdrawn since the
+    /// admission refuses it.
+    fn run_consented(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        admitted: consent::Admitted,
+    ) {
+        let ran = match message.get("type").and_then(Value::as_str) {
+            Some("http_request") => self.run_http_request(message, &admitted),
+            Some("file_read") => self.run_file_read(message, &admitted),
+            Some("file_write") => self.run_file_write(message, &admitted),
+            Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
+            Some("read_host_log") => self.run_read_host_log(message, &admitted).map(|()| {
+                self.consent.log_follow = Some(consent::LogFollow::start(
+                    &self.consent_request(capability, message, ""),
+                    admitted,
+                ));
+            }),
+            Some("mcp_connect") => self.run_mcp_connect(message, admitted),
+            Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
                 );
+            }),
+            _ => {
+                self.queue_admitted_command(command, admitted);
+                Ok(())
             }
+        };
+        if let Err(refusal) = ran {
+            self.refuse_consent(capability, message, None, &refusal);
         }
+    }
+
+    /// Queue an admitted pane command for the dispatcher, which takes it only
+    /// while its grant stands ([`Self::take_pending_commands`]).
+    fn queue_admitted_command(
+        &mut self,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        admitted: consent::Admitted,
+    ) {
+        use crate::app::view_trait::ViewCommand;
+        let Some(mut command) = command else {
+            log::error!(
+                "plugin::{}: an admitted command waited with no command",
+                self.plugin_id
+            );
+            return;
+        };
+        sanitize_guest_notification(&self.plugin_id, &mut command);
+        log::info!(
+            "plugin::{}: queued admitted command {}",
+            self.plugin_id,
+            command.verb()
+        );
+        let proof = match &command {
+            ViewCommand::DeliverPipeMessage { generation, .. } => {
+                self.pipe_permits.admit(*generation, admitted);
+                CommandProof::Pipe(*generation)
+            }
+            _ => CommandProof::Use(admitted),
+        };
+        self.pending_commands.push((command, proof));
     }
 
     /// Settle waiting asks the broker has decided. A denial refuses that
@@ -4401,60 +4685,104 @@ impl LivePythonPane {
         let mut index = 0;
         while index < self.consent.waiting.len() {
             let pending_id = self.consent.waiting[index].pending_id.clone();
-            let records = monitor.records_for(&self.principal());
-            let resolution = records.decision(&pending_id);
-            let still_pending = resolution.is_none() && records.pending_id(&pending_id).is_some();
-            if still_pending {
+            let waits = match &pending_id {
+                // Filed behind an earlier request: decided once it is first.
+                None => self
+                    .consent
+                    .behind(&self.consent.waiting[index].message, index),
+                Some(id) => {
+                    let records = monitor.records_for(&self.principal());
+                    records.decision(id).is_none() && records.pending_id(id).is_some()
+                }
+            };
+            if waits {
                 index += 1;
                 continue;
             }
-            let entry = self.consent.waiting.remove(index);
+            let mut entry = self.consent.waiting.remove(index);
+            if entry.refused > 0 {
+                for _ in 0..entry.refused {
+                    self.refuse_consent(
+                        &entry.capability,
+                        &entry.message,
+                        None,
+                        &consent::Refusal::Backlog,
+                    );
+                }
+                continue;
+            }
+            // The send before it was admitted, and the connection with it.
+            if let Some(crate::app::view_trait::ViewCommand::DeliverPipeMessage {
+                generation, ..
+            }) = &entry.command
+            {
+                let generation = *generation;
+                if pending_id.is_none() && self.pipe_permits.is_admitted(generation) {
+                    self.pending_commands
+                        .extend(entry.command.take().map(|c| (c, CommandProof::Pipe(generation))));
+                    continue;
+                }
+            }
             if self
                 .consent
                 .last_error
                 .as_ref()
-                .is_some_and(|(id, _)| *id == pending_id)
+                .is_some_and(|(id, _)| Some(id) == pending_id.as_ref())
             {
                 self.consent.last_error = None;
             }
-            let refused = match resolution {
-                Some(
-                    crate::broker::gate::ApprovalChoice::Deny
-                    | crate::broker::gate::ApprovalChoice::DenyAlways,
-                )
-                // Gone with no decision: fail closed.
-                | None => true,
-                Some(_) => false,
-            };
+            let refused = pending_id.as_ref().is_some_and(|id| {
+                match monitor.records_for(&self.principal()).decision(id) {
+                    Some(
+                        crate::broker::gate::ApprovalChoice::Deny
+                        | crate::broker::gate::ApprovalChoice::DenyAlways,
+                    )
+                    // Gone with no decision: fail closed.
+                    | None => true,
+                    Some(_) => false,
+                }
+            });
+            // The read before it started the follow that answers it.
+            if pending_id.is_none()
+                && entry.message.get("type").and_then(Value::as_str) == Some("read_host_log")
+                && self.poll_followed_log(&entry.message)
+            {
+                continue;
+            }
             if refused {
-                let refusal = consent::refuse_denied(&consent::Request {
-                    plugin_id: &self.plugin_id,
-                    owner: self.pane_owner,
-                    workspace_root: &self.config.workspace_root,
-                    declared: &self.config.declared_capabilities,
-                    allowed_hosts: &self.config.allowed_hosts,
-                    capability: &entry.capability,
-                    message: &entry.message,
-                    call_id: &entry.call_id,
-                    waiting: self.consent.waiting.len(),
-                });
-                self.refuse_consent(&entry.capability, &entry.message, &refusal);
+                let refusal = consent::refuse_denied(&self.consent_request(
+                    &entry.capability,
+                    &entry.message,
+                    &entry.call_id,
+                ));
+                self.refuse_consent(
+                    &entry.capability,
+                    &entry.message,
+                    entry.command.take(),
+                    &refusal,
+                );
                 continue;
             }
             match self.consent_decide(&entry.capability, &entry.message, &entry.call_id) {
                 consent::Gate::Admitted(admitted) => {
                     log::info!(
-                        "plugin::{}: {} admitted after consent pending={pending_id}",
+                        "plugin::{}: {} admitted after consent pending={}",
                         self.plugin_id,
-                        entry.capability
+                        entry.capability,
+                        pending_id.as_deref().unwrap_or("none")
                     );
-                    self.run_consented(&entry.message, &admitted);
+                    self.run_consented(
+                        &entry.capability,
+                        &entry.message,
+                        entry.command.take(),
+                        admitted,
+                    );
                 }
                 consent::Gate::Waiting(next) => {
                     self.consent.waiting.insert(
                         index,
                         consent::Waiting {
-                            pending_id: next,
+                            pending_id: Some(next),
                             prompt_seq: crate::broker::consent::next_consent_request_id(),
                             ..entry
                         },
@@ -4462,7 +4790,12 @@ impl LivePythonPane {
                     index += 1;
                 }
                 consent::Gate::Refused(refusal) => {
-                    self.refuse_consent(&entry.capability, &entry.message, &refusal);
+                    self.refuse_consent(
+                        &entry.capability,
+                        &entry.message,
+                        entry.command.take(),
+                        &refusal,
+                    );
                 }
             }
         }
@@ -4476,10 +4809,14 @@ impl LivePythonPane {
     fn retire_consent_asks(&mut self) {
         let waiting = std::mem::take(&mut self.consent.waiting);
         self.consent.last_error = None;
+        self.consent.log_follow = None;
         if waiting.is_empty() {
             return;
         }
-        let ids: Vec<String> = waiting.into_iter().map(|entry| entry.pending_id).collect();
+        let ids: Vec<String> = waiting
+            .into_iter()
+            .filter_map(|entry| entry.pending_id)
+            .collect();
         log::info!(
             "plugin::{}: retired {} consent ask(s) with the replaced runtime",
             self.plugin_id,
@@ -4638,7 +4975,6 @@ impl LivePythonPane {
     /// pane through `picker_rx` in `drain_runtime`, where grants are
     /// registered before `FilePicked` reaches the plugin.
     fn handle_open_file_picker(&mut self, message: &Value) {
-        use crate::host::services::FilePickRequest;
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -4654,17 +4990,20 @@ impl LivePythonPane {
             });
             return;
         }
-        if !self.has_capability("fs.pick") {
-            log::info!(
-                "plugin::{}: open_file_picker {request_id} denied: missing capability fs.pick",
-                self.plugin_id,
-                request_id = guest_text::shown(&request_id)
-            );
-            self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
-                request_id,
-            });
-            return;
-        }
+        self.consent_then_run(crate::app::permissions::Capability::FsPick, message);
+    }
+
+    fn run_open_file_picker(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        use crate::host::services::FilePickRequest;
+        let request_id = message
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let filter: Vec<String> = message
             .get("filter")
             .and_then(Value::as_array)
@@ -4692,10 +5031,11 @@ impl LivePythonPane {
                     self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                         request_id,
                     });
-                    return;
+                    return Ok(());
                 }
             },
         };
+        let _live = admitted.commit()?;
         log::info!(
             "plugin::{}: open_file_picker {request_id} mode={mode:?} multiple={multiple} filter={}",
             self.plugin_id,
@@ -4714,6 +5054,7 @@ impl LivePythonPane {
                 log::debug!("CPython WASM picker outcome dropped after pane closed");
             }
         });
+        Ok(())
     }
 
     /// Register picked paths as per-pane fs grants and return the canonical
@@ -4745,31 +5086,37 @@ impl LivePythonPane {
     }
 
     fn handle_file_read(&mut self, message: &Value) {
-        let result = if !self.has_capability("fs.read") {
-            Err("missing capability fs.read".to_string())
-        } else {
-            message
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing path".to_string())
-                .and_then(|path| self.workspace_path(path, false))
-                .and_then(|path| {
-                    std::fs::read(&path)
-                        .map_err(|error| format!("read {}: {error}", path.display()))
-                        .and_then(|bytes| {
-                            if bytes.len() > crate::host::MAX_FILE_IO_BYTES {
-                                Err(format!(
-                                    "read {}: file is {} bytes, over the {}-byte per-call file I/O limit",
-                                    path.display(),
-                                    bytes.len(),
-                                    crate::host::MAX_FILE_IO_BYTES
-                                ))
-                            } else {
-                                Ok(bytes)
-                            }
-                        })
-                })
-        };
+        self.consent_then_run(crate::app::permissions::Capability::FsRead, message);
+    }
+
+    fn run_file_read(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        let result = message
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing path".to_string())
+            .and_then(|path| self.workspace_path(path, false))
+            .and_then(|path| {
+                std::fs::read(&path)
+                    .map_err(|error| format!("read {}: {error}", path.display()))
+                    .and_then(|bytes| {
+                        if bytes.len() > crate::host::MAX_FILE_IO_BYTES {
+                            Err(format!(
+                                "read {}: file is {} bytes, over the {}-byte per-call file I/O limit",
+                                path.display(),
+                                bytes.len(),
+                                crate::host::MAX_FILE_IO_BYTES
+                            ))
+                        } else {
+                            Ok(bytes)
+                        }
+                    })
+            });
+        // Bytes are released only while the grant stands.
+        let _live = admitted.commit()?;
         // Bytes cross the JSON bridge base64-encoded so the round trip is
         // binary-exact; the SDK runtime decodes `content_b64` back to bytes.
         let response = match result {
@@ -4785,18 +5132,20 @@ impl LivePythonPane {
             Err(error) => json!({"type": "file_read_result", "error": error}),
         };
         self.send_to_runtime(&response);
+        Ok(())
     }
 
     fn handle_file_write(&mut self, message: &Value) {
-        if let Some(admitted) = self.consent_gate(
-            crate::app::permissions::Capability::FsWrite.as_str(),
-            message,
-        ) {
-            self.run_file_write(message, &admitted);
-        }
+        self.consent_then_run(crate::app::permissions::Capability::FsWrite, message);
     }
 
-    fn run_file_write(&mut self, message: &Value, _admitted: &consent::Admitted) {
+    fn run_file_write(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        // Held across the write, so a revoke cannot complete before it.
+        let _live = admitted.commit()?;
         let result: Result<(), String> = message
             .get("path")
             .and_then(Value::as_str)
@@ -4820,6 +5169,7 @@ impl LivePythonPane {
             Err(error) => json!({"type": "file_write_result", "error": error}),
         };
         self.send_to_runtime(&response);
+        Ok(())
     }
 
     /// Serve a capability-gated `read_host_log` request (stint 0444). The host
@@ -4830,17 +5180,60 @@ impl LivePythonPane {
     /// empty/error state. Both success and failure surface distinctly — a log
     /// the plugin cannot reach must never render as a silent blank pane.
     fn handle_read_host_log(&mut self, message: &Value) {
-        let path = crate::platform::logging::log_path();
-        let result = if !self.has_capability("logs.read") {
-            Err("missing capability logs.read".to_string())
-        } else {
-            let max_bytes = message
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
-                .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
-            read_host_log_tail(&path, max_bytes)
+        if !self.consent.behind(message, self.consent.waiting.len())
+            && self.poll_followed_log(message)
+        {
+            return;
+        }
+        self.consent_then_run(crate::app::permissions::Capability::LogsRead, message);
+    }
+
+    /// Answer a poll of the log this pane already follows, while its grant
+    /// stands. False when the read must be admitted for itself.
+    fn poll_followed_log(&mut self, message: &Value) -> bool {
+        let capability = crate::app::permissions::Capability::LogsRead.as_str();
+        let request = self.consent_request(capability, message, "");
+        if !self
+            .consent
+            .log_follow
+            .as_ref()
+            .is_some_and(|follow| follow.answers(&request))
+        {
+            return false;
+        }
+        let Some(follow) = self.consent.log_follow.take() else {
+            return false;
         };
+        if let Err(refusal) = self.run_read_host_log(message, &follow.admitted) {
+            log::info!("plugin::{}: host log follow ended: {refusal:?}", self.plugin_id);
+            return false;
+        }
+        trace_admission(
+            &self.principal(),
+            capability,
+            true,
+            "python_log_follow",
+            &self.launch_admissions,
+            std::time::Instant::now(),
+        );
+        self.consent.log_follow = Some(follow);
+        true
+    }
+
+    fn run_read_host_log(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        let path = crate::platform::logging::log_path();
+        let max_bytes = message
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
+        let result = read_host_log_tail(&path, max_bytes);
+        // Text is released only while the grant stands.
+        let _live = admitted.commit()?;
         let response = match result {
             Ok(content) => json!({
                 "type": "host_log_result",
@@ -4853,9 +5246,8 @@ impl LivePythonPane {
                 "path": path.display().to_string(),
             }),
         };
-        if let Err(error) = self.runtime.send(&response) {
-            log::error!("plugin::{}: send host_log_result: {error}", self.plugin_id);
-        }
+        self.send_to_runtime(&response);
+        Ok(())
     }
 
     fn permission_entries() -> Vec<crate::broker::gate::PermissionEntry> {
@@ -4936,15 +5328,14 @@ impl LivePythonPane {
     }
 
     fn handle_http_request(&mut self, message: &Value) {
-        if let Some(admitted) = self.consent_gate(
-            crate::app::permissions::Capability::NetHttp.as_str(),
-            message,
-        ) {
-            self.run_http_request(message, &admitted);
-        }
+        self.consent_then_run(crate::app::permissions::Capability::NetHttp, message);
     }
 
-    fn run_http_request(&mut self, message: &Value, _admitted: &consent::Admitted) {
+    fn run_http_request(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -4962,7 +5353,7 @@ impl LivePythonPane {
             .to_string();
         if !crate::host::services::http_host_allowed(&url, &self.config.allowed_hosts) {
             self.send_to_runtime(&json!({"type": "http_response", "request_id": request_id, "error": "host is not in manifest allowed_hosts"}));
-            return;
+            return Ok(());
         }
         let headers = message
             .get("headers")
@@ -4981,6 +5372,7 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .map(str::to_string);
         let tx = self.http_tx.clone();
+        let _live = admitted.commit()?;
         super::wasm_pane::spawn_http_fetch_worker(
             std::sync::Arc::new(crate::host::services::UreqNetService::new()),
             method,
@@ -4993,12 +5385,99 @@ impl LivePythonPane {
                 }
             },
         );
+        Ok(())
     }
 
     /// Open a connection to a server the *user* configured. `server_id` is
     /// resolved against `mcp_servers.toml`; the plugin never supplies argv, so
     /// `mcp.client` cannot become arbitrary process execution (stint 0382).
+    /// The person is asked before the registry is read.
     fn handle_mcp_connect(&mut self, message: &Value) {
+        let capability = crate::app::permissions::Capability::McpClient;
+        let server_id = message
+            .get("server_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        log::info!(
+            "plugin::{}: mcp_connect request_id={} server_id={}",
+            self.plugin_id,
+            guest_text::shown(
+                message
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+            guest_text::shown(server_id)
+        );
+        let declared = manifest_declares(&self.config.declared_capabilities, capability.as_str());
+        match self.mcp_connect_blocked(server_id) {
+            // An undeclared plugin is told that, and nothing else.
+            Some(error) if declared => self.fail_mcp_connect(message, &error),
+            _ => self.consent_then_run(capability, message),
+        }
+    }
+
+    /// Why a connect could not run whatever the person answers.
+    fn mcp_connect_blocked(&self, server_id: &str) -> Option<String> {
+        // Stint 0751: unsandboxed MCP server spawning is not part of stable
+        // v1's security surface (0577 tracks the sandbox that will lift this
+        // gate). Block before any registry lookup so a stable-tier host never
+        // touches `mcp_servers.toml` or spawns a process for this request.
+        if !crate::release::feature_enabled(crate::release::ReleaseFeature::McpClient) {
+            log::info!(
+                "plugin::{}: mcp_connect blocked server_id={} gate=McpClient",
+                self.plugin_id,
+                guest_text::shown(server_id)
+            );
+            return Some(crate::release::feature_unavailable_message(
+                crate::release::ReleaseFeature::McpClient,
+            ));
+        }
+        if server_id.is_empty() {
+            return Some("mcp_connect requires a server_id".to_string());
+        }
+        if self.mcp_connections.get(server_id).is_some() {
+            return Some(format!("already connected to MCP server '{server_id}'"));
+        }
+        self.consent
+            .waiting
+            .iter()
+            .any(|waiting| {
+                waiting.message.get("type").and_then(Value::as_str) == Some("mcp_connect")
+                    && waiting.message.get("server_id").and_then(Value::as_str) == Some(server_id)
+            })
+            .then(|| {
+                format!("a connection to MCP server '{server_id}' already waits to be allowed")
+            })
+    }
+
+    fn fail_mcp_connect(&mut self, message: &Value, error: &str) {
+        let server_id = message
+            .get("server_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        log::warn!(
+            "plugin::{}: mcp_connect failed server_id={}: {}",
+            self.plugin_id,
+            guest_text::shown(server_id),
+            // Resolve errors quote the requested server id.
+            guest_text::bound_line(error, guest_text::MAX_LINE_CHARS).0
+        );
+        self.send_to_runtime(&json!({
+            "type": "mcp_connected",
+            "request_id": message.get("request_id").and_then(Value::as_str).unwrap_or_default(),
+            "server_id": server_id,
+            "error": error,
+        }));
+    }
+
+    /// Spawn the server an admitted connect names. The connection holds the
+    /// admission for its life (`McpLinks`).
+    fn run_mcp_connect(
+        &mut self,
+        message: &Value,
+        admitted: consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -5009,68 +5488,16 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        log::info!(
-            "plugin::{}: mcp_connect request_id={request_id} server_id={server_id}",
-            self.plugin_id,
-            server_id = guest_text::shown(&server_id),
-            request_id = guest_text::shown(&request_id)
-        );
-
-        let fail = |pane: &mut Self, error: String| {
-            log::warn!(
-                "plugin::{}: mcp_connect failed server_id={server_id}: {error}",
-                pane.plugin_id,
-                server_id = guest_text::shown(&server_id),
-                // Resolve errors quote the requested server id.
-                error = guest_text::bound_line(&error, guest_text::MAX_LINE_CHARS).0
-            );
-            pane.send_to_runtime(&json!({
-                "type": "mcp_connected",
-                "request_id": request_id,
-                "server_id": server_id,
-                "error": error,
-            }));
-        };
-
-        if !self.has_capability(crate::app::permissions::Capability::McpClient.as_str()) {
-            fail(self, "missing capability mcp.client".to_string());
-            return;
-        }
-        // Stint 0751: unsandboxed MCP server spawning is not part of stable
-        // v1's security surface (0577 tracks the sandbox that will lift this
-        // gate). Block before any registry lookup so a stable-tier host never
-        // touches `mcp_servers.toml` or spawns a process for this request.
-        if !crate::release::feature_enabled(crate::release::ReleaseFeature::McpClient) {
-            log::info!(
-                "plugin::{}: mcp_connect blocked server_id={server_id} gate=McpClient",
-                self.plugin_id,
-                server_id = guest_text::shown(&server_id)
-            );
-            fail(
-                self,
-                crate::release::feature_unavailable_message(
-                    crate::release::ReleaseFeature::McpClient,
-                ),
-            );
-            return;
-        }
-        if server_id.is_empty() {
-            fail(self, "mcp_connect requires a server_id".to_string());
-            return;
-        }
-        if self.mcp_connections.contains_key(&server_id) {
-            fail(
-                self,
-                format!("already connected to MCP server '{server_id}'"),
-            );
-            return;
+        if let Some(error) = self.mcp_connect_blocked(&server_id) {
+            self.fail_mcp_connect(message, &error);
+            return Ok(());
         }
         if self.mcp_registry.is_none() {
             match crate::host::mcp_client::McpServerRegistry::load(&crate::config::config_dir()) {
                 Ok(registry) => self.mcp_registry = Some(registry),
                 Err(e) => {
-                    fail(self, e.to_string());
-                    return;
+                    self.fail_mcp_connect(message, &e.to_string());
+                    return Ok(());
                 }
             }
         }
@@ -5082,8 +5509,8 @@ impl LivePythonPane {
         {
             Ok(config) => config.clone(),
             Err(e) => {
-                fail(self, e.to_string());
-                return;
+                self.fail_mcp_connect(message, &e.to_string());
+                return Ok(());
             }
         };
         let cwd = self.config.workspace_root.clone();
@@ -5099,31 +5526,36 @@ impl LivePythonPane {
                 context.request_repaint_after_for(std::time::Duration::from_nanos(1), *viewport);
             }
         });
-        match crate::host::mcp_client::McpConnection::spawn(
-            &server_id,
-            &config,
-            &cwd,
-            self.mcp_tx.clone(),
-            wake,
-        ) {
+        let spawned = {
+            let _live = admitted.commit()?;
+            crate::host::mcp_client::McpConnection::spawn(
+                &server_id,
+                &config,
+                &cwd,
+                self.mcp_tx.clone(),
+                wake,
+            )
+        };
+        match spawned {
             Ok(connection) => {
                 log::info!(
                     "plugin::{}: mcp connected server_id={server_id}",
                     self.plugin_id,
                     server_id = guest_text::shown(&server_id)
                 );
-                self.mcp_connections.insert(server_id.clone(), connection);
+                self.mcp_connections.insert(&server_id, connection, admitted);
                 self.send_to_runtime(&json!({
                     "type": "mcp_connected",
                     "request_id": request_id,
                     "server_id": server_id,
                 }));
             }
-            Err(e) => fail(
-                self,
-                format!("spawn MCP server '{server_id}' ({}): {e}", config.command),
+            Err(e) => self.fail_mcp_connect(
+                message,
+                &format!("spawn MCP server '{server_id}' ({}): {e}", config.command),
             ),
         }
+        Ok(())
     }
 
     /// Forward one already-serialized JSON-RPC message to a live server. A send
@@ -5149,7 +5581,7 @@ impl LivePythonPane {
                 return;
             }
         };
-        let Some(connection) = self.mcp_connections.get_mut(&server_id) else {
+        let Some(connection) = self.mcp_connections.get(&server_id) else {
             log::warn!(
                 "plugin::{}: mcp_send to unopened server {server_id}",
                 self.plugin_id,
@@ -5162,7 +5594,26 @@ impl LivePythonPane {
             }));
             return;
         };
-        if let Err(e) = connection.send(&payload) {
+        let sent = match self.mcp_connections.commit(&server_id) {
+            Ok(_live) => {
+                trace_admission(
+                    &self.principal(),
+                    crate::app::permissions::Capability::McpClient.as_str(),
+                    true,
+                    "python_connection",
+                    &self.launch_admissions,
+                    std::time::Instant::now(),
+                );
+                connection.send(&payload)
+            }
+            Err(connections::NotLive::Gone) => Err("not connected".to_string()),
+            Err(connections::NotLive::Withdrawn(refusal)) => Err(consent::refusal_text(
+                &self.plugin_id,
+                crate::app::permissions::Capability::McpClient.as_str(),
+                &refusal,
+            )),
+        };
+        if let Err(e) = sent {
             log::warn!(
                 "plugin::{}: mcp_send failed server={server_id}: {e}",
                 self.plugin_id,
@@ -5308,8 +5759,8 @@ impl LivePythonPane {
             .unwrap_or_default();
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
-            if let Some(admitted) = self.consent_gate(&capability, message) {
-                self.run_consented(message, &admitted);
+            if let Some(admitted) = self.consent_gate(&capability, message, &mut None) {
+                self.run_consented(&capability, message, None, admitted);
             }
             return;
         }
@@ -5390,8 +5841,33 @@ impl LivePythonPane {
         if self.initialized {
             return;
         }
+        // Open and restore arm the watcher before the guest receives Init.
+        // Read again to cover a commit between launch's read and registration.
+        for scope in self.config.state_scopes.clone() {
+            self.apply_external_state(scope);
+        }
         self.initialized = true;
         self.viewport_size = Some(size);
+        let state_generations: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), state.generation))
+            .collect();
+        let state_bindings: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), &state.binding))
+            .collect();
+        let state_revisions: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| {
+                (
+                    scope.as_str(),
+                    state.revision.map(|revision| revision.to_string()),
+                )
+            })
+            .collect();
         log::info!(
             "plugin::{}: sending Python init size={}x{}",
             self.plugin_id,
@@ -5407,6 +5883,9 @@ impl LivePythonPane {
             "feature_flags": ["keyed_tree_delta"],
             "states": self.states_json(),
             "state_scopes": self.scope_names(),
+            "state_generations": state_generations,
+            "state_bindings": state_bindings,
+            "state_revisions": state_revisions,
             "theme": {},
             "args": self.config.launch_args,
             "command_handlers": self.origin.command_handlers(),
@@ -5504,250 +5983,417 @@ impl LivePythonPane {
         }
     }
 
-    /// Tell the runtime a scope's state changed outside its own persist flow
-    /// (an external edit, or a persist that lost to one). The SDK replaces
-    /// the scope's values wholesale and dispatches `events.StateChanged`.
     fn send_state_changed(
         &self,
-        scope: crate::host::state_scope::StateScope,
-        values: &serde_json::Map<String, Value>,
-        error: Option<&str>,
+        scope: &str,
+        source: &str,
+        state: &ScopeState,
+        save_id: Option<u64>,
+        reason: Option<&str>,
     ) {
-        self.send_to_runtime(&json!({
+        if !self.initialized {
+            return;
+        }
+        let mut event = json!({
             "type": "state_changed",
-            "scope": scope.as_str(),
-            "payload": Value::Object(values.clone()),
-            "error": error,
-            "source": "external",
-        }));
+            "scope": scope,
+            "binding": state.binding,
+            "payload": state.values,
+            "revision": state.revision.map(|revision| revision.to_string()),
+            "error": reason.or(state.error.as_deref()),
+            "source": source,
+            "state_generation": state.generation,
+        });
+        if let Some(id) = save_id {
+            event["save_id"] = json!(id);
+        }
+        if let Err(error) = self.runtime.send(&event) {
+            log::error!(
+                "plugin::{}: state_changed source={source} scope={scope} save_id={save_id:?} delivery failed: {error}",
+                self.plugin_id
+            );
+        }
     }
 
-    /// Re-read one scope's state file after an external change notification.
-    ///
-    /// No-ops when the file's content digest matches the cached digest
-    /// — this is what suppresses watcher echoes of our own atomic writes. On
-    /// a real change the on-disk values replace the scope's values wholesale
-    /// (disk wins; deleted keys vanish) and the plugin is notified via
-    /// `state_changed`. On a decode failure the previous values are kept, the
-    /// scope's `error` is set (blocking persists), and the plugin is notified
-    /// with the error attached.
-    pub fn apply_external_state(&mut self, scope: crate::host::state_scope::StateScope) {
-        if !self.config.state_scopes.contains(&scope) {
+    /// Re-read after a watcher notification or a context address change.
+    fn refresh_state(&mut self, scope: StateScope, source: &str) {
+        let mut fresh = read_python_state(
+            &self.plugin_id,
+            scope,
+            self.config.state_format,
+            &self.context_root,
+        );
+        let cached = self.persisted_states.entry(scope).or_default();
+        if source == "external" && fresh.revision == cached.revision && fresh.error == cached.error
+        {
+            return;
+        }
+        if let Some(error) = &fresh.error {
+            log::error!(
+                "plugin::{}: {error}; persists blocked until the file is fixed",
+                self.plugin_id
+            );
+            if source != "retarget" {
+                fresh.values = std::mem::take(&mut cached.values);
+            }
+        }
+        fresh.generation = cached.generation + u64::from(self.initialized);
+        fresh.binding = if source == "retarget" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            cached.binding.clone()
+        };
+        *cached = fresh;
+        self.send_state_changed(
+            scope.as_str(),
+            source,
+            &self.persisted_states[&scope],
+            None,
+            None,
+        );
+    }
+
+    /// While a save is pending, a filesystem notice may be its own rename.
+    /// Observe it after the ordered result so it cannot invalidate that save's
+    /// dependent edit or replace a newer snapshot with an older completion.
+    pub fn apply_external_state(&mut self, scope: StateScope) {
+        let Some(state) = self.persisted_states.get(&scope) else {
             log::warn!(
                 "plugin::{}: external state change for undeclared scope '{}' ignored",
                 self.plugin_id,
                 scope.as_str()
             );
             return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: cannot resolve state path for scope {}: {error}",
-                    self.plugin_id,
-                    scope.as_str()
-                );
-                return;
-            }
         };
-        let digest = state_file_digest(&path);
-        let cached = self.persisted_states.entry(scope).or_default();
-        let unchanged_existing = digest.is_some() && digest == cached.digest;
-        let still_absent = digest.is_none() && cached.digest.is_none() && cached.error.is_none();
-        if unchanged_existing || still_absent {
-            log::debug!(
-                "plugin::{}: external state notification for scope {} matches cached identity — \
-                 self-write echo, ignoring",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        }
-        let fresh = read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-        match &fresh.error {
-            None => {
-                log::info!(
-                    "plugin::{}: state scope={} changed on disk ({}) — replacing in-memory state \
-                     and notifying plugin",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                *cached = fresh;
-                let values = cached.values.clone();
-                self.send_state_changed(scope, &values, None);
-            }
-            Some(error) => {
-                log::error!(
-                    "plugin::{}: external change to state scope={} ({}) is unreadable: {error} — \
-                     keeping previous values; persists blocked until the file is fixed",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                cached.error = Some(error.clone());
-                cached.digest = fresh.digest;
-                let values = cached.values.clone();
-                let message = error.clone();
-                self.send_state_changed(scope, &values, Some(&message));
-            }
+        if self
+            .state_saves
+            .iter()
+            .any(|save| save.base.binding == state.binding)
+        {
+            self.deferred_state_notices.insert(scope);
+        } else {
+            self.refresh_state(scope, "external");
         }
     }
 
-    fn save_state(&mut self, scope_raw: Option<&Value>, payload: Option<&Value>) {
-        let Some(payload) = payload.and_then(Value::as_object) else {
-            return;
-        };
-        // Missing scope on the wire means the plugin's default scope. A scope
-        // the plugin did not declare is an error — never a silent fallback to
-        // another scope's file.
-        let scope = match scope_raw.and_then(Value::as_str) {
-            None => self.default_scope(),
-            Some(raw) => match crate::host::state_scope::StateScope::parse(raw) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                        self.plugin_id
-                    );
-                    return;
-                }
-            },
-        };
-        if !self.config.state_scopes.contains(&scope) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — scope '{}' is not declared in \
-                 [state] scopes {:?}; state NOT persisted",
-                self.plugin_id,
-                scope.as_str(),
-                self.scope_names()
+    fn save_state(&mut self, message: &Value) {
+        let scope = message.get("scope").and_then(Value::as_str).unwrap_or("");
+        let Some(save_id) = message.get("save_id").and_then(Value::as_u64) else {
+            log::warn!(
+                "plugin::{}: missing or invalid state save ID",
+                self.plugin_id
             );
             return;
-        }
-        if let Some(error) = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.error.as_ref())
-        {
-            log::error!(
-                "plugin::{}: save_plugin_state refused — scope '{}' has an unresolved file error \
-                 ({error}); fix the file on disk, a successful re-read clears this",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
         };
-        // Read-back-before-write (disk wins): if the file changed since we
-        // last synced with it, an external writer got there first — drop
-        // this persist, reload from disk, and tell the plugin so it can
-        // re-apply its change on top of the fresh state.
-        let disk_digest = state_file_digest(&path);
-        let cached_digest = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.digest);
-        if disk_digest.is_some() && disk_digest != cached_digest {
-            log::info!(
-                "plugin::{}: state scope={} ({}) changed on disk since this instance last synced \
-                 — reloading instead of overwriting; persist dropped, plugin notified",
-                self.plugin_id,
-                scope.as_str(),
-                path.display()
-            );
-            let fresh =
-                read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-            let error = fresh.error.clone();
-            let values = fresh.values.clone();
-            self.persisted_states.insert(scope, fresh);
-            self.send_state_changed(scope, &values, error.as_deref());
-            return;
-        }
-        let replaced = disk_digest.is_some();
-        let bytes = match encode_state_file(payload, self.config.state_format) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
-        };
-        if let Err(error) = crate::host::state_scope::assert_within_scope(
-            &path,
-            scope,
-            crate::host::state_scope::UserDataKind::PluginStates,
-            &self.context_root,
-        ) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
+        if self.highest_state_save_id.is_some_and(|id| save_id <= id) {
+            log::warn!(
+                "plugin::{}: non-increasing state save ID {save_id} ignored",
                 self.plugin_id
             );
             return;
         }
-        if scope == crate::host::state_scope::StateScope::Context {
-            // A user must never be able to accidentally commit their plugin
-            // state with a project (standing ruling; personal local data).
-            if let Err(error) =
-                crate::workspace::secrets::ensure_plugin_state_gitignore(&self.context_root)
-            {
-                log::warn!(
-                    "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-                    self.plugin_id,
-                    self.context_root.display()
-                );
+        // Remember refusals too, so an ID cannot reopen a save after room frees up.
+        self.highest_state_save_id = Some(save_id);
+        if self.state_saves.len() == MAX_PENDING_STATE_SAVES {
+            if self.initialized {
+                self.send_to_runtime(&json!({
+                    "type": "state_changed",
+                    "scope": scope,
+                    "source": "write_error",
+                    "code": plexi_protocol::StateChangeCode::Busy,
+                    "save_id": save_id,
+                    "error": "The state save window is full. Retry the save.",
+                    "payload": null,
+                }));
+            }
+            return;
+        }
+        let binding = message.get("binding").and_then(Value::as_str).unwrap_or("");
+        let observed = message
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Revision>().ok());
+        let receipt = StateSaveReceipt {
+            sequence: self.next_state_save,
+            pending_dependents: 0,
+            scope: scope.to_owned(),
+            binding: binding.to_owned(),
+            observed,
+            committed: Arc::new(OnceLock::new()),
+        };
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope));
+        let mut pending = PendingStateSave {
+            sequence: self.next_state_save,
+            scope: scope.to_owned(),
+            save_id,
+            predecessor_save_id: None,
+            base: base.cloned().unwrap_or_default(),
+            outcome: None,
+        };
+        self.next_state_save += 1;
+        if let Err(outcome) = self.queue_state_save(message, base, &pending, &receipt) {
+            let _ = receipt.committed.set(None);
+            pending.outcome = Some(outcome);
+        }
+        if let Some(id) = message.get("predecessor_save_id").and_then(Value::as_u64) {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                pending.predecessor_save_id = Some(id);
+                predecessor.pending_dependents += 1;
+                self.resolved_state_save_receipts
+                    .remove(&predecessor.sequence);
             }
         }
-        match crate::platform::fs::atomic_write(&path, &bytes) {
-            Ok(()) => {
-                // Cache the digest of the bytes we just wrote so our own
-                // watcher echo reads as unchanged rather than external.
-                self.persisted_states.insert(
-                    scope,
-                    ScopeState {
-                        values: payload.clone(),
-                        digest: Some(Sha256::digest(&bytes).into()),
-                        error: None,
-                    },
-                );
-                log::info!(
-                    "{}",
-                    format_python_state_persist_trace(
-                        &self.plugin_id,
-                        scope,
-                        self.config.state_format,
-                        &path,
-                        bytes.len(),
-                        replaced,
-                    )
-                );
+        self.state_save_history.insert(save_id, receipt);
+        self.state_saves.push_back(pending);
+        if self.state_saves.len() == MAX_PENDING_STATE_SAVES {
+            log::info!("plugin::{}: state save window is full", self.plugin_id);
+        }
+        self.drain_state_save_results();
+    }
+
+    fn queue_state_save(
+        &self,
+        message: &Value,
+        base: Option<&ScopeState>,
+        pending: &PendingStateSave,
+        receipt: &StateSaveReceipt,
+    ) -> Result<(), StateSaveOutcome> {
+        use StateSaveOutcome::{Conflict, WriteError};
+        let base = base.ok_or_else(|| WriteError("The state scope is not declared.".into()))?;
+        if receipt.binding != base.binding {
+            return Err(Conflict(
+                "The state binding changed. Review and retry.".into(),
+                None,
+            ));
+        }
+        let observed = receipt
+            .observed
+            .ok_or_else(|| WriteError("Missing or invalid expected state revision.".into()))?;
+        let predecessor = match message.get("predecessor_save_id") {
+            None | Some(Value::Null) => None,
+            Some(id) => {
+                let previous = id.as_u64()
+                    .and_then(|id| self.state_save_history.get(&id))
+                    .filter(|previous| previous.binding == receipt.binding
+                        && previous.scope == receipt.scope && previous.observed == Some(observed))
+                    .ok_or_else(|| Conflict(
+                        "The preceding state save did not observe this binding and revision. Review and retry.".into(),
+                        None,
+                    ))?;
+                Some(Arc::clone(&previous.committed))
             }
-            Err(error) => log::error!(
-                "plugin::{}: write state {}: {error}",
-                self.plugin_id,
-                path.display()
+        };
+        if predecessor.is_none() {
+            if let Some(error) = &base.error {
+                return Err(WriteError(error.clone()));
+            }
+        }
+        let payload = message
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| WriteError("State values must be a JSON object.".into()))?;
+        let resource = base
+            .resource
+            .clone()
+            .ok_or_else(|| WriteError("The state file is unavailable.".into()))?;
+        let mailbox = self.state_save_tx.clone();
+        let plugin = self.plugin_id.clone();
+        let scope = pending.scope.clone();
+        let sequence = pending.sequence;
+        let save_id = pending.save_id;
+        // This is the host's connection identity. It is never read from a
+        // guest-supplied message, and numeric IDs may restart on reload.
+        let epoch = self.epoch;
+        let committed = Arc::clone(&receipt.committed);
+        plugin_state::enqueue_save(
+            resource.directory().to_path_buf(),
+            plugin_state::SaveJob::new(
+                plugin.clone(),
+                scope.clone(),
+                move || StateSaveOutcome::commit_after(resource, observed, predecessor, payload),
+                move |result| {
+                    let outcome = result.unwrap_or_else(|reason| WriteError(reason.into()));
+                    let _ = committed.set(outcome.saved_revision());
+                    let completion = StateSaveCompletion { epoch, sequence, outcome };
+                    if let Err(error) = mailbox.send(completion) {
+                        if let Some(reason) = error.0.outcome.failure_reason() {
+                            log::warn!("plugin::{plugin}: detached state save scope={scope} id={save_id}: {reason}");
+                        }
+                    }
+                },
             ),
+        )
+        .map_err(WriteError)
+    }
+
+    fn record_state_save_completion(&mut self, completion: StateSaveCompletion) {
+        if completion.epoch != self.epoch {
+            return;
+        }
+        if let Some(save) = self
+            .state_saves
+            .iter_mut()
+            .find(|save| save.sequence == completion.sequence)
+        {
+            save.outcome = Some(completion.outcome);
+        }
+    }
+
+    fn drain_state_save_results(&mut self) {
+        while let Ok(completion) = self.state_save_rx.try_recv() {
+            self.record_state_save_completion(completion);
+        }
+        let mut delivered = false;
+        while self
+            .state_saves
+            .front()
+            .is_some_and(|save| save.outcome.is_some())
+        {
+            delivered = true;
+            let Some(mut save) = self.state_saves.pop_front() else {
+                break;
+            };
+            let Some(outcome) = save.outcome.take() else {
+                break;
+            };
+            self.settle_state_save_receipt(&save);
+            self.deliver_state_save_result(save, outcome);
+        }
+        if delivered {
+            for scope in std::mem::take(&mut self.deferred_state_notices) {
+                self.apply_external_state(scope);
+            }
+        }
+    }
+
+    fn settle_state_save_receipt(&mut self, save: &PendingStateSave) {
+        if let Some(id) = save.predecessor_save_id {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                predecessor.pending_dependents -= 1;
+                // Ordered delivery already settled the predecessor's own save.
+                if predecessor.pending_dependents == 0 {
+                    self.resolved_state_save_receipts
+                        .insert(predecessor.sequence, id);
+                }
+            }
+        }
+        if self.state_save_history[&save.save_id].pending_dependents == 0 {
+            self.resolved_state_save_receipts
+                .insert(save.sequence, save.save_id);
+        }
+        while self.resolved_state_save_receipts.len() > MAX_RESOLVED_STATE_SAVE_RECEIPTS {
+            if let Some((_, id)) = self.resolved_state_save_receipts.pop_first() {
+                self.state_save_history.remove(&id);
+            }
+        }
+    }
+
+    fn deliver_state_save_result(&mut self, save: PendingStateSave, outcome: StateSaveOutcome) {
+        let mut state = save.base;
+        let cached = StateScope::parse(&save.scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get_mut(&scope))
+            .filter(|cached| cached.binding == state.binding);
+        if let Some(cached) = cached.as_ref() {
+            state = (*cached).clone();
+        }
+        let (source, reason) = match outcome {
+            StateSaveOutcome::Saved(revision, values, byte_count) => {
+                if let Some(resource) = &state.resource {
+                    log::info!(
+                        "{}",
+                        format_python_state_persist_trace(
+                            &self.plugin_id,
+                            resource.scope,
+                            resource.format,
+                            &resource.path,
+                            byte_count,
+                            state.revision != Some(Revision::Missing),
+                        )
+                    );
+                }
+                state.revision = Some(revision);
+                state.values = values;
+                state.error = None;
+                state.generation += 1;
+                ("saved", None)
+            }
+            StateSaveOutcome::Conflict(reason, observed) => {
+                if let Some(observed) = observed {
+                    if state.revision != observed.revision || state.error != observed.error {
+                        state.generation += 1;
+                        state.revision = observed.revision;
+                        state.error = observed.error;
+                        if state.error.is_none() {
+                            state.values = observed.values;
+                        }
+                    }
+                }
+                ("conflict", Some(reason))
+            }
+            StateSaveOutcome::WriteError(reason) => ("write_error", Some(reason)),
+        };
+        if let Some(cached) = cached {
+            *cached = state.clone();
+        }
+        log::info!(
+            "plugin::{}: state save scope={} id={} result={source} reason={reason:?}",
+            self.plugin_id,
+            save.scope,
+            save.save_id
+        );
+        self.send_state_changed(
+            &save.scope,
+            source,
+            &state,
+            Some(save.save_id),
+            reason.as_deref(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_state_save_for_test(&mut self) -> Value {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        loop {
+            if let Ok(DecodedOutput::Message { value, .. }) = self.decoder.try_recv() {
+                if value["type"] == "save_plugin_state" {
+                    return value;
+                }
+                self.handle_message(value);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Python guest did not emit a state save"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_state_save_for_test(&mut self, save: Value) {
+        self.handle_message(save);
+    }
+
+    #[cfg(test)]
+    fn save_synced_state(&mut self, scope: Option<&Value>, payload: Option<&Value>) {
+        let scope = scope
+            .and_then(Value::as_str)
+            .unwrap_or(self.default_scope().as_str());
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope));
+        self.save_state(&json!({
+            "scope": scope, "binding": base.map(|base| &base.binding),
+            "expected_revision": base.and_then(|base| base.revision).map(|rev| rev.to_string()),
+            "save_id": self.next_state_save, "payload": payload,
+        }));
+        while !self.state_saves.is_empty() {
+            let completion = self.state_save_rx.recv().unwrap();
+            self.record_state_save_completion(completion);
+            self.drain_state_save_results();
         }
     }
 
@@ -5783,6 +6429,71 @@ impl LivePythonPane {
         input: &crate::app::input_router::PlexiInput,
     ) -> crate::app::view_trait::KeyDisposition {
         self.send_key_events(python_key_events(input.events()))
+    }
+
+    pub(crate) fn handle_list_keys(
+        &mut self,
+        input: &mut crate::app::input_router::PlexiInput,
+        pane: u64,
+        focused: egui::Id,
+        ctx: &egui::Context,
+    ) -> bool {
+        if input.events().is_empty() {
+            return false;
+        }
+        let Ok(tree) = self.committed_tree() else { return false };
+        let Some(routed) = route_keys(&tree.tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
+        else { return false };
+        for event in routed {
+            match event {
+                ListKeyInput::Guest(events) => {
+                    self.send_key_events(python_key_events(&events));
+                }
+                ListKeyInput::Selection(event) => self.send_to_runtime(&ui_value_change_message(event)),
+                ListKeyInput::Action(action) => {
+                    if let Err(error) = self.check_list_action(action, None) {
+                        log::info!("plugin UI action refused: {error}");
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn check_list_action(
+        &mut self, target: TargetedAction, response_file: Option<&str>,
+    ) -> Result<(), String> {
+        self.list_action_serial += 1;
+        let serial = self.list_action_serial;
+        self.runtime.send(&json!({"type": "check_list_action", "serial": serial}))
+            .map_err(|error| format!("requesting the list action view failed: {error}"))?;
+        self.list_action_checks.insert(serial, ListActionCheck {
+            target, response_file: response_file.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    fn complete_list_action(&mut self, message: &Value) {
+        let Some(serial) = message.get("serial").and_then(Value::as_u64) else { return };
+        let Some(mut check) = self.list_action_checks.remove(&serial) else { return };
+        let event = message.get("tree").filter(|tree| !tree.is_null())
+            .ok_or_else(|| "the guest could not provide the list action view".to_owned())
+            .and_then(|tree| decode_python_ui_tree_value(tree).map_err(|error| error.to_string()))
+            .and_then(|tree| check.target.resolve(&tree.tree, self.epoch).map_err(|error| error.to_string()))
+            .and_then(|event| encode_ui_action(&event, "ui_action").map_err(|error| error.to_string()));
+        if let Err(error) = self.runtime.send(&json!({
+            "type": "list_action_resolved", "serial": serial, "action": event.as_ref().ok(),
+        })) {
+            log::error!("plugin::{}: return list action resolution: {error}", self.plugin_id);
+            check.reply(Err(error.to_string()));
+            self.set_error(error.to_string());
+            return;
+        }
+        let result = event.map(|_| ()).map_err(|error| guest_text::shown(&error));
+        if let Err(error) = &result {
+            log::info!("plugin UI action refused: {error}");
+        }
+        check.reply(result);
     }
 
     /// The sole exception to the normal host-owned Escape rule: the Escape
@@ -5870,7 +6581,54 @@ impl LivePythonPane {
         self.runtime.stdin.clone()
     }
     pub fn take_pending_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
-        std::mem::take(&mut self.pending_commands)
+        use crate::app::view_trait::ViewCommand;
+        let mut commands = Vec::new();
+        for (command, proof) in std::mem::take(&mut self.pending_commands) {
+            match proof {
+                CommandProof::None => {}
+                CommandProof::Use(admitted) => {
+                    if let Err(refusal) = admitted.commit().map(drop) {
+                        let capability = admitted.capability().to_string();
+                        self.refuse_consent(&capability, &Value::Null, Some(command), &refusal);
+                        continue;
+                    }
+                    if let ViewCommand::OpenDirectedPipe {
+                        request_id,
+                        pipe_id,
+                        ..
+                    } = &command
+                    {
+                        self.pipe_permits.opening(request_id, pipe_id, admitted);
+                    }
+                }
+                CommandProof::Pipe(generation) => {
+                    match self.pipe_permits.commit(generation) {
+                        Ok(()) => trace_admission(
+                            &self.principal(),
+                            crate::app::permissions::Capability::PipeOpen.as_str(),
+                            true,
+                            "python_connection",
+                            &self.launch_admissions,
+                            std::time::Instant::now(),
+                        ),
+                        Err(connections::NotLive::Gone) => {
+                            log::info!(
+                                "plugin::{}: send on connection {generation} dropped: the connection has closed",
+                                self.plugin_id
+                            );
+                            continue;
+                        }
+                        Err(connections::NotLive::Withdrawn(refusal)) => {
+                            let capability = crate::app::permissions::Capability::PipeOpen;
+                            self.refuse_consent(capability.as_str(), &Value::Null, None, &refusal);
+                            continue;
+                        }
+                    }
+                }
+            }
+            commands.push(command);
+        }
+        commands
     }
 
     /// Service the guest while the pane is not rendering (stint 0688).
@@ -5976,7 +6734,11 @@ impl LivePythonPane {
     }
 
     pub(crate) fn semantic_state(&self) -> crate::host::pane::SemanticPaneState {
-        python_semantic_state(self.tree.as_deref(), self.epoch)
+        python_semantic_state(
+            self.tree.as_deref(),
+            self.epoch,
+            &self.list_selections,
+        )
     }
 
     /// Resolve `reference` on the committed tree, after draining what the
@@ -6011,11 +6773,13 @@ impl LivePythonPane {
     pub(crate) fn activate_node(
         &mut self,
         reference: &crate::host::node_ref::NodeRef,
-    ) -> Result<crate::host::node_ref::Activation, crate::host::node_ref::ActivationFailure> {
+        response_file: Option<&str>,
+    ) -> Result<Option<crate::host::node_ref::Activation>, crate::host::node_ref::ActivationFailure> {
         use crate::host::node_ref::Activation;
         let tree = self.committed_tree()?;
-        let id = crate::host::node_ref::resolve(&tree.tree, self.epoch, reference)?;
-        let activation = crate::host::node_ref::activation(tree.tree.root, &tree.tree.nodes, id)?;
+        let activation = crate::host::node_ref::resolve_activation(
+            &tree.tree, self.epoch, reference, &self.list_selections,
+        )?;
         match &activation {
             Activation::Action(action) => {
                 // A failed send wrote nothing to the guest: a refusal.
@@ -6033,9 +6797,25 @@ impl LivePythonPane {
                     action = guest_text::shown(action)
                 );
             }
+            Activation::SelectListItem(click) => {
+                self.list_selections.select_by_ref(click, |event| {
+                    self.runtime
+                        .send(&ui_value_change_message(event))
+                        .map_err(|error| {
+                            format!(
+                                "plugin {}: sending list selection to the guest failed: {error}",
+                                self.plugin_id
+                            )
+                        })
+                })?;
+            }
             Activation::Focus(_) => self.focus_request = Some(*reference),
+            Activation::TargetedAction(action) => {
+                self.check_list_action(action.clone(), response_file)?;
+                return Ok(None);
+            }
         }
-        Ok(activation)
+        Ok(Some(activation))
     }
 
     pub(crate) fn cancel_node_focus_request(&mut self) {
@@ -6119,11 +6899,15 @@ impl LivePythonPane {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
+    #[cfg(test)]
+    pub(crate) fn view_refusal(&self) -> Option<&str> {
+        self.view_refusal.as_deref()
+    }
     /// Queue `command` as if the current guest had sent it and it passed
     /// admission, without draining it.
     #[cfg(test)]
     pub fn queue_guest_command_for_test(&mut self, command: crate::app::view_trait::ViewCommand) {
-        self.pending_commands.push(command);
+        self.pending_commands.push((command, CommandProof::None));
     }
     #[cfg(test)]
     pub fn record_runtime_stderr_for_test(&mut self, stderr: &str) {
@@ -6221,6 +7005,7 @@ impl LivePythonPane {
         // The old guest's pipe registrations end with it; the host retires
         // the pipes themselves and tells their peers (stint 1681).
         self.pipes.close_all();
+        self.pipe_permits.clear();
         // Commands the old guest queued but the host has not drained would be
         // stamped as the new guest's at drain time; they have no requester
         // left, so they are dropped here, where the guest is replaced.
@@ -6232,25 +7017,39 @@ impl LivePythonPane {
         }
         let dropped = std::mem::take(&mut self.pending_commands);
         if !dropped.is_empty() {
-            let verbs: Vec<&str> = dropped.iter().map(|c| c.verb()).collect();
+            let verbs: Vec<&str> = dropped.iter().map(|(c, _)| c.verb()).collect();
             log::info!(
                 "plugin::{}: relaunch dropped {} command(s) the old guest queued: {verbs:?}",
                 self.plugin_id,
                 dropped.len()
             );
         }
-        if let Some(held) = &mut self.mcp_held {
-            // The held line survives hot reload, but its arming identity was
-            // owned by the stdin just closed by `old_runtime`'s drop. The old
-            // callback is resolved before this reset; the next pump pass must
-            // freshly arm or deliver the same line against the new stdin.
-            held.arm_token = None;
+        // An MCP connection's admission ends with the guest that got it, so
+        // the connection does too: the new guest connects for itself. A fresh
+        // channel drops what the old servers had sent.
+        for server_id in self.mcp_connections.close_all() {
+            log::info!(
+                "plugin::{}: relaunch closed the old guest's MCP connection {}",
+                self.plugin_id,
+                guest_text::shown(&server_id)
+            );
         }
+        self.mcp_held = None;
+        (self.mcp_tx, self.mcp_rx) = crate::host::mcp_client::inbound_channel();
         self.tree = None;
         self.tree_seq += 1;
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
         self.initialized = false;
+        self.state_saves.clear();
+        self.state_save_history.clear();
+        self.resolved_state_save_receipts.clear();
+        self.highest_state_save_id = None;
+        (self.state_save_tx, self.state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&self.repaint))),
+            "plugin_state_save",
+        );
+        self.deferred_state_notices.clear();
         self.presence = PanePresence::default();
         self.ready = false;
         self.frame_scheduler.reset(std::time::Instant::now());
@@ -6274,6 +7073,8 @@ impl LivePythonPane {
         // A new guest gets a new epoch: every ref read from the old tree is
         // stale from here on, and a pending focus request with it.
         self.epoch = uuid::Uuid::new_v4().as_u128();
+        self.list_selections = ListSelections::default();
+        self.list_action_checks.clear();
         self.focus_request = None;
         if let Some(dropped) = self.pending_click_carry.take() {
             // A pointer sample aimed at the old guest's layout: the layout is
@@ -6354,11 +7155,13 @@ fn close_room(pipe_id: &str) -> usize {
 fn python_semantic_state(
     tree: Option<&PythonUiTree>,
     epoch: u128,
+    list_selections: &ListSelections,
 ) -> crate::host::pane::SemanticPaneState {
     let Some(tree) = tree else {
         return crate::host::pane::SemanticPaneState::empty("python-wasm");
     };
-    let mut state = crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch);
+    let mut state =
+        crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch, list_selections);
     state.runtime_kind = "python-wasm".to_string();
     state.expose_canvas_commands(&tree.tree);
     for node in &mut state.nodes {
@@ -6851,8 +7654,11 @@ fn required_capability_for_python_plugin_command(
             request: plexi_protocol::HostRequest::FocusPane { .. },
             ..
         } => Some(Capability::PanesControl.as_str()),
-        // Raw WASM capability string, not a `Capability` variant (same literal as WIT).
-        ViewCommand::ShowNotification { .. } => Some("notify"),
+        ViewCommand::ShowNotification { .. } => Some(consent::NOTIFY),
+        // Dispatch refuses both anyway: the bridge names no sending pane (stint 1277).
+        ViewCommand::InsertPathToken { .. } | ViewCommand::RequestCommandPreview { .. } => {
+            Some(Capability::TerminalBindings.as_str())
+        }
         // Pipes reach other panes: both directed-pipe effects need `pipe.open`.
         ViewCommand::OpenDirectedPipe { .. } | ViewCommand::DeliverPipeMessage { .. } => {
             Some(Capability::PipeOpen.as_str())
@@ -6943,8 +7749,7 @@ impl Drop for LaunchAdmissionMemo {
     }
 }
 
-/// Launch-set admission. Denials, sensitive capabilities and every changed
-/// line trace at info; an identical repeat of a non-sensitive allow at debug.
+/// Launch-set admission.
 fn launch_set_admits(
     principal: &crate::broker::principal::Principal,
     launch_set: &[String],
@@ -6953,12 +7758,27 @@ fn launch_set_admits(
     now: std::time::Instant,
 ) -> bool {
     let admitted = manifest_declares(launch_set, capability);
+    trace_admission(principal, capability, admitted, "python_launch_set", memo, now);
+    admitted
+}
+
+/// Trace one admission decided without a new broker record. Denials,
+/// sensitive capabilities and every changed line trace at info; an identical
+/// repeat of a non-sensitive allow at debug.
+fn trace_admission(
+    principal: &crate::broker::principal::Principal,
+    capability: &str,
+    admitted: bool,
+    mechanism: &str,
+    memo: &LaunchAdmissionMemo,
+    now: std::time::Instant,
+) {
     let trace = crate::broker::principal::AdmissionTrace {
         principal,
         effect: capability,
         resource_class: "capability",
         decision: if admitted { "allow" } else { "deny" },
-        mechanism: "python_launch_set",
+        mechanism,
         call_id: "",
         outcome_ref: "",
     };
@@ -6977,7 +7797,7 @@ fn launch_set_admits(
             run.summarize(now);
         }
         trace.emit();
-        return admitted;
+        return;
     }
     match runs.get_mut(&key) {
         Some(run) if run.line == line => {
@@ -7003,7 +7823,6 @@ fn launch_set_admits(
             );
         }
     }
-    admitted
 }
 
 /// A plugin's notification title and body reach the notification card, the
@@ -7580,6 +8399,10 @@ pub fn encode_state(snapshot: &StateSnapshot) -> Value {
     Value::Object(out)
 }
 
+fn ui_value_change_message(event: UiValueChangeEvent) -> Value {
+    json!({"type": "text_submitted", "id": event.handler_id, "value": event.value})
+}
+
 fn encode_ui_action(event: &UiActionEvent, kind: &str) -> Result<Value, WasmPythonError> {
     let args = admission::action_args(event).map_err(WasmPythonError::BridgeJson)?;
     let mut value = serde_json::to_value(plexi_protocol::PlexiEvent::UiAction {
@@ -7947,31 +8770,62 @@ fn decode_text_color(value: &Value) -> Result<Option<Color>, WasmPythonError> {
     }
 }
 
-fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
-    use super::wasm_view::bindings::plexi::platform::types::Action;
-
-    fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
-        match value.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(_) => required_string(value, key).map(Some),
-        }
+fn optional_ui_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => required_string(value, key).map(Some),
     }
+}
 
+fn decode_ui_actions(value: &Value, owner: &str) -> Result<Vec<Action>, WasmPythonError> {
     let actions = value.get("actions").and_then(Value::as_array).ok_or_else(|| {
-        WasmPythonError::BridgeJson("ViewRoot requires an actions array".into())
+        WasmPythonError::BridgeJson(format!("{owner} requires an actions array"))
     })?;
-    let actions = actions.iter().map(|action| {
+    actions.iter().map(|action| {
         Ok(Action {
             id: required_string(action, "id")?,
             label: required_string(action, "label")?,
-            unavailable_reason: optional_text(action, "unavailable_reason")?,
+            unavailable_reason: optional_ui_text(action, "unavailable_reason")?,
+            selected_list: optional_ui_text(action, "selected_list")?,
+            selected_only: match action.get("selected_only") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => return Err(WasmPythonError::BridgeJson("Action selected_only must be a boolean".into())),
+            },
+        })
+    }).collect()
+}
+
+fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
+    Ok(ViewRoot {
+        title: optional_ui_text(value, "title")?,
+        subtitle: optional_ui_text(value, "subtitle")?,
+        body: u32_list(value, "body")?,
+        actions: decode_ui_actions(value, "ViewRoot")?,
+    })
+}
+
+fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
+    let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
+        WasmPythonError::BridgeJson("SelectList requires an items array".into())
+    })?;
+    let items = items.iter().map(|item| {
+        Ok(ListItem {
+            key: required_string(item, "key")?,
+            label: required_string(item, "label")?,
+            detail: optional_ui_text(item, "detail")?,
+            actions: decode_ui_actions(item, "ListItem")?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
-    Ok(ViewRoot {
-        title: optional_text(value, "title")?,
-        subtitle: optional_text(value, "subtitle")?,
-        body: u32_list(value, "body")?,
-        actions,
+    Ok(SelectList {
+        items,
+        initial_selection: optional_ui_text(value, "initial_selection")?,
+        on_selection_change: optional_ui_text(value, "on_selection_change")?,
+        shortcuts: value.get("shortcuts").map(|shortcuts| {
+            serde_json::from_value(shortcuts.clone()).map_err(|_| {
+                WasmPythonError::BridgeJson("SelectList shortcuts must contain key and action ID pairs".into())
+            })
+        }).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -8002,6 +8856,7 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
     match kind {
         "Empty" => Ok(UiNodeData::Empty),
         "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
+        "select_list" => Ok(UiNodeData::SelectList(decode_select_list(value)?)),
         "Text" | "text" | "label" => Ok(UiNodeData::Text(TextNode {
             text: required_string(value, "text")?,
             tone: decode_text_tone(value),
@@ -8688,6 +9543,10 @@ mod fatal_error;
 
 #[path = "wasm_python/consent.rs"]
 mod consent;
+pub(crate) use consent::{decided_at_use, is_consent_capability};
+
+#[path = "wasm_python/connections.rs"]
+mod connections;
 
 #[path = "wasm_python/control_room.rs"]
 pub(crate) mod control_room;
@@ -9550,50 +10409,38 @@ mod tests {
     }
 
     #[test]
-    fn python_state_load_failures_are_typed() {
+    fn python_state_load_failures_identify_the_file_and_reason() {
         let workspace = tempdir().expect("workspace");
         let config = state_test_config(workspace.path(), "todo");
         let canonical = python_state_path_for_config(&config);
         std::fs::create_dir_all(canonical.parent().expect("canonical parent")).expect("mkdir");
+        let assert_load_error = |reason: &str| {
+            let error = load_python_state(&config).unwrap_err();
+            // Guest-visible text names the state file relative to the context
+            // root, never the host absolute path; the host log carries that.
+            let relative = canonical.strip_prefix(workspace.path()).expect("inside root");
+            assert!(error.contains(&*relative.to_string_lossy()), "{error}");
+            assert!(!error.contains(&*workspace.path().to_string_lossy()), "{error}");
+            assert!(error.contains(reason), "{error}");
+        };
 
         std::fs::create_dir(&canonical).expect("unreadable state path");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ReadState { .. })
-        ));
+        assert_load_error("not a regular file");
         std::fs::remove_dir(&canonical).expect("remove state dir");
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("missing-target", &canonical)
                 .expect("dangling canonical symlink");
-            assert!(matches!(
-                load_python_state(&config),
-                Err(WasmPythonError::ReadState { .. })
-            ));
+            assert_load_error("not a regular file");
             std::fs::remove_file(&canonical).expect("remove dangling symlink");
         }
 
         std::fs::write(&canonical, b"{not-json").expect("invalid json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ParseState { .. })
-        ));
-        // `LivePythonPane::launch` no longer round-trips this error: stints
-        // 0651/0652 replaced the single-scope `load_python_state` on the
-        // launch path with `load_python_states`, which loads every declared
-        // scope independently and treats a corrupt or unreadable scope file
-        // the same as a missing one — log a warning, seed that scope empty —
-        // rather than failing the whole launch over one bad file. See
-        // `load_python_states`'s doc comment. The typed-error path above
-        // (`load_python_state`) still exists and is still exercised for
-        // direct callers; only the launch-time behavior changed.
+        assert_load_error("parse state JSON");
 
         std::fs::write(&canonical, b"[1,2,3]").expect("non-object json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::StateNotObject { .. })
-        ));
+        assert_load_error("not a JSON object");
     }
 
     #[test]
@@ -9688,8 +10535,7 @@ mod tests {
         };
         let conn = McpConnection::spawn("flood", &config, dir.path(), tx, Arc::new(|| {}))
             .expect("spawn flood server");
-        let mut connections = HashMap::new();
-        connections.insert("flood".to_string(), conn);
+        let mut connections = connections::McpLinks::unchecked([("flood".to_string(), conn)]);
 
         // A guest that never consumes stdin — the worst case the old code
         // turned into unbounded heap growth.
@@ -9717,7 +10563,7 @@ mod tests {
                         &rx,
                         &stdin,
                         &mut connections,
-                        &mut held,
+                                &mut held,
                         &wake,
                         &mut closed_logged,
                     );
@@ -9757,7 +10603,7 @@ mod tests {
         stdin
             .push(&vec![b'x'; MCP_STDIN_HIGH_WATER_BYTES + 1])
             .expect("fill past the watermark with non-MCP traffic");
-        let mut connections = HashMap::new();
+        let mut connections = connections::McpLinks::unchecked([]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9816,7 +10662,7 @@ mod tests {
             crate::host::mcp_client::McpLine::Message(r#"{"jsonrpc":"2.0"}"#.to_string()),
         ))
         .expect("queue one MCP line");
-        let mut connections = HashMap::new();
+        let mut connections = connections::McpLinks::unchecked([]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9891,7 +10737,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_held_line_rearms_against_relaunched_runtime_stdin() {
+    fn mcp_held_line_is_dropped_by_a_relaunch() {
         let app = tempdir().expect("plugin dir");
         std::fs::write(
             app.path().join("main.py"),
@@ -9949,13 +10795,11 @@ mod tests {
             1,
             "dropping the old runtime must resolve its accepted waiter"
         );
-        assert!(pane.mcp_held.is_some(), "relaunch must preserve held work");
-        assert_eq!(
-            pane.mcp_held.as_ref().and_then(|held| held.arm_token),
-            None,
-            "held work must not carry the old stdin's token into the new runtime"
+        assert!(
+            pane.mcp_held.is_none(),
+            "the old guest's line must not reach the new one"
         );
-
+        pane.mcp_connections = connections::McpLinks::unchecked([]);
         let backlogged = pump_mcp_inbound(
             &pane.plugin_id,
             &pane.mcp_rx,
@@ -9965,8 +10809,16 @@ mod tests {
             &pane.mcp_stdin_wake,
             &mut pane.mcp_stdin_closed_logged,
         );
-        assert!(!backlogged, "new stdin can accept the preserved held line");
-        assert!(pane.mcp_held.is_none(), "held line was delivered");
+        assert!(!backlogged, "nothing is left to deliver");
+        assert!(
+            !pane
+                .runtime
+                .stdin
+                .queued_for_test()
+                .windows(b"mcp_message".len())
+                .any(|bytes| bytes == b"mcp_message"),
+            "no line of the old guest's server was delivered"
+        );
         assert!(
             !pane.mcp_stdin_closed_logged,
             "controlled replacement must not look like a wrong-input violation"
@@ -10006,7 +10858,7 @@ mod tests {
             crate::host::mcp_client::McpLine::Message(r#"{"jsonrpc":"2.0"}"#.to_string()),
         ))
         .expect("queue one MCP line");
-        let mut connections = HashMap::from([("srv".to_string(), connection)]);
+        let mut connections = connections::McpLinks::unchecked([("srv".to_string(), connection)]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10096,7 +10948,7 @@ mod tests {
             Arc::new(|| {}),
         )
         .expect("spawn quiet server");
-        let mut connections = HashMap::from([("srv".to_string(), connection)]);
+        let mut connections = connections::McpLinks::unchecked([("srv".to_string(), connection)]);
         let mut closed_logged = false;
         let stdin = AppendableStdin::default();
 
@@ -11526,7 +12378,7 @@ mod tests {
         assert!(pane.timers.is_empty(), "undeclared timer must not be armed");
         assert!(logs.records().iter().any(|(level, line)| {
             *level == log::Level::Info
-                && line == "plugin::test.timer: set_timer denied: missing capability timer"
+                && line == "plugin::test.timer: timer refused: missing capability timer"
         }));
     }
 
@@ -11540,8 +12392,9 @@ mod tests {
             "def init(size, args): return []\n",
         )
         .expect("write plugin");
+        let _monitor = timer_monitor();
         let mut config = state_test_config(app.path(), "test.timer");
-        config.capabilities = vec!["timer".to_string()];
+        config.declared_capabilities = vec!["timer".to_string()];
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         pane.handle_message(
             json!({"type": "set_timer", "timer_id": "tick", "after_ms": 1, "repeat": true}),
@@ -11558,7 +12411,7 @@ mod tests {
     }
 
     #[test]
-    fn python_timer_cancel_without_capability_preserves_timer() {
+    fn python_timer_cancel_needs_no_capability() {
         let app = tempdir().expect("plugin dir");
         let _profile = crate::config::set_test_profile_dir(app.path().join("profile"));
         let _shared = crate::config::set_test_shared_dir(app.path().join("shared"));
@@ -11567,18 +12420,23 @@ mod tests {
             "def init(size, args): return []\n",
         )
         .expect("write plugin");
+        let _monitor = timer_monitor();
         let mut config = state_test_config(app.path(), "test.timer");
-        config.capabilities = vec!["timer".to_string()];
+        config.declared_capabilities = vec!["timer".to_string()];
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         pane.handle_message(json!({"type": "set_timer", "timer_id": "tick", "after_ms": 1}));
-        pane.config.capabilities.clear();
-        let logs = crate::testing::test_log::capture();
+        assert!(pane.timers.contains_key("tick"), "armed");
+        pane.config.declared_capabilities.clear();
         pane.handle_message(json!({"type": "cancel_timer", "timer_id": "tick"}));
-        assert!(pane.timers.contains_key("tick"));
-        assert!(logs.records().iter().any(|(level, line)| {
-            *level == log::Level::Info
-                && line == "plugin::test.timer: cancel_timer denied: missing capability timer"
-        }));
+        assert!(pane.timers.is_empty());
+    }
+
+    /// The profile's monitor, opened before a pane as the launch gate does.
+    fn timer_monitor() -> Arc<crate::broker::gate::PermissionMonitor> {
+        // The monitor is cached by the canonical path, so the folder exists first.
+        std::fs::create_dir_all(crate::config::config_dir()).expect("profile dir");
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+            .expect("tests run as the host")
     }
 
     #[test]
@@ -11706,7 +12564,7 @@ mod tests {
 
         // Context-scoped persist lands inside the launching context root and
         // ensures the plugin_states gitignore so the state cannot be committed.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         let file_a = root_a
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11724,7 +12582,7 @@ mod tests {
         // Resolution follows a context root change at runtime — the next
         // persist lands under the NEW root, not the launch-captured one.
         pane.set_context_root(root_b.path());
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let file_b = root_b
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11762,7 +12620,7 @@ mod tests {
         };
         let mut global_pane =
             LivePythonPane::launch_for_test(global_only).expect("launch global-only");
-        global_pane.save_state(Some(&json!("context")), Some(&json!({"k": 3})));
+        global_pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 3})));
         assert!(
             !undeclared_root
                 .path()
@@ -11832,7 +12690,7 @@ mod tests {
         )
         .expect("external write");
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"app": "would-clobber"})),
         );
@@ -11855,10 +12713,85 @@ mod tests {
         );
 
         // A follow-up persist now syncs cleanly (identity was re-cached).
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
         let retried: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(retried, json!({"app": "retry"}));
+    }
+
+    #[test]
+    fn persist_does_not_recreate_state_deleted_since_load() {
+        let app = tempdir().expect("plugin dir");
+        let root = tempdir().expect("context root");
+        let file = context_state_file(root.path(), "test.deleted-state", "json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, br#"{"before":1}"#).unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.deleted-state",
+            root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
+
+        std::fs::remove_file(&file).unwrap();
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"stale": true})));
+
+        assert!(
+            !file.exists(),
+            "a stale save must not recreate a deleted file"
+        );
+        assert_eq!(pane.states_json(), json!({"context": {}}));
+    }
+
+    #[test]
+    fn background_state_retarget_rejects_a_save_from_the_old_root() {
+        let app = tempdir().unwrap();
+        let old_root = tempdir().unwrap();
+        let new_root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.state-retarget",
+            old_root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let original = br#"{"value":"same in both roots"}"#;
+        let old_file = context_state_file(old_root.path(), &config.plugin_id, "json");
+        let new_file = context_state_file(new_root.path(), &config.plugin_id, "json");
+        for file in [&old_file, &new_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, original).unwrap();
+        }
+        std::fs::write(
+            &config.entry,
+            "from plexi_sdk.effects import PersistState, SetTitle\n\
+             from plexi_sdk.events import StateChanged\n\
+             from plexi_sdk.ui import Text\n\
+             def init(size, args): return [PersistState({'value': 'stale'})]\n\
+             def update(event):\n\
+             \x20   if isinstance(event, StateChanged):\n\
+             \x20       return [SetTitle(event.source + ':' + event.values['value'])]\n\
+             def view(): return Text('state')\n",
+        )
+        .unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        let save = pane.take_state_save_for_test();
+        pane.set_context_root(new_root.path());
+        pane.submit_state_save_for_test(save);
+
+        assert_eq!(std::fs::read(&old_file).unwrap(), original);
+        assert_eq!(std::fs::read(&new_file).unwrap(), original);
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+        while pane.title.as_deref() != Some("conflict:same in both roots")
+            && std::time::Instant::now() < deadline
+        {
+            assert!(pane.error.is_none(), "{:?}", pane.error);
+            pane.background_tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict:same in both roots"));
     }
 
     /// Stint 0681: two live panes of one plugin share one state file. The pane
@@ -11880,12 +12813,12 @@ mod tests {
         let mut first = LivePythonPane::launch_for_test(config()).expect("launch first");
         let mut second = LivePythonPane::launch_for_test(config()).expect("launch second");
 
-        first.save_state(
+        first.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk"]})),
         );
         // The second pane still holds its empty launch-time map and persists.
-        second.save_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
+        second.save_synced_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
 
         let file = context_state_file(root.path(), "test.two-panes", "json");
         let on_disk: Value =
@@ -11903,7 +12836,7 @@ mod tests {
         );
 
         // Reloaded, the second pane can now persist on top of what it saw.
-        second.save_state(
+        second.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk", "eggs"]})),
         );
@@ -11940,7 +12873,7 @@ mod tests {
             .and_then(|f| f.set_modified(mtime))
             .expect("restore mtime");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             br#"{"a":"2222"}"#,
@@ -11959,7 +12892,7 @@ mod tests {
             crate::host::state_scope::StateFormat::Json,
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
 
         let file = context_state_file(root.path(), "test.atomic", "json");
         let on_disk: Value =
@@ -12000,7 +12933,7 @@ mod tests {
 
         // Persists are refused while the error stands — the corrupt file is
         // never silently replaced with `{}` or the plugin's payload.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             b"{not json at all",
@@ -12023,7 +12956,7 @@ mod tests {
             Value::Object(scope_state.values.clone()),
             json!({"fixed": true})
         );
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let on_disk: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(
@@ -12084,7 +13017,7 @@ mod tests {
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         let document = "# Checklist\n\n- [ ] first\n- [x] second\n";
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"document": document})),
         );
@@ -12123,8 +13056,8 @@ mod tests {
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"document": 42})));
-        pane.save_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"document": 42})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
 
         let file = context_state_file(root.path(), "test.markdown-bad", "md");
         assert!(
@@ -12159,11 +13092,11 @@ mod tests {
         assert!(
             pane.persisted_states
                 .get(&scope)
-                .is_some_and(|s| s.values.is_empty() && s.digest.is_none()),
+                .is_some_and(|s| s.values.is_empty() && s.revision == Some(Revision::Missing)),
             "miss load starts with empty state and no digest"
         );
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
         let first_bytes = std::fs::read(&file).expect("first persist bytes");
         assert_eq!(
             format_python_state_persist_trace(
@@ -12181,7 +13114,7 @@ mod tests {
             )
         );
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["a", "b"], "count": 2})),
         );
@@ -12627,6 +13560,462 @@ def view():
         assert!(pane.view_refusal.is_none());
     }
 
+    #[test]
+    fn plugin_state_save_window_refuses_flood_while_head_is_locked() {
+        use crate::host::plugin_state::tests::{hold_directory_lock, pending_jobs_for};
+
+        const WINDOW: u64 = 16;
+        const ATTEMPTS: u64 = 10_001;
+        const FIRST_ID: u64 = 256;
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
+        let mut config = file_state_config(
+            app.path(),
+            "test.save-window",
+            root.path(),
+            StateFormat::Json,
+        );
+        config.state_scopes.push(StateScope::Global);
+        let context_file = context_state_file(root.path(), &config.plugin_id, "json");
+        let global_file = PluginState::resolve(
+            StateScope::Global,
+            &config.plugin_id,
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap()
+        .path;
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        for id in 0..FIRST_ID {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+        let stdin = pane.runtime.stdin.clone();
+        stdin.hold_reads_for_test(true);
+        pane.initialized = true;
+        let replies = || {
+            stdin
+                .queued_for_test()
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let context_dir = context_file.parent().unwrap();
+        let global_dir = global_file.parent().unwrap();
+        std::fs::create_dir_all(context_dir).unwrap();
+        std::fs::create_dir_all(global_dir).unwrap();
+        let context_lock = hold_directory_lock(context_dir);
+        let global_lock = hold_directory_lock(global_dir);
+        let context_binding = pane.persisted_states[&StateScope::Context].binding.clone();
+        let global_binding = pane.persisted_states[&StateScope::Global].binding.clone();
+        let request = |offset| {
+            let id = FIRST_ID + offset;
+            let predecessor = (offset >= 2).then(|| id - 2);
+            let (scope, binding) = if offset % 2 == 0 {
+                ("context", &context_binding)
+            } else {
+                ("global", &global_binding)
+            };
+            json!({"scope": scope, "binding": binding, "save_id": id,
+                "expected_revision": "missing", "predecessor_save_id": predecessor,
+                "payload": {"value": offset}})
+        };
+        let mut immediate_replies = 0;
+        for offset in 0..ATTEMPTS {
+            let queued = stdin.buffered_bytes();
+            pane.save_state(&request(offset));
+            immediate_replies += u64::from(stdin.buffered_bytes() > queued);
+        }
+
+        assert_eq!(pane.state_saves.len() as u64, WINDOW, "locked save records");
+        assert_eq!(immediate_replies, ATTEMPTS - WINDOW);
+        assert_eq!(pending_jobs_for(&pane.plugin_id) as u64, WINDOW);
+        assert_eq!(pane.resolved_state_save_receipts.len() as u64, FIRST_ID);
+        assert_eq!(pane.state_save_history.len() as u64, FIRST_ID + WINDOW);
+        let pinned = pane
+            .state_save_history
+            .values()
+            .filter(|receipt| receipt.pending_dependents > 0)
+            .count();
+        assert_eq!(pinned as u64, WINDOW - 2);
+        let completion_cells: HashSet<_> = pane
+            .state_save_history
+            .values()
+            .map(|receipt| Arc::as_ptr(&receipt.committed))
+            .collect();
+        assert_eq!(completion_cells.len() as u64, FIRST_ID + WINDOW);
+        assert!(pane.state_save_rx.try_recv().is_err());
+        let refused = replies();
+        assert_eq!(refused.len() as u64, ATTEMPTS - WINDOW);
+        for (offset, event) in (WINDOW..ATTEMPTS).zip(&refused) {
+            assert_eq!(event["type"], "state_changed");
+            assert_eq!(event["source"], "write_error");
+            assert_eq!(event["code"], "busy");
+            assert_eq!(event["save_id"], FIRST_ID + offset);
+            assert_eq!(event["scope"], request(offset)["scope"]);
+            assert!(event["payload"].is_null());
+        }
+        assert!(!context_file.exists() && !global_file.exists());
+
+        context_lock.release();
+        global_lock.release();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !pane.state_saves.is_empty() {
+            pane.drain_state_save_results();
+            assert!(Instant::now() < deadline, "admitted saves failed to drain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let results = replies();
+        assert_eq!(results.len() as u64, ATTEMPTS);
+        assert_eq!(&results[..refused.len()], &refused);
+        for (offset, event) in (0..WINDOW).zip(&results[refused.len()..]) {
+            assert_eq!(event["source"], "saved");
+            assert_eq!(event["save_id"], FIRST_ID + offset);
+            assert_eq!(event["payload"]["value"], offset);
+        }
+        assert_eq!(
+            std::fs::read(context_file).unwrap(),
+            b"{\n  \"value\": 14\n}"
+        );
+        assert_eq!(
+            std::fs::read(global_file).unwrap(),
+            b"{\n  \"value\": 15\n}"
+        );
+        assert_eq!(pane.state_save_history.len() as u64, FIRST_ID);
+
+        // After the window clears, a replay of even the highest refused ID
+        // must produce no record, worker job, or additional terminal result.
+        pane.save_state(&request(ATTEMPTS - 1));
+        assert!(pane.state_saves.is_empty());
+        assert_eq!(pane.next_state_save, FIRST_ID + WINDOW);
+        assert_eq!(replies(), results);
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_successful_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.successful-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for value in 1..=10_000 {
+            pane.save_synced_state(Some(&json!("context")), Some(&json!({"value": value})));
+        }
+
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].generation,
+            10_000
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": 10_000})
+        );
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "successful receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&0));
+        assert!(pane.state_save_history.contains_key(&9_999));
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_immediately_rejected_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.rejected-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for id in 1..=10_000 {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+
+        assert!(pane.state_saves.is_empty());
+        assert!(!file.exists());
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "rejected receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&9_744));
+        assert!(pane.state_save_history.contains_key(&9_745));
+    }
+
+    #[test]
+    fn plugin_state_receipts_preserve_predecessors_and_ignore_late_duplicates() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.receipt-chain",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        let binding = pane.persisted_states[&StateScope::Context].binding.clone();
+        let request = |id, predecessor, value| {
+            json!({"scope": "context", "binding": binding, "save_id": id,
+                "expected_revision": "missing", "predecessor_save_id": predecessor,
+                "payload": {"value": value}})
+        };
+        let take_completion = |pane: &LivePythonPane| {
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            loop {
+                if let Ok(completion) = pane.state_save_rx.try_recv() {
+                    break completion;
+                }
+                assert!(Instant::now() < deadline, "state save did not complete");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(1, None, "first"));
+        held.release();
+        let first = take_completion(&pane);
+        assert!(first.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(first);
+        pane.drain_state_save_results();
+
+        for id in 2..=256 {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(257, Some(1), "second"));
+        pane.save_state(&json!({"scope": "undeclared", "save_id": 258}));
+        pane.save_state(&request(259, Some(257), "third"));
+        assert_eq!(pane.state_save_history[&1].pending_dependents, 1);
+        assert_eq!(pane.state_save_history.len(), 259);
+        held.release();
+        let second = take_completion(&pane);
+        assert!(second.outcome.saved_revision().is_some());
+        // Withhold the third completion so its predecessor stays pinned
+        // while the rejected save needs a settled receipt slot.
+        let third = take_completion(&pane);
+        assert!(third.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(second);
+        pane.drain_state_save_results();
+
+        assert_eq!(pane.state_saves.len(), 1);
+        assert!(
+            pane.state_save_history.contains_key(&257),
+            "pending child pins its predecessor"
+        );
+        assert_eq!(pane.state_save_history.len(), 258);
+        assert!(
+            !pane.state_save_history.contains_key(&1),
+            "settled child releases its predecessor"
+        );
+        let third_sequence = third.sequence;
+        pane.record_state_save_completion(third);
+        pane.drain_state_save_results();
+        assert!(pane.state_saves.is_empty());
+        assert_eq!(pane.state_save_history.len(), 256);
+        assert!(pane.state_save_history.contains_key(&257));
+        let next_sequence = pane.next_state_save;
+        pane.save_state(&request(1, None, "evicted duplicate"));
+        pane.save_state(&request(257, Some(1), "duplicate"));
+        assert_eq!(
+            pane.next_state_save, next_sequence,
+            "duplicate was admitted"
+        );
+        pane.record_state_save_completion(StateSaveCompletion {
+            epoch: pane.epoch,
+            sequence: third_sequence,
+            outcome: StateSaveOutcome::Saved(Revision::Missing, Default::default(), 0),
+        });
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 3);
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].values["value"],
+            "third"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(),
+            json!({"value": "third"})
+        );
+
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(260, Some(259), "late child"));
+        held.release();
+        let late_child = take_completion(&pane);
+        assert!(late_child.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(late_child);
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 4);
+        assert_eq!(pane.state_save_history.len(), 256);
+    }
+
+    #[test]
+    fn plugin_state_dependency_failure_keeps_independent_save_and_result_order() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
+        let mut config = file_state_config(
+            app.path(),
+            "test.ordered-saves",
+            root.path(),
+            StateFormat::Json,
+        );
+        config.state_scopes.push(StateScope::Global);
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+results = []
+
+def init(size, args):
+    return [
+        PersistState({"item": "A"}, scope="context"),
+        PersistState({"item": "B"}, scope="context"),
+        PersistState({"item": "C"}, scope="global"),
+    ]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        results.append(f'{event.source}:{event.attempted["item"]}:{event.values["item"]}')
+        return [SetTitle(",".join(results))]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let context_file = context_state_file(root.path(), &config.plugin_id, "json");
+        let global_resource = PluginState::resolve(
+            StateScope::Global,
+            &config.plugin_id,
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(context_file.parent().unwrap()).unwrap();
+        std::fs::write(&context_file, br#"{"item":"initial"}"#).unwrap();
+        let held = hold_directory_lock(context_file.parent().unwrap());
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        for item in ["A", "B", "C"] {
+            let save = pane.take_state_save_for_test();
+            assert_eq!(save["payload"]["item"], item);
+            pane.submit_state_save_for_test(save);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !global_resource.path.exists() {
+            pane.background_tick();
+            assert!(Instant::now() < deadline, "independent C did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.title.is_none(), "C's callback passed earlier saves");
+        std::fs::write(&context_file, br#"{"item":"winner"}"#).unwrap();
+        held.release();
+        let expected = "conflict:A:winner,conflict:B:winner,saved:C:C";
+        while pane.title.as_deref() != Some(expected) {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "unexpected callbacks: {:?}",
+                pane.title
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read(&context_file).unwrap(),
+            br#"{"item":"winner"}"#
+        );
+    }
+
+    #[test]
+    fn plugin_state_reload_does_not_deliver_old_result_for_reused_save_id() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.reload-save",
+            root.path(),
+            StateFormat::Json,
+        );
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+def init(size, args):
+    return [PersistState({"value": "attempt"})]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        return [SetTitle(event.source)]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let held = hold_directory_lock(directory);
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        let old = pane.take_state_save_for_test();
+        let old_id = old["save_id"].clone();
+        pane.submit_state_save_for_test(old);
+        pane.relaunch_for_test().unwrap();
+        pane.background_tick();
+        let mut new = pane.take_state_save_for_test();
+        assert_eq!(new["save_id"], old_id);
+        // The old job will commit. The new request names the pre-reload
+        // revision, so only the new guest's own conflict should reach it.
+        new["payload"]["value"] = json!("new");
+        pane.submit_state_save_for_test(new);
+        held.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.title.is_none() {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "the new guest did not receive its result"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": "attempt"}),
+        );
+    }
+
     /// The seam the other state tests skip: they call `save_state` directly,
     /// so a message-name mismatch between the SDK's `PersistState` emission and
     /// `handle_message` (the `save_app_state` / `save_plugin_state` rename
@@ -12638,11 +14027,11 @@ def view():
         let root = tempdir().expect("context root");
         std::fs::write(
             app.path().join("main.py"),
-            "from plexi_sdk.effects import PersistState\n\
+            "from plexi_sdk.effects import PersistState, SetState\n\
              from plexi_sdk.ui import Column, Text\n\
              \n\
              def init(size, args):\n\
-             \x20   return [PersistState({'items': ['persisted-by-sdk']})]\n\
+             \x20   return [SetState({'draft': 'pane-only'}), PersistState({'items': ['persisted-by-sdk']})]\n\
              \n\
              def update(event):\n\
              \x20   return []\n\
@@ -13264,6 +14653,7 @@ default = true
             Family::Pipes,
             Family::Notify,
             Family::HostRead,
+            Family::Mcp,
         ];
         let checked = matrix::verify(Runtime::Python, &families, ws, |family, id, state| {
             let monitor = PermissionMonitor::ephemeral();
@@ -13273,15 +14663,6 @@ default = true
             } else {
                 std::collections::HashSet::new()
             };
-            if family != Family::CliExec && !consent::is_consent_capability(id) {
-                matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
-            }
-            let permissions = monitor.materialize_plugin_permissions(
-                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
-                ws,
-                &declared,
-                Vec::new(),
-            );
             if consent::is_consent_capability(id) {
                 // What `LivePythonPane::consent_gate` decides at use: the
                 // pre-checks, then the broker's exact admission (stint 1489).
@@ -13302,7 +14683,8 @@ default = true
                     call_id: "pycap_matrix",
                     waiting: 0,
                 };
-                if !matrix::plugin_declares(state) {
+                if declared.is_empty() {
+                    matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
                     let outcome = match consent::gate(Some(&monitor), &request) {
                         consent::Gate::Refused(_) => Outcome::Deny,
                         consent::Gate::Waiting(_) => Outcome::Ask,
@@ -13315,15 +14697,27 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
-            let launch_set: Vec<String> = permissions
-                .capabilities
-                .iter()
-                .map(|capability| capability.as_str().to_string())
-                .collect();
-            let in_launch_set = manifest_declares(&launch_set, id);
             if family == Family::CliExec {
-                if !in_launch_set {
-                    return (Outcome::Deny, Mech::PythonLaunchSet);
+                let declared: Vec<String> = declared
+                    .iter()
+                    .map(|cap| cap.as_str().to_string())
+                    .collect();
+                let stage_one = consent::implicit(
+                    Some(&monitor),
+                    &consent::Request {
+                        plugin_id: PLUGIN,
+                        owner: Some((4, 9)),
+                        workspace_root: ws,
+                        declared: &declared,
+                        allowed_hosts: &[],
+                        capability: id,
+                        message: &Value::Null,
+                        call_id: "",
+                        waiting: 0,
+                    },
+                );
+                if stage_one.is_err() {
+                    return (Outcome::Deny, Mech::PythonConsent);
                 }
                 let input = r#"{"cli_operation_id":"task.set","binding":"task.set#bind-1","values":{"priority":"p1"}}"#;
                 let outcome = matrix::drive_exact(&monitor, state, "cli.op.mutate", &|_posture| {
@@ -13349,33 +14743,17 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
-            if in_launch_set {
-                let mech = if matrix::manifest_minted(&monitor, PLUGIN, id) {
-                    Mech::ManifestAsGrant
-                } else {
-                    Mech::LaunchRow
-                };
-                (Outcome::Admit, mech)
-            } else if permissions
-                .blocked
-                .iter()
-                .any(|capability| capability.as_str() == id)
-            {
-                (Outcome::Deny, Mech::LaunchRow)
-            } else {
-                (Outcome::Deny, Mech::PythonLaunchSet)
-            }
+            panic!("{family:?} {id} is neither asked for nor implicit");
         });
         assert_eq!(checked, 15 * matrix::STATES.len());
     }
 
-    /// Characterisation pin (stint 1238 step 1 review): `insert_path_token` and
-    /// `command_preview` have no capability gate. They stay refused only because
-    /// the Python bridge emits `sender_pane_id: 0`, which the dispatch link check
-    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects. Tracing
-    /// the principal from `pane_owner` must not change either.
+    /// `insert_path_token` and `command_preview` need `terminal.bindings`
+    /// (stint 1238), and stay refused after it is allowed because the Python
+    /// bridge emits `sender_pane_id: 0`, which the dispatch link check
+    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects.
     #[test]
-    fn python_path_token_and_command_preview_keep_sender_zero_and_no_gate() {
+    fn python_path_token_and_command_preview_keep_sender_zero_behind_the_gate() {
         use crate::app::view_trait::ViewCommand;
 
         let insert = plugin_command_from_python_message("test-plugin", &json!({
@@ -13383,7 +14761,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&insert).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&insert),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             insert,
             ViewCommand::InsertPathToken {
@@ -13397,7 +14778,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&preview).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&preview),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             preview,
             ViewCommand::RequestCommandPreview {
@@ -13424,12 +14808,16 @@ default = true
         )
         .expect("write plugin");
         let mut config = state_test_config(app.path(), &plugin_id);
-        config.capabilities = vec!["fs.read".to_string()];
+        config.capabilities = vec!["gpu.render".to_string(), "fs.read".to_string()];
         let pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        assert!(pane.has_capability("fs.read"));
+        assert!(pane.has_capability("gpu.render"));
+        assert!(
+            !pane.has_capability("fs.read"),
+            "a consent capability is never admitted from the launch set"
+        );
         assert!(!pane.has_capability("net.http"));
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=fs.read resource_class=capability decision=allow mechanism=python_launch_set"
+            "admission: principal=plugin/{plugin_id} effect=gpu.render resource_class=capability decision=allow mechanism=python_launch_set"
         )));
         // A consent capability is decided by the gate, which refuses an
         // undeclared one before asking the broker (stint 1489).
@@ -13452,7 +14840,7 @@ default = true
 
         let monitor = PermissionMonitor::ephemeral();
         let declared =
-            std::collections::HashSet::from([crate::app::permissions::Capability::FsRead]);
+            std::collections::HashSet::from([crate::app::permissions::Capability::LogsRead]);
         monitor.materialize_plugin_permissions(
             &PluginInstance::new(plugin_id.as_str(), None),
             app.path(),
@@ -13460,7 +14848,7 @@ default = true
             Vec::new(),
         );
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=fs.read resource_class=capability decision=allow mechanism=manifest_mint"
+            "admission: principal=plugin/{plugin_id} effect=logs.read resource_class=capability decision=allow mechanism=manifest_mint"
         )));
     }
 
@@ -14837,7 +16225,7 @@ default = true
         .expect("valid JSON"))
         .expect("tree");
 
-        let state = python_semantic_state(Some(&tree), 0);
+        let state = python_semantic_state(Some(&tree), 0, &ListSelections::default());
         assert_eq!(state.runtime_kind, "python-wasm");
         assert_eq!(state.roots, ["0"]);
         assert_eq!(state.nodes.len(), 3);

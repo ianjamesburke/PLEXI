@@ -8,7 +8,7 @@
 //!    authenticate;
 //! 2. bind the working directory exactly as the launch states it;
 //! 3. build the permitted environment, resolving only the secret classes the
-//!    grant is eligible for, from the directory the grant bounds them to;
+//!    grant is eligible for, each from its admitted root;
 //! 4. issue the call credential and the host-MCP bearer from the handle,
 //!    last, and start the backend.
 //!
@@ -260,14 +260,18 @@ impl PlexiApp {
         let agent_pane = !grant.is_desktop();
         let secrets = grant.secrets.policy();
 
-        // 2 and 3. The bound directory and the environment permitted for it,
-        // with secrets resolved only from the directory the grant bounds.
+        // 2 and 3. Resolve each secret class from its admitted root.
         log::info!(
             "construct_terminal: pane_id={pane_id} context_id={} cwd={cwd:?} secrets={secrets:?} secret_dir={:?} agent_pane={agent_pane}",
             context.context_id,
             grant.secrets.directory
         );
-        let mut env = shell::build_env_with_secrets(grant.secrets.directory.as_deref(), secrets);
+        let mut env = shell::build_env_with_secrets(
+            grant.secrets.workspace_root.as_deref(),
+            grant.secrets.directory.as_deref(),
+            secrets,
+            Some(context.context_id),
+        );
         for name in [
             "PLEXI_PARENT_PANE",
             "PLEXI_EPHEMERAL",

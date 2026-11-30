@@ -13,6 +13,7 @@ How Plexi is tested, which layer owns what, and how to add coverage.
 - If a person needs to try it: open a PR and run `just pr-install <N>`.
 - On approval: `just merge-pr <N>`. Nothing is re-run after approval.
 - The beta release runs the full suite, release build and packaging once (`scripts/RELEASE_CHANNELS.md`).
+- `just python-suites` runs the SDK suite and every bundled plugin pytest suite (uv only). The beta package job and the manual Rust host workflow run it.
 
 ## Wall-clock budgets
 

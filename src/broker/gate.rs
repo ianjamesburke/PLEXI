@@ -14,15 +14,65 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::consent::{CoveredDecision, DecisionEvidence};
+use super::staged::{Persist, Unsaved};
 use super::{
-    ActorScope, ActorType, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource,
-    GrantStore, PermissionRequest, ResourceScope, TargetType,
+    insert_row, revoke_rows, upsert_capability_row, ActorScope, ActorType, Decision, ExactBinding,
+    GrantDuration, GrantRecord, GrantSource, GrantStore, PermissionRequest, ResourceScope,
+    TargetType,
 };
 
 const SCHEMA: u32 = 1;
 use super::principal::{PanePrincipal, RecordOwner};
 
 pub(crate) const ALWAYS_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// One Assistant decision and the evidence that covers it.
+pub(crate) struct AssistantGrantWrite<'a, 'e> {
+    pub(crate) actor_id: &'a str,
+    pub(crate) actor_scope: ActorScope,
+    pub(crate) target_type: TargetType,
+    pub(crate) target: &'a str,
+    pub(crate) duration: GrantDuration,
+    pub(crate) source: GrantSource,
+    pub(crate) decision: Decision,
+    pub(crate) evidence: Option<CoveredDecision<'e>>,
+}
+
+pub(crate) enum AssistantGrantSave {
+    /// Session and Once decisions stay in memory.
+    Live,
+    /// A failed save is the caller's error.
+    Required,
+}
+
+/// What an Assistant revoke did.
+pub(crate) struct AssistantRevoke {
+    pub(crate) removed: usize,
+    pub(crate) unsubscribed: usize,
+    /// Stored blocks that still stand.
+    pub(crate) kept: usize,
+    /// What was removed may come back after a restart.
+    pub(crate) owed: bool,
+    /// Part of the revoke is not saved: the text for the person.
+    pub(crate) error: Option<String>,
+}
+
+/// An Assistant decision that is not saved.
+#[derive(Debug)]
+pub(crate) struct AssistantUnsaved {
+    pub(crate) message: String,
+    /// It is in effect until a restart.
+    pub(crate) live: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestGrantSeed {
+    Live,
+    Seal,
+    /// Fixtures that need an old row shape the current writer rejects.
+    ReplaceLive,
+}
 
 /// Process cache so Assistant, AgentHost, MCP, and `plexi plugin call` in one
 /// profile share grants. Tests with distinct profile directories stay isolated.
@@ -798,10 +848,6 @@ pub struct PermissionMonitor {
     sheet_published_epoch: AtomicU64,
     #[cfg(test)]
     now_override: AtomicI64,
-    /// Runs once inside `allow_entry`'s swap window (denial removed, save
-    /// not yet settled), so a test can observe what that window exposes.
-    #[cfg(test)]
-    allow_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Stands in for the host dying between a decision's audit row and its
     /// grant save: the decision stops there and nothing after it runs.
     #[cfg(test)]
@@ -911,6 +957,11 @@ pub(crate) struct Approved {
 }
 
 impl Approved {
+    /// Pin this approval to `grant_id`: it stands only while that grant does.
+    pub(super) fn hold_to(&mut self, grant_id: &str) {
+        self.required_grant = Some(grant_id.to_string());
+    }
+
     /// An outside process's one-use claim of `tool`: a standing or session
     /// row never reaches here, since another process sharing the external
     /// principal could reuse it.
@@ -1398,8 +1449,6 @@ impl PermissionMonitor {
             #[cfg(test)]
             now_override: AtomicI64::new(0),
             #[cfg(test)]
-            allow_swap_hook: Mutex::new(None),
-            #[cfg(test)]
             die_mid_decision: AtomicBool::new(false),
             #[cfg(test)]
             unsaved_grant_hook: Mutex::new(None),
@@ -1430,6 +1479,17 @@ impl PermissionMonitor {
         Self::for_profile(dir).expect("tests run as the host")
     }
 
+    /// Apply the seal reset and reload this monitor as recovery does.
+    #[cfg(test)]
+    pub(crate) fn reset_grants_for_test(&self) -> Result<(), String> {
+        let dir = self.profile_dir().expect("disk-backed test monitor");
+        let host = self.custody()?;
+        super::seal::reset_unverified_profile(&host, dir)?;
+        self.store()
+            .replace_loaded(GrantStore::load_sealed(&host, dir));
+        Ok(())
+    }
+
     /// The process-cached monitor for `dir`, if something in this process has
     /// already opened it. Painting and expiry use this so a frame never creates
     /// a profile store just to discover that nothing is waiting.
@@ -1442,8 +1502,32 @@ impl PermissionMonitor {
             .cloned()
     }
 
-    pub fn store(&self) -> std::sync::MutexGuard<'_, GrantStore> {
+    pub(super) fn store(&self) -> std::sync::MutexGuard<'_, GrantStore> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn grant_store(&self) -> impl std::ops::Deref<Target = GrantStore> + '_ {
+        self.store()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_grants_for_test(
+        &self,
+        seed: impl IntoIterator<Item = GrantRecord>,
+        mode: TestGrantSeed,
+    ) {
+        let mut store = self.store();
+        match mode {
+            TestGrantSeed::ReplaceLive => *store.records_mut() = seed.into_iter().collect(),
+            TestGrantSeed::Live | TestGrantSeed::Seal => {
+                for record in seed {
+                    store.record(record);
+                }
+                if matches!(mode, TestGrantSeed::Seal) {
+                    store.try_save().expect("seal test grant fixture");
+                }
+            }
+        }
     }
 
     pub fn session_id(&self) -> &str {
@@ -1494,13 +1578,66 @@ impl PermissionMonitor {
         self.admit_inner(req, None, Some(disclosure), None)
     }
 
-    /// Admit one use of a plugin consent capability (`net.http`, `fs.write`,
-    /// `ai.query`; stint 1489). `disclosure` is the prompt text, so the
+    /// Decide a plugin consent capability (stint 1489) as [`Self::admit`]
+    /// does: nothing is claimed. `disclosure` is the prompt text, so the
     /// Permissions plugin shows the words the pane shows. Display only.
+    #[cfg(test)]
     pub fn admit_plugin_capability(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
         debug_assert!(req.principal.actor_type() == ActorType::Plugin);
         debug_assert!(req.target_type == TargetType::Capability);
         self.admit_inner(req, None, Some(disclosure), None)
+    }
+
+    /// [`Self::admit_for_use`] for one use of a plugin consent capability
+    /// (stint 1238). `disclosure` is the prompt text, as in
+    /// [`Self::admit_plugin_capability`].
+    pub(crate) fn admit_plugin_use(&self, req: AdmitRequest<'_>, disclosure: &str) -> UseDecision {
+        debug_assert!(req.principal.actor_type() == ActorType::Plugin);
+        debug_assert!(req.target_type == TargetType::Capability);
+        self.admit_use(req, None, Some(disclosure), None)
+    }
+
+    /// [`Self::admit_plugin_use`] for a pane with no room to wait on another
+    /// ask: `None` when a person would have to be asked, and nothing is filed.
+    pub(crate) fn admit_plugin_use_unasked(&self, req: AdmitRequest<'_>) -> Option<UseDecision> {
+        debug_assert!(req.principal.actor_type() == ActorType::Plugin);
+        debug_assert!(req.target_type == TargetType::Capability);
+        let Ok(fingerprint) = fingerprint_args(req.input_json) else {
+            return Some(UseDecision::Denied);
+        };
+        let binding = self.exact_binding(&req, fingerprint);
+        match self.claim_use(PermissionRequest::exact(&binding), None, None) {
+            Ok(allowed) => Some(allowed),
+            Err(Decision::Deny) => {
+                self.note_denial(
+                    &binding.owner(),
+                    &binding.call_id,
+                    binding.resource_id.as_deref().unwrap_or(""),
+                    &binding.operation_id,
+                    "deny",
+                );
+                Some(UseDecision::Denied)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Decide one use under the admission lock and claim a once grant it rests
+    /// on. Files nothing.
+    fn claim_use(
+        &self,
+        request: PermissionRequest,
+        posture: Option<&crate::broker::PermissionPosture>,
+        before_claim: Option<&dyn Fn() -> bool>,
+    ) -> Result<UseDecision, Decision> {
+        let mut claimed = self.admit_locked(vec![request], posture, None, before_claim, false)?;
+        let (approved, grant_id) = claimed.remove(0);
+        Ok(UseDecision::Allowed {
+            fingerprint: approved.request.args_fingerprint.clone(),
+            resource_id: approved.request.resource_id.clone().unwrap_or_default(),
+            approved: Box::new(approved),
+            grant_id,
+        })
     }
 
     /// Decide one use and, on allow, claim a once grant it rests on for one
@@ -1522,6 +1659,16 @@ impl PermissionMonitor {
         posture: Option<&crate::broker::PermissionPosture>,
         before_claim: Option<&dyn Fn() -> bool>,
     ) -> UseDecision {
+        self.admit_use(req, posture, None, before_claim)
+    }
+
+    fn admit_use(
+        &self,
+        req: AdmitRequest<'_>,
+        posture: Option<&crate::broker::PermissionPosture>,
+        disclosure: Option<&str>,
+        before_claim: Option<&dyn Fn() -> bool>,
+    ) -> UseDecision {
         let Ok(fingerprint) = fingerprint_args(req.input_json) else {
             return UseDecision::Denied;
         };
@@ -1534,21 +1681,13 @@ impl PermissionMonitor {
         for _ in 0..2 {
             // A deny or an ask goes through the ordinary admission below,
             // which records the denial or files the ask.
-            if let Ok(mut claimed) =
-                self.admit_locked(vec![request.clone()], posture, None, before_claim, false)
-            {
-                let (approved, grant_id) = claimed.remove(0);
-                return UseDecision::Allowed {
-                    fingerprint: approved.request.args_fingerprint.clone(),
-                    resource_id: approved.request.resource_id.clone().unwrap_or_default(),
-                    approved: Box::new(approved),
-                    grant_id,
-                };
+            if let Ok(allowed) = self.claim_use(request.clone(), posture, before_claim) {
+                return allowed;
             }
             if before_claim.is_some() {
                 return UseDecision::Denied;
             }
-            match self.admit_with_posture(req, posture) {
+            match self.admit_inner(req, posture, disclosure, None) {
                 Admission::Required { pending_request_id } => {
                     return UseDecision::Required { pending_request_id }
                 }
@@ -2444,7 +2583,9 @@ impl PermissionMonitor {
         // Its own statement, so the store guard is gone before the arm below
         // audits: auditing takes `admission`, and an admission takes
         // `admission` and then the store.
-        let saved = self.store().save_decisions(vec![record], evidence);
+        let saved = self
+            .store()
+            .save_decisions("approve_pending", vec![record], evidence);
         if let Err(error) = saved {
             log::error!("permission_monitor: {grant_id} was audited and then not stored: {error}");
             #[cfg(test)]
@@ -3139,13 +3280,23 @@ impl PermissionMonitor {
     }
 
     #[cfg(test)]
-    fn apply_mutation_for_test(&self, id: &str, action: &str) -> PermissionMutation {
+    pub(super) fn apply_mutation_for_test(&self, id: &str, action: &str) -> PermissionMutation {
+        self.apply_choice_for_test(id, action, ApprovalChoice::Always)
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_choice_for_test(
+        &self,
+        id: &str,
+        action: &str,
+        choice: ApprovalChoice,
+    ) -> PermissionMutation {
         let evidence = DecisionEvidence::for_test(id, action);
         // As `mutate_entry`: the sweep cannot see the swap, and what it
         // removed retires from settled state.
         let outcome = {
             let _mutating = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
-            self.apply_mutation(id, action, evidence.admit(id, action).ok(), ApprovalChoice::Always)
+            self.apply_mutation(id, action, evidence.admit(id, action).ok(), choice)
         };
         self.drain_retirements();
         outcome
@@ -4548,36 +4699,38 @@ impl PermissionMonitor {
     /// append one `permission-audit.jsonl` row per expired grant.
     pub fn expire_soft_grants(&self) -> usize {
         let now = self.now_secs();
-        let expired: Vec<(RecordOwner, String, String, Option<PathBuf>)> = {
-            let mut store = self.store();
-            let mut found = Vec::new();
-            for record in store.records_mut().iter_mut() {
-                if !record.is_legacy_pane_history()
-                    && record.kind == super::GrantKind::Soft
-                    && record.decision == Decision::Allow
-                    && record.expires_at.is_some_and(|exp| now >= exp)
-                {
-                    record.decision = Decision::Ask;
-                    record.expires_at = None;
-                    let resource = record
-                        .resource_id
-                        .clone()
-                        .unwrap_or_else(|| record.target_id.clone());
-                    found.push((
-                        record.owner(),
-                        record.grant_id.clone(),
-                        resource,
-                        record.workspace_root.clone(),
-                    ));
-                }
-            }
-            found
+        let due = |record: &GrantRecord| {
+            !record.is_legacy_pane_history()
+                && record.kind == super::GrantKind::Soft
+                && record.decision == Decision::Allow
+                && record.expires_at.is_some_and(|exp| now >= exp)
         };
-        if expired.is_empty() {
+        if !self.store().records().iter().any(due) {
             return 0;
         }
-        if let Err(error) = self.save_grants() {
-            log::error!("permission_monitor: failed to save expired soft grants: {error}");
+        let (expired, saved) = self.commit_grants("expire_soft_grants", Persist::Always, |rows| {
+            let mut expired: Vec<(RecordOwner, String, String, Option<PathBuf>)> = Vec::new();
+            for record in rows.iter_mut().filter(|record| due(record)) {
+                record.decision = Decision::Ask;
+                record.expires_at = None;
+                let resource = record
+                    .resource_id
+                    .clone()
+                    .unwrap_or_else(|| record.target_id.clone());
+                expired.push((
+                    record.owner(),
+                    record.grant_id.clone(),
+                    resource,
+                    record.workspace_root.clone(),
+                ));
+            }
+            expired
+        });
+        if let Err(unsaved) = saved {
+            log::warn!(
+                "permission_monitor: {} expired soft grant(s) ask again, but the change was not saved: {unsaved:?}",
+                expired.len()
+            );
         }
         for (actor, grant_id, resource_id, workspace_root) in &expired {
             if let Some(ws) = workspace_root {
@@ -4773,12 +4926,25 @@ impl PermissionMonitor {
     /// Revoke any in-memory grants bound to `run_id` when that run finishes.
     pub fn revoke_run_grants(&self, run_id: &str) -> usize {
         let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.store();
-        let before = store.records().len();
-        store
-            .records_mut()
-            .retain(|r| r.bound_run() != Some(run_id));
-        let removed = before - store.records().len();
+        let ours = |row: &GrantRecord| row.bound_run() == Some(run_id);
+        if !self.store().records().iter().any(ours) {
+            return 0;
+        }
+        let (matched, saved) =
+            self.commit_grants("revoke_run_grants", Persist::WhenWidening, |rows| {
+                let before = rows.len();
+                rows.retain(|row| !ours(row));
+                before - rows.len()
+            });
+        let removed = match saved {
+            Ok(()) => matched,
+            Err(unsaved) => {
+                log::error!(
+                    "permission_monitor: run {run_id} finished, and a block bound to it still stands: {unsaved:?}"
+                );
+                unsaved.removed
+            }
+        };
         if removed > 0 {
             log::info!(
                 "permission_monitor: revoked {removed} run-scoped grant(s) for finished run {run_id}"
@@ -4934,11 +5100,277 @@ impl PermissionMonitor {
         }
     }
 
-    /// Save the store's durable rows: the one writer of the profile's grants.
-    pub(crate) fn save_grants(&self) -> Result<(), String> {
-        self.store().try_save()?;
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    pub(crate) fn record_delegated_scope_allow(
+        &self,
+        binding: &ExactBinding,
+        kind: super::GrantKind,
+        expires_at: Option<i64>,
+        duration: GrantDuration,
+        bound_run: Option<&str>,
+        requester: Option<&PanePrincipal>,
+    ) {
+        let grant_id = format!("grant_{}", uuid::Uuid::new_v4());
+        let mut record = GrantRecord::from_binding(
+            binding,
+            Decision::Allow,
+            duration,
+            GrantSource::Delegated,
+            &grant_id,
+        );
+        record.created_at = self.now_secs();
+        record.args_unbound = true;
+        if duration == GrantDuration::Session {
+            record.session_id = Some(self.session_id().to_string());
+        }
+        record.kind = kind;
+        record.expires_at = expires_at;
+        record.agent_run_id = bound_run.map(str::to_string);
+        record.run_requester_pane = bound_run
+            .and(requester)
+            .cloned()
+            .map(super::RunRequester::Pane);
+
+        let store = self.store();
+        let accepted = store.accepts(&record, None);
+        let ((), saved) = self.commit_held(
+            store,
+            "record_delegated_scope_allow",
+            Persist::Always,
+            |rows| {
+                rows.retain(|existing| {
+                    !(existing.actor.kind() == ActorType::Agent
+                        && existing.actor.id() == binding.actor.id()
+                        && existing.workspace_root.as_deref()
+                            == Some(binding.workspace_root.as_path())
+                        && existing.target_id == binding.target_id
+                        && existing.bound_run().is_none()
+                        && bound_run.is_none())
+                });
+                if accepted {
+                    insert_row(rows, record);
+                }
+            },
+        );
+        if let Err(unsaved) = saved {
+            log::error!(
+                "permission_monitor: delegated allow {grant_id} for {} was not saved: {unsaved:?}",
+                binding.target_id
+            );
+        }
+    }
+
+    pub(crate) fn record_change_accept(&self, binding: &ExactBinding, grant_id: &str) {
+        let record = GrantRecord::from_binding(
+            binding,
+            Decision::Allow,
+            GrantDuration::Once,
+            GrantSource::Delegated,
+            grant_id,
+        );
+        self.store().record(record);
+        self.store().save();
+    }
+
+    pub(crate) fn record_child_lifecycle_allow(
+        &self,
+        parent: &PanePrincipal,
+        child_pane_id: u64,
+        workspace_root: &Path,
+    ) {
+        let target = format!(
+            "{}::{}",
+            crate::host::pane_lifecycle::PUBLISHER,
+            crate::host::pane_lifecycle::STREAM
+        );
+        let mut grant = GrantRecord::event_stream_allow(
+            &super::principal::Principal::Pane(parent.clone()),
+            ActorScope::User,
+            &target,
+            workspace_root,
+            GrantDuration::Session,
+            GrantSource::Session,
+            Some(self.session_id().to_owned()),
+        );
+        grant.resource_scope = ResourceScope::Pane;
+        grant.resource_id = Some(child_pane_id.to_string());
+        self.store().record(grant);
+    }
+
+    pub(crate) fn save_event_grants(
+        &self,
+        principal: &super::principal::Principal,
+        workspace_root: &Path,
+        targets: &[String],
+        duration: GrantDuration,
+        evidence: CoveredDecision<'_>,
+    ) -> Result<(), String> {
+        let records = targets
+            .iter()
+            .map(|target| {
+                GrantRecord::event_stream_allow(
+                    principal,
+                    ActorScope::User,
+                    target,
+                    workspace_root,
+                    duration,
+                    GrantSource::User,
+                    (duration == GrantDuration::Session).then(|| self.session_id().to_owned()),
+                )
+            })
+            .collect();
+        self.store()
+            .save_decisions("save_event_grants", records, evidence)
+    }
+
+    pub(crate) fn write_assistant_grant(
+        &self,
+        workspace: &Path,
+        write: AssistantGrantWrite<'_, '_>,
+        save: AssistantGrantSave,
+    ) -> Result<(), AssistantUnsaved> {
+        let evidence = write.evidence;
+        let Some(record) = self.assistant_row(workspace, write) else {
+            return Ok(());
+        };
+        let store = self.store();
+        if !store.accepts(&record, evidence) {
+            return Ok(());
+        }
+        let persist = match save {
+            AssistantGrantSave::Live => Persist::WhenWidening,
+            AssistantGrantSave::Required => Persist::for_rows(std::slice::from_ref(&record)),
+        };
+        let done = match record.decision {
+            Decision::Allow => "Allowed",
+            Decision::Ask => "Set to ask",
+            Decision::Deny => "Denied",
+        };
+        let ((), saved) = self.commit_held(store, "write_assistant_grant", persist, |rows| {
+            insert_row(rows, record);
+        });
+        saved.map_err(|unsaved| {
+            let message = unsaved.message(done);
+            log::error!("assistant: {message}");
+            AssistantUnsaved {
+                message,
+                live: unsaved.live,
+            }
+        })
+    }
+
+    fn assistant_row(
+        &self,
+        workspace: &Path,
+        write: AssistantGrantWrite<'_, '_>,
+    ) -> Option<GrantRecord> {
+        let Some(principal) = super::principal::Principal::agent(write.actor_id) else {
+            log::error!(
+                "assistant: refused grant for reserved identity {}",
+                write.actor_id
+            );
+            return None;
+        };
+        let workspace = crate::platform::path::canonical_or_self(workspace);
+        Some(if write.target_type == TargetType::PluginEventStream {
+            let mut record = GrantRecord::event_stream_allow(
+                &principal,
+                ActorScope::User,
+                write.target,
+                &workspace,
+                write.duration,
+                write.source,
+                (write.duration == GrantDuration::Session).then(|| self.session_id().to_owned()),
+            );
+            record.decision = write.decision;
+            record
+        } else {
+            GrantRecord {
+                actor: principal.into(),
+                actor_scope: write.actor_scope,
+                workspace_root: Some(workspace),
+                target_type: write.target_type,
+                target_id: write.target.to_string(),
+                resource_scope: ResourceScope::Workspace,
+                resource_id: None,
+                decision: write.decision,
+                duration: write.duration,
+                source: write.source,
+                created_at: crate::platform::clock::now_secs() as i64,
+                expires_at: None,
+                ..GrantRecord::unbound()
+            }
+        })
+    }
+
+    pub(crate) fn revoke_assistant_grants(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        unsubscribe: impl FnOnce() -> usize,
+    ) -> AssistantRevoke {
+        let mut matched = 0;
+        let mut saved = Ok(());
+        if self.holds_or_owes(|row| {
+            row.actor.kind() == ActorType::Agent
+                && row.actor.id() == actor_id
+                && row.target_id == target_id
+        }) {
+            (matched, saved) =
+                self.commit_grants("revoke_assistant_grants", Persist::Always, |rows| {
+                    revoke_rows(rows, ActorType::Agent, actor_id, target_id)
+                });
+        }
+        let unsubscribed = unsubscribe();
+        let (removed, owed, error) = match saved {
+            Ok(()) => (matched, false, None),
+            Err(unsaved) => {
+                let error = unsaved.revoke_message(target_id);
+                log::error!("permission_monitor: {error}");
+                (unsaved.removed, unsaved.owed, Some(error))
+            }
+        };
+        AssistantRevoke {
+            removed,
+            unsubscribed,
+            kept: matched - removed,
+            owed,
+            error,
+        }
+    }
+
+    /// Whether a revoke has anything to do: a row it names is live, or an
+    /// earlier narrowing still has to reach the disk.
+    fn holds_or_owes(&self, names: impl Fn(&GrantRecord) -> bool) -> bool {
+        let store = self.store();
+        store.unsaved || store.records().iter().any(names)
+    }
+
+    /// Commit one mutation and advance the monitor epoch if it went live.
+    fn commit_grants<T>(
+        &self,
+        mutation: &'static str,
+        persist: Persist,
+        change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
+    ) -> (T, Result<(), Unsaved>) {
+        self.commit_held(self.store(), mutation, persist, change)
+    }
+
+    /// [`Self::commit_grants`] under the guard that checked the rows.
+    fn commit_held<T>(
+        &self,
+        mut store: std::sync::MutexGuard<'_, GrantStore>,
+        mutation: &'static str,
+        persist: Persist,
+        change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
+    ) -> (T, Result<(), Unsaved>) {
+        let (out, saved) = store.commit_rows(mutation, persist, change);
+        if saved
+            .as_ref()
+            .map_or_else(|unsaved| unsaved.live, |()| true)
+        {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        (out, saved)
     }
 
     /// Revoke under the admission lock so a commit that has not entered yet
@@ -4958,44 +5390,57 @@ impl PermissionMonitor {
         self.revoke_locked(grant_id)
     }
 
-    /// `Ok(true)` when the grant was removed and the removal saved. A removal
-    /// that cannot be saved is put back and returned as an error: memory must
-    /// never claim a revoke the disk does not hold (stint 1489).
+    /// `Ok(true)` when the grant was removed and nothing about the removal is
+    /// left to save. A removed allow stays removed when the save fails, and
+    /// the error says it may come back; a block whose removal cannot be saved
+    /// stands. An id shared by both gets both (stint 1716).
     fn revoke_locked(&self, grant_id: &str) -> Result<bool, String> {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        let removed: Vec<GrantRecord> = {
-            let mut store = self.store();
-            let (removed, kept): (Vec<GrantRecord>, Vec<GrantRecord>) =
-                std::mem::take(store.records_mut())
-                    .into_iter()
-                    .partition(|record| record.grant_id == grant_id);
-            *store.records_mut() = kept;
-            removed
-        };
-        let Some(actor) = removed.first().map(|record| record.owner()) else {
+        if !self.holds_or_owes(|row| row.grant_id == grant_id) {
             return Ok(false);
-        };
-        if let Err(error) = self.save_grants() {
-            self.store().records_mut().extend(removed);
-            let message =
-                format!("revoke of {grant_id} was not saved: {error}. The grant still stands.");
-            log::error!("permission_monitor: {message}");
-            return Err(message);
         }
-        let _ = self.audit_locked(&AuditFact {
-            kind: "revoke".to_string(),
-            actor,
-            call_id: String::new(),
-            grant_id: grant_id.to_string(),
-            resource_id: String::new(),
-            args_fingerprint: String::new(),
-            operation_id: String::new(),
-            decision: "revoked".to_string(),
-            revision_before: String::new(),
-            revision_after: String::new(),
+        let (actor, saved) = self.commit_grants("revoke_grant_id", Persist::Always, |rows| {
+            let actor = rows
+                .iter()
+                .find(|row| row.grant_id == grant_id)
+                .map(GrantRecord::owner);
+            rows.retain(|row| row.grant_id != grant_id);
+            actor
         });
-        log::info!("permission_monitor: revoked {grant_id}");
-        Ok(true)
+        let found = actor.is_some();
+        // One fact for what went and one for what still stands.
+        let (went, stands) = match &saved {
+            Ok(()) => (Some("revoked"), None),
+            Err(unsaved) => (
+                (unsaved.removed > 0).then_some(if unsaved.owed {
+                    "revoked_not_saved"
+                } else {
+                    "revoked"
+                }),
+                unsaved.withheld.then_some("not_revoked"),
+            ),
+        };
+        if let Some(actor) = actor {
+            for decision in [went, stands].into_iter().flatten() {
+                let _ = self.audit_locked(&AuditFact {
+                    kind: "revoke".to_string(),
+                    actor: actor.clone(),
+                    call_id: String::new(),
+                    grant_id: grant_id.to_string(),
+                    resource_id: String::new(),
+                    args_fingerprint: String::new(),
+                    operation_id: String::new(),
+                    decision: decision.to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                });
+                log::info!("permission_monitor: {decision} {grant_id}");
+            }
+        }
+        saved.map(|()| found).map_err(|unsaved| {
+            let message = unsaved.revoke_message(grant_id);
+            log::error!("permission_monitor: {message}");
+            message
+        })
     }
 
     /// Live inventory: durable grants and denies, session and one-shot grants
@@ -5065,28 +5510,31 @@ impl PermissionMonitor {
         workspace_root: &Path,
         capability_id: &str,
         decision: Decision,
-    ) {
+    ) -> Result<(), String> {
         let source = GrantSource::User;
-        {
-            let mut store = self.store();
-            store.upsert_capability(plugin_id, workspace_root, capability_id, decision, source);
-        }
-        if let Err(error) = self.save_grants() {
-            log::error!(
-                "permission_monitor: capability {capability_id} for {plugin_id} was not saved: {error}"
+        let ((), saved) = self.commit_grants("grant_capability_id", Persist::Always, |rows| {
+            upsert_capability_row(
+                rows,
+                plugin_id,
+                workspace_root,
+                capability_id,
+                decision,
+                source,
             );
-        }
+        });
+        saved.map_err(|unsaved| unsaved.message("Denied"))?;
         log::info!(
             "permission_monitor: stored capability {capability_id} for {plugin_id} = {} ({source:?})",
             decision.as_str()
         );
+        Ok(())
     }
 
     /// Store a remembered plugin-wide allow for a plugin consent capability,
     /// the same record "Always allow" on its ask stores (stint 1489): exact,
     /// bound to `resource_id` (the `net.http` host scope), 30 days. Scenes and
     /// tests use it to start with the capability granted. A save
-    /// failure removes the record and is returned.
+    /// failure stores nothing and is returned.
     #[cfg(test)]
     pub fn remember_plugin_capability(
         &self,
@@ -5123,15 +5571,11 @@ impl PermissionMonitor {
         );
         record.args_unbound = true;
         record.expires_at = Some(self.now_secs() + ALWAYS_TTL_SECS);
-        self.store().record(record);
-        if let Err(error) = self.save_grants() {
-            self.store()
-                .records_mut()
-                .retain(|row| row.grant_id != grant_id);
-            let message = grant_not_saved(&error);
-            log::error!("permission_monitor: {message}");
-            return Err(message);
-        }
+        let ((), saved) =
+            self.commit_grants("remember_plugin_capability", Persist::Always, |rows| {
+                insert_row(rows, record);
+            });
+        saved.map_err(|unsaved| unsaved.message("Allowed"))?;
         log::info!("permission_monitor: remembered {capability_id} for {plugin_id} as {grant_id}");
         Ok(grant_id)
     }
@@ -5148,7 +5592,9 @@ impl PermissionMonitor {
     ) -> crate::app::permissions::PluginPermissions {
         let (permissions, mint) =
             self.plan_plugin_permissions(plugin, workspace_root, declared, allowed_hosts);
-        self.commit_capability_mint(mint);
+        if let Err(error) = self.commit_capability_mint(mint) {
+            log::error!("permission_monitor: {error}");
+        }
         permissions
     }
 
@@ -5201,7 +5647,9 @@ impl PermissionMonitor {
         std::collections::HashSet<String>,
     ) {
         let (granted, blocked, mint) = self.plan_wasm_sets(plugin, workspace_root, declared);
-        self.commit_capability_mint(mint);
+        if let Err(error) = self.commit_capability_mint(mint) {
+            log::error!("permission_monitor: {error}");
+        }
         (granted, blocked)
     }
 
@@ -5226,31 +5674,70 @@ impl PermissionMonitor {
         )
     }
 
+    /// Whether a standing denial (or an explicit ask) withholds `capability_id`
+    /// from a plugin that declares it: the launch rule, read live. For the
+    /// capabilities that are implicit when declared (stint 1238).
+    pub(crate) fn withholds_capability(
+        &self,
+        plugin_id: &str,
+        workspace_root: &Path,
+        capability_id: &str,
+    ) -> bool {
+        let ws = crate::platform::path::canonical_or_self(workspace_root);
+        let now = self.now_secs();
+        matches!(
+            stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now),
+            Some(Decision::Deny | Decision::Ask)
+        )
+    }
+
     /// Write the rows `mint` planned: each capability still undecided is
     /// allowed for the plugin in its workspace. A decision stored since the
-    /// plan stands.
-    pub fn commit_capability_mint(&self, mint: CapabilityMint) {
-        if mint.capability_ids.is_empty() {
-            return;
-        }
+    /// plan stands. A failed save writes none of them.
+    pub fn commit_capability_mint(&self, mint: CapabilityMint) -> Result<(), String> {
         let principal = super::principal::Principal::Plugin(mint.plugin.clone());
         let plugin_id = mint.plugin.plugin_id.as_str();
         let ws = crate::platform::path::canonical_or_self(&mint.workspace_root);
         let now = self.now_secs();
-        let mut store = self.store();
-        let mut dirty = false;
-        for capability_id in &mint.capability_ids {
-            if stored_capability_decision(&store, plugin_id, &ws, capability_id, now).is_some() {
-                continue;
+        let undecided = |rows: &[GrantRecord], capability_id: &str| {
+            stored_capability_decision(rows, plugin_id, &ws, capability_id, now).is_none()
+        };
+        {
+            let store = self.store();
+            if !mint
+                .capability_ids
+                .iter()
+                .any(|id| undecided(store.records(), id))
+            {
+                return Ok(());
             }
-            store.upsert_capability(
-                plugin_id,
-                &mint.workspace_root,
-                capability_id,
-                Decision::Allow,
-                GrantSource::Workspace,
-            );
-            dirty = true;
+        }
+        let (minted, saved) =
+            self.commit_grants("commit_capability_mint", Persist::Always, |rows| {
+                let mut minted = Vec::new();
+                for capability_id in &mint.capability_ids {
+                    if undecided(rows, capability_id) {
+                        upsert_capability_row(
+                            rows,
+                            plugin_id,
+                            &mint.workspace_root,
+                            capability_id,
+                            Decision::Allow,
+                            GrantSource::Workspace,
+                        );
+                        minted.push(capability_id);
+                    }
+                }
+                minted
+            });
+        saved.map_err(|unsaved| {
+            format!(
+                "{} capability row(s) for {plugin_id}: {}",
+                minted.len(),
+                unsaved.message("Allowed")
+            )
+        })?;
+        for capability_id in minted {
             super::principal::AdmissionTrace {
                 principal: &principal,
                 effect: capability_id,
@@ -5262,9 +5749,7 @@ impl PermissionMonitor {
             }
             .emit();
         }
-        if dirty {
-            store.save();
-        }
+        Ok(())
     }
 
     /// The launch set for `declared` from stored rows, without writing:
@@ -5305,7 +5790,7 @@ impl PermissionMonitor {
         };
         let store = self.store();
         for capability_id in declared {
-            match stored_capability_decision(&store, plugin_id, &ws, capability_id, now) {
+            match stored_capability_decision(store.records(), plugin_id, &ws, capability_id, now) {
                 Some(Decision::Deny) => {
                     trace(capability_id, "deny", "launch_row");
                     blocked.insert(capability_id.clone());
@@ -5374,9 +5859,9 @@ impl PermissionMonitor {
         caller: &PermissionCaller,
         requested: Option<ApprovalChoice>,
     ) -> PermissionMutation {
-        // Held across the mutation and its save: `allow_entry` removes a
-        // denial and restores it if the save fails, and the expiry sweep
-        // (which also takes `needs_resolve`) must not see that window.
+        // Held across the mutation: the expiry sweep also takes
+        // `needs_resolve`, and retires what a mutation removed only once
+        // the mutation has audited it.
         let outcome = {
             let _mutating = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
             self.mutate_entry_inner(id, action, caller, requested)
@@ -5579,7 +6064,7 @@ impl PermissionMonitor {
     }
 
     /// Remove a stored entry for `revoke` or `reset`, reporting a removal that
-    /// could not be saved as rejected.
+    /// could not be saved as rejected, with what is in effect now.
     fn removal_outcome(&self, id: &str) -> PermissionMutation {
         match self.revoke_grant_id(id) {
             Ok(true) => {
@@ -5591,10 +6076,14 @@ impl PermissionMonitor {
             Ok(false) => PermissionMutation::Missing {
                 entry_id: id.to_string(),
             },
-            Err(error) => PermissionMutation::Rejected {
-                entry_id: id.to_string(),
-                error,
-            },
+            Err(error) => {
+                // The entry may be gone even though its removal was not saved.
+                self.note_retire_due("entry removal not saved");
+                PermissionMutation::Rejected {
+                    entry_id: id.to_string(),
+                    error,
+                }
+            }
         }
     }
 
@@ -5702,33 +6191,20 @@ impl PermissionMonitor {
         allow.tool_scoped = true;
         allow.consumed = false;
         allow.created_at = self.now_secs();
-        {
-            let mut store = self.store();
-            if let Err(error) = store.try_record_decided(allow, evidence) {
-                return PermissionMutation::Rejected {
-                    entry_id: id.to_string(),
-                    error,
-                };
-            }
-            store.records_mut().retain(|row| row.grant_id != id);
+        let store = self.store();
+        if let Err(error) = store.check_record(&allow) {
+            return PermissionMutation::Rejected {
+                entry_id: id.to_string(),
+                error,
+            };
         }
-        #[cfg(test)]
-        {
-            let hook = self
-                .allow_swap_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-        if let Err(error) = self.save_grants() {
-            self.store()
-                .records_mut()
-                .retain(|row| row.grant_id != grant_id);
-            self.store().record_decided(record.clone(), evidence);
-            let message = grant_not_saved(&error);
+        let persist = Persist::for_rows(std::slice::from_ref(&allow));
+        let ((), saved) = self.commit_held(store, "allow_entry", persist, |rows| {
+            insert_row(rows, allow);
+            rows.retain(|row| row.grant_id != id);
+        });
+        if let Err(unsaved) = saved {
+            let message = unsaved.message("Allowed");
             log::error!("permission_monitor: {message}");
             return PermissionMutation::Rejected {
                 entry_id: id.to_string(),
@@ -5785,7 +6261,7 @@ impl PermissionMonitor {
         record.expires_at = expires_at;
         record.session_id = (duration == GrantDuration::Session).then(|| self.session_id.clone());
         self.store()
-            .save_decisions(vec![record], evidence)
+            .save_decisions("record_tool_scoped", vec![record], evidence)
             .inspect_err(|error| {
                 log::error!("permission_monitor: {error}");
             })?;
@@ -6355,8 +6831,8 @@ pub(crate) fn declared_capability_needs_click(capability_id: &str) -> bool {
     }
 }
 
-fn stored_capability_decision(
-    store: &GrantStore,
+pub(super) fn stored_capability_decision(
+    rows: &[GrantRecord],
     plugin_id: &str,
     workspace: &Path,
     capability_id: &str,
@@ -6365,7 +6841,7 @@ fn stored_capability_decision(
     let mut allow = false;
     let mut ask = false;
     let mut deny = false;
-    for record in store.records() {
+    for record in rows {
         if record.actor.kind() != ActorType::Plugin
             || record.actor.id() != plugin_id
             || record.target_type != TargetType::Capability
@@ -7709,11 +8185,9 @@ mod tests {
         assert_eq!(record.run_outcome.as_deref(), Some("ask_gone"));
     }
 
-    /// An "allow" on a stored denial removes it, saves, and restores it when
-    /// the save fails. The frame-loop sweep must not see that window and
-    /// retire the live "reset" item naming the denial: `mutate_entry` holds
-    /// `needs_resolve`, which the sweep also takes. The hook sweeps inside
-    /// the window whenever that lock is free.
+    /// An "allow" on a stored denial that cannot be saved leaves the denial in
+    /// place throughout, so a sweep never retires the live "reset" item
+    /// naming it.
     #[test]
     fn a_failed_allow_swap_never_lets_the_sweep_retire_a_live_item() {
         let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
@@ -7740,27 +8214,12 @@ mod tests {
         };
         let _unreadable =
             crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
-        {
-            let weak = Arc::downgrade(&monitor);
-            // Same thread, so the test Keychain stays reachable: sweep
-            // inside the window if `needs_resolve` is free, as the frame
-            // loop would.
-            *monitor.allow_swap_hook.lock().unwrap() = Some(Box::new(move || {
-                let monitor = weak.upgrade().expect("monitor alive");
-                if let Ok(guard) = monitor.needs_resolve.try_lock() {
-                    monitor.sweep_locked(&guard);
-                };
-            }));
-        }
         let swap = monitor.apply_mutation_for_test(&deny, "allow");
         assert!(
             matches!(swap, PermissionMutation::Rejected { .. }),
             "the save must fail: {swap:?}"
         );
-        assert!(
-            monitor.allow_swap_hook.lock().unwrap().is_none(),
-            "the hook ran inside the swap window"
-        );
+        monitor.expire_needs_you();
         assert!(
             !monitor
                 .retire_failed
@@ -7772,7 +8231,7 @@ mod tests {
         assert_eq!(
             monitor.needs_you_of(&needs_you_id).unwrap().resolution,
             None,
-            "the reset item for the restored denial is still open"
+            "the reset item for the standing denial is still open"
         );
     }
 
@@ -8432,7 +8891,10 @@ mod tests {
                 ));
             }
         }
-        crate::broker::save_plugin_disk_control(&monitor, dir.path());
+        monitor.seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
 
         let args = r#"{"game_id":"late"}"#;
@@ -8500,7 +8962,10 @@ mod tests {
             .find(|row| row.kind == "allow")
             .unwrap();
         assert_eq!(entry.duration, "pane");
-        crate::broker::save_plugin_disk_control(&monitor, dir.path());
+        monitor.seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
         monitor.retire_pane(&pane);
         assert!(monitor
@@ -8527,7 +8992,10 @@ mod tests {
             .iter()
             .any(|row| row.grant_id == id
                 && row.bound_operation_id.as_deref() == Some(pane.actor_id())));
-        crate::broker::save_plugin_disk_control(&monitor, dir.path());
+        monitor.seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
         monitor.retire_pane(&pane);
         assert!(monitor
@@ -8563,7 +9031,10 @@ mod tests {
             row.source = GrantSource::User;
             row.session_id = None;
         }
-        crate::broker::save_plugin_disk_control(&monitor, dir.path());
+        monitor.seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
         monitor.retire_pane(&pane);
         assert!(!monitor
@@ -9039,10 +9510,11 @@ mod tests {
         ));
     }
 
-    /// Stint 1489 (Codex round 2, finding 2): a revoke whose removal cannot
-    /// be saved is rejected, and the grant still stands in memory and on disk.
+    /// Stint 1716: a revoke whose removal cannot be saved stays in effect, the
+    /// caller is told it may come back, and the next save of anything makes
+    /// the disk match.
     #[test]
-    fn a_revoke_that_cannot_be_saved_is_rejected_and_the_grant_stands() {
+    fn a_revoke_that_cannot_be_saved_is_live_and_reported() {
         let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
         let dir = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
@@ -9064,25 +9536,21 @@ mod tests {
             .expect("the always grant");
         let saved = std::fs::read(dir.path().join("grants.toml")).unwrap();
 
-        {
-            let _unsealable =
-                crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
-            let outcome = monitor.mutate_entry(&grant.id, "revoke", &human_caller());
-            assert!(
-                matches!(&outcome, PermissionMutation::Rejected { error, .. } if error.contains("not saved")),
-                "{outcome:?}"
-            );
-        }
+        make_grants_unwritable(dir.path());
+        let outcome = monitor.mutate_entry(&grant.id, "revoke", &human_caller());
         assert!(
-            monitor
+            matches!(&outcome, PermissionMutation::Rejected { error, .. }
+                if error.contains("Revoked now")
+                    && error.contains("could not be saved")
+                    && error.contains("may come back after a restart")),
+            "{outcome:?}"
+        );
+        assert!(
+            !monitor
                 .list_entries()
                 .iter()
                 .any(|entry| entry.id == grant.id),
-            "memory does not claim a revoke the disk does not hold"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("grants.toml")).unwrap(),
-            saved
+            "the revoke holds in memory"
         );
         assert!(matches!(
             plugin_capability_admit(
@@ -9091,12 +9559,37 @@ mod tests {
                 5,
                 r#"{"host_scope":"api.example","request":"fp-b"}"#
             ),
-            Admission::Proceed { .. }
+            Admission::Required { .. }
         ));
-        assert!(matches!(
-            monitor.mutate_entry(&grant.id, "revoke", &human_caller()),
-            PermissionMutation::Applied { .. }
-        ));
+        assert!(
+            sealed_audit_facts(dir.path()).iter().any(|fact| {
+                fact["kind"] == "revoke"
+                    && fact["grant_id"] == grant.id.as_str()
+                    && fact["decision"] == "revoked_not_saved"
+            }),
+            "the audit log names the live revoke"
+        );
+        let on_disk = || {
+            GrantStore::load_or_default(dir.path())
+                .unwrap()
+                .records()
+                .iter()
+                .any(|row| row.grant_id == grant.id)
+        };
+        std::fs::remove_dir(dir.path().join("grants.toml")).unwrap();
+        std::fs::write(dir.path().join("grants.toml"), saved).unwrap();
+        assert!(on_disk(), "the last seal still holds the row");
+        let evidence = DecisionEvidence::for_test("unrelated", "allow");
+        monitor
+            .grant_capability_id(
+                evidence.admit("unrelated", "allow").unwrap(),
+                "unrelated",
+                ws.path(),
+                "timer",
+                Decision::Allow,
+            )
+            .unwrap();
+        assert!(!on_disk(), "an unrelated save wrote the earlier revoke");
     }
 
     /// Stint 1622: a plugin ask retired while the queue cannot be saved is
@@ -9898,7 +10391,7 @@ mod tests {
             Decision::Allow,
         ));
         donor_store.save();
-        let empty = GrantStore::load_or_default(victim.path()).unwrap();
+        let mut empty = GrantStore::load_or_default(victim.path()).unwrap();
         empty.save();
         let signed = std::fs::read_to_string(donor.path().join("grants.toml")).unwrap();
         let sealed_empty = std::fs::read_to_string(victim.path().join("grants.toml")).unwrap();
@@ -10996,6 +11489,77 @@ mod tests {
         let grants = dir.join("grants.toml");
         std::fs::remove_file(&grants).unwrap();
         std::fs::create_dir(&grants).unwrap();
+    }
+
+    #[test]
+    fn grant_capability_id_publishes_nothing_after_a_failed_save() {
+        let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let workspace = ws.path().canonicalize().unwrap();
+        let capability = crate::app::permissions::Capability::NetHttp.as_str();
+        let plugin = "capability-save-failure";
+        let decision = || {
+            stored_capability_decision(
+                monitor.store().records(),
+                plugin,
+                &workspace,
+                capability,
+                monitor.now_secs(),
+            )
+        };
+        assert_eq!(decision(), None);
+        make_grants_unwritable(dir.path());
+        let evidence = DecisionEvidence::for_test(capability, "allow");
+        let error = monitor
+            .grant_capability_id(
+                evidence.admit(capability, "allow").unwrap(),
+                plugin,
+                &workspace,
+                capability,
+                Decision::Allow,
+            )
+            .unwrap_err();
+        assert!(error.contains("grant was not saved"), "{error}");
+        assert_eq!(
+            decision(),
+            None,
+            "a grant that was never sealed is not live"
+        );
+    }
+
+    #[test]
+    fn commit_capability_mint_publishes_nothing_after_a_failed_save() {
+        let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let workspace = ws.path().canonicalize().unwrap();
+        let capability = crate::app::permissions::Capability::Timer;
+        let plugin = super::super::principal::PluginInstance::new("manifest-save-failure", None);
+        let (_, mint) =
+            monitor.plan_plugin_permissions(&plugin, &workspace, &[capability].into(), Vec::new());
+        let decision = || {
+            stored_capability_decision(
+                monitor.store().records(),
+                &plugin.plugin_id,
+                &workspace,
+                capability.as_str(),
+                monitor.now_secs(),
+            )
+        };
+        assert_eq!(decision(), None, "planning leaves no row");
+        make_grants_unwritable(dir.path());
+        let error = monitor.commit_capability_mint(mint).unwrap_err();
+        assert!(error.contains("grant was not saved"), "{error}");
+        assert_eq!(
+            decision(),
+            None,
+            "a grant that was never sealed is not live"
+        );
     }
 
     /// Stint 1850: for every allow, the audit row is on disk before the grant

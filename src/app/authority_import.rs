@@ -5,7 +5,8 @@
 //!
 //! - A current-format record is validated (version, profile, pane and
 //!   context) and restored whole, with its effective scope. A record that
-//!   fails any check, or does not decode, is sealed.
+//!   fails any check, or does not decode, is sealed. Workspace injection is
+//!   bound to the root of the restored context.
 //! - A pre-grant (legacy) save is imported. Every window and conjoined
 //!   context is indexed so a parent is found wherever it was saved; ancestry
 //!   is walked with cycle detection; and each ancestor's recoverable
@@ -177,7 +178,10 @@ impl Importer<'_> {
     ) -> (PaneAuthority, LiveScope) {
         let scope = self.scope_of(pane, context_id);
         match self.current(pane, context_id) {
-            Some(Ok(saved)) => return (saved.grant.under_current_secret_rule(), saved.scope),
+            Some(Ok(saved)) => {
+                let context_root = self.roots.get(&context_id).map(PathBuf::as_path);
+                return (saved.grant.under_current_secret_rule(context_root), saved.scope);
+            }
             Some(Err(problem)) => {
                 log::warn!(
                     "workspace_restore: pane {} grant refused: {problem}; sealed",

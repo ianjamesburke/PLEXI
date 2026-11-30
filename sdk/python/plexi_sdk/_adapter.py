@@ -187,8 +187,9 @@ def _encode_uitree(root: Any) -> dict[str, Any]:
             raise TypeError(f"Unknown UINode type: {type(node).__name__}")
         if data.get("type") == "view_root" and own_key:
             explicit_key = own_key
+        declared_list_key = data.pop("_declared_list_key", None)
         data = _normalize_node_data(data, explicit_key, flatten)
-        arena[node_id] = {"id": node_id, "key": explicit_key, "data": data}
+        arena[node_id] = {"id": node_id, "key": declared_list_key or explicit_key, "data": data}
         return node_id
 
     root_id = flatten(root, "0")
@@ -197,6 +198,8 @@ def _encode_uitree(root: Any) -> dict[str, Any]:
 
 def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, Any]:
     node_type = data.get("type") or data.get("kind")
+    if node_type == "keyed_select_list":
+        return {**data, "type": "select_list"}
     if node_type == "view_root":
         return {
             **data,

@@ -184,7 +184,7 @@ def test_follow_off_freezes_tail_dropping_new_results():
     effects = app._apply_log_result(
         data, HostLogResult(content=_newer_log().encode(), path="/x/plexi.log", error=None)
     )
-    assert effects == []  # fresh tail dropped
+    assert [type(e).__name__ for e in effects] == ["SetState"]  # fresh tail dropped
     assert data["lines"] == frozen  # visible tail unchanged
 
 
@@ -229,6 +229,45 @@ def test_timer_poll_suppressed_while_frozen():
     _v3_state._state = StateSnapshot({**app.DEFAULT_STATE, "follow": True, "loaded": True}, {})
     effects = app.update(TimerFired(id=app.TIMER_ID))
     assert any(isinstance(e, ReadHostLog) for e in effects)
+
+
+def test_a_refused_read_stops_the_poll_until_r_is_pressed():
+    app = _load_app_module()
+    from plexi_sdk import _v3_state
+    from plexi_sdk._v3_state import StateSnapshot
+    from plexi_sdk.effects import ReadHostLog
+    from plexi_sdk.events import KeyEvent, TimerFired
+
+    data = {**app.DEFAULT_STATE, "reading": True}
+    app._apply_log_result(
+        data,
+        HostLogResult(
+            content=None,
+            path="/x/plexi.log",
+            error="logs.read was denied for this request.",
+            refused="logs.read",
+        ),
+    )
+    text = app._placeholder_text(data)
+    assert text.startswith("Host log access was not allowed. Press r to ask again.")
+    assert "denied" in text  # the host names the way to allow it
+    _v3_state._state = StateSnapshot(data, {})
+    assert app.update(TimerFired(id=app.TIMER_ID)) == []
+    for _ in range(2):  # follow off and on again
+        effects = app.update(KeyEvent(key="f"))
+        assert not any(isinstance(e, ReadHostLog) for e in effects)
+    effects = app.update(KeyEvent(key="r"))
+    assert any(isinstance(e, ReadHostLog) for e in effects)
+
+
+def test_no_poll_while_a_read_waits_for_its_answer():
+    app = _load_app_module()
+    from plexi_sdk import _v3_state
+    from plexi_sdk._v3_state import StateSnapshot
+    from plexi_sdk.events import TimerFired
+
+    _v3_state._state = StateSnapshot({**app.DEFAULT_STATE, "reading": True}, {})
+    assert app.update(TimerFired(id=app.TIMER_ID)) == []
 
 
 # ── End-to-end lifecycle through the read_host_log effect ─────────────────────

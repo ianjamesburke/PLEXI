@@ -33,8 +33,8 @@ class MouseEvent:
 class UiAction:
     """A widget callback or activation of a named view action.
 
-    A root action provides `node_key` and `action_id`. Root actions have no
-    `item_key` and the Python runtime refuses nonempty `args`.
+    A named action provides `node_key` and `action_id`. An item action also
+    provides `item_key`. The Python runtime refuses nonempty `args`.
     Native WIT encodes named arguments as unique name/value pairs with each
     value encoded as one RFC 8259 JSON value. Entry order has no meaning.
     """
@@ -60,6 +60,8 @@ class CommandInvoked(UiAction):
 
 @dataclass
 class UiValueChange:
+    """An edited value or the selected item key from a keyed SelectList."""
+
     handler_id: str
     value: str
 
@@ -149,11 +151,14 @@ class HostLogResult:
     `content` is the raw tail text (whole log records, newline-separated) on
     success; `error` names why the log could not be reached otherwise. `path` is
     the host-resolved channel-log path, echoed back for the app to display in its
-    empty/error state. Exactly one of `content` / `error` is set.
+    empty/error state. Exactly one of `content` / `error` is set. `refused` names
+    the capability (`logs.read`) when the host refused the read; reading again
+    asks the person again, so do not retry it on a timer.
     """
     content: Optional[bytes]
     path: Optional[str]
     error: Optional[str]
+    refused: Optional[str] = None
 
 
 @dataclass
@@ -404,22 +409,25 @@ class PipeClosed:
 
 @dataclass
 class StateChanged:
-    """A state scope's backing file changed outside this app's own persist
-    flow — an external edit (CLI, agent, editor), or a persist this app lost
-    to a concurrent external write (disk wins: the dropped persist is
-    answered with this event).
+    """A confirmed state snapshot or the outcome of a persist.
 
-    ``values`` is the scope's full value set after the change; the runtime
-    has already replaced the scope wholesale (deleted keys are gone — never a
-    merge) before dispatching this event, so ``state.get`` reads are fresh
-    inside ``update()``. When ``error`` is set the file could not be decoded:
-    the previous values are kept and persists to the scope are blocked until
-    a successful re-read.
+    ``values`` contains the latest confirmed values for the scope. Pane-only
+    values and pending edits are available through ``state.get``. Admitted
+    saves resolve in submission order across scopes. A full pane save window
+    returns an immediate ``write_error`` with ``code="busy"`` and the refused
+    ``save_id``. A ``saved`` result means the temporary file synced and the
+    rename succeeded.
+    ``conflict`` and ``write_error`` include a reason and the attempted edit
+    so the plugin can review it and retry. ``external`` and ``retarget``
+    report changes to the confirmed file or binding and have no save ID.
     """
     scope: str
     values: dict
     source: str = "external"
     error: Optional[str] = None
+    save_id: Optional[int] = None
+    attempted: Optional[dict] = None
+    code: Optional[str] = None
 
 
 @dataclass

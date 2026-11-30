@@ -565,11 +565,6 @@ pub struct PlexiApp {
     /// Every save in this session is refused (`workspace_save_block`) so the
     /// fresh layout never replaces the file. Never `NotSaved`.
     pub(crate) workspace_load_failure: Option<crate::workspace::WorkspaceLoadError>,
-    /// Watched panes scheduled for crash-restart. Value is the earliest `Instant` at
-    /// which the restart fires — giving the developer ~2s to read the crash overlay.
-    /// Spatial-grid minimap overlay state. Controls visibility, fade timer,
-    /// and the `Cmd+Shift+M` override-visible flag.
-    pub(crate) minimap: crate::render::minimap::MinimapState,
     /// Per-row navigation history for the spatial page grid. Maps `grid_y`
     /// to the `grid_x` of the last page visited on that row. Vertical moves
     /// consult this to land on the most recently accessed page in the target
@@ -577,10 +572,6 @@ pub struct PlexiApp {
     pub(crate) last_page_x_per_row: HashMap<u32, u32>,
     /// context_id → last active window_id for that context.
     pub(crate) context_active_window: HashMap<u64, u64>,
-    /// Per-context minimap visibility. Saved on context switch so each
-    /// context remembers its own minimap state across window changes.
-    /// Absent entry = first visit; defaults to `true` iff context has > 1 page.
-    pub(crate) minimap_visible_per_context: HashMap<u64, bool>,
     /// Monotonically increasing counter. Assigned to each new `Window` as its
     /// stable `window_id`. Never reused — only increments.
     pub(crate) next_window_id: u64,
@@ -2076,12 +2067,8 @@ impl PlexiApp {
                     last_workspace_save: std::time::Instant::now(),
                     workspace_save_retry_at: None,
                     workspace_load_failure: None,
-                    minimap: crate::render::minimap::MinimapState::with_visible(
-                        restored.minimap_visible,
-                    ),
                     last_page_x_per_row: HashMap::new(),
                     context_active_window: restored.context_active_window,
-                    minimap_visible_per_context: HashMap::new(),
                     next_window_id: restored.next_window_id,
                     pane_snapshot_len: 0,
                     pane_anims: Vec::new(),
@@ -2368,10 +2355,8 @@ impl PlexiApp {
             last_workspace_save: std::time::Instant::now(),
             workspace_save_retry_at: None,
             workspace_load_failure,
-            minimap: crate::render::minimap::MinimapState::new(),
             last_page_x_per_row: HashMap::new(),
             context_active_window: HashMap::new(),
-            minimap_visible_per_context: HashMap::new(),
             next_window_id: 2,
             pane_snapshot_len: 0,
             pane_anims: Vec::new(),
@@ -2445,7 +2430,6 @@ impl PlexiApp {
         self.sidebar_visible = restored.sidebar_visible;
         self.pane_heartbeats = restored.pane_heartbeats;
         self.context_active_window = restored.context_active_window;
-        self.minimap = crate::render::minimap::MinimapState::with_visible(restored.minimap_visible);
         self.next_window_id = restored.next_window_id;
         self.host.seed_next_pane_id(restored.next_pane_id);
         self.host.replace_strips(restored.strips);
@@ -3333,10 +3317,8 @@ impl PlexiApp {
             last_workspace_save: std::time::Instant::now(),
             workspace_save_retry_at: None,
             workspace_load_failure: None,
-            minimap: crate::render::minimap::MinimapState::new(),
             last_page_x_per_row: HashMap::new(),
             context_active_window: HashMap::new(),
-            minimap_visible_per_context: HashMap::new(),
             next_window_id: 2,
             pane_snapshot_len: 0,
             pane_anims: Vec::new(),
@@ -3587,6 +3569,10 @@ impl PlexiApp {
             }
             self.sync_context_rename_focus();
         }
+    }
+
+    pub(crate) fn minimap_visible(&self) -> bool {
+        self.host.minimap_visible(self.router.active().context_id)
     }
 
     pub(crate) fn context_name_for(&self, context_id: u64) -> String {
@@ -5033,8 +5019,9 @@ impl PlexiApp {
                 self.toggle_park_active_context();
             }
             Action::ToggleMinimap => {
-                self.minimap.toggle();
-                log::info!("minimap: visible={}", self.minimap.visible);
+                let context_id = self.router.active().context_id;
+                let visible = self.host.toggle_minimap(context_id);
+                log::info!("minimap: context={context_id} visible={visible}");
             }
             Action::OpenScratchpad => {
                 log::info!("scratchpad: Cmd+Shift+Space — opening");
@@ -5988,7 +5975,6 @@ pub(crate) struct RestoredWorkspace {
     pub sidebar_visible: bool,
     pub pane_heartbeats: HashMap<plexi_host_model::model::PaneId, PaneHeartbeat>,
     pub context_active_window: HashMap<u64, u64>,
-    pub minimap_visible: bool,
     pub next_pane_id: u64,
     pub next_window_id: u64,
 }
@@ -6706,11 +6692,6 @@ pub(crate) fn restore_workspace(
         .and_then(|win_id| windows.iter().position(|w| w.window_id == *win_id))
         .or_else(|| windows.iter().position(|w| w.context_id == active_ctx_id))
         .unwrap_or(0);
-    let window_count = windows
-        .iter()
-        .filter(|w| w.context_id == active_ctx_id)
-        .count();
-
     let mut router = crate::workspace::router::WorkspaceRouter::new(contexts, active_ctx);
     // Reconstruct depth_stack so Cmd+Escape works immediately when
     // the workspace was saved while viewing a subcontext. The stack
@@ -6774,7 +6755,6 @@ pub(crate) fn restore_workspace(
         sidebar_visible: ws.sidebar_visible,
         pane_heartbeats: restored_heartbeats,
         context_active_window: ws.context_active_window,
-        minimap_visible: window_count >= 2,
         next_pane_id: ws.next_pane_id,
         next_window_id: next_id,
     })

@@ -3,7 +3,7 @@
 //! compile error outside this module, which makes the class of "forgot to call
 //! switch_workspace" bugs structurally impossible.
 //!
-//! Navigation (with minimap save/restore) → `PlexiApp::switch_workspace`
+//! Navigation → `PlexiApp::switch_workspace`
 //! Structural ops (create/delete/reorder) → methods on this struct
 
 use crate::host::context::Context;
@@ -260,8 +260,8 @@ impl WorkspaceRouter {
         ctx
     }
 
-    /// Raw set — used by `switch_workspace` (which handles minimap save/restore)
-    /// and post-delete sync when the exact target index is known.
+    /// Raw set — used by context navigation and post-delete sync when the
+    /// exact target index is known.
     /// Never call from action handlers; call `PlexiApp::switch_workspace` instead.
     pub(crate) fn set_active(&mut self, idx: usize) {
         debug_assert!(

@@ -550,9 +550,11 @@ fn switch_workspace_no_double_push_during_history_navigation() {
 /// restore the destination context's saved minimap visibility.
 #[test]
 fn focus_history_restores_context_minimap_visibility() {
+    use crate::host::keys::Action::ToggleMinimap;
+
     let ctx = egui::Context::default();
     let frame_tick = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (mut app, _tx) = PlexiApp::new_for_test(ctx, frame_tick);
+    let (mut app, _tx) = PlexiApp::new_for_test(ctx.clone(), frame_tick);
 
     let (tile_a, pane_a_id) = app.add_test_pane();
     app.windows[0].focused_pane = Some(tile_a);
@@ -587,8 +589,8 @@ fn focus_history_restores_context_minimap_visibility() {
     app.context_active_window.insert(ctx_b_id, win_b_id);
     let ctx_b_idx = app.router.len() - 1;
 
-    app.minimap.visible = false;
-    app.minimap_visible_per_context.insert(ctx_a_id, false);
+    app.dispatch_host_action(ToggleMinimap, &ctx);
+    app.dispatch_host_action(ToggleMinimap, &ctx);
     app.switch_workspace(ctx_b_idx);
 
     let pane_b_id = 424242;
@@ -598,34 +600,33 @@ fn focus_history_restores_context_minimap_visibility() {
         .insert_pane(pane_b_id);
     app.windows[app.active_window].tree.root = Some(tile_b);
     app.windows[app.active_window].focused_pane = Some(tile_b);
-    app.minimap.visible = true;
-    app.minimap_visible_per_context.insert(ctx_b_id, true);
+    app.dispatch_host_action(ToggleMinimap, &ctx);
 
     app.step_focus_history_back();
     assert_eq!(app.router.active().context_id, ctx_a_id);
     assert!(
-        !app.minimap.visible,
+        !app.minimap_visible(),
         "history back must restore context A's hidden minimap state"
     );
 
     app.step_focus_history_forward();
     assert_eq!(app.router.active().context_id, ctx_b_id);
     assert!(
-        app.minimap.visible,
+        app.minimap_visible(),
         "history forward must restore context B's visible minimap state"
     );
 
     app.pane_navigate(pane_a_id);
     assert_eq!(app.router.active().context_id, ctx_a_id);
     assert!(
-        !app.minimap.visible,
+        !app.minimap_visible(),
         "pane_navigate must restore context A's hidden minimap state"
     );
 
     app.pane_navigate(pane_b_id);
     assert_eq!(app.router.active().context_id, ctx_b_id);
     assert!(
-        app.minimap.visible,
+        app.minimap_visible(),
         "pane_navigate must restore context B's visible minimap state"
     );
 }

@@ -108,6 +108,7 @@ pub(crate) struct AcceptedQuit {
     pub(crate) restart: Option<RestartHandoff>,
     pub(crate) restart_scheduled: bool,
     pub(crate) hide: WindowHide,
+    pub(crate) plugin_save_deadline: Option<Instant>,
 }
 
 impl AcceptedQuit {
@@ -119,6 +120,7 @@ impl AcceptedQuit {
             restart: None,
             restart_scheduled: false,
             hide: WindowHide::NotRequested,
+            plugin_save_deadline: None,
         }
     }
 }

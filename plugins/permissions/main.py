@@ -6,7 +6,6 @@ Rows come from the host. This app does not keep a second grant store.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from plexi_sdk import log
@@ -20,9 +19,12 @@ from plexi_sdk.effects import (
     SetTitle,
 )
 from plexi_sdk.events import KeyEvent, PermissionInventory, TimerFired, UiAction
-from plexi_sdk.ui import Actions, SurfaceHeader, Button, Column, FooterKeys, Keyed, SelectList, Spacer, Text
+from plexi_sdk.ui import Action, Actions, SurfaceHeader, Button, Column, FooterKeys, Keyed, ListItem, SelectList, Spacer, Text
 
 POLL_TIMER = 1
+ENTRY_LIST = "permission-entries"
+OPEN_ENTRY = "permissions:detail"
+REVOKE_SELECTED = "permissions:revoke-selected"
 
 DEFAULT_STATE: dict[str, Any] = {
     "entries": [],
@@ -57,6 +59,7 @@ def update(event) -> list:
             selected_id = entries[0]["id"]
         if not any(row["id"] == selected_id for row in entries):
             selected_id = None
+        opened_id = data["opened_id"] if any(row["id"] == data["opened_id"] for row in entries) else None
         if event.notice:
             notice = event.notice
         elif event.status == "list":
@@ -72,11 +75,13 @@ def update(event) -> list:
             data["inventory_seen"]
             and entries == data["entries"]
             and selected_id == data["selected_id"]
+            and opened_id == data["opened_id"]
             and notice == data["notice"]
         ):
             return []
         data["entries"] = entries
         data["selected_id"] = selected_id
+        data["opened_id"] = opened_id
         data["notice"] = notice
         data["inventory_seen"] = True
         return _commit(data)
@@ -90,46 +95,45 @@ def update(event) -> list:
         log.info("permissions: reload")
         return [ReadPermissionDecisions()]
 
-    if action == "detail" or action.startswith("detail:"):
-        entry_id = data["selected_id"] if isinstance(event, KeyEvent) else action.removeprefix("detail:")
+    if action in {"detail", "revoke-selected"}:
+        if (
+            not isinstance(event, UiAction) or event.node_key != ENTRY_LIST
+            or event.action_id != event.handler_id or data["mode"] != "list"
+        ):
+            return []
+        entry_id = event.item_key
         if not any(row["id"] == entry_id for row in data["entries"]):
             data["notice"] = "That permission entry is no longer available. Choose an entry again."
             return _commit(data)
-        data["selected_id"] = entry_id
-        data["mode"] = "detail"
-        data["notice"] = ""
-        return _commit(data)
+        if action == "detail":
+            data["opened_id"] = entry_id
+            data["mode"] = "detail"
+            data["notice"] = ""
+            return _commit(data)
+        action = f"revoke:{entry_id}"
 
     if action == "back":
+        if data["mode"] == "detail":
+            data["selected_id"] = data["opened_id"]
+            data["opened_id"] = None
         data["mode"] = "list"
         return _commit(data)
 
-    if action.startswith("select:"):
-        # SelectList appends a row index; resolve it in the rendered snapshot,
-        # never in an inventory that may have changed since that click.
-        try:
-            snapshot, idx = action.removeprefix("select:").rsplit(":", 1)
-            entry_id = json.loads(snapshot)[int(idx)]
-        except (ValueError, IndexError, TypeError):
-            return []
-        if not any(row["id"] == entry_id for row in data["entries"]):
-            data["notice"] = "That permission entry is no longer available. Choose an entry again."
-            return _commit(data)
-        data["selected_id"] = entry_id
-        log.info(f"permissions: selected entry {entry_id}")
-        return _commit(data)
-
-    if action in {"up", "down"}:
-        idx = _clamp(data["selected"] + (-1 if action == "up" else 1), len(data["entries"]))
-        data["selected_id"] = data["entries"][idx]["id"] if data["entries"] else None
+    if data["mode"] == "detail" and action in {"up", "down"} and data["entries"]:
+        current = next((index for index, row in enumerate(data["entries"])
+                        if row["id"] == data["opened_id"]), None)
+        index = 0 if current is None else _clamp(
+            current + (-1 if action == "up" else 1), len(data["entries"]),
+        )
+        data["opened_id"] = data["entries"][index]["id"]
         return _commit(data)
 
     decision, _, entry_id = action.partition(":")
     if decision in {"revoke", "reset", "allow"}:
-        # Keyboard shortcuts address the current selection. Button events must
-        # carry the identity captured when rendered, never a positional fallback.
         if isinstance(event, KeyEvent):
-            entry_id = data["selected_id"]
+            if data["mode"] != "detail":
+                return []
+            entry_id = data["opened_id"]
         entry = next((row for row in data["entries"] if row["id"] == entry_id), None)
         if entry is None:
             log.info(f"permissions: refused {decision}; entry no longer available")
@@ -163,6 +167,8 @@ def _state() -> dict:
         data["selected_id"] = data["entries"][idx]["id"]
     _sync_selection(data)
     data["mode"] = data.get("mode") if data.get("mode") in {"list", "detail"} else "list"
+    previous_detail = data["selected_id"] if data["mode"] == "detail" else None
+    data["opened_id"] = state.get("opened_id", previous_detail)
     data["notice"] = str(data.get("notice") or "")
     data["inventory_seen"] = bool(data.get("inventory_seen"))
     if invalid_notice:
@@ -219,35 +225,31 @@ def _commit(data: dict) -> list:
 
 def _list_view(data: dict):
     rows = [
-        {
-            "name": f"{entry['tool']}  {entry['kind']}",
-            "description": f"{entry['actor_id']}  {entry['id']}  {entry['when']}",
-        }
+        ListItem(
+            entry["id"],
+            f"{entry['tool']}  {entry['kind']}  {entry['actor_id']}  {entry['id']}",
+            detail=entry["when"],
+            actions=[Action(OPEN_ENTRY, "Open", selected_only=True)],
+        )
         for entry in data["entries"]
     ]
-    if rows:
-        body: Any = SelectList(
-            rows,
-            selected_idx=data["selected"],
-            on_select=f"permissions:select:{json.dumps([entry['id'] for entry in data['entries']])}",
-        )
-    elif not data["inventory_seen"]:
-        body = Text("Waiting for permission decisions…", size=12.0)
-    else:
-        body = Text("No permission decisions.", size=12.0)
+    body = [SelectList(
+        rows,
+        key=ENTRY_LIST,
+        initial_selection=data["selected_id"],
+        shortcuts={"x": REVOKE_SELECTED},
+    )]
+    if not rows:
+        message = "No permission decisions." if data["inventory_seen"] else "Waiting for permission decisions…"
+        body.append(Text(message, size=12.0))
     return Column(
         [
             SurfaceHeader("Permissions", "Live decisions from the permission monitor."),
-            body,
+            *body,
             Text(data["notice"], size=11.0) if data["notice"] else Spacer(size=0.0),
             Spacer(grow=True),
-            Actions(
-                [
-                    Button("Open", f"permissions:detail:{data['selected_id'] or ''}", disabled=data["selected_id"] is None),
-                    Button("Reload", "permissions:reload"),
-                ]
-            ),
-            FooterKeys([("j/k", "select"), ("enter", "open"), ("r", "reload")]),
+            Actions([Button("Reload", "permissions:reload")]),
+            FooterKeys([("j/k", "select"), ("enter", "open"), ("x", "revoke"), ("r", "reload")]),
         ],
         gap=8.0,
         grow=True,
@@ -255,7 +257,8 @@ def _list_view(data: dict):
 
 
 def _detail_view(data: dict):
-    if data["selected_id"] is None:
+    entry = _opened_entry(data)
+    if entry is None:
         return Column(
             [
                 SurfaceHeader("Permissions", "The selected entry is no longer available."),
@@ -268,7 +271,6 @@ def _detail_view(data: dict):
             gap=8.0,
             grow=True,
         )
-    entry = data["entries"][data["selected"]]
     kind = entry["kind"]
     resource = entry["resource_id"] or "any"
     buttons = []
@@ -309,25 +311,24 @@ def _action(event) -> str | None:
         return event.handler_id.removeprefix("permissions:")
     if not isinstance(event, KeyEvent) or not event.pressed:
         return None
-    if event.key in {"up", "k", "ArrowUp"}:
-        return "up"
-    if event.key in {"down", "j", "ArrowDown"}:
-        return "down"
-    if event.key in {"return", "enter"}:
-        return "detail"
     if event.key in {"escape", "h", "left", "ArrowLeft"}:
         return "back"
     if event.key == "r":
         return "reload"
     if event.key == "x":
         return "revoke"
+    if event.key in {"up", "k", "down", "j"}:
+        return "up" if event.key in {"up", "k"} else "down"
     return None
+
+
+def _opened_entry(data: dict) -> dict | None:
+    return next((row for row in data["entries"] if row["id"] == data["opened_id"]), None)
 
 
 def _status(data: dict) -> str:
     count = len(data["entries"])
-    if data["mode"] == "detail" and data["selected_id"] is not None:
-        entry = data["entries"][data["selected"]]
+    if data["mode"] == "detail" and (entry := _opened_entry(data)) is not None:
         return f"{entry['tool']} {entry['kind']}"
     return f"{count} decisions"
 

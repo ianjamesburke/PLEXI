@@ -4,6 +4,8 @@
 //! host MCP parser, and socket identity handler. They do not call
 //! `chess_domain.play` directly.
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -530,7 +532,7 @@ fn run_ingress(ingress: Ingress) {
 
     // Revoke the grant that would have authorized a repeat, then refuse.
     let grant_id = mon
-        .store()
+        .grant_store()
         .records()
         .iter()
         .find(|record| record.actor.id() == actor && record.decision == Decision::Allow)
@@ -1235,19 +1237,22 @@ fn all_dispatchers_require_monitor() {
         call_id: String::new(),
         operation_id: String::new(),
     };
-    mon.store().record(GrantRecord::from_binding(
-        &binding,
-        Decision::Allow,
-        GrantDuration::Always,
-        GrantSource::User,
-        "grant-probe",
-    ));
+    mon.seed_grants_for_test(
+        [GrantRecord::from_binding(
+            &binding,
+            Decision::Allow,
+            GrantDuration::Always,
+            GrantSource::User,
+            "grant-probe",
+        )],
+        TestGrantSeed::Live,
+    );
     assert!(mon.revoke_grant_id("grant-probe").expect("revoke saved"));
     let refused = agent.dispatch_call("probe-1".to_string(), "probe.ping", args.to_string());
     assert_eq!(refused.error_code.as_deref(), Some("permission_required"));
 
     let decision = crate::host::event_subscriptions::evaluate_subscription(
-        &mon.store(),
+        &mon.grant_store(),
         None,
         Some(&workspace),
         "chess",
@@ -2662,6 +2667,412 @@ fn admit_probe(mon: &PermissionMonitor, workspace: &Path, call: &str, tool: &str
     }
 }
 
+fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path, second: Decision) {
+    let now = mon.now_secs();
+    for (offset, (id, decision)) in [("grant-a", Decision::Allow), ("grant-b", second)]
+        .into_iter()
+        .enumerate()
+    {
+        let binding = ExactBinding {
+            agent_run: None,
+            actor: crate::broker::principal::Principal::agent(&format!("agent:{id}"))
+                .unwrap()
+                .into(),
+            actor_scope: ActorScope::User,
+            trust_origin: "host".into(),
+            workspace_root: workspace.into(),
+            target_type: TargetType::HostTool,
+            target_id: "probe.same-tool".into(),
+            resource_scope: ResourceScope::Workspace,
+            resource_id: None,
+            args_fingerprint: fingerprint_args("{}").unwrap(),
+            session_id: None,
+            package_id: "synthetic-probe".into(),
+            instance_id: None,
+            context_id: None,
+            call_id: String::new(),
+            operation_id: String::new(),
+        };
+        let mut grant = GrantRecord::from_binding(
+            &binding,
+            decision,
+            GrantDuration::Always,
+            GrantSource::User,
+            id,
+        );
+        grant.created_at = now - 2 + offset as i64;
+        mon.store().record(grant);
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
+    use egui::Key::{ArrowDown, X};
+
+    for (keys, revoked, survivor) in [
+        ([ArrowDown, X], "grant-b", "grant-a"),
+        ([X, ArrowDown], "grant-a", "grant-b"),
+    ] {
+        let mut h = HostHarness::new();
+        let mon = monitor();
+        let workspace = h.workspace_root();
+        seed_keyed_permission_grants(&mon, &workspace, Decision::Allow);
+        let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace)
+            .expect("launch bundled Permissions");
+        h.wait_for_first_render(pane);
+        h.focus_pane(pane).run_frames(3);
+        h.frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: super::physical_key_taps(&keys).collect(),
+            ..Default::default()
+        });
+        let revocations = || {
+            mon.host_records()
+                .audit()
+                .into_iter()
+                .filter(|fact| fact.kind == "revoke")
+                .map(|fact| fact.grant_id)
+                .collect::<Vec<_>>()
+        };
+        pump_until(&mut h, |_| !revocations().is_empty());
+        assert_eq!(revocations(), [revoked], "broker effects for {keys:?}");
+        let outcome = format!("revoke applied for {revoked}");
+        pump_until(&mut h, |h| {
+            h.app.windows[h.app.active_window].panes[&pane].as_view().unwrap()
+                .semantic_state().nodes.iter().any(|node| node.label.as_deref() == Some(&outcome))
+        });
+        assert_eq!(revocations(), [revoked], "broker effects for {keys:?}");
+        let remaining = entry_kinds(&mon);
+        assert!(remaining.iter().any(|(id, _)| id == survivor));
+        assert!(!remaining.iter().any(|(id, _)| id == revoked));
+    }
+}
+
+fn keyed_permissions_ui(second: Decision) -> (crate::ui_tests::PlexiUiHarness, u64) {
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = crate::ui_tests::PlexiUiHarness::new_sized(800.0, 600.0);
+    let workspace = h.workspace_root().to_path_buf();
+    let pane = h.with_app_mut(|app| {
+        seed_keyed_permission_grants(&monitor(), &workspace, second);
+        super::open_bundled_view(app, "permissions", &[], workspace)
+            .expect("launch bundled Permissions")
+    });
+    h.wait_for_view_frame(pane, std::time::Duration::from_secs(15))
+        .expect("first Permissions frame");
+    h.focus_pane(pane).expect("Permissions owns input");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.harness().query_all_by_label("Open").count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "permission inventory did not arrive");
+        h.step();
+    }
+    h.run_steps(3);
+    (h, pane)
+}
+
+#[test]
+fn keyed_list_permissions_tab_walks_open_and_reload() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, _) = keyed_permissions_ui(Decision::Allow);
+    let row = "probe.same-tool  allow  agent:grant-a  grant-a";
+    h.harness().get_by_label(row).click_accesskit();
+    h.step();
+    let focused = |h: &crate::ui_tests::PlexiUiHarness| {
+        h.with_app(|app| {
+            app.ctx
+                .memory(|memory| memory.focused())
+                .map(|id| id.accesskit_id())
+        })
+    };
+    let node_id = |h: &mut crate::ui_tests::PlexiUiHarness, label: &str| {
+        h.harness()
+            .get_all_by_label(label)
+            .find(|node| !node.accesskit_node().is_disabled())
+            .unwrap_or_else(|| panic!("missing enabled control {label}"))
+            .accesskit_node()
+            .locate()
+            .0
+    };
+    let row_id = node_id(&mut h, row);
+    assert_eq!(focused(&h), Some(row_id));
+    for (modifiers, label) in [
+        (egui::Modifiers::NONE, "Open"),
+        (egui::Modifiers::NONE, "Reload"),
+        (egui::Modifiers::SHIFT, "Open"),
+        (egui::Modifiers::SHIFT, row),
+    ] {
+        h.harness().key_press_modifiers(modifiers, egui::Key::Tab);
+        h.run_steps(2);
+        assert_eq!(
+            focused(&h),
+            Some(node_id(&mut h, label)),
+            "Tab must reach {label}"
+        );
+    }
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    h.run_steps(2);
+    assert_ne!(focused(&h), Some(row_id), "Shift+Tab must leave the list");
+}
+
+#[test]
+fn keyed_list_permissions_mixed_selection_pointer_refuses_revoke() {
+    check_permissions_mixed_selection(false);
+}
+
+#[test]
+fn keyed_list_permissions_mixed_selection_accesskit_refuses_open() {
+    check_permissions_mixed_selection(true);
+}
+
+fn check_permissions_mixed_selection(by_accesskit: bool) {
+    use egui::accesskit;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    let mon = monitor();
+    let original = entry_kinds(&mon);
+    let a = "probe.same-tool  allow  agent:grant-a  grant-a";
+    let b = "probe.same-tool  allow  agent:grant-b  grant-b";
+    h.harness().get_by_label(a).click_accesskit();
+    h.step();
+    assert_eq!(
+        h.harness().get_by_label(a).accesskit_node().is_selected(),
+        Some(true)
+    );
+
+    let selection_event = if by_accesskit {
+        let (target_node, target_tree) = h.harness().get_by_label(b).accesskit_node().locate();
+        egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_node,
+            target_tree,
+            data: None,
+        })
+    } else {
+        let center = h.harness().get_by_label(b).rect().center();
+        let pos = center / h.with_app(|app| app.ctx.pixels_per_point());
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.harness()
+            .input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(pos), button(true)]);
+        h.step();
+        button(false)
+    };
+    let key = if by_accesskit {
+        egui::Key::Enter
+    } else {
+        egui::Key::X
+    };
+    let capture = crate::testing::test_log::capture();
+    let events = &mut h.harness().input_mut().events;
+    events.push(selection_event);
+    events.extend(super::physical_key_taps(&[key, egui::Key::R]));
+    h.step();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    // The guest processes Reload after any action from the mixed frame.
+    while !capture
+        .lines()
+        .iter()
+        .any(|line| line.contains("permissions: reload"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the guest must process the frame's Reload key"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        entry_kinds(&mon),
+        original,
+        "the mixed frame must revoke nothing"
+    );
+    assert!(
+        capture
+            .lines()
+            .iter()
+            .all(|line| !line.contains("plugin UI item action accepted")),
+        "the mixed frame must reach neither guest action"
+    );
+    assert!(
+        !h.pane_has_label(pane, "Id: grant-a"),
+        "the mixed frame must not open A"
+    );
+    assert!(
+        !h.pane_has_label(pane, "Id: grant-b"),
+        "the mixed frame must not open B"
+    );
+    assert_eq!(
+        h.harness().get_by_label(b).accesskit_node().is_selected(),
+        Some(true)
+    );
+    assert!(
+        capture.records().iter().any(|(level, line)| {
+            *level == log::Level::Info && line.contains("plugin UI list key refused")
+        }),
+        "the refusal must be logged at info"
+    );
+
+    h.harness().key_press(egui::Key::X);
+    h.step();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while !h.pane_has_label(pane, "revoke applied for grant-b") {
+        assert!(Instant::now() < deadline, "the next X must revoke B");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let expected: Vec<_> = original
+        .into_iter()
+        .filter(|(id, _)| id != "grant-b")
+        .collect();
+    assert_eq!(entry_kinds(&mon), expected);
+}
+
+#[test]
+fn keyed_list_fix_round_permission_open_is_selected_only() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    assert_eq!(h.harness().query_all_by_label("Open").count(), 1);
+    let state = h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+    });
+    let open = state.nodes.iter().filter(|node| node.label.as_deref() == Some("Open"))
+        .collect::<Vec<_>>();
+    assert_eq!(open.len(), 1);
+    assert!(state.nodes.iter().any(|node| node.selected && node.children.contains(&open[0].id)));
+    h.harness().input_mut().events.extend(
+        super::physical_key_taps(&[egui::Key::ArrowDown, egui::Key::Enter]),
+    );
+    h.step();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.pane_has_label(pane, "Id: grant-b") {
+        assert!(std::time::Instant::now() < deadline, "Down then Open must open B");
+        h.step();
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_permissions_accesskit_exposes_distinct_grants() {
+    use egui::accesskit::Role::{Button, ListBoxOption};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    let mon = monitor();
+    let grants_before = entry_kinds(&mon);
+    let state = h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+    });
+    let grant = |id: &str| state.nodes.iter().find(|node| {
+        node.role == "list_item"
+            && node.label.as_deref().is_some_and(|label| label.starts_with("probe.same-tool  allow")
+                && label.contains(&format!("agent:{id}")) && label.ends_with(id))
+    }).expect("pane state names the grant by tool, kind, actor and ID");
+    let a = grant("grant-a");
+    let b = grant("grant-b");
+    assert_ne!(a.value, b.value, "pane state exposes each grant's time");
+    assert!(a.selected && !b.selected);
+    let a_option = h.harness().get_by_role_and_label(ListBoxOption, a.label.as_deref().unwrap());
+    assert_eq!(a_option.accesskit_node().is_selected(), Some(true));
+    assert_eq!(a_option.accesskit_node().description().as_deref(), a.value.as_deref());
+    let b_label = b.label.as_deref().unwrap();
+    let b_option = h.harness().get_by_role_and_label(ListBoxOption, b_label);
+    assert_eq!(b_option.accesskit_node().is_selected(), Some(false));
+    assert_eq!(b_option.accesskit_node().description().as_deref(), b.value.as_deref());
+    b_option.click_accesskit();
+    h.step();
+    assert_eq!(h.harness().get_by_role_and_label(ListBoxOption, b_label)
+        .accesskit_node().is_selected(), Some(true));
+    assert!(!h.pane_has_label(pane, "Id: grant-b"));
+    assert_eq!(entry_kinds(&mon), grants_before);
+    h.harness().get_by_role_and_label(Button, "Open").click_accesskit();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.pane_has_label(pane, "Id: grant-b") {
+        assert!(Instant::now() < deadline, "separate Open button opens selected grant");
+        h.step();
+    }
+    assert_eq!(entry_kinds(&mon), grants_before);
+}
+
+#[test]
+fn keyed_list_permission_pointer_requires_select_open_and_decide() {
+    use egui::accesskit::Role::Button;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    for (label, decision) in [
+        ("Revoke", Decision::Allow),
+        ("Allow", Decision::Deny),
+        ("Ask again", Decision::Deny),
+    ] {
+        let (mut h, pane) = keyed_permissions_ui(decision);
+        let mon = monitor();
+        let original = entry_kinds(&mon);
+        let row_b = h.with_app(|app| {
+            app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+                .nodes.into_iter().find(|node| node.role == "list_item"
+                    && node.label.as_deref().is_some_and(|name| name.ends_with("grant-b")))
+                .expect("second grant")
+        });
+        assert!(!row_b.selected && row_b.children.is_empty(), "B starts without an action");
+
+        h.harness().get_by_label(row_b.label.as_deref().unwrap()).click();
+        h.step();
+        assert!(!h.pane_has_label(pane, "Id: grant-b"), "the first click selects");
+        assert_eq!(entry_kinds(&mon), original);
+        assert!(permission_changes(&mon).is_empty());
+
+        h.harness().get_by_label("Open").click();
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !h.pane_has_label(pane, "Id: grant-b") {
+            assert!(Instant::now() < deadline, "the second click opens B");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(entry_kinds(&mon), original);
+        assert!(permission_changes(&mon).is_empty());
+
+        {
+            let mut buttons = h.harness().get_all_by_role_and_label(Button, label)
+                .filter(|node| !node.accesskit_node().is_disabled());
+            let button = buttons.next().expect("enabled permission decision");
+            assert!(buttons.next().is_none(), "exactly one enabled {label}");
+            button.click();
+        }
+        h.step();
+        let revoked = label == "Revoke";
+        let accepted = || {
+            if revoked {
+                entry_kinds(&mon).iter().all(|(id, _)| id != "grant-b")
+            } else {
+                permission_changes(&mon).len() == 1
+            }
+        };
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !accepted() {
+            assert!(Instant::now() < deadline, "the third click submits {label}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut expected = original;
+        if revoked {
+            expected.retain(|(id, _)| id != "grant-b");
+        }
+        assert_eq!(entry_kinds(&mon), expected);
+    }
+}
+
 /// Stint 1264 guarantee under synthetic input. A node click on the genuine
 /// bundled Permissions view reaches the plugin, and the plugin's message is
 /// never a human decision: Allow and Ask again only file a Needs you item and
@@ -2673,34 +3084,37 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     let mut h = HostHarness::new();
     let workspace = h.workspace_root();
     let mon = monitor();
-    // Keep probe rows ahead of the app's automatic timer grant without
-    // depending on wall-clock seconds or grant-id ordering.
+    // Keep probe rows ahead of another plugin's grant without depending on
+    // wall-clock seconds or grant-id ordering.
     let now = mon.now_secs();
     mon.set_now_for_test(now - 1);
     let pending = admit_probe(&mon, &workspace, "call-pending", "probe.pending");
     mon.set_now_for_test(now);
+    mon.seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            "bystander",
+            &workspace,
+            crate::app::permissions::Capability::FsRead,
+            crate::broker::Decision::Allow,
+        )],
+        TestGrantSeed::Seal,
+    );
+    // Synthetic clicks must preserve this grant as well as the probe asks.
+    let other_grants: Vec<_> = entry_kinds(&mon)
+        .into_iter()
+        .filter(|(_, kind)| kind != "pending")
+        .collect();
+    assert_eq!(other_grants.len(), 1, "only the bystander grant");
+    assert_eq!(other_grants[0].1, "allow");
+    let before_launch = entry_kinds(&mon);
 
     let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace.clone())
         .expect("launch bundled Permissions");
     h.wait_for_first_render(pane);
-
-    // Launching the app legitimately auto-grants its declared timer capability.
-    // Synthetic clicks must preserve those grants as well as the probe asks.
-    let launch_grants: Vec<_> = entry_kinds(&mon)
-        .into_iter()
-        .filter(|(_, kind)| kind != "pending")
-        .collect();
-    assert_eq!(launch_grants.len(), 1, "only the timer launch grant");
-    assert_eq!(launch_grants[0].1, "allow");
-    let timer = mon
-        .host_records()
-        .entries()
-        .into_iter()
-        .find(|row| row.id == launch_grants[0].0)
-        .unwrap();
     assert_eq!(
-        (timer.actor_id.as_str(), timer.tool.as_str()),
-        ("permissions", "timer")
+        entry_kinds(&mon),
+        before_launch,
+        "launching a plugin that declares a timer grants nothing (stint 1238)"
     );
     let before_allow = entry_kinds(&mon);
 
@@ -2740,7 +3154,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     });
     assert_eq!(
         entry_kinds(&mon),
-        launch_grants,
+        other_grants,
         "Revoke removes only the ask"
     );
     // The ask is gone, so the Allow item that named it is retired (stint 1383).
@@ -2759,13 +3173,14 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
         .0;
     // Stored decisions stamp the wall clock rather than the monitor's test
     // clock. Give this fixture denial the same deterministic row ordering.
-    mon.store()
-        .records_mut()
+    let mut records = mon.grant_store().records().to_vec();
+    records
         .iter_mut()
         .find(|record| record.grant_id == deny)
         .unwrap()
         .created_at = now - 1;
-    // Refresh the list before opening the denial; the timer grant remains.
+    mon.seed_grants_for_test(records, TestGrantSeed::ReplaceLive);
+    // Refresh the list before opening the denial; the other grant remains.
     click_permissions_node(&mut h, pane, "Back", &back_before_revoke);
     node_click_permissions_button(&mut h, pane, "Reload");
     pump_until(&mut h, |h| {
@@ -2777,7 +3192,8 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 view.semantic_state()
                     .nodes
                     .iter()
-                    .any(|node| node.label.as_deref() == Some("probe.denied  deny"))
+                    .any(|node| node.role == "list_item"
+                        && node.label.as_deref().is_some_and(|label| label.starts_with("probe.denied  deny")))
             })
     });
     // The removed selection stays cleared across polls. Choose the denial
@@ -2814,7 +3230,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     node_click_permissions_button(&mut h, pane, "Allow");
     pump_until(&mut h, |_| permission_changes(&mon).len() == 2);
     let unchanged = entry_kinds(&mon);
-    let mut expected = launch_grants.clone();
+    let mut expected = other_grants.clone();
     expected.push((deny.clone(), "deny".to_string()));
     expected.sort();
     let mut actual = unchanged.clone();
@@ -2996,7 +3412,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     assert!(
         entry_kinds(&mon)
             .iter()
-            .any(|(id, kind)| id != &launch_grants[0].0 && kind == "allow"),
+            .any(|(id, kind)| id != &other_grants[0].0 && kind == "allow"),
         "the desktop click applied the allow"
     );
 }

@@ -13,16 +13,19 @@ use crate::ui::style;
 use crate::ui::theme::Colors;
 
 use super::wasm_view::bindings::plexi::platform::types::{
-    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode, UiActionEvent,
+    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode,
+    UiActionEvent, UiValueChangeEvent,
 };
 use super::wasm_view::{
-    Alignment, BadgeColor, ButtonStyle, Color, IndexedNode, Justify, UiNodeData, UiTree,
+    Alignment, BadgeColor, ButtonStyle, Color, IndexedNode, Justify, ListSelections, UiNodeData,
+    UiTree,
 };
 
 use crate::ui::view_chrome::{self, ViewChrome};
 
 mod text_role;
 mod view_root;
+mod select_list;
 pub(crate) use text_role::TextRole;
 
 const MAX_DEPTH: u32 = 256;
@@ -50,8 +53,11 @@ pub struct CanvasClick {
 pub struct RenderResult {
     /// Action strings from clicked buttons, selected list rows, or submitted inputs.
     pub actions: Vec<String>,
-    /// Named root actions collected by the same button response for pointer and keyboard.
-    pub root_actions: Vec<UiActionEvent>,
+    /// Named root or item actions collected from admitted controls.
+    pub named_actions: Vec<UiActionEvent>,
+    pub targeted_actions: Vec<super::wasm_view::list_input::TargetedAction>,
+    /// Selection changes use the value-change event with the new item key.
+    pub selection_changes: Vec<UiValueChangeEvent>,
     /// Minimum logical content size for the current ViewRoot (placement handoff).
     pub minimum_size: Option<egui::Vec2>,
     /// `(on_change action, new value)` pairs from edited text inputs.
@@ -197,6 +203,8 @@ pub fn render_ui_tree_with_surface(
 ) -> RenderResult {
     render_ui_tree_with_canvas_fits(
         ui, tree, colors, surface, None, None, None, surface_key, tree_seq,
+        &ListSelections::default(),
+        0,
     )
 }
 
@@ -214,6 +222,8 @@ struct TreeRenderEnv<'a> {
     focus_node: Option<u32>,
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
+    list_selections: &'a ListSelections,
+    epoch: u128,
     /// How many `Row`s enclose the node being rendered. Rows deeper than
     /// `MAX_MEASURED_ROW_DEPTH` are laid out without a measuring pass.
     row_depth: u8,
@@ -251,6 +261,8 @@ pub fn render_ui_tree_with_canvas_fits(
     focus_node: Option<u32>,
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
+    list_selections: &ListSelections,
+    epoch: u128,
 ) -> RenderResult {
     render_ui_tree_into(
         ui,
@@ -262,6 +274,8 @@ pub fn render_ui_tree_with_canvas_fits(
         focus_node,
         surface_key,
         tree_seq,
+        list_selections,
+        epoch,
         RenderResult::default(),
     )
 }
@@ -277,6 +291,8 @@ fn render_ui_tree_into(
     focus_node: Option<u32>,
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
+    list_selections: &ListSelections,
+    epoch: u128,
     mut out: RenderResult,
 ) -> RenderResult {
     let paint_start = paint_len(ui);
@@ -290,6 +306,8 @@ fn render_ui_tree_into(
         focus_node,
         surface_key,
         tree_seq,
+        list_selections,
+        epoch,
         row_depth: 0,
         in_row_measure: false,
     };
@@ -643,6 +661,8 @@ fn headless_tree_harness(
                         None,
                         None,
                         None,
+                        0,
+                        &ListSelections::default(),
                         0,
                         RenderResult {
                             node_paint: layout_sink.as_ref().map(|_| Vec::new()),
@@ -1921,6 +1941,8 @@ fn render_node_inner(
         focus_node,
         surface_key,
         tree_seq,
+        list_selections: _,
+        epoch: _,
         row_depth: _,
         in_row_measure,
     } = env;
@@ -1940,6 +1962,7 @@ fn render_node_inner(
     match &node.data {
         UiNodeData::Empty => {}
         UiNodeData::ViewRoot(root) => view_root::render(ui, env, &node.key, root, out),
+        UiNodeData::SelectList(list) => select_list::render(ui, env, node, list, out),
 
         UiNodeData::Text(t) => {
             let rich = text_rich(ui, node, t, &t.text, colors);
@@ -2786,7 +2809,7 @@ mod tests {
             ]));
             let expected: Vec<String> = match activation(tree.root, &tree.nodes, target) {
                 Ok(Activation::Action(action)) => vec![action],
-                Ok(Activation::Focus(_)) | Err(_) => Vec::new(),
+                _ => Vec::new(),
             };
             assert_eq!(expected.is_empty(), !emits, "node {target} of {:?}", tree.nodes);
             assert_eq!(clicked.actions, expected, "node {target} of {:?}", tree.nodes);
@@ -5906,6 +5929,8 @@ mod tests {
                         None,
                         None,
                         0,
+                        &ListSelections::default(),
+                        0,
                     );
                 });
         });
@@ -5946,6 +5971,8 @@ mod tests {
                         None,
                         None,
                         None,
+                        0,
+                        &ListSelections::default(),
                         0,
                     );
                 });

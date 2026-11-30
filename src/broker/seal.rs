@@ -279,7 +279,28 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
     }
 }
 
-pub fn write_toml<T: Serialize>(
+/// Seal the legacy `permissions.toml`, the one sealed TOML file host code
+/// writes itself. The general writers stay inside the broker, so nothing
+/// outside it can write `grants.toml` (stint 1716).
+pub(crate) fn write_permissions_toml<T: Serialize>(
+    host: &HostProcess,
+    path: &Path,
+    label: &str,
+    data: &T,
+) -> Result<(), String> {
+    if path
+        .file_name()
+        .is_some_and(|name| name != "permissions.toml")
+    {
+        return Err(format!(
+            "refused to seal {}: host code writes only permissions.toml",
+            path.display()
+        ));
+    }
+    write_toml(host, path, label, data)
+}
+
+pub(super) fn write_toml<T: Serialize>(
     host: &HostProcess,
     path: &Path,
     label: &str,
@@ -294,7 +315,7 @@ pub fn write_toml<T: Serialize>(
     Ok(())
 }
 
-pub fn write_sealed(host: &HostProcess, path: &Path, body: &[u8]) -> Result<(), String> {
+pub(super) fn write_sealed(host: &HostProcess, path: &Path, body: &[u8]) -> Result<(), String> {
     let dir = profile_dir_for_path(path);
     // A fresh or healthy profile gets its state before the file exists. A
     // faulted state is left exactly as found until the write succeeds, so a
@@ -1048,7 +1069,7 @@ pub(crate) fn ensure_readable_mac_key(
 ///
 /// The previous bytes are copied aside. The new files are sealed with the
 /// current key and are not an integrity failure.
-pub(crate) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result<(), String> {
+pub(super) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result<(), String> {
     let seal_state = seal_state_path(dir);
     if seal_state.is_file() {
         copy_aside(&seal_state, "seal-state.json.before-key-rotation");

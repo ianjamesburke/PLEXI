@@ -3371,7 +3371,7 @@ mod tests {
         h.app.sync_attention_queue();
         let before = h.app.attention_queue.ask_count();
         assert!(before > 0);
-        let grants = monitor.store().records().len();
+        let grants = monitor.grant_store().records().len();
         h.app.close_pane_by_id(pane);
         h.app.sync_attention_queue();
         assert_eq!(
@@ -3400,7 +3400,7 @@ mod tests {
         assert!(receipt.already);
         assert_eq!(receipt.resolution, NeedsYouResolution::Retired);
         assert!(monitor.approve_pending(&id, ApprovalChoice::Once).is_err());
-        assert_eq!(monitor.store().records().len(), grants);
+        assert_eq!(monitor.grant_store().records().len(), grants);
         assert_eq!(
             monitor
                 .host_records()
@@ -6134,7 +6134,7 @@ mod tests {
         );
         assert_eq!(rows[0].actor.pane().unwrap().number(), pane);
         let id = &rows[0].id;
-        let grant_count = monitor.store().records().len();
+        let grant_count = monitor.grant_store().records().len();
         let duplicate = send_claude_question_event(&mut h, &origin, &permission);
         assert!(read_claude_question_reply(&duplicate)["decision"].is_null());
         assert_eq!(monitor.host_records().questions(true).len(), 1);
@@ -6193,7 +6193,7 @@ mod tests {
                 ["Which color do you pick?"],
             "Blue"
         );
-        assert_eq!(monitor.store().records().len(), grant_count);
+        assert_eq!(monitor.grant_store().records().len(), grant_count);
     }
 
     #[test]

@@ -239,6 +239,69 @@ impl E2e {
     }
 }
 
+/// Stint 1238 slice 4b. `cli.operations` only lets a plugin ask, so it is
+/// implicit when declared: nothing is asked or stored for it, and every exact
+/// operation still asks for itself. A denial of it stops the next submit in
+/// the open pane.
+#[test]
+fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
+    let mut e2e = E2e::new(true);
+    let pane = e2e.launch(
+        r#"[{"id":"r1","op":"fixture.echo","values":{"word":"hi"}},
+            {"id":"r2","op":"fixture.children"},
+            {"id":"r3","op":"fixture.echo","values":{"word":"hi"}}]"#,
+    );
+    let first = e2e.wait_for_approval(pane, false);
+    let first_resource = E2e::pending()[0].resource_id.clone();
+    let open: Vec<_> = E2e::monitor()
+        .host_records()
+        .pending()
+        .into_iter()
+        .filter(|row| row.actor_id == "cliop-e2e")
+        .map(|row| row.tool)
+        .collect();
+    assert_eq!(open, ["cli.op.read"], "one ask, for the operation");
+    assert!(!E2e::monitor()
+        .grant_store()
+        .records()
+        .iter()
+        .any(|row| row.target_id == "cli.operations"));
+    E2e::monitor()
+        .approve_pending(&first, ApprovalChoice::Always)
+        .unwrap();
+    e2e.until(pane, false, "the second operation's own ask", |_, _| {
+        E2e::pending()
+            .first()
+            .is_some_and(|row| row.pending_request_id != first && row.resource_id != first_resource)
+    });
+    let second = E2e::pending()[0].clone();
+    assert!(
+        second
+            .resource_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("fixture.children#")),
+        "{second:?}"
+    );
+
+    E2e::monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            "cliop-e2e",
+            &e2e.workspace,
+            crate::app::permissions::Capability::CliOperations,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    E2e::monitor()
+        .approve_pending(&second.pending_request_id, ApprovalChoice::Deny)
+        .unwrap();
+    // r3 is the exact operation "Always allow" covers; only stage 1 stops it.
+    e2e.until(pane, false, "the third submit refused", |_, title| {
+        title.as_deref() == Some("cliop:fail:r3:capability_missing")
+    });
+    assert_eq!(e2e.launches().len(), 1, "only r1 ran");
+}
+
 const ECHO_PLAN: &str = r#"[{"id":"r1","op":"fixture.echo","values":{"word":"hi"}}]"#;
 
 #[test]

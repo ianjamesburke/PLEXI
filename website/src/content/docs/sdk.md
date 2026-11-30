@@ -33,8 +33,9 @@ is no ambient process access to escape to. See `docs/wasm-runtime.md`
 SetState(data: dict, scope: str | None = None)
 ```
 
-Merge ``data`` into in-memory state. ``scope`` selects which declared
-state scope receives the keys; ``None`` means the app's default scope
+Merge ``data`` into pane-local state. Later persists exclude these
+values unless they are explicitly passed to ``PersistState``. ``scope``
+selects which declared state scope receives the keys. ``None`` means the app's default scope
 (the first entry of the manifest's ``[state] scopes``). Using a scope the
 app did not declare raises at apply time — never a silent fallback.
 
@@ -44,18 +45,12 @@ app did not declare raises at apply time — never a silent fallback.
 PersistState(data: dict, scope: str | None = None)
 ```
 
-Merge ``data`` into a scope's state and persist that scope's snapshot
-to disk. The host owns path construction: ``global`` state lives in
-``~/.plexi/app_states/``, ``context`` state in
-``<context_root>/.plexi/app_states/`` — resolved against the pane's
-context root at call time. ``scope=None`` targets the default scope.
+Merge ``data`` into a scope's durable values and submit the save to the host.
 
-Read-back rule (disk wins): the host checks the file before writing. A
-persist that loses to a concurrent external write is dropped — the host
-reloads the on-disk state instead and answers with an
-``events.StateChanged``, so re-apply your change from that event rather
-than assuming the persist landed. Writes are atomic (temp + rename) in
-both directions; a reader never sees a partial file.
+``scope=None`` targets the default scope. Pending values can appear in
+the pane immediately. Handle ``events.StateChanged`` to confirm success
+or recover an attempted edit. On failure, recompute a retry from the
+confirmed values before submitting it.
 
 ### `SetSchedulerMode`
 
@@ -167,7 +162,9 @@ Open a connection to an MCP server the *user* configured (stint 0382).
 ``server_id`` names a ``[servers.<id>]`` entry in the user's
 ``mcp_servers.toml``. The host resolves it to a command and owns the
 resulting process; the app never supplies argv. Requires the
-``mcp.client`` capability. Answered by :class:`events.McpConnected`.
+``mcp.client`` capability. Answered by :class:`events.McpConnected`, once
+the person has allowed it. Their answer covers this connection; a revoke
+closes it with :class:`events.McpClosed`.
 
 ### `McpSend`
 
@@ -379,8 +376,8 @@ UiAction(handler_id: str, *, node_key: str | None = None, action_id: str | None 
 
 A widget callback or activation of a named view action.
 
-A root action provides `node_key` and `action_id`. Root actions have no
-`item_key` and the Python runtime refuses nonempty `args`.
+A named action provides `node_key` and `action_id`. An item action also
+provides `item_key`. The Python runtime refuses nonempty `args`.
 Native WIT encodes named arguments as unique name/value pairs with each
 value encoded as one RFC 8259 JSON value. Entry order has no meaning.
 
@@ -397,6 +394,8 @@ A palette command delivered to the handler declared in the plugin manifest.
 ```python
 UiValueChange(handler_id: str, value: str)
 ```
+
+An edited value or the selected item key from a keyed SelectList.
 
 ### `Resize`
 
@@ -486,7 +485,7 @@ on a plain read.
 ### `HostLogResult`
 
 ```python
-HostLogResult(content: Optional[bytes], path: Optional[str], error: Optional[str])
+HostLogResult(content: Optional[bytes], path: Optional[str], error: Optional[str], refused: Optional[str] = None)
 ```
 
 Host reply to an `effects.ReadHostLog` request.
@@ -494,7 +493,9 @@ Host reply to an `effects.ReadHostLog` request.
 `content` is the raw tail text (whole log records, newline-separated) on
 success; `error` names why the log could not be reached otherwise. `path` is
 the host-resolved channel-log path, echoed back for the app to display in its
-empty/error state. Exactly one of `content` / `error` is set.
+empty/error state. Exactly one of `content` / `error` is set. `refused` names
+the capability (`logs.read`) when the host refused the read; reading again
+asks the person again, so do not retry it on a timer.
 
 ### `FilePicked`
 
@@ -706,20 +707,20 @@ other end's view closed (``reason == "peer_closed"``), its app reloaded
 ### `StateChanged`
 
 ```python
-StateChanged(scope: str, values: dict, source: str = 'external', error: Optional[str] = None)
+StateChanged(scope: str, values: dict, source: str = 'external', error: Optional[str] = None, save_id: Optional[int] = None, attempted: Optional[dict] = None, code: Optional[str] = None)
 ```
 
-A state scope's backing file changed outside this app's own persist
-flow — an external edit (CLI, agent, editor), or a persist this app lost
-to a concurrent external write (disk wins: the dropped persist is
-answered with this event).
+A confirmed state snapshot or the outcome of a persist.
 
-``values`` is the scope's full value set after the change; the runtime
-has already replaced the scope wholesale (deleted keys are gone — never a
-merge) before dispatching this event, so ``state.get`` reads are fresh
-inside ``update()``. When ``error`` is set the file could not be decoded:
-the previous values are kept and persists to the scope are blocked until
-a successful re-read.
+``values`` contains the latest confirmed values for the scope. Pane-only
+values and pending edits are available through ``state.get``. Admitted
+saves resolve in submission order across scopes. A full pane save window
+returns an immediate ``write_error`` with ``code="busy"`` and the refused
+``save_id``. A ``saved`` result means the temporary file synced and the
+rename succeeded.
+``conflict`` and ``write_error`` include a reason and the attempted edit
+so the plugin can review it and retry. ``external`` and ``retarget``
+report changes to the confirmed file or binding and have no save ID.
 
 ### `CapabilityGranted`
 
@@ -865,10 +866,14 @@ Give a component a stable explicit key for lists and local state.
 ### `Action`
 
 ```python
-Action(id: str, label: str, unavailable_reason: str | None = None)
+Action(id: str, label: str, unavailable_reason: str | None = None, selected_list: str | None = None, selected_only: bool = False)
 ```
 
 A named action. An unavailable action displays its reason and cannot activate.
+
+A ViewRoot action can set `selected_list` to the key of a SelectList. The
+action receives the item selected when the host accepts the input.
+A ListItem action with `selected_only` is offered only on the selected row.
 
 ### `ViewRoot`
 
@@ -1108,15 +1113,35 @@ DateTimePicker(node_id: str, value: str = '', mode: str = 'date', disabled: bool
 
 Date/time input field.
 
+### `ListItem`
+
+```python
+ListItem(key: str, label: str, detail: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+```
+
+A keyed item with a label, optional detail, and named actions.
+
+The first action is the default activation. Keys are opaque, nonblank,
+and unique within a list. Keep the key when an item moves or changes label.
+
 ### `SelectList`
 
 ```python
-SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None)
+SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None, key: str | None = None, initial_selection: str | None = None, on_selection_change: str | None = None, shortcuts: dict[str, str] | None = None)
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
 
-``items`` may be:
+Pass ``ListItem`` values with a stable list ``key`` to let the host own
+selection and keyboard movement. ``initial_selection`` seeds a new list.
+Clicking a row selects it. Enter on a row invokes its first action.
+``on_selection_change`` receives a ``UiValueChange`` with the selected
+item key as its value (empty when cleared). Activating a named item
+action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
+and ``action_id``. The optional ``shortcuts`` map binds unmodified
+keys to action IDs for the selected item, without adding buttons.
+
+Existing positional lists also accept:
 - ``list[dict]`` with ``name`` (or ``label``) and optional ``description``,
   ``leading``, ``trailing``
 - ``list[str]`` of row labels

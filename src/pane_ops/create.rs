@@ -682,13 +682,15 @@ fn record_reviewed_wasm_imports(
     }
     store.save();
     for capability in imports {
-        monitor.grant_capability_id(
+        if let Err(error) = monitor.grant_capability_id(
             decision,
             plugin_id,
             workspace_root,
             capability,
             crate::broker::Decision::Allow,
-        );
+        ) {
+            log::error!("raw_wasm_review: {capability} for {plugin_id}: {error}");
+        }
     }
     log::info!(
         "raw_wasm_review: approved {} imports for plugin_id={plugin_id}",
@@ -1784,27 +1786,24 @@ impl PlexiApp {
         }
 
         // Registration re-sync: covers context-root moves.
-        let mut stale: Vec<(
-            PaneId,
-            Vec<(crate::host::state_scope::StateScope, std::path::PathBuf)>,
-        )> = Vec::new();
-        for window in &self.windows {
-            for pane in window.panes.values() {
-                let Some(view_pane) = pane.as_view() else {
+        for window in &mut self.windows {
+            for pane in window.panes.values_mut() {
+                let Some(view_pane) = pane.as_view_mut() else {
                     continue;
                 };
                 let current = view_pane.runtime.state_paths();
-                if current.is_empty() {
+                let pane_id = view_pane.id;
+                if self.state_watch.watched_entries(pane_id) == current.as_slice() {
                     continue;
                 }
-                if self.state_watch.watched_entries(view_pane.id) != current.as_slice() {
-                    stale.push((view_pane.id, current));
+                log::info!("state_watch: re-registering pane {pane_id} — resolved state paths changed");
+                self.state_watch.watch(pane_id, &current);
+                // An edit between retarget and watcher registration has no
+                // notice, so read once with the new watch already armed.
+                for (scope, _) in current {
+                    view_pane.runtime.apply_external_state(scope);
                 }
             }
-        }
-        for (pane_id, entries) in stale {
-            log::info!("state_watch: re-registering pane {pane_id} — resolved state paths changed");
-            self.state_watch.watch(pane_id, &entries);
         }
     }
 
@@ -2802,6 +2801,7 @@ impl PlexiApp {
                     parent: parent_pane_id,
                     role: grant.role,
                     scope,
+                    workspace_secret_root: None,
                     secret_directory: None,
                     folder_secrets: false,
                     agent_command: true,
@@ -4710,7 +4710,9 @@ impl PendingMints {
     /// Write the planned rows: the guest started.
     fn commit(self) {
         for (monitor, mint) in self.0 {
-            monitor.commit_capability_mint(mint);
+            if let Err(error) = monitor.commit_capability_mint(mint) {
+                log::error!("plugin launch: {error}");
+            }
         }
     }
 }
@@ -4741,7 +4743,9 @@ fn wasm_manifest_permissions(
 }
 
 /// A Python plugin's launch set, with the rows it would mint planned, to
-/// commit once the guest starts (stint 1733).
+/// commit once the guest starts (stint 1733). A capability decided at each use
+/// (stint 1238) is left out: its declaration mints nothing and no stored row
+/// puts it in the set.
 fn plan_plugin_permissions_in_profile(
     profile_dir: &std::path::Path,
     plugin_id: &str,
@@ -4751,6 +4755,7 @@ fn plan_plugin_permissions_in_profile(
 ) -> (crate::app::permissions::PluginPermissions, PendingMints) {
     let declared = capability_strings
         .iter()
+        .filter(|capability| !crate::host::wasm_python::decided_at_use(capability))
         .filter_map(|capability| {
             crate::app::permissions::Capability::try_from(capability.as_str()).ok()
         })
@@ -4773,6 +4778,9 @@ fn plan_plugin_permissions_in_profile(
             crate::app::permissions::PluginPermissions::default()
         }
     };
+    permissions.capabilities.retain(|capability| {
+        !crate::host::wasm_python::decided_at_use(capability.as_str())
+    });
     apply_media_release_gate(plugin_id, &mut permissions);
     (permissions, mints)
 }
@@ -5225,7 +5233,7 @@ default = true
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir())
             .expect("permission monitor");
         assert!(
-            monitor.store().records().is_empty(),
+            monitor.grant_store().records().is_empty(),
             "no prior launch grants"
         );
         // Restore is admission-checked (stint 1398): allow the installed copy,
@@ -5370,7 +5378,7 @@ default = true
         assert!(
             crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir())
                 .expect("monitor")
-                .store()
+                .grant_store()
                 .records()
                 .is_empty(),
             "invalid manifest must mint nothing"

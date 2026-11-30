@@ -1013,10 +1013,8 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         let current = self
             .selected()
             .and_then(|key| self.rows.iter().position(|row| row.key == *key));
-        let next = match current {
-            Some(index) => clamped(index, step, self.rows.len()),
-            // Nothing selected: the first move lands on the first row.
-            None => 0,
+        let Some(next) = selection_after_step(current, step, self.rows.len()) else {
+            return;
         };
         self.selection = Selection::Key(self.rows[next].key.clone());
     }
@@ -1171,6 +1169,11 @@ fn clamped(index: usize, step: Step, len: usize) -> usize {
         Step::Up => index.saturating_sub(1),
         Step::Down => (index + 1).min(len - 1),
     }
+}
+
+/// A move from cleared selection lands on the first available row.
+pub fn selection_after_step(current: Option<usize>, step: Step, len: usize) -> Option<usize> {
+    (len > 0).then(|| current.map_or(0, |index| clamped(index, step, len)))
 }
 
 /// The row the initial selection (the first row) reaches after `moves`.

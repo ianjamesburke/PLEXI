@@ -243,12 +243,15 @@ impl std::fmt::Display for SealedAuthority {
     }
 }
 
-/// The directory-derived secret classes a pane may receive, and the one
-/// directory that bounds their resolution.
+/// The secret classes a pane may receive and their independently bound roots.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SecretEligibility {
     pub(crate) workspace_terminal_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) folder: bool,
+    /// The launch directory for folder secrets. Older saves used this for
+    /// workspace injection too.
     pub(crate) directory: Option<PathBuf>,
 }
 
@@ -256,21 +259,25 @@ impl SecretEligibility {
     pub(crate) fn none() -> Self {
         Self {
             workspace_terminal_env: false,
+            workspace_root: None,
             folder: false,
             directory: None,
         }
     }
 
-    /// The classes construction resolves. No directory, no secrets.
+    /// The classes construction may resolve.
     pub(crate) fn policy(&self) -> crate::host::shell::SecretPolicy {
-        if self.directory.is_none() {
-            return crate::host::shell::SecretPolicy::NONE;
-        }
         crate::host::shell::SecretPolicy {
             terminal: self.workspace_terminal_env,
-            folder: self.folder,
+            folder: self.folder && self.directory.is_some(),
         }
     }
+}
+
+fn terminal_secret_root(context_root: Option<&Path>) -> Option<PathBuf> {
+    context_root
+        .filter(|root| root.is_absolute())
+        .map(crate::platform::path::canonical_or_self)
 }
 
 /// The context and workspace root a pane's credentials are scoped to.
@@ -316,8 +323,9 @@ pub(crate) struct GrantRequest {
     /// A named worker's admitted role.
     pub(crate) role: Option<AdmittedRole>,
     pub(crate) scope: CredentialScope,
-    /// The directory secrets would be resolved from, when the source may
-    /// receive any.
+    /// The destination context's own root for workspace environment injection.
+    pub(crate) workspace_secret_root: Option<PathBuf>,
+    /// The launch directory for folder secrets.
     pub(crate) secret_directory: Option<PathBuf>,
     /// Folder secrets are wanted for that directory (a shell for the folder,
     /// not a command run in it).
@@ -365,6 +373,7 @@ impl PaneAuthority {
             parent,
             role,
             scope,
+            workspace_secret_root,
             secret_directory,
             folder_secrets,
             agent_command,
@@ -419,6 +428,7 @@ impl PaneAuthority {
         let secrets = if provenance.yields_secrets() && ownership == Ownership::Desktop {
             SecretEligibility {
                 workspace_terminal_env: true,
+                workspace_root: terminal_secret_root(workspace_secret_root.as_deref()),
                 folder: folder_secrets
                     && secret_directory.is_some()
                     && crate::release::feature_enabled(
@@ -483,17 +493,36 @@ impl PaneAuthority {
         }
     }
 
-    /// A saved grant under today's secret rule. A provenance that no longer
-    /// yields secrets loses them, so a routine saved when routines still got
-    /// secrets restores without them (stint 1666).
-    pub(crate) fn under_current_secret_rule(mut self) -> Self {
-        if !self.provenance.yields_secrets() && self.secrets != SecretEligibility::none() {
-            log::info!(
-                "pane_authority: pane {} provenance={:?} restored without its saved secret eligibility",
-                self.pane_id,
-                self.provenance
-            );
+    /// Apply current eligibility and bind workspace injection to the pane's
+    /// restored context. The pane may have moved since it was first admitted.
+    pub(crate) fn under_current_secret_rule(mut self, context_root: Option<&Path>) -> Self {
+        if !self.provenance.yields_secrets() || !self.is_desktop() {
+            if self.secrets != SecretEligibility::none() {
+                log::info!(
+                    "pane_authority: pane {} provenance={:?} restored without its saved secret eligibility",
+                    self.pane_id,
+                    self.provenance
+                );
+            }
             self.secrets = SecretEligibility::none();
+        } else if self.secrets.workspace_terminal_env {
+            let current = terminal_secret_root(context_root);
+            match self.secrets.workspace_root.as_ref() {
+                // A saved root that is no longer the context's root: neither
+                // directory's secrets are this pane's. A new terminal in the
+                // context resolves from the current root.
+                Some(saved) if current.as_ref() != Some(saved) => {
+                    log::info!(
+                        "pane_authority: pane {} context_id={} restored without workspace injection: saved root is not the context's current root",
+                        self.pane_id,
+                        self.scope.context_id
+                    );
+                    self.secrets.workspace_terminal_env = false;
+                    self.secrets.workspace_root = None;
+                }
+                // Saved before the root was recorded: bind to the context.
+                _ => self.secrets.workspace_root = current,
+            }
         }
         self
     }
@@ -705,6 +734,11 @@ pub(crate) struct LivePaneAuthority {
     durable_key: String,
     grant: PaneAuthority,
     scope: RwLock<LiveScope>,
+    /// The root workspace injection is bound to in the saved record. A
+    /// host-authorized root change or move re-stamps it, so a pane whose
+    /// context root was set after it opened still restores with injection.
+    /// A root that changes out of band never reaches here.
+    secret_root: RwLock<Option<PathBuf>>,
     state: AtomicU8,
 }
 
@@ -722,6 +756,7 @@ impl LivePaneAuthority {
         Arc::new(Self {
             incarnation,
             durable_key: uuid::Uuid::new_v4().to_string(),
+            secret_root: RwLock::new(grant.secrets.workspace_root.clone()),
             grant,
             scope: RwLock::new(scope),
             state: AtomicU8::new(Lifecycle::Constructing as u8),
@@ -765,6 +800,20 @@ impl LivePaneAuthority {
         self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Re-stamp the saved injection root after a host-authorized root change
+    /// or move. Panes without terminal injection are untouched.
+    fn restamp_secret_root(&self, workspace_root: &Path) {
+        if !self.grant.secrets.workspace_terminal_env {
+            return;
+        }
+        *self.secret_root.write().unwrap_or_else(|e| e.into_inner()) =
+            terminal_secret_root(Some(workspace_root));
+        log::info!(
+            "pane_authority: pane {} terminal injection root re-stamped",
+            self.grant.pane_id
+        );
+    }
+
     /// Publish a host-authorized context root and return the new scope revision.
     /// Every publish advances the revision because the workspace identity or
     /// symlink target can change while the root path stays the same.
@@ -772,6 +821,7 @@ impl LivePaneAuthority {
         let mut scope = self.scope.write().unwrap_or_else(|e| e.into_inner());
         scope.workspace_root = workspace_root;
         scope.revision += 1;
+        self.restamp_secret_root(&scope.workspace_root);
         log::info!(
             "pane_authority: pane {} scope -> {} (revision {})",
             self.grant.pane_id,
@@ -789,6 +839,7 @@ impl LivePaneAuthority {
         scope.context_id = context_id;
         scope.workspace_root = workspace_root;
         scope.revision += 1;
+        self.restamp_secret_root(&scope.workspace_root);
         log::info!(
             "pane_authority: pane {} moved to context {context_id} root {} (revision {})",
             self.grant.pane_id,
@@ -836,8 +887,14 @@ pub(crate) struct SavedPaneAuthority {
 
 impl SavedPaneAuthority {
     pub(crate) fn of(live: &LivePaneAuthority) -> Self {
+        let mut grant = live.grant().clone();
+        grant.secrets.workspace_root = live
+            .secret_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Self {
-            grant: live.grant().clone(),
+            grant,
             scope: live.scope(),
         }
     }

@@ -64,7 +64,7 @@ fn root_change_after_revoke_is_refused_with_no_effect() {
     assert!(subject.admit_root_change(&before.root, id, root).is_err());
     let monitor = approve_root(&format!("pane:{pane}"), id);
     let (permit, record_outcome) = subject.admit_root_change(&before.root, id, root).unwrap();
-    let grant = monitor.store().records()[0].grant_id.clone();
+    let grant = monitor.grant_store().records()[0].grant_id.clone();
     assert!(monitor.revoke_grant_id(&grant).unwrap());
     let proof = crate::broker::permit::ContextRootProof::Permitted(permit);
     let result = h.app.commit_context_root(root.into(), id, proof);

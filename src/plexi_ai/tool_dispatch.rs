@@ -35,6 +35,8 @@
 //! (plugin_id, pane_id) and provider (pane_id, tool name) so every invocation is
 //! attributable in the audit trail.
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -2296,13 +2298,16 @@ mod tests {
                 call_id: String::new(),
                 operation_id: String::new(),
             };
-            monitor.store().record(GrantRecord::from_binding(
-                &binding,
-                Decision::Allow,
-                duration,
-                GrantSource::Session,
-                "dispatch-permit-test",
-            ));
+            monitor.seed_grants_for_test(
+                [GrantRecord::from_binding(
+                    &binding,
+                    Decision::Allow,
+                    duration,
+                    GrantSource::Session,
+                    "dispatch-permit-test",
+                )],
+                TestGrantSeed::Live,
+            );
             let dispatcher = ToolDispatcher::from_registry(
                 DispatchScope::new(0, principal, workspace, context),
                 Arc::clone(&monitor),
@@ -2457,7 +2462,9 @@ mod tests {
             let profile = tempfile::tempdir().unwrap();
             let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
             let mut fixture = DispatchFixture::with_monitor(pane, GrantDuration::Session, monitor);
-            fixture.monitor.store().records_mut().clear();
+            fixture
+                .monitor
+                .seed_grants_for_test([], TestGrantSeed::ReplaceLive);
             let call_id = format!("checked-projection-{pane}");
             let pending = fixture.call(&call_id).pending_request_id.unwrap();
             fixture
@@ -2653,7 +2660,11 @@ mod tests {
     fn dispatch_permit_failed_call_spends_the_once_allow() {
         let fixture = DispatchFixture::new(901_718, crate::broker::GrantDuration::Once);
         // Permissions can grant Once from an existing tool-scoped denial.
-        fixture.monitor.store().records_mut()[0].tool_scoped = true;
+        let mut rows = fixture.monitor.grant_store().records().to_vec();
+        rows[0].tool_scoped = true;
+        fixture
+            .monitor
+            .seed_grants_for_test(rows, TestGrantSeed::ReplaceLive);
         let result = std::thread::scope(|scope| {
             let dispatcher = &fixture.dispatcher;
             let failed = scope.spawn(|| {
@@ -2714,9 +2725,8 @@ mod tests {
         let input = r#"{"value":7}"#;
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
         let fp = crate::broker::gate::fingerprint_args(input).unwrap();
-        monitor
-            .store()
-            .record(crate::broker::GrantRecord::from_binding(
+        monitor.seed_grants_for_test(
+            [crate::broker::GrantRecord::from_binding(
                 &crate::broker::ExactBinding {
                     agent_run: None,
                     actor: crate::broker::principal::Principal::agent("agent:assistant")
@@ -2741,7 +2751,9 @@ mod tests {
                 crate::broker::GrantDuration::Always,
                 crate::broker::GrantSource::User,
                 "g-wasm",
-            ));
+            )],
+            TestGrantSeed::Live,
+        );
         let dispatcher = ToolDispatcher::from_registry(
             DispatchScope::new(
                 2,

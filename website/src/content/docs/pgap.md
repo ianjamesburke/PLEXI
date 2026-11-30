@@ -234,11 +234,16 @@ List a directory through the native WASM plugin runtime host. Requires `fs.read`
 
 ### `save_plugin_state`
 
-Save plugin state. Host writes to workspace or global JSON file.
+Save the plugin's durable snapshot in its declared format.
 
 | Field | Type | Required |
 |-------|------|----------|
+| `binding` | `string` | yes |
+| `expected_revision` | `string?` | no |
 | `payload` | `any` | yes |
+| `predecessor_save_id` | `integer?` | no |
+| `save_id` | `integer` | yes |
+| `scope` | `string` | yes |
 
 ### `run_get`
 
@@ -1605,6 +1610,11 @@ Sent exactly once on startup. App must reply with DrawCommand::Ready.
 | `protocol` | `string` | yes |
 | `regular_threshold` | `number` | no |
 | `state` | `any` | no |
+| `state_bindings` | `object` | no |
+| `state_generations` | `object` | no |
+| `state_revisions` | `object` | no |
+| `state_scopes` | `string[]` | no |
+| `states` | `object` | no |
 | `theme` | `object` | no |
 | `width` | `number` | no |
 | `workspace_root` | `string` | yes |
@@ -1905,24 +1915,21 @@ Binary pipe backpressure — host dropped `dropped_frames` frames from the ring.
 | `dropped_frames` | `integer` | yes |
 | `pipe_id` | `string` | yes |
 
-### `inject_state`
-
-Drop a JSON payload into the plugin's `on_inject` hook. Sent at startup with persisted plugin state (workspace if ava...
-
-| Field | Type | Required |
-|-------|------|----------|
-| `payload` | `any` | yes |
-
 ### `state_changed`
 
-A state scope's backing file changed outside the plugin's own persist flow — an external edit, or a persist the plugi...
+A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately. A saved ...
 
 | Field | Type | Required |
 |-------|------|----------|
+| `binding` | `string?` | no |
+| `code` | `variant` | no |
 | `error` | `string?` | no |
 | `payload` | `any` | yes |
+| `revision` | `string?` | no |
+| `save_id` | `integer?` | no |
 | `scope` | `string` | yes |
 | `source` | `string` | yes |
+| `state_generation` | `integer?` | no |
 
 ### `render_seed`
 

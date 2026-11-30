@@ -862,6 +862,7 @@ mod worker_test {
 
 #[cfg(test)]
 mod list_tests {
+    use crate::broker::gate::TestGrantSeed;
     use crate::broker::caller::PeerWitness;
     use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
     use crate::testing::socket_policy_tests::{live_secret, read_client, send};
@@ -1799,9 +1800,8 @@ mod list_tests {
             .clone();
         // A standing approval, so only the missing stream withholds the value.
         let actor = live.principal();
-        monitor
-            .store()
-            .record(crate::broker::GrantRecord::event_stream_allow(
+        monitor.seed_grants_for_test(
+            [crate::broker::GrantRecord::event_stream_allow(
                 &crate::broker::principal::Principal::Pane(actor.clone()),
                 crate::broker::ActorScope::User,
                 "unbacked::release",
@@ -1809,7 +1809,9 @@ mod list_tests {
                 crate::broker::GrantDuration::Always,
                 crate::broker::GrantSource::Workspace,
                 None,
-            ));
+            )],
+            TestGrantSeed::Live,
+        );
         let question =
             crate::broker::PermissionRequest::exact(&crate::broker::ExactBinding::event_stream(
                 &crate::broker::principal::Principal::Pane(actor.clone()),
@@ -2116,7 +2118,7 @@ mod list_tests {
         assert_eq!(stored().as_str(), "second-pane-canary");
         assert!(monitor.host_records().open().is_empty());
         assert!(monitor
-            .store()
+            .grant_store()
             .records()
             .iter()
             .filter(|r| r.target_id == "secret.set")
@@ -2229,7 +2231,7 @@ mod list_tests {
             .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
             .is_err());
         assert!(monitor
-            .store()
+            .grant_store()
             .records()
             .iter()
             .all(|r| r.target_id != "secret.get"));
@@ -2552,7 +2554,7 @@ mod release_tests {
                 DuringRead::RevokeGrant => {
                     let ids: Vec<String> = self
                         .monitor
-                        .store()
+                        .grant_store()
                         .records()
                         .iter()
                         .filter(|record| record.actor.kind() == crate::broker::ActorType::Pane && record.actor.id() == self.pane.principal().actor_id())
@@ -2690,7 +2692,7 @@ mod release_tests {
             worker.join().unwrap();
         });
         assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(store.monitor.store().records().is_empty());
+        assert!(store.monitor.grant_store().records().is_empty());
     }
 
     #[test]
@@ -3400,7 +3402,7 @@ mod cli_tests {
     }
 
     fn assert_no_secret_grant(monitor: &PermissionMonitor) {
-        let store = monitor.store();
+        let store = monitor.grant_store();
         assert!(store
             .records()
             .iter()

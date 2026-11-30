@@ -16,11 +16,19 @@ from plexi_sdk import ui
 from plexi_sdk._adapter import _encode_uitree
 
 
+def test_select_list_refuses_duplicate_item_keys_at_construction():
+    from plexi_sdk.ui import ListItem, SelectList
+
+    with pytest.raises(ValueError, match="duplicate item key 'grant:1'"):
+        SelectList([ListItem("grant:1", "Allow"), ListItem("grant:1", "Deny")], key="grants")
+
+
 # Every literal "type" string `decode_node_data` in `src/host/wasm_python.rs`
 # matches (its match arms accept both PascalCase and lower-case/kebab
 # aliases). Keep in sync with that match by hand.
 ACCEPTED_NODE_TYPES = frozenset({
     "view_root",
+    "select_list",
     "Empty",
     "Text", "text", "label",
     "SurfaceHeader", "surface_header", "app-bar",
@@ -60,6 +68,7 @@ _TOKENS = {
 # documented reason they can't/shouldn't go through `to_node()`.
 _NOT_A_WIDGET = {
     "Action",  # described inside ViewRoot, with no standalone node
+    "ListItem",  # described inside SelectList, with no standalone node
     "Component",  # abstract base; never instantiated directly, to_node() is None by design
     "ensure_visible",  # scroll-math helper function
     "move_cursor",  # list-cursor helper function

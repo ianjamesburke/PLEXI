@@ -4,6 +4,29 @@
 
 use super::*;
 
+#[test]
+fn selected_list_action_binding_requires_a_unique_reachable_list() {
+    let tree = |body: &[u32], binding: &str| {
+        serde_json::json!({
+            "root": 0,
+            "nodes": [
+                {"id": 0, "key": "main", "data": {
+                    "type": "view_root", "title": "Grants", "body": body,
+                    "actions": [{"id": "open", "label": "Open", "selected_list": binding}]
+                }},
+                {"id": 1, "key": "grants", "data": {"type": "select_list", "items": []}}
+            ]
+        })
+    };
+    let decode = |body, binding| {
+        crate::host::wasm_python::decode_ui_tree(&tree(body, binding).to_string())
+    };
+    decode(&[1], "grants").expect("reachable list binding");
+    for (body, binding) in [(&[1][..], "missing"), (&[][..], "grants"), (&[1, 1][..], "grants")] {
+        assert!(decode(body, binding).is_err(), "refuse binding {binding} in {body:?}");
+    }
+}
+
 const TABLE_HEADERLESS: &str =
     include_str!("../../../sdk/python/tests/golden/rows/table_headerless.json");
 const TABLE_HEADERED: &str =
@@ -49,6 +72,8 @@ fn run_frame(ctx: &egui::Context, tree: &UiTree, events: Vec<egui::Event>) -> Fr
                         None,
                         None,
                         None,
+                        0,
+                        &ListSelections::default(),
                         0,
                         RenderResult {
                             node_paint: Some(Vec::new()),
@@ -102,7 +127,7 @@ fn press_at(tree: &UiTree, pos: impl Fn(&Frame) -> egui::Pos2) -> Vec<String> {
 fn node_click(tree: &UiTree, id: u32) -> Vec<String> {
     match crate::host::node_ref::activation(tree.root, &tree.nodes, id) {
         Ok(crate::host::node_ref::Activation::Action(action)) => vec![action],
-        Ok(crate::host::node_ref::Activation::Focus(_)) | Err(_) => Vec::new(),
+        _ => Vec::new(),
     }
 }
 

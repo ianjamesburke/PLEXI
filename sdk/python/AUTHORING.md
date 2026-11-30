@@ -193,9 +193,9 @@ granted at launch, as `CapabilityGranted` or `CapabilityDenied`.
 is not available, and the runtime refuses it.
 The host accepts `SetStatus` and discards it, so the text shows nowhere.
 
-`SetState` is process-local runtime state — view/update data, caches, game
-state. `PersistState` writes the same snapshot **and** saves durable plugin state;
-use it only when a key must survive a plugin restart. Both take an optional
+`SetState` keeps changes in the pane. `PersistState` makes its values available
+in the pane and merges them into the durable snapshot. Values supplied only to
+`SetState` stay out of that snapshot. Both take an optional
 `scope=` naming one of the plugin's declared state scopes (see `[state] scopes`
 in the Manifest section); omitted means the plugin's default scope, and an
 undeclared scope raises — never a silent fallback. `state.get`/`state.all`/`state.load`/`state.patch`
@@ -211,7 +211,9 @@ content)` round-trip arbitrary bytes (WAV, PNG, NULs) through the workspace jail
 under the `fs.read` / `fs.write` capabilities. The reply to a read is
 `events.FileReadResult` with `content: bytes` — decode yourself for text. Both
 directions are capped at `effects.MAX_FILE_IO_BYTES` per call; oversize payloads
-fail with a named error, never a truncated write.
+fail with a named error, never a truncated write. The person is asked at each
+use they have not allowed, also after they revoke it, so a reply can wait for
+their answer. Reads are answered in the order you sent them, and so are writes.
 
 ## Open and Save-As
 
@@ -224,7 +226,9 @@ existing files (`multiple=True` for several), `"folder"` picks a directory,
 pane, so pass them verbatim to `FileRead`/`FileWrite` (a folder grant covers
 the subtree) — or `FilePickCancelled` (dismissed or capability denied; no
 grant is created). Grants last for the pane's lifetime and are never
-persisted. `plugins/dev/file-picker-poc` is the working example.
+persisted. The person is asked before the picker opens, and a picked path is
+read or written only while `fs.read` / `fs.write` is allowed.
+`plugins/dev/file-picker-poc` is the working example.
 
 Production shows a native dialog, which no test can click. Headless drivers
 script the picker instead: launch the host with `PLEXI_PICKER_SCRIPT`
@@ -331,6 +335,9 @@ A send by name that you return right after the open waits for the answer. Each
 connection has its own handle; a reopen gets a new one. `PipeClosed` says that
 a connection ended. A later send on that connection is dropped, and the app
 gets `PipeSendDropped`. `PipeSend(pipe_id=...)` was removed; pass `pipe`.
+The person is asked when you open a connection, or at your first send on one
+another view opened, so the answer can take a while. Their answer covers that
+connection until they revoke it; a refused send arrives as `CapabilityDenied`.
 
 ## Focus and Visibility
 
@@ -608,17 +615,28 @@ the blessed codec in `plexi_sdk.state_format` (`ChecklistItem`,
 `parse_checklist`, `render_checklist`): tolerant reader, canonical writer.
 An unknown format fails install loudly.
 
-State files are shared with the outside world — the CLI, agents, and editors
-write them too. The contract is **disk wins**: every write (host and CLI) is
-atomic temp+rename, and the host read-backs before writing — a `PersistState`
-that loses to a concurrent external write is dropped, the on-disk state is
-reloaded, and your plugin is told via the `events.StateChanged` event
-(re-apply your change from there; never assume a persist landed). External
-edits also arrive as `StateChanged`: the scope's values are replaced
-wholesale before `update()` runs — deleted keys vanish, never a merge — and
-`event.error` is set when the file exists but cannot be decoded (previous
-values are kept and persists to that scope are blocked until the file is
-fixed).
+The host and CLI share a directory lock and check the base revision before
+atomically replacing a state file. Older Plexi builds and ordinary editors
+can write without taking that lock, including between the revision check
+and rename.
+
+The SDK sends each `PersistState` immediately. The host orders dependent saves
+against the revision committed by their predecessor and delivers one terminal
+`events.StateChanged` per save in submission order across scopes. Effects
+listed before a persist are sent before that save. To publish an event after
+the file is durable, emit it from the matching `StateChanged` handler. Use
+`source="saved"` to clear the matching draft after the temporary file sync
+and rename. On `conflict` or `write_error`, keep the draft, show
+`event.error`, and recompute a retry from `event.values`. The event also
+carries `event.attempted` so the plugin can recover the rejected edit.
+A dependent edit whose predecessor failed also receives a conflict.
+Pending values may appear in `state.get` before saving.
+
+External edits and context-root changes also arrive as `StateChanged`,
+with `source="external"` or `source="retarget"` and no save ID. Each event
+carries the full confirmed snapshot for the scope. A file read or decode
+error surfaces through `event.error`; the last valid values for that
+binding remain available until the file can be read again.
 
 ## Approved CLI Operations
 

@@ -24,6 +24,8 @@
 //! The authenticated pane credential supplies the same lifetime principal used on the command socket.
 
 use crate::app::ui_mailbox::UiMailbox;
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use crate::broker::permit::DeliveryRefused;
 use crate::host::event_subscriptions::{HostSubscribeReply, HostSubscribeRequest};
 use crate::host::plugin_timeline::SubscriptionRecord;
@@ -1047,9 +1049,8 @@ mod tests {
         );
         let token = register_pane_credential_for_test(pane_id, 1, workspace_root.clone());
         let actor = authenticate(&token).unwrap().principal().unwrap();
-        let mut store = crate::broker::GrantStore::default();
-        if let Some(target) = grant_target {
-            store.record(GrantRecord::event_stream_allow(
+        let grants = grant_target.map(|target| {
+            GrantRecord::event_stream_allow(
                 &actor,
                 ActorScope::User,
                 target,
@@ -1057,10 +1058,10 @@ mod tests {
                 GrantDuration::Always,
                 GrantSource::User,
                 None,
-            ));
-        }
+            )
+        });
         let svc = crate::host::event_subscriptions::HostSubscriptionService::new_for_test(
-            store,
+            grants,
             crate::host::plugin_timeline::global(),
         );
         std::thread::spawn(move || {
@@ -1337,14 +1338,16 @@ mod tests {
             };
             crate::broker::gate::PermissionMonitor::for_profile(&profile)
                 .unwrap()
-                .store()
-                .record(GrantRecord::from_binding(
-                    &binding,
-                    Decision::Allow,
-                    GrantDuration::Always,
-                    GrantSource::User,
-                    "grant-mcp-echo",
-                ));
+                .seed_grants_for_test(
+                    [GrantRecord::from_binding(
+                        &binding,
+                        Decision::Allow,
+                        GrantDuration::Always,
+                        GrantSource::User,
+                        "grant-mcp-echo",
+                    )],
+                    TestGrantSeed::Live,
+                );
         }
         let expected_caller_id = authenticate(&caller_token)
             .unwrap()
@@ -1432,30 +1435,33 @@ mod tests {
             test_provider_origin(context, provider),
         );
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(&profile).unwrap();
-        monitor.store().record(GrantRecord::from_binding(
-            &ExactBinding {
-                agent_run: None,
-                actor: principal.into(),
-                actor_scope: ActorScope::User,
-                trust_origin: "host".into(),
-                workspace_root: workspace,
-                target_type: TargetType::PluginConnector,
-                target_id: "reply-permit__inspect".into(),
-                resource_scope: ResourceScope::Workspace,
-                resource_id: None,
-                args_fingerprint: crate::broker::gate::fingerprint_args("{}").unwrap(),
-                session_id: Some(monitor.session_id().to_string()),
-                package_id: "reply-permit".into(),
-                instance_id: Some(provider),
-                context_id: Some(context),
-                call_id: String::new(),
-                operation_id: String::new(),
-            },
-            Decision::Allow,
-            GrantDuration::Session,
-            GrantSource::Session,
-            "reply-permit-mcp",
-        ));
+        monitor.seed_grants_for_test(
+            [GrantRecord::from_binding(
+                &ExactBinding {
+                    agent_run: None,
+                    actor: principal.into(),
+                    actor_scope: ActorScope::User,
+                    trust_origin: "host".into(),
+                    workspace_root: workspace,
+                    target_type: TargetType::PluginConnector,
+                    target_id: "reply-permit__inspect".into(),
+                    resource_scope: ResourceScope::Workspace,
+                    resource_id: None,
+                    args_fingerprint: crate::broker::gate::fingerprint_args("{}").unwrap(),
+                    session_id: Some(monitor.session_id().to_string()),
+                    package_id: "reply-permit".into(),
+                    instance_id: Some(provider),
+                    context_id: Some(context),
+                    call_id: String::new(),
+                    operation_id: String::new(),
+                },
+                Decision::Allow,
+                GrantDuration::Session,
+                GrantSource::Session,
+                "reply-permit-mcp",
+            )],
+            TestGrantSeed::Live,
+        );
 
         let reply = std::thread::scope(|scope| {
             let request = scope.spawn(|| tool_call(port, &token, "reply-permit__inspect", "{}"));
@@ -1558,7 +1564,7 @@ mod tests {
 
     #[test]
     fn dispatch_permit_rechecks_mcp_timeout_after_subscription_cleanup() {
-        use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource, GrantStore};
+        use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource};
         use crate::host::event_subscriptions::HostSubscriptionService;
         use crate::host::plugin_timeline;
         use plexi_protocol::EventStreamDecl;
@@ -1572,7 +1578,7 @@ mod tests {
         let caller = authenticate(&token).unwrap();
         let principal = caller.principal().unwrap();
         let timeline = plugin_timeline::global();
-        let mut store = GrantStore::default();
+        let mut grants = Vec::new();
         let mut grant_ids = Vec::new();
         let streams = ["one", "two"].map(|stream| {
             let grant = GrantRecord::event_stream_allow(
@@ -1585,7 +1591,7 @@ mod tests {
                 None,
             );
             grant_ids.push(grant.grant_id.clone());
-            store.record(grant);
+            grants.push(grant);
             EventStreamDecl {
                 name: stream.into(),
                 schema: json!({"type": "object"}),
@@ -1597,7 +1603,7 @@ mod tests {
             .unwrap()
             .declare_streams(context, app, Vec::from(streams))
             .unwrap();
-        let service = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+        let service = HostSubscriptionService::new_for_test(grants, Arc::clone(&timeline));
         let (subscribe, requests) = UiMailbox::channel(
             Arc::new(crate::app::ui_mailbox::RecordingWake::new()),
             "mcp-timeout-proof",

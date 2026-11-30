@@ -102,10 +102,8 @@ pub enum Capability {
     /// effect (stint 0444). The host owns path resolution — it tails its own
     /// `~/.plexi-<channel>/plexi.log` and returns the text — so the plugin never
     /// names or opens the file and the WASM sandbox mounts stay limited to the
-    /// SDK and plugin dir. Non-sensitive by necessity: the CPython-in-WASM runtime
-    /// has no interactive-consent seam yet (`capability_request` only reflects
-    /// the launch-granted set), so a withheld sensitive cap could never be
-    /// granted at runtime. Auto-granted when declared, exactly like `fs.read`.
+    /// SDK and plugin dir. A Python plugin is asked for it at each use the
+    /// person has not allowed (stint 1238).
     LogsRead,
     /// Connect to an MCP server the *user* configured in
     /// `<config_dir>/mcp_servers.toml` (stint 0382). Gates
@@ -762,9 +760,12 @@ impl PermissionStore {
     pub fn save(&self) {
         let label = self.file.label();
         let result = match self.custody.as_ref() {
-            Some(host) => {
-                crate::broker::seal::write_toml(host, &self.file.path, label, &self.file.data)
-            }
+            Some(host) => crate::broker::seal::write_permissions_toml(
+                host,
+                &self.file.path,
+                label,
+                &self.file.data,
+            ),
             None if self.file.path.as_os_str().is_empty() => Ok(()),
             None => Err(crate::broker::custody::NotHostProcess.to_string()),
         };
@@ -1084,19 +1085,13 @@ mod tests {
     }
 
     #[test]
-    fn logs_read_capability_recognized_and_auto_granted() {
+    fn logs_read_capability_recognized() {
         // The logs plugin declares `logs.read` to reach the host-mediated
-        // `read_host_log` effect (stint 0444). It must round-trip through the
-        // manifest validator and, being non-sensitive, auto-grant on first
-        // launch — the CPython-in-WASM path has no runtime-consent seam, so a
-        // withheld sensitive cap could never be granted there.
+        // `read_host_log` effect (stint 0444), so it must round-trip through
+        // the manifest validator.
         let parsed = Capability::try_from("logs.read").expect("logs.read must parse");
         assert_eq!(parsed, Capability::LogsRead);
         assert_eq!(parsed.as_str(), "logs.read");
-        assert!(
-            !parsed.is_sensitive(),
-            "logs.read must stay non-sensitive until the WASM Python path gains interactive consent"
-        );
 
         let perms = PluginPermissions::from_capability_strings(&["logs.read".to_string()]);
         assert!(
@@ -1558,11 +1553,13 @@ mod tests {
 
         // Write entry with raw key directly to the TOML file.
         let raw_key = format!("my-app::{}::fs.read", raw_path.display());
-        let toml_content = format!("[entries]\n\"{raw_key}\" = \"green\"\n");
-        crate::broker::seal::write_sealed(
+        let entries: toml::Table =
+            toml::from_str(&format!("[entries]\n\"{raw_key}\" = \"green\"\n")).unwrap();
+        crate::broker::seal::write_permissions_toml(
             &crate::broker::custody::HostProcess::for_test(),
             &config_tmp.path().join("permissions.toml"),
-            toml_content.as_bytes(),
+            "test",
+            &entries,
         )
         .expect("seal legacy permissions file");
 

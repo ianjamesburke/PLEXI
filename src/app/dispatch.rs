@@ -196,12 +196,32 @@ impl PlexiApp {
         // exiting search mode in the file browser rather than closing the
         // pane, or ArrowUp recalling a prior message in the assistant.
         let guest_input;
+        let list_focused = crate::app::input_owner::focused_pane_list_row(ctx, pane_id);
+        let tab_traversal = list_focused
+            && input.events().iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. }
+                        if modifiers.is_none() || modifiers.shift_only()
+                )
+            });
+        if list_focused
+            && ctx.memory(|memory| memory.focused()).is_some_and(|focused| {
+                view_pane.runtime.handle_list_keys(input, pane_id, focused, ctx)
+            })
+        {
+            // The list owns directional navigation. Tab uses egui's pending traversal.
+            if !tab_traversal {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+            return;
+        }
         let input_for_guest = if crate::app::input_owner::focused_pane_action(ctx, pane_id) {
             // The focused kit button handles activation in the egui pass.
             // Leave those events in the router but deliver no raw duplicate.
             guest_input = crate::app::input_router::PlexiInput::synthetic(
-                input.events().iter().filter(|event| !matches!(event,
-                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, .. }
+                input.events().iter().filter(|event| !matches!(
+                    event, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, .. }
                 )).cloned().collect(),
                 input.modifiers(),
             );
@@ -212,7 +232,9 @@ impl PlexiApp {
         let disposition = view_pane.runtime.handle_key(input_for_guest);
         if disposition == crate::app::view_trait::KeyDisposition::Consumed {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            if !list_focused {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            }
         }
     }
 

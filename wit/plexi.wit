@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.6.0;
+package plexi:platform@0.7.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -398,6 +398,10 @@ interface types {
         id: string,
         label: string,
         unavailable-reason: option<string>,
+        // A ViewRoot action may bind to the current selection in this list.
+        selected-list: option<string>,
+        // A ListItem action may be offered only while its row is selected.
+        selected-only: bool,
     }
 
     record view-root {
@@ -447,6 +451,24 @@ interface types {
     // selected and the complete action activating it delivers are its own
     // fields. A host never derives any of them from a parent or a position.
     record list-item-node { child: node-id, selected: bool, on-select: option<string> }
+
+    // A stable item shared by plain lists and future picker sources. The
+    // first action is the item's default activation. Selection is host state.
+    record list-item {
+        key: string,
+        label: string,
+        detail: option<string>,
+        actions: list<action>,
+    }
+
+    record select-list {
+        items: list<list-item>,
+        initial-selection: option<string>,
+        // UiValueChange.value is the selected item key, or empty when cleared.
+        on-selection-change: option<string>,
+        // Unmodified key and action ID. Shortcuts do not add pointer controls.
+        shortcuts: list<tuple<string, string>>,
+    }
 
     // A table header is `columns`, never a child. `rows` holds body rows only.
     record table-node { columns: list<string>, rows: list<node-id> }
@@ -559,6 +581,7 @@ interface types {
         table(table-node),
         table-row(table-row-node),
         view-root(view-root),
+        select-list(select-list),
     }
 
     record indexed-node {

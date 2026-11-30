@@ -1191,6 +1191,11 @@ pub fn resolve_workspace_root(start: &Path) -> Option<PathBuf> {
     resolve_workspace_root_with_channel(start, &registry_config_dir())
 }
 
+/// Apply workspace discovery's home exclusions to an already-bound root.
+pub(crate) fn is_workspace_root_candidate(root: &Path) -> bool {
+    root.is_absolute() && workspace_walk_stops().is_ok_and(|stops| !is_walk_stop(root, &stops))
+}
+
 /// Returns the directories that [`load`] would scan for the given `cwd`.
 /// Passed to `plugin_registry_watcher::start()` so the watcher follows the same
 /// workspace detection as the registry. The workspace channel root is included
