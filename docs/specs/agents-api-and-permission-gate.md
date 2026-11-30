@@ -283,8 +283,9 @@ Proposed `dispatch_call` execution sequence:
 Unknown tools can return `tool_not_found` without leaking hidden resource IDs;
 that is a refused dispatch, never an ungated execution. Authorization and
 resource-precondition failure do not consume an unrelated one-shot grant.
-A used one-shot approval can only recover the receipt for its original operation.
-It cannot authorize a second mutation.
+Dispatch spends a Once approval, so a retry after a lost reply requires fresh
+approval even with the same operation ID. Receipt replay without fresh approval
+is planned for a follow-up stint.
 
 `set_hooks` becomes observation/presentation only. Remove its permission semantics,
 Assistant tool-name session sets, and AgentHost's snapshot-only authorization.
@@ -407,8 +408,9 @@ addressing with durable IDs and revokes superseded pane-only credentials.
    Assert typed denial and no Chess mutation; an authenticated no-pane session
    can request permission for its explicit context without becoming the human.
 5. **AT-P1-05 — Recovery and failure shape:** HostHarness test
-   `chess_receipt_survives_lost_reply` injects failure around persistence and
-   publication, retries the same operation, and observes one mutation. Rust
+   `chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate` drops the
+   reply, verifies the retry requires approval before dispatch, then retrieves
+   the duplicate receipt after fresh approval with one move on the board. Rust
    adapter round-trip tests preserve structured errors through SDK/WIT, MCP and
    CLI serialization; audit I/O failure before execution prevents the move.
 6. **AT-P1-06 — Observable approval:** TOML scene

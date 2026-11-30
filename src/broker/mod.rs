@@ -661,6 +661,15 @@ impl GrantRecord {
                 return false;
             }
         }
+        // Tool-scoped Once grants still belong to the use that claimed
+        // them. Scoping broadens arguments, never the number of uses.
+        if self.duration == GrantDuration::Once
+            && self.consumed
+            && (req.operation_id.is_empty()
+                || self.bound_operation_id.as_deref() != Some(req.operation_id.as_str()))
+        {
+            return false;
+        }
         if self.tool_scoped {
             return true;
         }
@@ -674,10 +683,6 @@ impl GrantRecord {
                 (Some(grant_session), Some(req_session)) if grant_session == req_session => {}
                 _ => return false,
             }
-        }
-        if self.duration == GrantDuration::Once && self.consumed {
-            return self.bound_operation_id.as_deref() == Some(req.operation_id.as_str())
-                && !req.operation_id.is_empty();
         }
         true
     }

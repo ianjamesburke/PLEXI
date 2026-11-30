@@ -731,7 +731,7 @@ impl PlexiApp {
         response_file: Option<String>,
         wait_approved: bool,
     ) {
-        let reply = move |body: serde_json::Value| {
+        let reply = |body: serde_json::Value| {
             if let Some(rf) = &response_file {
                 crate::rpc::write_response(rf, body.to_string().as_bytes());
             }
@@ -815,38 +815,22 @@ impl PlexiApp {
             context_id,
         );
         scope.actor_scope = verified.actor_scope;
-        // A pane credential carries its pane's ceiling; a peer-verified
-        // caller's comes from the pane it resolved to (stint 1632).
-        let ceiling = match &verified.authority {
-            Some(authority) => authority
-                .grant()
-                .posture()
-                .map(|p| p.cloned())
-                .map_err(|sealed| sealed.to_string()),
-            None => verified
-                .pane_id
-                .map_or(Ok(None), |pid| self.pane_ceiling(pid)),
-        };
-        scope.posture = match ceiling {
-            Ok(posture) => posture,
-            Err(error) => {
-                log::info!(
-                    "plugin_call: caller pane {:?} refused: {error}",
-                    verified.pane_id
-                );
-                reply(
-                    serde_json::json!({"ok":false, "error_code":"permission_denied", "error": error}),
-                );
-                return;
-            }
-        };
+        let admitted_scope = verified.authority.zip(socket_caller.pane()).map(|(authority, pane)| {
+            crate::host::plugin_timeline::AdmittedScope { authority, revision: pane.scope_revision }
+        });
+        if let Some(admitted) = &admitted_scope {
+            scope.subject = crate::broker::permit::ToolSubject::Pane(admitted.clone());
+        }
         let owner = scope.principal.clone();
         let mut dispatcher = crate::plexi_ai::tool_dispatch::ToolDispatcher::namespaced_for(
             scope,
             std::sync::Arc::clone(&monitor),
         );
         if wait_approved {
-            let Some(peer) = socket_caller.peer().and_then(|peer| peer.hops.first().copied()) else {
+            let Some(peer) = socket_caller
+                .peer()
+                .and_then(|peer| peer.hops.first().copied())
+            else {
                 reply(
                     serde_json::json!({"ok":false, "error_code":"permission_denied",
                     "error":"approval waiting requires a verified live socket peer"}),
@@ -857,9 +841,7 @@ impl PlexiApp {
                 principal: owner,
                 monitor: std::sync::Arc::clone(&monitor),
                 peer,
-                authority: socket_caller
-                    .pane()
-                    .map(crate::broker::caller::PaneCaller::admitted_scope),
+                authority: admitted_scope,
                 timeout: crate::cli::plugin::APP_CALL_APPROVAL_TIMEOUT,
             }));
         }
@@ -889,29 +871,29 @@ impl PlexiApp {
         let spawned = std::thread::Builder::new()
             .name("app-call".to_string())
             .spawn(move || {
-                let result = dispatcher.dispatch_call(call_id.clone(), &namespaced, input_json);
-                let body = match (result.error, result.output_json) {
-                    (Some(error), _) => {
-                        log::info!(
-                            "plugin_call: call_id={call_id} rejected code={:?}: {error}",
-                            result.error_code
-                        );
-                        serde_json::json!({
-                            "ok": false,
-                            "error": error,
-                            "error_code": result.error_code,
-                            "pending_request_id": result.pending_request_id,
-                        })
-                    }
-                    (None, Some(output)) => {
-                        let output = serde_json::from_str::<serde_json::Value>(&output)
-                            .unwrap_or(serde_json::Value::String(output));
-                        log::info!("plugin_call: call_id={call_id} ok");
-                        serde_json::json!({"ok": true, "output": output})
-                    }
-                    (None, None) => serde_json::json!({"ok": true, "output": null}),
-                };
-                reply(body);
+                let result =
+                    dispatcher.dispatch_for_reply(call_id, &namespaced, input_json);
+                if let Some(response_file) = &response_file {
+                    let body = result.stage(|result| {
+                        match (&result.error, &result.output_json) {
+                            (Some(error), _) => serde_json::json!({
+                                "ok": false,
+                                "error": error,
+                                "error_code": result.error_code,
+                                "pending_request_id": result.pending_request_id,
+                            }),
+                            (None, Some(output)) => {
+                                let output = serde_json::from_str::<serde_json::Value>(output)
+                                    .unwrap_or_else(|_| serde_json::Value::String(output.clone()));
+                                serde_json::json!({"ok": true, "output": output})
+                            }
+                            (None, None) => serde_json::json!({"ok": true, "output": null}),
+                        }
+                        .to_string()
+                    });
+                    drop(result);
+                    crate::rpc::write_response(response_file, body.as_bytes());
+                }
             });
         if let Err(error) = spawned {
             log::error!("plugin_call: failed to spawn worker thread: {error}");

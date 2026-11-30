@@ -1449,14 +1449,6 @@ impl AgentHost {
             // → turn → move feedback loop plays the game against itself.
             let self_caused =
                 d.actor_id == self_id || d.caused_by.as_deref() == Some(self_id.as_str());
-            if self_caused {
-                log::info!(
-                    "agent[{}]: delivery {} of '{}' is self-caused — recorded, no turn",
-                    agent.def.id,
-                    d.delivery_id,
-                    d.event
-                );
-            }
             let line = format!(
                 "[{}] {} {}{}",
                 d.plugin_id,
@@ -1467,6 +1459,17 @@ impl AgentHost {
                     .map(|p| format!(" payload={p}"))
                     .unwrap_or_default(),
             );
+            if !d.ready_to_emit() {
+                continue;
+            }
+            if self_caused {
+                log::info!(
+                    "agent[{}]: delivery {} of '{}' is self-caused — recorded, no turn",
+                    agent.def.id,
+                    d.delivery_id,
+                    d.event
+                );
+            }
             agent.push_transcript("event", line.clone());
             match d.trigger_mode {
                 TriggerMode::Conversation if !self_caused => conversation_events.push(line),
@@ -1503,7 +1506,7 @@ impl AgentHost {
                 workspace_root: self.workspace_root.clone(),
                 context_id: self.context_id,
                 trust_origin: "host".to_string(),
-                posture: Some(agent.def.posture.clone()),
+                subject: crate::broker::permit::ToolSubject::Unbound(Some(agent.def.posture.clone())),
             },
             std::sync::Arc::clone(&self.monitor),
         );

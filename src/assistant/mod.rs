@@ -2615,6 +2615,9 @@ impl AssistantView {
                     .map(|p| format!(" payload={p}"))
                     .unwrap_or_default(),
             );
+            if !d.ready_to_emit() {
+                continue;
+            }
             log::info!(
                 "assistant: delivery {} of '{}' from '{}'{}",
                 d.delivery_id,

@@ -304,14 +304,15 @@ pub fn read_json_rpc_request_with_timeout<A>(
 pub fn handle_connection<A>(
     stream: TcpStream,
     authenticate: impl FnOnce(&str) -> Option<A>,
-    dispatch: impl FnOnce(serde_json::Value, A) -> serde_json::Value,
+    stage_reply: impl FnOnce(serde_json::Value, A) -> Vec<u8>,
 ) -> std::io::Result<()> {
     let (json, auth) = match read_json_rpc_request(&stream, authenticate)? {
         RequestOutcome::Json { body, auth } => (body, auth),
         RequestOutcome::Handled => return Ok(()),
     };
-    let response_body = dispatch(json, auth);
-    let body_bytes = serde_json::to_vec(&response_body).unwrap_or_else(|_| b"{}".to_vec());
+    // The route stages bytes before its final authority check. Write that
+    // checked response immediately, outside the broker lock.
+    let body_bytes = stage_reply(json, auth);
     let mut write_stream = &stream;
     let write_result = write_http_response(&mut write_stream, 200, &body_bytes);
     let _ = stream.shutdown(std::net::Shutdown::Write);

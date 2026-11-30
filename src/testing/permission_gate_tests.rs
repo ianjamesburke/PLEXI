@@ -140,13 +140,32 @@ fn socket_call_provider(
     target_pane: Option<u64>,
     input: serde_json::Value,
 ) -> serde_json::Value {
+    let reply = socket_call_reply(
+        h,
+        credential,
+        ancestry,
+        (plugin_id, "chess.play"),
+        target_pane,
+        input,
+    );
+    serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+}
+
+fn socket_call_reply(
+    h: &mut HostHarness,
+    credential: Option<&str>,
+    ancestry: &[u32],
+    (plugin_id, tool): (&str, &str),
+    target_pane: Option<u64>,
+    input: serde_json::Value,
+) -> PathBuf {
     let reply = h
         .workspace_root()
         .join(format!("socket-{}.json", uuid::Uuid::new_v4()));
     let request = HostRequest::CallPluginTool {
         wait_approved: false,
         plugin_id: plugin_id.to_string(),
-        tool: "chess.play".to_string(),
+        tool: tool.to_string(),
         input_json: input.to_string(),
         call_credential: credential.map(str::to_string),
         target_pane_id: target_pane,
@@ -161,7 +180,7 @@ fn socket_call_provider(
                 .map(|meta| meta.len() > 0)
                 .unwrap_or(false)
     });
-    serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+    reply
 }
 
 fn assistant_begin(h: &mut HostHarness, assistant: u64, input: &serde_json::Value) -> PathBuf {
@@ -942,6 +961,179 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
 }
 
 #[test]
+fn dispatch_permit_socket_audit_and_needs_you_use_the_withheld_projection() {
+    use super::socket_policy_tests::{read_client, send};
+    use crate::broker::caller::PeerWitness;
+    use serde_json::json;
+
+    let mut h = HostHarness::new();
+    let (caller, credential, pid) = terminal_caller(&mut h);
+    let peer = PeerWitness::for_live_pids(&[pid]);
+    let target = h.add_test_pane();
+    let context_id = h.app.windows[h.app.active_window].context_id;
+    let workspace = h.workspace_root();
+    let timeout = super::load_aware_timeout(Duration::from_secs(4));
+    let (sender, provider) = std::sync::mpsc::channel();
+    tool_dispatch::register(
+        target,
+        tool_dispatch::ViewInstanceKey::detached(),
+        "reply-audit-probe".into(),
+        vec![AiTool {
+            name: "probe.run".into(),
+            description: "test provider reply".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            timeout_ms: Some(timeout.as_millis() as u64),
+            read_only: false,
+        }],
+        PluginEventSender::Channel(sender),
+        crate::host::scope::ScopeOrigin {
+            context_id,
+            context_root: workspace.clone(),
+            window_id: 1,
+            pane_id: target,
+            plugin_id: Some("reply-audit-probe".into()),
+        },
+    );
+    let monitor = monitor();
+    for disconnect in [false, true] {
+        let operation = if disconnect {
+            "transport-gone"
+        } else {
+            "socket-audit-withheld"
+        };
+        let mut request = json!({
+            "type":"call_plugin_tool", "plugin_id":"reply-audit-probe", "tool":"probe.run",
+            "input_json":json!({"operation_id":operation}).to_string(),
+            "call_credential":credential, "target_pane_id":target,
+        });
+        let ask = send(&mut h, request.clone(), Some(peer.clone()));
+        let pending = ask["pending_request_id"]
+            .as_str()
+            .expect("approval request");
+        monitor
+            .approve_pending(pending, ApprovalChoice::Once)
+            .unwrap();
+        let grant = monitor
+            .host_records()
+            .entries()
+            .into_iter()
+            .find(|row| row.tool == "reply-audit-probe__probe.run" && row.kind == "allow")
+            .expect("approved grant")
+            .id;
+
+        let reply_file = crate::rpc::response_file("dispatch-permit-proof", "json");
+        request["response_file"] = json!(reply_file);
+        let line = request.to_string();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        crate::app::handle_socket_line_in(
+            h.profile_dir(),
+            &line,
+            &h.ipc_tx,
+            Some(&peer),
+            &mut server,
+        );
+        drop(server);
+        let mut event = None;
+        pump_until(&mut h, |_| {
+            event = provider.try_recv().ok();
+            event.is_some()
+        });
+        let plexi_protocol::PlexiEvent::ToolCall { call_id, .. } =
+            serde_json::from_str(&event.unwrap()).unwrap()
+        else {
+            panic!("expected a tool call");
+        };
+        let in_use = || {
+            crate::host::wasm_python::bundled_permission_bridge_for_test(
+                &monitor,
+                &json!({"type":"read_permission_decisions"}),
+            )["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == grant)
+                .map(|entry| entry["kind"].clone())
+        };
+        let held = in_use();
+        let client = if disconnect {
+            drop(client);
+            None
+        } else {
+            // Republishing even the same root invalidates the admitted scope.
+            h.app
+                .pane_authority(caller)
+                .unwrap()
+                .publish_scope(workspace.clone());
+            Some(client)
+        };
+        tool_dispatch::resolve_pending(
+            &call_id,
+            ToolCallResult::ok(
+                r#"{"revision_before":{"PRIVATE_SOCKET_REV":[]}, "revision_after":["PRIVATE_SOCKET_REV"]}"#,
+            ),
+        );
+        let reply = client.map(|client| read_client(client, &line));
+        pump_until(&mut h, |_| {
+            monitor
+                .host_records()
+                .run(pending)
+                .is_some_and(|row| row.receipt.is_some())
+                && in_use().is_none()
+        });
+        if let Some(reply) = reply {
+            let audit = send(
+                &mut h,
+                json!({"type":"list_permission_requests"}),
+                Some(peer.clone()),
+            );
+            let show = send(
+                &mut h,
+                json!({"type":"needs_you_api", "op":"show", "payload":{"id":pending}}),
+                Some(peer.clone()),
+            );
+            let reconcile = send(
+                &mut h,
+                json!({"type":"needs_you_api", "op":"reconcile", "payload":{"id":operation}}),
+                Some(peer.clone()),
+            );
+            assert_eq!(reply["error_code"], "result_withheld", "{reply}");
+            assert!(reply.get("output").is_none());
+            let fact = audit["audit"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == "outcome" && row["operation_id"] == operation)
+                .unwrap();
+            assert_eq!(fact["decision"], "result_withheld", "{fact}");
+            assert!(fact.get("revision_before").is_none() && fact.get("revision_after").is_none());
+            assert_eq!(show["continuation"]["state"], "outcome_unknown", "{show}");
+            assert_eq!(
+                show["continuation"], reconcile["continuations"][0],
+                "{reconcile}"
+            );
+            for seen in [audit, show, reconcile] {
+                assert!(!seen.to_string().contains("PRIVATE_SOCKET_REV"), "{seen}");
+            }
+        }
+        if disconnect {
+            assert_eq!(
+                held.as_ref().and_then(serde_json::Value::as_str),
+                Some("in use")
+            );
+            assert!(in_use().is_none());
+        }
+        assert!(!Path::new(&reply_file).exists());
+        if !disconnect {
+            // The continuation was read by the exact same pane incarnation at
+            // its new revision. The second call starts from that revision.
+            assert!(h.app.pane_authority(caller).is_some());
+        }
+    }
+    tool_dispatch::unregister(target);
+}
+
+#[test]
 fn all_dispatchers_require_monitor() {
     let mut h = HostHarness::new();
     let workspace = h.workspace_root();
@@ -1160,42 +1352,148 @@ fn plugin_call_rejects_forged_or_missing_identity() {
 }
 
 #[test]
-fn chess_receipt_survives_lost_reply() {
+fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
     let mut h = HostHarness::new();
     isolate_tool_context(&mut h);
-    let _chess = h.launch_bundled_view("chess", &[]);
+    let chess = h.launch_bundled_view("chess", &[]);
+    let view = h.app.windows[h.app.active_window]
+        .panes
+        .get(&chess)
+        .and_then(crate::host::pane::Pane::as_view)
+        .unwrap();
+    let crate::host::pane::ViewRuntime::Python(provider) = &view.runtime else {
+        panic!("expected the real Chess provider");
+    };
+    let deliveries = Arc::new(AtomicU64::new(0));
+    let delivery_count = Arc::clone(&deliveries);
+    provider.tool_event_sender().on_push_for_test(
+        r#""name":"chess.play""#,
+        Arc::new(move || {
+            delivery_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     let mon = monitor();
     let (_caller, credential, caller_pid) = terminal_caller(&mut h);
+    let state = |h: &mut HostHarness| -> serde_json::Value {
+        let reply = socket_call_reply(
+            h,
+            Some(&credential),
+            &[caller_pid],
+            ("chess", "chess.state"),
+            Some(chess),
+            serde_json::json!({}),
+        );
+        serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap()
+    };
+    let read_approval = state(&mut h);
+    assert_eq!(read_approval["error_code"], "permission_required");
+    mon.approve_pending(
+        read_approval["pending_request_id"].as_str().unwrap(),
+        ApprovalChoice::Session,
+    )
+    .unwrap();
+    let initial = state(&mut h);
+    assert_eq!(initial["output"]["revision"], 0, "{initial}");
+    assert_eq!(
+        initial["output"]["moves"],
+        serde_json::json!([]),
+        "{initial}"
+    );
+
     let start = event_len();
     let op = "lost-reply-op";
     let input = play(0, op, "e2e4", "game-1");
     let first = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
     assert_eq!(first["error_code"], "permission_required", "{first}");
+    let first_pending = first["pending_request_id"].as_str().unwrap();
+    mon.approve_pending(first_pending, ApprovalChoice::Once)
+        .unwrap();
+    // The host writes its response, but the caller loses it before reading it.
+    let lost_reply = socket_call_reply(
+        &mut h,
+        Some(&credential),
+        &[caller_pid],
+        ("chess", "chess.play"),
+        None,
+        input.clone(),
+    );
+    std::fs::remove_file(lost_reply).unwrap();
+    expect_commits(&mut h, start, op, 1);
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    let after_move = state(&mut h);
+    assert_eq!(after_move["output"]["revision"], 1, "{after_move}");
+    let moves = after_move["output"]["moves"].as_array().unwrap();
+    assert_eq!(moves.len(), 1, "{after_move}");
+    assert_eq!(moves[0]["uci"], "e2e4");
+    assert_eq!(moves[0]["operation_id"], op);
+
+    let refused = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    println!("lost-reply retry response: {refused}");
+    let retry_pending = refused["pending_request_id"].as_str().unwrap_or_default();
+    assert!(!retry_pending.is_empty(), "{refused}");
+    assert_ne!(retry_pending, first_pending);
+    let encoded = refused["error"].as_str().unwrap();
+    let error: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    let call_id = error["call_id"].as_str().unwrap();
+    assert!(call_id.starts_with("cli-"), "{refused}");
+    assert_eq!(
+        refused,
+        serde_json::json!({
+            "ok": false,
+            "error_code": "permission_required",
+            "pending_request_id": retry_pending,
+            "error": encoded,
+        })
+    );
+    assert_eq!(
+        error,
+        serde_json::json!({
+            "schema_version": 1,
+            "call_id": call_id,
+            "error": {
+                "code": "permission_required",
+                "state": "needs-grant",
+                "pending_request_id": retry_pending,
+                "retry": "resume_exact_request",
+            },
+        })
+    );
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1, "retry reached Chess");
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+
+    mon.approve_pending(retry_pending, ApprovalChoice::Once)
+        .unwrap();
+    let recovered = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["output"]["duplicate"], true, "{recovered}");
+    assert_eq!(recovered["output"]["revision_after"], 1, "{recovered}");
+    assert_eq!(recovered["output"]["operation_id"], op, "{recovered}");
+    assert_eq!(deliveries.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+
+    let audit_approval = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    assert_eq!(audit_approval["error_code"], "permission_required");
     mon.approve_pending(
-        first["pending_request_id"].as_str().unwrap(),
+        audit_approval["pending_request_id"].as_str().unwrap(),
         ApprovalChoice::Once,
     )
     .unwrap();
-    let committed = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
-    assert_eq!(committed["output"]["revision_after"], 1, "{committed}");
-    // The caller drops that reply. The retry is the same operation.
-    let recovered = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
-    assert_eq!(recovered["output"]["duplicate"], true, "{recovered}");
-    expect_commits(&mut h, start, op, 1);
-
     mon.fail_audit(true);
-    let blocked = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    let blocked = socket_call(&mut h, Some(&credential), &[caller_pid], input);
     mon.fail_audit(false);
     assert_eq!(
         blocked["error_code"], "permission_denied",
-        "audit failure before a consumed-once retry blocks execution: {blocked}"
+        "audit failure before an approved retry blocks execution: {blocked}"
     );
-    assert_eq!(
-        commits_for(start, op),
-        1,
-        "the blocked retry must not move again"
-    );
+    assert_eq!(deliveries.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+}
 
+#[test]
+fn structured_tool_errors_round_trip() {
     let encoded = crate::broker::gate::structured_error("stale_revision", "call-1", None);
     let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(parsed["error"]["code"], "stale_revision");
@@ -1214,7 +1512,6 @@ fn chess_receipt_survives_lost_reply() {
     assert_eq!(mcp_error_code(&mcp).as_deref(), Some("operation_conflict"));
     let tool = ToolCallResult::coded("outcome_unknown", "c2", None);
     assert_eq!(tool.error_code.as_deref(), Some("outcome_unknown"));
-    log::info!("permission_gate: lost reply recovered as one mutation");
 }
 
 #[test]
