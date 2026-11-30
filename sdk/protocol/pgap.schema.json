@@ -5719,6 +5719,46 @@
           "type": "object"
         },
         {
+          "description": "A widget callback or activation of a named view action.",
+          "properties": {
+            "action_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "args": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "handler_id": {
+              "type": "string"
+            },
+            "item_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "ui_action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "handler_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A palette selection of a command declared by the target Python plugin.",
           "properties": {
             "args": {

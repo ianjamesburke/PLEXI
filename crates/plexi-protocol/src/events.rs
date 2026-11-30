@@ -122,6 +122,18 @@ pub enum PlexiEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// A widget callback or activation of a named view action.
+    UiAction {
+        handler_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_key: Option<String>,
+        #[serde(default)]
+        args: BTreeMap<String, serde_json::Value>,
+    },
     /// A palette selection of a command declared by the target Python plugin.
     CommandInvoked {
         command_id: String,

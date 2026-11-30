@@ -88,6 +88,12 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
     use crate::host::wasm_view::UiNodeData;
     let data = match &node.data {
         UiNodeData::Empty => serde_json::json!({"type": "Empty"}),
+        UiNodeData::ViewRoot(root) => serde_json::json!({
+            "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body,
+            "actions": root.actions.iter().map(|action| serde_json::json!({
+                "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
+            })).collect::<Vec<_>>(),
+        }),
         UiNodeData::Text(t) => serde_json::json!({"type": "Text", "text": t.text}),
         UiNodeData::Button(b) => {
             serde_json::json!({"type": "Button", "label": b.label, "on_click": b.on_click})
@@ -982,6 +988,7 @@ fn describe_node(node: &crate::host::wasm_view::IndexedNode) -> String {
     let (kind, text) = match &node.data {
         UiNodeData::Empty => ("Empty", None),
         UiNodeData::Text(t) => ("Text", Some(t.text.as_str())),
+        UiNodeData::ViewRoot(root) => ("ViewRoot", root.title.as_deref()),
         UiNodeData::Button(b) => ("Button", Some(b.label.as_str())),
         UiNodeData::TextInput(t) => (
             "TextInput",
@@ -1048,7 +1055,7 @@ fn layout_findings(
         .filter(|node| {
             matches!(
                 node.data,
-                UiNodeData::Scroll(_) | UiNodeData::ListView(_) | UiNodeData::Table(_)
+                UiNodeData::Scroll(_) | UiNodeData::ListView(_) | UiNodeData::Table(_) | UiNodeData::ViewRoot(_)
             )
         })
         .map(|node| node.id)

@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.5.0;
+package plexi:platform@0.6.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -50,6 +50,12 @@ interface types {
 
     record ui-action-event {
         handler-id: string,
+        node-key: option<string>,
+        action-id: option<string>,
+        item-key: option<string>,
+        // Named arguments. Each value is one RFC 8259 JSON value as text.
+        // Names are unique and entry order has no meaning. Currently empty.
+        args: list<tuple<string, string>>,
     }
 
     record ui-value-change-event {
@@ -386,7 +392,23 @@ interface types {
     enum button-style { primary, secondary, danger, ghost }
     enum badge-color { accent, success, warning, danger, neutral }
 
+    enum text-tone { body, muted, accent, success, warning, danger }
+
+    record action {
+        id: string,
+        label: string,
+        unavailable-reason: option<string>,
+    }
+
+    record view-root {
+        title: option<string>,
+        subtitle: option<string>,
+        body: list<node-id>,
+        actions: list<action>,
+    }
+
     record text-node {
+        tone: option<text-tone>,
         text: string,
         size: option<f32>,
         bold: bool,
@@ -536,6 +558,7 @@ interface types {
         list-item(list-item-node),
         table(table-node),
         table-row(table-row-node),
+        view-root(view-root),
     }
 
     record indexed-node {

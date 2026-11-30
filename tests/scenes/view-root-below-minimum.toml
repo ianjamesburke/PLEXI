@@ -1,0 +1,17 @@
+size = [320.0, 115.0]
+experiments = ["wasm_apps"]
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "recovery", args = ["view-root"] }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+assert_label = { target = "recovery", label = "Pane too small" }
+
+[[steps]]
+assert = { target = "recovery", layout_valid = true, layout_surfaces = ["view_root"] }
+
+[[steps]]
+shot = "view-root-below-minimum.png"

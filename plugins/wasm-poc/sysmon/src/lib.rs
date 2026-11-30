@@ -75,6 +75,7 @@ impl Sysmon {
         let header = self.node(
             "header",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: "System Monitor".to_string(),
                 size: Some(20.0),
                 bold: true,
@@ -91,6 +92,7 @@ impl Sysmon {
                 let loading = self.node(
                     "loading",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: "Collecting stats…".to_string(),
                         size: Some(13.0),
                         bold: false,
@@ -146,6 +148,7 @@ impl Sysmon {
                 let cpu_label = self.node(
                     "cpu-label",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: format!("CPU  {:.1}%", stats.cpu_usage_pct),
                         size: Some(13.0),
                         bold: false,
@@ -188,6 +191,7 @@ impl Sysmon {
                 let mem_label = self.node(
                     "mem-label",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: format!(
                             "Mem  {:.1} / {:.1} GB",
                             stats.memory_used_bytes as f32 / 1_073_741_824.0,
@@ -218,6 +222,7 @@ impl Sysmon {
                 let net = self.node(
                     "net",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: format!(
                             "Net  ↑ {}/s  ↓ {}/s",
                             fmt_bytes(stats.net_tx_bps),
@@ -242,6 +247,7 @@ impl Sysmon {
                 let uptime = self.node(
                     "uptime",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: format!("Up   {}", fmt_uptime(stats.uptime_secs)),
                         size: Some(12.0),
                         bold: false,
@@ -265,6 +271,7 @@ impl Sysmon {
                 let hint = self.node(
                     "hint",
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: format!(
                             "Polling every {}s  ·  q to close",
                             self.poll_interval_ms / 1000

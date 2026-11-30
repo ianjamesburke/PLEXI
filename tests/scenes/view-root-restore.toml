@@ -1,0 +1,17 @@
+sizes = [[320.0, 240.0], [800.0, 600.0]]
+experiments = ["wasm_apps"]
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "recovery", args = ["view-root"] }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+assert_label = { target = "recovery", label = "Restore" }
+
+[[steps]]
+assert = { target = "recovery", tree_contains = "Restored: 0", layout_valid = true, layout_surfaces = ["view_root"] }
+
+[[steps]]
+shot = "view-root-restore.png"

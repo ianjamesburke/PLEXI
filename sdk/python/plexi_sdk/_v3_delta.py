@@ -17,6 +17,7 @@ from __future__ import annotations
 # Wire type aliases map to their child field and whether it contains a list.
 # Keep this aligned with decode_node_data and validate_python_ui_tree in the host.
 CONTAINER_FIELDS = {
+    "view_root": ("body", True),
     **dict.fromkeys(("column", "row"), ("children", True)),
     **dict.fromkeys(("table", "datatable", "data_table"), ("rows", True)),
     **dict.fromkeys(("listview", "list_view", "list-view"), ("items", True)),

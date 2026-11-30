@@ -13,14 +13,14 @@ place in the tree, so a ref read before the swap must be refused after it.
 from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction
-from plexi_sdk.ui import Button, Column, Text
+from plexi_sdk.ui import Action, Button, Column, Text, ViewRoot
 
 INCREMENT = "increment"
 APPROVE = "approve"
 DELETE = "delete"
 
 
-def init(_size, _args):
+def init(_size, args):
     return [
         SetTitle("Node Click Probe"),
         SetState({
@@ -28,11 +28,25 @@ def init(_size, _args):
             "approved": 0,
             "deleted": 0,
             "swapped": False,
+            "recovery": args[:1] == ["view-root"],
+            "bad_view": args[:2] == ["view-root", "malformed"],
+            "restored": 0,
         }),
     ]
 
 
 def update(event):
+    if state.get("recovery", False):
+        if isinstance(event, UiAction) and (
+            event.node_key == "recovery" and event.action_id == "restore"
+            and event.item_key is None and event.args == {}
+        ):
+            return [SetState({"restored": state.get("restored", 0) + 1})]
+        if isinstance(event, KeyEvent) and event.pressed:
+            if event.key in ("enter", "space"):
+                return [SetState({"restored": state.get("restored", 0) + 100})]
+            return [SetState({"bad_view": event.key == "m"})]
+        return []
     if isinstance(event, UiAction):
         field = {INCREMENT: "count", APPROVE: "approved", DELETE: "deleted"}.get(event.handler_id)
         if field is not None:
@@ -43,6 +57,17 @@ def update(event):
 
 
 def view():
+    if state.get("recovery", False):
+        summary = f"Restored: {state.get('restored', 0)}"
+        return ViewRoot(
+            [Text(summary, tone="body"), *[
+                Text(f"Deleted project notes {index:02}", tone="body") for index in range(1, 25)
+            ]],
+            key="recovery",
+            title="Recently deleted",
+            subtitle="Review before restoring",
+            actions=[Action("restore", " " if state.get("bad_view") else "Restore")],
+        )
     count = state.get("count", 0)
     decision = (
         Button("Delete B", DELETE)

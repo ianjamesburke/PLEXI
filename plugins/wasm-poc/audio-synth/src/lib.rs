@@ -200,6 +200,7 @@ impl Synth {
         let title = self.nid(
             "title",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: "Synth".to_string(),
                 size: Some(18.0),
                 bold: true,
@@ -226,6 +227,7 @@ impl Synth {
         let freq_label = self.nid(
             "freq",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: format!("{:.2} Hz", self.freq()),
                 size: Some(13.0),
                 bold: false,
@@ -252,6 +254,7 @@ impl Synth {
         let wave_label = self.nid(
             "wave",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: format!("Wave: {}", self.wave.label()),
                 size: Some(12.0),
                 bold: false,
@@ -267,6 +270,7 @@ impl Synth {
         let pipe_status = self.nid(
             "pipe",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: format!(
                     "Waveform pipe: {}   Meta pipe: {}",
                     if self
@@ -305,6 +309,7 @@ impl Synth {
         let hint = self.nid(
             "hint",
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: "space: play/stop   ←/→: note   w: wave   q: quit".to_string(),
                 size: Some(11.0),
                 bold: false,

@@ -26,6 +26,10 @@ ENTRY_SIGNATURES = {
 _SDK_ROOT = Path(plexi_sdk.__file__).resolve().parent.parent
 
 
+class NonFiniteNumberError(ValueError):
+    """A field cannot be represented as a finite JSON number."""
+
+
 def call_entry(module: ModuleType, name: str, *args: Any) -> Any:
     """Call a plugin entry function; a wrong arity names the expected signature.
 

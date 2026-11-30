@@ -13,7 +13,7 @@ use crate::ui::style;
 use crate::ui::theme::Colors;
 
 use super::wasm_view::bindings::plexi::platform::types::{
-    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode,
+    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode, UiActionEvent,
 };
 use super::wasm_view::{
     Alignment, BadgeColor, ButtonStyle, Color, IndexedNode, Justify, UiNodeData, UiTree,
@@ -22,6 +22,7 @@ use super::wasm_view::{
 use crate::ui::view_chrome::{self, ViewChrome};
 
 mod text_role;
+mod view_root;
 pub(crate) use text_role::TextRole;
 
 const MAX_DEPTH: u32 = 256;
@@ -49,6 +50,10 @@ pub struct CanvasClick {
 pub struct RenderResult {
     /// Action strings from clicked buttons, selected list rows, or submitted inputs.
     pub actions: Vec<String>,
+    /// Named root actions collected by the same button response for pointer and keyboard.
+    pub root_actions: Vec<UiActionEvent>,
+    /// Minimum logical content size for the current ViewRoot (placement handoff).
+    pub minimum_size: Option<egui::Vec2>,
     /// `(on_change action, new value)` pairs from edited text inputs.
     pub value_changes: Vec<(String, String)>,
     /// Canvas clicks, already inverted into the plugin's declared canvas space.
@@ -302,7 +307,9 @@ fn render_ui_tree_into(
     // and full-bleed Canvas plugins share the host theme backdrop.
     ui.painter()
         .rect_filled(ui.max_rect(), 0.0, colors.terminal_bg);
-    if tree_wants_content_padding(&tree.nodes) {
+    if matches!(find_node(&tree.nodes, tree.root).map(|node| &node.data), Some(UiNodeData::ViewRoot(_))) {
+        render_root(ui, &mut out);
+    } else if tree_wants_content_padding(&tree.nodes) {
         // Stint 0674: chrome bands are exempt from the inset. A leading SurfaceHeader
         // and a trailing FooterKeys are the plugin's *edges*, not its content —
         // insetting them floats the title bar off the pane's top-left corner
@@ -1385,7 +1392,7 @@ fn text_rich(
     text: &str,
     colors: &Colors,
 ) -> RichText {
-    let default_color = TextRole::from_key(&node.key)
+    let default_color = t.tone.map(TextRole::from).or_else(|| TextRole::from_key(&node.key))
         .map(|role| role.preferred(colors))
         .or(ui.visuals().override_text_color)
         .unwrap_or(colors.text_primary);
@@ -1932,6 +1939,7 @@ fn render_node_inner(
 
     match &node.data {
         UiNodeData::Empty => {}
+        UiNodeData::ViewRoot(root) => view_root::render(ui, env, &node.key, root, out),
 
         UiNodeData::Text(t) => {
             let rich = text_rich(ui, node, t, &t.text, colors);
@@ -2798,6 +2806,7 @@ mod tests {
             nodes: vec![node(
                 0,
                 UiNodeData::Text(TextNode {
+                    tone: None,
                     text: "Calculator".into(),
                     size: None,
                     bold: false,
@@ -2869,6 +2878,7 @@ mod tests {
                 node(
                     1,
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: "I'm thinking of a number between 1 and 100.".to_string(),
                         size: None,
                         bold: false,
@@ -2943,6 +2953,7 @@ mod tests {
                 node(
                     2,
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: "The quick brown fox jumps over the lazy dog 0123456789".to_string(),
                         size: None,
                         bold: false,
@@ -3331,6 +3342,7 @@ mod tests {
                 node(
                     1,
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: "hello".to_string(),
                         size: None,
                         bold: false,
@@ -3412,6 +3424,7 @@ mod tests {
             node(
                 1,
                 UiNodeData::Text(TextNode {
+                    tone: None,
                     text: "hi".to_string(),
                     size: None,
                     bold: false,
@@ -3505,6 +3518,7 @@ mod tests {
                 node(
                     2,
                     UiNodeData::Text(TextNode {
+                        tone: None,
                         text: "buy milk".to_string(),
                         size: None,
                         bold: false,
@@ -3717,6 +3731,7 @@ mod tests {
         node(
             id,
             UiNodeData::Text(TextNode {
+                tone: None,
                 text: text.to_string(),
                 size: None,
                 bold: false,
@@ -4016,6 +4031,7 @@ mod tests {
                     node(
                         2,
                         UiNodeData::Text(TextNode {
+                            tone: None,
                             text: "TALL".to_string(),
                             size: Some(48.0),
                             bold: false,
@@ -4058,6 +4074,7 @@ mod tests {
                     node(
                         2,
                         UiNodeData::Text(TextNode {
+                            tone: None,
                             text: "TALL".to_string(),
                             size: Some(48.0),
                             bold: false,
@@ -5135,6 +5152,7 @@ mod tests {
     fn text_size_is_finite_and_bounded() {
         let sized = |size: Option<f32>| {
             text_size(&TextNode {
+                tone: None,
                 text: String::new(),
                 size,
                 bold: false,
@@ -5156,6 +5174,7 @@ mod tests {
             nodes: vec![node(
                 0,
                 UiNodeData::Text(TextNode {
+                    tone: None,
                     text: "hostile".to_string(),
                     size: Some(f32::NAN),
                     bold: false,
@@ -5224,6 +5243,7 @@ mod tests {
             node(
                 id,
                 UiNodeData::Text(TextNode {
+                    tone: None,
                     text: text.to_string(),
                     size: Some(60.0),
                     bold: false,
@@ -5543,6 +5563,7 @@ mod tests {
             node(
                 3,
                 UiNodeData::Text(TextNode {
+                    tone: None,
                     text: "04:32".to_string(),
                     size: Some(28.0),
                     bold: true,
