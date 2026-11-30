@@ -3000,21 +3000,45 @@ mod tests {
         assert_eq!(observed.get(&agent), Some(&(None, false)));
     }
 
-    /// Records today's behaviour (stint 1834 review follow-up): restore binds
-    /// injection to the context root's current physical target, so a saved
-    /// root symlink that was retargeted before restore injects the new
-    /// target's secrets while the saved scope keeps the old path.
+    /// Restore `profile` and report, per pane, which of the two names its
+    /// backend environment holds.
+    fn restored_names(
+        profile: &Path,
+        names: [&'static str; 2],
+    ) -> (HostHarness, HashMap<PaneId, (bool, bool)>) {
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
+        let record = observed.clone();
+        let _entry = crate::pane_ops::construct::probes::on_backend_entry(move |settings| {
+            let id = settings.env["PLEXI_PANE_ID"].parse::<PaneId>().unwrap();
+            record.borrow_mut().insert(
+                id,
+                (
+                    settings.env.contains_key(names[0]),
+                    settings.env.contains_key(names[1]),
+                ),
+            );
+            Ok(())
+        });
+        let restored = HostHarness::from_profile_dir(profile);
+        let observed = observed.borrow().clone();
+        (restored, observed)
+    }
+
+    /// Stint 1834: a restored pane keeps injection only while its context
+    /// root is the physical directory it was admitted under.
     #[test]
-    fn launch_plan_terminal_secrets_record_retargeted_root_symlink_on_restore() {
+    fn launch_plan_terminal_secrets_withheld_when_symlinked_root_is_retargeted() {
         let profile = tempfile::tempdir().unwrap();
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let links = tempfile::tempdir().unwrap();
         let link = links.path().join("root");
         std::os::unix::fs::symlink(old.path(), &link).unwrap();
-        let old_secret = "PLEXI_TEST_OLD_ROOT_SECRET_1834";
-        let new_secret = "PLEXI_TEST_NEW_ROOT_SECRET_1834";
-        let pane = {
+        let (old_secret, new_secret) = (
+            "PLEXI_TEST_OLD_ROOT_SECRET_1834",
+            "PLEXI_TEST_NEW_ROOT_SECRET_1834",
+        );
+        let (pane, saved_scope) = {
             let mut h = HostHarness::from_profile_dir(profile.path());
             terminal_secret_workspace(old.path(), old_secret);
             terminal_secret_workspace(new.path(), new_secret);
@@ -3025,27 +3049,96 @@ mod tests {
             assert!(launched.env.contains_key(old_secret));
             assert!(!launched.env.contains_key(new_secret));
             assert!(h.app.save_workspace_now());
-            launched.pane
+            let scope = h
+                .app
+                .terminal_incarnation(launched.pane)
+                .unwrap()
+                .authority()
+                .unwrap()
+                .grant()
+                .scope
+                .clone();
+            (launched.pane, scope)
         };
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(new.path(), &link).unwrap();
 
-        let observed = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
-        let record = observed.clone();
-        let _entry = crate::pane_ops::construct::probes::on_backend_entry(move |settings| {
-            let id = settings.env["PLEXI_PANE_ID"].parse::<PaneId>().unwrap();
-            record.borrow_mut().insert(
-                id,
-                (
-                    settings.env.contains_key(old_secret),
-                    settings.env.contains_key(new_secret),
-                ),
-            );
-            Ok(())
-        });
-        let _restored = HostHarness::from_profile_dir(profile.path());
-        // Today: injection follows the new target.
-        assert_eq!(observed.borrow().get(&pane), Some(&(false, true)));
+        let (mut restored, seen) = restored_names(profile.path(), [old_secret, new_secret]);
+        assert_eq!(seen.get(&pane), Some(&(false, false)));
+        let grant = restored
+            .app
+            .terminal_incarnation(pane)
+            .unwrap()
+            .authority()
+            .unwrap()
+            .grant()
+            .clone();
+        assert_eq!(grant.scope, saved_scope, "the saved scope is not rewritten");
+        assert!(!grant.secrets.workspace_terminal_env);
+
+        // A new terminal in the context resolves from the current root.
+        let launch = spec(&restored, "split_h", None, None);
+        let fresh = launch_observed(&mut restored, &launch);
+        assert!(fresh.env.contains_key(new_secret));
+        assert!(!fresh.env.contains_key(old_secret));
+    }
+
+    #[test]
+    fn launch_plan_terminal_secrets_kept_when_symlinked_root_is_stable() {
+        let profile = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("root");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let (secret, other) = (
+            "PLEXI_TEST_STABLE_ROOT_SECRET_1834",
+            "PLEXI_TEST_UNUSED_SECRET_1834",
+        );
+        let pane = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(target.path(), secret);
+            h.add_test_pane();
+            h.app.set_context_root(link.clone(), None);
+            let launch = spec(&h, "split_h", None, None);
+            let launched = launch_observed(&mut h, &launch);
+            assert!(launched.env.contains_key(secret));
+            assert!(h.app.save_workspace_now());
+            launched.pane
+        };
+        let (_restored, seen) = restored_names(profile.path(), [secret, other]);
+        assert_eq!(seen.get(&pane), Some(&(true, false)));
+    }
+
+    #[test]
+    fn launch_plan_terminal_secrets_withheld_when_context_folder_moved() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let before = parent.path().join("before");
+        let after = parent.path().join("after");
+        std::fs::create_dir(&before).unwrap();
+        let (secret, other) = (
+            "PLEXI_TEST_MOVED_ROOT_SECRET_1834",
+            "PLEXI_TEST_UNUSED_SECRET_1834",
+        );
+        let pane = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(&before, secret);
+            h.add_test_pane();
+            h.app.set_context_root(before.clone(), None);
+            let launch = spec(&h, "split_h", None, None);
+            let launched = launch_observed(&mut h, &launch);
+            assert!(launched.env.contains_key(secret));
+            assert!(h.app.save_workspace_now());
+            launched.pane
+        };
+        std::fs::rename(&before, &after).unwrap();
+
+        let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
+        assert_eq!(seen.get(&pane), Some(&(false, false)));
+        restored.app.set_context_root(after.clone(), None);
+        let launch = spec(&restored, "split_h", None, None);
+        let fresh = launch_observed(&mut restored, &launch);
+        assert!(fresh.env.contains_key(secret));
     }
 
     /// Cover `pane` with a builtin overlay, as a user opening an app over
@@ -4931,9 +5024,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (agent, plain) = {
             let mut h = HostHarness::from_profile_dir(profile.path());
+            h.app.set_context_root(root.path().to_path_buf(), None);
             let plain = h.add_focused_terminal();
             let agent = h.add_focused_terminal();
-            h.app.set_context_root(root.path().to_path_buf(), None);
             let win = window_of(&h, agent);
             let terminal = h.app.windows[win]
                 .panes
@@ -4979,8 +5072,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let agent = {
             let mut h = HostHarness::from_profile_dir(profile.path());
-            let agent = h.add_focused_terminal();
             h.app.set_context_root(root.path().to_path_buf(), None);
+            let agent = h.add_focused_terminal();
             let win = window_of(&h, agent);
             let terminal = h.app.windows[win]
                 .panes

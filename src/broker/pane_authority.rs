@@ -506,7 +506,23 @@ impl PaneAuthority {
             }
             self.secrets = SecretEligibility::none();
         } else if self.secrets.workspace_terminal_env {
-            self.secrets.workspace_root = terminal_secret_root(context_root);
+            let current = terminal_secret_root(context_root);
+            match self.secrets.workspace_root.as_ref() {
+                // A saved root that is no longer the context's root: neither
+                // directory's secrets are this pane's. A new terminal in the
+                // context resolves from the current root.
+                Some(saved) if current.as_ref() != Some(saved) => {
+                    log::info!(
+                        "pane_authority: pane {} context_id={} restored without workspace injection: saved root is not the context's current root",
+                        self.pane_id,
+                        self.scope.context_id
+                    );
+                    self.secrets.workspace_terminal_env = false;
+                    self.secrets.workspace_root = None;
+                }
+                // Saved before the root was recorded: bind to the context.
+                _ => self.secrets.workspace_root = current,
+            }
         }
         self
     }
