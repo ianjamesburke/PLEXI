@@ -1262,3 +1262,267 @@ fn a_first_pick_and_read_asks_twice_then_not_at_all() {
         .count();
     assert_eq!(asked, 2, "two prompts in all");
 }
+
+/// Admit `message` under a standing grant, then revoke that grant before the
+/// effect body runs.
+fn admit_then_revoke(
+    h: &mut HostHarness,
+    pane: PaneId,
+    capability: &str,
+    resource: Option<&str>,
+    message: &serde_json::Value,
+) -> consent::Admitted {
+    let root = python(h, pane).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, capability, resource.map(str::to_string))
+        .expect("remember");
+    let admitted = python(h, pane)
+        .consent_gate(capability, message)
+        .expect("admitted under the standing grant");
+    revoke_allow(capability);
+    admitted
+}
+
+/// Review of #3453, follow-up 2. Every consent effect body asks the live
+/// broker again: a revoke that lands after the admission stops the read, the
+/// write, the request, the picker and the capability answer.
+#[test]
+fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
+    let (port, server) = loopback_server();
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(
+        &mut h,
+        dir.path(),
+        "fs.read\", \"fs.write\", \"fs.pick\", \"net.http\", \"ai.query",
+    );
+    let picker = Arc::new(CountingPicker(Default::default(), dir.path().join("a.txt")));
+    python(&mut h, pane).picker = picker.clone();
+    let written = python(&mut h, pane)
+        .config
+        .workspace_root
+        .join("revoked-out.txt");
+    let cases = [
+        (
+            "fs.read",
+            None,
+            json!({"type": "file_read", "path": "a.txt"}),
+            "read:error",
+        ),
+        (
+            "fs.write",
+            None,
+            json!({"type": "file_write", "path": "revoked-out.txt", "content_b64": "aGk="}),
+            "write:error",
+        ),
+        (
+            "net.http",
+            Some("*"),
+            json!({"type": "http_request", "request_id": "r", "method": "GET",
+                   "url": format!("http://127.0.0.1:{port}/revoked")}),
+            "refused",
+        ),
+        (
+            "fs.pick",
+            None,
+            json!({"type": "open_file_picker", "request_id": "p"}),
+            "cancelled",
+        ),
+        (
+            "ai.query",
+            None,
+            json!({"type": "capability_request", "capability": "ai.query"}),
+            "denied:ai.query",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (capability, resource, message, reply) in cases {
+        let admitted = admit_then_revoke(&mut h, pane, capability, resource, &message);
+        python(&mut h, pane).run_consented(capability, &message, &admitted);
+        expected.push(reply);
+        assert_eq!(
+            wait_for_title(&mut h, pane, &expected.join(" ")),
+            expected.join(" "),
+            "{capability}"
+        );
+    }
+    h.run_frames(10);
+    assert!(!written.exists(), "nothing is written");
+    assert!(hits(&server).is_empty(), "no request is sent");
+    assert_eq!(
+        picker.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no dialog opens"
+    );
+}
+
+/// Review of #3453, follow-up 1. The write happens while the commit holds off
+/// a revoke: one that starts during the write completes only after it. The
+/// target is a FIFO and the bytes are more than it buffers, so the write stays
+/// open until this test reads them.
+#[cfg(unix)]
+#[test]
+fn a_revoke_waits_for_the_write_it_could_not_stop() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use base64::Engine;
+
+    const BYTES: usize = 256 * 1024;
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.write");
+    let outside = tempfile::tempdir().expect("outside the workspace");
+    let fifo = outside.path().join("out.fifo");
+    let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    let target = &python(&mut h, pane).register_picked_grants(&[fifo])[0].clone();
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let live = &monitor();
+    let grant_id = &live
+        .remember_plugin_capability(PLUGIN, &root, "fs.write", None)
+        .expect("remember");
+    let message = json!({
+        "type": "file_write",
+        "path": target.display().to_string(),
+        "content_b64": base64::engine::general_purpose::STANDARD.encode(vec![b'x'; BYTES]),
+    });
+
+    let revoked = &AtomicBool::new(false);
+    let opened = &AtomicBool::new(false);
+    let finished_during_the_write = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            // Opens once the write end opens, so the write is under way.
+            let mut read_end = std::fs::File::open(target).expect("open the read end");
+            opened.store(true, Ordering::SeqCst);
+            let revoker = scope.spawn(move || {
+                let outcome = live.revoke_grant_id(grant_id);
+                revoked.store(true, Ordering::SeqCst);
+                outcome
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let finished = revoked.load(Ordering::SeqCst);
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut read_end, &mut bytes).expect("read the write");
+            assert!(revoker.join().expect("revoker").expect("revoke saved"));
+            (finished, bytes.len())
+        });
+        python(&mut h, pane).handle_message(message);
+        if !opened.load(Ordering::SeqCst) {
+            // Nothing was written: free the reader so the test can fail.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(target);
+        }
+        reader.join().expect("reader")
+    });
+    assert_eq!(finished_during_the_write, (false, BYTES));
+    assert_eq!(wait_for_title(&mut h, pane, "write:"), "write:ok");
+}
+
+/// Park `MAX_PARKED` reads of `a.txt` in `pane`.
+fn park_reads(h: &mut HostHarness, pane: PaneId) {
+    for _ in 0..consent::MAX_PARKED {
+        guest_read(h, pane, "a.txt");
+    }
+    assert_eq!(python(h, pane).consent.waiting.len(), consent::MAX_PARKED);
+}
+
+/// Review of #3453, follow-up 3. `file_read_result` names no request, so a
+/// read refused because the pane is full is answered in its turn, not first:
+/// a guest that matches replies by order never takes one file's bytes as
+/// another's. The refusals hold no request and file no ask.
+#[test]
+fn a_refused_read_is_answered_in_request_order() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    write_probe(dir.path(), "fs.read", &[], "SetTitle(\"idle\")");
+    // One letter per reply: the title of so many replies would be cut.
+    let main = std::fs::read_to_string(dir.path().join("main.py")).unwrap();
+    let compact = main.replace(
+        "\" \".join(seen)",
+        "\"\".join(text.removeprefix(\"read:\")[0] for text in seen)",
+    );
+    assert_ne!(compact, main);
+    std::fs::write(dir.path().join("main.py"), compact).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+    let mut h = HostHarness::new();
+    let pane = launch(&mut h, dir.path());
+    wait_until(&mut h, "the idle probe", |h| {
+        python(h, pane).pane_owner.is_some() && title(h, pane) == "idle"
+    });
+
+    park_reads(&mut h, pane);
+    guest_read(&mut h, pane, "b.txt");
+    for _ in 0..1000 {
+        guest_read(&mut h, pane, "b.txt");
+    }
+    h.run_frames(10);
+    assert_eq!(title(&mut h, pane), "idle", "nothing is answered early");
+    assert!(
+        python(&mut h, pane).consent.waiting.len() <= consent::MAX_PARKED + 1,
+        "a thousand refusals hold one place"
+    );
+    assert_eq!(
+        monitor()
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|view| view.actor_id == PLUGIN)
+            .count(),
+        1,
+        "only the first read asks"
+    );
+
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    let in_order = format!("{}{}", "a".repeat(consent::MAX_PARKED), "e");
+    wait_for_title(&mut h, pane, &in_order);
+    assert!(python(&mut h, pane).consent.waiting.is_empty());
+}
+
+/// Review of #3453, follow-up 4. A pane full of parked reads still sends a
+/// request the person has already allowed, and a stored denial is reported as
+/// a denial. Only a request that would ask is refused for the backlog.
+#[test]
+fn a_full_pane_still_runs_an_allowed_effect() {
+    let (port, server) = loopback_server();
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read\", \"net.http\", \"ai.query");
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    park_reads(&mut h, pane);
+
+    guest_fetch(&mut h, pane, port, "/unasked");
+    assert_eq!(wait_for_title(&mut h, pane, "refused"), "refused");
+
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "net.http", Some("*".to_string()))
+        .expect("remember");
+    guest_fetch(&mut h, pane, port, "/allowed");
+    assert_eq!(
+        wait_for_title(&mut h, pane, "http:200"),
+        "refused http:200"
+    );
+    assert_eq!(hits(&server), vec!["/allowed"]);
+
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::AiQuery,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    let request = json!({"type": "capability_request", "capability": "ai.query"});
+    assert!(matches!(
+        python(&mut h, pane).consent_decide("ai.query", &request, "pycap_test"),
+        consent::Gate::Refused(consent::Refusal::Stored { .. })
+    ));
+    assert_eq!(
+        python(&mut h, pane).consent.waiting.len(),
+        consent::MAX_PARKED
+    );
+}

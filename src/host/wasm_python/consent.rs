@@ -214,10 +214,11 @@ impl Request<'_> {
 }
 
 /// Decide one use of a consent capability. Refuses without asking when the
-/// capability is undeclared, there is no monitor or pane owner, or the pane
-/// already waits on [`MAX_PARKED`] asks. Otherwise the monitor decides, and
-/// claims a one-shot grant in the same step, so two uses never share one. An
-/// admitted use is recorded (`note_use`) before the effect runs.
+/// capability is undeclared, or there is no monitor or pane owner. Otherwise
+/// the monitor decides, and claims a one-shot grant in the same step, so two
+/// uses never share one. A pane that already waits on [`MAX_PARKED`] asks is
+/// refused only where a person would have to be asked. An admitted use is
+/// recorded (`note_use`) before the effect runs.
 pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'_>) -> Gate {
     let refuse = |refusal: Refusal| {
         request.trace("deny", refusal.mechanism(), "");
@@ -236,14 +237,18 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
     let Some((pane_id, context_id)) = request.owner else {
         return refuse(Refusal::NoPane);
     };
-    // Checked before the broker is asked, so a full pane files no ask that
-    // nothing waits on.
-    if request.waiting >= MAX_PARKED {
-        return refuse(Refusal::Backlog);
-    }
+    // A full pane files no ask that nothing waits on.
+    let full = request.waiting >= MAX_PARKED;
     let decision = with_admit_request(request, pane_id, context_id, |req, disclosure| {
-        monitor.admit_plugin_use(req, disclosure)
+        if full {
+            monitor.admit_plugin_use_unasked(req)
+        } else {
+            Some(monitor.admit_plugin_use(req, disclosure))
+        }
     });
+    let Some(decision) = decision else {
+        return refuse(Refusal::Backlog);
+    };
     match decision {
         UseDecision::Allowed {
             approved,
@@ -353,6 +358,13 @@ fn deny_entry_id(monitor: &PermissionMonitor, request: &Request<'_>) -> String {
         .unwrap_or_default()
 }
 
+/// Trace and describe the refusal of a request that cannot wait its turn in a
+/// full pane.
+pub(crate) fn refuse_backlog(request: &Request<'_>) -> Refusal {
+    request.trace("deny", Refusal::Backlog.mechanism(), "");
+    Refusal::Backlog
+}
+
 /// Trace and describe the refusal of a waiting request whose ask was denied.
 pub(crate) fn refuse_denied(request: &Request<'_>) -> Refusal {
     request.trace("deny", Refusal::Denied.mechanism(), "");
@@ -368,7 +380,8 @@ fn answered_in_order(message: &Value) -> Option<&str> {
         .filter(|kind| matches!(*kind, "file_read" | "file_write"))
 }
 
-/// One request this pane waits on.
+/// One request this pane waits on, or a run of requests it has refused whose
+/// answers wait their turn.
 pub(crate) struct Waiting {
     /// The broker ask. `None` while an earlier request of the same kind
     /// waits: it is decided when it becomes the first (`behind`).
@@ -376,8 +389,12 @@ pub(crate) struct Waiting {
     /// Fresh per ask shown; the consent guard arms on it.
     pub prompt_seq: u64,
     pub capability: String,
+    /// The request. A refused run keeps only its message type.
     pub message: Value,
     pub call_id: String,
+    /// How many requests of this kind were refused here for the backlog. Zero
+    /// for a request that waits.
+    pub refused: usize,
 }
 
 /// One pane's consent state: the asks it waits on, and the last decision that
@@ -399,6 +416,39 @@ impl PaneConsent {
             monitor: PermissionMonitor::loaded(&crate::config::config_dir()),
             ..Self::default()
         }
+    }
+
+    /// How many requests wait, not counting refused runs.
+    pub(crate) fn asks(&self) -> usize {
+        self.waiting
+            .iter()
+            .filter(|waiting| waiting.refused == 0)
+            .count()
+    }
+
+    /// Refuse `message` for the backlog once every earlier request of its
+    /// kind is answered. Consecutive refusals share one place in the list, so
+    /// a plugin that keeps sending cannot grow it.
+    pub(crate) fn refuse_in_turn(&mut self, capability: &str, message: &Value) {
+        let kind = answered_in_order(message);
+        if let Some(last) = self
+            .waiting
+            .iter_mut()
+            .rev()
+            .find(|waiting| answered_in_order(&waiting.message) == kind)
+            .filter(|waiting| waiting.refused > 0)
+        {
+            last.refused += 1;
+            return;
+        }
+        self.waiting.push(Waiting {
+            pending_id: None,
+            prompt_seq: crate::broker::consent::next_consent_request_id(),
+            capability: capability.to_string(),
+            message: serde_json::json!({ "type": kind }),
+            call_id: String::new(),
+            refused: 1,
+        });
     }
 
     /// Whether `message` must wait for one of the first `earlier` waiting

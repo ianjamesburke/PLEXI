@@ -1592,6 +1592,49 @@ impl PermissionMonitor {
         self.admit_use(req, None, Some(disclosure), None)
     }
 
+    /// [`Self::admit_plugin_use`] for a pane with no room to wait on another
+    /// ask: `None` when a person would have to be asked, and nothing is filed.
+    pub(crate) fn admit_plugin_use_unasked(&self, req: AdmitRequest<'_>) -> Option<UseDecision> {
+        debug_assert!(req.principal.actor_type() == ActorType::Plugin);
+        debug_assert!(req.target_type == TargetType::Capability);
+        let Ok(fingerprint) = fingerprint_args(req.input_json) else {
+            return Some(UseDecision::Denied);
+        };
+        let binding = self.exact_binding(&req, fingerprint);
+        match self.claim_use(PermissionRequest::exact(&binding), None, None) {
+            Ok(allowed) => Some(allowed),
+            Err(Decision::Deny) => {
+                self.note_denial(
+                    &binding.owner(),
+                    &binding.call_id,
+                    binding.resource_id.as_deref().unwrap_or(""),
+                    &binding.operation_id,
+                    "deny",
+                );
+                Some(UseDecision::Denied)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Decide one use under the admission lock and claim a once grant it rests
+    /// on. Files nothing.
+    fn claim_use(
+        &self,
+        request: PermissionRequest,
+        posture: Option<&crate::broker::PermissionPosture>,
+        before_claim: Option<&dyn Fn() -> bool>,
+    ) -> Result<UseDecision, Decision> {
+        let mut claimed = self.admit_locked(vec![request], posture, None, before_claim, false)?;
+        let (approved, grant_id) = claimed.remove(0);
+        Ok(UseDecision::Allowed {
+            fingerprint: approved.request.args_fingerprint.clone(),
+            resource_id: approved.request.resource_id.clone().unwrap_or_default(),
+            approved: Box::new(approved),
+            grant_id,
+        })
+    }
+
     /// Decide one use and, on allow, claim a once grant it rests on for one
     /// fresh use id, under the admission lock every revoke takes. An ask is
     /// filed as [`Self::admit`] files it.
@@ -1633,16 +1676,8 @@ impl PermissionMonitor {
         for _ in 0..2 {
             // A deny or an ask goes through the ordinary admission below,
             // which records the denial or files the ask.
-            if let Ok(mut claimed) =
-                self.admit_locked(vec![request.clone()], posture, None, before_claim, false)
-            {
-                let (approved, grant_id) = claimed.remove(0);
-                return UseDecision::Allowed {
-                    fingerprint: approved.request.args_fingerprint.clone(),
-                    resource_id: approved.request.resource_id.clone().unwrap_or_default(),
-                    approved: Box::new(approved),
-                    grant_id,
-                };
+            if let Ok(allowed) = self.claim_use(request.clone(), posture, before_claim) {
+                return allowed;
             }
             if before_claim.is_some() {
                 return UseDecision::Denied;

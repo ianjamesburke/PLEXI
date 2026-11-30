@@ -4298,8 +4298,15 @@ impl LivePythonPane {
     /// (polled by `poll_consent`) or was refused and already answered.
     fn consent_gate(&mut self, capability: &str, message: &Value) -> Option<consent::Admitted> {
         let call_id = format!("pycap_{}", uuid::Uuid::new_v4().simple());
-        let waiting = self.consent.waiting.len();
-        let pending_id = if waiting < consent::MAX_PARKED && self.consent.behind(message, waiting) {
+        let pending_id = if self.consent.behind(message, self.consent.waiting.len()) {
+            if self.consent.asks() >= consent::MAX_PARKED {
+                // An earlier request of this kind still waits for its answer.
+                let refusal =
+                    consent::refuse_backlog(&self.consent_request(capability, message, &call_id));
+                log::info!("plugin::{}: {capability} refused in turn: {refusal:?}", self.plugin_id);
+                self.consent.refuse_in_turn(capability, message);
+                return None;
+            }
             None
         } else {
             match self.consent_decide(capability, message, &call_id) {
@@ -4322,6 +4329,7 @@ impl LivePythonPane {
             capability: capability.to_string(),
             message: message.clone(),
             call_id,
+            refused: 0,
         });
         self.request_repaint();
         None
@@ -4330,18 +4338,27 @@ impl LivePythonPane {
     fn consent_decide(&self, capability: &str, message: &Value, call_id: &str) -> consent::Gate {
         consent::gate(
             self.consent.monitor.as_ref(),
-            &consent::Request {
-                plugin_id: &self.plugin_id,
-                owner: self.pane_owner,
-                workspace_root: &self.config.workspace_root,
-                declared: &self.config.declared_capabilities,
-                allowed_hosts: &self.config.allowed_hosts,
-                capability,
-                message,
-                call_id,
-                waiting: self.consent.waiting.len(),
-            },
+            &self.consent_request(capability, message, call_id),
         )
+    }
+
+    fn consent_request<'a>(
+        &'a self,
+        capability: &'a str,
+        message: &'a Value,
+        call_id: &'a str,
+    ) -> consent::Request<'a> {
+        consent::Request {
+            plugin_id: &self.plugin_id,
+            owner: self.pane_owner,
+            workspace_root: &self.config.workspace_root,
+            declared: &self.config.declared_capabilities,
+            allowed_hosts: &self.config.allowed_hosts,
+            capability,
+            message,
+            call_id,
+            waiting: self.consent.asks(),
+        }
     }
 
     /// The broker's decision on this pane's exact request, claiming nothing.
@@ -4354,17 +4371,7 @@ impl LivePythonPane {
         let (pane_id, context_id) = self.pane_owner.expect("pane owner");
         consent::admit_request(
             self.consent.monitor.as_deref().expect("monitor"),
-            &consent::Request {
-                plugin_id: &self.plugin_id,
-                owner: self.pane_owner,
-                workspace_root: &self.config.workspace_root,
-                declared: &self.config.declared_capabilities,
-                allowed_hosts: &self.config.allowed_hosts,
-                capability,
-                message,
-                call_id: "pycap_matrix",
-                waiting: 0,
-            },
+            &self.consent_request(capability, message, "pycap_matrix"),
             pane_id,
             context_id,
         )
@@ -4454,6 +4461,12 @@ impl LivePythonPane {
                 continue;
             }
             let entry = self.consent.waiting.remove(index);
+            if entry.refused > 0 {
+                for _ in 0..entry.refused {
+                    self.refuse_consent(&entry.capability, &entry.message, &consent::Refusal::Backlog);
+                }
+                continue;
+            }
             if self
                 .consent
                 .last_error
@@ -4474,17 +4487,11 @@ impl LivePythonPane {
                 }
             });
             if refused {
-                let refusal = consent::refuse_denied(&consent::Request {
-                    plugin_id: &self.plugin_id,
-                    owner: self.pane_owner,
-                    workspace_root: &self.config.workspace_root,
-                    declared: &self.config.declared_capabilities,
-                    allowed_hosts: &self.config.allowed_hosts,
-                    capability: &entry.capability,
-                    message: &entry.message,
-                    call_id: &entry.call_id,
-                    waiting: self.consent.waiting.len(),
-                });
+                let refusal = consent::refuse_denied(&self.consent_request(
+                    &entry.capability,
+                    &entry.message,
+                    &entry.call_id,
+                ));
                 self.refuse_consent(&entry.capability, &entry.message, &refusal);
                 continue;
             }
@@ -4858,7 +4865,8 @@ impl LivePythonPane {
         message: &Value,
         admitted: &consent::Admitted,
     ) -> Result<(), consent::Refusal> {
-        drop(admitted.commit()?);
+        // Held across the write, so a revoke cannot complete before it.
+        let _live = admitted.commit()?;
         let result: Result<(), String> = message
             .get("path")
             .and_then(Value::as_str)
