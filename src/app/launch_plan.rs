@@ -2985,10 +2985,7 @@ mod tests {
             record.borrow_mut().insert(
                 pane,
                 (
-                    settings
-                        .env
-                        .get(own_secret)
-                        .is_some_and(|value| value == TERMINAL_SECRET_FIXTURE_VALUE),
+                    settings.env.get(own_secret).cloned(),
                     settings.env.contains_key(other_secret),
                 ),
             );
@@ -2996,9 +2993,59 @@ mod tests {
         });
         let _restored = HostHarness::from_profile_dir(profile.path());
         let observed = observed.borrow();
-        assert_eq!(observed.get(&desktop), Some(&(true, false)));
-        assert_eq!(observed.get(&legacy), Some(&(true, false)));
-        assert_eq!(observed.get(&agent), Some(&(false, false)));
+        let owned = Some((Some(TERMINAL_SECRET_FIXTURE_VALUE.to_string()), false));
+        assert_eq!(observed.get(&desktop), owned.as_ref());
+        assert_eq!(observed.get(&legacy), owned.as_ref());
+        // The agent must not carry the owner's name at all, with any value.
+        assert_eq!(observed.get(&agent), Some(&(None, false)));
+    }
+
+    /// Records today's behaviour (stint 1834 review follow-up): restore binds
+    /// injection to the context root's current physical target, so a saved
+    /// root symlink that was retargeted before restore injects the new
+    /// target's secrets while the saved scope keeps the old path.
+    #[test]
+    fn launch_plan_terminal_secrets_record_retargeted_root_symlink_on_restore() {
+        let profile = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("root");
+        std::os::unix::fs::symlink(old.path(), &link).unwrap();
+        let old_secret = "PLEXI_TEST_OLD_ROOT_SECRET_1834";
+        let new_secret = "PLEXI_TEST_NEW_ROOT_SECRET_1834";
+        let pane = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(old.path(), old_secret);
+            terminal_secret_workspace(new.path(), new_secret);
+            h.add_test_pane();
+            h.app.set_context_root(link.clone(), None);
+            let launch = spec(&h, "split_h", None, None);
+            let launched = launch_observed(&mut h, &launch);
+            assert!(launched.env.contains_key(old_secret));
+            assert!(!launched.env.contains_key(new_secret));
+            assert!(h.app.save_workspace_now());
+            launched.pane
+        };
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(new.path(), &link).unwrap();
+
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
+        let record = observed.clone();
+        let _entry = crate::pane_ops::construct::probes::on_backend_entry(move |settings| {
+            let id = settings.env["PLEXI_PANE_ID"].parse::<PaneId>().unwrap();
+            record.borrow_mut().insert(
+                id,
+                (
+                    settings.env.contains_key(old_secret),
+                    settings.env.contains_key(new_secret),
+                ),
+            );
+            Ok(())
+        });
+        let _restored = HostHarness::from_profile_dir(profile.path());
+        // Today: injection follows the new target.
+        assert_eq!(observed.borrow().get(&pane), Some(&(false, true)));
     }
 
     /// Cover `pane` with a builtin overlay, as a user opening an app over

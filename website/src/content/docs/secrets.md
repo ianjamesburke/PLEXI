@@ -55,12 +55,6 @@ terminals you open in this workspace, turn on terminal injection for it in
 Secrets (Cmd+Shift+S). Panes Plexi opens for an agent never receive workspace or
 folder secrets in their environment.
 
-When Plexi starts or restores a human terminal, it reads the terminal injection
-settings at the pane's own context root, even if the shell starts in a different
-directory. A context without its own `workspace.toml` receives no workspace
-secrets in its terminal environment. This also applies to a nested context
-inside a configured workspace.
-
 To make a secret available across all projects (not just the current workspace):
 
 ```sh
@@ -179,7 +173,7 @@ A human-owned terminal pane (a shell opened by the host for you, with no agent r
 
 - **Context isolation (including nested directories):** Subdirectory contexts are isolated units. A pane in context A has no authority over context B's secrets, agents, or grants, including when context B is nested inside A's directory. Implicit workspace-secret reads and agent operations outside that boundary are refused (`permission_denied`). The explicit names-only `secret list --context` inspection described above is a separate user-authorized operation; it does not widen value access.
 - **Agents are narrowed by grants:** Agents created from a human-owned pane receive only the grants explicitly passed with `--grant` (checked as a subset of the human pane's context authority). An agent-spawned pane (including a plain shell created by an agent via `plexi pane new`) never inherits human authority and requires explicit grants.
-- **Same-user access on macOS**. Context scoping limits what Plexi hands out through its API and terminal environment. Programs running as your macOS user retain that user's access to files and other processes.
+- **Not an OS file-access boundary:** This boundary governs the Plexi API (`agents_api` and host tools), secrets, and grant scoping. It is **not** an operating-system filesystem sandbox: a process running in the pane still runs as your OS user and can read or write any file on disk that your OS user can access.
 
 ## Linux storage
 
