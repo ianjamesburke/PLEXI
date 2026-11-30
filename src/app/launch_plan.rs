@@ -3121,6 +3121,34 @@ mod tests {
         );
     }
 
+    /// An agent pane gets no workspace secret, in the original or in a copy.
+    #[test]
+    fn launch_plan_terminal_secrets_never_reach_an_agent_pane_in_original_or_copy() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join(format!("original-{}", uuid::Uuid::new_v4()));
+        let copy = parent.path().join("copy");
+        let secret = "PLEXI_TEST_AGENT_COPY_SECRET_1878";
+        terminal_secret_workspace(&original, secret);
+        copy_folder(&original, &copy);
+        for root in [original, copy] {
+            h.app.set_context_root(root, None);
+            let mut launch = spec(&h, "split_h", None, None);
+            launch.agent = Some(crate::app::launch_spec::AgentBootSpec {
+                command: "true".into(),
+                timeout: std::time::Duration::from_secs(1),
+            });
+            let agent = launch_observed(&mut h, &launch);
+            assert!(!agent.env.contains_key(secret));
+            assert!(agent
+                .env
+                .values()
+                .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+            assert!(agent.reads.is_empty(), "no secret value was read");
+        }
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
