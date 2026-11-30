@@ -22,9 +22,7 @@ use crate::broker::gate::{
     Admission, AdmitRequest, NeedsYouDetails, NeedsYouFile, NeedsYouKind, PermissionMonitor,
 };
 use crate::broker::principal::Principal;
-use crate::broker::{
-    ActorScope, ActorType, Decision, GrantDuration, GrantKind, GrantRecord, GrantSource, TargetType,
-};
+use crate::broker::{ActorScope, ActorType, Decision, GrantDuration, GrantKind, TargetType};
 use crate::plexi_ai::ledger::{self, LedgerRow};
 
 const PACKAGE: &str = "agents";
@@ -367,40 +365,7 @@ fn record_scope_allow(
     let Ok(gate) = monitor() else {
         return;
     };
-    let now = gate.now_secs();
-    let grant_id = format!("grant_{}", uuid::Uuid::new_v4());
-    let mut record = GrantRecord::from_binding(
-        &binding,
-        Decision::Allow,
-        duration,
-        GrantSource::Delegated,
-        &grant_id,
-    );
-    record.created_at = now;
-    record.args_unbound = true;
-    if duration == GrantDuration::Session {
-        record.session_id = Some(gate.session_id().to_string());
-    }
-    record.kind = kind;
-    record.expires_at = expires_at;
-    record.agent_run_id = bound_run.map(str::to_string);
-    record.run_requester_pane = bound_run
-        .and(requester)
-        .cloned()
-        .map(crate::broker::RunRequester::Pane);
-    {
-        let mut store = gate.store();
-        store.records_mut().retain(|existing| {
-            !(existing.actor.kind() == ActorType::Agent
-                && existing.actor.id() == actor_id
-                && existing.workspace_root.as_deref() == Some(workspace)
-                && existing.target_id == tool
-                && existing.bound_run().is_none()
-                && bound_run.is_none())
-        });
-        store.record(record);
-        store.save();
-    }
+    gate.record_delegated_scope_allow(&binding, kind, expires_at, duration, bound_run, requester);
     log::info!(
         "agents_api: scope allow actor={actor_id} tool={tool} kind={} duration={duration:?} source=delegated expires_at={expires_at:?}",
         kind.as_str()
@@ -1107,7 +1072,7 @@ fn sealed_ceiling(
     let actor_type = principal.actor_type();
     let actor_id = principal.actor_id();
 
-    let store = gate.store();
+    let store = gate.grant_store();
     store
         .records()
         .iter()
@@ -1556,7 +1521,7 @@ pub(crate) fn handle_request(op: &str, payload: &Value, caller: &AgentsCaller) -
 fn list_grants(workspace: &Path, caller: &AgentsCaller) -> Value {
     let gate = host_gate!();
     gate.expire_soft_grants();
-    let store = gate.store();
+    let store = gate.grant_store();
     let mut rows: Vec<Value> = store
         .records()
         .iter()
@@ -2756,7 +2721,7 @@ mod tests {
         let live_once_rows = || {
             monitor()
                 .unwrap()
-                .store()
+                .grant_store()
                 .records()
                 .iter()
                 .filter(|rec| {

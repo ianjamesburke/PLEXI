@@ -3,6 +3,8 @@
 //! witness, and pins one former "is this the human" decision.
 
 use crate::broker::caller::{AncestryEnd, PeerHop, PeerWitness, SocketCaller};
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use crate::testing::HostHarness;
 
 /// A witness whose nearest process is `pid` (a live process), ending how
@@ -121,7 +123,7 @@ fn revoked_lifecycle_follows_give_the_same_first_reply_for_own_and_foreign_panes
         grant.resource_scope = ResourceScope::Pane;
         grant.resource_id = Some(target.to_string());
         let grant_id = grant.grant_id.clone();
-        monitor.store().record(grant);
+        monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
 
         let wake = Arc::new(EguiWake::new(h.app.ctx.clone()));
         let (subscribe, requests) = UiMailbox::channel(wake.clone(), "follow-revoke-test");
@@ -523,7 +525,7 @@ fn create_agent_beyond_the_callers_grants_files_a_request() {
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
     assert!(
         !monitor
-            .store()
+            .grant_store()
             .records()
             .iter()
             .any(|row| row.actor.id().starts_with("agent:from-")),
@@ -1679,9 +1681,8 @@ fn external_caller_is_not_admitted_by_a_session_grant() {
     );
     // Even a legacy row that allows arbitrary arguments cannot admit the next call.
     {
-        let mut store = monitor.store();
-        let row = store
-            .records_mut()
+        let mut records = monitor.grant_store().records().to_vec();
+        let row = records
             .iter_mut()
             .find(|row| row.target_id == "secret.get")
             .unwrap();
@@ -1689,6 +1690,7 @@ fn external_caller_is_not_admitted_by_a_session_grant() {
         row.session_id = Some(monitor.session_id().into());
         row.args_unbound = true;
         row.consumed = false;
+        monitor.seed_grants_for_test(records, TestGrantSeed::ReplaceLive);
     }
     let (next, ask) = live_secret(&mut h, get, &peer);
     monitor
@@ -2170,7 +2172,7 @@ fn a_once_set_root_is_spent_by_one_change() {
         "{replay}"
     );
     assert!(
-        monitor.store().records().iter().any(|row| {
+        monitor.grant_store().records().iter().any(|row| {
             row.target_id == "context.set_root" && row.consumed && row.bound_operation_id.is_some()
         }),
         "one broker-claimed use"
@@ -2447,7 +2449,7 @@ fn a_dashboard_permit_stops_covering_after_a_scope_move_or_a_revoke() {
     approve(crate::broker::gate::ApprovalChoice::Once);
     let permit = h.app.admit_dashboard_workspace(&outside_caller, &text).unwrap();
     assert!(permit.recheck().is_ok(), "the claimed once row covers its own use");
-    let claimed = monitor.store().records().to_vec();
+    let claimed = monitor.grant_store().records().to_vec();
     assert_eq!(claimed.len(), 1, "{claimed:?}");
     assert!(monitor.revoke_grant_id(&claimed[0].grant_id).unwrap());
     let revoked = crate::host::command_view::read(&permit).unwrap_err();

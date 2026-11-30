@@ -24,6 +24,36 @@ use super::principal::{PanePrincipal, RecordOwner};
 
 pub(crate) const ALWAYS_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// One Assistant decision and the evidence that covers it.
+pub(crate) struct AssistantGrantWrite<'a, 'e> {
+    pub(crate) actor_id: &'a str,
+    pub(crate) actor_scope: ActorScope,
+    pub(crate) target_type: TargetType,
+    pub(crate) target: &'a str,
+    pub(crate) duration: GrantDuration,
+    pub(crate) source: GrantSource,
+    pub(crate) decision: Decision,
+    pub(crate) evidence: Option<CoveredDecision<'e>>,
+}
+
+pub(crate) enum AssistantGrantSave {
+    /// Session and Once decisions stay in memory.
+    Live,
+    /// Consent replies surface a failed save.
+    Required,
+    /// Permissions manager edits log a failed save and keep their live change.
+    BestEffort,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestGrantSeed {
+    Live,
+    Seal,
+    /// Fixtures that need an old row shape the current writer rejects.
+    ReplaceLive,
+}
+
 /// Process cache so Assistant, AgentHost, MCP, and `plexi plugin call` in one
 /// profile share grants. Tests with distinct profile directories stay isolated.
 fn monitors() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<PermissionMonitor>>> {
@@ -1430,6 +1460,17 @@ impl PermissionMonitor {
         Self::for_profile(dir).expect("tests run as the host")
     }
 
+    /// Apply the seal reset and reload this monitor as recovery does.
+    #[cfg(test)]
+    pub(crate) fn reset_grants_for_test(&self) -> Result<(), String> {
+        let dir = self.profile_dir().expect("disk-backed test monitor");
+        let host = self.custody()?;
+        super::seal::reset_unverified_profile(&host, dir)?;
+        self.store()
+            .replace_loaded(GrantStore::load_sealed(&host, dir));
+        Ok(())
+    }
+
     /// The process-cached monitor for `dir`, if something in this process has
     /// already opened it. Painting and expiry use this so a frame never creates
     /// a profile store just to discover that nothing is waiting.
@@ -1442,8 +1483,32 @@ impl PermissionMonitor {
             .cloned()
     }
 
-    pub fn store(&self) -> std::sync::MutexGuard<'_, GrantStore> {
+    pub(super) fn store(&self) -> std::sync::MutexGuard<'_, GrantStore> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn grant_store(&self) -> impl std::ops::Deref<Target = GrantStore> + '_ {
+        self.store()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_grants_for_test(
+        &self,
+        seed: impl IntoIterator<Item = GrantRecord>,
+        mode: TestGrantSeed,
+    ) {
+        let mut store = self.store();
+        match mode {
+            TestGrantSeed::ReplaceLive => *store.records_mut() = seed.into_iter().collect(),
+            TestGrantSeed::Live | TestGrantSeed::Seal => {
+                for record in seed {
+                    store.record(record);
+                }
+                if matches!(mode, TestGrantSeed::Seal) {
+                    store.try_save().expect("seal test grant fixture");
+                }
+            }
+        }
     }
 
     pub fn session_id(&self) -> &str {
@@ -4934,8 +4999,206 @@ impl PermissionMonitor {
         }
     }
 
-    /// Save the store's durable rows: the one writer of the profile's grants.
-    pub(crate) fn save_grants(&self) -> Result<(), String> {
+    pub(crate) fn record_delegated_scope_allow(
+        &self,
+        binding: &ExactBinding,
+        kind: super::GrantKind,
+        expires_at: Option<i64>,
+        duration: GrantDuration,
+        bound_run: Option<&str>,
+        requester: Option<&PanePrincipal>,
+    ) {
+        let grant_id = format!("grant_{}", uuid::Uuid::new_v4());
+        let mut record = GrantRecord::from_binding(
+            binding,
+            Decision::Allow,
+            duration,
+            GrantSource::Delegated,
+            &grant_id,
+        );
+        record.created_at = self.now_secs();
+        record.args_unbound = true;
+        if duration == GrantDuration::Session {
+            record.session_id = Some(self.session_id().to_string());
+        }
+        record.kind = kind;
+        record.expires_at = expires_at;
+        record.agent_run_id = bound_run.map(str::to_string);
+        record.run_requester_pane = bound_run
+            .and(requester)
+            .cloned()
+            .map(super::RunRequester::Pane);
+
+        let mut store = self.store();
+        store.records_mut().retain(|existing| {
+            !(existing.actor.kind() == ActorType::Agent
+                && existing.actor.id() == binding.actor.id()
+                && existing.workspace_root.as_deref() == Some(binding.workspace_root.as_path())
+                && existing.target_id == binding.target_id
+                && existing.bound_run().is_none()
+                && bound_run.is_none())
+        });
+        store.record(record);
+        store.save();
+    }
+
+    pub(crate) fn record_change_accept(&self, binding: &ExactBinding, grant_id: &str) {
+        let record = GrantRecord::from_binding(
+            binding,
+            Decision::Allow,
+            GrantDuration::Once,
+            GrantSource::Delegated,
+            grant_id,
+        );
+        self.store().record(record);
+        self.store().save();
+    }
+
+    pub(crate) fn record_child_lifecycle_allow(
+        &self,
+        parent: &PanePrincipal,
+        child_pane_id: u64,
+        workspace_root: &Path,
+    ) {
+        let target = format!(
+            "{}::{}",
+            crate::host::pane_lifecycle::PUBLISHER,
+            crate::host::pane_lifecycle::STREAM
+        );
+        let mut grant = GrantRecord::event_stream_allow(
+            &super::principal::Principal::Pane(parent.clone()),
+            ActorScope::User,
+            &target,
+            workspace_root,
+            GrantDuration::Session,
+            GrantSource::Session,
+            Some(self.session_id().to_owned()),
+        );
+        grant.resource_scope = ResourceScope::Pane;
+        grant.resource_id = Some(child_pane_id.to_string());
+        self.store().record(grant);
+    }
+
+    pub(crate) fn save_event_grants(
+        &self,
+        principal: &super::principal::Principal,
+        workspace_root: &Path,
+        targets: &[String],
+        duration: GrantDuration,
+        evidence: CoveredDecision<'_>,
+    ) -> Result<(), String> {
+        let records = targets
+            .iter()
+            .map(|target| {
+                GrantRecord::event_stream_allow(
+                    principal,
+                    ActorScope::User,
+                    target,
+                    workspace_root,
+                    duration,
+                    GrantSource::User,
+                    (duration == GrantDuration::Session).then(|| self.session_id().to_owned()),
+                )
+            })
+            .collect();
+        self.store().save_decisions(records, evidence)
+    }
+
+    pub(crate) fn write_assistant_grant(
+        &self,
+        workspace: &Path,
+        write: AssistantGrantWrite<'_, '_>,
+        save: AssistantGrantSave,
+    ) -> Result<(), String> {
+        let before = matches!(save, AssistantGrantSave::Required)
+            .then(|| {
+                self.store()
+                    .records()
+                    .iter()
+                    .map(|row| row.grant_id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.record_assistant_grant(workspace, write);
+        match save {
+            AssistantGrantSave::Live => Ok(()),
+            AssistantGrantSave::BestEffort => {
+                self.store().save();
+                Ok(())
+            }
+            AssistantGrantSave::Required => self.save_grants().map_err(|error| {
+                // A replacement already removed the old row. Only prune
+                // newly added IDs here, as the Assistant did before.
+                self.store()
+                    .records_mut()
+                    .retain(|record| before.contains(&record.grant_id));
+                let message = grant_not_saved(&error);
+                log::error!("assistant: {message}");
+                message
+            }),
+        }
+    }
+
+    fn record_assistant_grant(&self, workspace: &Path, write: AssistantGrantWrite<'_, '_>) {
+        let Some(principal) = super::principal::Principal::agent(write.actor_id) else {
+            log::error!(
+                "assistant: refused grant for reserved identity {}",
+                write.actor_id
+            );
+            return;
+        };
+        let workspace = crate::platform::path::canonical_or_self(workspace);
+        let record = if write.target_type == TargetType::PluginEventStream {
+            let mut record = GrantRecord::event_stream_allow(
+                &principal,
+                ActorScope::User,
+                write.target,
+                &workspace,
+                write.duration,
+                write.source,
+                (write.duration == GrantDuration::Session).then(|| self.session_id().to_owned()),
+            );
+            record.decision = write.decision;
+            record
+        } else {
+            GrantRecord {
+                actor: principal.into(),
+                actor_scope: write.actor_scope,
+                workspace_root: Some(workspace),
+                target_type: write.target_type,
+                target_id: write.target.to_string(),
+                resource_scope: ResourceScope::Workspace,
+                resource_id: None,
+                decision: write.decision,
+                duration: write.duration,
+                source: write.source,
+                created_at: crate::platform::clock::now_secs() as i64,
+                expires_at: None,
+                ..GrantRecord::unbound()
+            }
+        };
+        match write.evidence {
+            Some(evidence) => self.store().record_decided(record, evidence),
+            None => self.store().record(record),
+        }
+    }
+
+    pub(crate) fn revoke_assistant_grants(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        unsubscribe: impl FnOnce() -> usize,
+    ) -> (usize, usize) {
+        let removed = self.store().revoke(ActorType::Agent, actor_id, target_id);
+        let unsubscribed = unsubscribe();
+        if removed > 0 {
+            self.store().save();
+        }
+        (removed, unsubscribed)
+    }
+
+    /// Save the store's durable rows and advance the monitor epoch.
+    pub(super) fn save_grants(&self) -> Result<(), String> {
         self.store().try_save()?;
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -10996,6 +11259,75 @@ mod tests {
         let grants = dir.join("grants.toml");
         std::fs::remove_file(&grants).unwrap();
         std::fs::create_dir(&grants).unwrap();
+    }
+
+    // Today's behaviour, flips in slice 5b.
+    #[test]
+    fn grant_capability_id_keeps_new_row_live_after_failed_save_today() {
+        let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let workspace = ws.path().canonicalize().unwrap();
+        let capability = crate::app::permissions::Capability::NetHttp.as_str();
+        let plugin = "capability-save-failure";
+        let decision = || {
+            stored_capability_decision(
+                &monitor.store(),
+                plugin,
+                &workspace,
+                capability,
+                monitor.now_secs(),
+            )
+        };
+        assert_eq!(decision(), None);
+        make_grants_unwritable(dir.path());
+        let evidence = DecisionEvidence::for_test(capability, "allow");
+        monitor.grant_capability_id(
+            evidence.admit(capability, "allow").unwrap(),
+            plugin,
+            &workspace,
+            capability,
+            Decision::Allow,
+        );
+        monitor
+            .store()
+            .try_save()
+            .expect_err("grant path is a directory");
+        assert_eq!(decision(), Some(Decision::Allow));
+    }
+
+    // Today's behaviour, flips in slice 5b.
+    #[test]
+    fn commit_capability_mint_keeps_new_row_live_after_failed_save_today() {
+        let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let workspace = ws.path().canonicalize().unwrap();
+        let capability = crate::app::permissions::Capability::Timer;
+        let plugin = super::super::principal::PluginInstance::new("manifest-save-failure", None);
+        let (_, mint) =
+            monitor.plan_plugin_permissions(&plugin, &workspace, &[capability].into(), Vec::new());
+        let decision = || {
+            stored_capability_decision(
+                &monitor.store(),
+                &plugin.plugin_id,
+                &workspace,
+                capability.as_str(),
+                monitor.now_secs(),
+            )
+        };
+        assert_eq!(decision(), None, "planning leaves no row");
+        make_grants_unwritable(dir.path());
+        monitor.commit_capability_mint(mint);
+        monitor
+            .store()
+            .try_save()
+            .expect_err("grant path is a directory");
+        assert_eq!(decision(), Some(Decision::Allow));
     }
 
     /// Stint 1850: for every allow, the audit row is on disk before the grant

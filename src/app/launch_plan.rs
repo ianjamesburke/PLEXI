@@ -17,6 +17,8 @@
 //!
 //! [`TreeHistory`]: crate::host::context::TreeHistory
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use std::path::PathBuf;
 
 use egui_tiles::{Tile, TileId};
@@ -3934,14 +3936,18 @@ mod tests {
                 call_id: "grant-1632".to_string(),
                 operation_id: String::new(),
             };
-            let mut store = crate::broker::GrantStore::default();
-            store.record(crate::broker::GrantRecord::from_binding(
-                &binding,
-                crate::broker::Decision::Allow,
-                crate::broker::GrantDuration::Always,
-                crate::broker::GrantSource::User,
-                "exact allow",
-            ));
+            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            monitor.seed_grants_for_test(
+                [crate::broker::GrantRecord::from_binding(
+                    &binding,
+                    crate::broker::Decision::Allow,
+                    crate::broker::GrantDuration::Always,
+                    crate::broker::GrantSource::User,
+                    "exact allow",
+                )],
+                TestGrantSeed::Live,
+            );
+            let store = monitor.grant_store();
             let request = crate::broker::PermissionRequest::exact(&binding);
             match h.app.pane_ceiling(pane) {
                 Ok(posture) => {
@@ -4220,7 +4226,7 @@ mod tests {
         );
         let watcher = worker(&mut h, &root, "watcher", None, None);
         let timeline = crate::host::plugin_timeline::global();
-        let mut store = crate::broker::GrantStore::default();
+        let mut grants = Vec::new();
         for pane in [desktop, watcher] {
             let context_id = h.app.windows[window_of(&h, pane)].context_id;
             timeline
@@ -4237,7 +4243,7 @@ mod tests {
                 )
                 .unwrap();
             let scope = h.app.pane_authority(pane).unwrap().scope().workspace_root;
-            store.record(crate::broker::GrantRecord::event_stream_allow(
+            grants.push(crate::broker::GrantRecord::event_stream_allow(
                 &crate::broker::principal::Principal::Pane(h.app.pane_principal(pane).unwrap()),
                 crate::broker::ActorScope::User,
                 &target,
@@ -4249,7 +4255,7 @@ mod tests {
         }
         h.app.host_subscriptions =
             crate::host::event_subscriptions::HostSubscriptionService::new_for_test(
-                store, timeline,
+                grants, timeline,
             );
         let subscribe = |h: &mut HostHarness, pane: PaneId| {
             let pid = pid_of(h, pane);
@@ -4353,14 +4359,18 @@ mod tests {
                 call_id: "scope-1632".to_string(),
                 operation_id: String::new(),
             };
-            let mut store = crate::broker::GrantStore::default();
-            store.record(crate::broker::GrantRecord::from_binding(
-                &binding(granted),
-                crate::broker::Decision::Allow,
-                crate::broker::GrantDuration::Always,
-                crate::broker::GrantSource::User,
-                "scoped",
-            ));
+            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            monitor.seed_grants_for_test(
+                [crate::broker::GrantRecord::from_binding(
+                    &binding(granted),
+                    crate::broker::Decision::Allow,
+                    crate::broker::GrantDuration::Always,
+                    crate::broker::GrantSource::User,
+                    "scoped",
+                )],
+                TestGrantSeed::Live,
+            );
+            let store = monitor.grant_store();
             store.evaluate_at(
                 &crate::broker::PermissionRequest::exact(&binding(workspace)),
                 None,

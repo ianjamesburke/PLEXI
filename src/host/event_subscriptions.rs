@@ -764,7 +764,7 @@ impl HostSubscriptionService {
         let posture = PermissionPosture::load_from_config(config_dir);
         log::info!(
             "HostSubscriptionService: {} grant record(s), posture={}",
-            monitor.store().records().len(),
+            monitor.grant_store().records().len(),
             posture.is_some()
         );
         Self {
@@ -774,12 +774,15 @@ impl HostSubscriptionService {
         }
     }
 
-    /// Construct a service with an explicit grant store + timeline for tests,
+    /// Construct a service with grant fixtures and a timeline for tests,
     /// bypassing disk loading.
     #[cfg(test)]
-    pub fn new_for_test(grant_store: GrantStore, timeline: Arc<Mutex<PluginTimeline>>) -> Self {
+    pub fn new_for_test(
+        grants: impl IntoIterator<Item = GrantRecord>,
+        timeline: Arc<Mutex<PluginTimeline>>,
+    ) -> Self {
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
-        *monitor.store() = grant_store;
+        monitor.seed_grants_for_test(grants, crate::broker::gate::TestGrantSeed::Live);
         Self {
             monitor,
             posture: None,
@@ -806,23 +809,8 @@ impl HostSubscriptionService {
         child_pane_id: u64,
         workspace_root: &Path,
     ) {
-        let target = format!(
-            "{}::{}",
-            crate::host::pane_lifecycle::PUBLISHER,
-            crate::host::pane_lifecycle::STREAM
-        );
-        let mut grant = GrantRecord::event_stream_allow(
-            &crate::broker::principal::Principal::Pane(parent.clone()),
-            ActorScope::User,
-            &target,
-            workspace_root,
-            GrantDuration::Session,
-            GrantSource::Session,
-            Some(self.monitor.session_id().to_owned()),
-        );
-        grant.resource_scope = ResourceScope::Pane;
-        grant.resource_id = Some(child_pane_id.to_string());
-        self.monitor.store().record(grant);
+        self.monitor
+            .record_child_lifecycle_allow(parent, child_pane_id, workspace_root);
     }
 
     /// Resolve host-stamped identity, validate the requested streams are
@@ -1112,23 +1100,13 @@ impl HostSubscriptionService {
                     .as_ref()
                     .ok_or("a standing grant needs the person's decision")?
                     .admit(&request_id.to_string(), choice.decision_key())?;
-                let duration = lifetime.standing_duration();
-                let records = targets
-                    .iter()
-                    .map(|target| {
-                        GrantRecord::event_stream_allow(
-                            &principal,
-                            ActorScope::User,
-                            target,
-                            &workspace_root,
-                            duration,
-                            GrantSource::User,
-                            (duration == GrantDuration::Session)
-                                .then(|| self.monitor.session_id().to_owned()),
-                        )
-                    })
-                    .collect();
-                self.monitor.store().save_decisions(records, evidence)
+                self.monitor.save_event_grants(
+                    &principal,
+                    &workspace_root,
+                    &targets,
+                    lifetime.standing_duration(),
+                    evidence,
+                )
             })();
             if let Err(message) = saved {
                 log::info!("event_subscriptions: grant for {owner} refused: {message}");
@@ -1337,7 +1315,7 @@ impl HostSubscriptionService {
             }
         }
         let decision = evaluate_publish(
-            &self.monitor.store(),
+            &self.monitor.grant_store(),
             self.posture.as_ref(),
             req.workspace_root_override.as_deref(),
             &req.plugin_id,
@@ -1528,10 +1506,12 @@ mod tests {
     #[test]
     fn subscribe_succeeds_with_grant() {
         let timeline = timeline_with_stream();
-        let mut store = GrantStore::default();
-        store.record(allow_grant("event-test", "event-probe::probe.tick"));
+        let service = HostSubscriptionService::new_for_test(
+            [allow_grant("event-test", "event-probe::probe.tick")],
+            Arc::clone(&timeline),
+        );
         let res = evaluate_and_record_subscription(
-            &store,
+            &service.monitor().grant_store(),
             None,
             Some(Path::new("/tmp/ws")),
             &timeline,
@@ -1551,26 +1531,27 @@ mod tests {
     }
 
     fn granted_service(timeline: Arc<Mutex<PluginTimeline>>) -> HostSubscriptionService {
-        let mut store = GrantStore::default();
         // Grant both the pane-derived (CLI) and override (MCP) identities, for
         // both read (subscribe) and write (publish) targets — the two are
         // distinct grant targets and never satisfy each other.
-        store.record(allow_grant("event-test", "event-probe::probe.tick"));
-        store.record(allow_grant("mcp:host", "event-probe::probe.tick"));
-        store.record(allow_grant("event-test", "publish:event-probe::probe.tick"));
-        store.record(allow_grant("mcp:host", "publish:event-probe::probe.tick"));
-        HostSubscriptionService::new_for_test(store, timeline)
+        HostSubscriptionService::new_for_test(
+            [
+                allow_grant("event-test", "event-probe::probe.tick"),
+                allow_grant("mcp:host", "event-probe::probe.tick"),
+                allow_grant("event-test", "publish:event-probe::probe.tick"),
+                allow_grant("mcp:host", "publish:event-probe::probe.tick"),
+            ],
+            timeline,
+        )
     }
 
     #[test]
     fn view_subscription_uses_view_actor_for_broker_and_pane_for_delivery() {
         let timeline = timeline_with_stream();
-        let mut store = GrantStore::default();
         let mut grant = allow_grant("notes-app", "event-probe::probe.tick");
         grant.actor = Principal::plugin("notes-app", None).into();
         grant.workspace_root = Some(PathBuf::from("/workspace/notes"));
-        store.record(grant);
-        let service = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+        let service = HostSubscriptionService::new_for_test([grant], Arc::clone(&timeline));
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         let request = HostSubscribeRequest {
             publisher_plugin_id: "event-probe".to_string(),
@@ -1788,8 +1769,7 @@ mod tests {
     fn consent_allow_once_records_session_subscription() {
         let timeline = timeline_with_stream();
         // No grant + no posture → broker default Ask.
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let (req, rx) = subscribe_request(vec!["probe.tick".to_string()], PayloadMode::Full, None);
         let consent = svc
             .classify_subscribe_request(req)
@@ -1809,8 +1789,7 @@ mod tests {
     #[test]
     fn consent_deny_refuses_and_records_nothing() {
         let timeline = timeline_with_stream();
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let (req, rx) = subscribe_request(vec!["probe.tick".to_string()], PayloadMode::Full, None);
         let consent = svc
             .classify_subscribe_request(req)
@@ -1965,14 +1944,7 @@ mod tests {
         assert!(matches!(rx.recv().unwrap(), HostSubscribeReply::Ok { .. }));
         emit(&timeline, "probe.tick");
 
-        crate::broker::seal::reset_unverified_profile(
-            &crate::broker::custody::HostProcess::for_test(),
-            dir.path(),
-        )
-        .unwrap();
-        // As `reload_after_keychain_prompt` does: the same monitor's store is
-        // replaced by the reset file.
-        *svc.monitor().store() = GrantStore::load_or_default(dir.path()).unwrap();
+        svc.monitor().reset_grants_for_test().unwrap();
         assert!(
             svc.monitor()
                 .records_for(&Principal::Pane(admitted.authority.principal()),)
@@ -2201,8 +2173,7 @@ mod tests {
     #[test]
     fn publish_declare_ask_then_allow_once_declares() {
         let timeline = Arc::new(Mutex::new(PluginTimeline::default()));
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let decls = vec![EventStreamDecl {
             name: "foo.stream".to_string(),
             schema: serde_json::json!({"type": "object"}),
@@ -2239,8 +2210,7 @@ mod tests {
     #[test]
     fn publish_deny_refuses_and_records_nothing() {
         let timeline = timeline_with_stream();
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let (req, rx) = publish_request(
             "event-probe",
             PublishAction::Emit(Box::new(probe_event(1))),
@@ -2422,8 +2392,7 @@ mod tests {
     fn widening_or_re_recording_an_always_grant_keeps_the_live_subscription() {
         let timeline = timeline_with_stream();
         declare(&timeline, "probe.late");
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let mut subscribe = |delivery: &str, events: &[&str]| {
             let (mut req, rx) = subscribe_request_decoupled(delivery, "app-probe");
             req.event_names = events.iter().map(|e| e.to_string()).collect();
@@ -2452,7 +2421,7 @@ mod tests {
 
         let late: Vec<String> = svc
             .monitor()
-            .store()
+            .grant_store()
             .records()
             .iter()
             .filter(|r| r.target_id == "event-probe::probe.late")
@@ -2473,12 +2442,10 @@ mod tests {
     fn a_once_consent_leaves_no_unclaimed_grant_behind() {
         let timeline = timeline_with_stream();
         declare(&timeline, "probe.late");
-        let mut store = GrantStore::default();
         let admitted = pane_scope(7, &[]);
         let always = allow_pane(&admitted, "event-probe::probe.tick");
         let always_id = always.grant_id.clone();
-        store.record(always);
-        let mut svc = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([always], Arc::clone(&timeline));
         let subscribe = |svc: &mut HostSubscriptionService, events: &[&str]| {
             let names = events.iter().map(|e| e.to_string()).collect();
             let (mut req, rx) = subscribe_request(names, PayloadMode::Full, None);
@@ -2502,8 +2469,7 @@ mod tests {
     #[test]
     fn a_once_consent_is_one_registration() {
         let timeline = timeline_with_stream();
-        let mut svc =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut svc = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let subscribe = |svc: &mut HostSubscriptionService| {
             let (mut req, rx) =
                 subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
@@ -2532,12 +2498,10 @@ mod tests {
     fn queued_deliveries_are_withheld_after_scope_change_revoke_or_grant_revocation() {
         for change in ["none", "scope", "close", "grant"] {
             let timeline = timeline_with_stream();
-            let mut store = GrantStore::default();
             let admitted = pane_scope(7, &[]);
             let grant = allow_pane(&admitted, "event-probe::probe.tick");
             let grant_id = grant.grant_id.clone();
-            store.record(grant);
-            let service = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+            let service = HostSubscriptionService::new_for_test([grant], Arc::clone(&timeline));
             let (mut req, rx) =
                 subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
             req.principal = Principal::Pane(admitted.authority.principal());
@@ -2587,15 +2551,13 @@ mod tests {
     fn pane_all_streams_subscription_is_member_exact_and_scope_bound() {
         let timeline = timeline_with_stream();
         declare(&timeline, "probe.secret");
-        let mut store = GrantStore::default();
         let admitted = pane_scope(7, &[]);
         let restricted = pane_scope(7, &["event-probe::probe.secret"]);
-        for scope in [&admitted, &restricted] {
-            for stream in ["probe.tick", "probe.secret", "probe.late", "*"] {
-                store.record(allow_pane(scope, &format!("event-probe::{stream}")));
-            }
-        }
-        let service = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+        let grants = [&admitted, &restricted].into_iter().flat_map(|scope| {
+            ["probe.tick", "probe.secret", "probe.late", "*"]
+                .map(|stream| allow_pane(scope, &format!("event-probe::{stream}")))
+        });
+        let service = HostSubscriptionService::new_for_test(grants, Arc::clone(&timeline));
 
         let (mut req, rx) = subscribe_request(Vec::new(), PayloadMode::Full, None);
         req.principal = Principal::Pane(restricted.authority.principal());
@@ -2641,8 +2603,7 @@ mod tests {
         );
 
         // Delayed consent: admitted in one scope, answered in another.
-        let mut service =
-            HostSubscriptionService::new_for_test(GrantStore::default(), Arc::clone(&timeline));
+        let mut service = HostSubscriptionService::new_for_test([], Arc::clone(&timeline));
         let admitted = pane_scope(7, &[]);
         let (mut req, rx) = subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
         req.principal = Principal::Pane(admitted.authority.principal());

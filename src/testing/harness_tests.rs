@@ -12388,14 +12388,15 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
                     .expect("remember consent grant");
                 continue;
             }
-            let mut store = monitor.store();
-            store.record(crate::broker::GrantRecord::plugin_capability(
-                "hostile-messages-probe",
-                tmp.path(),
-                crate::app::permissions::Capability::try_from(capability).expect(capability),
-                crate::broker::Decision::Allow,
-            ));
-            store.save();
+            monitor.seed_grants_for_test(
+                [crate::broker::GrantRecord::plugin_capability(
+                    "hostile-messages-probe",
+                    tmp.path(),
+                    crate::app::permissions::Capability::try_from(capability).expect(capability),
+                    crate::broker::Decision::Allow,
+                )],
+                crate::broker::gate::TestGrantSeed::Seal,
+            );
         }
     }
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
@@ -17512,7 +17513,7 @@ mod attention_review {
         let mut h = HostHarness::new();
         h.run_frames(2);
         let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
-        let grants_before = monitor.store().records().len();
+        let grants_before = monitor.grant_store().records().len();
 
         let ask_file =
             crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-ask", "json");
@@ -17578,7 +17579,7 @@ mod attention_review {
                 .as_deref(),
             Some("9:16")
         );
-        assert_eq!(monitor.store().records().len(), grants_before);
+        assert_eq!(monitor.grant_store().records().len(), grants_before);
 
         // Complete continuation and reconcile by session_id
         let comp_file =

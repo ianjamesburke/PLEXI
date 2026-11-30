@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use crate::broker::gate::{self, Admission, AdmitRequest, PermissionMonitor};
-use crate::broker::{
-    ActorScope, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource, ResourceScope,
-    TargetType,
-};
+use crate::broker::{ActorScope, ExactBinding, ResourceScope, TargetType};
+#[cfg(test)]
+use crate::broker::{Decision, GrantDuration, GrantRecord, GrantSource};
 
 const TOOL: &str = "host.files.edit";
 
@@ -185,8 +186,7 @@ pub fn allow_edit(agent: &str, path: &Path, old: &str, new: &str) -> Result<(), 
         &grant_id,
     );
     let mon = monitor()?;
-    mon.store().record(record);
-    mon.store().save();
+    mon.seed_grants_for_test([record], TestGrantSeed::Seal);
     log::info!(
         "changes: recorded allow agent={} path={} tool={TOOL} grant={grant_id}",
         edit.agent_id,
@@ -210,16 +210,7 @@ pub fn authorize_accept(id: &str) -> Result<(), String> {
     )?;
     let bound = binding(&edit)?;
     let grant_id = format!("grant_{}", uuid::Uuid::new_v4());
-    let record = GrantRecord::from_binding(
-        &bound,
-        Decision::Allow,
-        GrantDuration::Once,
-        GrantSource::Delegated,
-        &grant_id,
-    );
-    let mon = monitor()?;
-    mon.store().record(record);
-    mon.store().save();
+    monitor()?.record_change_accept(&bound, &grant_id);
     log::info!(
         "changes: recorded once accept grant id={} path={} grant={grant_id}",
         set.id,

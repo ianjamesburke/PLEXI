@@ -5225,7 +5225,7 @@ default = true
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir())
             .expect("permission monitor");
         assert!(
-            monitor.store().records().is_empty(),
+            monitor.grant_store().records().is_empty(),
             "no prior launch grants"
         );
         // Restore is admission-checked (stint 1398): allow the installed copy,
@@ -5370,7 +5370,7 @@ default = true
         assert!(
             crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir())
                 .expect("monitor")
-                .store()
+                .grant_store()
                 .records()
                 .is_empty(),
             "invalid manifest must mint nothing"

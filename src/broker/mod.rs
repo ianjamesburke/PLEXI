@@ -1163,12 +1163,12 @@ impl GrantStore {
     /// Test-only: the host's one store is the permission monitor's; nothing
     /// in the host loads a private copy of `grants.toml` (stint 1716).
     #[cfg(test)]
-    pub fn load_or_default(config_dir: &Path) -> Result<Self, custody::NotHostProcess> {
+    fn load_or_default(config_dir: &Path) -> Result<Self, custody::NotHostProcess> {
         let host = custody::host_process()?;
         Ok(Self::load_sealed(&host, config_dir))
     }
 
-    pub(in crate::broker) fn load_sealed(host: &custody::HostProcess, config_dir: &Path) -> Self {
+    fn load_sealed(host: &custody::HostProcess, config_dir: &Path) -> Self {
         if let Err(error) = seal::ensure_readable_mac_key(host, config_dir) {
             if host_key::is_key_unreadable(&error) {
                 log::info!(
@@ -1274,7 +1274,7 @@ impl GrantStore {
     /// generalized records. Loss-free (every parseable entry maps) and
     /// idempotent (entries already represented are skipped). Returns the
     /// number of records added. The legacy store is never mutated.
-    pub fn migrate_legacy(&mut self, legacy: &PermissionStore) -> usize {
+    fn migrate_legacy(&mut self, legacy: &PermissionStore) -> usize {
         let mut added = 0;
         for (plugin_id, workspace, cap, state) in legacy.iter_entries() {
             let record = GrantRecord::plugin_capability(
@@ -1318,12 +1318,12 @@ impl GrantStore {
     }
 
     /// Keep closed identities retired when the verified disk state is reloaded.
-    pub(super) fn replace_loaded(&mut self, mut loaded: Self) {
+    fn replace_loaded(&mut self, mut loaded: Self) {
         loaded.retired_panes = std::mem::take(&mut self.retired_panes);
         *self = loaded;
     }
 
-    pub(super) fn retire_pane(&mut self, pane: &principal::PanePrincipal) {
+    fn retire_pane(&mut self, pane: &principal::PanePrincipal) {
         self.retired_panes.insert(pane.actor_id().to_owned());
         self.records_mut().retain(|record| !record.belongs_to_pane(pane));
     }
@@ -1341,7 +1341,7 @@ impl GrantStore {
     /// Append-or-replace a grant. An existing record with the same identity
     /// (actor, target, workspace, source) is replaced so user decisions
     /// update in place instead of accumulating contradictions.
-    pub fn record(&mut self, record: GrantRecord) {
+    fn record(&mut self, record: GrantRecord) {
         if !cfg!(test) && record.needs_decision_evidence() {
             log::error!(
                 "grant_store: refused a user-sourced grant for {} on {} with no desktop evidence",
@@ -1357,7 +1357,7 @@ impl GrantStore {
 
     /// Record a row the person decided, on the evidence the surface showing
     /// the request issued (stint 1285).
-    pub(crate) fn record_decided(
+    fn record_decided(
         &mut self,
         record: GrantRecord,
         decision: consent::CoveredDecision<'_>,
@@ -1367,7 +1367,7 @@ impl GrantStore {
         }
     }
 
-    pub(crate) fn try_record_decided(
+    fn try_record_decided(
         &mut self,
         record: GrantRecord,
         _decision: consent::CoveredDecision<'_>,
@@ -1377,7 +1377,7 @@ impl GrantStore {
 
     /// An ephemeral decision needs no disk write. Every write still projects
     /// the entire live store through the checked snapshot.
-    pub(crate) fn save_decisions(
+    fn save_decisions(
         &mut self,
         records: Vec<GrantRecord>,
         _decision: consent::CoveredDecision<'_>,
@@ -1461,7 +1461,7 @@ impl GrantStore {
 
     /// Replace every capability row for this plugin, workspace, and id, whatever
     /// its source. A human click and an auto-grant are one row.
-    pub fn upsert_capability(
+    fn upsert_capability(
         &mut self,
         plugin_id: &str,
         workspace_root: &Path,
@@ -1493,7 +1493,7 @@ impl GrantStore {
     /// Remove every grant for `(actor_type, actor_id, target_id)` regardless
     /// of workspace, source, or duration. Returns the number of records
     /// removed. The caller decides whether to `save()`.
-    pub fn revoke(&mut self, actor_type: ActorType, actor_id: &str, target_id: &str) -> usize {
+    fn revoke(&mut self, actor_type: ActorType, actor_id: &str, target_id: &str) -> usize {
         let before = self.file.data.records.len();
         self.file.data.records.retain(|r| {
             !(r.actor.kind() == actor_type && r.actor.id() == actor_id && r.target_id == target_id)
@@ -1512,14 +1512,14 @@ impl GrantStore {
 
     /// Mutable records. Callers that revoke or consume a one-shot hold the
     /// monitor admission lock first.
-    pub fn records_mut(&mut self) -> &mut Vec<GrantRecord> {
+    fn records_mut(&mut self) -> &mut Vec<GrantRecord> {
         &mut self.file.data.records
     }
 
     /// Atomically write a sealed file. No-op for path-less test stores.
     ///
     /// Host only: the custody token is the one this store was loaded with.
-    pub fn try_save(&self) -> Result<(), String> {
+    fn try_save(&self) -> Result<(), String> {
         let Some(host) = self.custody.as_ref() else {
             if self.file.path.as_os_str().is_empty() {
                 return Ok(());
@@ -1532,7 +1532,7 @@ impl GrantStore {
     }
 
     /// Atomically write a sealed file. No-op for path-less test stores.
-    pub fn save(&self) {
+    fn save(&self) {
         let label = self.file.label();
         if let Err(error) = self.try_save() {
             log::error!(
@@ -1602,7 +1602,7 @@ impl GrantStore {
 
     /// The first unclaimed once allow that answers `req`, claimed for
     /// `use_id`: spent, and bound so only that use matches it again.
-    pub(crate) fn claim_once(&mut self, req: &PermissionRequest, now: i64, use_id: &str) -> Option<String> {
+    fn claim_once(&mut self, req: &PermissionRequest, now: i64, use_id: &str) -> Option<String> {
         let row = self.file.data.records.iter_mut().find(|r| {
             r.duration == GrantDuration::Once
                 && !r.consumed
@@ -1816,6 +1816,9 @@ mod cli_operation_tests;
 
 #[cfg(test)]
 mod custody_guard_tests;
+
+#[cfg(test)]
+mod grant_writer_guard_tests;
 
 #[cfg(test)]
 mod claim_order_guard_tests;

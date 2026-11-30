@@ -37,6 +37,8 @@ pub mod memory;
 pub mod runs;
 pub(crate) mod team;
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use crate::broker::{
     ActorScope, ActorType, Decision, GrantDuration, PermissionPosture,
     PermissionRequest, TargetType,
@@ -1287,7 +1289,7 @@ impl AgentHost {
             }
             log::info!(
                 "agent: workspace reload kept the live permission monitor ({} grant(s))",
-                self.monitor.store().records().len()
+                self.monitor.grant_store().records().len()
             );
         }
         let Some(root) = workspace_root else {
@@ -1521,7 +1523,10 @@ impl AgentHost {
                     &tool.name,
                     Some(&self.workspace_root),
                 );
-                let decision = self.monitor.store().evaluate(&req, Some(&agent.def.posture));
+                let decision = self
+                    .monitor
+                    .grant_store()
+                    .evaluate(&req, Some(&agent.def.posture));
                 if decision == Decision::Deny {
                     log::info!(
                         "agent[{}]: tool '{}' withheld from turn (deny)",
@@ -1700,7 +1705,6 @@ impl AiBroker for InertAiBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::GrantStore;
 
     const SETTINGS: &str = r#"
 [agent]
@@ -2288,15 +2292,18 @@ default_tier = "low"
             "move.undone",
             "game.ended",
         ] {
-            host.monitor.store().record(GrantRecord::event_stream_allow(
-                &crate::broker::principal::Principal::agent("chess-opponent").unwrap(),
-                ActorScope::User,
-                &format!("chess::{event}"),
-                ws.path(),
-                GrantDuration::Always,
-                GrantSource::User,
-                None,
-            ));
+            host.monitor.seed_grants_for_test(
+                [GrantRecord::event_stream_allow(
+                    &crate::broker::principal::Principal::agent("chess-opponent").unwrap(),
+                    ActorScope::User,
+                    &format!("chess::{event}"),
+                    ws.path(),
+                    GrantDuration::Always,
+                    GrantSource::User,
+                    None,
+                )],
+                TestGrantSeed::Live,
+            );
         }
         assert!(host.agents.is_empty());
 
@@ -2378,7 +2385,7 @@ default_tier = "low"
             if event == "move.played" {
                 played = Some(grant.grant_id.clone());
             }
-            host.monitor.store().record(grant);
+            host.monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
         }
         host.reload_workspace(Some(ws.path().to_path_buf()), 1);
         assert_eq!(host.agents[0].subscription_ids.len(), 1);
@@ -2465,7 +2472,7 @@ default_tier = "low"
             "grant_scope",
         );
         record.args_unbound = true;
-        host.monitor.store().record(record);
+        host.monitor.seed_grants_for_test([record], TestGrantSeed::Live);
 
         host.reload_workspace(Some(ws.path().to_path_buf()), 1);
 
@@ -2696,10 +2703,13 @@ enabled = ["before-turn"]
         );
         assert!(!legacy_workspace_agents_dir(ws.path()).unwrap().exists());
         assert!(!writer.posture.allow.is_empty());
-        assert!(GrantStore::load_or_default(profile.path())
-            .unwrap()
-            .records()
-            .is_empty());
+        assert!(
+            crate::broker::gate::PermissionMonitor::open_profile(profile.path())
+                .unwrap()
+                .grant_store()
+                .records()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2742,8 +2752,9 @@ enabled = ["before-turn"]
             1
         );
         assert!(
-            GrantStore::load_or_default(profile.path())
+            crate::broker::gate::PermissionMonitor::open_profile(profile.path())
                 .unwrap()
+                .grant_store()
                 .records()
                 .is_empty(),
             "settings allow lists and leftover grant files do not authorize"

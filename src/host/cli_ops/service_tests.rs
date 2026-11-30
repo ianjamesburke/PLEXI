@@ -1115,7 +1115,7 @@ fn failed_grant_persistence_launches_nothing() {
     {
         // A sealed profile, so an unreadable key makes the next save fail.
         let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
-        monitor.store().try_save().expect("seal profile");
+        monitor.seed_grants_for_test([], crate::broker::gate::TestGrantSeed::Seal);
         monitor.note_denial(
             &crate::broker::principal::RecordOwner::stored(
                 crate::broker::ActorType::Agent,
