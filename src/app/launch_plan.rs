@@ -3002,6 +3002,70 @@ mod tests {
         assert_eq!(observed.get(&agent), Some(&(None, false)));
     }
 
+    /// What a Finder duplicate does: every file, at a new path.
+    fn copy_folder(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Stint 1878: a duplicated project keeps the original's workspace id and
+    /// injection list; its terminals must not get the original's values.
+    #[test]
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_copied_folder() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join(format!("original-{}", uuid::Uuid::new_v4()));
+        let copy = parent.path().join("original copy");
+        let secret = "PLEXI_TEST_COPIED_FOLDER_SECRET_1878";
+        terminal_secret_workspace(&original, secret);
+        h.app.set_context_root(original.clone(), None);
+
+        let launch = spec(&h, "split_h", None, None);
+        let owned = launch_observed(&mut h, &launch);
+        assert_eq!(
+            owned.env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE),
+            "the original resolves its own secret"
+        );
+
+        copy_folder(&original, &copy);
+        let context = push_context(&mut h, "copy", None);
+        let pos = h.app.router.position(|c| c.context_id == context).unwrap();
+        h.app.router.get_mut(pos).root = copy.clone();
+        let win = push_window(&mut h, context, 0);
+        let panes = views(&mut h, 1);
+        lay_out(&mut h, win, panes);
+
+        let mut launch = spec(&h, "split_h", None, Some("copy"));
+        launch.cwd = Some(copy.clone());
+        let copied = launch_observed(&mut h, &launch);
+        assert_eq!(h.app.windows[window_of(&h, copied.pane)].context_id, context);
+        assert_eq!(copied.cwd, Some(copy.clone()));
+        assert!(
+            copied.reads.iter().any(|(kind, root)| *kind == "terminal"
+                && *root == crate::platform::path::canonical_or_self(&copy)),
+            "the copy's own root was the one consulted: {:?}",
+            copied.reads
+        );
+        assert!(
+            !copied.env.contains_key(secret),
+            "the copy's terminal received the original's secret"
+        );
+        assert!(copied
+            .env
+            .values()
+            .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
