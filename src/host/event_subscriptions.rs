@@ -423,7 +423,9 @@ fn mint_delivery_permit(
     use crate::broker::permit::{mint_pane, mint_unbound, DeliverEvents};
     let target = DeliverEvents::target(subscriber_type, subscriber_id, publisher_plugin_id);
     match authority {
-        SubscriberAuthority::Pane(admitted) => mint_pane(admitted.clone(), target, coverage),
+        SubscriberAuthority::Pane(admitted) => {
+            mint_pane(admitted.clone(), target, coverage).map_err(Into::into)
+        }
         SubscriberAuthority::Plugin => Ok(mint_unbound("plugin", target, coverage)),
         SubscriberAuthority::Run => Ok(mint_unbound("run", target, coverage)),
         SubscriberAuthority::External => Ok(mint_unbound("external", target, coverage)),
@@ -506,13 +508,12 @@ impl SubscriberAuthority {
     /// The pane grant's ceiling, or a refusal for a sealed or revoked one.
     fn ceiling(&self) -> Result<Option<PermissionPosture>, String> {
         match self {
-            Self::Pane(admitted) => admitted.current().and_then(|authority| {
-                authority
-                    .grant()
-                    .posture()
-                    .map(|p| p.cloned())
-                    .map_err(|sealed| sealed.to_string())
-            }),
+            Self::Pane(admitted) => admitted
+                .current()?
+                .grant()
+                .posture()
+                .map(|p| p.cloned())
+                .map_err(|sealed| sealed.to_string()),
             Self::Plugin | Self::Run | Self::External => Ok(None),
             Self::Sealed => Err(crate::broker::pane_authority::SealedAuthority {
                 reason: crate::broker::pane_authority::SealReason::Unestablished,
@@ -850,15 +851,19 @@ impl HostSubscriptionService {
         }
         let subscriber = req.principal.clone();
         if let Principal::Pane(owner) = &subscriber {
-            let current = req
+            let live = req
                 .subscriber_authority
                 .admitted()
-                .and_then(|scope| scope.current().ok().map(|live| live.principal()));
-            if current.as_ref() != Some(owner) {
-                log::info!("event_subscriptions: refused subscription with stale pane authority");
-                let _ = req.reply.send(HostSubscribeReply::Err {
-                    message: "missing live subscriber authority".into(),
-                });
+                .map(|scope| scope.current().map(|live| live.principal()))
+                .transpose();
+            let refusal = match live {
+                Ok(Some(current)) if &current == owner => None,
+                Ok(_) => Some("missing live subscriber authority".into()),
+                Err(error) => Some(error.request_error()),
+            };
+            if let Some(message) = refusal {
+                log::info!("event_subscriptions: refused subscription: {message}");
+                let _ = req.reply.send(HostSubscribeReply::Err { message });
                 return None;
             }
         }
@@ -1087,7 +1092,10 @@ impl HostSubscriptionService {
         // Consent applies to the scope the request was admitted under.
         if let Some(stale) = admitted.as_ref().and_then(|a| a.current().err()) {
             log::info!("event_subscriptions: consent for '{subscriber_id}' refused: {stale}");
-            action.reject(format!("consent no longer applies: {stale}"));
+            action.reject(format!(
+                "consent no longer applies: {}",
+                stale.request_error()
+            ));
             return;
         }
 
@@ -2100,6 +2108,7 @@ mod tests {
             window_id: 1,
             peer: PeerWitness::capture(std::process::id()),
             authority: Arc::clone(&admitted.authority),
+            scope_revision: admitted.revision,
         });
         let request = |name: &str| {
             let mut event = probe_event(3);

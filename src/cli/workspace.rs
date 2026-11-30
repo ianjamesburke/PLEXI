@@ -286,7 +286,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
                 Some("revoked") => "revoked",
                 _ => "denied",
             };
-            GlobalSecret::Unavailable(reason.into())
+            GlobalSecret::Unavailable(refusal.host_message().unwrap_or(reason).into())
         }
         Ok(HostReply::Refused(refusal)) => GlobalSecret::Unavailable(refusal.coded_reason()),
         Ok(HostReply::Transport(error)) => GlobalSecret::Unavailable(error.to_string()),
@@ -315,7 +315,9 @@ fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
     };
     match reply {
         HostReply::Transport(_) => Err(unconfirmed()),
-        HostReply::Refused(refusal) if refusal.fields["status"] == "denied" => {
+        HostReply::Refused(refusal)
+            if refusal.fields["status"] == "denied" && refusal.host_message().is_none() =>
+        {
             match refusal.fields["reason"].as_str() {
                 Some("denied") => eprintln!("Request denied"),
                 Some("expired") => eprintln!("Approval expired"),
@@ -771,6 +773,7 @@ pub(super) fn request_bundle(
     label: &str,
     request: Value,
 ) -> Result<plexi_protocol::ApprovedBundle, i32> {
+    use super::reply::report_error;
     use plexi_protocol::SecretBundleReply as Reply;
     let body = receive_secret(label, request, |reply| reply.map(zeroize::Zeroizing::new))?
         .map_err(|_| {
@@ -787,15 +790,22 @@ pub(super) fn request_bundle(
             }
             Err(1)
         }
-        Ok(Reply::Denied { reason }) => {
-            eprintln!(
-                "{label}: request denied ({}). Review the request in Plexi.",
-                reason.as_deref().unwrap_or("permission denied")
-            );
-            Err(1)
-        }
-        Ok(Reply::Error { error }) => {
-            eprintln!("{label}: {error}");
+        Ok(
+            Reply::Denied {
+                error: Some(error), ..
+            }
+            | Reply::Error { error },
+        ) => Err(report_error(&error, &mut std::io::stderr().lock())),
+        Ok(Reply::Denied {
+            reason,
+            error: None,
+        }) => {
+            let reason = reason.as_deref().unwrap_or("permission denied");
+            if reason == "scope_changed" {
+                eprintln!("{label}: request denied ({reason}).");
+            } else {
+                eprintln!("{label}: request denied ({reason}). Review the request in Plexi.");
+            }
             Err(1)
         }
         Err(_) => {
@@ -902,6 +912,10 @@ pub(crate) mod secret_set_tests {
             (r#"{"status":"denied"}"#, Err("denied")),
             (r#"{"status":"denied","reason":"expired"}"#, Err("expired")),
             (r#"{"status":"denied","reason":"revoked"}"#, Err("revoked")),
+            (
+                r#"{"status":"denied","reason":"scope_changed","error":"pane 42's scope changed when it was republished (revision 3 -> 4). Please send the request again."}"#,
+                Err("pane 42's scope changed when it was republished (revision 3 -> 4). Please send the request again."),
+            ),
             (
                 r#"{"ok":false,"error_code":"auth_failed"}"#,
                 Err("auth_failed"),

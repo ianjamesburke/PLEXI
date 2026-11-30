@@ -765,8 +765,9 @@ impl LivePaneAuthority {
         self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Publish a host-authorized move of the pane's context root. Both
-    /// credentials observe it at once. Returns the new revision.
+    /// Publish a host-authorized context root and return the new scope revision.
+    /// Every publish advances the revision because the workspace identity or
+    /// symlink target can change while the root path stays the same.
     pub(crate) fn publish_scope(&self, workspace_root: PathBuf) -> u64 {
         let mut scope = self.scope.write().unwrap_or_else(|e| e.into_inner());
         scope.workspace_root = workspace_root;

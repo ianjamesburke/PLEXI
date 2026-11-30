@@ -2563,9 +2563,7 @@ impl PlexiApp {
         use crate::broker::caller::SocketCaller;
         use crate::host::event_subscriptions::SubscriberAuthority;
         match caller {
-            Some(SocketCaller::Pane(pane)) => SubscriberAuthority::Pane(
-                crate::host::plugin_timeline::AdmittedScope::of(&pane.authority),
-            ),
+            Some(SocketCaller::Pane(pane)) => SubscriberAuthority::Pane(pane.admitted_scope()),
             Some(SocketCaller::External(_)) => SubscriberAuthority::External,
             Some(SocketCaller::Unidentified(_)) | None => SubscriberAuthority::Sealed,
         }

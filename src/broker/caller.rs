@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::broker::pane_authority::LivePaneAuthority;
 use crate::broker::principal::{PluginInstance, Principal};
+use crate::host::plugin_timeline::AdmittedScope;
 use crate::platform::process::{ProcInfo, ProcStart};
 use plexi_host_model::model::PaneId;
 
@@ -170,10 +171,12 @@ pub struct PaneCaller {
     /// The terminal incarnation's authority handle. A sealed grant stays
     /// sealed; a deferred action re-checks this exact handle.
     pub authority: Arc<LivePaneAuthority>,
+    /// The authority's scope revision when the host classified this peer.
+    pub scope_revision: u64,
 }
 
 /// Two pane callers are the same when they name the same panes and hold
-/// the same authority handle, not merely an equal grant.
+/// the same authority handle at the same admitted revision.
 impl PartialEq for PaneCaller {
     fn eq(&self, other: &Self) -> bool {
         self.terminal_pane == other.terminal_pane
@@ -182,12 +185,20 @@ impl PartialEq for PaneCaller {
             && self.window_id == other.window_id
             && self.peer == other.peer
             && Arc::ptr_eq(&self.authority, &other.authority)
+            && self.scope_revision == other.scope_revision
     }
 }
 
 impl Eq for PaneCaller {}
 
 impl PaneCaller {
+    pub(crate) fn admitted_scope(&self) -> AdmittedScope {
+        AdmittedScope {
+            authority: Arc::clone(&self.authority),
+            revision: self.scope_revision,
+        }
+    }
+
     /// The principal grants are stored under: the key the pane's call
     /// credential is issued as.
     pub fn principal(&self) -> Principal {

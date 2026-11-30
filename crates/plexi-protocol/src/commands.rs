@@ -263,9 +263,17 @@ pub struct ApprovedBundle {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SecretBundleReply {
     Values(ApprovedBundle),
-    Missing { names: Vec<String> },
-    Denied { reason: Option<String> },
-    Error { error: String },
+    Missing {
+        names: Vec<String>,
+    },
+    Denied {
+        reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Error {
+        error: String,
+    },
 }
 
 /// App-to-host requests — go to `route_command`.
