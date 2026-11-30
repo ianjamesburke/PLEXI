@@ -193,6 +193,13 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  REAP  $name  ($branch — MERGED, clean, pushed) [dry-run]"
   else
+    # Its build dir on the build volume goes first: once the worktree is gone,
+    # Cargo can no longer say which dir was its own.
+    if ! python3 "$REPO_ROOT/scripts/build_volume.py" remove "$wt_path"; then
+      echo "  KEEP  $name  ($branch — MERGED but its build dir could not be removed; error on stderr)"
+      ((kept++)) || true
+      continue
+    fi
     echo "  reap  $name  ($branch — MERGED, clean, pushed)"
     (cd "$REPO_ROOT" && wtp remove --with-branch --force-branch -- "$name")
   fi

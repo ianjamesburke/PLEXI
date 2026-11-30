@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Removes target/ from any worktree whose branch's PR is merged or closed.
+# Removes target/ and the build dir on the build volume from any worktree whose branch's PR is merged or closed.
 #
 # Squash-merge safe: detection is by GitHub PR state, NOT by `git branch
 # --merged alpha`. A squash-merge replays the feature branch as a single new
@@ -46,7 +46,9 @@ skipped=0
 for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR"/*-impl-* "$WORKTREES_DIR"/stint-*; do
   [[ -d "$wt_path" ]] || continue
   target_dir="$wt_path/target"
-  [[ -d "$target_dir" ]] || continue
+  build_dir=$(python3 "$REPO_ROOT/scripts/build_volume.py" path "$wt_path") ||
+    echo "warn: build dir of $wt_path left alone (error above)" >&2
+  [[ -d "$target_dir" || -n "$build_dir" ]] || continue
 
   branch=$(git -C "$wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
   if [[ -z "$branch" ]]; then
@@ -61,10 +63,14 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
     ((skipped++)) || true
   elif [[ -n "$states" ]]; then
     # Had a PR, none open → merged or closed. Reap.
-    size=$(du -sh "$target_dir" 2>/dev/null | cut -f1)
+    size=$({ du -shc "$target_dir" ${build_dir:+"$build_dir"} 2>/dev/null || true; } | tail -1 | cut -f1)
     state_label=$(paste -sd, - <<<"$states")
     echo "  clean [$size] $target_dir  ($branch — PR $state_label)"
     rm -rf "$target_dir"
+    if [[ -n "$build_dir" ]]; then
+      python3 "$REPO_ROOT/scripts/build_volume.py" remove "$wt_path" ||
+        echo "warn: build dir of $wt_path not removed (error above)" >&2
+    fi
     ((removed++)) || true
   else
     echo "  keep  $wt_path  ($branch — no PR yet, work in flight)"

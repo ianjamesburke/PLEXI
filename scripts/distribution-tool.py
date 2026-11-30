@@ -33,7 +33,7 @@ def identity():
     return {'configs': configs, 'schema': 1, 'sources': {str(p.relative_to(ROOT)): digest(p) for p in paths},
             'platform': [platform.system(), platform.machine()],
             'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
-            'flags': {k: v for k, v in os.environ.items() if k.startswith(('RUST', 'CARGO_')) and k != 'CARGO_TARGET_DIR' or k in ('CC', 'CXX', 'SDKROOT', 'DEVELOPER_DIR', 'MACOSX_DEPLOYMENT_TARGET')},
+            'flags': {k: v for k, v in os.environ.items() if k.startswith(('RUST', 'CARGO_')) and k not in ('CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR') or k in ('CC', 'CXX', 'SDKROOT', 'DEVELOPER_DIR', 'MACOSX_DEPLOYMENT_TARGET')},
             'cargo_home_config': {str(p): digest(p) for p in (Path(os.environ.get('CARGO_HOME', str(Path.home() / '.cargo'))) / n for n in ('config', 'config.toml')) if p.is_file()}}
 
 

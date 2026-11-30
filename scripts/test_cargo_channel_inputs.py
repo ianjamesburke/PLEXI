@@ -51,7 +51,7 @@ class ChannelInputs(unittest.TestCase):
         return root
 
     def build(self, root, target, *, managed=True, cwd=None, extra=(), overrides=None, nested=False):
-        env = dict(self.env, CARGO_TARGET_DIR=str(target))
+        env = dict(self.env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
         env.update(overrides or {})
         cargo = [sys.executable, str(HELPER)] if managed else ["cargo"]
         args = [*cargo, "build", "--offline", "--message-format=json", *extra]
@@ -135,8 +135,9 @@ class ChannelInputs(unittest.TestCase):
         (root / "scripts").mkdir()
         shutil.copyfile(HELPER, root / "scripts/cargo-channel-inputs.py")
         shutil.copyfile(LEASE, root / "scripts/cargo-with-lease.sh")
+        shutil.copyfile(REPO / "scripts/build_volume.py", root / "scripts/build_volume.py")
         shutil.copyfile(REPO / "scripts/run_logged.py", root / "scripts/run_logged.py")
-        env = dict(self.env, CARGO_TARGET_DIR=str(root / "target"), CARGO_NET_OFFLINE="true")
+        env = dict(self.env, CARGO_TARGET_DIR=str(root / "target"), CARGO_BUILD_BUILD_DIR=str(root / "target"), CARGO_NET_OFFLINE="true")
         command = ["just", "--justfile", str(REPO / "justfile"), "--working-directory", str(root), "clippy"]
         first = self.command(command, root, env)
         self.assertIn("cargo-channel-input:", first.stderr)
@@ -152,7 +153,7 @@ class ChannelInputs(unittest.TestCase):
 
     def test_lookup_and_read_failures_do_not_reuse_cached_input(self):
         root = self.package("failure")
-        env = dict(self.env, CARGO_TARGET_DIR=str(root / "target"))
+        env = dict(self.env, CARGO_TARGET_DIR=str(root / "target"), CARGO_BUILD_BUILD_DIR=str(root / "target"))
         missing = root / "missing.toml"
         for prefix in ([sys.executable, str(HELPER)], ["cargo"]):
             result = subprocess.run([*prefix, "build", "--offline", "--manifest-path", str(missing)], cwd=root, env=env, capture_output=True, text=True, timeout=30)

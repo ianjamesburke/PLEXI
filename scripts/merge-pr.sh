@@ -153,6 +153,8 @@ do_cleanup() {
             return 0
         fi
         echo "==> Retiring lane with recognized generated artifacts (if present)"
+        python3 "$SCRIPT_DIR/build_volume.py" remove "$WORKTREE_PATH" ||
+            echo "NOTICE: build dir of $WORKTREE_PATH not removed; run: just sweep-build-dirs delete" >&2
         git worktree remove "$WORKTREE_PATH"
     fi
     # Compare-and-delete: a commit made on the lane after the checks above

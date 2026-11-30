@@ -178,7 +178,7 @@ class CodexTargetSeed(unittest.TestCase):
         for project, label in ((warm, 'warm'), (self.worktree, 'worktree')):
             (project / 'src').mkdir(parents=True)
             (project / '.cargo').mkdir()
-            (project / '.cargo/config.toml').write_text('[build]\ntarget-dir = "target"\n')
+            (project / '.cargo/config.toml').write_text('[build]\ntarget-dir = "target"\nbuild-dir = "target"\n')
             (project / 'Cargo.toml').write_text(
                 '[workspace]\n[package]\nname="seed_probe"\nversion="0.1.0"\nedition="2021"\n'
                 '[dependencies]\nseed_dependency="0.1.0"\n'
@@ -232,7 +232,9 @@ class Lifecycle(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / 'repo'
         self.repo.mkdir()
-        self.env = {**utf8_env(), 'PLEXI_BUILD_CACHE_ROOT': str(self.root / 'cache')}
+        self.env = {**utf8_env(), 'PLEXI_BUILD_CACHE_ROOT': str(self.root / 'cache'),
+                    # A home config's build-dir is not cleared by unsetting the variable.
+                    'CARGO_BUILD_BUILD_DIR': str(self.root / 'target')}
         self.call('git', 'init', '-q')
         self.call('git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'initial', '--allow-empty')
 
@@ -242,7 +244,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_slots_retain_and_reject_unowned_target(self):
         command = ['python3', str(ROOT / 'scripts/build-cache.py'), 'pr-1',
-                   'python3', '-c', 'import os,pathlib; p=pathlib.Path(os.environ["CARGO_TARGET_DIR"]); print(p); (p/"keep").touch()']
+                   'python3', '-c', 'import os,pathlib; p=pathlib.Path(os.environ["CARGO_TARGET_DIR"]); p.mkdir(exist_ok=True); print(p); (p/"keep").touch()']
         result = self.call(*command)
         target = Path(result.stdout.splitlines()[-1])
         self.assertTrue((target / 'keep').is_file())
@@ -622,7 +624,7 @@ class Lifecycle(unittest.TestCase):
         seed_started = time.monotonic()
         shutil.copytree(target, seeded)
         seed_seconds = time.monotonic() - seed_started
-        seeded_result = build(other, {**env, 'CARGO_TARGET_DIR': str(seeded)})
+        seeded_result = build(other, {**env, 'CARGO_TARGET_DIR': str(seeded), 'CARGO_BUILD_BUILD_DIR': str(seeded)})
         print(json.dumps({'fixture': 'small real Cargo', 'warm': True, 'moved_fresh': moved, 'seeded_fresh': seeded_result, 'build_seconds_cold_warm_moved_seeded': timings, 'seed_copy_seconds': seed_seconds}))
 
 if __name__ == '__main__':
