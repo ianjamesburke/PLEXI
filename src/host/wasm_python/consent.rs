@@ -23,7 +23,7 @@ use crate::host::guest_text;
 /// of them enters the launch set, and declaring one mints no grant. Every
 /// other capability keeps the launch-set rule until stint 1238 moves all of
 /// them to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 11] = [
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 12] = [
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
@@ -35,6 +35,7 @@ pub(crate) const CONSENT_CAPABILITIES: [Capability; 11] = [
     Capability::PanesControl,
     Capability::TerminalBindings,
     Capability::PermissionsManage,
+    Capability::LogsRead,
 ];
 
 /// The raw id `show_notification` needs. It is not a [`Capability`], so no
@@ -392,7 +393,7 @@ fn answered_in_order(message: &Value) -> Option<&str> {
     message
         .get("type")
         .and_then(Value::as_str)
-        .filter(|kind| matches!(*kind, "file_read" | "file_write"))
+        .filter(|kind| matches!(*kind, "file_read" | "file_write" | "read_host_log"))
 }
 
 /// One request this pane waits on, or a run of requests it has refused whose

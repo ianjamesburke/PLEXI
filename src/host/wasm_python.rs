@@ -4397,6 +4397,12 @@ impl LivePythonPane {
             }),
             Some("file_read") => json!({"type": "file_read_result", "error": text}),
             Some("file_write") => json!({"type": "file_write_result", "error": text}),
+            Some("read_host_log") => json!({
+                "type": "host_log_result",
+                "error": text,
+                "refused": capability,
+                "path": crate::platform::logging::log_path().display().to_string(),
+            }),
             Some("open_file_picker") => {
                 self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                     request_id: message
@@ -4431,6 +4437,7 @@ impl LivePythonPane {
             Some("file_read") => self.run_file_read(message, &admitted),
             Some("file_write") => self.run_file_write(message, &admitted),
             Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
+            Some("read_host_log") => self.run_read_host_log(message, &admitted),
             Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
@@ -4933,17 +4940,23 @@ impl LivePythonPane {
     /// empty/error state. Both success and failure surface distinctly — a log
     /// the plugin cannot reach must never render as a silent blank pane.
     fn handle_read_host_log(&mut self, message: &Value) {
+        self.consent_then_run(crate::app::permissions::Capability::LogsRead, message);
+    }
+
+    fn run_read_host_log(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
         let path = crate::platform::logging::log_path();
-        let result = if !self.has_capability("logs.read") {
-            Err("missing capability logs.read".to_string())
-        } else {
-            let max_bytes = message
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
-                .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
-            read_host_log_tail(&path, max_bytes)
-        };
+        let max_bytes = message
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
+        let result = read_host_log_tail(&path, max_bytes);
+        // Text is released only while the grant stands.
+        let _live = admitted.commit()?;
         let response = match result {
             Ok(content) => json!({
                 "type": "host_log_result",
@@ -4956,9 +4969,8 @@ impl LivePythonPane {
                 "path": path.display().to_string(),
             }),
         };
-        if let Err(error) = self.runtime.send(&response) {
-            log::error!("plugin::{}: send host_log_result: {error}", self.plugin_id);
-        }
+        self.send_to_runtime(&response);
+        Ok(())
     }
 
     fn permission_entries() -> Vec<crate::broker::gate::PermissionEntry> {
@@ -14276,16 +14288,16 @@ default = true
         )
         .expect("write plugin");
         let mut config = state_test_config(app.path(), &plugin_id);
-        config.capabilities = vec!["logs.read".to_string(), "fs.read".to_string()];
+        config.capabilities = vec!["pipe.open".to_string(), "fs.read".to_string()];
         let pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        assert!(pane.has_capability("logs.read"));
+        assert!(pane.has_capability("pipe.open"));
         assert!(
             !pane.has_capability("fs.read"),
             "a consent capability is never admitted from the launch set"
         );
         assert!(!pane.has_capability("net.http"));
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=logs.read resource_class=capability decision=allow mechanism=python_launch_set"
+            "admission: principal=plugin/{plugin_id} effect=pipe.open resource_class=capability decision=allow mechanism=python_launch_set"
         )));
         // A consent capability is decided by the gate, which refuses an
         // undeclared one before asking the broker (stint 1489).

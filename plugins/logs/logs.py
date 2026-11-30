@@ -83,6 +83,10 @@ DEFAULT_STATE: dict[str, Any] = {
     "searching": False,
     "follow": True,
     "pending_force": False,
+    # A read is out; its answer can wait for the person.
+    "reading": False,
+    # The last read was refused; only the person starts another.
+    "refused": False,
     "error": None,
     "loaded": False,
 }
@@ -127,11 +131,12 @@ def _tool_set_filter(level: str) -> tools.Reply:
 
 def init(size, args) -> list:
     data = _state()
+    read = _read(data)
     log.info("logs: SDK v3 initialized — requesting host log via read_host_log effect")
     return [
         SetTitle("Logs"),
         SetTimer(TIMER_ID, POLL_MS, repeat=True),
-        ReadHostLog(TAIL_BYTES),
+        read,
         SetStatus(_status(data)),
         SetState(data),
         tools.expose(),
@@ -150,9 +155,11 @@ def update(event) -> list:
 
     if isinstance(event, TimerFired) and event.id == TIMER_ID:
         # Live tail only while following. Frozen (follow off) means the poll
-        # stops entirely — no fresh read, so the visible tail cannot move.
-        if data["follow"]:
-            return [ReadHostLog(TAIL_BYTES)]
+        # stops entirely — no fresh read, so the visible tail cannot move. A
+        # read still out, or a refusal, also stops it: another one would queue
+        # behind the person's answer, or ask again.
+        if data["follow"] and not data["reading"] and not data["refused"]:
+            return [_read(data), SetState(data)]
         return []
 
     if isinstance(event, UiAction) and event.handler_id.startswith(LEVEL_TAB + ":"):
@@ -176,7 +183,7 @@ def update(event) -> list:
             data["searching"] = False
             data["query"] = ""
             data["follow"] = True
-            return [SetState(data), SetStatus(_status(data)), ReadHostLog(TAIL_BYTES)]
+            return [_read(data), SetState(data), SetStatus(_status(data))]
         return []
 
     if key in LEVEL_KEY:
@@ -192,12 +199,12 @@ def update(event) -> list:
         if data["follow"]:
             # Resuming follow: catch up immediately instead of waiting for the
             # next poll tick.
-            return [SetState(data), SetStatus(_status(data)), ReadHostLog(TAIL_BYTES)]
+            return [_read(data), SetState(data), SetStatus(_status(data))]
     elif key == "r":
         # Force one fresh read now, even while frozen. `pending_force` lets the
         # incoming result bypass the follow-off freeze exactly once.
         data["pending_force"] = True
-        return [SetState(data), ReadHostLog(TAIL_BYTES)]
+        return [_read(data), SetState(data)]
     else:
         return []
     return [SetState(data), SetStatus(_status(data))]
@@ -241,6 +248,12 @@ def view():
     return Column(children, grow=True)
 
 
+def _read(data: dict) -> ReadHostLog:
+    data["reading"] = True
+    data["refused"] = False
+    return ReadHostLog(TAIL_BYTES)
+
+
 def _state() -> dict:
     data = dict(DEFAULT_STATE)
     for key, value in DEFAULT_STATE.items():
@@ -252,6 +265,8 @@ def _state() -> dict:
     data["query"] = str(data.get("query") or "")
     data["follow"] = bool(data.get("follow"))
     data["pending_force"] = bool(data.get("pending_force"))
+    data["reading"] = bool(data.get("reading"))
+    data["refused"] = bool(data.get("refused"))
     data["searching"] = bool(data.get("searching"))
     data["loaded"] = bool(data.get("loaded"))
     error = data.get("error")
@@ -264,6 +279,8 @@ def _apply_log_result(data: dict, result: HostLogResult) -> list:
     previous_lines = data["lines"]
     had_error = data["error"] is not None
     was_loaded = data["loaded"]
+    data["reading"] = False
+    data["refused"] = bool(result.refused)
     if result.path:
         data["path"] = result.path
     if result.error:
@@ -280,12 +297,12 @@ def _apply_log_result(data: dict, result: HostLogResult) -> list:
     # or when an explicit refresh (`r`) forced this read. Otherwise the visible
     # tail holds still.
     if was_loaded and not had_error and not data["follow"] and not forced:
-        return []
+        return [SetState(data)]
 
     content = result.content.decode("utf-8", errors="replace") if result.content else ""
     lines = _parse_log(content)
     if was_loaded and not had_error and not forced and lines == previous_lines:
-        return []  # unchanged tail — skip the repaint
+        return [SetState(data)]  # unchanged tail
     data["error"] = None
     data["lines"] = lines
     data["loaded"] = True
@@ -386,6 +403,8 @@ def _row(line: dict) -> Component:
 
 def _placeholder_text(data: dict) -> str:
     if data["error"]:
+        if data["refused"]:
+            return f"{data['error']}\nPress r to ask again."
         location = f" ({data['path']})" if data["path"] else ""
         return f"Cannot read host log{location}:\n{data['error']}"
     if not data["loaded"]:

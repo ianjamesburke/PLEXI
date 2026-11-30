@@ -22,7 +22,7 @@ const PLUGIN: &str = "consent-probe";
 
 const PROBE: &str = r#"from plexi_sdk.effects import FileRead, FileWrite, HttpFetch, OpenFilePicker, RequestCapability, SetTitle
 from plexi_sdk.events import CapabilityDenied, CapabilityGranted, FilePickCancelled, FilePicked
-from plexi_sdk.events import FileReadResult, FileWriteResult, HttpResponse
+from plexi_sdk.events import FileReadResult, FileWriteResult, HostLogResult, HttpResponse
 from plexi_sdk.ui import Column
 
 seen = []
@@ -45,6 +45,8 @@ def update(event):
         return note("write:" + ("error" if event.error else "ok"))
     if isinstance(event, FileReadResult):
         return note("read:" + ("error" if event.content is None else event.content.decode()))
+    if isinstance(event, HostLogResult):
+        return note("log:" + ("refused" if event.refused else "error" if event.error else "ok"))
     if isinstance(event, FilePicked):
         return note(f"picked:{len(event.paths)}")
     if isinstance(event, FilePickCancelled):
@@ -1294,7 +1296,7 @@ fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
     let pane = open_idle(
         &mut h,
         dir.path(),
-        "fs.read\", \"fs.write\", \"fs.pick\", \"net.http\", \"ai.query",
+        "fs.read\", \"fs.write\", \"fs.pick\", \"net.http\", \"ai.query\", \"logs.read",
     );
     let picker = Arc::new(CountingPicker(Default::default(), dir.path().join("a.txt")));
     python(&mut h, pane).picker = picker.clone();
@@ -1333,6 +1335,12 @@ fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
             None,
             json!({"type": "capability_request", "capability": "ai.query"}),
             "denied:ai.query",
+        ),
+        (
+            "logs.read",
+            None,
+            json!({"type": "read_host_log", "max_bytes": 64}),
+            "log:refused",
         ),
     ];
     let mut expected = Vec::new();
@@ -1525,6 +1533,111 @@ fn a_full_pane_still_runs_an_allowed_effect() {
         python(&mut h, pane).consent.waiting.len(),
         consent::MAX_PARKED
     );
+}
+
+/// A guest `read_host_log` handled as if the plugin had just sent it.
+fn guest_log_read(h: &mut HostHarness, pane: PaneId) {
+    python(h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 64}));
+}
+
+/// Open the idle probe declaring `logs.read`, with a host log to read.
+fn open_log_reader(h: &mut HostHarness, dir: &std::path::Path) -> PaneId {
+    let log = crate::platform::logging::log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "[2026-11-30 00:00:00] [INFO] [probe] line\n").expect("write log");
+    open_idle(h, dir, "logs.read")
+}
+
+/// Stint 1238 slice 4b. The host log is read only under a live `logs.read`:
+/// the first read asks, a standing grant answers the next, and after a revoke
+/// the read in the same open pane asks again and returns no text.
+#[test]
+fn a_revoked_log_read_parks_in_the_open_pane() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert_eq!(title(&mut h, pane), "idle", "no text before the answer");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(wait_for_title(&mut h, pane, "log:"), "log:ok");
+    guest_log_read(&mut h, pane);
+    assert_eq!(wait_for_title(&mut h, pane, "ok log:"), "log:ok log:ok");
+
+    revoke_allow("logs.read");
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    h.run_frames(10);
+    assert_eq!(title(&mut h, pane), "log:ok log:ok");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "refused"),
+        "log:ok log:ok log:refused"
+    );
+}
+
+/// `host_log_result` names no request: a second read waits behind the first
+/// one's ask, and "Grant once" answers one read.
+#[test]
+fn log_reads_are_answered_in_request_order() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    guest_log_read(&mut h, pane);
+    let first = wait_for_prompt(&mut h, pane, "logs.read");
+    assert_eq!(python(&mut h, pane).consent.waiting[1].pending_id, None);
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_eq!(wait_for_title(&mut h, pane, "log:"), "log:ok");
+    assert_ne!(wait_for_prompt(&mut h, pane, "logs.read"), first);
+}
+
+/// Launching stores no row for any consent capability, and neither the
+/// declaration nor a coarse allow row (the kind the launch mint wrote) puts
+/// one in the launch set or answers a use.
+#[test]
+fn no_consent_capability_is_granted_by_launching() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let declared: Vec<&str> = consent::CONSENT_CAPABILITIES
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), &declared.join("\", \""));
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let rows = monitor()
+        .grant_store()
+        .records()
+        .iter()
+        .filter(|row| row.actor.id() == PLUGIN)
+        .count();
+    assert_eq!(rows, 0, "launching mints no row");
+
+    monitor().seed_grants_for_test(
+        consent::CONSENT_CAPABILITIES.map(|capability| {
+            crate::broker::GrantRecord::plugin_capability(
+                PLUGIN,
+                &root,
+                capability,
+                crate::broker::Decision::Allow,
+            )
+        }),
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    let second = launch(&mut h, dir.path());
+    wait_until(&mut h, "the second pane", |h| title(h, second) == "idle");
+    assert!(python(&mut h, second).config.capabilities.is_empty());
+    for capability in declared {
+        let request = json!({"type": "capability_request", "capability": capability});
+        assert!(!python(&mut h, second).has_capability(capability));
+        assert!(
+            matches!(
+                python(&mut h, second).consent_decide(capability, &request, "pycap_test"),
+                consent::Gate::Waiting(_)
+            ),
+            "{capability} asks"
+        );
+    }
 }
 
 /// The protected pane commands: capability, guest message, and the command
