@@ -42,17 +42,21 @@ def init(_size, args):
 def update(event):
     if state.get("keyed_list", False):
         if isinstance(event, UiValueChange) and event.handler_id == "selection":
-            return [SetState({"selected_key": event.value})]
+            changes = {"selected_key": event.value}
+            if state.get("list_mode") == "remove-on-select" and event.value == "b":
+                changes["list_mode"] = "remove"
+            return [SetState(changes)]
         if isinstance(event, UiAction) and (
-            event.node_key in {"keyed-list/@grants", "grants"} and event.action_id == "open"
-            and event.handler_id == "open" and event.item_key and event.args == {}
+            event.node_key in {"grants", "other-grants"}
+            and event.action_id in {"open", "shortcut", "bound-open"} and event.action_id == event.handler_id
+            and event.item_key and event.args == {}
         ):
             return [SetState({
                 "activation": f"{state.get('activation', '')}/{event.item_key}",
                 "activated_list": event.node_key,
             })]
         if isinstance(event, KeyEvent) and event.pressed:
-            mode = {"s": "reorder", "d": "remove", "m": "duplicate"}.get(event.key)
+            mode = {"s": "reorder", "d": "remove", "m": "duplicate", "p": "reparent"}.get(event.key)
             if mode:
                 return [SetState({"list_mode": mode})]
             if event.key in {"enter", "space", "up", "down"}:
@@ -86,15 +90,24 @@ def view():
             "duplicate": ["a", "a"], "empty": [],
         }.get(mode, ["a", "b", "c"])
         rows = [ListItem(key, f"Grant {key}", f"Workspace permission {key}",
-                         actions=[Action("open", "Open entry")]) for key in keys]
+                         actions=[Action("open", "Open entry", selected_only=mode == "selected-only")])
+                for key in keys]
+        grants = SelectList(rows, key="grants", initial_selection="a" if mode != "large" else "0000",
+                            on_selection_change="selection", shortcuts={"x": "shortcut"})
+        lists = [grants]
+        if mode == "reparent":
+            other = SelectList([ListItem("a", "Other grant a", actions=[Action("open", "Open entry")])],
+                               key="other-grants", on_selection_change="selection")
+            lists = [Column([grants]), other]
         return ViewRoot([
             Text(f"Selection: {state.get('selected_key', '')}"),
             Text(f"Activations: {state.get('activation', '')}"),
             Text(f"Inventory: {mode}"),
-            Text(f"Activated list: {state.get('activated_list', '')}"),
-            SelectList(rows, key="grants", initial_selection="a" if mode != "large" else "0000",
-                       on_selection_change="selection"),
-        ], key="keyed-list", title="Permission inventory")
+            *([Text(f"Activated list: {state.get('activated_list')}")]
+              if state.get("activated_list") else []),
+            *lists,
+        ], key="keyed-list", title="Permission inventory",
+            actions=[Action("bound-open", "Open selection", selected_list="grants")] if mode == "bound-open" else [])
     if state.get("recovery", False):
         summary = f"Restored: {state.get('restored', 0)}"
         return ViewRoot(

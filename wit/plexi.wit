@@ -398,6 +398,10 @@ interface types {
         id: string,
         label: string,
         unavailable-reason: option<string>,
+        // A ViewRoot action may bind to the current selection in this list.
+        selected-list: option<string>,
+        // A ListItem action may be offered only while its row is selected.
+        selected-only: bool,
     }
 
     record view-root {
@@ -462,6 +466,8 @@ interface types {
         initial-selection: option<string>,
         // UiValueChange.value is the selected item key, or empty when cleared.
         on-selection-change: option<string>,
+        // Unmodified key and action ID. Shortcuts do not add pointer controls.
+        shortcuts: list<tuple<string, string>>,
     }
 
     // A table header is `columns`, never a child. `rows` holds body rows only.

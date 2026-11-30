@@ -233,6 +233,8 @@ pub struct ListRow<'a> {
     meta: Option<&'a str>,
     meta_reserve: &'a str,
     selected: bool,
+    option_description: Option<&'a str>,
+    trailing_id: Option<egui::Id>,
     danger_trailing: bool,
     dense: bool,
     body_color: Option<Color32>,
@@ -252,6 +254,8 @@ impl<'a> ListRow<'a> {
             meta: None,
             meta_reserve: "",
             selected: false,
+            option_description: None,
+            trailing_id: None,
             danger_trailing: false,
             dense: false,
             body_color: None,
@@ -260,6 +264,16 @@ impl<'a> ListRow<'a> {
 
     pub(crate) fn id(mut self, id: egui::Id) -> Self {
         self.id = Some(id);
+        self
+    }
+
+    pub(crate) fn selectable_option(mut self, description: &'a str) -> Self {
+        self.option_description = Some(description);
+        self
+    }
+
+    pub(crate) fn trailing_id(mut self, id: egui::Id) -> Self {
+        self.trailing_id = Some(id);
         self
     }
 
@@ -407,7 +421,7 @@ impl<'a> ListRow<'a> {
         let trailing = trailing_rect.map(|hit| {
             ui.interact(
                 hit,
-                response.id.with("_trailing_action"),
+                self.trailing_id.unwrap_or_else(|| response.id.with("_trailing_action")),
                 egui::Sense::click(),
             )
         });
@@ -426,6 +440,15 @@ impl<'a> ListRow<'a> {
                 self.body,
             )
         });
+        if let Some(description) = self.option_description {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::accesskit::Role::ListBoxOption);
+                node.set_selected(self.selected);
+                if !description.is_empty() {
+                    node.set_description(description);
+                }
+            });
+        }
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }

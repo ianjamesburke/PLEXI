@@ -196,11 +196,18 @@ def _validate_component_list(items: Any, container_name: str) -> None:
 
 @dataclass(frozen=True)
 class Action:
-    """A named action. An unavailable action displays its reason and cannot activate."""
+    """A named action. An unavailable action displays its reason and cannot activate.
+
+    A ViewRoot action can set `selected_list` to the key of a SelectList. The
+    action receives the item selected when the host accepts the input.
+    A ListItem action with `selected_only` is offered only on the selected row.
+    """
 
     id: str
     label: str
     unavailable_reason: str | None = None
+    selected_list: str | None = None
+    selected_only: bool = False
 
 
 class ViewRoot(Component):
@@ -1132,7 +1139,8 @@ class SelectList(Component):
     ``on_selection_change`` receives a ``UiValueChange`` with the selected
     item key as its value (empty when cleared). Activating a named item
     action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
-    and ``action_id``.
+    and ``action_id``. The optional ``shortcuts`` map binds unmodified
+    keys to action IDs for the selected item, without adding buttons.
 
     Existing positional lists also accept:
     - ``list[dict]`` with ``name`` (or ``label``) and optional ``description``,
@@ -1159,6 +1167,7 @@ class SelectList(Component):
         key: str | None = None,
         initial_selection: str | None = None,
         on_selection_change: str | None = None,
+        shortcuts: dict[str, str] | None = None,
     ) -> None:
         if not isinstance(items, list):
             raise TypeError(
@@ -1172,6 +1181,7 @@ class SelectList(Component):
         self.key = key
         self.initial_selection = initial_selection
         self.on_selection_change = on_selection_change
+        self.shortcuts = shortcuts if shortcuts is not None else {}
         if key is not None or any(isinstance(item, ListItem) for item in items):
             if not isinstance(key, str) or not key.strip():
                 raise _InvalidSelectListError("SelectList requires a nonblank list key")
@@ -1181,10 +1191,15 @@ class SelectList(Component):
                 raise _InvalidSelectListError("SelectList initial_selection must be a nonblank item key")
             if on_selection_change is not None and (not isinstance(on_selection_change, str) or not on_selection_change.strip()):
                 raise _InvalidSelectListError("SelectList on_selection_change must be a nonblank handler ID")
+            if not isinstance(self.shortcuts, dict) or any(
+                not isinstance(key, str) or not isinstance(action, str)
+                for key, action in self.shortcuts.items()
+            ):
+                raise _InvalidSelectListError("SelectList shortcuts must map keys to action IDs")
             self.items = list(items)
             self._validate_keyed_items()
             return
-        if initial_selection is not None or on_selection_change is not None:
+        if initial_selection is not None or on_selection_change is not None or shortcuts is not None:
             raise _InvalidSelectListError("Keyed selection options require a list key")
         for i, item in enumerate(items):
             if isinstance(item, (str, Component)):
@@ -1245,10 +1260,11 @@ class SelectList(Component):
             self._validate_keyed_items()
             return {
                 "type": "keyed_select_list",
-                "_plexi_key": self.key,
+                "_declared_list_key": self.key,
                 "items": [asdict(item) for item in self.items],
                 "initial_selection": self.initial_selection,
                 "on_selection_change": self.on_selection_change,
+                "shortcuts": list(self.shortcuts.items()),
             }
         return {
             "type": "select_list",

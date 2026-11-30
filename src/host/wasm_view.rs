@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 #[path = "wasm_view_admission.rs"]
 pub(crate) mod admission;
+#[path = "wasm_list_input.rs"]
+pub(crate) mod list_input;
 
 use crate::host::guest_text;
 use plexi_host_model::picker::RowKey;
@@ -43,7 +45,7 @@ use bindings::exports::plexi::platform::lifecycle::{
 use bindings::plexi::platform::{audio_rt_control, gpu, host_log, host_state, pipes, types};
 
 pub use types::{
-    Alignment, BadgeColor, ButtonStyle, Color, Effect, IndexedNode, InputEvent, Justify, KeyEvent,
+    Action, Alignment, BadgeColor, ButtonStyle, Color, Effect, IndexedNode, InputEvent, Justify, KeyEvent,
     Modifiers, MouseButton, MouseEvent, Point, StateSnapshot, SurfaceEvent, SystemStats,
     UiNodeData, UiTree,
 };
@@ -60,6 +62,18 @@ pub(crate) struct ListSelection {
 }
 
 impl ListSelections {
+    pub fn retain(&self, tree: &UiTree) {
+        if self.0.borrow().is_empty() {
+            return;
+        }
+        let reachable = super::node_ref::TreeIndex::new(tree.root, &tree.nodes);
+        self.0.borrow_mut().retain(|key, _| {
+            reachable.nodes.values().any(|node| {
+                node.key == *key && matches!(node.data, UiNodeData::SelectList(_))
+            })
+        });
+    }
+
     pub fn get(&self, list_key: &str) -> Option<ListSelection> {
         self.0.borrow().get(list_key).cloned()
     }
@@ -72,6 +86,13 @@ impl ListSelections {
         match self.0.borrow().get(list_key) {
             Some(selection) => selection.key.as_ref().map(RowKey::stable_id) == Some(item_key),
             None => list.initial_selection.as_deref() == Some(item_key),
+        }
+    }
+
+    pub fn selected_key(&self, list_key: &str, list: &types::SelectList) -> Option<String> {
+        match self.0.borrow().get(list_key) {
+            Some(selection) => selection.key.as_ref().map(|key| key.stable_id().to_owned()),
+            None => list.initial_selection.clone(),
         }
     }
 
@@ -1129,13 +1150,20 @@ impl WasmView {
     }
 
     pub fn view(&mut self) -> wasmtime::Result<UiTree> {
+        match self.admitted_view()? {
+            Ok(tree) => Ok(tree),
+            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+        }
+    }
+
+    pub(super) fn admitted_view(&mut self) -> wasmtime::Result<Result<UiTree, String>> {
         let tree = self.lifecycle.call_view(&mut self.store)?;
         match admission::admit(&tree) {
             Ok(()) => {
                 self.last_admitted_view = Some(tree.clone());
-                Ok(tree)
+                Ok(Ok(tree))
             }
-            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+            Err(reason) => Ok(Err(reason)),
         }
     }
 

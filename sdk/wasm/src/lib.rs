@@ -341,11 +341,14 @@ pub mod ui {
             )
         }
         /// Declare the root. The body scrolls independently of its actions.
+        /// A root action's `selected_list` binds its input to that list's selection.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
             self.push(key, UiNodeData::ViewRoot(root))
         }
 
         /// Declare a keyed list whose selection and navigation are owned by the host.
+        /// Shortcuts target the selected item. Row actions with `selected_only`
+        /// are offered only for the selected item.
         pub fn select_list(&mut self, key: impl Into<String>, list: SelectList) -> Result<u32, String> {
             let key = key.into();
             if key.trim().is_empty() {
@@ -645,6 +648,7 @@ mod tests {
             items: vec![item.clone(), item],
             initial_selection: None,
             on_selection_change: None,
+            shortcuts: Vec::new(),
         });
         assert!(result.unwrap_err().contains("duplicate item key \"grant:1\""));
         let root = tree.text("root", "Still empty");

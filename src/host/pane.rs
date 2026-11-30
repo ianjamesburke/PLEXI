@@ -275,10 +275,12 @@ impl SemanticPaneState {
         selections: &crate::host::wasm_view::ListSelections,
     ) -> Self {
         use crate::host::{node_ref, wasm_view::UiNodeData};
+        use crate::host::wasm_view::list_input::{ActionOrigin, TargetedAction};
 
         let refs = node_ref::refs(tree, epoch);
         let mut nodes = Vec::with_capacity(tree.nodes.len());
         let mut list_items = Vec::new();
+        let mut action_nodes = Vec::new();
         for node in &tree.nodes {
             let mut semantic = SemanticPaneNode {
                 r#ref: refs.get(&node.id).map(ToString::to_string),
@@ -288,6 +290,18 @@ impl SemanticPaneState {
                 for (index, item) in list.items.iter().enumerate() {
                     let id = format!("{}/item/{index}", node.id);
                     semantic.children.push(id.clone());
+                    let selected = selections.item_selected(&node.key, list, &item.key);
+                    let mut actions = Vec::new();
+                    for (index, action) in item.actions.iter().enumerate()
+                        .filter(|(_, action)| !action.selected_only || selected)
+                    {
+                        let action_id = format!("{id}/action/{index}");
+                        let reference = semantic.r#ref.as_ref().map(|_| {
+                            node_ref::action_ref(node, &item.key, action, epoch).to_string()
+                        });
+                        actions.push(action_id.clone());
+                        action_nodes.push(SemanticPaneNode::named_action(action_id, action, reference));
+                    }
                     list_items.push(SemanticPaneNode {
                         id,
                         r#ref: semantic
@@ -297,19 +311,35 @@ impl SemanticPaneState {
                         role: "list_item".to_owned(),
                         disabled: false,
                         label: Some(item.label.clone()),
-                        value: None,
-                        children: Vec::new(),
-                        selected: selections.item_selected(&node.key, list, &item.key),
+                        value: item.detail.clone(),
+                        children: actions,
+                        selected,
                         cells: Vec::new(),
                         bounds: None,
                         canvas_commands: Vec::new(),
                     });
                 }
             }
+            if let UiNodeData::ViewRoot(root) = &node.data {
+                for (index, action) in root.actions.iter().enumerate()
+                    .filter(|(_, action)| action.selected_list.is_some())
+                {
+                    let id = format!("{}/action/{index}", node.id);
+                    let target = TargetedAction::root(
+                        epoch, &node.key, action, &tree.nodes, selections, ActionOrigin::Socket,
+                    ).ok();
+                    let reference = target.map(|target| {
+                        node_ref::action_ref(node, target.item_key(), action, epoch).to_string()
+                    });
+                    semantic.children.push(id.clone());
+                    action_nodes.push(SemanticPaneNode::named_action(id, action, reference));
+                }
+            }
             nodes.push(semantic);
         }
         // Canvas metadata is joined to the arena prefix in arena order.
         nodes.extend(list_items);
+        nodes.extend(action_nodes);
         Self {
             schema_version: SEMANTIC_PANE_STATE_SCHEMA_VERSION,
             runtime_kind: "wasm".to_string(),
@@ -329,6 +359,26 @@ impl SemanticPaneState {
                     .map(semantic_canvas_command)
                     .collect();
             }
+        }
+    }
+}
+
+impl SemanticPaneNode {
+    fn named_action(
+        id: String, action: &crate::host::wasm_view::Action, reference: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            disabled: reference.is_none() || action.unavailable_reason.is_some(),
+            r#ref: reference,
+            role: "button".into(),
+            label: Some(action.label.clone()),
+            value: action.unavailable_reason.clone(),
+            children: Vec::new(),
+            selected: false,
+            cells: Vec::new(),
+            bounds: None,
+            canvas_commands: Vec::new(),
         }
     }
 }
@@ -2471,6 +2521,19 @@ impl ViewRuntime {
         }
     }
 
+    pub(crate) fn handle_list_keys(
+        &mut self,
+        input: &mut crate::app::input_router::PlexiInput,
+        pane: u64,
+        focused: egui::Id,
+    ) -> bool {
+        match self {
+            ViewRuntime::Builtin(_) => false,
+            ViewRuntime::Python(app) => app.handle_list_keys(input, pane, focused),
+            ViewRuntime::Wasm(app) => app.handle_list_keys(input, pane, focused),
+        }
+    }
+
     /// Deliver the one bare Escape that just surrendered a declarative
     /// `TextInput`'s egui focus. Ordinary key routing reserves Escape for the
     /// host CloseView binding; this narrowly-scoped path lets the field's plugin
@@ -2751,17 +2814,17 @@ impl ViewRuntime {
         }
     }
 
-    /// Activate the node `reference` names, checked and delivered in one step
-    /// against the pane's committed tree (stint 1600). `Ok` means the guest
-    /// was handed the action, or the pane holds the focus request.
+    /// Activate the node `reference` names. `Ok(None)` transfers the reply
+    /// to an in-flight Python list action that still needs a guest checkpoint.
     pub(crate) fn activate_node(
         &mut self,
         reference: &crate::host::node_ref::NodeRef,
-    ) -> Result<crate::host::node_ref::Activation, crate::host::node_ref::ActivationFailure> {
+        response_file: Option<&str>,
+    ) -> Result<Option<crate::host::node_ref::Activation>, crate::host::node_ref::ActivationFailure> {
         match self {
             ViewRuntime::Builtin(_) => Err(format!("this pane {BUILTIN_HAS_NO_NODE_REFS}").into()),
-            ViewRuntime::Python(app) => app.activate_node(reference),
-            ViewRuntime::Wasm(app) => app.activate_node(reference),
+            ViewRuntime::Python(app) => app.activate_node(reference, response_file),
+            ViewRuntime::Wasm(app) => app.activate_node(reference).map(Some),
         }
     }
 

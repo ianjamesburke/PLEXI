@@ -22,6 +22,7 @@ struct Counter {
     list_mode: Option<String>,
     selected_key: String,
     activation: String,
+    activated_list: String,
 }
 
 impl Counter {
@@ -34,6 +35,7 @@ impl Counter {
             list_mode: None,
             selected_key: "a".into(),
             activation: String::new(),
+            activated_list: String::new(),
         }
     }
 
@@ -51,21 +53,27 @@ impl Counter {
         if self.list_mode.is_some() {
             match event {
                 InputEvent::UiValueChange(change) if change.handler_id == "selection" => {
+                    if self.list_mode.as_deref() == Some("remove-on-select") && change.value == "b" {
+                        self.list_mode = Some("remove".into());
+                    }
                     self.selected_key = change.value;
                 }
-                InputEvent::UiAction(event) if event.node_key.as_deref() == Some("grants")
-                    && event.action_id.as_deref() == Some("open") && event.handler_id == "open"
+                InputEvent::UiAction(event) if matches!(event.node_key.as_deref(), Some("grants" | "other-grants"))
+                    && matches!(event.action_id.as_deref(), Some("open" | "shortcut" | "bound-open"))
+                    && event.action_id.as_deref() == Some(event.handler_id.as_str())
                     && event.args.is_empty() =>
                 {
                     if let Some(key) = event.item_key {
                         self.activation.push('/');
                         self.activation.push_str(&key);
+                        self.activated_list = event.node_key.unwrap_or_default();
                     }
                 }
                 InputEvent::Key(key) if key.pressed => match key.key.as_str() {
                     "s" => self.list_mode = Some("reorder".into()),
                     "d" => self.list_mode = Some("remove".into()),
                     "m" => self.list_mode = Some("duplicate".into()),
+                    "p" => self.list_mode = Some("reparent".into()),
                     "enter" | "space" | "up" | "down" => self.activation = "unexpected raw key".into(),
                     _ => {}
                 },
@@ -113,7 +121,11 @@ impl Counter {
             "large" => (0..4000).map(|index| format!("{index:04}")).collect(),
             _ => ["a", "b", "c"].map(str::to_owned).to_vec(),
         };
-        let mut nodes = [format!("Selection: {}", self.selected_key), format!("Activations: {}", self.activation), format!("Inventory: {mode}")]
+        let mut summary = vec![format!("Selection: {}", self.selected_key), format!("Activations: {}", self.activation), format!("Inventory: {mode}")];
+        if !self.activated_list.is_empty() {
+            summary.push(format!("Activated list: {}", self.activated_list));
+        }
+        let mut nodes = summary
             .into_iter().enumerate().map(|(index, text)| {
                 self.node(&format!("summary/{index}"), UiNodeData::Text(TextNode {
                     text, tone: Some(TextTone::Body), size: None, bold: false,
@@ -123,14 +135,45 @@ impl Counter {
         nodes.push(self.node("grants", UiNodeData::SelectList(SelectList {
             items: keys.into_iter().map(|key| ListItem {
                 label: format!("Grant {key}"), detail: Some(format!("Workspace permission {key}")),
-                key, actions: vec![Action { id: "open".into(), label: "Open entry".into(), unavailable_reason: None }],
+                key, actions: vec![Action {
+                    id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
+                    selected_list: None, selected_only: mode == "selected-only",
+                }],
             }).collect(),
             initial_selection: Some(if mode == "large" { "0000" } else { "a" }.into()),
             on_selection_change: Some("selection".into()),
+            shortcuts: vec![("x".into(), "shortcut".into())],
         })));
+        let mut body: Vec<_> = nodes.iter().map(|node| node.id).collect();
+        if mode == "reparent" {
+            let grants = body.pop().expect("keyed list appended last");
+            let wrapper = self.node("wrapper", UiNodeData::Column(ColumnNode {
+                children: vec![grants], gap: 0.0, align: Alignment::Start,
+                justify: Justify::Start, grow: false,
+            }));
+            body.push(wrapper.id);
+            nodes.push(wrapper);
+            let other = self.node("other-grants", UiNodeData::SelectList(SelectList {
+                items: vec![ListItem {
+                    key: "a".into(), label: "Other grant a".into(), detail: None,
+                    actions: vec![Action {
+                        id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
+                        selected_list: None, selected_only: false,
+                    }],
+                }],
+                initial_selection: None, on_selection_change: Some("selection".into()),
+                shortcuts: vec![],
+            }));
+            body.push(other.id);
+            nodes.push(other);
+        }
         let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
             title: Some("Permission inventory".into()), subtitle: None,
-            body: nodes.iter().map(|node| node.id).collect(), actions: vec![],
+            body,
+            actions: if mode == "bound-open" { vec![Action {
+                id: "bound-open".into(), label: "Open selection".into(),
+                unavailable_reason: None, selected_list: Some("grants".into()), selected_only: false,
+            }] } else { vec![] },
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -163,6 +206,8 @@ impl Counter {
                 id: "restore".into(),
                 label: if self.bad_view == Some("malformed") { " ".into() } else { "Restore".into() },
                 unavailable_reason: None,
+                selected_list: None,
+                selected_only: false,
             }],
         }));
         let root_id = root.id;

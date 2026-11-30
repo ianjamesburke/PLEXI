@@ -1,22 +1,14 @@
-use egui::{Id, Key, Modifiers, PointerButton, Response};
+use egui::{Id, PointerButton, Response};
 use plexi_host_model::picker::RowKey;
 
 use crate::app::input_owner::{pointer_admitted, published_frame_owner_is_pane};
 use crate::ui::focus::{self, SurfaceKey};
 use crate::ui::{button, list::ListRow};
 
-use super::super::wasm_view::bindings::plexi::platform::types::{
-    Action, ListItem, SelectList, UiActionEvent,
-};
+use super::super::wasm_view::bindings::plexi::platform::types::{Action, ListItem, SelectList};
+use super::super::wasm_view::list_input::{row_id, ActionOrigin, TargetedAction};
 use super::super::wasm_view::{list_selection_change, ListSelection};
 use super::{stable_node_id, IndexedNode, RenderResult, TreeRenderEnv};
-
-pub(crate) fn keyed_list_navigation_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::J | Key::K
-    )
-}
 
 pub(super) fn render(
     ui: &mut egui::Ui,
@@ -31,41 +23,13 @@ pub(super) fn render(
     );
     let sizing = env.in_row_measure || ui.is_sizing_pass();
     let previous = env.list_selections.get(&node.key);
-    let initial = list.initial_selection.as_deref();
-    let selected_key = match &previous {
-        None => initial,
-        Some(selection) => selection.key.as_ref().map(RowKey::stable_id),
-    };
-    let mut selected =
-        selected_key.and_then(|key| list.items.iter().position(|item| item.key == key));
-    let start = selected;
     if list.items.is_empty() && previous.is_none() {
         return;
     }
-
-    let area = egui::ScrollArea::vertical()
-        .id_salt(list_id)
-        .auto_shrink([false, true])
-        .animated(false);
-    let mut colors = *env.colors;
-    colors.bg_sidebar = colors.terminal_bg;
-    // The scoped key is the identity of a presented row. Include the current
-    // default action so a hit recorded by egui on the last pass can only
-    // activate the same item/action pair in the admitted tree. Unlike a
-    // positional hit, this remains valid when rows reorder.
-    let rows: Vec<_> = list
-        .items
-        .iter()
-        .map(|item| {
-            let key = RowKey::new("item", &item.key);
-            let action = item
-                .actions
-                .first()
-                .map(|action| (&action.id, action.unavailable_reason.is_some()));
-            let id = list_id.with((&key, action));
-            (key, id)
-        })
-        .collect();
+    let old_key = env.list_selections.selected_key(&node.key, list);
+    let mut selected = old_key
+        .as_ref()
+        .and_then(|key| list.items.iter().position(|item| item.key == *key));
     let keyboard_owned = !sizing
         && match env.surface_key {
             Some(SurfaceKey::Pane(pane)) => {
@@ -73,76 +37,96 @@ pub(super) fn render(
             }
             _ => true,
         };
-    let focused = keyboard_owned
-        .then(|| ui.memory(|memory| memory.focused()))
-        .flatten();
-    let claim_focus = previous.as_ref().is_some_and(|selection| selection.claim_focus);
-    let focused_index = if keyboard_owned && claim_focus {
-        selected
-    } else {
-        focused.and_then(|focused| rows.iter().position(|(_, id)| *id == focused))
-    };
-    let moved = focused_index.and_then(|index| move_selection(ui, index, rows.len()));
-    if moved.is_some() {
-        selected = moved;
-    }
     let pointer_owned = !sizing && pointer_admitted(ui.ctx());
-    let mut claim = selected
-        .filter(|_| moved.is_some() || (keyboard_owned && claim_focus))
-        .map(|index| rows[index].1);
-    let mut actions = Vec::new();
+    let rows: Vec<_> = list
+        .items
+        .iter()
+        .map(|item| match env.surface_key {
+            Some(SurfaceKey::Pane(pane)) => row_id(pane, &node.key, &item.key),
+            _ => list_id.with(RowKey::new("item", &item.key)),
+        })
+        .collect();
+
+    // Accept row selection against the previous hit data before presenting the
+    // current selection and its selected-only actions.
+    let mut claim = previous
+        .as_ref()
+        .is_some_and(|selection| selection.claim_focus);
+    if !sizing {
+        for (index, id) in rows.iter().enumerate() {
+            let pointer = pointer_owned
+                && ui
+                    .ctx()
+                    .read_response(*id)
+                    .is_some_and(|response| response.clicked_by(PointerButton::Primary));
+            let accesskit = keyboard_owned
+                && ui.input(|input| {
+                    input
+                        .accesskit_action_requests(*id, egui::accesskit::Action::Click)
+                        .next()
+                        .is_some()
+                });
+            if pointer || accesskit {
+                selected = Some(index);
+                claim = true;
+            }
+        }
+    }
+
+    let mut action_surfaces = Vec::new();
+    let mut colors = *env.colors;
+    colors.bg_sidebar = colors.terminal_bg;
     let scroll = selected.is_some()
-        && (previous.as_ref().and_then(|selection| selection.index) != selected || moved.is_some());
+        && (claim || previous.as_ref().and_then(|selection| selection.index) != selected);
     let mut show_rows = |ui: &mut egui::Ui| {
-        for (index, (item, (_, id))) in list.items.iter().zip(&rows).enumerate() {
+        for (index, (item, id)) in list.items.iter().zip(&rows).enumerate() {
+            let is_selected = selected == Some(index);
             let mut row = ListRow::new(&item.label)
                 .id(*id)
-                .selected(selected == Some(index));
+                .selected(is_selected)
+                .selectable_option(item.detail.as_deref().unwrap_or_default());
             if let Some(detail) = &item.detail {
                 row = row.secondary(detail);
             }
-            match item.actions.as_slice() {
+            let offered: Vec<_> = item
+                .actions
+                .iter()
+                .filter(|action| !action.selected_only || is_selected)
+                .collect();
+            match offered.as_slice() {
                 [only] if only.unavailable_reason.is_none() => {
-                    row = row.trailing_action(&only.label)
+                    row = row.trailing_action(&only.label).trailing_id(id.with((
+                        "direct",
+                        &only.id,
+                        only.selected_only,
+                    )));
                 }
                 [] => {}
-                _ => row = row.trailing_action("Actions"),
+                _ => {
+                    row = row.trailing_action("Actions").trailing_id(id.with("menu"));
+                }
             }
             let row = row.show(ui, &colors);
             if sizing {
                 continue;
             }
-            row.scroll_into_view(ui, scroll && selected == Some(index));
-            let response = row.response();
-            let pointer_click = response.clicked_by(PointerButton::Primary);
-            let default_activation = keyboard_owned
-                && (!claim_focus || selected == Some(index))
-                && response.clicked()
-                && !pointer_click;
-            if (pointer_owned && pointer_click) || default_activation {
-                selected = Some(index);
-                claim = Some(*id);
-            }
-            if let Some(action) = item.actions.first() {
-                if let Some(reason) = &action.unavailable_reason {
-                    response.clone().on_hover_text(reason);
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_description(reason.clone())
-                    });
-                } else if default_activation {
-                    activate(node, item, action, out);
-                }
+            row.scroll_into_view(ui, scroll && is_selected);
+            if let Some(reason) = offered
+                .first()
+                .and_then(|action| action.unavailable_reason.as_ref())
+            {
+                row.response().clone().on_hover_text(reason);
             }
             if let Some(trailing) = row.trailing_response() {
-                actions.push(trailing.id);
+                action_surfaces.push(trailing.id);
                 if row_actions(
                     trailing,
                     node,
                     item,
+                    &offered,
                     env,
                     out,
-                    pointer_owned,
-                    keyboard_owned,
+                    (pointer_owned, keyboard_owned, is_selected),
                 ) {
                     selected = Some(index);
                 }
@@ -150,7 +134,11 @@ pub(super) fn render(
         }
     };
     if ui.available_height().is_finite() {
-        area.show(ui, show_rows);
+        egui::ScrollArea::vertical()
+            .id_salt(list_id)
+            .auto_shrink([false, true])
+            .animated(false)
+            .show(ui, show_rows);
     } else {
         // A ViewRoot or Scrollable body already owns vertical scrolling.
         show_rows(ui);
@@ -158,31 +146,34 @@ pub(super) fn render(
     if sizing {
         return;
     }
+    let focused_row = selected.map(|index| rows[index]);
     if let (Some(surface), Some(default)) = (
         env.surface_key,
-        selected.or(Some(0)).and_then(|i| rows.get(i)),
+        focused_row.or_else(|| rows.first().copied()),
     ) {
         focus::register_list_surfaces(
             ui.ctx(),
             surface,
-            rows.iter().map(|(_, id)| *id),
-            actions,
-            default.1,
-            claim,
+            rows.iter().copied(),
+            action_surfaces,
+            default,
+            if claim && keyboard_owned {
+                focused_row
+            } else {
+                None
+            },
         );
     }
-    let old_key = if previous.is_some() {
-        selected_key
-    } else {
-        start.map(|index| rows[index].0.stable_id())
-    };
-    let new_key = selected.map(|index| rows[index].0.clone());
+    let new_key = selected.map(|index| RowKey::new("item", &list.items[index].key));
     let new_item = new_key.as_ref().map(RowKey::stable_id);
-    if let Some(event) = list_selection_change(list.on_selection_change.as_deref(), old_key, new_item)
-    {
+    if let Some(event) = list_selection_change(
+        list.on_selection_change.as_deref(),
+        old_key.as_deref(),
+        new_item,
+    ) {
         out.selection_changes.push(event);
     }
-    if old_key != new_item {
+    if old_key.as_deref() != new_item {
         ui.ctx().request_repaint();
     }
     env.list_selections.store(
@@ -190,71 +181,61 @@ pub(super) fn render(
         ListSelection {
             key: new_key,
             index: selected,
-            claim_focus: claim_focus && !keyboard_owned,
+            claim_focus: claim && !keyboard_owned,
         },
     );
-}
-
-fn move_selection(ui: &egui::Ui, index: usize, len: usize) -> Option<usize> {
-    let key = ui.input(|input| {
-        input.events.iter().find_map(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if modifiers.is_none() && keyed_list_navigation_key(*key) => Some(*key),
-            _ => None,
-        })
-    })?;
-    ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    Some(match key {
-        Key::ArrowUp | Key::K => index.saturating_sub(1),
-        Key::ArrowDown | Key::J => (index + 1).min(len - 1),
-        Key::End => len - 1,
-        _ => 0,
-    })
 }
 
 fn row_actions(
     response: &Response,
     list: &IndexedNode,
     item: &ListItem,
+    offered: &[&Action],
     env: TreeRenderEnv<'_>,
     out: &mut RenderResult,
-    pointer_owned: bool,
-    keyboard_owned: bool,
+    (pointer_owned, keyboard_owned, selected): (bool, bool, bool),
 ) -> bool {
-    let accepted = |response: &Response| {
-        response.clicked()
-            && if response.clicked_by(PointerButton::Primary) {
-                pointer_owned
-            } else {
-                keyboard_owned
-            }
+    let origin = |response: &Response| {
+        if !response.clicked() {
+            return None;
+        }
+        let origin = button_origin(response);
+        (if origin == ActionOrigin::Pointer {
+            pointer_owned
+        } else {
+            keyboard_owned
+        })
+        .then_some(origin)
+    };
+    let mut activate = |action: &Action, origin| match TargetedAction::row(
+        env.epoch, &list.key, item, action, selected, origin,
+    ) {
+        Ok(action) => {
+            out.targeted_actions.push(action);
+            true
+        }
+        Err(error) => {
+            log::info!("plugin UI action refused: {error}");
+            false
+        }
     };
     if let [only @ Action {
         unavailable_reason: None,
         ..
-    }] = item.actions.as_slice()
+    }] = offered
     {
-        if accepted(response) {
-            activate(list, item, only, out);
-            return true;
-        }
-        return false;
+        return origin(response).is_some_and(|origin| activate(only, origin));
     }
     let popup = egui::Popup::menu(response);
-    let popup = if accepted(response) || !response.clicked() {
+    let popup = if origin(response).is_some() || !response.clicked() {
         popup
     } else {
         popup.open(false)
     };
     popup
         .show(|ui| {
-            for action in &item.actions {
-                let id = Id::new((response.id, &action.id));
+            for action in offered {
+                let id = Id::new((response.id, &action.id, action.selected_only));
                 let response = ui
                     .scope_builder(
                         egui::UiBuilder::new().id_salt(id).global_scope(true),
@@ -268,15 +249,14 @@ fn row_actions(
                     .inner;
                 if let Some(reason) = &action.unavailable_reason {
                     response.ctx.accesskit_node_builder(response.id, |node| {
-                        node.set_description(reason.clone());
+                        node.set_description(reason.clone())
                     });
                     response.on_disabled_hover_text(reason);
                 } else {
                     if let Some(surface) = env.surface_key {
                         focus::register_action_surface(ui.ctx(), surface, response.id);
                     }
-                    if accepted(&response) {
-                        activate(list, item, action, out);
+                    if origin(&response).is_some_and(|origin| activate(action, origin)) {
                         ui.close();
                         return true;
                     }
@@ -287,16 +267,17 @@ fn row_actions(
         .is_some_and(|response| response.inner)
 }
 
-fn activate(list: &IndexedNode, item: &ListItem, action: &Action, out: &mut RenderResult) {
-    log::info!(
-        "plugin UI list item activated: action={}",
-        crate::host::guest_text::shown(&action.id)
-    );
-    out.named_actions.push(UiActionEvent {
-        handler_id: action.id.clone(),
-        node_key: Some(list.key.clone()),
-        action_id: Some(action.id.clone()),
-        item_key: Some(item.key.clone()),
-        args: Vec::new(),
-    });
+pub(super) fn button_origin(response: &Response) -> ActionOrigin {
+    if response.clicked_by(PointerButton::Primary) {
+        ActionOrigin::Pointer
+    } else if response.ctx.input(|input| {
+        input
+            .accesskit_action_requests(response.id, egui::accesskit::Action::Click)
+            .next()
+            .is_some()
+    }) {
+        ActionOrigin::Accessibility
+    } else {
+        ActionOrigin::ButtonKey
+    }
 }

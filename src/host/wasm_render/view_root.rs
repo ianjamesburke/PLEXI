@@ -1,4 +1,4 @@
-use egui::{Align, Rect, Vec2, pos2, vec2};
+use egui::{pos2, vec2, Align, Rect, Vec2};
 
 use crate::ui::bounded::{self, Slot};
 use crate::ui::button::{ButtonKind, ButtonSize, KitButton};
@@ -7,7 +7,8 @@ use crate::ui::style;
 use crate::ui::{focus, layout_report};
 
 use super::super::wasm_view::bindings::plexi::platform::types::{Action, UiActionEvent, ViewRoot};
-use super::{RenderResult, TreeRenderEnv, render_node};
+use super::super::wasm_view::list_input::{ActionOrigin, TargetedAction};
+use super::{render_node, RenderResult, TreeRenderEnv};
 
 const OVERFLOW_LABEL: &str = "Actions";
 
@@ -186,6 +187,7 @@ pub(super) fn render(
         in_band(ui, rect, ("body", key), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .animated(false)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = style::SPACE_SM;
                     for &child in &root.body {
@@ -240,26 +242,51 @@ fn action_response(
     button: KitButton<'_>,
     out: &mut RenderResult,
 ) -> egui::Response {
+    let target = action.selected_list.as_ref().map(|_| {
+        TargetedAction::root(
+            env.epoch,
+            key,
+            action,
+            env.nodes,
+            env.list_selections,
+            ActionOrigin::Pointer,
+        )
+    });
+    let enabled = action.unavailable_reason.is_none() && target.as_ref().is_none_or(Result::is_ok);
     let response = ui
-        .push_id((region, &action.id), |ui| {
-            ui.add_enabled(action.unavailable_reason.is_none(), button)
-        })
+        .push_id((region, &action.id), |ui| ui.add_enabled(enabled, button))
         .inner;
     if let Some(reason) = &action.unavailable_reason {
         response.clone().on_disabled_hover_text(reason);
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(reason.clone()));
-    } else {
+    } else if enabled {
         register_action(ui, env, &response);
     }
-    if action.unavailable_reason.is_none() && response.clicked() {
-        out.named_actions.push(UiActionEvent {
-            handler_id: action.id.clone(),
-            node_key: Some(key.to_owned()),
-            action_id: Some(action.id.clone()),
-            item_key: None,
-            args: Vec::new(),
-        });
+    if enabled && response.clicked() && !env.in_row_measure && !ui.is_sizing_pass() {
+        if let Some(Ok(mut target)) = target {
+            let origin = super::select_list::button_origin(&response);
+            let owned = match (origin == ActionOrigin::Pointer, env.surface_key) {
+                (true, _) => crate::app::input_owner::pointer_admitted(ui.ctx()),
+                (_, Some(focus::SurfaceKey::Pane(pane))) => {
+                    crate::app::input_owner::published_frame_owner_is_pane(ui.ctx(), pane)
+                        .unwrap_or(true)
+                }
+                _ => true,
+            };
+            if owned {
+                target.set_origin(origin);
+                out.targeted_actions.push(target);
+            }
+        } else if action.selected_list.is_none() {
+            out.named_actions.push(UiActionEvent {
+                handler_id: action.id.clone(),
+                node_key: Some(key.to_owned()),
+                action_id: Some(action.id.clone()),
+                item_key: None,
+                args: Vec::new(),
+            });
+        }
     }
     response
 }

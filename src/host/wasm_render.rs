@@ -26,7 +26,6 @@ use crate::ui::view_chrome::{self, ViewChrome};
 mod text_role;
 mod view_root;
 mod select_list;
-pub(crate) use select_list::keyed_list_navigation_key;
 pub(crate) use text_role::TextRole;
 
 const MAX_DEPTH: u32 = 256;
@@ -56,6 +55,7 @@ pub struct RenderResult {
     pub actions: Vec<String>,
     /// Named root or item actions collected from admitted controls.
     pub named_actions: Vec<UiActionEvent>,
+    pub targeted_actions: Vec<super::wasm_view::list_input::TargetedAction>,
     /// Selection changes use the value-change event with the new item key.
     pub selection_changes: Vec<UiValueChangeEvent>,
     /// Minimum logical content size for the current ViewRoot (placement handoff).
@@ -204,6 +204,7 @@ pub fn render_ui_tree_with_surface(
     render_ui_tree_with_canvas_fits(
         ui, tree, colors, surface, None, None, None, surface_key, tree_seq,
         &ListSelections::default(),
+        0,
     )
 }
 
@@ -222,6 +223,7 @@ struct TreeRenderEnv<'a> {
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
     list_selections: &'a ListSelections,
+    epoch: u128,
     /// How many `Row`s enclose the node being rendered. Rows deeper than
     /// `MAX_MEASURED_ROW_DEPTH` are laid out without a measuring pass.
     row_depth: u8,
@@ -260,6 +262,7 @@ pub fn render_ui_tree_with_canvas_fits(
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
     list_selections: &ListSelections,
+    epoch: u128,
 ) -> RenderResult {
     render_ui_tree_into(
         ui,
@@ -272,6 +275,7 @@ pub fn render_ui_tree_with_canvas_fits(
         surface_key,
         tree_seq,
         list_selections,
+        epoch,
         RenderResult::default(),
     )
 }
@@ -288,6 +292,7 @@ fn render_ui_tree_into(
     surface_key: Option<crate::ui::focus::SurfaceKey>,
     tree_seq: u64,
     list_selections: &ListSelections,
+    epoch: u128,
     mut out: RenderResult,
 ) -> RenderResult {
     let paint_start = paint_len(ui);
@@ -302,6 +307,7 @@ fn render_ui_tree_into(
         surface_key,
         tree_seq,
         list_selections,
+        epoch,
         row_depth: 0,
         in_row_measure: false,
     };
@@ -656,7 +662,8 @@ fn headless_tree_harness(
                         None,
                         None,
                         0,
-                            &ListSelections::default(),
+                        &ListSelections::default(),
+                        0,
                         RenderResult {
                             node_paint: layout_sink.as_ref().map(|_| Vec::new()),
                             ..RenderResult::default()
@@ -1935,6 +1942,7 @@ fn render_node_inner(
         surface_key,
         tree_seq,
         list_selections: _,
+        epoch: _,
         row_depth: _,
         in_row_measure,
     } = env;
@@ -5922,6 +5930,7 @@ mod tests {
                         None,
                         0,
                         &ListSelections::default(),
+                        0,
                     );
                 });
         });
@@ -5964,6 +5973,7 @@ mod tests {
                         None,
                         0,
                         &ListSelections::default(),
+                        0,
                     );
                 });
         });

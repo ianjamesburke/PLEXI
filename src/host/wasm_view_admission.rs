@@ -71,6 +71,17 @@ fn validate(tree: &UiTree) -> Result<(), String> {
             if list.initial_selection.as_ref().is_some_and(|key| key.trim().is_empty()) {
                 return Err("SelectList initial_selection must be a nonblank item key".into());
             }
+            let mut shortcuts = HashSet::new();
+            for (key, action) in &list.shortcuts {
+                let valid = egui::Key::ALL.iter().copied().any(|candidate| {
+                    !super::list_input::navigation_key(candidate)
+                        && !matches!(candidate, egui::Key::Escape | egui::Key::Tab | egui::Key::Enter | egui::Key::Space)
+                        && super::super::wasm_pane::canonical_key_name(candidate) == *key
+                });
+                if !valid || action.trim().is_empty() || !shortcuts.insert(key) {
+                    return Err("SelectList shortcuts require distinct unmodified keys and nonblank action IDs".into());
+                }
+            }
             let mut item_keys = HashSet::new();
             for item in &list.items {
                 if item.key.trim().is_empty() {
@@ -86,12 +97,37 @@ fn validate(tree: &UiTree) -> Result<(), String> {
             }
         }
     }
-    validate_acyclic(&nodes)
+    validate_acyclic(&nodes)?;
+    let index = super::super::node_ref::TreeIndex::new(tree.root, &tree.nodes);
+    if index.nodes.values().any(|node| {
+        matches!(node.data, UiNodeData::SelectList(_)) && index.ambiguous.contains(&node.id)
+    }) {
+        return Err("SelectList identity is ambiguous".into());
+    }
+    if let UiNodeData::ViewRoot(root) = &nodes[&tree.root].data {
+        for action in &root.actions {
+            if action.selected_list.as_ref().is_some_and(|key| {
+                !index.nodes.values().any(|node| {
+                    node.key == *key && matches!(node.data, UiNodeData::SelectList(_))
+                })
+            })
+            {
+                return Err("ViewRoot action binding requires a reachable SelectList key".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_actions(actions: &[types::Action], owner: &str) -> Result<(), String> {
     let mut ids = HashSet::new();
     for action in actions {
+        if action.selected_list.is_some() && owner != "ViewRoot" {
+            return Err("Only ViewRoot actions can use selected_list".into());
+        }
+        if action.selected_only && owner != "ListItem" {
+            return Err("Only ListItem actions can use selected_only".into());
+        }
         if action.id.trim().is_empty() || !ids.insert(&action.id) {
             return Err(format!("{owner} action IDs must be nonblank and unique"));
         }

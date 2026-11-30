@@ -215,7 +215,7 @@ fn keyed_list_node_click_selects_and_enter_activates() {
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
         assert_eq!(click(&mut h), serde_json::json!({"ok": true}));
-        assert_eq!(row(&h).selected, native, "Python selection awaits its guest frame");
+        assert!(row(&h).selected, "pane state projects host selection immediately");
         wait_for_keyed_list_label(&mut h, pane, "Selection: b");
         assert!(row(&h).selected);
         assert!(h.pane_has_label(pane, "Activations: "));
@@ -323,12 +323,22 @@ fn keyed_list_fix_round_uses_the_literal_declared_list_key() {
         h.harness().key_press(egui::Key::Enter);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
-        if !native {
-            assert!(
-                h.pane_has_label(pane, "Activated list: grants"),
-                "the Python event must name the declared list, independently of its layout path"
-            );
-        }
+        assert!(h.pane_has_label(pane, "Activated list: grants"));
+
+        h.harness().key_press(egui::Key::P);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: reparent");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a/a");
+        assert!(h.pane_has_label(pane, "Activated list: grants"));
+
+        h.harness().get_by_label("Other grant a").click_accesskit();
+        h.step();
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a/a/a");
+        assert!(h.pane_has_label(pane, "Activated list: other-grants"));
     }
 }
 
@@ -370,6 +380,72 @@ fn keyed_list_fix_round_accesskit_row_click_selects_only() {
         h.harness().key_press(egui::Key::S);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+        assert!(h.pane_has_label(pane, "Activations: "));
+        let row = h.harness().get_by_label("Grant b").rect();
+        let open = h.harness().query_all_by_label("Open entry")
+            .find(|node| row.contains(node.rect().center())).expect("separate Open button");
+        open.click_accesskit();
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b");
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_shortcuts_follow_input_order_in_both_runtimes() {
+    for native in [true, false] {
+        for (keys, expected) in [
+            ([egui::Key::ArrowDown, egui::Key::X], "Activations: /b"),
+            ([egui::Key::X, egui::Key::ArrowDown], "Activations: /a"),
+        ] {
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyed_list_fixture(&mut h, native, "normal");
+            h.harness().input_mut().events.extend(crate::testing::physical_key_taps(&keys));
+            h.step();
+            wait_for_keyed_list_label(&mut h, pane, expected);
+            wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+            assert!(h.pane_has_label(pane, "Activated list: grants"));
+        }
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_bound_root_button_targets_immediate_selection() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "bound-open");
+        let button = h.harness().get_by_label("Open selection").rect().center();
+        let pos = button / h.with_app(|app| app.ctx.pixels_per_point());
+        let events = &mut h.harness().input_mut().events;
+        events.extend(crate::testing::physical_key_taps(&[egui::Key::ArrowDown]));
+        events.push(egui::Event::PointerMoved(pos));
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b");
+        assert!(h.pane_has_label(pane, "Activated list: grants"));
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_refuses_action_after_selection_callback_removes_item() {
+    for native in [true, false] {
+        let capture = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "remove-on-select");
+        h.harness().input_mut().events.extend(crate::testing::physical_key_taps(
+            &[egui::Key::ArrowDown, egui::Key::Enter],
+        ));
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        assert!(
+            capture.lines().iter().any(|line| line.contains("stale or unavailable list action")),
+            "expected a target refusal from native={native}",
+        );
         assert!(h.pane_has_label(pane, "Activations: "));
     }
 }

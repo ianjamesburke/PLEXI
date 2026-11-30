@@ -867,10 +867,14 @@ Give a component a stable explicit key for lists and local state.
 ### `Action`
 
 ```python
-Action(id: str, label: str, unavailable_reason: str | None = None)
+Action(id: str, label: str, unavailable_reason: str | None = None, selected_list: str | None = None, selected_only: bool = False)
 ```
 
 A named action. An unavailable action displays its reason and cannot activate.
+
+A ViewRoot action can set `selected_list` to the key of a SelectList. The
+action receives the item selected when the host accepts the input.
+A ListItem action with `selected_only` is offered only on the selected row.
 
 ### `ViewRoot`
 
@@ -1124,7 +1128,7 @@ and unique within a list. Keep the key when an item moves or changes label.
 ### `SelectList`
 
 ```python
-SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None, key: str | None = None, initial_selection: str | None = None, on_selection_change: str | None = None)
+SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None, key: str | None = None, initial_selection: str | None = None, on_selection_change: str | None = None, shortcuts: dict[str, str] | None = None)
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
@@ -1135,7 +1139,8 @@ Clicking a row selects it. Enter on a row invokes its first action.
 ``on_selection_change`` receives a ``UiValueChange`` with the selected
 item key as its value (empty when cleared). Activating a named item
 action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
-and ``action_id``.
+and ``action_id``. The optional ``shortcuts`` map binds unmodified
+keys to action IDs for the selected item, without adding buttons.
 
 Existing positional lists also accept:
 - ``list[dict]`` with ``name`` (or ``label``) and optional ``description``,

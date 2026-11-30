@@ -35,6 +35,7 @@ use plexi_protocol::{
 use crate::ui::theme::Colors;
 
 use super::wasm_render::RenderResult;
+use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     AiQueryEffect, AiResponseEvent, AiStreamChunkEvent, DeclareEventStreamsEffect,
     DeclareToolsEffect, EmitEventEffect, EventSubscriptionResultEvent,
@@ -1034,6 +1035,7 @@ impl WasmPane {
         &mut self,
         result: RenderResult,
         now_ms: u64,
+        epoch: u128,
     ) -> wasmtime::Result<bool> {
         let mut queued = false;
         for handler_id in result.actions {
@@ -1092,7 +1094,29 @@ impl WasmPane {
         if queued {
             self.drain(now_ms)?;
         }
+        for action in result.targeted_actions {
+            queued |= self.deliver_list_action(&action, now_ms, epoch)?;
+        }
         Ok(queued)
+    }
+
+    fn deliver_list_action(
+        &mut self, action: &TargetedAction, now_ms: u64, epoch: u128,
+    ) -> wasmtime::Result<bool> {
+        self.drain(now_ms)?;
+        let event = self.app.admitted_view()?.and_then(|tree| {
+            action.resolve(&tree, epoch).map_err(|error| error.to_string())
+        });
+        match event {
+            Ok(event) => {
+                self.deliver_ui_input(InputEvent::UiAction(event), now_ms)?;
+                Ok(true)
+            }
+            Err(error) => {
+                log::info!("plugin UI action refused: {error}");
+                Ok(false)
+            }
+        }
     }
 
     pub fn wants_close(&self) -> bool {
@@ -2214,6 +2238,7 @@ impl LiveWasmPane {
     }
 
     fn commit_semantics(&mut self, tree: &UiTree) {
+        self.list_selections.retain(tree);
         #[cfg(test)]
         {
             self.last_text = tree.visible_text();
@@ -2578,7 +2603,9 @@ impl LiveWasmPane {
             .into());
         }
         let tree = self.current_tree()?;
-        let activation = crate::host::node_ref::resolve_activation(&tree, self.epoch, reference)?;
+        let activation = crate::host::node_ref::resolve_activation(
+            &tree, self.epoch, reference, &self.list_selections,
+        )?;
         let update_failed = |e| {
             ActivationFailure::DeliveredThenFailed(format!("the guest's update failed: {e}"))
         };
@@ -2602,6 +2629,11 @@ impl LiveWasmPane {
             Activation::Focus(_) => {
                 self.focus_request = Some(*reference);
                 return Ok(activation);
+            }
+            Activation::TargetedAction(action) => {
+                let event = action.resolve(&tree, self.epoch)?;
+                self.inner.deliver_ui_input(InputEvent::UiAction(event), now)
+                    .map_err(update_failed)?;
             }
         }
         let tree = self.inner.view().map_err(|e| {
@@ -2844,8 +2876,9 @@ impl LiveWasmPane {
             Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
             self.tree_seq,
             &self.list_selections,
+            self.epoch,
         );
-        match self.inner.apply_render_result(result, now) {
+        match self.inner.apply_render_result(result, now, self.epoch) {
             Ok(true) => {
                 match self.inner.view() {
                     Ok(t) => {
@@ -2980,6 +3013,43 @@ impl LiveWasmPane {
         } else {
             KeyDisposition::Passthrough
         }
+    }
+
+    pub(crate) fn handle_list_keys(
+        &mut self,
+        input: &mut crate::app::input_router::PlexiInput,
+        pane: u64,
+        focused: egui::Id,
+    ) -> bool {
+        if input.events().is_empty() {
+            return false;
+        }
+        let Ok(tree) = self.current_tree() else { return false };
+        let Some(routed) = route_keys(&tree, &self.list_selections, focused, pane, self.epoch, input)
+        else { return false };
+        let now = self.guest_now_ms();
+        for event in routed {
+            let result = match event {
+                ListKeyInput::Guest(events) => {
+                    self.handle_key(&crate::app::input_router::PlexiInput::synthetic(
+                        events, input.modifiers(),
+                    ));
+                    Ok(())
+                }
+                ListKeyInput::Selection(event) => {
+                    self.inner.push_input(InputEvent::UiValueChange(event));
+                    Ok(())
+                }
+                ListKeyInput::Action(action) => {
+                    self.inner.deliver_list_action(&action, now, self.epoch).map(|_| ())
+                }
+            };
+            if let Err(error) = result {
+                self.fail("list input", error);
+                break;
+            }
+        }
+        true
     }
 
     /// Forward the one bare Escape that released a declarative TextInput.
@@ -5176,7 +5246,7 @@ mod tests {
                     let result = crate::host::wasm_render::render_ui_tree_with_surface(
                         ui, &tree, &colors, None, None, tree_seq,
                     );
-                    pane.apply_render_result(result, 0)
+                    pane.apply_render_result(result, 0, 0)
                         .expect("apply interactions");
                 },
                 p,
