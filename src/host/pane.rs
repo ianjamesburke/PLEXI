@@ -2526,11 +2526,12 @@ impl ViewRuntime {
         input: &mut crate::app::input_router::PlexiInput,
         pane: u64,
         focused: egui::Id,
+        ctx: &egui::Context,
     ) -> bool {
         match self {
             ViewRuntime::Builtin(_) => false,
-            ViewRuntime::Python(app) => app.handle_list_keys(input, pane, focused),
-            ViewRuntime::Wasm(app) => app.handle_list_keys(input, pane, focused),
+            ViewRuntime::Python(app) => app.handle_list_keys(input, pane, focused, ctx),
+            ViewRuntime::Wasm(app) => app.handle_list_keys(input, pane, focused, ctx),
         }
     }
 

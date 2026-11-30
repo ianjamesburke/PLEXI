@@ -1,4 +1,4 @@
-use egui::{Event, Id, Key};
+use egui::{accesskit, Context, Event, Id, Key, PointerButton};
 use plexi_host_model::picker::{selection_after_step, RowKey, Step};
 
 use super::types::{Action, ListItem, UiActionEvent, UiValueChangeEvent};
@@ -180,13 +180,12 @@ impl TargetedAction {
     }
 }
 
+pub(crate) fn select_list_id(surface: crate::ui::focus::SurfaceKey, list: &str) -> Id {
+    Id::new((surface, "keyed_select_list", list))
+}
+
 pub(crate) fn row_id(pane: u64, list: &str, item: &str) -> Id {
-    Id::new((
-        crate::ui::focus::SurfaceKey::Pane(pane),
-        "keyed_select_list",
-        list,
-    ))
-    .with(RowKey::new("item", item))
+    select_list_id(crate::ui::focus::SurfaceKey::Pane(pane), list).with(RowKey::new("item", item))
 }
 
 pub(crate) enum ListKeyInput {
@@ -202,6 +201,38 @@ fn queue_guest_input(routed: &mut Vec<ListKeyInput>, event: Event) {
     }
 }
 
+/// Egui has already resolved pointer hits against the previous paint. Inspect
+/// those hits and AccessKit requests without claiming them from the renderer.
+fn has_pending_selection(ctx: &Context, pane: u64, list_key: &str, items: &[ListItem]) -> bool {
+    let clicked = ctx.interaction_snapshot(|hits| hits.clicked);
+    let (pointer, accesskit) = ctx.input(|input| {
+        let pointer = clicked.filter(|_| input.pointer.button_clicked(PointerButton::Primary));
+        let accesskit: Vec<_> = input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AccessKitActionRequest(request)
+                    if request.action == accesskit::Action::Click
+                        && request.target_tree == accesskit::TreeId::ROOT =>
+                {
+                    Some(request.target_node)
+                }
+                _ => None,
+            })
+            .collect();
+        (pointer, accesskit)
+    });
+    if pointer.is_none() && accesskit.is_empty() {
+        return false;
+    }
+    let hit = |id: Id| pointer == Some(id) || accesskit.contains(&id.accesskit_id());
+    let list_id = select_list_id(crate::ui::focus::SurfaceKey::Pane(pane), list_key);
+    items
+        .iter()
+        .any(|item| hit(row_id(pane, list_key, &item.key)))
+        || crate::app::input_owner::previous_list_item_action_matches(ctx, list_id, hit)
+}
+
 pub(crate) fn route_keys(
     tree: &UiTree,
     selections: &ListSelections,
@@ -209,6 +240,7 @@ pub(crate) fn route_keys(
     pane: u64,
     epoch: u128,
     input: &mut crate::app::input_router::PlexiInput,
+    ctx: &Context,
 ) -> Option<Vec<ListKeyInput>> {
     let (node, list) = tree
         .nodes
@@ -243,6 +275,7 @@ pub(crate) fn route_keys(
         .and_then(|key| list.items.iter().position(|item| item.key == *key));
     let mut routed = Vec::new();
     let events = input.events().to_vec();
+    let mut pending_selection = None;
     for event in events {
         let Event::Key {
             key,
@@ -255,6 +288,9 @@ pub(crate) fn route_keys(
             queue_guest_input(&mut routed, event);
             continue;
         };
+        if key == Key::Tab && (modifiers.is_none() || modifiers.shift_only()) {
+            continue;
+        }
         if !modifiers.is_none() {
             queue_guest_input(&mut routed, event);
             continue;
@@ -299,6 +335,15 @@ pub(crate) fn route_keys(
                     claim_focus: true,
                 },
             );
+            continue;
+        }
+        // Row hits are applied by the paint pass. Refuse activation until a
+        // fresh press can name the selection that pass establishes.
+        if (shortcut.is_some() || key == Key::Enter)
+            && *pending_selection
+                .get_or_insert_with(|| has_pending_selection(ctx, pane, &node.key, &list.items))
+        {
+            log::info!("plugin UI list key refused: pane={pane} key={key_name} selection input in the same frame");
             continue;
         }
         let Some(item) = selected.map(|index| &list.items[index]) else {

@@ -197,11 +197,23 @@ impl PlexiApp {
         // pane, or ArrowUp recalling a prior message in the assistant.
         let guest_input;
         let list_focused = crate::app::input_owner::focused_pane_list_row(ctx, pane_id);
-        if list_focused && ctx.memory(|memory| memory.focused()).is_some_and(|focused| {
-            view_pane.runtime.handle_list_keys(input, pane_id, focused)
-        })
+        let tab_traversal = list_focused
+            && input.events().iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. }
+                        if modifiers.is_none() || modifiers.shift_only()
+                )
+            });
+        if list_focused
+            && ctx.memory(|memory| memory.focused()).is_some_and(|focused| {
+                view_pane.runtime.handle_list_keys(input, pane_id, focused, ctx)
+            })
         {
-            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            // The list owns directional navigation. Tab uses egui's pending traversal.
+            if !tab_traversal {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
             return;
         }
         let input_for_guest = if crate::app::input_owner::focused_pane_action(ctx, pane_id) {

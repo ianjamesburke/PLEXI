@@ -175,10 +175,10 @@
   "approved": [
     {
       "source": "src/ui/list.rs",
-      "site": "show | let response = ui.interact(rect, id, egui::Sense::click());",
+      "site": "show | let response = ui.interact(rect, id, self.sense);",
       "count": 1,
       "surface": "src/ui/list.rs",
-      "rationale": "Keyed plugin rows associate the ListRow rectangle with a stable item and action identity. The keyed list fixture exercises selection and activation across changes in row order."
+      "rationale": "Keyed plugin rows associate the ListRow rectangle with a stable item and action identity. The keyed list fixtures exercise selection, activation and keyboard traversal among the list and its actions."
     },
     {
       "source": "src/ui/scope_switcher.rs",

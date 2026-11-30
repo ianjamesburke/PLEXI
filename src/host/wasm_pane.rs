@@ -3020,12 +3020,13 @@ impl LiveWasmPane {
         input: &mut crate::app::input_router::PlexiInput,
         pane: u64,
         focused: egui::Id,
+        ctx: &egui::Context,
     ) -> bool {
         if input.events().is_empty() {
             return false;
         }
         let Ok(tree) = self.current_tree() else { return false };
-        let Some(routed) = route_keys(&tree, &self.list_selections, focused, pane, self.epoch, input)
+        let Some(routed) = route_keys(&tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
         else { return false };
         let now = self.guest_now_ms();
         for event in routed {

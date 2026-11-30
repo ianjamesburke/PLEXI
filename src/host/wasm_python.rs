@@ -5818,12 +5818,13 @@ impl LivePythonPane {
         input: &mut crate::app::input_router::PlexiInput,
         pane: u64,
         focused: egui::Id,
+        ctx: &egui::Context,
     ) -> bool {
         if input.events().is_empty() {
             return false;
         }
         let Ok(tree) = self.committed_tree() else { return false };
-        let Some(routed) = route_keys(&tree.tree, &self.list_selections, focused, pane, self.epoch, input)
+        let Some(routed) = route_keys(&tree.tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
         else { return false };
         for event in routed {
             match event {

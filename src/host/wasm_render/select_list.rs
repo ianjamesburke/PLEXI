@@ -6,7 +6,7 @@ use crate::ui::focus::{self, SurfaceKey};
 use crate::ui::{button, list::ListRow};
 
 use super::super::wasm_view::bindings::plexi::platform::types::{Action, ListItem, SelectList};
-use super::super::wasm_view::list_input::{row_id, ActionOrigin, TargetedAction};
+use super::super::wasm_view::list_input::{row_id, select_list_id, ActionOrigin, TargetedAction};
 use super::super::wasm_view::{list_selection_change, ListSelection};
 use super::{stable_node_id, IndexedNode, RenderResult, TreeRenderEnv};
 
@@ -19,7 +19,7 @@ pub(super) fn render(
 ) {
     let list_id = env.surface_key.map_or_else(
         || stable_node_id(ui, "keyed_select_list", node),
-        |surface| Id::new((surface, "keyed_select_list", &node.key)),
+        |surface| select_list_id(surface, &node.key),
     );
     let sizing = env.in_row_measure || ui.is_sizing_pass();
     let previous = env.list_selections.get(&node.key);
@@ -81,10 +81,13 @@ pub(super) fn render(
     let mut show_rows = |ui: &mut egui::Ui| {
         for (index, (item, id)) in list.items.iter().zip(&rows).enumerate() {
             let is_selected = selected == Some(index);
+            // One row represents the list in egui's Tab order. Every row
+            // remains clickable, and inline actions keep their own tab stops.
+            let tab_stop = is_selected || (selected.is_none() && index == 0);
             let mut row = ListRow::new(&item.label)
                 .id(*id)
                 .selected(is_selected)
-                .selectable_option(item.detail.as_deref().unwrap_or_default());
+                .selectable_option(item.detail.as_deref().unwrap_or_default(), tab_stop);
             if let Some(detail) = &item.detail {
                 row = row.secondary(detail);
             }
@@ -219,11 +222,17 @@ fn row_actions(
             false
         }
     };
+    let register_selection_target = |id| {
+        if let Some(surface) = env.surface_key {
+            focus::register_list_item_action(&response.ctx, select_list_id(surface, &list.key), id);
+        }
+    };
     if let [only @ Action {
         unavailable_reason: None,
         ..
     }] = offered
     {
+        register_selection_target(response.id);
         return origin(response).is_some_and(|origin| activate(only, origin));
     }
     let popup = egui::Popup::menu(response);
@@ -253,6 +262,7 @@ fn row_actions(
                     });
                     response.on_disabled_hover_text(reason);
                 } else {
+                    register_selection_target(response.id);
                     if let Some(surface) = env.surface_key {
                         focus::register_action_surface(ui.ctx(), surface, response.id);
                     }

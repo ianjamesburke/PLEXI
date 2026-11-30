@@ -2472,6 +2472,172 @@ fn keyed_permissions_ui(second: Decision) -> (crate::ui_tests::PlexiUiHarness, u
 }
 
 #[test]
+fn keyed_list_permissions_tab_walks_open_and_reload() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, _) = keyed_permissions_ui(Decision::Allow);
+    let row = "probe.same-tool  allow  agent:grant-a  grant-a";
+    h.harness().get_by_label(row).click_accesskit();
+    h.step();
+    let focused = |h: &crate::ui_tests::PlexiUiHarness| {
+        h.with_app(|app| {
+            app.ctx
+                .memory(|memory| memory.focused())
+                .map(|id| id.accesskit_id())
+        })
+    };
+    let node_id = |h: &mut crate::ui_tests::PlexiUiHarness, label: &str| {
+        h.harness()
+            .get_all_by_label(label)
+            .find(|node| !node.accesskit_node().is_disabled())
+            .unwrap_or_else(|| panic!("missing enabled control {label}"))
+            .accesskit_node()
+            .locate()
+            .0
+    };
+    let row_id = node_id(&mut h, row);
+    assert_eq!(focused(&h), Some(row_id));
+    for (modifiers, label) in [
+        (egui::Modifiers::NONE, "Open"),
+        (egui::Modifiers::NONE, "Reload"),
+        (egui::Modifiers::SHIFT, "Open"),
+        (egui::Modifiers::SHIFT, row),
+    ] {
+        h.harness().key_press_modifiers(modifiers, egui::Key::Tab);
+        h.run_steps(2);
+        assert_eq!(
+            focused(&h),
+            Some(node_id(&mut h, label)),
+            "Tab must reach {label}"
+        );
+    }
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    h.run_steps(2);
+    assert_ne!(focused(&h), Some(row_id), "Shift+Tab must leave the list");
+}
+
+#[test]
+fn keyed_list_permissions_mixed_selection_pointer_refuses_revoke() {
+    check_permissions_mixed_selection(false);
+}
+
+#[test]
+fn keyed_list_permissions_mixed_selection_accesskit_refuses_open() {
+    check_permissions_mixed_selection(true);
+}
+
+fn check_permissions_mixed_selection(by_accesskit: bool) {
+    use egui::accesskit;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    let mon = monitor();
+    let original = entry_kinds(&mon);
+    let a = "probe.same-tool  allow  agent:grant-a  grant-a";
+    let b = "probe.same-tool  allow  agent:grant-b  grant-b";
+    h.harness().get_by_label(a).click_accesskit();
+    h.step();
+    assert_eq!(
+        h.harness().get_by_label(a).accesskit_node().is_selected(),
+        Some(true)
+    );
+
+    let selection_event = if by_accesskit {
+        let (target_node, target_tree) = h.harness().get_by_label(b).accesskit_node().locate();
+        egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_node,
+            target_tree,
+            data: None,
+        })
+    } else {
+        let center = h.harness().get_by_label(b).rect().center();
+        let pos = center / h.with_app(|app| app.ctx.pixels_per_point());
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.harness()
+            .input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(pos), button(true)]);
+        h.step();
+        button(false)
+    };
+    let key = if by_accesskit {
+        egui::Key::Enter
+    } else {
+        egui::Key::X
+    };
+    let capture = crate::testing::test_log::capture();
+    let events = &mut h.harness().input_mut().events;
+    events.push(selection_event);
+    events.extend(super::physical_key_taps(&[key, egui::Key::R]));
+    h.step();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    // The guest processes Reload after any action from the mixed frame.
+    while !capture
+        .lines()
+        .iter()
+        .any(|line| line.contains("permissions: reload"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the guest must process the frame's Reload key"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        entry_kinds(&mon),
+        original,
+        "the mixed frame must revoke nothing"
+    );
+    assert!(
+        capture
+            .lines()
+            .iter()
+            .all(|line| !line.contains("plugin UI item action accepted")),
+        "the mixed frame must reach neither guest action"
+    );
+    assert!(
+        !h.pane_has_label(pane, "Id: grant-a"),
+        "the mixed frame must not open A"
+    );
+    assert!(
+        !h.pane_has_label(pane, "Id: grant-b"),
+        "the mixed frame must not open B"
+    );
+    assert_eq!(
+        h.harness().get_by_label(b).accesskit_node().is_selected(),
+        Some(true)
+    );
+    assert!(
+        capture.records().iter().any(|(level, line)| {
+            *level == log::Level::Info && line.contains("plugin UI list key refused")
+        }),
+        "the refusal must be logged at info"
+    );
+
+    h.harness().key_press(egui::Key::X);
+    h.step();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while !h.pane_has_label(pane, "revoke applied for grant-b") {
+        assert!(Instant::now() < deadline, "the next X must revoke B");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let expected: Vec<_> = original
+        .into_iter()
+        .filter(|(id, _)| id != "grant-b")
+        .collect();
+    assert_eq!(entry_kinds(&mon), expected);
+}
+
+#[test]
 fn keyed_list_fix_round_permission_open_is_selected_only() {
     use egui_kittest::kittest::Queryable;
 

@@ -234,6 +234,7 @@ pub struct ListRow<'a> {
     meta_reserve: &'a str,
     selected: bool,
     option_description: Option<&'a str>,
+    sense: egui::Sense,
     trailing_id: Option<egui::Id>,
     danger_trailing: bool,
     dense: bool,
@@ -255,6 +256,7 @@ impl<'a> ListRow<'a> {
             meta_reserve: "",
             selected: false,
             option_description: None,
+            sense: egui::Sense::click(),
             trailing_id: None,
             danger_trailing: false,
             dense: false,
@@ -267,8 +269,11 @@ impl<'a> ListRow<'a> {
         self
     }
 
-    pub(crate) fn selectable_option(mut self, description: &'a str) -> Self {
+    pub(crate) fn selectable_option(mut self, description: &'a str, tab_stop: bool) -> Self {
         self.option_description = Some(description);
+        if !tab_stop {
+            self.sense = egui::Sense::CLICK;
+        }
         self
     }
 
@@ -391,7 +396,7 @@ impl<'a> ListRow<'a> {
         let size = Vec2::new(ui.available_width(), row_h);
         let (rect, response) = if let Some(id) = self.id {
             let (_, rect) = ui.allocate_space(size);
-            let response = ui.interact(rect, id, egui::Sense::click());
+            let response = ui.interact(rect, id, self.sense);
             (rect, response)
         } else {
             let (rect, response) =

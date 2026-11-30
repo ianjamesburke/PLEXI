@@ -439,6 +439,17 @@ pub(crate) fn focused_pane_list_row(ctx: &egui::Context, pane_id: PaneId) -> boo
     take_previous_surfaces(ctx).list_rows.contains(&(SurfaceKey::Pane(pane_id), focused))
 }
 
+pub(crate) fn previous_list_item_action_matches(
+    ctx: &egui::Context,
+    list: Id,
+    mut matches: impl FnMut(Id) -> bool,
+) -> bool {
+    take_previous_surfaces(ctx)
+        .list_item_actions
+        .iter()
+        .any(|&(owner, action)| owner == list && matches(action))
+}
+
 const PREVIOUS_SURFACES_ID: &str = "plexi_text_surfaces_previous_frame";
 const PREVIOUS_OWNER_ID: &str = "plexi_input_owner_previous_frame";
 const FRAME_INPUT_OWNER_ID: &str = "plexi_frame_input_owner";

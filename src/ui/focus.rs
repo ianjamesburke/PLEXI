@@ -31,6 +31,8 @@ pub(crate) struct SurfaceRegistry {
     /// Declarative action buttons share pane focus ownership with text fields.
     pub(crate) actions: Vec<(SurfaceKey, Id)>,
     pub(crate) list_rows: Vec<(SurfaceKey, Id)>,
+    /// (List widget, action widget) pairs for actions that also select a row.
+    pub(crate) list_item_actions: Vec<(Id, Id)>,
     pub(crate) list_defaults: Vec<(SurfaceKey, Id)>,
     /// Explicit focus claims; the last claim whose key matches the frame's
     /// input owner wins.
@@ -89,11 +91,7 @@ impl SurfaceRegistry {
 
 fn with_registry(ctx: &egui::Context, f: impl FnOnce(&mut SurfaceRegistry)) {
     let registry_id = Id::new(TEXT_SURFACE_REGISTRY_ID);
-    ctx.memory_mut(|memory| {
-        let mut registry: SurfaceRegistry = memory.data.get_temp(registry_id).unwrap_or_default();
-        f(&mut registry);
-        memory.data.insert_temp(registry_id, registry);
-    });
+    ctx.memory_mut(|memory| f(memory.data.get_temp_mut_or_default(registry_id)));
 }
 
 /// Register a text surface for this frame. The reconciler surrenders it when
@@ -113,6 +111,10 @@ pub(crate) fn register_default_text_surface(ctx: &egui::Context, key: SurfaceKey
 
 pub(crate) fn register_action_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
     with_registry(ctx, |registry| registry.actions.push((key, id)));
+}
+
+pub(crate) fn register_list_item_action(ctx: &egui::Context, list: Id, action: Id) {
+    with_registry(ctx, |registry| registry.list_item_actions.push((list, action)));
 }
 
 pub(crate) fn register_list_surfaces(

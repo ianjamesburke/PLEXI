@@ -176,6 +176,97 @@ fn wait_for_keyed_list_label(h: &mut PlexiUiHarness, pane: u64, label: &str) {
 }
 
 #[test]
+fn keyed_list_tab_walks_inline_actions_in_both_runtimes() {
+    use egui_kittest::kittest::NodeT;
+
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        keyed_list_fixture(&mut h, native, "bound-open");
+        let focused = |h: &PlexiUiHarness| {
+            h.with_app(|app| {
+                app.ctx
+                    .memory(|memory| memory.focused())
+                    .map(|id| id.accesskit_id())
+            })
+        };
+        let row = h.harness().get_by_label("Grant a");
+        let row_id = row.accesskit_node().locate().0;
+        row.click_accesskit();
+        h.step();
+        assert_eq!(focused(&h), Some(row_id));
+        let open_for = |h: &mut PlexiUiHarness, label: &str| {
+            let row_rect = h.harness().get_by_label(label).rect();
+            h.harness()
+                .get_all_by_label("Open entry")
+                .find(|node| row_rect.contains(node.rect().center()))
+                .expect("inline action beside the grant")
+                .accesskit_node()
+                .locate()
+                .0
+        };
+        let open_a = open_for(&mut h, "Grant a");
+        let open_b = open_for(&mut h, "Grant b");
+        let root_action = h
+            .harness()
+            .get_by_label("Open selection")
+            .accesskit_node()
+            .locate()
+            .0;
+        for (modifiers, expected) in [
+            (egui::Modifiers::NONE, open_a),
+            (egui::Modifiers::NONE, open_b),
+            (egui::Modifiers::SHIFT, open_a),
+            (egui::Modifiers::SHIFT, row_id),
+            (egui::Modifiers::SHIFT, root_action),
+        ] {
+            h.harness().key_press_modifiers(modifiers, egui::Key::Tab);
+            h.run_steps(2);
+            assert_eq!(
+                focused(&h),
+                Some(expected),
+                "native={native}, modifiers={modifiers:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyed_list_inline_click_refuses_simultaneous_shortcut_in_both_runtimes() {
+    use egui::accesskit;
+    use egui_kittest::kittest::NodeT;
+
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        let row = h.harness().get_by_label("Grant b").rect();
+        let (target_node, target_tree) = h
+            .harness()
+            .get_all_by_label("Open entry")
+            .find(|node| row.contains(node.rect().center()))
+            .expect("inline action beside Grant b")
+            .accesskit_node()
+            .locate();
+        let events = &mut h.harness().input_mut().events;
+        events.push(egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_node,
+                target_tree,
+                data: None,
+            },
+        ));
+        events.extend(crate::testing::physical_key_taps(&[egui::Key::X]));
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        // The inline click opens B and selects it. X cannot also act on A.
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b");
+        h.harness().key_press(egui::Key::X);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /b/b");
+    }
+}
+
+#[test]
 fn keyed_list_node_click_selects_and_enter_activates() {
     use plexi_protocol::HostRequest;
 
