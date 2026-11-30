@@ -138,6 +138,11 @@ fn placement_to_layout(spec: &PaneSpec) -> Result<&'static str, String> {
 /// secrets and its Plexi identity, and every pane the new host opens inherits
 /// the host's environment. The rest of the user's environment comes from the
 /// login shell (`install_login_shell_env`), as it does for a Dock launch.
+///
+/// Names whose value in a pane is Plexi's and not the person's stay off this
+/// list, or the login shell's own value is never adopted: the zsh integration
+/// `ZDOTDIR`, the `LANG` and `LC_ALL` defaults of `build_env`, and the old
+/// host's `XPC_SERVICE_NAME` and `__CFBundleIdentifier`.
 const LAUNCH_ENV: &[&str] = &[
     // Account and session.
     "HOME",
@@ -148,22 +153,15 @@ const LAUNCH_ENV: &[&str] = &[
     "TMPDIR",
     "SSH_AUTH_SOCK",
     "XPC_FLAGS",
-    "XPC_SERVICE_NAME",
     "COMMAND_MODE",
     "__CF_USER_TEXT_ENCODING",
-    "__CFBundleIdentifier",
     // Locale.
-    "LANG",
-    "LC_ALL",
     "LC_CTYPE",
     "LC_COLLATE",
     "LC_MESSAGES",
     "LC_MONETARY",
     "LC_NUMERIC",
     "LC_TIME",
-    // The user's zsh startup directory (`resolve_orig_zdotdir`).
-    "ZDOTDIR",
-    "PLEXI_ORIG_ZDOTDIR",
     // Read by the host itself.
     "RUST_BACKTRACE",
     "WGPU_BACKEND",
