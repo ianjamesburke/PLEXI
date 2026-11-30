@@ -1279,7 +1279,7 @@ fn admit_then_revoke(
         .remember_plugin_capability(PLUGIN, &root, capability, resource.map(str::to_string))
         .expect("remember");
     let admitted = python(h, pane)
-        .consent_gate(capability, message)
+        .consent_gate(capability, message, &mut None)
         .expect("admitted under the standing grant");
     revoke_allow(capability);
     admitted
@@ -1346,7 +1346,7 @@ fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
     let mut expected = Vec::new();
     for (capability, resource, message, reply) in cases {
         let admitted = admit_then_revoke(&mut h, pane, capability, resource, &message);
-        python(&mut h, pane).run_consented(capability, &message, admitted);
+        python(&mut h, pane).run_consented(capability, &message, None, admitted);
         expected.push(reply);
         assert_eq!(
             wait_for_title(&mut h, pane, &expected.join(" ")),
@@ -2047,5 +2047,416 @@ fn a_notification_is_refused_as_undeclared() {
     assert_eq!(
         wait_for_title(&mut h, pane, "denied:notify"),
         "denied:notify"
+    );
+}
+
+/// Append replies about connections to the probe's title.
+fn connection_probe(dir: &std::path::Path, capability: &str) {
+    write_probe(dir, capability, &[], "SetTitle(\"idle\")");
+    let main = std::fs::read_to_string(dir.join("main.py")).unwrap();
+    let main = main
+        .replace(
+            "from plexi_sdk.ui",
+            "from plexi_sdk.events import McpClosed, McpConnected, McpMessage\n\
+             from plexi_sdk.events import PipeClosed, PipeIncoming, PipeMessage, PipeOpened, PipeOpenRefused\n\
+             from plexi_sdk.ui",
+        )
+        .replace(
+            "    if isinstance(event, HostLogResult):",
+            "    if isinstance(event, McpConnected):\n        \
+                     return note(\"mcp:\" + (\"error\" if event.error else \"ok\"))\n    \
+                 if isinstance(event, McpMessage):\n        \
+                     return note(f\"line:{event.message['n']}\")\n    \
+                 if isinstance(event, McpClosed):\n        \
+                     return note(\"closed:\" + (\"revoked\" if \"mcp.client\" in event.reason else \"other\"))\n    \
+                 if isinstance(event, PipeOpened):\n        \
+                     return note(f\"open:{event.handle}\")\n    \
+                 if isinstance(event, PipeOpenRefused):\n        \
+                     return note(\"open-\" + event.reason)\n    \
+                 if isinstance(event, PipeIncoming):\n        \
+                     return note(f\"incoming:{event.handle}\")\n    \
+                 if isinstance(event, PipeMessage):\n        \
+                     return note(f\"got:{event.data['n']}\")\n    \
+                 if isinstance(event, PipeClosed):\n        \
+                     return note(f\"pipe-closed:{event.handle}\")\n    \
+                 if isinstance(event, HostLogResult):",
+        );
+    std::fs::write(dir.join("main.py"), main).unwrap();
+}
+
+fn open_connection_probe(h: &mut HostHarness, dir: &std::path::Path, capability: &str) -> PaneId {
+    connection_probe(dir, capability);
+    let pane = launch(h, dir);
+    wait_until(h, "the idle probe", |h| {
+        python(h, pane).pane_owner.is_some() && title(h, pane) == "idle"
+    });
+    pane
+}
+
+/// Configure MCP server `echo`, which sends back each line it is sent.
+#[cfg(unix)]
+fn echo_server() -> crate::release::TestExperimentsGuard {
+    let profile = crate::config::config_dir();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("mcp_servers.toml"),
+        "[servers.echo]\ncommand = \"/bin/cat\"\n",
+    )
+    .expect("write mcp_servers.toml");
+    crate::release::set_test_experiments(&[crate::release::ReleaseFeature::McpClient])
+}
+
+fn mcp_connect(h: &mut HostHarness, pane: PaneId) {
+    python(h, pane).handle_message(
+        json!({"type": "mcp_connect", "request_id": "c", "server_id": "echo"}),
+    );
+}
+
+fn mcp_send(h: &mut HostHarness, pane: PaneId, n: u64) {
+    python(h, pane).handle_message(
+        json!({"type": "mcp_send", "server_id": "echo", "message": format!("{{\"n\":{n}}}")}),
+    );
+}
+
+/// The audit rows that record a use by this plugin.
+fn uses() -> usize {
+    log_read_uses(PLUGIN)
+}
+
+/// Stint 1238 slice 4b. Connecting to an MCP server asks, and the connection
+/// is one admission: its sends and lines ask nothing more and record nothing
+/// more.
+#[cfg(unix)]
+#[test]
+fn an_mcp_connection_is_one_recorded_admission() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let _on = echo_server();
+    let pane = open_connection_probe(&mut h, dir.path(), "mcp.client");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    assert!(
+        python(&mut h, pane).mcp_connections.is_empty(),
+        "no server starts before the answer"
+    );
+    mcp_connect(&mut h, pane);
+    assert_eq!(
+        python(&mut h, pane).consent.waiting.len(),
+        1,
+        "a second connect to the same server does not ask too"
+    );
+    wait_for_title(&mut h, pane, "mcp:error");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_for_title(&mut h, pane, "mcp:ok");
+    mcp_send(&mut h, pane, 1);
+    wait_for_title(&mut h, pane, "line:1");
+    mcp_send(&mut h, pane, 2);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "line:2"),
+        "mcp:error mcp:ok line:1 line:2"
+    );
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    assert_eq!(uses(), 1);
+
+    // "Grant once" was that one connection: the next one asks.
+    python(&mut h, pane).handle_message(json!({"type": "mcp_disconnect", "server_id": "echo"}));
+    wait_for_title(&mut h, pane, "closed:");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+}
+
+/// The gap: a revoke used to leave a connected server talking. Now its next
+/// line is not delivered and the connection closes, saying why.
+#[cfg(unix)]
+#[test]
+fn a_revoked_mcp_connection_delivers_no_further_line() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let _on = echo_server();
+    let pane = open_connection_probe(&mut h, dir.path(), "mcp.client");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    wait_for_title(&mut h, pane, "mcp:ok");
+
+    // A line sent while allowed, whose echo arrives after the revoke.
+    mcp_send(&mut h, pane, 1);
+    revoke_allow("mcp.client");
+    assert_eq!(
+        wait_for_title(&mut h, pane, "closed:"),
+        "mcp:ok closed:revoked"
+    );
+    assert!(python(&mut h, pane).mcp_connections.is_empty());
+    h.run_frames(20);
+    assert_eq!(
+        title(&mut h, pane),
+        "mcp:ok closed:revoked",
+        "closed once, and the line never arrives"
+    );
+}
+
+/// A revoke stops the next send of an open MCP connection: nothing reaches
+/// the server, and the connection closes.
+#[cfg(unix)]
+#[test]
+fn a_revoked_mcp_connection_sends_nothing() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let _on = echo_server();
+    let pane = open_connection_probe(&mut h, dir.path(), "mcp.client");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    wait_for_title(&mut h, pane, "mcp:ok");
+    revoke_allow("mcp.client");
+    mcp_send(&mut h, pane, 1);
+    assert!(
+        python(&mut h, pane).mcp_connections.is_empty(),
+        "the send itself closes the connection"
+    );
+    assert_eq!(
+        wait_for_title(&mut h, pane, "closed:"),
+        "mcp:ok closed:revoked"
+    );
+
+    // Connecting again asks again.
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    wait_for_title(&mut h, pane, "mcp:error");
+}
+
+/// A revoke that lands after the admission and before the spawn starts no
+/// server.
+#[cfg(unix)]
+#[test]
+fn a_connect_revoked_after_its_admission_starts_no_server() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let _on = echo_server();
+    let pane = open_connection_probe(&mut h, dir.path(), "mcp.client");
+    let message = json!({"type": "mcp_connect", "request_id": "c", "server_id": "echo"});
+    let admitted = admit_then_revoke(&mut h, pane, "mcp.client", None, &message);
+    python(&mut h, pane).run_consented("mcp.client", &message, None, admitted);
+    assert!(python(&mut h, pane).mcp_connections.is_empty());
+    assert_eq!(wait_for_title(&mut h, pane, "mcp:"), "mcp:error");
+}
+
+/// Two probes of different plugins, both declaring `pipe.open`.
+fn pipe_pair(
+    h: &mut HostHarness,
+    dir: &std::path::Path,
+    other: &std::path::Path,
+) -> (PaneId, PaneId) {
+    let a = open_connection_probe(h, dir, "pipe.open");
+    connection_probe(other, "pipe.open");
+    for file in ["manifest.toml", "main.py"] {
+        let path = other.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace(PLUGIN, "consent-peer")).unwrap();
+    }
+    let b = launch(h, other);
+    wait_until(h, "the idle peer", |h| {
+        python(h, b).pane_owner.is_some() && title(h, b) == "idle"
+    });
+    (a, b)
+}
+
+fn pipe_open(h: &mut HostHarness, from: PaneId, to: PaneId, request_id: &str) {
+    python(h, from).handle_message(json!({
+        "type": "pipe_open_directed", "request_id": request_id, "pipe_id": "p",
+        "target_pane_id": to,
+    }));
+}
+
+fn pipe_send(h: &mut HostHarness, from: PaneId, generation: u64, n: u64) {
+    python(h, from).handle_message(
+        json!({"type": "pipe_send", "generation": generation, "payload": {"n": n}}),
+    );
+}
+
+/// The generation of the connection whose title entry starts with `prefix`.
+fn generation(h: &mut HostHarness, pane: PaneId, prefix: &str) -> u64 {
+    wait_for_title(h, pane, prefix)
+        .split(' ')
+        .find_map(|entry| entry.strip_prefix(prefix))
+        .expect("entry")
+        .parse()
+        .expect("generation")
+}
+
+/// Opening a pipe asks; the connection is one admission, and "Grant once" is
+/// that connection. Its sends ask nothing, and a revoke stops the next one.
+#[test]
+fn a_pipe_connection_is_one_admission_and_a_revoke_stops_its_next_send() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = HostHarness::new();
+    let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
+    pipe_open(&mut h, a, b, "r1");
+    wait_for_prompt(&mut h, a, "pipe.open");
+    h.run_frames(5);
+    assert_eq!(title(&mut h, b), "idle", "nothing reaches the peer yet");
+    press_on_prompt(&mut h, a, egui::Key::Enter, true);
+    let handle = generation(&mut h, a, "open:");
+    assert_eq!(generation(&mut h, b, "incoming:"), handle);
+    for n in 1..=3 {
+        pipe_send(&mut h, a, handle, n);
+        wait_for_title(&mut h, b, &format!("got:{n}"));
+    }
+    assert!(!python(&mut h, a).has_pending_capability_prompt());
+    assert_eq!(uses(), 1, "four effects, one recorded admission");
+
+    revoke_allow("pipe.open");
+    pipe_send(&mut h, a, handle, 4);
+    wait_for_title(&mut h, a, "denied:pipe.open");
+    assert!(!title(&mut h, b).contains("got:4"), "{}", title(&mut h, b));
+    // The connection holds nothing now: its next send asks for itself.
+    pipe_send(&mut h, a, handle, 5);
+    wait_for_prompt(&mut h, a, "pipe.open");
+    press_on_prompt(&mut h, a, egui::Key::Enter, false);
+    wait_for_title(&mut h, b, "got:5");
+    pipe_send(&mut h, a, handle, 6);
+    wait_for_title(&mut h, b, "got:6");
+    assert!(!title(&mut h, b).contains("got:4"));
+}
+
+/// A pane that did not open the connection asks at its first send on it.
+/// Sends made while it waits keep their order and need no second answer.
+#[test]
+fn the_peer_asks_at_its_first_send_and_sends_keep_their_order() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = HostHarness::new();
+    let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
+    pipe_open(&mut h, a, b, "r1");
+    wait_for_prompt(&mut h, a, "pipe.open");
+    press_on_prompt(&mut h, a, egui::Key::Enter, false);
+    let handle = generation(&mut h, b, "incoming:");
+    for n in 1..=3 {
+        pipe_send(&mut h, b, handle, n);
+    }
+    wait_for_prompt(&mut h, b, "pipe.open");
+    h.run_frames(5);
+    assert!(!title(&mut h, a).contains("got:"));
+    press_on_prompt(&mut h, b, egui::Key::Enter, false);
+    let got = wait_for_title(&mut h, a, "got:3");
+    assert!(got.ends_with("got:1 got:2 got:3"), "{got}");
+    assert!(!python(&mut h, b).has_pending_capability_prompt());
+}
+
+/// A denied open is answered as a refusal, in the room it holds, and opens
+/// nothing. A send on a connection this guest does not hold asks nothing.
+#[test]
+fn a_denied_open_is_refused_and_an_unknown_send_asks_nothing() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = HostHarness::new();
+    let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
+    pipe_open(&mut h, a, b, "r1");
+    wait_for_prompt(&mut h, a, "pipe.open");
+    press_on_prompt(&mut h, a, egui::Key::Escape, false);
+    wait_for_title(&mut h, a, "open-denied");
+    assert_eq!(
+        python(&mut h, a).runtime.stdin.held_for_test(),
+        (0, 0, 0),
+        "the room it held is free"
+    );
+    assert_eq!(title(&mut h, b), "idle");
+    pipe_send(&mut h, a, 999, 1);
+    assert!(!python(&mut h, a).has_pending_capability_prompt());
+    assert!(taken(&mut h, a).is_empty());
+}
+
+/// A revoke that lands after an open's admission and before the dispatcher
+/// takes it opens nothing.
+#[test]
+fn an_open_revoked_before_its_dispatch_is_refused() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = HostHarness::new();
+    let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
+    let root = python(&mut h, a).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "pipe.open", None)
+        .expect("remember");
+    pipe_open(&mut h, a, b, "r1");
+    revoke_allow("pipe.open");
+    wait_for_title(&mut h, a, "open-denied");
+    assert_eq!(title(&mut h, b), "idle");
+}
+
+/// A replaced guest inherits no pipe connection, answered or not.
+#[test]
+fn a_replaced_guest_holds_no_pipe_admission() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = HostHarness::new();
+    let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
+    pipe_open(&mut h, a, b, "r1");
+    wait_for_prompt(&mut h, a, "pipe.open");
+    press_on_prompt(&mut h, a, egui::Key::Enter, true);
+    let handle = generation(&mut h, a, "open:");
+    python(&mut h, a).relaunch_for_test().expect("relaunch");
+    assert!(!python(&mut h, a).pipe_permits.holds(handle));
+    pipe_send(&mut h, a, handle, 1);
+    assert!(taken(&mut h, a).is_empty());
+}
+
+/// Hot reload ends the old guest's MCP connections: each one's process is
+/// closed and named in the log, a connect waiting to be allowed is retired,
+/// and lines it had not delivered are dropped. The new guest connects for
+/// itself, and after a "Grant once" it asks.
+#[cfg(unix)]
+#[test]
+fn a_replaced_guest_holds_no_mcp_connection_and_can_connect_again() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let _on = echo_server();
+    let pane = open_connection_probe(&mut h, dir.path(), "mcp.client");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_for_title(&mut h, pane, "mcp:ok");
+    python(&mut h, pane).handle_message(
+        json!({"type": "mcp_connect", "request_id": "c", "server_id": "other"}),
+    );
+    let parked = wait_for_prompt(&mut h, pane, "mcp.client");
+
+    // A line the server has sent and the guest has not been given.
+    python(&mut h, pane)
+        .mcp_tx
+        .send((
+            "echo".to_string(),
+            crate::host::mcp_client::McpLine::Message("{\"n\":1}".to_string()),
+        ))
+        .expect("queue a line");
+    python(&mut h, pane).mcp_held = Some(super::McpHeldLine {
+        server_id: "echo".to_string(),
+        line: crate::host::mcp_client::McpLine::Message("{\"n\":2}".to_string()),
+        arm_token: None,
+    });
+    let logs = crate::testing::test_log::capture();
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    assert!(python(&mut h, pane).mcp_connections.is_empty());
+    assert!(python(&mut h, pane).mcp_held.is_none());
+    assert!(python(&mut h, pane).mcp_rx.try_recv().is_err());
+    assert!(monitor().host_records().pending_id(&parked).is_none());
+    assert_eq!(
+        logs.records()
+            .iter()
+            .filter(|(level, line)| *level == log::Level::Info
+                && line.as_str()
+                    == "plugin::consent-probe: relaunch closed the old guest's MCP connection echo")
+            .count(),
+        1
+    );
+
+    wait_for_title(&mut h, pane, "idle");
+    mcp_connect(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "mcp.client");
+    assert_eq!(title(&mut h, pane), "idle", "not \"already connected\"");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_for_title(&mut h, pane, "mcp:ok");
+    mcp_send(&mut h, pane, 3);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "line:3"),
+        "mcp:ok line:3",
+        "the old guest's lines are gone"
     );
 }

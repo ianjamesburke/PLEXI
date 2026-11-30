@@ -154,9 +154,6 @@ pub(crate) enum Mech {
     /// The manifest declaration itself: `materialize_capability_ids`
     /// auto-minted an allow row (`GrantSource::Workspace`).
     ManifestAsGrant,
-    /// `LivePythonPane::has_capability`: the id is absent from the launch
-    /// snapshot and Python has no runtime consent path.
-    PythonLaunchSet,
     /// `WasmPane`'s own `pending_capability_prompts` queue.
     WasmQueue,
     /// The checks in `consent.rs` that no exact grant answers: an undeclared
@@ -231,8 +228,6 @@ pub(crate) struct Line {
 }
 
 const ROW: Mech = Mech::LaunchRow;
-const MINT: Mech = Mech::ManifestAsGrant;
-const PYSET: Mech = Mech::PythonLaunchSet;
 const PYCON: Mech = Mech::PythonConsent;
 const QUEUE: Mech = Mech::WasmQueue;
 const ADMIT: Mech = Mech::MonitorAdmit;
@@ -241,20 +236,10 @@ const ATTACH: Mech = Mech::AgentAttachment;
 
 const ONCE_REPLAY: &str = "ask: a consumed one-shot must not authorize again";
 const STALE_SESSION: &str = "ask: a grant from an earlier host session must not authorize";
-const REMINT: &str = "ask: the manifest must not re-mint an allow after revoke or expiry";
-const MANIFEST_MINT: &str = "ask: a manifest declaration must not mint an allow";
 const RUNTIME_QUEUE: &str = "ask through a broker pending request, not the WasmPane queue";
 
 // Column order for every row below (see STATES):
 //   none, once, once used, session, stale session, remembered, denied, revoked, expired, manifest-only
-
-// Declared non-sensitive manifest capability, Python.
-// CUTOVER: once-used, stale session, revoked, expired and manifest-only admit.
-#[rustfmt::skip]
-const PY_NON_SENSITIVE: [Cell; 10] = [
-    deny(PYSET), admit(ROW), admit(ROW).cut(ONCE_REPLAY), admit(ROW), admit(ROW).cut(STALE_SESSION),
-    admit(ROW), deny(ROW), admit(MINT).cut(REMINT), admit(MINT).cut(REMINT), admit(MINT).cut(MANIFEST_MINT),
-];
 
 // Python consent capability (`consent::CONSENT_CAPABILITIES`; stints 1489 and
 // 1238). Undeclared is refused by the pane's gate; every declared use is an
@@ -374,10 +359,10 @@ pub(crate) const TABLE: &[Line] = &[
         &["panes.read", "panes.control", "panes.spawn", "spawn.plugin", "terminal.bindings", "permissions.manage"],
         PY_CONSENT,
     ),
-    line(R::Python, F::Pipes, &["pipe.open"], PY_NON_SENSITIVE),
+    line(R::Python, F::Pipes, &["pipe.open"], PY_CONSENT),
     line(R::Python, F::Notify, &["notify"], PY_NOTIFY),
     line(R::Python, F::HostRead, &["logs.read"], PY_CONSENT),
-    line(R::Python, F::Mcp, &["mcp.client"], PY_NON_SENSITIVE),
+    line(R::Python, F::Mcp, &["mcp.client"], PY_CONSENT),
     na(R::Python, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── Native WASM plugin (WasmPane) ────────────────────────────────────────
     line(R::Wasm, F::FsRead, &["fs:read:<ws>"], WASM_CONSENT),
@@ -1654,13 +1639,6 @@ fn cutover_cells_are_enumerated() {
         &WASM_OPEN_AFTER_REVOKE,
     );
 
-    const PYTHON_STATES: &[&str] = &[
-        "OnceUsed",
-        "SessionStale",
-        "Revoked",
-        "Expired",
-        "ManifestOnly",
-    ];
     const WASM_STATES: &[&str] = &[
         "None",
         "OnceUsed",
@@ -1670,8 +1648,6 @@ fn cutover_cells_are_enumerated() {
         "ManifestOnly",
     ];
     let expected = [
-        ("Python/Pipes/pipe.open", PYTHON_STATES),
-        ("Python/Mcp/mcp.client", PYTHON_STATES),
         ("Wasm/FsRead/fs:read:<ws>", WASM_STATES),
         ("Wasm/FsWrite/fs:write:<ws>", WASM_STATES),
         ("Wasm/Network/net:fetch:api.test", WASM_STATES),

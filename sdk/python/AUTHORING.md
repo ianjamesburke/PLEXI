@@ -335,6 +335,9 @@ A send by name that you return right after the open waits for the answer. Each
 connection has its own handle; a reopen gets a new one. `PipeClosed` says that
 a connection ended. A later send on that connection is dropped, and the app
 gets `PipeSendDropped`. `PipeSend(pipe_id=...)` was removed; pass `pipe`.
+The person is asked when you open a connection, or at your first send on one
+another view opened, so the answer can take a while. Their answer covers that
+connection until they revoke it; a refused send arrives as `CapabilityDenied`.
 
 ## Focus and Visibility
 

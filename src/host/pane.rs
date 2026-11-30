@@ -2669,7 +2669,7 @@ impl ViewRuntime {
     pub fn close_directed_pipe(&mut self, pipe_id: &str, generation: u64) {
         match self {
             ViewRuntime::Builtin(_) => {}
-            ViewRuntime::Python(app) => app.close_directed_pipe(pipe_id),
+            ViewRuntime::Python(app) => app.close_directed_pipe(pipe_id, generation),
             ViewRuntime::Wasm(app) => app.close_directed_pipe(pipe_id, generation),
         }
     }

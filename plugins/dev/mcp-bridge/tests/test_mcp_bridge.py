@@ -396,6 +396,17 @@ def test_handshake_deadline_fails_a_stuck_server_and_disconnects_it() -> None:
     assert [d.server_id for d in disconnects] == ["filesystem"]
 
 
+def test_a_connect_waiting_to_be_allowed_has_no_deadline() -> None:
+    # The person may take any time to allow it; the handshake starts after.
+    _apply(mcp_bridge.init((800.0, 600.0), ["filesystem"]))
+    assert mcp_bridge.update(TimerFired(id=mcp_bridge._HANDSHAKE_TIMER_ID)) == []
+    effects = mcp_bridge.update(
+        McpConnected(request_id="connect:filesystem", server_id="filesystem", error=None)
+    )
+    timers = _of(effects, SetTimer)
+    assert [t.id for t in timers] == [mcp_bridge._HANDSHAKE_TIMER_ID]
+
+
 def test_handshake_deadline_keeps_the_failure_reason_across_the_close() -> None:
     # The disconnect above makes the host reply McpClosed("disconnected by
     # app"); that close must not overwrite the deadline diagnosis.

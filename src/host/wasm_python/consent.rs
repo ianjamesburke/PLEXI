@@ -23,7 +23,7 @@ use crate::host::guest_text;
 /// of them enters the launch set, and declaring one mints no grant. A
 /// capability neither here nor implicit keeps the launch-set rule until stint
 /// 1238 moves it to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 12] = [
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 14] = [
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
@@ -36,6 +36,8 @@ pub(crate) const CONSENT_CAPABILITIES: [Capability; 12] = [
     Capability::TerminalBindings,
     Capability::PermissionsManage,
     Capability::LogsRead,
+    Capability::PipeOpen,
+    Capability::McpClient,
 ];
 
 /// The raw id `show_notification` needs. It is not a [`Capability`], so no
@@ -440,13 +442,16 @@ pub(crate) fn refuse_denied(request: &Request<'_>) -> Refusal {
     Refusal::Denied
 }
 
-/// The message kinds whose reply names no request: the guest matches replies
-/// by order, so each kind is answered in request order.
-fn answered_in_order(message: &Value) -> Option<&str> {
-    message
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|kind| matches!(*kind, "file_read" | "file_write" | "read_host_log"))
+/// What is answered or sent in request order. A reply that names no request
+/// is matched by order, per message kind; sends keep their order on their
+/// connection, which the number names.
+fn answered_in_order(message: &Value) -> Option<(&str, Option<u64>)> {
+    let kind = message.get("type").and_then(Value::as_str)?;
+    match kind {
+        "file_read" | "file_write" | "read_host_log" => Some((kind, None)),
+        "pipe_send" => Some((kind, message.get("generation").and_then(Value::as_u64))),
+        _ => None,
+    }
 }
 
 /// One request this pane waits on, or a run of requests it has refused whose
@@ -458,8 +463,10 @@ pub(crate) struct Waiting {
     /// Fresh per ask shown; the consent guard arms on it.
     pub prompt_seq: u64,
     pub capability: String,
-    /// The request. A refused run keeps only its message type.
+    /// The request. A refused run keeps only what orders it.
     pub message: Value,
+    /// The parsed command, for a request the dispatcher will serve.
+    pub command: Option<crate::app::view_trait::ViewCommand>,
     pub call_id: String,
     /// How many requests of this kind were refused here for the backlog. Zero
     /// for a request that waits.
@@ -543,7 +550,14 @@ impl PaneConsent {
             pending_id: None,
             prompt_seq: crate::broker::consent::next_consent_request_id(),
             capability: capability.to_string(),
-            message: serde_json::json!({ "type": kind }),
+            message: match kind {
+                Some((kind, None)) => serde_json::json!({ "type": kind }),
+                Some((kind, generation)) => {
+                    serde_json::json!({ "type": kind, "generation": generation })
+                }
+                None => Value::Null,
+            },
+            command: None,
             call_id: String::new(),
             refused: 1,
         });
