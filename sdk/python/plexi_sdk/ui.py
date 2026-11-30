@@ -67,6 +67,13 @@ TextColor: TypeAlias = Literal[
 TEXT_COLORS: tuple[str, ...] = BADGE_COLORS + ("muted",)
 
 
+def _require_finite(name: str, value: float) -> float:
+    # Keep integer inputs exact before callers apply their usual coercion.
+    if not isinstance(value, int) and not math.isfinite(float(value)):
+        raise _NonFiniteNumberError(f"{name} must be finite, got {value!r}")
+    return value
+
+
 def _validate_badge_color(color: str, *, widget: str = "Badge") -> str:
     if color not in BADGE_COLORS:
         valid = ", ".join(repr(c) for c in BADGE_COLORS[:5])
@@ -273,7 +280,12 @@ class Column(Component):
         items = list(children) if children is not None else []
         _validate_component_list(items, "Column")
         self.children = items
-        self.gap: float | None = float(gap) if gap is not None else None
+        self.gap = float(_require_finite("Column.gap", gap)) if gap is not None else None
+        if isinstance(padding, tuple):
+            for index, side in enumerate(padding):
+                _require_finite(f"Column.padding[{index}]", side)
+        else:
+            _require_finite("Column.padding", padding)
         self.padding = padding
         self.align = align
         self.justify = _validate_justify(justify, "Column")
@@ -324,7 +336,7 @@ class HStack(Component):
         items = list(children) if children is not None else []
         _validate_component_list(items, "HStack")
         self.children = items
-        self.gap: float | None = float(gap) if gap is not None else None
+        self.gap = float(_require_finite("HStack.gap", gap)) if gap is not None else None
         self.align = align
         self.justify = _validate_justify(justify, "HStack")
         self.grow = bool(grow)
@@ -367,11 +379,11 @@ class Card(Component):
         items = list(children) if children is not None else []
         _validate_component_list(items, "Card")
         self.children = items
-        self.padding = float(padding)
-        self.gap: float | None = float(gap) if gap is not None else None
+        self.padding = float(_require_finite("Card.padding", padding))
+        self.gap = float(_require_finite("Card.gap", gap)) if gap is not None else None
         self.bg_color = bg_color
         self.border_color = border_color
-        self.radius = float(radius)
+        self.radius = float(_require_finite("Card.radius", radius))
 
     def to_node(self) -> dict | None:
         children = []
@@ -427,9 +439,9 @@ class Grid(Component):
         children: Sequence[Component] | None = None,
         gap: float = SPACE_SM,
     ) -> None:
-        self.columns = max(1, int(columns))
+        self.columns = max(1, int(_require_finite("Grid.columns", columns)))
         self.children = list(children) if children is not None else []
-        self.gap = float(gap)
+        self.gap = float(_require_finite("Grid.gap", gap))
 
     def to_node(self) -> dict:
         child_nodes = [
@@ -491,7 +503,7 @@ class Section(Component):
         gap: float = SPACE_SM,
     ) -> None:
         self.title = title
-        self.gap = float(gap)
+        self.gap = float(_require_finite("Section.gap", gap))
         collected: list[Component] = []
         if isinstance(children, Component):
             collected.append(children)
@@ -532,7 +544,7 @@ class Heading(Component):
         truncate: bool = False,
     ) -> None:
         self.text = text
-        self.size = float(size)
+        self.size = float(_require_finite("Heading.size", size))
         self.color = _validate_text_color(color, widget="Heading") or None
         self.align = align
         self.truncate = bool(truncate)
@@ -567,7 +579,7 @@ class Label(Component):
         truncate: bool = False,
     ) -> None:
         self.text = text
-        self.size = float(size) if size is not None else None
+        self.size = float(_require_finite("Label.size", size)) if size is not None else None
         self.color = _validate_text_color(color, widget="Label") or None
         self.bold = bool(bold)
         self.elide = bool(elide or truncate)
@@ -610,8 +622,8 @@ class Text(Component):
     tone: str = ""
 
     def __post_init__(self) -> None:
-        if isinstance(self.size, float) and not math.isfinite(self.size):
-            raise _NonFiniteNumberError("Text.size must be finite")
+        if self.size is not None:
+            _require_finite("Text.size", self.size)
         self.color = _validate_text_color(self.color, widget="Text")
         if not self.color and self.tone == "hint":
             self.color = "muted"
@@ -649,6 +661,9 @@ class Spacer(Component):
     size: float = SPACE_MD
     grow: bool = False
     flex: bool = False
+
+    def __post_init__(self) -> None:
+        _require_finite("Spacer.size", self.size)
 
     def to_node(self) -> dict:
         return {"type": "spacer", "size": float(self.size), "grow": bool(self.grow or self.flex)}
@@ -767,7 +782,7 @@ class Actions(Component):
                 )
         self.buttons = items
         self.actions = self.buttons
-        self.gap = float(gap)
+        self.gap = float(_require_finite("Actions.gap", gap))
         self.align = align
 
     def to_node(self) -> dict:
@@ -954,7 +969,7 @@ class Radio(Component):
     ) -> None:
         self.node_id = node_id
         self.options = list(options) if options is not None else []
-        self.selected = int(selected)
+        self.selected = int(_require_finite("Radio.selected", selected))
         self.disabled = bool(disabled)
 
     def to_node(self) -> dict:
@@ -984,10 +999,10 @@ class Slider(Component):
         disabled: bool = False,
     ) -> None:
         self.node_id = node_id
-        self.value = float(value)
-        self.min = float(min)
-        self.max = float(max)
-        self.step = float(step)
+        self.value = float(_require_finite("Slider.value", value))
+        self.min = float(_require_finite("Slider.min", min))
+        self.max = float(_require_finite("Slider.max", max))
+        self.step = float(_require_finite("Slider.step", step))
         self.disabled = bool(disabled)
 
     def to_node(self) -> dict:
@@ -1031,6 +1046,8 @@ class Select(Component):
     ) -> None:
         self.node_id = node_id
         self.options = list(options) if options is not None else []
+        if selected is not None:
+            _require_finite("Select.selected", selected)
         self.selected = selected
         self.placeholder = placeholder
         self.disabled = bool(disabled)
@@ -1136,9 +1153,13 @@ class SelectList(Component):
                 f"got {type(item).__name__}: {item!r}"
             )
         self.items = items
+        if selected_idx is not None:
+            _require_finite("SelectList.selected_idx", selected_idx)
+        if selected is not None:
+            _require_finite("SelectList.selected", selected)
         resolved_sel = selected if selected is not None else selected_idx
         self.selected_idx = int(resolved_sel) if resolved_sel is not None else 0
-        self.scroll_height = float(scroll_height)
+        self.scroll_height = float(_require_finite("SelectList.scroll_height", scroll_height))
         self.on_select = on_select
 
     def handle_key(self, event_or_key: Any, count: int | None = None, selected: int = 0) -> Any:
@@ -1205,7 +1226,7 @@ class Tabs(Component):
         node_id: str = "tabs",
     ) -> None:
         raw_tabs: list[Any] = []
-        resolved_active = active
+        resolved_active = _require_finite("Tabs.active", active)
         resolved_node_id = node_id
 
         if args:
@@ -1215,15 +1236,15 @@ class Tabs(Component):
                 if len(args) >= 2 and isinstance(args[1], list):
                     raw_tabs = list(args[1])
                     if len(args) >= 3:
-                        resolved_active = int(args[2])
+                        resolved_active = _require_finite("Tabs.active", args[2])
                 elif tabs is not None:
                     raw_tabs = list(tabs)
                     if len(args) >= 2:
-                        resolved_active = int(args[1])
+                        resolved_active = _require_finite("Tabs.active", args[1])
             else:
                 raw_tabs = list(first)
                 if len(args) >= 2:
-                    resolved_active = int(args[1])
+                    resolved_active = _require_finite("Tabs.active", args[1])
                 if len(args) >= 3:
                     resolved_node_id = str(args[2])
         elif tabs is not None:
@@ -1278,8 +1299,8 @@ class Pagination(Component):
 
     def __init__(self, node_id: str, page: int = 0, total: int = 1) -> None:
         self.node_id = node_id
-        self.page = int(page)
-        self.total = max(1, int(total))
+        self.page = int(_require_finite("Pagination.page", page))
+        self.total = max(1, int(_require_finite("Pagination.total", total)))
 
     def to_node(self) -> dict:
         return {
@@ -1326,6 +1347,10 @@ class DataTable(Component):
     ) -> None:
         self.columns = [str(c) for c in (columns or [])]
         self.rows = [[str(cell) for cell in r] for r in (rows or [])]
+        if selected is not None:
+            _require_finite("DataTable.selected", selected)
+        if selected_idx is not None:
+            _require_finite("DataTable.selected_idx", selected_idx)
         resolved_sel = selected if selected is not None else selected_idx
         self.selected = int(resolved_sel) if resolved_sel is not None else None
         self.on_select = on_select
@@ -1399,7 +1424,8 @@ class ProgressBar(Component):
         label: str = "",
         indeterminate: bool = False,
     ) -> None:
-        self.value = float(value)
+        self.value = float(_require_finite("ProgressBar.value", value))
+        _require_finite("ProgressBar.max_value", max_value)
         self.max_value = float(max_value) if max_value > 0 else 1.0
         self.label = label
         self.indeterminate = bool(indeterminate)
@@ -1441,8 +1467,8 @@ class Skeleton(Component):
     """Placeholder loading lines."""
 
     def __init__(self, rows: int = 1, height: float = 14.0) -> None:
-        self.rows = max(1, int(rows))
-        self.height = float(height)
+        self.rows = max(1, int(_require_finite("Skeleton.rows", rows)))
+        self.height = float(_require_finite("Skeleton.height", height))
 
     def to_node(self) -> dict:
         bar = "▬" * 16
@@ -1534,7 +1560,7 @@ class Avatar(Component):
 
     def __init__(self, label: str = "", size: float = 28.0) -> None:
         self.label = label
-        self.size = float(size)
+        self.size = float(_require_finite("Avatar.size", size))
 
     def to_node(self) -> dict:
         parts = [p for p in self.label.strip().split() if p]
@@ -1547,7 +1573,7 @@ class Icon(Component):
 
     def __init__(self, name: str = "", size: float = 16.0, tone: str = "body") -> None:
         self.name = name
-        self.size = float(size)
+        self.size = float(_require_finite("Icon.size", size))
         self.tone = tone
 
     def to_node(self) -> dict:
@@ -1715,20 +1741,6 @@ def _wire_float(v: float) -> float:
     return round(float(v), CANVAS_WIRE_DECIMALS)
 
 
-def _require_finite(name: str, value: float) -> float:
-    f = float(value)
-    if not math.isfinite(f):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return f
-
-
-def _require_non_negative(name: str, value: float) -> float:
-    f = _require_finite(name, value)
-    if f < 0.0:
-        raise ValueError(f"{name} must be >= 0, got {value!r}")
-    return f
-
-
 @dataclass
 class CanvasRect:
     x: float
@@ -1737,6 +1749,13 @@ class CanvasRect:
     height: float
     fill: str
     radius: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_finite("CanvasRect.x", self.x)
+        _require_finite("CanvasRect.y", self.y)
+        _require_finite("CanvasRect.width", self.width)
+        _require_finite("CanvasRect.height", self.height)
+        _require_finite("CanvasRect.radius", self.radius)
 
     def to_command(self) -> dict:
         return {
@@ -1757,6 +1776,11 @@ class CanvasCircle:
     radius: float
     fill: str
 
+    def __post_init__(self) -> None:
+        _require_finite("CanvasCircle.x", self.x)
+        _require_finite("CanvasCircle.y", self.y)
+        _require_finite("CanvasCircle.radius", self.radius)
+
     def to_command(self) -> dict:
         return {
             "type": "circle",
@@ -1775,6 +1799,13 @@ class CanvasLine:
     y2: float
     color: str = "#cdd6f4"
     width: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require_finite("CanvasLine.x1", self.x1)
+        _require_finite("CanvasLine.y1", self.y1)
+        _require_finite("CanvasLine.x2", self.x2)
+        _require_finite("CanvasLine.y2", self.y2)
+        _require_finite("CanvasLine.width", self.width)
 
     def to_command(self) -> dict:
         return {
@@ -1798,6 +1829,11 @@ class CanvasText:
     bold: bool = False
     align: str = "left_top"
     monospace: bool = False
+
+    def __post_init__(self) -> None:
+        _require_finite("CanvasText.x", self.x)
+        _require_finite("CanvasText.y", self.y)
+        _require_finite("CanvasText.size", self.size)
 
     def to_command(self) -> dict:
         return {
@@ -1838,8 +1874,8 @@ class Canvas(Component):
         if fit not in ("fill", "contain"):
             raise ValueError("Canvas fit must be 'fill' or 'contain'")
         self.commands = list(commands or [])
-        self.width = float(width)
-        self.height = float(height)
+        self.width = float(_require_finite("Canvas.width", width))
+        self.height = float(_require_finite("Canvas.height", height))
         self.grow = bool(grow)
         self.fit = fit
         self.key = key

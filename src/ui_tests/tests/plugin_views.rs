@@ -135,12 +135,12 @@ fn screenshot_view_root_actions_and_below_minimum() {
 }
 
 #[test]
-fn view_root_cold_open_names_the_admission_limit() {
+fn view_root_cold_open_names_the_invalid_action_label() {
     let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/dev/node-click-probe");
     let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
-    h.open_view_at(&plugin, &["view-root".into(), "oversized".into()])
+    h.open_view_at(&plugin, &["view-root".into(), "malformed".into()])
         .expect("launch recovery fixture");
-    let label = "UI view refused: ui tree exceeds its byte limit";
+    let label = "UI view refused: ViewRoot action requires a nonblank, single-line label";
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
     while h.harness().query_by_label(label).is_none() {
         assert!(Instant::now() < deadline, "missing host refusal: {label}");

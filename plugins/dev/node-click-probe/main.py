@@ -29,7 +29,7 @@ def init(_size, args):
             "deleted": 0,
             "swapped": False,
             "recovery": args[:1] == ["view-root"],
-            "bad_view": "oversized" if args[:2] == ["view-root", "oversized"] else None,
+            "bad_view": args[:2] == ["view-root", "malformed"],
             "restored": 0,
         }),
     ]
@@ -45,7 +45,7 @@ def update(event):
         if isinstance(event, KeyEvent) and event.pressed:
             if event.key in ("enter", "space"):
                 return [SetState({"restored": state.get("restored", 0) + 100})]
-            return [SetState({"bad_view": {"m": "malformed", "o": "oversized"}.get(event.key)})]
+            return [SetState({"bad_view": event.key == "m"})]
         return []
     if isinstance(event, UiAction):
         field = {INCREMENT: "count", APPROVE: "approved", DELETE: "deleted"}.get(event.handler_id)
@@ -58,8 +58,7 @@ def update(event):
 
 def view():
     if state.get("recovery", False):
-        bad_view = state.get("bad_view")
-        summary = "x" * (5 * 1024 * 1024) if bad_view == "oversized" else f"Restored: {state.get('restored', 0)}"
+        summary = f"Restored: {state.get('restored', 0)}"
         return ViewRoot(
             [Text(summary, tone="body"), *[
                 Text(f"Deleted project notes {index:02}", tone="body") for index in range(1, 25)
@@ -67,7 +66,7 @@ def view():
             key="recovery",
             title="Recently deleted",
             subtitle="Review before restoring",
-            actions=[Action("restore", " " if bad_view == "malformed" else "Restore")],
+            actions=[Action("restore", " " if state.get("bad_view") else "Restore")],
         )
     count = state.get("count", 0)
     decision = (

@@ -1428,25 +1428,47 @@ mod tests {
     }
 
     #[test]
-    fn view_root_native_rejected_update_retains_last_admitted_tree() {
+    fn view_root_native_admits_long_label_after_rejected_update() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/wasm-fixtures/counter.wasm");
         let mut app = WasmView::load_with_grants_for_test(
-            "test.recovery", &path, StateStore::ephemeral(), Grants::default(),
-        ).expect("load native recovery fixture");
-        app.init(&StateSnapshot { entries: Vec::new() }, (320.0, 240.0), &["view-root".into()])
-            .expect("start recovery fixture");
+            "test.recovery",
+            &path,
+            StateStore::ephemeral(),
+            Grants::default(),
+        )
+        .expect("load native recovery fixture");
+        app.init(
+            &StateSnapshot { entries: Vec::new() },
+            (320.0, 240.0),
+            &["view-root".into()],
+        )
+        .expect("start recovery fixture");
         let valid = app.view().unwrap().visible_text();
         let capture = crate::testing::test_log::capture();
-        for (key, reason) in [("m", "single-line label"), ("o", "byte limit")] {
+        let mut press_key = |key: &str| {
             app.update(&InputEvent::Key(KeyEvent {
                 key: key.into(),
-                modifiers: Modifiers { ctrl: false, shift: false, alt: false, meta: false },
+                modifiers: Modifiers {
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                    meta: false,
+                },
                 pressed: true,
-            })).unwrap();
-            assert_eq!(app.view().unwrap().visible_text(), valid);
-            assert!(capture.lines().iter().any(|line| line.contains(reason)), "{reason}");
-        }
+            }))
+            .expect("send fixture key");
+            app.view().expect("read recovery view")
+        };
+        assert_eq!(press_key("m").visible_text(), valid);
+        assert!(
+            capture.lines().iter().any(|line| line.contains("single-line label"))
+        );
+
+        let tree = press_key("o");
+        assert!(tree.nodes.iter().any(|node| {
+            matches!(&node.data, UiNodeData::Text(text) if text.text.len() == 5 * 1024 * 1024)
+        }));
     }
 
     #[test]

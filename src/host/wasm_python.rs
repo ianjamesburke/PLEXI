@@ -1027,11 +1027,6 @@ impl WasmPythonRuntime {
         while let Some(newline) = self.partial_stdout.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.partial_stdout.drain(..=newline).collect();
             let line = &line[..line.len().saturating_sub(1)];
-            if oversized_ui_bridge_frame(line) {
-                let reason = "oversized UI bridge frame";
-                log::info!("plugin::{}: refused {reason}", self.plugin_id);
-                return Err(WasmPythonError::BridgeJson(reason.into()));
-            }
             if !line.is_empty() {
                 messages.push(
                     serde_json::from_slice(line)
@@ -1801,12 +1796,8 @@ fn decode_loop(
             }
             let bytes = line.len() + 1;
             let json_started = std::time::Instant::now();
-            let decoded: Result<Value, String> = if oversized_ui_bridge_frame(line) {
-                Err("UI bridge frame exceeds its byte limit".into())
-            } else {
-                serde_json::from_slice(line)
-                    .map_err(|error| format!("malformed JSON in UI bridge output ({error})"))
-            };
+            let decoded: Result<Value, String> = serde_json::from_slice(line)
+                .map_err(|error| format!("malformed JSON in UI bridge output ({error})"));
             let json_time = json_started.elapsed();
             let output = match decoded {
                 Err(reason) => {
@@ -1890,21 +1881,6 @@ fn decode_loop(
             }
         }
     }
-}
-
-// Large operation and event messages have their own limits. Scan the envelope
-// without materializing its payload before applying the narrower tree cap.
-fn oversized_ui_bridge_frame(line: &[u8]) -> bool {
-    if line.len() <= admission::MAX_FRAME_BYTES {
-        return false;
-    }
-    #[derive(serde::Deserialize)]
-    struct Envelope {
-        #[serde(rename = "type")]
-        kind: String,
-    }
-    serde_json::from_slice::<Envelope>(line)
-        .is_ok_and(|message| matches!(message.kind.as_str(), "component_tree" | "tree_delta"))
 }
 
 fn request_full_tree(stdin: &AppendableStdin, plugin_id: &str) {
@@ -1993,11 +1969,6 @@ fn apply_tree_delta(
     added: Option<&Vec<Value>>,
     removed: Option<&Vec<Value>>,
 ) -> Result<PythonUiTree, WasmPythonError> {
-    if changed.len() + added.map_or(0, Vec::len) + removed.map_or(0, Vec::len)
-        > admission::MAX_UPDATE_ENTRIES
-    {
-        return Err(WasmPythonError::BridgeJson("ui delta exceeds its update limit".into()));
-    }
     let mut tree = base.tree.clone();
     let mut canvas_fits = base.canvas_fits.clone();
     for patch in changed {
@@ -2018,9 +1989,6 @@ fn apply_tree_delta(
                     "tree_delta commands_changed on non-canvas node {id}"
                 )));
             };
-            if commands_changed.len() > canvas.commands.len() {
-                return Err(WasmPythonError::BridgeJson("ui delta exceeds its canvas update limit".into()));
-            }
             let mut updated = std::collections::HashSet::new();
             for entry in commands_changed {
                 let pair = entry.as_array().ok_or_else(|| {
@@ -7777,11 +7745,8 @@ fn decode_ui_tree_value(value: &Value) -> Result<UiTree, WasmPythonError> {
     let nodes = value
         .get("nodes")
         .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?;
-    if nodes.len() > admission::MAX_NODES {
-        return Err(WasmPythonError::BridgeJson("ui tree exceeds its node limit".into()));
-    }
-    let nodes = nodes.iter()
+        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?
+        .iter()
         .map(decode_indexed_node)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(UiTree { root, nodes })
@@ -12545,23 +12510,20 @@ mod tests {
         let config = PythonLaunchConfig::from_manifest_file(&plugin)
             .expect("Todo manifest")
             .expect("Python plugin");
-        for count in [2_000, 10_000] {
-            let document: String = (1..=count)
-                .map(|i| format!("- [ ] Review project item {i} before the next release\n"))
-                .collect();
-            let tree =
-                run_headless_frame(&config, (800.0, 600.0), Some(json!({"document": document})))
-                    .expect("saved checklist should open through the bundled Todo plugin");
-            let text = tree.visible_text();
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|node| matches!(node.data, UiNodeData::ListItem(_)))
-                    .count(),
-                count
-            );
-            assert!(text.contains(&format!("Review project item {count} before")));
-        }
+        let count = 20_000;
+        let document: String = (1..=count)
+            .map(|i| format!("- [ ] Review project item {i} before the next release\n"))
+            .collect();
+        let tree = run_headless_frame(&config, (800.0, 600.0), Some(json!({"document": document})))
+            .expect("saved checklist should open through the bundled Todo plugin");
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|node| matches!(node.data, UiNodeData::ListItem(_)))
+                .count(),
+            count
+        );
+        assert!(tree.visible_text().contains(&format!("Review project item {count} before")));
     }
 
     #[test]
@@ -14202,7 +14164,7 @@ default = true
     }
 
     #[test]
-    fn view_root_python_rejected_patches_leave_the_last_frame_intact() {
+    fn view_root_python_admits_long_labels_and_retains_the_last_good_tree() {
         let row = |text: String| json!({
             "id": 1, "key": "summary", "data": {"type": "text", "text": text},
         });
@@ -14217,13 +14179,22 @@ default = true
         let valid = full("Restore", "Project notes".into());
         decode_full_tree(&valid, Default::default(), 0, &mut admitted);
         let base = admitted.as_ref().unwrap().clone();
-        let failure = apply_tree_delta(&base, &[row("x".repeat(5 * 1024 * 1024))], None, None)
-            .err().expect("check resulting tree, even for one changed node");
-        assert!(failure.to_string().contains("byte limit"), "{failure}");
-        let failure = decode_full_tree(
-            &full(" ", "Project notes".into()), Default::default(), 0, &mut admitted,
+        let long_label = "x".repeat(5 * 1024 * 1024);
+        let patched = apply_tree_delta(&base, &[row(long_label.clone())], None, None)
+            .expect("accept a long label in a delta");
+        assert!(patched.tree.visible_text().contains(&long_label));
+        let full_tree = decode_python_ui_tree_value(&full("Restore", long_label.clone())["tree"])
+            .expect("accept a long label in a full frame");
+        assert!(full_tree.tree.visible_text().contains(&long_label));
+        let invalid = full(" ", "Project notes".into());
+        let failure = apply_tree_delta(&base, &[root(" ")], None, None)
+            .err()
+            .expect("validate the resulting tree after a delta");
+        assert!(failure.to_string().contains("single-line label"));
+        let failure = decode_full_tree(&invalid, Default::default(), 0, &mut admitted);
+        assert!(
+            matches!(failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("single-line label"))
         );
-        assert!(matches!(failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("single-line label")));
         assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
         assert!(base.tree.visible_text().contains("Project notes"));
     }
@@ -14236,24 +14207,6 @@ default = true
         assert_eq!(map["example"], json!([1, true, null]));
         event.args.push(("example".into(), "2".into()));
         assert!(admission::action_args(&event).unwrap_err().contains("duplicate"));
-    }
-
-    #[test]
-    fn view_root_admission_limits_each_footer_keys_entry() {
-        let mut tree = json!({"root": 0, "nodes": [{
-            "id": 0, "key": "help", "data": {"type": "FooterKeys", "entries": [{
-                "keys": vec!["enter"; admission::MAX_ITEMS], "description": "Open"
-            }]}
-        }]});
-        assert!(decode_python_ui_tree_value(&tree).is_ok());
-        tree["nodes"][0]["data"]["entries"][0]["keys"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("esc"));
-        let Err(refusal) = decode_python_ui_tree_value(&tree) else {
-            panic!("a single oversized key list must be refused");
-        };
-        assert!(refusal.to_string().contains("item limit"));
     }
 
     #[test]

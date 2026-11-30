@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
+from plexi_sdk import ui
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SDK_PATH = str(REPO_ROOT / "sdk" / "python")
@@ -48,12 +49,59 @@ def test_view_root_types_are_only_exported_from_ui():
         assert not hasattr(plexi_sdk, component.__name__)
 
 
-@pytest.mark.parametrize("size", [float("nan"), float("inf"), float("-inf")])
-def test_view_root_nonfinite_text_size_is_refused_at_construction(size):
-    from plexi_sdk.ui import Text
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    ("widget", "field", "kwargs"),
+    [
+        (ui.Column, "gap", {}),
+        (ui.Column, "padding", {}),
+        (ui.HStack, "gap", {}),
+        (ui.Card, "padding", {}),
+        (ui.Card, "gap", {}),
+        (ui.Card, "radius", {}),
+        (ui.Grid, "columns", {}),
+        (ui.Grid, "gap", {"columns": 2}),
+        (ui.Section, "gap", {"title": "Section"}),
+        (ui.Heading, "size", {}),
+        (ui.Label, "size", {}),
+        (ui.Text, "size", {"text": "body"}),
+        (ui.Spacer, "size", {}),
+        (ui.Actions, "gap", {}),
+        (ui.Radio, "selected", {"node_id": "radio"}),
+        *((ui.Slider, field, {"node_id": "slider"}) for field in ("value", "min", "max", "step")),
+        (ui.Select, "selected", {"node_id": "select"}),
+        *((ui.SelectList, field, {"items": []}) for field in ("selected_idx", "selected", "scroll_height")),
+        (ui.Tabs, "active", {}),
+        *((ui.Pagination, field, {"node_id": "pager"}) for field in ("page", "total")),
+        (ui.DataTable, "selected", {}),
+        (ui.DataTable, "selected_idx", {}),
+        (ui.ProgressBar, "value", {}),
+        (ui.ProgressBar, "max_value", {}),
+        (ui.Skeleton, "rows", {}),
+        (ui.Skeleton, "height", {}),
+        (ui.Avatar, "size", {}),
+        (ui.Icon, "size", {}),
+        (ui.Canvas, "width", {}),
+        (ui.Canvas, "height", {}),
+        *((ui.CanvasRect, field, {"x": 0, "y": 0, "width": 2, "height": 2, "fill": "#000000"})
+          for field in ("x", "y", "width", "height", "radius")),
+        *((ui.CanvasCircle, field, {"x": 0, "y": 0, "radius": 2, "fill": "#000000"})
+          for field in ("x", "y", "radius")),
+        *((ui.CanvasLine, field, {"x1": 0, "y1": 0, "x2": 2, "y2": 2})
+          for field in ("x1", "y1", "x2", "y2", "width")),
+        *((ui.CanvasText, field, {"x": 0, "y": 0, "text": "body"}) for field in ("x", "y", "size")),
+    ],
+)
+def test_view_root_nonfinite_widget_fields_are_refused_at_construction(widget, field, kwargs, value):
+    with pytest.raises(ValueError, match=rf"{widget.__name__}\.{field}.*finite"):
+        widget(**(kwargs | {field: value}))
 
-    with pytest.raises(ValueError, match=r"Text\.size.*finite"):
-        Text("body", size=size)
+
+def test_view_root_nonfinite_tuple_padding_and_positional_tabs_are_refused_at_construction():
+    with pytest.raises(ValueError, match=r"Column\.padding\[1\].*finite"):
+        ui.Column(padding=(0, float("inf")))
+    with pytest.raises(ValueError, match=r"Tabs\.active.*finite"):
+        ui.TabBar("tabs", ["Overview"], float("nan"))
 
 
 def test_view_root_nonfinite_wire_field_keeps_the_previous_delta_base(tmp_path):
@@ -74,9 +122,12 @@ def test_view_root_nonfinite_wire_field_keeps_the_previous_delta_base(tmp_path):
             return []
 
         def view():
+            spacer = Spacer(size=12)
+            if mode == 'invalid':
+                spacer.size = float('inf')
             return ViewRoot([
                 Text('initial body' if mode == 'initial' else 'updated body'),
-                Spacer(size=float('inf') if mode == 'invalid' else 12),
+                spacer,
                 Text('unchanged content ' * 100),
             ], key='fixture')
     """))
