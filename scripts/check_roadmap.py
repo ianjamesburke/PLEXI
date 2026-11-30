@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -64,7 +65,8 @@ SUBPROCESS_TIMEOUT = 30  # seconds per `stint` or `git` call; a hung call is an 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT, **kw)
+        kw.setdefault("text", True)
+        return subprocess.run(cmd, capture_output=True, check=False, timeout=SUBPROCESS_TIMEOUT, **kw)
     except subprocess.TimeoutExpired as e:
         raise CheckError(f"`{' '.join(cmd)}` did not finish within {SUBPROCESS_TIMEOUT}s; check that the tool is not waiting on a lock or a prompt") from e
 
@@ -129,16 +131,16 @@ def parse_roadmap(text: str, path: str) -> dict:
 
 def main_checkout() -> Path:
     try:
-        proc = run(["git", "-C", str(REPO), "worktree", "list", "--porcelain", "-z"])
+        proc = run(["git", "-C", str(REPO), "worktree", "list", "--porcelain", "-z"], text=False)
     except (CheckError, OSError) as e:
         raise CheckError(f"cannot locate the main checkout from {REPO}: {e}") from e
     if proc.returncode != 0:
-        raise CheckError(f"cannot locate the main checkout from {REPO}: `git worktree list` exited {proc.returncode}: {proc.stderr.strip()}")
+        raise CheckError(f"cannot locate the main checkout from {REPO}: `git worktree list` exited {proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
 
     # Git lists the main worktree first. NUL delimiters keep paths unquoted.
-    record = proc.stdout.split("\0\0", 1)[0].split("\0")
-    path = Path(record[0].removeprefix("worktree "))
-    if not record[0].startswith("worktree ") or not path.is_absolute() or "bare" in record[1:]:
+    record = proc.stdout.split(b"\0\0", 1)[0].split(b"\0")
+    path = Path(os.fsdecode(record[0]).removeprefix("worktree "))
+    if not record[0].startswith(b"worktree ") or not path.is_absolute() or b"bare" in record[1:]:
         raise CheckError(f"cannot locate the main checkout from {REPO}: Git did not list a main working tree")
     try:
         has_stint_dir = (path / ".stint").is_dir()
@@ -151,6 +153,8 @@ def main_checkout() -> Path:
 
 def load_stints() -> dict[str, Stint]:
     exe = shutil.which("stint")
+    if exe is not None:
+        exe = os.path.abspath(exe)  # the call runs in the main checkout; a relative PATH hit must not re-resolve there
     if exe is None:
         raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint)")
     checkout = main_checkout()

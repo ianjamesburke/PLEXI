@@ -234,6 +234,18 @@ class Cli(unittest.TestCase):
             cwd=repo, capture_output=True, text=True, env=self.env,
         )
 
+    def test_relative_path_stint_is_made_absolute_before_changing_directory(self):
+        seen = {}
+        def fake(cmd, **kw):
+            seen["cmd"], seen["cwd"] = cmd, kw.get("cwd")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        with mock.patch.object(cr.shutil, "which", return_value="bin/stint"), \
+                mock.patch.object(cr, "main_checkout", return_value=Path(self.tmp.name)), \
+                mock.patch.object(cr.subprocess, "run", side_effect=fake):
+            cr.load_stints()
+        self.assertTrue(os.path.isabs(seen["cmd"][0]), seen)
+        self.assertEqual(seen["cwd"], Path(self.tmp.name))
+
     def test_first_line_names_the_roadmap_source(self):
         self.fake_stint("echo '[]'")
         both = self.run_cli("--roadmap-ref", "HEAD", "--commits-ref", "HEAD~1", fixture=False).stdout.splitlines()[0]
