@@ -20,7 +20,21 @@ use std::marker::PhantomData;
 use std::sync::{Arc, MutexGuard};
 
 use super::gate::{Approved, PermissionMonitor};
-use crate::host::plugin_timeline::AdmittedScope;
+use crate::host::plugin_timeline::{AdmittedScope, AdmittedScopeError};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PermitError {
+    #[error("{}", .0.request_error())]
+    Caller(#[from] AdmittedScopeError),
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl From<PermitError> for String {
+    fn from(error: PermitError) -> Self {
+        error.to_string()
+    }
+}
 
 /// One protected effect a permit can be minted for.
 pub(crate) trait Operation {
@@ -205,7 +219,7 @@ pub(crate) fn mint_pane<Op: Operation>(
     admitted: AdmittedScope,
     target: String,
     coverage: Coverage,
-) -> Result<Permit<Op>, String> {
+) -> Result<Permit<Op>, AdmittedScopeError> {
     admitted.current()?;
     Ok(minted(PermitSubject::Pane(admitted), target, coverage))
 }
@@ -250,22 +264,33 @@ impl<Op: Operation> Permit<Op> {
     /// admitted revision. The returned guard holds off revoke and reset until
     /// it is dropped; hand the effect over, then drop it, and never hold it
     /// across a blocking wait.
-    pub(crate) fn commit(&self, target: &str, member: &str) -> Result<MutexGuard<'_, ()>, String> {
+    pub(crate) fn commit(
+        &self,
+        target: &str,
+        member: &str,
+    ) -> Result<MutexGuard<'_, ()>, PermitError> {
         if target != self.target {
-            return Err(format!(
+            return Err(PermitError::Refused(format!(
                 "{} permit is for {}, not {target}",
                 Op::NAME,
                 self.target
-            ));
+            )));
         }
         let Some((_, approved)) = self.coverage.members.iter().find(|(m, _)| m == member) else {
-            return Err(format!("{} permit does not cover {member}", Op::NAME));
+            return Err(PermitError::Refused(format!(
+                "{} permit does not cover {member}",
+                Op::NAME
+            )));
         };
-        let guard = self.coverage.monitor.commit(approved)?;
-        match &self.subject {
-            PermitSubject::Pane(scope) => scope.current().map(|_| guard),
-            PermitSubject::Unbound { .. } => Ok(guard),
+        let guard = self
+            .coverage
+            .monitor
+            .commit(approved)
+            .map_err(PermitError::Refused)?;
+        if let PermitSubject::Pane(scope) = &self.subject {
+            scope.current()?;
         }
+        Ok(guard)
     }
 }
 
@@ -293,10 +318,16 @@ impl Permit<ReadDashboard> {
     /// handoff.
     pub(crate) fn recheck(&self) -> Result<(), String> {
         if !self.coverage.members.is_empty() {
-            return self.commit(&self.target, ReadDashboard::MEMBER).map(drop);
+            return self
+                .commit(&self.target, ReadDashboard::MEMBER)
+                .map(drop)
+                .map_err(Into::into);
         }
         match &self.subject {
-            PermitSubject::Pane(scope) => scope.current().map(drop),
+            PermitSubject::Pane(scope) => {
+                scope.current()?;
+                Ok(())
+            }
             PermitSubject::Unbound { class } => Err(format!(
                 "{} permit for {class} covers nothing",
                 ReadDashboard::NAME
@@ -334,6 +365,7 @@ impl Permit<ReadDashboard> {
             workspace.display().to_string(),
             Coverage::new(monitor, Vec::new()),
         )
+        .map_err(Into::into)
     }
 }
 

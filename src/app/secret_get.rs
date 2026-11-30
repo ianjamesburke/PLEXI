@@ -8,9 +8,9 @@ use crate::broker::custody::{host_process, HostProcess};
 use crate::broker::gate::{
     Admission, AdmitRequest, ApprovalChoice, PermissionMonitor, UseDecision,
 };
-use crate::broker::permit::{mint_pane, Coverage, Permit, SecretRelease};
+use crate::broker::permit::{mint_pane, Coverage, Permit, PermitError, SecretRelease};
 use crate::broker::principal::Principal;
-use crate::host::plugin_timeline::AdmittedScope;
+use crate::host::plugin_timeline::{AdmittedScope, AdmittedScopeError};
 use crate::workspace::secrets::{
     NonDestructiveStore, ReadResult, SecretActor, SecretError, SecretScope,
 };
@@ -179,10 +179,7 @@ impl PlexiApp {
         let run = move || {
             if let Err(error) = subject.current() {
                 log::info!("{tool}: withheld before admission: {error}");
-                stream_reply(
-                    &reply,
-                    serde_json::json!({"status":"denied","reason":"revoked"}),
-                );
+                stream_reply(&reply, caller_denial(error));
             } else {
                 match ask.discover_target(
                     tool,
@@ -424,7 +421,7 @@ impl Subject {
         }
     }
 
-    fn current(&self) -> Result<(), String> {
+    fn current(&self) -> Result<(), AdmittedScopeError> {
         match self {
             Self::Pane(scope) => scope.current().map(|_| ()),
             Self::Outside(..) => Ok(()),
@@ -437,6 +434,15 @@ impl Subject {
             Self::Outside(label) => Some(label),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AdmissionStopped {
+    ClientGone,
+    Caller(AdmittedScopeError),
+    PeerRevoked,
+    Expired,
+    Denied,
 }
 
 /// Host-classified request carried into the secret worker.
@@ -524,13 +530,13 @@ impl SecretRequest {
             #[cfg(test)]
             let deadline = worker_test::deadline(deadline, _claim);
             if crate::rpc::ReplyRegistry::connected(&token) != Some(true) {
-                Some("client gone")
-            } else if self.subject.current().is_err()
-                || self.peer.is_some_and(|peer| !peer.is_live())
-            {
-                Some("revoked")
+                Some(AdmissionStopped::ClientGone)
+            } else if let Err(error) = self.subject.current() {
+                Some(AdmissionStopped::Caller(error))
+            } else if self.peer.is_some_and(|peer| !peer.is_live()) {
+                Some(AdmissionStopped::PeerRevoked)
             } else if std::time::Instant::now() >= deadline {
-                Some("expired")
+                Some(AdmissionStopped::Expired)
             } else {
                 None
             }
@@ -544,7 +550,7 @@ impl SecretRequest {
                     Some(
                         ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::Always,
                     ) => (),
-                    Some(_) => break "denied",
+                    Some(_) => break AdmissionStopped::Denied,
                     None => {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         continue;
@@ -568,22 +574,27 @@ impl SecretRequest {
                 );
                 return Some(claim);
             }
-            break stop.get().unwrap_or("denied");
+            break stop.get().unwrap_or(AdmissionStopped::Denied);
         };
-        log::info!("{tool}: {reason} pending={pending:?}");
+        log::info!("{tool}: {reason:?} pending={pending:?}");
         if let Some(id) = pending {
             if let Err(error) = records.withdraw_live_ask(&id) {
                 log::error!("{tool}: withdraw {id}: {error}");
             }
         }
-        if reason == "client gone" {
-            crate::rpc::ReplyRegistry::remove(&token);
-        } else {
-            stream_reply(
-                &self.reply_path,
-                serde_json::json!({"status":"denied","reason":reason}),
-            );
-        }
+        let body = match reason {
+            AdmissionStopped::ClientGone => {
+                crate::rpc::ReplyRegistry::remove(&token);
+                return None;
+            }
+            AdmissionStopped::Caller(error) => caller_denial(error),
+            AdmissionStopped::PeerRevoked => {
+                serde_json::json!({"status":"denied","reason":"revoked"})
+            }
+            AdmissionStopped::Expired => serde_json::json!({"status":"denied","reason":"expired"}),
+            AdmissionStopped::Denied => serde_json::json!({"status":"denied","reason":"denied"}),
+        };
+        stream_reply(&self.reply_path, body);
         None
     }
 
@@ -592,18 +603,20 @@ impl SecretRequest {
         monitor: &Arc<PermissionMonitor>,
         target: &str,
         approved: crate::broker::gate::Approved,
-    ) -> Result<Permit<SecretRelease>, String> {
+    ) -> Result<Permit<SecretRelease>, PermitError> {
         match &self.subject {
             Subject::Pane(scope) => {
                 let coverage = Coverage::new(monitor.clone(), vec![(target.to_owned(), approved)]);
                 mint_pane::<SecretRelease>(scope.clone(), target.to_owned(), coverage)
+                    .map_err(Into::into)
             }
             Subject::Outside(class) => crate::broker::permit::mint_external_secret(
                 class,
                 target.to_owned(),
                 monitor.clone(),
                 approved,
-            ),
+            )
+            .map_err(PermitError::Refused),
         }
     }
 
@@ -657,7 +670,7 @@ impl SecretRequest {
                     }
                     Err(error) => {
                         log::info!("secret_get: {} withheld after read: {error}", actor.id);
-                        serde_json::json!({"status": "denied"})
+                        release_denial(error)
                     }
                 }
             }
@@ -684,7 +697,7 @@ fn release_secret<T: serde::Serialize>(
         Ok(_commit) => crate::rpc::stage_stream_only_json_response(&token, body()),
         Err(error) => {
             log::info!("{label}: release withheld: {error}");
-            stream_reply(reply_path, serde_json::json!({"status": "denied"}));
+            stream_reply(reply_path, release_denial(error));
             return;
         }
     };
@@ -692,6 +705,21 @@ fn release_secret<T: serde::Serialize>(
         log::info!("{label}: released {target}");
     } else {
         log::error!("{label}: reply on original connection failed for {target}");
+    }
+}
+
+fn caller_denial(error: AdmittedScopeError) -> serde_json::Value {
+    let mut body = serde_json::json!({"status":"denied","reason":error.reason()});
+    if matches!(error, AdmittedScopeError::ScopeChanged { .. }) {
+        body["error"] = error.request_error().into();
+    }
+    body
+}
+
+fn release_denial(error: PermitError) -> serde_json::Value {
+    match error {
+        PermitError::Caller(error) => caller_denial(error),
+        PermitError::Refused(_) => serde_json::json!({"status":"denied"}),
     }
 }
 
@@ -2242,12 +2270,19 @@ mod list_tests {
 
         let reply = read_client(client, name);
         let (_, _, value_reads) = super::worker_test::join();
-        assert_eq!(reply, serde_json::json!({"status":"denied","reason":"revoked"}));
         assert_eq!(value_reads, 0);
         assert!(monitor.host_records().open().is_empty());
         assert!(monitor
             .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
             .is_err());
+        assert_eq!(reply["status"], "denied");
+        assert_eq!(reply["reason"], "scope_changed", "{reply}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(
+            error.contains("scope changed when it was republished"),
+            "{error}"
+        );
+        assert!(error.ends_with("Please send the request again."), "{error}");
     }
 
     #[test]
@@ -2697,6 +2732,17 @@ mod release_tests {
                 let reply = read_while(during, choice);
                 assert_eq!(reply["status"], "denied", "{during:?} {choice:?}: {reply}");
                 assert!(!reply.to_string().contains("canary-1716"));
+                match during {
+                    DuringRead::ClosePane => assert_eq!(reply["reason"], "revoked", "{reply}"),
+                    DuringRead::RescopePane => {
+                        assert_eq!(reply["reason"], "scope_changed", "{reply}");
+                        assert!(reply["error"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with("Please send the request again."));
+                    }
+                    DuringRead::RevokeGrant | DuringRead::Nothing => {}
+                }
             }
         }
     }

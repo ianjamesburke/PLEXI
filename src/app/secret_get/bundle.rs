@@ -281,7 +281,7 @@ impl SecretRequest {
             Ok(permit) => permit,
             Err(error) => {
                 log::info!("secret.exec: release withheld {label}: {error}");
-                stream_reply(&self.reply_path, json!({"status":"denied"}));
+                stream_reply(&self.reply_path, super::release_denial(error));
                 return Ok(());
             }
         };

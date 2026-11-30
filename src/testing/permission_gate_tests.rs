@@ -798,20 +798,31 @@ fn mcp_call(
 
 #[test]
 fn plugin_call_waits_for_human_then_dispatches_exactly_once() {
-    assert_waiting_plugin_call(Some(ApprovalChoice::Once));
+    assert_waiting_plugin_call(WaitingCall::Approve(ApprovalChoice::Once));
 }
 
 #[test]
 fn view_call_wait_ends_on_human_denial_without_execution() {
-    assert_waiting_plugin_call(Some(ApprovalChoice::Deny));
+    assert_waiting_plugin_call(WaitingCall::Approve(ApprovalChoice::Deny));
 }
 
 #[test]
 fn plugin_call_waiting_approval_refuses_a_scope_changed_after_admission() {
-    assert_waiting_plugin_call(None);
+    assert_waiting_plugin_call(WaitingCall::ChangeBeforeService);
 }
 
-fn assert_waiting_plugin_call(choice: Option<ApprovalChoice>) {
+#[test]
+fn same_root_publish_stops_a_parked_plugin_call() {
+    assert_waiting_plugin_call(WaitingCall::RepublishWhileParked);
+}
+
+enum WaitingCall {
+    Approve(ApprovalChoice),
+    ChangeBeforeService,
+    RepublishWhileParked,
+}
+
+fn assert_waiting_plugin_call(action: WaitingCall) {
     let mut h = HostHarness::new();
     let caller = h.add_focused_terminal();
     let target = h.add_test_pane();
@@ -850,7 +861,7 @@ fn assert_waiting_plugin_call(choice: Option<ApprovalChoice>) {
         "wait_approved":true, "response_file":reply,
     }))
     .unwrap();
-    let Some(choice) = choice else {
+    if matches!(action, WaitingCall::ChangeBeforeService) {
         let origin = h.app.socket_origin_for_pids(&[h.shell_pid(caller)]);
         let moved_root = tempfile::tempdir().unwrap();
         authority.publish_scope(moved_root.path().to_path_buf());
@@ -859,12 +870,13 @@ fn assert_waiting_plugin_call(choice: Option<ApprovalChoice>) {
         let body: serde_json::Value =
             serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
         let error = body["error"].as_str().unwrap_or_default();
-        assert!(error.contains("caller_revoked"), "{body}");
+        assert!(error.starts_with("scope_changed: "), "{body}");
+        assert!(error.ends_with("Please send the request again."), "{body}");
         assert!(rx.try_recv().is_err());
         assert!(mon.host_records().pending().is_empty());
         tool_dispatch::unregister(target);
         return;
-    };
+    }
     h.inject_from_pane(caller, request);
     pump_until(&mut h, |_| !mon.host_records().pending().is_empty());
     std::thread::sleep(Duration::from_millis(50));
@@ -873,6 +885,27 @@ fn assert_waiting_plugin_call(choice: Option<ApprovalChoice>) {
         "waiting call must not return permission_required"
     );
     assert!(rx.try_recv().is_err(), "no execution before human approval");
+    let WaitingCall::Approve(choice) = action else {
+        let pending_id = mon.host_records().pending()[0].pending_request_id.clone();
+        h.app.set_context_root(workspace, None);
+        pump_until(&mut h, |_| reply.is_file());
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "the republished request must not execute"
+        );
+        assert!(mon
+            .approve_pending(&pending_id, ApprovalChoice::Once)
+            .is_err());
+        tool_dispatch::unregister(target);
+        assert_eq!(body["ok"], false, "{body}");
+        assert!(body["error_code"].is_null(), "{body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("scope_changed: "), "{body}");
+        assert!(error.ends_with("Please send the request again."), "{body}");
+        return;
+    };
     mon.approve_pending(&mon.host_records().pending()[0].pending_request_id, choice)
         .unwrap();
     if choice == ApprovalChoice::Deny {

@@ -149,6 +149,43 @@ pub struct AdmittedScope {
     pub(crate) revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum AdmittedScopeError {
+    #[error("pane {pane_id} was closed")]
+    Revoked { pane_id: u64 },
+    #[error(
+        "pane {pane_id}'s scope changed when it was republished (revision {admitted} -> {current})."
+    )]
+    ScopeChanged {
+        pane_id: u64,
+        admitted: u64,
+        current: u64,
+    },
+}
+
+impl AdmittedScopeError {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Revoked { .. } => "revoked",
+            Self::ScopeChanged { .. } => "scope_changed",
+        }
+    }
+
+    /// Use for requests refused before their effect took place.
+    pub(crate) fn request_error(self) -> String {
+        match self {
+            Self::Revoked { .. } => self.to_string(),
+            Self::ScopeChanged { .. } => format!("{self} Please send the request again."),
+        }
+    }
+}
+
+impl From<AdmittedScopeError> for String {
+    fn from(error: AdmittedScopeError) -> Self {
+        error.request_error()
+    }
+}
+
 impl AdmittedScope {
     pub(crate) fn of(
         authority: &std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>,
@@ -162,18 +199,19 @@ impl AdmittedScope {
     /// The incarnation, while it is unrevoked and at the admitted revision.
     pub(crate) fn current(
         &self,
-    ) -> Result<&std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>, String> {
+    ) -> Result<&std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>, AdmittedScopeError>
+    {
+        let pane_id = self.authority.pane_id();
         if self.authority.is_revoked() {
-            return Err(format!("pane {} was closed", self.authority.pane_id()));
+            return Err(AdmittedScopeError::Revoked { pane_id });
         }
-        let now = self.authority.scope().revision;
-        if now != self.revision {
-            return Err(format!(
-                "pane {}'s scope changed when it was republished (revision {} -> {now}). \
-                 Please send the request again.",
-                self.authority.pane_id(),
-                self.revision
-            ));
+        let current = self.authority.scope().revision;
+        if current != self.revision {
+            return Err(AdmittedScopeError::ScopeChanged {
+                pane_id,
+                admitted: self.revision,
+                current,
+            });
         }
         Ok(&self.authority)
     }

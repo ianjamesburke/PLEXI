@@ -284,6 +284,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
             let reason = match refusal.fields["reason"].as_str() {
                 Some("expired") => "expired",
                 Some("revoked") => "revoked",
+                Some("scope_changed") => &refusal.reason,
                 _ => "denied",
             };
             GlobalSecret::Unavailable(reason.into())
@@ -320,6 +321,7 @@ fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
                 Some("denied") => eprintln!("Request denied"),
                 Some("expired") => eprintln!("Approval expired"),
                 Some("revoked") => eprintln!("Caller revoked"),
+                Some("scope_changed") => eprintln!("{}", refusal.reason),
                 _ => return Err(refusal.report(OutputMode::Text)),
             }
             Err(1)

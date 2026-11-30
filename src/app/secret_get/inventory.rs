@@ -195,7 +195,7 @@ impl PlexiApp {
                 admission,
                 &response_file,
                 || Ok(scope),
-                || pane_scope.current().map(|_| ()),
+                || pane_scope.current().map(|_| ()).map_err(Into::into),
             );
         })
         .map_err(|error| format!("Could not start the secret list worker: {error}"))

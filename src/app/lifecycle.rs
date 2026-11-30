@@ -132,7 +132,8 @@ impl PlexiApp {
             if let SubscriberAuthority::Pane(admitted) = &req.subscriber_authority {
                 match admitted.current() {
                     Ok(live) => req.workspace_root_override = Some(live.scope().workspace_root),
-                    Err(message) => {
+                    Err(error) => {
+                        let message = error.request_error();
                         log::info!("event_subscriptions: refused socket subscription: {message}");
                         let _ = req.reply.send(HostSubscribeReply::Err { message });
                         return;
@@ -158,9 +159,17 @@ impl PlexiApp {
                     .and_then(|pane| pane.as_terminal())
                     .and_then(|term| term.parent_owner.as_ref());
                 let requester = match &req.subscriber_authority {
-                    SubscriberAuthority::Pane(scope) => {
-                        scope.current().ok().map(|live| live.principal())
-                    }
+                    SubscriberAuthority::Pane(scope) => match scope.current() {
+                        Ok(live) => Some(live.principal()),
+                        Err(error) => {
+                            let message = error.request_error();
+                            log::info!(
+                                "event_subscriptions: refused parent subscription: {message}"
+                            );
+                            let _ = req.reply.send(HostSubscribeReply::Err { message });
+                            return;
+                        }
+                    },
                     _ => None,
                 };
                 if let Some(parent) = requester

@@ -41,24 +41,28 @@ impl crate::plexi_ai::tool_dispatch::PermissionPresenter for WaitingApproval {
         log::info!("plugin_call: waiting for desktop approval pending={pending_id}");
         loop {
             let expired = started.elapsed() >= self.timeout;
-            let revoked = self
+            let stale = self
                 .authority
                 .as_ref()
-                .is_some_and(|authority| authority.current().is_err());
-            if expired || revoked || !self.peer.is_live() {
+                .and_then(|authority| authority.current().err());
+            if expired || stale.is_some() || !self.peer.is_live() {
                 // Only cancel this request. A late click cannot restart this worker.
                 if let Err(error) = records.cancel(pending_id) {
                     log::info!("plugin_call: cancellation pending={pending_id}: {error}");
                 }
-                let reason = if expired {
-                    "approval_timeout"
-                } else if revoked {
-                    "caller_revoked"
-                } else {
-                    "caller_exited"
+                use crate::host::plugin_timeline::AdmittedScopeError;
+                let error = match (expired, stale) {
+                    (true, _) => "approval_timeout: request was not executed".into(),
+                    (false, Some(AdmittedScopeError::Revoked { .. })) => {
+                        "caller_revoked: request was not executed".into()
+                    }
+                    (false, Some(error @ AdmittedScopeError::ScopeChanged { .. })) => {
+                        format!("{}: {}", error.reason(), error.request_error())
+                    }
+                    (false, None) => "caller_exited: request was not executed".into(),
                 };
-                log::info!("plugin_call: {reason} pending={pending_id}");
-                return Err(format!("{reason}: request was not executed"));
+                log::info!("plugin_call: {error} pending={pending_id}");
+                return Err(error);
             }
             if let Some(choice) = records.decision(pending_id) {
                 log::info!("plugin_call: desktop resolved pending={pending_id} choice={choice:?}");

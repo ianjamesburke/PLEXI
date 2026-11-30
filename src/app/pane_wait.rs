@@ -909,7 +909,8 @@ impl PlexiApp {
         let mut still_pending = Vec::with_capacity(self.pending_submits.len());
         for mut submit in std::mem::take(&mut self.pending_submits) {
             if let Some((id, _, requester)) = &submit.operation {
-                if requester.current().is_err()
+                let stale = requester.current().err();
+                if stale.is_some()
                     || self.pane_principal(requester.authority.pane_id()).as_ref()
                         != Some(&requester.authority.principal())
                     || submit.target.is_none()
@@ -917,10 +918,18 @@ impl PlexiApp {
                 {
                     log::info!("pane_submit: discarded stale submit operation={id}");
                     if let Some(path) = &submit.response_file {
-                        crate::rpc::write_json_response(
-                            path,
-                            serde_json::json!({"error":"pane lifetime or scope changed", "error_code":"outcome_unknown", "operation_id":id}),
-                        );
+                        let mut reply = serde_json::json!({
+                            "error": "pane lifetime or scope changed",
+                            "error_code": "outcome_unknown",
+                            "operation_id": id,
+                        });
+                        if let Some(error) = stale {
+                            reply["error"] = format!(
+                                "{}: {error} Check whether the original submit took effect before resending.",
+                                error.reason()
+                            ).into();
+                        }
+                        crate::rpc::write_json_response(path, reply);
                     }
                     continue;
                 }

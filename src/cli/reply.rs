@@ -938,6 +938,20 @@ mod waiter_tests {
             "running 1 test"
         );
     }
+
+    #[test]
+    fn secret_get_scope_changed_prints_the_resend_sentence() {
+        let sentence = "pane 42's scope changed when it was republished (revision 3 -> 4). Please send the request again.";
+        let body = serde_json::json!({
+            "status": "denied",
+            "reason": "scope_changed",
+            "error": sentence,
+        });
+        let (output, _) = run_against_host("secret get", &body.to_string(), false);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.lines().any(|line| line == sentence), "{stderr}");
+    }
     refusal_test!(
         assistant_send_reports_refusal,
         "assistant send",
