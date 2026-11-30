@@ -52,8 +52,14 @@ plexi secret set MY_API_KEY --from-env
 
 A stored secret is not added to terminal environments. To give one to the
 terminals you open in this workspace, turn on terminal injection for it in
-Secrets (Cmd+Shift+S). Panes Plexi opens for an agent never receive workspace or
-folder secrets in their environment.
+Secrets (Cmd+Shift+S). Plexi does not inject workspace or folder secrets into
+panes it opens for an agent.
+
+Terminal workspace secrets come from the pane's own context. A nested context
+with no `workspace.toml` of its own receives nothing from a parent, and starting a
+terminal in a folder outside its context does not change that.
+If a project folder is moved or its link retargeted while Plexi is closed, its
+restored terminals get no workspace secrets until you approve the new location.
 
 To make a secret available across all projects (not just the current workspace):
 
@@ -165,7 +171,9 @@ withheld and must use permission-controlled reads.
 
 ## Workspace Scoping
 
-Secrets are scoped by workspace root path. A secret set inside one project is not visible to another project at a different path. Use `--global` to share a secret across all workspaces on the machine.
+A workspace's secrets are used only in folders you approved. Copying, moving or cloning a project asks once in Needs you; until you allow it, that folder gets no Plexi secrets and cannot change them.
+
+Secrets are scoped by workspace. A secret set inside one project is not handed to terminals of another workspace. Use `--global` to share a secret across all workspaces on the machine.
 
 ### Human Pane Authority and Context Boundary
 
@@ -173,7 +181,7 @@ A human-owned terminal pane (a shell opened by the host for you, with no agent r
 
 - **Context isolation (including nested directories):** Subdirectory contexts are isolated units. A pane in context A has no authority over context B's secrets, agents, or grants, including when context B is nested inside A's directory. Implicit workspace-secret reads and agent operations outside that boundary are refused (`permission_denied`). The explicit names-only `secret list --context` inspection described above is a separate user-authorized operation; it does not widen value access.
 - **Agents are narrowed by grants:** Agents created from a human-owned pane receive only the grants explicitly passed with `--grant` (checked as a subset of the human pane's context authority). An agent-spawned pane (including a plain shell created by an agent via `plexi pane new`) never inherits human authority and requires explicit grants.
-- **Not an OS file-access boundary:** This boundary governs the Plexi API (`agents_api` and host tools), secrets, and grant scoping. It is **not** an operating-system filesystem sandbox: a process running in the pane still runs as your OS user and can read or write any file on disk that your OS user can access.
+- **Same-user access on macOS:** Context scoping limits what Plexi hands out through its API and terminal environment. It does not isolate programs run as your macOS user, which keep that user's access to files and other processes.
 
 ## Linux storage
 
