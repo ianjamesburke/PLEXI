@@ -20,6 +20,7 @@ pub(crate) mod pane_authority;
 pub(crate) mod permit;
 pub mod principal;
 pub(crate) mod seal;
+mod staged;
 
 use crate::app::permissions::{Capability, PermissionState, PermissionStore};
 use crate::platform::toml_store::TomlStore;
@@ -1122,6 +1123,8 @@ pub struct GrantStore {
     file: TomlStore<GrantStoreData>,
     untrusted: Vec<seal::IntegrityFault>,
     retired_panes: std::collections::HashSet<String>,
+    /// A narrowing is live that the last save did not write (stint 1716).
+    unsaved: bool,
     /// Set only by the sealed loader. A store without it is in-memory and
     /// never touches disk (stint 1291).
     custody: Option<custody::HostProcess>,
@@ -1133,6 +1136,7 @@ impl Default for GrantStore {
             file: TomlStore::detached(STORE_LABEL),
             untrusted: Vec::new(),
             retired_panes: Default::default(),
+            unsaved: false,
             custody: None,
         }
     }
@@ -1183,6 +1187,7 @@ impl GrantStore {
                     ),
                     untrusted: Vec::new(),
                     retired_panes: Default::default(),
+                    unsaved: false,
                     custody: Some(*host),
                 };
             }
@@ -1216,6 +1221,7 @@ impl GrantStore {
             file: TomlStore::at(path, STORE_LABEL, data),
             untrusted,
             retired_panes: Default::default(),
+            unsaved: false,
             custody: Some(*host),
         };
         if rejected {
@@ -1342,63 +1348,51 @@ impl GrantStore {
     /// (actor, target, workspace, source) is replaced so user decisions
     /// update in place instead of accumulating contradictions.
     fn record(&mut self, record: GrantRecord) {
-        if !cfg!(test) && record.needs_decision_evidence() {
+        if self.accepts(&record, None) {
+            insert_row(&mut self.file.data.records, record);
+        }
+    }
+
+    /// Whether a typed mutation may write this row. A row the person decided
+    /// needs the evidence the surface showing the request issued (stint 1285).
+    fn accepts(
+        &self,
+        record: &GrantRecord,
+        decision: Option<consent::CoveredDecision<'_>>,
+    ) -> bool {
+        if !cfg!(test) && decision.is_none() && record.needs_decision_evidence() {
             log::error!(
                 "grant_store: refused a user-sourced grant for {} on {} with no desktop evidence",
                 record.actor.id(),
                 record.target_id
             );
-            return;
+            return false;
         }
-        if let Err(error) = self.insert_record(record) {
-            log::info!("grant_store: grant refused: {error}");
-        }
+        self.check_record(record)
+            .inspect_err(|error| log::info!("grant_store: grant refused: {error}"))
+            .is_ok()
     }
 
-    /// Record a row the person decided, on the evidence the surface showing
-    /// the request issued (stint 1285).
-    fn record_decided(
-        &mut self,
-        record: GrantRecord,
-        decision: consent::CoveredDecision<'_>,
-    ) {
-        if let Err(error) = self.try_record_decided(record, decision) {
-            log::info!("grant_store: grant refused: {error}");
-        }
-    }
-
-    fn try_record_decided(
-        &mut self,
-        record: GrantRecord,
-        _decision: consent::CoveredDecision<'_>,
-    ) -> Result<(), String> {
-        self.insert_record(record)
-    }
-
-    /// An ephemeral decision needs no disk write. Every write still projects
-    /// the entire live store through the checked snapshot.
+    /// Store a batch the person decided. An ephemeral decision needs no disk
+    /// write. Every write still projects the entire live store through the
+    /// checked snapshot.
     fn save_decisions(
         &mut self,
+        mutation: &'static str,
         records: Vec<GrantRecord>,
         _decision: consent::CoveredDecision<'_>,
     ) -> Result<(), String> {
         for record in &records {
             self.check_record(record)?;
         }
-        let before = records
-            .iter()
-            .any(GrantRecord::is_durable)
-            .then(|| self.records().to_vec());
-        for record in records {
-            self.insert_checked_record(record);
-        }
-        if let Some(before) = before {
-            if let Err(error) = self.try_save() {
-                *self.records_mut() = before;
-                return Err(gate::grant_not_saved(&error));
+        let persist = staged::Persist::for_rows(&records);
+        let ((), saved) = self.commit_rows(mutation, persist, |rows| {
+            for record in records {
+                insert_row(rows, record);
             }
-        }
-        Ok(())
+        });
+        // Only a denial can be live and unsaved: an allow widens.
+        saved.map_err(|unsaved| unsaved.message("Denied"))
     }
 
     fn check_record(&self, record: &GrantRecord) -> Result<(), String> {
@@ -1417,122 +1411,44 @@ impl GrantStore {
         Ok(())
     }
 
-    fn insert_record(&mut self, record: GrantRecord) -> Result<(), String> {
-        self.check_record(&record)?;
-        self.insert_checked_record(record);
-        Ok(())
-    }
-
-    fn insert_checked_record(&mut self, record: GrantRecord) {
-        // Each live secret Once has its own owner even before the claim.
-        // It coexists with sibling grants and with standing decisions.
-        let secret_once = record.is_secret_once();
-        self.file.data.records.retain(|r| {
-            secret_once
-                || r.is_secret_once()
-                || (r.duration == GrantDuration::Once && r.consumed)
-                || !(r.actor == record.actor
-                && r.bound_run() == record.bound_run()
-                && r.run_requester_pane == record.run_requester_pane
-                && r.actor_scope == record.actor_scope
-                && r.target_type == record.target_type
-                && r.target_id == record.target_id
-                && r.workspace_root == record.workspace_root
-                && r.resource_scope == record.resource_scope
-                && r.resource_id == record.resource_id
-                && r.args_fingerprint == record.args_fingerprint
-                && r.package_id == record.package_id
-                && r.instance_id == record.instance_id
-                && r.context_id == record.context_id
-                && r.source == record.source)
-        });
-        log::info!(
-            "grant_store: recorded {:?} {} -> {:?}:{} = {} ({:?}/{:?})",
-            record.actor.kind(),
-            record.actor.id(),
-            record.target_type,
-            record.target_id,
-            record.decision.as_str(),
-            record.duration,
-            record.source,
-        );
-        self.file.data.records.push(record);
-    }
-
-    /// Replace every capability row for this plugin, workspace, and id, whatever
-    /// its source. A human click and an auto-grant are one row.
-    fn upsert_capability(
-        &mut self,
-        plugin_id: &str,
-        workspace_root: &Path,
-        capability_id: &str,
-        decision: Decision,
-        source: GrantSource,
-    ) {
-        let ws = crate::platform::path::canonical_or_self(workspace_root);
-        self.file.data.records.retain(|record| {
-            !(record.actor.kind() == ActorType::Plugin
-                && record.actor.id() == plugin_id
-                && record.target_type == TargetType::Capability
-                && record.target_id == capability_id
-                && record.workspace_root.as_deref() == Some(ws.as_path()))
-        });
-        let record =
-            GrantRecord::capability_id(plugin_id, workspace_root, capability_id, decision, source);
-        log::info!(
-            "grant_store: upserted {} {} -> {} = {} ({:?})",
-            record.actor.id(),
-            record.grant_id,
-            record.target_id,
-            record.decision.as_str(),
-            record.source,
-        );
-        self.file.data.records.push(record);
-    }
-
-    /// Remove every grant for `(actor_type, actor_id, target_id)` regardless
-    /// of workspace, source, or duration. Returns the number of records
-    /// removed. The caller decides whether to `save()`.
-    fn revoke(&mut self, actor_type: ActorType, actor_id: &str, target_id: &str) -> usize {
-        let before = self.file.data.records.len();
-        self.file.data.records.retain(|r| {
-            !(r.actor.kind() == actor_type && r.actor.id() == actor_id && r.target_id == target_id)
-        });
-        let removed = before - self.file.data.records.len();
-        log::info!(
-            "grant_store: revoked {removed} record(s) for {actor_type:?} '{actor_id}' -> '{target_id}'"
-        );
-        removed
-    }
-
     /// All live rows, including ephemeral decisions and inactive history.
     pub fn records(&self) -> &[GrantRecord] {
         &self.file.data.records
     }
 
-    /// Mutable records. Callers that revoke or consume a one-shot hold the
-    /// monitor admission lock first.
+    /// Mutable records, for ephemeral rows only: a change to a durable row
+    /// goes through [`Self::commit_rows`]. Callers that revoke or consume a
+    /// one-shot hold the monitor admission lock first.
     fn records_mut(&mut self) -> &mut Vec<GrantRecord> {
         &mut self.file.data.records
     }
 
-    /// Atomically write a sealed file. No-op for path-less test stores.
+    /// Atomically write `rows` as the sealed file. No-op for path-less test
+    /// stores.
     ///
     /// Host only: the custody token is the one this store was loaded with.
-    fn try_save(&self) -> Result<(), String> {
+    fn seal_rows(&self, rows: &[GrantRecord]) -> Result<(), String> {
         let Some(host) = self.custody.as_ref() else {
             if self.file.path.as_os_str().is_empty() {
                 return Ok(());
             }
             return Err(custody::NotHostProcess.to_string());
         };
-        durable_snapshot::DurableGrantSnapshot::checked(self.records()).seal(host, &self.file.path)?;
+        durable_snapshot::DurableGrantSnapshot::checked(rows).seal(host, &self.file.path)?;
         crate::broker::integrity::note_saved_file(&self.file.path);
         Ok(())
     }
 
-    /// Atomically write a sealed file. No-op for path-less test stores.
-    fn save(&self) {
+    /// Seal the live rows as they stand. Typed mutations seal through
+    /// [`Self::commit_rows`].
+    fn try_save(&mut self) -> Result<(), String> {
+        self.seal_rows(self.records())?;
+        self.note_sealed("save");
+        Ok(())
+    }
+
+    /// [`Self::try_save`], logging a failure.
+    fn save(&mut self) {
         let label = self.file.label();
         if let Err(error) = self.try_save() {
             log::error!(
@@ -1738,6 +1654,93 @@ impl GrantStore {
     }
 }
 
+/// Append-or-replace one checked row; see [`GrantStore::record`].
+fn insert_row(rows: &mut Vec<GrantRecord>, record: GrantRecord) {
+    // Each live secret Once has its own owner even before the claim.
+    // It coexists with sibling grants and with standing decisions.
+    let secret_once = record.is_secret_once();
+    rows.retain(|r| {
+        secret_once
+            || r.is_secret_once()
+            || (r.duration == GrantDuration::Once && r.consumed)
+            || !(r.actor == record.actor
+                && r.bound_run() == record.bound_run()
+                && r.run_requester_pane == record.run_requester_pane
+                && r.actor_scope == record.actor_scope
+                && r.target_type == record.target_type
+                && r.target_id == record.target_id
+                && r.workspace_root == record.workspace_root
+                && r.resource_scope == record.resource_scope
+                && r.resource_id == record.resource_id
+                && r.args_fingerprint == record.args_fingerprint
+                && r.package_id == record.package_id
+                && r.instance_id == record.instance_id
+                && r.context_id == record.context_id
+                && r.source == record.source)
+    });
+    log::info!(
+        "grant_store: recorded {:?} {} -> {:?}:{} = {} ({:?}/{:?})",
+        record.actor.kind(),
+        record.actor.id(),
+        record.target_type,
+        record.target_id,
+        record.decision.as_str(),
+        record.duration,
+        record.source,
+    );
+    rows.push(record);
+}
+
+/// Replace every capability row for this plugin, workspace, and id, whatever
+/// its source. A human click and an auto-grant are one row.
+fn upsert_capability_row(
+    rows: &mut Vec<GrantRecord>,
+    plugin_id: &str,
+    workspace_root: &Path,
+    capability_id: &str,
+    decision: Decision,
+    source: GrantSource,
+) {
+    let ws = crate::platform::path::canonical_or_self(workspace_root);
+    rows.retain(|record| {
+        !(record.actor.kind() == ActorType::Plugin
+            && record.actor.id() == plugin_id
+            && record.target_type == TargetType::Capability
+            && record.target_id == capability_id
+            && record.workspace_root.as_deref() == Some(ws.as_path()))
+    });
+    let record =
+        GrantRecord::capability_id(plugin_id, workspace_root, capability_id, decision, source);
+    log::info!(
+        "grant_store: upserted {} {} -> {} = {} ({:?})",
+        record.actor.id(),
+        record.grant_id,
+        record.target_id,
+        record.decision.as_str(),
+        record.source,
+    );
+    rows.push(record);
+}
+
+/// Remove every grant for `(actor_type, actor_id, target_id)` regardless of
+/// workspace, source, or duration. Returns the number of records removed.
+fn revoke_rows(
+    rows: &mut Vec<GrantRecord>,
+    actor_type: ActorType,
+    actor_id: &str,
+    target_id: &str,
+) -> usize {
+    let before = rows.len();
+    rows.retain(|r| {
+        !(r.actor.kind() == actor_type && r.actor.id() == actor_id && r.target_id == target_id)
+    });
+    let removed = before - rows.len();
+    log::info!(
+        "grant_store: revoking {removed} record(s) for {actor_type:?} '{actor_id}' -> '{target_id}'"
+    );
+    removed
+}
+
 fn fill_capability_grant_ids(records: &mut [GrantRecord]) {
     for record in records {
         if record.target_type == TargetType::Capability
@@ -1786,12 +1789,13 @@ fn retire_legacy_permissions(config_dir: &Path) {
     }
 }
 
+/// A durable row to seal beside rows that must not reach disk. Seed it with
+/// [`gate::TestGrantSeed::Seal`].
 #[cfg(test)]
-pub(crate) fn save_plugin_disk_control(monitor: &gate::PermissionMonitor, profile: &Path) {
-    monitor.store().upsert_capability(
+pub(crate) fn plugin_disk_control(profile: &Path) -> GrantRecord {
+    GrantRecord::capability_id(
         "durability-probe", profile, "probe", Decision::Allow, GrantSource::Workspace,
-    );
-    monitor.store().try_save().unwrap();
+    )
 }
 
 #[cfg(test)]
@@ -1876,7 +1880,10 @@ mod tests {
         );
         assert!(durable_snapshot::DurableGrantSnapshot::checked(std::slice::from_ref(&row)).is_empty());
         monitor.store().record(row);
-        save_plugin_disk_control(&monitor, profile.path());
+        monitor.seed_grants_for_test(
+            [plugin_disk_control(profile.path())],
+            gate::TestGrantSeed::Seal,
+        );
         assert_plugin_only_on_disk(profile.path());
     }
 
@@ -1955,7 +1962,7 @@ mod tests {
             .filter(|entry| entry.actor_id == "pane:7").collect();
         assert_eq!(history.len(), 3);
         assert!(history.iter().all(|entry| entry.kind == "history" && !entry.id.is_empty()));
-        restored.save_grants().unwrap();
+        restored.store().try_save().unwrap();
         let reloaded = GrantStore::load_or_default(profile.path()).unwrap();
         assert_eq!(reloaded.records().iter().filter(|row| row.is_legacy_pane_history()).count(), 3);
         for actor in stable {
@@ -2562,13 +2569,23 @@ mod tests {
         store.record(agent_grant(Decision::Allow, GrantSource::User));
         store.record(agent_grant(Decision::Allow, GrantSource::Session));
         assert_eq!(
-            store.revoke(ActorType::Agent, "chess-opponent", "chess.make_move"),
+            revoke_rows(
+                store.records_mut(),
+                ActorType::Agent,
+                "chess-opponent",
+                "chess.make_move"
+            ),
             2
         );
         assert!(store.records().is_empty());
         assert_eq!(store.evaluate(&agent_request(), None), Decision::Ask);
         assert_eq!(
-            store.revoke(ActorType::Agent, "chess-opponent", "chess.make_move"),
+            revoke_rows(
+                store.records_mut(),
+                ActorType::Agent,
+                "chess-opponent",
+                "chess.make_move"
+            ),
             0,
             "second revoke must be a no-op"
         );

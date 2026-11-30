@@ -682,13 +682,15 @@ fn record_reviewed_wasm_imports(
     }
     store.save();
     for capability in imports {
-        monitor.grant_capability_id(
+        if let Err(error) = monitor.grant_capability_id(
             decision,
             plugin_id,
             workspace_root,
             capability,
             crate::broker::Decision::Allow,
-        );
+        ) {
+            log::error!("raw_wasm_review: {capability} for {plugin_id}: {error}");
+        }
     }
     log::info!(
         "raw_wasm_review: approved {} imports for plugin_id={plugin_id}",
@@ -4708,7 +4710,9 @@ impl PendingMints {
     /// Write the planned rows: the guest started.
     fn commit(self) {
         for (monitor, mint) in self.0 {
-            monitor.commit_capability_mint(mint);
+            if let Err(error) = monitor.commit_capability_mint(mint) {
+                log::error!("plugin launch: {error}");
+            }
         }
     }
 }

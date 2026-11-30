@@ -416,8 +416,9 @@ fn always_allow_survives_restart_in_a_new_pane() {
 }
 
 /// Finding 6. An "Always allow" whose audit cannot be written, and an
-/// "Always deny" whose grant file cannot be sealed, keep the prompt open
-/// with the error and run nothing. Choosing again once saving works decides.
+/// "Always deny" whose grant file cannot be sealed (it holds in memory), keep
+/// the prompt open with the error and run nothing. Choosing Always again once
+/// saving works decides.
 #[test]
 fn unsaved_always_keeps_the_prompt_and_runs_nothing() {
     let (port, server) = loopback_server();
@@ -452,7 +453,7 @@ fn unsaved_always_keeps_the_prompt_and_runs_nothing() {
         assert!(
             error
                 .as_ref()
-                .is_some_and(|(id, text)| *id == pending && text.contains("not saved")),
+                .is_some_and(|(id, text)| *id == pending && text.contains("could not be saved")),
             "{error:?}"
         );
         assert_eq!(

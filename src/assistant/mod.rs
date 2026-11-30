@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use crate::agent::{AgentDefinition, AgentRegistry, AgentSource};
 use crate::app::view_trait::ViewCommand;
 use crate::app::view_trait::{KeyDisposition, View, ViewRenderContext};
-use crate::broker::gate::{AssistantGrantSave, AssistantGrantWrite};
+use crate::broker::gate::{AssistantGrantSave, AssistantGrantWrite, AssistantRevoke};
 use crate::broker::{
     ActorScope, ActorType, Decision, GrantDuration, GrantSource, GrantStore, PermissionRequest,
     TargetType,
@@ -4281,6 +4281,7 @@ impl AssistantView {
             .map(|r| (r.target_id, r.decision))
             .collect();
         let mut changed = 0usize;
+        let mut unsaved: Vec<String> = Vec::new();
         for row in rows {
             if current.get(&row.target_id) == Some(&row.decision) {
                 continue;
@@ -4293,17 +4294,12 @@ impl AssistantView {
                 };
             match row.decision {
                 Decision::Ask => {
-                    let (removed, unsubscribed) =
-                        self.revoke_grants_and_subscriptions(&actor_id, &row.target_id);
-                    let _ = self.audit.append(&AuditEvent::now(
-                        &self.audit_actor(),
-                        "revoke",
-                        &row.target_id,
-                        "revoked",
-                        &format!(
-                            "{removed} grant(s), {unsubscribed} subscription(s) removed via permissions manager"
-                        ),
-                    ));
+                    let revoke = self.revoke_grants_and_subscriptions(&actor_id, &row.target_id);
+                    self.audit_revoke(&row.target_id, &revoke, " via permissions manager");
+                    if let Some(error) = revoke.error {
+                        unsaved.push(error);
+                        continue;
+                    }
                 }
                 Decision::Allow | Decision::Deny => {
                     // Rows are built only from existing persisted grants, so
@@ -4326,29 +4322,34 @@ impl AssistantView {
                         );
                         continue;
                     };
-                    self.monitor
-                        .write_assistant_grant(
-                            &self.workspace_root,
-                            AssistantGrantWrite {
-                                actor_id: &actor_id,
-                                actor_scope,
-                                target_type,
-                                target: &row.target_id,
-                                duration,
-                                source,
-                                decision: row.decision,
-                                evidence,
-                            },
-                            AssistantGrantSave::BestEffort,
-                        )
-                        .expect("best-effort saves log errors");
+                    let saved = self.monitor.write_assistant_grant(
+                        &self.workspace_root,
+                        AssistantGrantWrite {
+                            actor_id: &actor_id,
+                            actor_scope,
+                            target_type,
+                            target: &row.target_id,
+                            duration,
+                            source,
+                            decision: row.decision,
+                            evidence,
+                        },
+                        AssistantGrantSave::Required,
+                    );
                     let _ = self.audit.append(&AuditEvent::now(
                         &self.audit_actor(),
                         "permission_set",
                         &row.target_id,
                         row.decision.as_str(),
-                        "via permissions manager",
+                        match &saved {
+                            Ok(()) => "via permissions manager",
+                            Err(error) => error,
+                        },
                     ));
+                    if let Err(error) = saved {
+                        unsaved.push(error);
+                        continue;
+                    }
                 }
             }
             changed += 1;
@@ -4358,13 +4359,19 @@ impl AssistantView {
                 row.decision.as_str()
             );
         }
-        let text = if changed == 0 {
-            "No permission changes.".to_string()
-        } else {
-            format!("Updated {changed} permission(s).")
-        };
-        let effects = self.model.push_command_output(text);
-        self.execute_effects(effects);
+        if changed > 0 || unsaved.is_empty() {
+            let text = if changed == 0 {
+                "No permission changes.".to_string()
+            } else {
+                format!("Updated {changed} permission(s).")
+            };
+            let effects = self.model.push_command_output(text);
+            self.execute_effects(effects);
+        }
+        for error in unsaved {
+            let effects = self.model.push_error(error);
+            self.execute_effects(effects);
+        }
     }
 
     /// Confirm the open overlay (Enter): dispatch the selection through the
@@ -4399,31 +4406,52 @@ impl AssistantView {
         } else {
             ASSISTANT_ACTOR_ID.to_string()
         };
-        let (removed, unsubscribed) = self.revoke_grants_and_subscriptions(&actor_id, target_id);
-        let text = if removed == 0 && unsubscribed == 0 {
-            format!("No grants found for '{target_id}'. See /permissions for target ids.")
-        } else {
-            let _ = self.audit.append(&AuditEvent::now(
-                &self.audit_actor(),
-                "revoke",
-                target_id,
-                "revoked",
-                &format!("{removed} grant(s), {unsubscribed} subscription(s) removed"),
-            ));
-            format!(
-                "Revoked {removed} grant(s) for '{target_id}'.{}",
-                if unsubscribed > 0 {
-                    format!(" Removed {unsubscribed} live subscription(s).")
+        let revoke = self.revoke_grants_and_subscriptions(&actor_id, target_id);
+        self.audit_revoke(target_id, &revoke, "");
+        let effects = match revoke.error {
+            Some(error) => self.model.push_error(error),
+            None if revoke.removed == 0 && revoke.unsubscribed == 0 => {
+                self.model.push_command_output(format!(
+                    "No grants found for '{target_id}'. See /permissions for target ids."
+                ))
+            }
+            None => self.model.push_command_output(format!(
+                "Revoked {} grant(s) for '{target_id}'.{}",
+                revoke.removed,
+                if revoke.unsubscribed > 0 {
+                    format!(" Removed {} live subscription(s).", revoke.unsubscribed)
                 } else {
                     String::new()
                 }
-            )
+            )),
         };
-        let effects = self.model.push_command_output(text);
         self.execute_effects(effects);
     }
 
-    fn revoke_grants_and_subscriptions(&mut self, actor_id: &str, target_id: &str) -> (usize, usize) {
+    fn audit_revoke(&self, target_id: &str, revoke: &AssistantRevoke, via: &str) {
+        if revoke.removed == 0 && revoke.unsubscribed == 0 && via.is_empty() {
+            return;
+        }
+        let _ = self.audit.append(&AuditEvent::now(
+            &self.audit_actor(),
+            "revoke",
+            target_id,
+            match revoke.error {
+                Some(_) => "revoked_not_saved",
+                None => "revoked",
+            },
+            &format!(
+                "{} grant(s), {} subscription(s) removed{via}",
+                revoke.removed, revoke.unsubscribed
+            ),
+        ));
+    }
+
+    fn revoke_grants_and_subscriptions(
+        &mut self,
+        actor_id: &str,
+        target_id: &str,
+    ) -> AssistantRevoke {
         Arc::clone(&self.monitor)
             .revoke_assistant_grants(actor_id, target_id, || self.unsubscribe_stream(target_id))
     }
@@ -6745,6 +6773,80 @@ enabled = ["allowed.tool"]
             .into_iter()
             .any(|e| e.kind == "revoke" && e.target == "app.view.tool");
         assert!(audited, "revert-to-ask must be audited");
+    }
+
+    fn last_error(app: &AssistantView) -> String {
+        let turn = app.model.turns.last().expect("a transcript row");
+        assert_eq!(turn.role, TurnRole::Error, "{:?}", turn.text);
+        turn.text.clone()
+    }
+
+    /// Stint 1716: `/revoke` takes effect even when it cannot be saved, and
+    /// the person is told instead of shown a success.
+    #[test]
+    fn an_unsaved_revoke_is_live_and_shown_as_an_error() {
+        let _hold = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = test_app(ws.path());
+        seed_grant(&mut app, "app.view.tool", Decision::Allow);
+        app.monitor.seed_grants_for_test([], TestGrantSeed::Seal);
+        let _unreadable =
+            crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
+
+        app.model.composer = "/revoke app.view.tool".to_string();
+        let effects = app.model.submit();
+        app.execute_effects(effects);
+
+        let error = last_error(&app);
+        assert!(
+            error.contains("Revoked now") && error.contains("may come back after a restart"),
+            "{error}"
+        );
+        assert!(app.grants().records().is_empty(), "the revoke is live");
+        let event = app.audit.tail(1).remove(0);
+        assert_eq!(
+            (event.kind.as_str(), event.decision.as_str()),
+            ("revoke", "revoked_not_saved")
+        );
+    }
+
+    /// Stint 1716: a block the permissions manager cannot save holds and is
+    /// reported; an allow it cannot save never takes effect.
+    #[test]
+    fn unsaved_permissions_manager_edits_are_shown_as_errors() {
+        let _hold = crate::broker::host_key::ExclusiveHostKey::acquire();
+        for (seeded, cycles, text) in [
+            (Decision::Allow, 2, "Denied now"),
+            (Decision::Deny, 1, "grant was not saved"),
+        ] {
+            let ws = tempfile::tempdir().unwrap();
+            let mut app = test_app(ws.path());
+            seed_grant(&mut app, "app.view.tool", seeded);
+            app.monitor.seed_grants_for_test([], TestGrantSeed::Seal);
+            app.model.composer = "/permissions".to_string();
+            let effects = app.model.submit();
+            app.execute_effects(effects);
+            for _ in 0..cycles {
+                app.model.overlay_cycle_decision();
+            }
+            {
+                let _unreadable =
+                    crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
+                app.confirm_overlay(Some(crate::broker::consent::DecisionEvidence::for_test(
+                    "permissions-manager",
+                    "apply",
+                )));
+            }
+            let error = last_error(&app);
+            assert!(error.contains(text), "{error}");
+            let live: Vec<_> = app
+                .grants()
+                .records()
+                .iter()
+                .map(|row| row.decision)
+                .collect();
+            assert_eq!(live, [Decision::Deny], "from {seeded:?}");
+        }
     }
 
     #[test]

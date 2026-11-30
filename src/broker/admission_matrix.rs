@@ -1449,7 +1449,7 @@ def view():
             pane_id: 4,
             context_id: 9,
         });
-        monitor.commit_capability_mint(mint);
+        monitor.commit_capability_mint(mint).expect("mint saved");
         wait_for_title(&mut pane, "ready");
         assert_eq!(read(&mut pane, 1), cell.outcome, "fs.read {state:?}");
         if state == GrantState::Remembered {
