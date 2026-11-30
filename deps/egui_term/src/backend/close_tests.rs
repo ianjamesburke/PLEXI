@@ -221,10 +221,13 @@ fn answered_stop(budget: Duration) -> ShutdownOutcome {
 }
 
 /// One host stop of `budget` must return within `EPSILON` of its deadline,
-/// and every one must end in `expected`. A plain timed wait for the same
+/// and every one must end as `allowed`. A plain timed wait for the same
 /// deadline runs beside each stop: how late the machine wakes it (stint 1855)
 /// is not the stop's doing. A stop that is late by itself fails every try.
-fn stop_returns_by_its_deadline(budget: Duration, expected: &ShutdownOutcome) {
+fn stop_returns_by_its_deadline(
+    budget: Duration,
+    allowed: impl Fn(&ShutdownOutcome) -> bool,
+) {
     let mut late = Vec::new();
     for _ in 0..10 {
         let deadline = Instant::now() + budget;
@@ -237,7 +240,7 @@ fn stop_returns_by_its_deadline(budget: Duration, expected: &ShutdownOutcome) {
         });
         let outcome = shutdown_panes(deadline);
         let stop = deadline.elapsed();
-        assert_eq!(&outcome, expected);
+        assert!(allowed(&outcome), "{outcome:?}");
         let control = control.join().unwrap();
         if stop < control + EPSILON {
             return;
@@ -663,7 +666,9 @@ fn host_stop_during_a_reap_is_unconfirmed_and_nothing_follows_it() {
         worker::events(key).contains(&Event::Reaped)
     });
     let unconfirmed = ShutdownOutcome::Unconfirmed;
-    stop_returns_by_its_deadline(Duration::from_millis(200), &unconfirmed);
+    stop_returns_by_its_deadline(Duration::from_millis(200), |outcome| {
+        *outcome == unconfirmed
+    });
     assert!(unconfirmed.unresolved() > 0, "a timeout was taken as clean");
     drop(after_reap);
     std::thread::sleep(Duration::from_millis(600));
@@ -728,18 +733,26 @@ fn host_stop_during_an_admission_returns_on_time_and_is_never_complete() {
     wait_until("the launch to be admitted", || {
         worker::ADMITTING.load(Ordering::SeqCst) == 1
     });
-    let started = Instant::now();
-    let outcome = shutdown_panes(started + Duration::from_millis(300));
-    assert!(
-        started.elapsed() < Duration::from_millis(300) + EPSILON,
-        "host stop waited {:?} behind a spawn",
-        started.elapsed()
-    );
-    assert!(
-        matches!(&outcome, ShutdownOutcome::Incomplete { admitting: 1, .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(outcome.unresolved(), 1);
+    // The spawn is held until `held` drops, so a stop that waits behind it
+    // is late on every try, or never returns. A machine that wakes the
+    // worker late loses its answer (stint 1880): that is unconfirmed.
+    let admitting = ShutdownOutcome::Incomplete {
+        owned: Vec::new(),
+        unresolved: Vec::new(),
+        admitting: 1,
+    };
+    assert_eq!(admitting.unresolved(), 1);
+    stop_returns_by_its_deadline(Duration::from_millis(300), |outcome| {
+        [&admitting, &ShutdownOutcome::Unconfirmed].contains(&outcome)
+    });
+    // Shorter than `ANSWER_MARGIN`: the worker answers as soon as asked.
+    wait_until("host stop to report the launch being admitted", || {
+        let outcome =
+            shutdown_panes(Instant::now() + Duration::from_millis(25));
+        assert_ne!(outcome.unresolved(), 0, "{outcome:?}");
+        outcome == admitting
+    });
+    assert!(!launching.is_finished(), "the launch was not held");
     drop(held);
     let (backend, _rx) = launching.join().unwrap();
     let backend = backend.expect("a launch admitted before the stop runs");
