@@ -875,6 +875,9 @@ mod tests {
         let reopened = SecretsView::new(root.path().into());
         assert_eq!(reopened.held_notice(), Some(HELD_WAITING));
         assert_eq!(view.held_notice(), Some(HELD_WAITING), "the ask is shared");
+        for notice in [HELD_WAITING, HELD_UNASKED] {
+            assert!(!notice.contains("elet"), "the view suggests deleting nothing");
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -151,8 +151,14 @@ impl HeldFolder {
         }
     }
 
+    /// An approved folder with the same id that is still there, which makes
+    /// this one a copy.
+    fn original(&self) -> Option<&PathBuf> {
+        self.others.iter().find(|path| path.exists())
+    }
+
     fn other(&self) -> String {
-        let Some(other) = self.others.iter().find(|path| path.exists()) else {
+        let Some(other) = self.original() else {
             return match self.others.first() {
                 Some(gone) => format!(
                     "It has the same workspace id as {}, which is no longer there.",
@@ -189,19 +195,31 @@ impl HeldFolder {
 
     /// Why nothing was used, and the ways out that work now.
     pub(crate) fn message(&self, monitor: &PermissionMonitor) -> String {
-        let channel = crate::config::workspace_channel_dir();
         let answer = if monitor.secret_folder_waiting(&self.folder, &self.id) {
             "Answer the request in the Plexi window (Needs you)"
         } else {
             "To be asked, open Secrets in that folder in the Plexi window"
         };
-        // The injection list goes too: kept, it would hold the new id as well.
+        let rest = if self.original().is_some() {
+            // The injection list goes too: kept, it would hold the new id as well.
+            format!(
+                "Or give the folder its own id: delete workspace.toml and secrets.toml in its {} \
+                 and run `{} workspace init`.",
+                crate::config::workspace_channel_dir(),
+                crate::cli::setup::cli_name()
+            )
+        } else if self.saved == Some(0) {
+            "It is waiting for Allow.".into()
+        } else {
+            // A moved or not yet approved project: a new id would strand its values.
+            "Its saved secrets are kept and waiting for Allow. Deleting workspace.toml would cut \
+             the folder off from them."
+                .into()
+        };
         format!(
-            "Secrets are held back from {}. {} {answer}. Or give the folder its own id: delete \
-             workspace.toml and secrets.toml in its {channel} and run `{} workspace init`.",
+            "Secrets are held back from {}. {} {answer}. {rest}",
             self.folder.display(),
             self.other(),
-            crate::cli::setup::cli_name()
         )
     }
 
@@ -238,6 +256,56 @@ pub(crate) fn workspace_account_for_test(id: &str, name: &str) -> String {
 mod tests {
     use super::*;
     use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+
+    /// Only a copy of a folder that is still there is told how to take its own
+    /// id. Anything else could cut itself off from its only saved values.
+    #[test]
+    fn only_a_copy_is_told_to_delete_its_workspace_file() {
+        let parent = tempfile::tempdir().unwrap();
+        let (original, folder) = (parent.path().join("original"), parent.path().join("folder"));
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let store = InMemoryKeychain::new();
+        store.set("plexi:ws-advice:NAME", "canary").unwrap();
+        let texts = |monitor: &PermissionMonitor| {
+            let Ok(FolderAccess::Held(held)) =
+                bind_workspace(monitor, &store, "ws-advice", &folder, 0)
+            else {
+                panic!("held");
+            };
+            let unasked = held.message(monitor);
+            held.ask(monitor);
+            ([unasked, held.message(monitor)], held.disclosure())
+        };
+        let keeps_values = |(messages, ask): ([String; 2], String)| {
+            for message in messages {
+                assert!(message.contains("saved secrets are kept and waiting for Allow"), "{message}");
+                assert!(message.contains("Deleting workspace.toml would cut"), "{message}");
+                for advice in ["delete ", "secrets.toml", "workspace init", "own id"] {
+                    assert!(!message.contains(advice), "{advice}: {message}");
+                }
+            }
+            assert!(!ask.contains(".toml"), "{ask}");
+        };
+
+        // Closed at the upgrade: no folder is approved for the id.
+        let monitor = PermissionMonitor::ephemeral();
+        keeps_values(texts(&monitor));
+
+        // A copy: the approved folder is still there.
+        monitor.allow_secret_folder_for_test(&original, "ws-advice");
+        let (messages, ask) = texts(&monitor);
+        for message in messages {
+            assert!(message.contains("delete workspace.toml and secrets.toml"), "{message}");
+            assert!(message.contains("workspace init"), "{message}");
+            assert!(!message.contains("would cut"), "{message}");
+        }
+        assert!(!ask.contains(".toml"), "{ask}");
+
+        // Moved or renamed: the approved folder is gone.
+        std::fs::remove_dir(&original).unwrap();
+        keeps_values(texts(&monitor));
+    }
 
     /// Matching is by the folder's real path: every spelling of an approved
     /// folder is that folder, and a link that now leads elsewhere is not.
