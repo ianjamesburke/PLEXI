@@ -397,6 +397,26 @@ fi
         self.assertTrue(sibling.exists())
         self.assertEqual((self.base / 'calls').read_text().splitlines(), ['channel-clean pr-1', 'channel-clean pr-1'])
 
+    def test_cleanup_removes_the_build_dir_after_the_lane(self):
+        branch = 'feature/stint-1234-built'
+        lane = self.root / 'worktrees' / branch
+        self.run_cmd('git', 'worktree', 'add', '-b', branch, str(lane))
+        sha = self.run_cmd('git', 'rev-parse', branch).stdout.strip()
+        payload = json.dumps({'state': 'MERGED', 'headRefName': branch, 'headRefOid': sha})
+        self.stub('gh', "printf '%s\\n' '" + payload + "'")
+        scripts = self.base / 'scripts'
+        shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns('__pycache__'))
+        calls = self.base / 'build-volume-calls'
+        (scripts / 'build_volume.py').write_text(
+            'import os, sys\n'
+            f'open({str(calls)!r}, "a").write(f"{{sys.argv[1:]}} lane={{os.path.exists({str(lane)!r})}}\\n")\n'
+            'if sys.argv[1] == "path": print("/the/build/dir")\n')
+        result = self.run_cmd('bash', str(scripts / 'merge-pr.sh'), 'cleanup', '1', branch, sha, env=self.env, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls.read_text().splitlines(),
+                         [f"['path', '{lane.resolve()}'] lane=True",
+                          f"['discard', '/the/build/dir', '{lane.resolve()}'] lane=False"])
+
     def test_cleanup_retires_generated_only_and_preserves_symlink_target(self):
         branch = 'feature/stint-1234-generated'
         lane = self.root / 'worktrees' / branch

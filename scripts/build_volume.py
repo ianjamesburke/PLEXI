@@ -2,7 +2,7 @@
 """Where Cargo's intermediate output goes, and proof that it is not the Data volume.
 
 A build volume is configured when Cargo's resolved `build_directory` is under
-/Volumes (`build.build-dir` in ~/.cargo/config.toml). With none configured,
+/Volumes and outside the checkout (`build.build-dir` in ~/.cargo/config.toml). With none configured,
 nothing here refuses, records or removes anything.
 
 With one configured, every check must pass before anything compiles: the mount
@@ -14,6 +14,7 @@ there would put output back into Time Machine's local snapshots, so it refuses.
   build_volume.py check             verify for the current Cargo project; log and record its build dir
   build_volume.py path <tree>       print that worktree's own build dir on the volume, if any
   build_volume.py remove <tree>     delete it
+  build_volume.py discard <dir> <tree>  delete what `path` printed, once <tree> itself is gone
   build_volume.py sweep [delete]    list (or delete) this repo's build dirs whose worktree is gone
 """
 from collections import namedtuple
@@ -123,7 +124,20 @@ def locate(tree, env=None):
         raise VolumeError(f"cargo metadata failed in {tree}: {result.stderr.strip()}")
     data = json.loads(result.stdout)
     build = Path(data.get("build_directory") or data["target_directory"])
-    return Build(Path(data["workspace_root"]), Path(data["target_directory"]), build, verify(build))
+    workspace = Path(data["workspace_root"])
+    volume = None if in_checkout(build, workspace) else verify(build)
+    return Build(workspace, Path(data["target_directory"]), build, volume)
+
+
+def in_checkout(build, workspace):
+    """A checkout may itself be on a disk under /Volumes; its own target/ is not a build
+    volume. Resolved paths, so a `target` symlink that leads elsewhere still counts."""
+    if mount_point(build) is None:
+        return False
+    top = subprocess.run(["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True, check=False)
+    roots = [workspace] + ([Path(top.stdout.strip())] if top.returncode == 0 else [])
+    return any(build.resolve().is_relative_to(root.resolve()) for root in roots)
 
 
 def machine_volume():
@@ -213,8 +227,23 @@ def check():
 
 def remove(tree):
     build = own_build_dir(tree)
-    if build is None:
-        return
+    if build is not None:
+        delete_build_dir(build, tree)
+
+
+def discard(build, tree):
+    """Delete the dir `path` printed for `tree`. Cargo cannot name it once the worktree is
+    gone, and the deletion must not delay removing a worktree already checked as safe."""
+    if os.path.lexists(tree):
+        raise VolumeError(f"{tree} still exists; its build dir {build} is kept")
+    mount = verify(build)
+    if mount is None:
+        raise VolumeError(f"{build} is not on a build volume; kept")
+    if os.path.lexists(build):
+        delete_build_dir(removable(build, mount), tree)
+
+
+def delete_build_dir(build, tree):
     size = tree_bytes(build)
     shutil.rmtree(build)
     record_path(mount_point(build), build).unlink(missing_ok=True)
@@ -278,6 +307,8 @@ def main(args):
             print(build)
     elif len(args) == 2 and args[0] == "remove":
         remove(args[1])
+    elif len(args) == 3 and args[0] == "discard":
+        discard(Path(args[1]), args[2])
     elif args in (["sweep"], ["sweep", "delete"]):
         sweep(delete=len(args) == 2)
     else:

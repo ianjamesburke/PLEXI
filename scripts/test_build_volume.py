@@ -171,6 +171,22 @@ class Unconfigured(Fixture):
         self.assertTrue((self.repo / 'target/debug/deps').is_dir())
         self.assertIn('nothing to sweep', self.volume_cli('sweep', 'delete').stdout)
 
+    def test_a_checkout_on_another_disk_is_not_a_configured_build_volume(self):
+        self.install_fake({'External': {'container': 'disk9'}})
+        self.volumes.joinpath('External').mkdir()
+        self.repo = self.repo.rename(self.volumes / 'External/repo')
+        # A nested workspace writes to the checkout's target/, outside itself.
+        nested = self.repo / 'tools/nested'
+        (nested / 'src').mkdir(parents=True)
+        (nested / 'src/lib.rs').write_text('')
+        (nested / 'Cargo.toml').write_text('[workspace]\n[package]\nname="nested"\nversion="0.1.0"\nedition="2021"\n')
+        for tree in (self.repo, nested):
+            result = self.call(['bash', self.repo / 'scripts/cargo-with-lease.sh', 'true'], tree)
+            self.assertIn('volume=none', result.stderr)
+        out = self.call([sys.executable, self.repo / 'scripts/build-cache.py', 'task-1', 'true']).stdout
+        self.assertIn(f'slot={self.home}/.cache/plexi-build/', out)
+        self.assertFalse((self.volumes / 'External/plexi-build-dirs').exists())
+
     def test_a_command_with_no_cargo_project_runs(self):
         shutil.rmtree(self.repo / 'src')
         (self.repo / 'Cargo.toml').unlink()

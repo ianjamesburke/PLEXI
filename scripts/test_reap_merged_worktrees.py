@@ -32,6 +32,9 @@ for block in blocks[1:]:
     if name in (branch, path.name, str(path.relative_to(base))):
         with open(os.environ['REMOVED_FILE'], 'a') as log:
             print(path, file=log)
+        if os.environ.get('WTP_REMOVES'):
+            print('build dir present:', os.path.exists(os.environ['WTP_REMOVES']))
+            subprocess.check_call(['git', 'worktree', 'remove', '--force', str(path)])
         sys.exit(0)
 sys.exit(f'worktree not found: {name}')
 """
@@ -194,15 +197,25 @@ class Reap(unittest.TestCase):
         path, (done, live, foreign) = self.volume_worktrees()
         self.reap('dry-run')
         self.assertTrue(done.exists(), 'a dry run removes nothing')
-        self.reap()
+        self.env['WTP_REMOVES'] = str(done)
+        out = self.reap()
+        # Deleting tens of GB before the worktree would make the ignored-file answer stale.
+        self.assertIn('build dir present: True', out)
         self.assertEqual(self.removal_targets(), [str(path)])
+        self.assertFalse(path.exists())
         self.assertEqual([done.exists(), live.exists(), foreign.exists()], [False, True, True])
+
+    def test_a_worktree_that_is_not_removed_keeps_its_build_dir(self):
+        _path, (done, _live, _foreign) = self.volume_worktrees()
+        self.reap()  # this wtp reports success but leaves the directory
+        self.assertTrue(done.exists())
+        self.assertIn('still exists', self.stderr)
 
     def test_unusable_build_volume_keeps_the_worktree(self):
         _path, (done, _live, _foreign) = self.volume_worktrees()
         (self.repo / 'scripts' / BUILD_VOLUME.name).write_text(fake_source(self.repo.parent / 'Volumes', {}))
         out = self.reap()
-        self.assertIn('build dir could not be removed', out)
+        self.assertIn('build dir could not be checked', out)
         self.assertIn('ordinary folder', self.stderr)
         self.assertEqual(self.removal_targets(), [])
         self.assertTrue(done.exists())
