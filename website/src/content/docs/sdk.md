@@ -753,13 +753,13 @@ StateSnapshot(values: Mapping[str, Any], raw_values: Mapping[str, bytes], scoped
 
 #### `all(scope: Optional[str] = None)`
 
-#### `load(defaults: Mapping[str, Any], scope: Optional[str] = None)`
+#### `load(defaults: Mapping[str, Any], *, scope: Optional[str] = None)`
 
 Return a fresh dict merging ``defaults`` with stored state in ``scope``.
 
 #### `set(key: str, value: Any, scope: Optional[str] = None)`
 
-#### `patch(updates: Optional[Mapping[str, Any]] = None, scope: Optional[str] = None, persist: bool = False, **kw)`
+#### `patch(updates: Optional[Mapping[str, Any]] = None, *, scope: Optional[str] = None, persist: bool = False, **kw)`
 
 Return a ``SetState`` (or ``PersistState`` when ``persist=True``) effect.
 
@@ -772,7 +772,7 @@ entry is the default scope.
 ### `ComponentState`
 
 ```python
-ComponentState(key: str, scope: Optional[str] = None)
+ComponentState(key: str, *, scope: Optional[str] = None)
 ```
 
 State owned by one explicitly keyed component.
@@ -781,11 +781,11 @@ A component key is stable app-defined identity, not a renderer identity.
 The state is stored beneath a reserved key in the normal state snapshot,
 which keeps ordinary restore and ``PersistState`` behaviour intact.
 
-### `component(key: str, scope: Optional[str] = None)`
+### `component(key: str, *, scope: Optional[str] = None)`
 
 Declare state for a component with a stable explicit ``key``.
 
-### `use_state(key: str, name: str, default: Any = None, scope: Optional[str] = None)`
+### `use_state(key: str, name: str, default: Any = None, *, scope: Optional[str] = None)`
 
 Read local state for component ``key`` and return its effect setter.
 
@@ -857,7 +857,7 @@ dictionary consumed by the host UI decoder.
 ### `Keyed`
 
 ```python
-Keyed(child: Component, key: str)
+Keyed(child: Component, *, key: str)
 ```
 
 Give a component a stable explicit key for lists and local state.
@@ -873,7 +873,7 @@ A named action. An unavailable action displays its reason and cannot activate.
 ### `ViewRoot`
 
 ```python
-ViewRoot(body: list[Component], key: str, title: str | None = None, subtitle: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+ViewRoot(body: list[Component], *, key: str, title: str | None = None, subtitle: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
 ```
 
 A view with a scrolling body and a fixed region for named actions.
@@ -881,10 +881,12 @@ A view with a scrolling body and a fixed region for named actions.
 Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
 keyword. The host preserves the action names as available space changes.
 
+Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
+
 ### `Column`
 
 ```python
-Column(children: Sequence[Component] | None = None, gap: float | None = None, padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0, align: str = 'start', justify: str = 'start', grow: bool = False)
+Column(children: Sequence[Component] | None = None, gap: float | None = None, padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0, *, align: str = 'start', justify: str = 'start', grow: bool = False)
 ```
 
 Vertical stack of child components.
@@ -900,7 +902,7 @@ the column then fills the height it is given.
 ### `HStack`
 
 ```python
-HStack(children: Sequence[Component] | None = None, gap: float | None = None, align: str = 'center', justify: str = 'start', grow: bool = False)
+HStack(children: Sequence[Component] | None = None, gap: float | None = None, *, align: str = 'center', justify: str = 'start', grow: bool = False)
 ```
 
 Horizontal stack of child components (`Row` alias).
@@ -918,7 +920,7 @@ later siblings leave.
 ### `Card`
 
 ```python
-Card(children: Sequence[Component] | None = None, padding: float = SPACE_MD, gap: float | None = SPACE_SM, bg_color: str | None = None, border_color: str | None = None, radius: float = RADIUS_MD)
+Card(children: Sequence[Component] | None = None, padding: float = SPACE_MD, gap: float | None = SPACE_SM, *, bg_color: str | None = None, border_color: str | None = None, radius: float = RADIUS_MD)
 ```
 
 Elevated surface container with rounded border and inner padding.
@@ -926,7 +928,7 @@ Elevated surface container with rounded border and inner padding.
 ### `Scrollable`
 
 ```python
-Scrollable(child: Component, horizontal: bool = False)
+Scrollable(child: Component, *, horizontal: bool = False)
 ```
 
 Scrollable viewport wrapping a single child component.
@@ -942,7 +944,7 @@ Multi-column grid layout composed onto rows and columns.
 ### `SurfaceHeader`
 
 ```python
-SurfaceHeader(title: str, subtitle: str = '', accent: str | None = None)
+SurfaceHeader(title: str, subtitle: str = '', *, accent: str | None = None)
 ```
 
 Top application header bar with title and optional subtitle.
@@ -958,7 +960,7 @@ Titled section header with a divider, optionally wrapping body children.
 ### `Heading`
 
 ```python
-Heading(text: str = '', size: float = TEXT_HEADING, color: str | None = None, align: str = 'left', truncate: bool = False)
+Heading(text: str = '', size: float = TEXT_HEADING, color: str | None = None, *, align: str = 'left', truncate: bool = False)
 ```
 
 Bold section or view heading.
@@ -966,7 +968,7 @@ Bold section or view heading.
 ### `Label`
 
 ```python
-Label(text: str = '', size: float | None = None, color: str | None = None, bold: bool = False, elide: bool = False, tone: str = 'body', align: str = 'left', truncate: bool = False)
+Label(text: str = '', size: float | None = None, color: str | None = None, bold: bool = False, elide: bool = False, *, tone: str = 'body', align: str = 'left', truncate: bool = False)
 ```
 
 Single-line or body text label with optional semantic ``tone`` or ``color``.
@@ -1028,7 +1030,7 @@ Interactive button dispatching ``UiAction(on_click)`` when activated.
 ### `Actions`
 
 ```python
-Actions(buttons: Sequence[Button | Keyed] | None = None, actions: Sequence[Button | Keyed] | None = None, gap: float = SPACE_SM, align: str = 'center')
+Actions(buttons: Sequence[Button | Keyed] | None = None, *, actions: Sequence[Button | Keyed] | None = None, gap: float = SPACE_SM, align: str = 'center')
 ```
 
 Horizontal row of ``Button`` components (`ActionBar` alias).
@@ -1041,7 +1043,7 @@ whole buttons; a label never breaks inside a word.
 ### `TextInput`
 
 ```python
-TextInput(id: str = '', value: str = '', placeholder: str = '', on_change: str = '', on_submit: str = '', password: bool = False, autofocus: bool = False, node_id: str = '')
+TextInput(id: str = '', value: str = '', placeholder: str = '', on_change: str = '', on_submit: str = '', password: bool = False, *, autofocus: bool = False, node_id: str = '')
 ```
 
 Single-line editable text input rendered natively by the host (`TextEdit` alias).
@@ -1053,7 +1055,7 @@ to ``id``. There is no multi-line input yet.
 ### `FormField`
 
 ```python
-FormField(id: str, label: str, value: str = '', placeholder: str = '', required: bool = False, password: bool = False, autofocus: bool = False, on_change: str = '', on_submit: str = '')
+FormField(id: str, label: str, *, value: str = '', placeholder: str = '', required: bool = False, password: bool = False, autofocus: bool = False, on_change: str = '', on_submit: str = '')
 ```
 
 Labeled ``TextInput`` column with optional required indicator.
@@ -1069,7 +1071,7 @@ Boolean checkbox control dispatching ``UiAction(node_id)`` on click.
 ### `Toggle`
 
 ```python
-Toggle(node_id: str, value: bool | None = None, label: str = '', on: bool | None = None, disabled: bool = False)
+Toggle(node_id: str, value: bool | None = None, label: str = '', *, on: bool | None = None, disabled: bool = False)
 ```
 
 Boolean toggle control (`Switch` alias).
@@ -1109,7 +1111,7 @@ Date/time input field.
 ### `SelectList`
 
 ```python
-SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, selected: int | None = None, on_select: str | None = None)
+SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None)
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
@@ -1160,7 +1162,7 @@ Prev / page-indicator / Next pagination bar.
 ### `DataTable`
 
 ```python
-DataTable(columns: list[str] | None = None, rows: list[list[Any]] | None = None, selected: int | None = None, selected_idx: int | None = None, on_select: str | None = None)
+DataTable(columns: list[str] | None = None, rows: list[list[Any]] | None = None, *, selected: int | None = None, selected_idx: int | None = None, on_select: str | None = None)
 ```
 
 Structured multi-column table with header row, selection, and row-click action (`Table` alias).
@@ -1179,7 +1181,7 @@ Status banner with semantic ``tone`` badge and message.
 ### `ProgressBar`
 
 ```python
-ProgressBar(value: float = 0.0, max_value: float = 1.0, label: str = '', indeterminate: bool = False)
+ProgressBar(value: float = 0.0, max_value: float = 1.0, *, label: str = '', indeterminate: bool = False)
 ```
 
 Horizontal progress indicator (`Progress` alias).

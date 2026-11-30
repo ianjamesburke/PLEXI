@@ -1487,6 +1487,7 @@ pub struct LivePythonPane {
     wake_schedule: WakeSchedule,
     wants_close: bool,
     error: Option<String>,
+    view_refusal: Option<String>,
     /// `Some` once the guest has sent `fatal_error`: the count of its messages
     /// dropped since. That report is final, so nothing after it is serviced.
     dropped_after_fatal: Option<u64>,
@@ -1637,9 +1638,8 @@ enum DecodedOutput {
         json_time: std::time::Duration,
         bytes: usize,
     },
-    /// A malformed full tree — a hard bug, not a recoverable desync. Surfaced to
-    /// the pane as a fatal error the way the inline decode used to.
-    DecodeError(String),
+    /// An invalid update leaves the committed tree and scheduler intact.
+    ViewRefused(String),
 }
 
 /// Where a decoder thread wakes the paint loop once a frame is ready. Installed
@@ -1785,7 +1785,6 @@ fn decode_loop(
 ) {
     let mut partial: Vec<u8> = Vec::new();
     let mut last_tree: Option<Arc<PythonUiTree>> = None;
-    let mut has_admitted_tree = false;
     let mut awaiting_full = false;
     while let Some(bytes) = stdout.wait_and_drain() {
         partial.extend(bytes);
@@ -1802,79 +1801,60 @@ fn decode_loop(
             }
             let bytes = line.len() + 1;
             let json_started = std::time::Instant::now();
-            let value: Value = match if oversized_ui_bridge_frame(line) {
-                let reason = "UI bridge frame exceeds its byte limit";
-                log::info!("plugin::{plugin_id}: refused oversized UI bridge frame");
-                last_tree = None;
-                awaiting_full = false;
-                if has_admitted_tree {
-                    continue;
-                }
-                Err(reason.into())
+            let decoded: Result<Value, String> = if oversized_ui_bridge_frame(line) {
+                Err("UI bridge frame exceeds its byte limit".into())
             } else {
-                serde_json::from_slice(line).map_err(|error| error.to_string())
-            } {
-                Ok(value) => value,
-                Err(error) => {
-                    // Count before sending, never after: the paint side may take
-                    // the message the instant it lands, and a decrement that
-                    // beat its increment would underflow the unsigned counter
-                    // into "always busy".
-                    queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if tx.send(DecodedOutput::DecodeError(error)).is_err() {
-                        queued.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    }
-                    produced = true;
-                    continue;
-                }
+                serde_json::from_slice(line)
+                    .map_err(|error| format!("malformed JSON in UI bridge output ({error})"))
             };
             let json_time = json_started.elapsed();
-            let message_type = value.get("type").and_then(Value::as_str);
-            let output = match message_type {
-                Some("component_tree") => {
-                    let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
-                    if let Some(DecodedOutput::DecodeError(reason)) = &output {
-                        log::info!("plugin::{plugin_id}: refused full UI tree: {}",
-                            guest_text::shown(reason));
-                        // Keep the last admitted view, but do not apply further deltas
-                        // until the guest sends a new full base.
-                        if has_admitted_tree {
+            let output = match decoded {
+                Err(reason) => {
+                    // The guest may have advanced its delta base even though
+                    // we could not read this update. Keep the painted tree and
+                    // require a full base before accepting any further delta.
+                    last_tree = None;
+                    awaiting_full = false;
+                    Some(DecodedOutput::ViewRefused(reason))
+                }
+                Ok(value) => match value.get("type").and_then(Value::as_str) {
+                    Some("component_tree") => {
+                        let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
+                        if matches!(output, Some(DecodedOutput::ViewRefused(_))) {
                             last_tree = None;
                             awaiting_full = false;
-                            continue;
                         }
+                        output
                     }
-                    output
-                }
-                Some("tree_delta") if awaiting_full => None,
-                Some("tree_delta") => {
-                    match decode_tree_delta(&value, json_time, bytes, &last_tree) {
-                        Ok(output) => {
-                            if let DecodedOutput::Tree { tree, .. } = &output {
-                                last_tree = Some(tree.clone());
+                    Some("tree_delta") if awaiting_full => None,
+                    Some("tree_delta") => {
+                        match decode_tree_delta(&value, json_time, bytes, &last_tree) {
+                            Ok(output) => {
+                                if let DecodedOutput::Tree { tree, .. } = &output {
+                                    last_tree = Some(tree.clone());
+                                }
+                                Some(output)
                             }
-                            Some(output)
-                        }
-                        Err(reason) => {
-                            awaiting_full = true;
-                            log::info!(
-                                "plugin::{plugin_id}: refused UI tree delta: {}; requesting full-tree resync",
-                                guest_text::shown(&reason)
-                            );
-                            request_full_tree(&stdin, &plugin_id);
-                            None
+                            Err(reason) => {
+                                awaiting_full = true;
+                                log::info!(
+                                    "plugin::{plugin_id}: refused UI tree delta: {}; requesting full-tree resync",
+                                    guest_text::shown(&reason)
+                                );
+                                request_full_tree(&stdin, &plugin_id);
+                                None
+                            }
                         }
                     }
-                }
-                _ => Some(DecodedOutput::Message {
-                    value,
-                    json_time,
-                    bytes,
-                }),
+                    _ => Some(DecodedOutput::Message {
+                        value,
+                        json_time,
+                        bytes,
+                    }),
+                },
             };
             if let Some(output) = output {
                 if matches!(output, DecodedOutput::Tree { .. }) {
-                    has_admitted_tree = true;
                     awaiting_full = false;
                 }
                 if !is_frame_cadence_output(&output) {
@@ -1942,7 +1922,7 @@ fn is_frame_cadence_output(output: &DecodedOutput) -> bool {
         DecodedOutput::Message { value, .. } => {
             value.get("type").and_then(Value::as_str) == Some("frame_done")
         }
-        DecodedOutput::DecodeError(_) => false,
+        DecodedOutput::ViewRefused(_) => false,
     }
 }
 
@@ -1953,7 +1933,7 @@ fn decode_full_tree(
     last_tree: &mut Option<Arc<PythonUiTree>>,
 ) -> Option<DecodedOutput> {
     let Some(raw) = value.get("tree") else {
-        return Some(DecodedOutput::DecodeError(
+        return Some(DecodedOutput::ViewRefused(
             "component_tree message missing 'tree'".to_string(),
         ));
     };
@@ -1970,7 +1950,8 @@ fn decode_full_tree(
                 bytes,
             })
         }
-        Err(error) => Some(DecodedOutput::DecodeError(error.to_string())),
+        Err(WasmPythonError::BridgeJson(reason)) => Some(DecodedOutput::ViewRefused(reason)),
+        Err(error) => Some(DecodedOutput::ViewRefused(error.to_string())),
     }
 }
 
@@ -3262,6 +3243,7 @@ impl LivePythonPane {
             wake_schedule,
             wants_close: false,
             error: None,
+            view_refusal: None,
             dropped_after_fatal: None,
             pending_traceback_stderr: String::new(),
             timers: std::collections::HashMap::new(),
@@ -3568,7 +3550,7 @@ impl LivePythonPane {
             // dead runtime and misreport a clean exit as a failure.
             self.timers.clear();
             self.pending_timer_events.clear();
-            if self.tree.is_none() {
+            if self.tree.is_none() && self.view_refusal.is_none() {
                 ui.colored_label(colors.danger, "plugin exited before rendering a frame");
                 return;
             }
@@ -3657,9 +3639,13 @@ impl LivePythonPane {
                 );
                 self.pending_click_carry = pending_click;
             }
-            ui.centered_and_justified(|ui| {
-                ui.add(egui::Spinner::new());
-            });
+            if let Some(reason) = &self.view_refusal {
+                ui.colored_label(colors.danger, format!("UI view refused: {reason}"));
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::Spinner::new());
+                });
+            }
         }
         self.record_render_perf(host_frame_started.elapsed());
         let now = std::time::Instant::now();
@@ -3905,19 +3891,21 @@ impl LivePythonPane {
                     self.perf_stdout_bytes += bytes;
                     self.handle_message(value);
                 }
-                Ok(DecodedOutput::DecodeError(error)) => {
-                    // Decoder errors can quote the guest value that failed.
-                    let error = guest_text::guest_line(
+                Ok(DecodedOutput::ViewRefused(reason)) => {
+                    if self.drop_after_fatal("UI update") {
+                        continue;
+                    }
+                    // A refusal can quote the guest value that failed.
+                    let reason = guest_text::guest_line(
                         &self.plugin_id,
-                        "decode error",
-                        &error,
+                        "UI view refusal",
+                        &reason,
                         guest_text::MAX_LINE_CHARS,
                     );
-                    log::error!(
-                        "plugin::{}: decode CPython WASM message: {error}",
-                        self.plugin_id
-                    );
-                    self.set_error(error);
+                    if self.view_refusal.as_deref() != Some(reason.as_str()) {
+                        log::info!("plugin::{}: refused UI update: {reason}", self.plugin_id);
+                        self.view_refusal = Some(reason);
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -4130,6 +4118,7 @@ impl LivePythonPane {
             }
             Some("frame_done") => {
                 self.perf_guest_frames += 1;
+                let previous_tree_seq = self.tree_seq;
                 let completed_frame = message.get("frame_id").and_then(Value::as_u64);
                 let completed = completed_frame.and_then(|frame_id| {
                     commit_python_frame(
@@ -4142,6 +4131,9 @@ impl LivePythonPane {
                 });
                 if let Some(sent_at) = completed {
                     self.perf_guest_roundtrip += sent_at.elapsed();
+                    if self.tree_seq != previous_tree_seq {
+                        self.view_refusal = None;
+                    }
                 } else {
                     log::warn!(
                         "plugin::{}: CPython WASM completed unknown frame {:?}",
@@ -6279,6 +6271,7 @@ impl LivePythonPane {
         self.ready = false;
         self.frame_scheduler.reset(std::time::Instant::now());
         self.error = None;
+        self.view_refusal = None;
         self.dropped_after_fatal = None;
         self.pending_traceback_stderr.clear();
         self.wants_close = false;
@@ -12546,6 +12539,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn view_root_admits_large_saved_todo_checklists() {
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
+        let config = PythonLaunchConfig::from_manifest_file(&plugin)
+            .expect("Todo manifest")
+            .expect("Python plugin");
+        for count in [2_000, 10_000] {
+            let document: String = (1..=count)
+                .map(|i| format!("- [ ] Review project item {i} before the next release\n"))
+                .collect();
+            let tree =
+                run_headless_frame(&config, (800.0, 600.0), Some(json!({"document": document})))
+                    .expect("saved checklist should open through the bundled Todo plugin");
+            let text = tree.visible_text();
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|node| matches!(node.data, UiNodeData::ListItem(_)))
+                    .count(),
+                count
+            );
+            assert!(text.contains(&format!("Review project item {count} before")));
+        }
+    }
+
+    #[test]
+    fn view_root_malformed_python_update_retains_view_and_recovers() {
+        let app = tempdir().expect("plugin dir");
+        let _profile = crate::config::set_test_profile_dir(app.path().join("profile"));
+        let _shared = crate::config::set_test_shared_dir(app.path().join("shared"));
+        std::fs::write(
+            app.path().join("main.py"),
+            r#"
+from plexi_sdk._v3_runtime import _emit_line
+from plexi_sdk.events import UiAction
+from plexi_sdk.ui import Text, ViewRoot
+
+label = "Last good view"
+
+def init(size, args):
+    return []
+
+def update(event):
+    global label
+    if isinstance(event, UiAction):
+        label = "Recovered view" if event.handler_id == "recover" else None
+    return []
+
+def view():
+    if label is None:
+        # Simulate an older SDK sending a bare NaN over the real Python bridge.
+        _emit_line('{"type":"tree_delta","changed":[{"data":{"size":NaN}}]}\n')
+        return None
+    return ViewRoot([Text(label)], key="fixture")
+"#,
+        )
+        .expect("write plugin");
+        let config = state_test_config(app.path(), "test.malformed-update");
+        let mut pane = LivePythonPane::launch_for_test(config).expect("launch CPython WASM");
+        pane.ensure_initialized((800.0, 600.0));
+        let wait_for = |pane: &mut LivePythonPane, done: &dyn Fn(&LivePythonPane) -> bool| {
+            let mut deadline = HeadlessDeadline::new(Instant::now());
+            loop {
+                pane.drain_runtime();
+                assert!(
+                    pane.error().is_none(),
+                    "unexpected pane error: {:?}",
+                    pane.error()
+                );
+                if done(pane) {
+                    break;
+                }
+                if pane.ready {
+                    if let Some(frame_id) = pane.frame_scheduler.poll_render(Instant::now()) {
+                        pane.send_to_runtime(&python_render_event(frame_id, Vec::new()));
+                    }
+                }
+                assert!(matches!(
+                    deadline.poll(Instant::now(), pane.runtime.has_started()),
+                    PollVerdict::KeepWaiting
+                ));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut pane, &|pane| pane.tree.is_some());
+        let before = pane.tree.clone().expect("initial tree");
+        let frames = pane.perf_guest_frames;
+        let logs = crate::testing::test_log::capture();
+        pane.send_to_runtime(&json!({"type": "ui_action", "handler_id": "malformed"}));
+        wait_for(&mut pane, &|pane| {
+            pane.perf_guest_frames > frames && pane.view_refusal.is_some()
+        });
+        assert!(Arc::ptr_eq(pane.tree.as_ref().unwrap(), &before));
+        assert!(
+            logs.lines()
+                .iter()
+                .any(|line| line.contains("refused UI update: malformed JSON"))
+        );
+        pane.send_to_runtime(&json!({"type": "ui_action", "handler_id": "recover"}));
+        wait_for(&mut pane, &|pane| {
+            pane.tree
+                .as_ref()
+                .unwrap()
+                .tree
+                .visible_text()
+                .contains("Recovered view")
+        });
+        assert!(pane.view_refusal.is_none());
+    }
+
     /// The seam the other state tests skip: they call `save_state` directly,
     /// so a message-name mismatch between the SDK's `PersistState` emission and
     /// `handle_message` (the `save_app_state` / `save_plugin_state` rename
@@ -14120,7 +14223,7 @@ default = true
         let failure = decode_full_tree(
             &full(" ", "Project notes".into()), Default::default(), 0, &mut admitted,
         );
-        assert!(matches!(failure, Some(DecodedOutput::DecodeError(reason)) if reason.contains("single-line label")));
+        assert!(matches!(failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("single-line label")));
         assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
         assert!(base.tree.visible_text().contains("Project notes"));
     }
@@ -14133,6 +14236,24 @@ default = true
         assert_eq!(map["example"], json!([1, true, null]));
         event.args.push(("example".into(), "2".into()));
         assert!(admission::action_args(&event).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn view_root_admission_limits_each_footer_keys_entry() {
+        let mut tree = json!({"root": 0, "nodes": [{
+            "id": 0, "key": "help", "data": {"type": "FooterKeys", "entries": [{
+                "keys": vec!["enter"; admission::MAX_ITEMS], "description": "Open"
+            }]}
+        }]});
+        assert!(decode_python_ui_tree_value(&tree).is_ok());
+        tree["nodes"][0]["data"]["entries"][0]["keys"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("esc"));
+        let Err(refusal) = decode_python_ui_tree_value(&tree) else {
+            panic!("a single oversized key list must be refused");
+        };
+        assert!(refusal.to_string().contains("item limit"));
     }
 
     #[test]
@@ -14462,7 +14583,7 @@ default = true
             bytes: 0,
         };
         assert!(!is_frame_cadence_output(&command));
-        assert!(!is_frame_cadence_output(&DecodedOutput::DecodeError(
+        assert!(!is_frame_cadence_output(&DecodedOutput::ViewRefused(
             "bad".to_string()
         )));
     }
@@ -14652,6 +14773,7 @@ default = true
         full(1);
         assert!(matches!(rx.recv_timeout(timeout), Ok(DecodedOutput::Tree { frame_id: Some(1), .. })));
         stdout.push_bytes(b"{\"type\":\"component_tree\",\"frame_id\":2}\n");
+        assert!(matches!(rx.recv_timeout(timeout), Ok(DecodedOutput::ViewRefused(_))));
         stdout.push_bytes(b"{\"type\":\"tree_delta\",\"frame_id\":3,\"changed\":[]}\n");
         assert!(drain_appendable_stdin(&input, timeout).contains("request_full_tree"));
         assert!(rx.try_recv().is_err(), "only the admitted view is sent to paint");
@@ -14687,10 +14809,10 @@ default = true
 
         let output = rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("full-tree decode error");
+            .expect("full-tree refusal");
         assert!(matches!(
             output,
-            DecodedOutput::DecodeError(reason) if reason == "component_tree message missing 'tree'"
+            DecodedOutput::ViewRefused(reason) if reason == "component_tree message missing 'tree'"
         ));
         let request = drain_appendable_stdin(&stdin_probe, std::time::Duration::from_millis(100));
         assert!(

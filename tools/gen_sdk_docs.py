@@ -89,6 +89,8 @@ def _params(args: ast.arguments) -> list[str]:
     # *args
     if args.vararg:
         params.append(f"*{args.vararg.arg}")
+    elif args.kwonlyargs:
+        params.append("*")
 
     # keyword-only args
     for kw, default in zip(args.kwonlyargs, args.kw_defaults):

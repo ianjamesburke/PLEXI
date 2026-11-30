@@ -22,6 +22,81 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SDK_PATH = str(REPO_ROOT / "sdk" / "python")
 
 
+def test_alpha_event_positional_constructors_and_patterns():
+    from plexi_sdk.events import CommandInvoked, UiAction
+
+    command = CommandInvoked("check", "fixture.check", {"sample": 1})
+    match command:
+        case CommandInvoked(handler, command_id, args):
+            assert (handler, command_id, args) == ("check", "fixture.check", {"sample": 1})
+        case _:
+            pytest.fail("CommandInvoked did not match the alpha pattern")
+
+    for event in (UiAction("check"), command, UiAction("check", action_id="restore")):
+        match event:
+            case UiAction(handler):
+                assert handler == "check"
+            case _:
+                pytest.fail("UiAction did not match the alpha pattern")
+
+
+def test_view_root_types_are_only_exported_from_ui():
+    import plexi_sdk
+    from plexi_sdk.ui import Action, ViewRoot
+
+    for component in (Action, ViewRoot):
+        assert not hasattr(plexi_sdk, component.__name__)
+
+
+@pytest.mark.parametrize("size", [float("nan"), float("inf"), float("-inf")])
+def test_view_root_nonfinite_text_size_is_refused_at_construction(size):
+    from plexi_sdk.ui import Text
+
+    with pytest.raises(ValueError, match=r"Text\.size.*finite"):
+        Text("body", size=size)
+
+
+def test_view_root_nonfinite_wire_field_keeps_the_previous_delta_base(tmp_path):
+    app = tmp_path / "nonfinite_view.py"
+    app.write_text(textwrap.dedent("""
+        from plexi_sdk.events import UiAction
+        from plexi_sdk.ui import Spacer, Text, ViewRoot
+
+        mode = 'initial'
+
+        def init(size, args):
+            return []
+
+        def update(event):
+            global mode
+            if isinstance(event, UiAction):
+                mode = event.handler_id
+            return []
+
+        def view():
+            return ViewRoot([
+                Text('initial body' if mode == 'initial' else 'updated body'),
+                Spacer(size=float('inf') if mode == 'invalid' else 12),
+                Text('unchanged content ' * 100),
+            ], key='fixture')
+    """))
+    proc = _spawn_v3_app(app)
+    try:
+        _init_app(proc)
+        assert "initial body" in json.dumps(_find_events(_render(proc), "component_tree"))
+        _send_event(proc, {"type": "ui_action", "handler_id": "invalid"})
+        rejected = _render(proc, frame_id=2)
+        assert not _find_events(rejected, "component_tree")
+        assert any("data.size" in log["message"] and "finite" in log["message"]
+                   for log in _find_events(rejected, "log"))
+        assert _find_events(rejected, "frame_done")
+        _send_event(proc, {"type": "ui_action", "handler_id": "recovered"})
+        assert "updated body" in json.dumps(_find_events(_render(proc, frame_id=3), "component_tree"))
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def _make_env():
     env = dict(os.environ)
     env["PYTHONPATH"] = SDK_PATH

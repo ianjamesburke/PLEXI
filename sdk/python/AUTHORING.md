@@ -359,7 +359,7 @@ Import from `plexi_sdk.ui`. Read `sdk.md` (UI Components section) for the full
 API; the widgets you reach for most:
 
 <!-- drift-check:components -->
-`SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Heading`,
+`ViewRoot`, `Action`, `SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Heading`,
 `Spacer`, `Divider`, `FooterKeys`, `SelectList`, `Pending`, `TextEdit`, `Card`,
 `Section`, `Tabs`, `TabBar`, `Grid`, `Toggle`, `Switch`, `Scrollable`,
 `Button`, `Badge`, `Banner`, `Actions`, `FormField`, `TextInput`,
@@ -369,6 +369,9 @@ API; the widgets you reach for most:
 `ProgressBar`, `Progress`, `Canvas`, `CanvasRect`, `CanvasText`, `CanvasCircle`,
 `CanvasLine`
 <!-- /drift-check:components -->
+
+Use `from plexi_sdk.ui import Action, ViewRoot` for a scrolling body with named
+actions that stay available while the body scrolls.
 
 Widget selection rules:
 

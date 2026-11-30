@@ -29,7 +29,7 @@ def init(_size, args):
             "deleted": 0,
             "swapped": False,
             "recovery": args[:1] == ["view-root"],
-            "bad_view": None,
+            "bad_view": "oversized" if args[:2] == ["view-root", "oversized"] else None,
             "restored": 0,
         }),
     ]

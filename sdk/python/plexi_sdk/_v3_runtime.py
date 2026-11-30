@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import math
 import sys
 import time
 import threading
@@ -50,7 +51,32 @@ _TREE_SIZE_CHECK_INTERVAL = 30
 
 def _dump_line(obj: dict) -> str:
     """Serialise one protocol message to its exact wire line."""
-    return json.dumps(obj, separators=_JSON_SEPARATORS) + "\n"
+    try:
+        return json.dumps(obj, separators=_JSON_SEPARATORS, allow_nan=False) + "\n"
+    except ValueError as error:
+        # Keep the successful frame path on the built-in encoder. Find the
+        # field only when the encoder refuses the message.
+        field = _nonfinite_field(obj, str(obj.get("type", "message")), set())
+        if field is None:
+            raise
+        raise _v3_errors.NonFiniteNumberError(f"{field} must be finite") from error
+
+
+def _nonfinite_field(value: object, path: str, seen: set[int]) -> str | None:
+    if isinstance(value, float) and not math.isfinite(value):
+        return path
+    if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
+        return None
+    seen.add(id(value))
+    entries = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in entries:
+        if isinstance(key, float) and not math.isfinite(key):
+            return f"{path} key {key!r}"
+        segment = f".{key}" if isinstance(key, str) and key.isidentifier() else f"[{key!r}]"
+        field = _nonfinite_field(item, path + segment, seen)
+        if field is not None:
+            return field
+    return None
 
 
 def _emit(obj: dict) -> None:
@@ -564,16 +590,18 @@ class PluginRuntime:
             schedule_render=False,
         )
 
+        self._phase = "view"
         self._set_state(in_view=True)
         try:
-            self._phase = "view"
-            root = _v3_errors.call_entry(self._module, "view")
-        finally:
-            self._set_state(in_view=False)
-
-        if root is not None:
-            from ._adapter import _encode_uitree
-            self._emit_tree(frame_id, _encode_uitree(root))
+            try:
+                root = _v3_errors.call_entry(self._module, "view")
+            finally:
+                self._set_state(in_view=False)
+            if root is not None:
+                from ._adapter import _encode_uitree
+                self._emit_tree(frame_id, _encode_uitree(root))
+        except _v3_errors.NonFiniteNumberError as error:
+            _host_log("warn", f"refused UI update: {error}")
 
         _emit({"type": "frame_done", "frame_id": frame_id})
 
@@ -604,25 +632,21 @@ class PluginRuntime:
         # the wrong node.
         if getattr(self, "_keyed_tree_delta", False):
             encoded = self._stabilize_tree_ids(encoded)
-        prev = self._last_tree
+        _emit_line(self._encode_tree_update(frame_id, encoded))
         self._last_tree = encoded
-        nodes = encoded["nodes"]
-        force_full = self._force_full_tree
         self._force_full_tree = False
+
+    def _encode_tree_update(self, frame_id: int, encoded: dict) -> str:
+        prev = self._last_tree
+        nodes = encoded["nodes"]
         full = {"type": "component_tree", "frame_id": frame_id, "tree": encoded}
-        if (
-            force_full
-            or prev is None
-            or encoded["root"] != prev["root"]
-        ):
+        if self._force_full_tree or prev is None or encoded["root"] != prev["root"]:
             self._tree_size_check_in = 0
-            _emit(full)
-            return
+            return _dump_line(full)
         measure = self._tree_size_check_in <= 0
         if self._prefer_full_tree and not measure:
             self._tree_size_check_in -= 1
-            _emit(full)
-            return
+            return _dump_line(full)
         old_by_id = {node["id"]: node for node in prev["nodes"]}
         new_by_id = {node["id"]: node for node in nodes}
         added = [node for node in nodes if node["id"] not in old_by_id]
@@ -630,8 +654,7 @@ class PluginRuntime:
         structural = self._keyed_structure_only(prev, encoded)
         if (added or removed or structural) and not (self._keyed_tree_delta and structural):
             self._tree_size_check_in = 0
-            _emit(full)
-            return
+            return _dump_line(full)
         changed: list[dict] = []
         for node in nodes:
             old = old_by_id.get(node["id"])
@@ -641,8 +664,7 @@ class PluginRuntime:
                 continue
             if node["key"] != old["key"]:
                 self._tree_size_check_in = 0
-                _emit(full)
-                return
+                return _dump_line(full)
             changed.append(_node_patch(node, old))
         delta = {"type": "tree_delta", "frame_id": frame_id, "changed": changed}
         if added or removed:
@@ -652,10 +674,9 @@ class PluginRuntime:
             full_line = _dump_line(full)
             self._prefer_full_tree = len(full_line) <= len(delta_line)
             self._tree_size_check_in = _TREE_SIZE_CHECK_INTERVAL
-            _emit_line(full_line if self._prefer_full_tree else delta_line)
-            return
+            return full_line if self._prefer_full_tree else delta_line
         self._tree_size_check_in -= 1
-        _emit_line(delta_line)
+        return delta_line
 
     def _stabilize_tree_ids(self, encoded: dict) -> dict:
         """Give keyed paths durable arena ids while leaving unkeyed frames positional."""

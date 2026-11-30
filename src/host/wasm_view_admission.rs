@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{UiNodeData, UiTree, children, types};
 
-pub(crate) const MAX_NODES: usize = 4096;
-pub(crate) const MAX_ITEMS: usize = 4096;
+// A 10,000-item Todo measured 50,010 nodes, 10,000 list entries and 5,521,328 JSON bytes.
+// These limits leave room for longer labels and JSON escaping.
+pub(crate) const MAX_NODES: usize = 65_536;
+pub(crate) const MAX_ITEMS: usize = 16_384;
 pub(crate) const MAX_UPDATE_ENTRIES: usize = MAX_NODES * 3;
-// The JSON transport also carries field names, escaping, and envelope metadata.
-pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TREE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
+// A single text, canvas, or other node still has the previous byte ceiling.
+const MAX_NODE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const MAX_ACTIONS: usize = 32;
 
@@ -64,7 +67,7 @@ fn validate(tree: &UiTree) -> Result<(), String> {
         if edges.len().max(items) > MAX_ITEMS {
             return Err("ui node exceeds its item limit".into());
         }
-        if bytes > MAX_TREE_BYTES {
+        if payload_bytes > MAX_NODE_PAYLOAD_BYTES || bytes > MAX_TREE_BYTES {
             return Err("ui tree exceeds its byte limit".into());
         }
         if edges.iter().any(|id| !nodes.contains_key(id)) {
@@ -203,15 +206,17 @@ fn payload(data: &UiNodeData) -> Result<(usize, usize), String> {
         UiNodeData::Badge(node) => (0, node.text.len()),
         UiNodeData::Spinner(node) => (0, node.label.len()),
         UiNodeData::SurfaceHeader(node) => (0, node.title.len() + node.subtitle.len()),
-        UiNodeData::FooterKeys(node) => (
-            node.entries.len(),
-            node.entries
-                .iter()
-                .map(|entry| {
-                    entry.description.len() + entry.keys.iter().map(String::len).sum::<usize>()
-                })
-                .sum(),
-        ),
+        UiNodeData::FooterKeys(node) => {
+            let mut items = node.entries.len();
+            let mut bytes = std::mem::size_of_val(node.entries.as_slice());
+            for entry in &node.entries {
+                items = items.max(entry.keys.len());
+                bytes += entry.description.len()
+                    + std::mem::size_of_val(entry.keys.as_slice())
+                    + entry.keys.iter().map(String::len).sum::<usize>();
+            }
+            (items, bytes)
+        }
         UiNodeData::ListItem(node) => (0, optional(&node.on_select)),
         UiNodeData::Table(node) => (
             node.columns.len(),

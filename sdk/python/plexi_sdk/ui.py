@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Any, Literal, TypeAlias
 
 from ._keys import normalize_key
+from ._v3_errors import NonFiniteNumberError as _NonFiniteNumberError
 
 # ── Design Tokens ─────────────────────────────────────────────────────────────
 
@@ -199,6 +200,8 @@ class ViewRoot(Component):
 
     Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
     keyword. The host preserves the action names as available space changes.
+
+    Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
     """
 
     def __init__(
@@ -607,6 +610,8 @@ class Text(Component):
     tone: str = ""
 
     def __post_init__(self) -> None:
+        if isinstance(self.size, float) and not math.isfinite(self.size):
+            raise _NonFiniteNumberError("Text.size must be finite")
         self.color = _validate_text_color(self.color, widget="Text")
         if not self.color and self.tone == "hint":
             self.color = "muted"

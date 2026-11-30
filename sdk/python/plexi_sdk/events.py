@@ -46,11 +46,12 @@ class UiAction:
     args: dict[str, Any] = field(default_factory=dict, kw_only=True)
 
 
-@dataclass(init=False)
+@dataclass(init=False, match_args=False)
 class CommandInvoked(UiAction):
     """A palette command delivered to the handler declared in the plugin manifest."""
 
     command_id: str
+    __match_args__ = ("handler_id", "command_id", "args")
 
     def __init__(self, handler_id: str, command_id: str, args: dict[str, Any]) -> None:
         super().__init__(handler_id, args=args)

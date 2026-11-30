@@ -134,6 +134,22 @@ fn screenshot_view_root_actions_and_below_minimum() {
     }
 }
 
+#[test]
+fn view_root_cold_open_names_the_admission_limit() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/dev/node-click-probe");
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    h.open_view_at(&plugin, &["view-root".into(), "oversized".into()])
+        .expect("launch recovery fixture");
+    let label = "UI view refused: ui tree exceeds its byte limit";
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+    while h.harness().query_by_label(label).is_none() {
+        assert!(Instant::now() < deadline, "missing host refusal: {label}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.harness().query_by_label("Restore").is_none());
+}
+
 /// A plugin view of rows that hand out their width (stints 1358, 1363),
 /// decoded from the wire as a Python plugin's view arrives.
 struct RowLayoutFixture;
