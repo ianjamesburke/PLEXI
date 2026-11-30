@@ -1908,12 +1908,9 @@ impl PlexiApp {
             .err()
             .filter(|error| error.save_block().is_some())
             .cloned();
-        // Before any pane is restored, so a terminal open today keeps its names.
-        if workspace_load_failure.is_none() {
-            seed_secret_folders(
-                &profile_dir,
-                loaded.as_ref().map_or(&[], |ws| ws.contexts.as_slice()),
-            );
+        // With no layout there is nothing to keep, and the seed is spent.
+        if loaded.is_err() && workspace_load_failure.is_none() {
+            seed_secret_folders(&profile_dir, &[]);
         }
         if let Ok(ws) = loaded {
             if let Some(restored) = restore_workspace(
@@ -6030,6 +6027,8 @@ pub(crate) fn restore_workspace(
     config: &config::PlexiConfig,
     collaborators: WorkspaceRestoreCollaborators<'_>,
 ) -> Option<RestoredWorkspace> {
+    // Before any pane is built, so a terminal open today keeps its names.
+    seed_secret_folders(collaborators.profile_dir, &ws.contexts);
     if ws.contexts.is_empty() {
         return None;
     }

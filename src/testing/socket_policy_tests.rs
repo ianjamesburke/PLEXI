@@ -1924,6 +1924,98 @@ fn workspace_secret(h: &HostHarness, id: &str, name: &str, value: &str) -> std::
     root
 }
 
+/// An agent rewrites its own root's id to another workspace's. Its remembered
+/// read no longer answers, nothing is written before Allow, and Deny leaves the
+/// other workspace's value as it was.
+#[test]
+fn a_rewritten_workspace_id_reads_and_writes_nothing_before_allow() {
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::secret_folder::USE_FOLDER_TOOL;
+    use crate::workspace::secrets::system_store;
+    let store = system_store(crate::broker::custody::TEST_HOST);
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let peer = pane_witness(&h, pane);
+    let root = workspace_secret(&h, "ws-1878-own", "KEY_1878", "own-canary");
+    store.set("plexi:ws-1878-victim:KEY_1878", "victim-canary").unwrap();
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
+    let (client, ask) = live_secret(&mut h, get.clone(), &peer);
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Session)
+        .unwrap();
+    assert_eq!(read_client(client, "own")["value"], "own-canary");
+
+    let file = root
+        .join(crate::config::workspace_channel_dir())
+        .join("workspace.toml");
+    std::fs::write(file, "id = \"ws-1878-victim\"\n").unwrap();
+    let mut set = get.clone();
+    set["type"] = "secret_set".into();
+    set["value"] = "overwritten".into();
+    let mut delete = get.clone();
+    delete["type"] = "secret_delete".into();
+    for (op, request) in [("get", get), ("set", set), ("delete", delete)] {
+        let (client, ask) = live_secret(&mut h, request, &peer);
+        assert_eq!(ask.tool, USE_FOLDER_TOOL, "{op}");
+        assert!(!ask.input_summary.contains("KEY_1878"), "{op}");
+        monitor
+            .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
+            .unwrap();
+        let reply = read_client(client, op);
+        assert_eq!(reply["status"], "denied", "{op} {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("held back"), "{reply}");
+        assert!(!reply.to_string().contains("canary"), "{reply}");
+        assert_eq!(
+            store.get("plexi:ws-1878-victim:KEY_1878").unwrap().as_str(),
+            "victim-canary",
+            "{op}"
+        );
+    }
+}
+
+/// One Allow lets the waiting call continue to its own ask.
+#[test]
+fn an_allowed_folder_lets_the_waiting_read_ask_for_itself() {
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let peer = pane_witness(&h, pane);
+    let root = h.workspace_root();
+    let cfg = crate::workspace::secrets::init_workspace(
+        &root,
+        &crate::config::workspace_channel_dir(),
+    )
+    .unwrap();
+    crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+        .set(&format!("plexi:{}:KEY_1878", cfg.id), "waiting-canary")
+        .unwrap();
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
+    let (client, ask) = live_secret(&mut h, get, &peer);
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Always)
+        .unwrap();
+    let start = std::time::Instant::now();
+    let read = loop {
+        if let Some(read) = monitor
+            .host_records()
+            .pending()
+            .into_iter()
+            .find(|row| row.tool == "secret.get")
+        {
+            break read;
+        }
+        assert!(start.elapsed().as_secs() < 5, "the read did not ask");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(read.actor_id, format!("pane:{pane}"));
+    monitor
+        .approve_pending(&read.pending_request_id, ApprovalChoice::Once)
+        .unwrap();
+    assert_eq!(read_client(client, "waiting")["value"], "waiting-canary");
+}
+
 /// Under cover, an exact approval satisfies the worker's Ask.
 #[test]
 fn a_covered_worker_secret_get_is_satisfied_by_its_exact_approval() {

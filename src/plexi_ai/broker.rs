@@ -1411,6 +1411,33 @@ mod tests {
         assert_eq!(b, "sk-workspace-b");
     }
 
+    /// Stint 1878: an unapproved folder's policy and values are not used.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn openrouter_key_is_not_read_from_an_unapproved_folder() {
+        use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+        let ws = tempfile::tempdir().unwrap();
+        write_secret_workspace(ws.path(), "ws-unapproved");
+        let backing = InMemoryKeychain::new();
+        backing
+            .set("plexi:ws-unapproved:OPENROUTER_API_KEY", "sk-workspace")
+            .unwrap();
+        backing.set("plexi:user:OPENROUTER_API_KEY", "sk-global").unwrap();
+        let store = CountingStore::new(&backing);
+        let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+        let error = super::resolve_openrouter_api_key_from_store(
+            &monitor,
+            "OPENROUTER_API_KEY",
+            Some(ws.path()),
+            None,
+            &store,
+        )
+        .expect_err("held");
+        assert!(error.contains("held back"), "{error}");
+        assert!(store.calls.lock().unwrap().is_empty(), "no value was read");
+        assert_eq!(monitor.host_records().pending().len(), 1);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn openrouter_key_prefers_process_env_over_keychain() {

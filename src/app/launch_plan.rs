@@ -3173,6 +3173,105 @@ mod tests {
         }
     }
 
+    /// A repository with its own fresh id, `fallback = true` and a list of the
+    /// person's global names gets none of them.
+    #[test]
+    fn launch_plan_terminal_secrets_give_an_unapproved_folder_no_global_values() {
+        use crate::workspace::secrets::{keychain_user_name, system_store};
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let repo = tempfile::tempdir().unwrap();
+        let secret = "PLEXI_TEST_GLOBAL_SECRET_1878";
+        system_store(crate::broker::custody::TEST_HOST)
+            .set(&keychain_user_name(secret), TERMINAL_SECRET_FIXTURE_VALUE)
+            .unwrap();
+        let channel = repo.path().join(crate::config::workspace_channel_dir());
+        std::fs::create_dir_all(&channel).unwrap();
+        std::fs::write(
+            channel.join("workspace.toml"),
+            format!("id = \"{}\"\n", uuid::Uuid::new_v4()),
+        )
+        .unwrap();
+        std::fs::write(
+            channel.join("secrets.toml"),
+            format!("fallback = true\n[terminal.env]\ninject = [\"{secret}\"]\n"),
+        )
+        .unwrap();
+        h.app.set_context_root(repo.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let logs = crate::testing::test_log::capture();
+        let opened = launch_observed(&mut h, &launch);
+        assert!(opened
+            .env
+            .values()
+            .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+        assert!(!opened.env.contains_key("PLEXI_TERMINAL_ENV_NAMES"));
+        let context = h.app.windows[0].context_id;
+        assert!(logs.records().contains(&(
+            log::Level::Info,
+            format!("shell::build_env: terminal secrets context_id={context} count=0 status=withheld_unapproved_root"),
+        )));
+        assert!(logs.lines().iter().all(|line| !line.contains(secret)
+            && !line.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1);
+        assert!(!asks[0].input_summary.contains(secret), "counts, not names");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Deny,
+            )
+            .unwrap();
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert!(folder_asks(&h).is_empty(), "a denied folder is not asked again");
+    }
+
+    /// A workspace with saved secrets, open when this host first starts, keeps
+    /// resolving them: restored and new terminals alike, with no click.
+    #[test]
+    fn launch_plan_terminal_secrets_survive_the_upgrade_for_open_folders() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let open = parent.path().join(format!("open-{}", uuid::Uuid::new_v4()));
+        let closed = parent.path().join(format!("closed-{}", uuid::Uuid::new_v4()));
+        let (secret, other) = ("PLEXI_TEST_UPGRADE_SECRET_1878", "PLEXI_TEST_CLOSED_SECRET_1878");
+        let pane = crate::broker::seal::as_older_host(|| {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(&open, secret);
+            terminal_secret_workspace(&closed, other);
+            let pane = h.add_focused_terminal();
+            h.app.set_context_root(open.clone(), None);
+            assert!(h.app.save_workspace_now());
+            pane
+        });
+        // An older host kept no list.
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(profile.path()).unwrap();
+        let rows: Vec<_> = monitor
+            .grant_store()
+            .records()
+            .iter()
+            .map(|row| row.grant_id.clone())
+            .collect();
+        crate::broker::seal::as_older_host(|| {
+            for row in rows {
+                monitor.revoke_grant_id(&row).unwrap();
+            }
+        });
+        crate::broker::integrity::mark_clean_shutdown(profile.path());
+        crate::broker::gate::PermissionMonitor::reload_for_test(profile.path());
+
+        let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
+        assert_eq!(seen.get(&pane), Some(&(true, false)));
+        let launch = spec(&restored, "split_h", None, None);
+        assert!(launch_observed(&mut restored, &launch).env.contains_key(secret));
+        assert!(folder_asks(&restored).is_empty(), "no click for an open folder");
+
+        restored.app.set_context_root(closed, None);
+        let launch = spec(&restored, "split_h", None, None);
+        assert!(!launch_observed(&mut restored, &launch).env.contains_key(other));
+        assert_eq!(folder_asks(&restored).len(), 1, "a closed folder is one click");
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(

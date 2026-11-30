@@ -756,6 +756,91 @@ mod tests {
         );
     }
 
+    /// A brand-new workspace needs no click: its first save approves it. Once
+    /// something is saved under an id, another folder must ask.
+    #[test]
+    fn the_first_save_approves_a_new_workspace_and_no_other() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let store = InMemoryKeychain::new();
+        let set = |target: &SecretTarget, name: &str| {
+            mutate_secret(&store, &monitor, target, name, Mutation::Set("canary"))
+        };
+        let channel = crate::config::workspace_channel_dir();
+        let new = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(new.path(), &channel).unwrap();
+        let target = workspace_target(new.path()).unwrap().unwrap();
+        set(&target, "FIRST").unwrap();
+        set(&target, "SECOND").unwrap();
+        assert!(monitor.host_records().pending().is_empty(), "no ask");
+        let account = |name: &str| {
+            crate::workspace::secrets::workspace_account_for_test(&cfg.id, name)
+        };
+        assert!(store.get(&account("SECOND")).is_some());
+
+        // Saved values and no approved folder: an upgrade, or a lost list.
+        let known = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(known.path(), &channel).unwrap();
+        let saved = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "SAVED");
+        store.set(&saved, "saved-canary").unwrap();
+        let target = workspace_target(known.path()).unwrap().unwrap();
+        let error = set(&target, "SAVED").unwrap_err();
+        assert!(error.contains("held back"), "{error}");
+        assert!(mutate_secret(&store, &monitor, &target, "SAVED", Mutation::Delete).is_err());
+        assert_eq!(store.get(&saved).unwrap().as_str(), "saved-canary");
+
+        // A list of wanted names is something to use, so it asks too.
+        let wants = tempfile::tempdir().unwrap();
+        crate::workspace::secrets::init_workspace(wants.path(), &channel).unwrap();
+        crate::workspace::secrets::write_terminal_env_inject(wants.path(), "GLOBAL", true).unwrap();
+        let target = workspace_target(wants.path()).unwrap().unwrap();
+        assert!(set(&target, "FIRST").unwrap_err().contains("held back"));
+
+        // A store that cannot say what is saved holds the folder.
+        let unsure = tempfile::tempdir().unwrap();
+        crate::workspace::secrets::init_workspace(unsure.path(), &channel).unwrap();
+        let target = workspace_target(unsure.path()).unwrap().unwrap();
+        let _listing = crate::workspace::secrets::set_test_listing(
+            crate::workspace::secrets::TestListing::ScanFails,
+        );
+        assert!(set(&target, "FIRST").unwrap_err().contains("held back"));
+    }
+
+    /// A held folder's names are not listed; the listing says why.
+    #[test]
+    fn a_held_folder_lists_no_workspace_names() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "HELD_1878");
+        super::super::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "held-canary")
+            .unwrap();
+        let list = || {
+            let scope = InventoryScope::resolve(root.path(), false, None, Vec::new()).unwrap();
+            inventory_for_scope(scope, None).unwrap()
+        };
+        let held = list();
+        assert!(held.entries.iter().all(|entry| entry.name != "HELD_1878"));
+        assert!(held.skipped.iter().any(|skipped| matches!(
+            skipped,
+            SkippedSecrets::FolderNotApproved { count: Some(1), message, .. }
+                if message.contains("held back") && !message.contains("HELD_1878")
+        )));
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        assert_eq!(monitor.host_records().pending().len(), 1, "one ask");
+        crate::workspace::secrets::approve_workspace_for_test(root.path());
+        let listed = list();
+        assert!(listed.entries.iter().any(|entry| entry.name == "HELD_1878"));
+        assert!(listed.skipped.is_empty());
+    }
+
     /// Stint 1635: deletion is one store call whose outcome decides the
     /// audit. The store panics on any read or list, so the old inventory
     /// pre-check fails here; intent and completion are both audited.

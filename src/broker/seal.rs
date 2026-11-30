@@ -375,7 +375,11 @@ pub fn append_audit(
     let (seq, prev) = next_link(path).map_err(SealError::Io)?;
     let mut fact =
         serde_json::to_value(fact).map_err(|error| SealError::Io(error.to_string()))?;
-    if let Some(fields) = fact.as_object_mut() {
+    #[cfg(test)]
+    let older_host = OLDER_HOST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let older_host = false;
+    if let Some(fields) = fact.as_object_mut().filter(|_| !older_host) {
         fields.insert(KEEPS_SECRET_FOLDERS.into(), true.into());
     }
     let fact_json =
@@ -406,6 +410,20 @@ pub fn append_audit(
         .map_err(|error| SealError::Io(error.to_string()))?;
     let tip = format!("{seq}:{}", sha256_hex(line.as_bytes()));
     store_tip(host, path, &tip).map_err(SealError::Io)
+}
+
+#[cfg(test)]
+thread_local! {
+    static OLDER_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` as a host from before the approved-folder list.
+#[cfg(test)]
+pub(crate) fn as_older_host<T>(body: impl FnOnce() -> T) -> T {
+    OLDER_HOST.with(|older| older.set(true));
+    let out = body();
+    OLDER_HOST.with(|older| older.set(false));
+    out
 }
 
 /// Whether a verified audit has rows and none was written by a host that keeps

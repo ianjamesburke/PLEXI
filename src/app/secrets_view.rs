@@ -742,6 +742,73 @@ impl View for SecretsView {
 mod tests {
     use super::*;
 
+    /// Stint 1878: a held folder shows one notice, offers no workspace edit,
+    /// and recovers when the ask is allowed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn screenshot_held_folder_notice_disables_workspace_edits() {
+        use egui_kittest::kittest::Queryable;
+
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let mut h = crate::ui_tests::PlexiUiHarness::new_sized(1000.0, 700.0);
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        let account =
+            crate::workspace::secrets::workspace_account_for_test(&cfg.id, "HELD_VIEW_1878");
+        crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "held-view-canary")
+            .unwrap();
+        let mut view = SecretsView::new(root.path().into());
+        assert_eq!(view.target, SecretTarget::Global);
+        assert!(view.held.is_some());
+        assert!(view.entries.iter().all(|entry| entry.name != "HELD_VIEW_1878"));
+        view.begin_add();
+        view.target = manager::workspace_target(root.path()).unwrap().unwrap();
+        view.new_key = "NEW_1878".into();
+        *view.new_value = "x".into();
+        view.commit_add();
+        assert!(view.status_msg.contains("held back"), "{}", view.status_msg);
+        view.close_form();
+        view.toggle_terminal_env("HELD_VIEW_1878", root.path());
+        assert!(view.terminal_inject.is_empty());
+        view.status_msg.clear();
+        // Other tests share the process-wide store.
+        view.entries.clear();
+        h.with_app_mut(|app| {
+            app.sidebar_visible = false;
+            app.open_builtin_view_pane(
+                Box::new(view),
+                crate::app::permissions::PluginPermissions::builtin(),
+                root.path().into(),
+                None,
+                None,
+                None,
+            );
+        });
+        h.run_steps(4);
+        assert!(h
+            .harness()
+            .query_by_label_contains("Secrets are held back from")
+            .is_some());
+        h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
+        h.harness()
+            .get_by_role(egui::accesskit::Role::ComboBox)
+            .click();
+        h.run_steps(3);
+        assert!(h.harness().query_by_label("Workspace").is_none());
+        crate::workspace::secrets::approve_workspace_for_test(root.path());
+        h.run_steps(4);
+        assert!(h
+            .harness()
+            .query_by_label_contains("Secrets are held back from")
+            .is_none());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn screenshot_scope_popup_rows_stay_fixed_on_hover() {
