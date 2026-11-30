@@ -613,7 +613,11 @@ atomically replacing a state file. Older Plexi builds and ordinary editors
 can write without taking that lock, including between the revision check
 and rename.
 
-Each `PersistState` receives a terminal `events.StateChanged` result. Use
+The SDK sends each `PersistState` immediately. The host orders dependent saves
+against the revision committed by their predecessor and delivers one terminal
+`events.StateChanged` per save in submission order across scopes. Effects
+listed before a persist are sent before that save. To publish an event after
+the file is durable, emit it from the matching `StateChanged` handler. Use
 `source="saved"` to clear the matching draft after the temporary file sync
 and rename. On `conflict` or `write_error`, keep the draft, show
 `event.error`, and recompute a retry from `event.values`. The event also

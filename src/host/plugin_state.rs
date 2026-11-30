@@ -187,48 +187,135 @@ fn lock_directory(parent: &Path) -> Result<File, CommitError> {
 }
 
 /// A single worker drains each active directory, retiring when its FIFO is
-/// empty. Registry locking covers queue operations only.
-type SaveJob = Box<dyn FnOnce() + Send>;
-static SAVE_QUEUES: LazyLock<Mutex<HashMap<PathBuf, VecDeque<SaveJob>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// empty. Registry locking covers queue bookkeeping only.
+enum SaveDisposition<'a> {
+    Run { retire_worker: &'a mut dyn FnMut() },
+    Refuse(&'static str),
+}
+
+type RunSave = Box<dyn FnOnce(SaveDisposition<'_>) + Send>;
+
+pub(super) struct SaveJob {
+    plugin: String,
+    scope: String,
+    run: RunSave,
+}
+
+impl SaveJob {
+    pub(super) fn new<T>(
+        plugin: String,
+        scope: String,
+        write: impl FnOnce() -> T + Send + 'static,
+        complete: impl FnOnce(Result<T, &'static str>) + Send + 'static,
+    ) -> Self {
+        Self {
+            plugin,
+            scope,
+            run: Box::new(move |disposition| {
+                let result = match disposition {
+                    SaveDisposition::Refuse(reason) => Err(reason),
+                    SaveDisposition::Run { retire_worker } => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)) {
+                            Ok(result) => Ok(result),
+                            Err(_) => {
+                                retire_worker();
+                                Err("The state save worker panicked; write could not be confirmed.")
+                            }
+                        }
+                    }
+                };
+                complete(result);
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SaveRegistry {
+    directories: HashMap<PathBuf, VecDeque<QueuedSave>>,
+    pending: HashMap<u64, (String, String)>,
+    next_id: u64,
+}
+
+struct QueuedSave {
+    id: u64,
+    run: RunSave,
+}
+
+static SAVES: LazyLock<Mutex<SaveRegistry>> = LazyLock::new(|| Mutex::new(SaveRegistry::default()));
 const MAX_QUEUED_SAVES: usize = 64;
 
+fn saves() -> std::sync::MutexGuard<'static, SaveRegistry> {
+    SAVES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 pub(super) fn enqueue_save(directory: PathBuf, job: SaveJob) -> Result<(), String> {
-    use std::collections::hash_map::Entry;
-    let mut queues = SAVE_QUEUES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    match queues.entry(directory.clone()) {
-        Entry::Occupied(mut active) if active.get().len() < MAX_QUEUED_SAVES => {
-            active.get_mut().push_back(job);
+    let mut saves = saves();
+    let id = saves.next_id;
+    let queued = QueuedSave { id, run: job.run };
+    match saves.directories.entry(directory.clone()) {
+        std::collections::hash_map::Entry::Occupied(mut active) => {
+            if active.get().len() >= MAX_QUEUED_SAVES {
+                return Err("The state save queue is full. Retry the save.".into());
+            }
+            active.get_mut().push_back(queued);
         }
-        Entry::Occupied(_) => return Err("The state save queue is full. Retry the save.".into()),
-        Entry::Vacant(idle) => {
+        std::collections::hash_map::Entry::Vacant(idle) => {
             std::thread::Builder::new()
                 .name("plugin-state-save".into())
                 .spawn(move || drain_saves(directory))
                 .map_err(|error| format!("Start state save worker: {error}"))?;
-            idle.insert(VecDeque::from([job]));
+            idle.insert(VecDeque::from([queued]));
         }
     }
+    saves.next_id += 1;
+    saves.pending.insert(id, (job.plugin, job.scope));
     Ok(())
 }
 
 fn drain_saves(directory: PathBuf) {
     loop {
         let job = {
-            let mut queues = SAVE_QUEUES
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            match queues.get_mut(&directory).and_then(VecDeque::pop_front) {
+            let mut saves = saves();
+            match saves
+                .directories
+                .get_mut(&directory)
+                .and_then(VecDeque::pop_front)
+            {
                 Some(job) => job,
                 None => {
-                    queues.remove(&directory);
+                    saves.directories.remove(&directory);
                     return;
                 }
             }
         };
-        job();
+        let mut stranded = None;
+        (job.run)(SaveDisposition::Run {
+            retire_worker: &mut || {
+                stranded = saves().directories.remove(&directory);
+            },
+        });
+        saves().pending.remove(&job.id);
+        if let Some(stranded) = stranded {
+            for job in stranded {
+                (job.run)(SaveDisposition::Refuse(
+                    "An earlier job panicked in the state save worker. Retry the save.",
+                ));
+                saves().pending.remove(&job.id);
+            }
+            return;
+        }
+    }
+}
+
+pub(crate) fn saves_pending() -> bool {
+    !saves().pending.is_empty()
+}
+
+pub(crate) fn warn_unsettled_saves() {
+    let pending: Vec<_> = saves().pending.values().cloned().collect();
+    for (plugin, scope) in pending {
+        log::warn!("plugin::{plugin}: unsettled state save scope={scope}: quit wait expired");
     }
 }
 
@@ -426,6 +513,84 @@ pub(crate) mod tests {
             assert!(rx.recv().unwrap().is_ok());
         });
         assert_eq!(fs::read(&resource.path).unwrap(), b"{}");
+    }
+
+    pub(crate) fn queue_test_commit(resource: PluginState) {
+        enqueue_save(
+            resource.directory().to_path_buf(),
+            SaveJob::new(
+                "test.quit-save".into(),
+                "context".into(),
+                move || resource.commit(Revision::Missing, b"{}"),
+                |result| {
+                    result.unwrap().unwrap();
+                },
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn state_save_worker_panic_fails_the_queue_and_allows_a_new_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().to_path_buf();
+        let (release, blocked) = mpsc::channel();
+        let (first, panic_result) = mpsc::channel();
+        enqueue_save(
+            directory.clone(),
+            SaveJob::new(
+                "first".into(),
+                "context".into(),
+                move || {
+                    blocked.recv().unwrap();
+                    panic!("injected save panic");
+                },
+                move |outcome: Result<(), _>| first.send(outcome).unwrap(),
+            ),
+        )
+        .unwrap();
+        let (queued, queued_result) = mpsc::channel();
+        enqueue_save(
+            directory.clone(),
+            SaveJob::new(
+                "queued".into(),
+                "context".into(),
+                || (),
+                move |outcome| queued.send(outcome).unwrap(),
+            ),
+        )
+        .unwrap();
+        release.send(()).unwrap();
+        for outcome in [panic_result, queued_result] {
+            assert!(outcome
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err()
+                .contains("panicked"));
+        }
+
+        let file = directory.join("fresh");
+        let replacement = file.clone();
+        let (next, completed) = mpsc::channel();
+        enqueue_save(
+            directory,
+            SaveJob::new(
+                "fresh".into(),
+                "context".into(),
+                move || fs::write(replacement, b"new worker"),
+                move |outcome| next.send(outcome).unwrap(),
+            ),
+        )
+        .unwrap();
+        completed
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"new worker");
     }
 
     #[test]

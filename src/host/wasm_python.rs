@@ -1493,9 +1493,10 @@ pub struct LivePythonPane {
     perf_canvas_render: std::time::Duration,
     /// Per-scope in-memory copy of persisted state, keyed by declared scope.
     persisted_states: HashMap<StateScope, ScopeState>,
-    state_save_tx: crate::app::ui_mailbox::UiMailbox<(u64, StateSaveOutcome)>,
-    state_save_rx: crate::app::ui_mailbox::MailboxReceiver<(u64, StateSaveOutcome)>,
+    state_save_tx: crate::app::ui_mailbox::UiMailbox<StateSaveCompletion>,
+    state_save_rx: crate::app::ui_mailbox::MailboxReceiver<StateSaveCompletion>,
     state_saves: VecDeque<PendingStateSave>,
+    state_save_history: HashMap<u64, StateSaveReceipt>,
     next_state_save: u64,
     deferred_state_notices: HashSet<StateScope>,
     /// The root of this pane's context, refreshed by the host on every `ui`
@@ -2249,6 +2250,20 @@ struct PendingStateSave {
     outcome: Option<StateSaveOutcome>,
 }
 
+/// Bookkeeping retained for the life of the guest, including after delivery.
+struct StateSaveReceipt {
+    scope: String,
+    binding: String,
+    observed: Option<Revision>,
+    committed: Arc<OnceLock<Option<Revision>>>,
+}
+
+struct StateSaveCompletion {
+    epoch: u128,
+    sequence: u64,
+    outcome: StateSaveOutcome,
+}
+
 enum StateSaveOutcome {
     Saved(Revision, serde_json::Map<String, Value>, usize),
     Conflict(String, Option<Box<ScopeState>>),
@@ -2256,6 +2271,50 @@ enum StateSaveOutcome {
 }
 
 impl StateSaveOutcome {
+    fn saved_revision(&self) -> Option<Revision> {
+        match self {
+            Self::Saved(revision, ..) => Some(*revision),
+            _ => None,
+        }
+    }
+
+    fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Conflict(reason, _) | Self::WriteError(reason) => Some(reason),
+            Self::Saved(..) => None,
+        }
+    }
+
+    fn commit_after(
+        resource: PluginState,
+        observed: Revision,
+        predecessor: Option<Arc<OnceLock<Option<Revision>>>>,
+        payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let expected = match predecessor {
+            None => observed,
+            Some(predecessor) => match predecessor.get() {
+                Some(Some(revision)) => *revision,
+                // Matching predecessors share this directory's FIFO. A missing
+                // result can only occur while a panicked worker is retiring.
+                _ => {
+                    let confirmed = resource
+                        .read()
+                        .map(|snapshot| Box::new(decode_python_state(&resource, snapshot)))
+                        .map_err(|error| {
+                            log::error!("plugin_state: read after failed predecessor: {error}")
+                        })
+                        .ok();
+                    return Self::Conflict(
+                        "An earlier state save failed. Review and retry.".into(),
+                        confirmed,
+                    );
+                }
+            },
+        };
+        Self::commit(resource, expected, payload)
+    }
+
     fn commit(
         resource: PluginState,
         expected: Revision,
@@ -3125,6 +3184,7 @@ impl LivePythonPane {
             state_save_tx,
             state_save_rx,
             state_saves: VecDeque::new(),
+            state_save_history: HashMap::new(),
             next_state_save: 0,
             deferred_state_notices: HashSet::new(),
             context_root,
@@ -5514,21 +5574,43 @@ impl LivePythonPane {
     fn save_state(&mut self, message: &Value) {
         let scope = message.get("scope").and_then(Value::as_str).unwrap_or("");
         let save_id = message.get("save_id").and_then(Value::as_u64);
+        if let Some(id) = save_id {
+            if self.state_save_history.contains_key(&id) {
+                log::warn!(
+                    "plugin::{}: duplicate state save ID {id} ignored",
+                    self.plugin_id
+                );
+                return;
+            }
+        }
+        let binding = message.get("binding").and_then(Value::as_str).unwrap_or("");
+        let observed = message
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Revision>().ok());
+        let receipt = StateSaveReceipt {
+            scope: scope.to_owned(),
+            binding: binding.to_owned(),
+            observed,
+            committed: Arc::new(OnceLock::new()),
+        };
         let base = StateScope::parse(scope)
             .ok()
-            .and_then(|scope| self.persisted_states.get(&scope))
-            .cloned();
-
+            .and_then(|scope| self.persisted_states.get(&scope));
         let mut pending = PendingStateSave {
             sequence: self.next_state_save,
             scope: scope.to_owned(),
             save_id,
-            base: base.clone().unwrap_or_default(),
+            base: base.cloned().unwrap_or_default(),
             outcome: None,
         };
         self.next_state_save += 1;
-        if let Err(outcome) = self.queue_state_save(message, base, pending.sequence, save_id) {
+        if let Err(outcome) = self.queue_state_save(message, base, &pending, &receipt) {
+            let _ = receipt.committed.set(None);
             pending.outcome = Some(outcome);
+        }
+        if let Some(id) = save_id {
+            self.state_save_history.insert(id, receipt);
         }
         self.state_saves.push_back(pending);
         self.drain_state_save_results();
@@ -5537,30 +5619,43 @@ impl LivePythonPane {
     fn queue_state_save(
         &self,
         message: &Value,
-        base: Option<ScopeState>,
-        sequence: u64,
-        save_id: Option<u64>,
+        base: Option<&ScopeState>,
+        pending: &PendingStateSave,
+        receipt: &StateSaveReceipt,
     ) -> Result<(), StateSaveOutcome> {
         use StateSaveOutcome::{Conflict, WriteError};
-        if save_id.is_none() {
+        if pending.save_id.is_none() {
             return Err(WriteError("Missing or invalid state save ID.".into()));
         }
         let base = base.ok_or_else(|| WriteError("The state scope is not declared.".into()))?;
-        if message.get("binding").and_then(Value::as_str) != Some(&base.binding) {
+        if receipt.binding != base.binding {
             return Err(Conflict(
                 "The state binding changed. Review and retry.".into(),
                 None,
             ));
         }
-        if let Some(error) = base.error {
-            return Err(WriteError(error));
+        let observed = receipt
+            .observed
+            .ok_or_else(|| WriteError("Missing or invalid expected state revision.".into()))?;
+        let predecessor = match message.get("predecessor_save_id") {
+            None | Some(Value::Null) => None,
+            Some(id) => {
+                let previous = id.as_u64()
+                    .and_then(|id| self.state_save_history.get(&id))
+                    .filter(|previous| previous.binding == receipt.binding
+                        && previous.scope == receipt.scope && previous.observed == Some(observed))
+                    .ok_or_else(|| Conflict(
+                        "The preceding state save did not observe this binding and revision. Review and retry.".into(),
+                        None,
+                    ))?;
+                Some(Arc::clone(&previous.committed))
+            }
+        };
+        if predecessor.is_none() {
+            if let Some(error) = &base.error {
+                return Err(WriteError(error.clone()));
+            }
         }
-        let expected: Revision = message
-            .get("expected_revision")
-            .and_then(Value::as_str)
-            .ok_or_else(|| WriteError("Missing expected state revision.".into()))?
-            .parse()
-            .map_err(|error: &str| WriteError(error.into()))?;
         let payload = message
             .get("payload")
             .and_then(Value::as_object)
@@ -5568,29 +5663,54 @@ impl LivePythonPane {
             .ok_or_else(|| WriteError("State values must be a JSON object.".into()))?;
         let resource = base
             .resource
+            .clone()
             .ok_or_else(|| WriteError("The state file is unavailable.".into()))?;
         let mailbox = self.state_save_tx.clone();
+        let plugin = self.plugin_id.clone();
+        let scope = pending.scope.clone();
+        let sequence = pending.sequence;
+        let save_id = pending.save_id;
+        // This is the host's connection identity. It is never read from a
+        // guest-supplied message, and numeric IDs may restart on reload.
+        let epoch = self.epoch;
+        let committed = Arc::clone(&receipt.committed);
         plugin_state::enqueue_save(
             resource.directory().to_path_buf(),
-            Box::new(move || {
-                let outcome = StateSaveOutcome::commit(resource, expected, payload);
-                if mailbox.send((sequence, outcome)).is_err() {
-                    log::info!("plugin_state: pane closed before save result could be delivered");
-                }
-            }),
+            plugin_state::SaveJob::new(
+                plugin.clone(),
+                scope.clone(),
+                move || StateSaveOutcome::commit_after(resource, observed, predecessor, payload),
+                move |result| {
+                    let outcome = result.unwrap_or_else(|reason| WriteError(reason.into()));
+                    let _ = committed.set(outcome.saved_revision());
+                    let completion = StateSaveCompletion { epoch, sequence, outcome };
+                    if let Err(error) = mailbox.send(completion) {
+                        if let Some(reason) = error.0.outcome.failure_reason() {
+                            log::warn!("plugin::{plugin}: detached state save scope={scope} id={save_id:?}: {reason}");
+                        }
+                    }
+                },
+            ),
         )
         .map_err(WriteError)
     }
 
+    fn record_state_save_completion(&mut self, completion: StateSaveCompletion) {
+        if completion.epoch != self.epoch {
+            return;
+        }
+        if let Some(save) = self
+            .state_saves
+            .iter_mut()
+            .find(|save| save.sequence == completion.sequence)
+        {
+            save.outcome = Some(completion.outcome);
+        }
+    }
+
     fn drain_state_save_results(&mut self) {
-        while let Ok((sequence, outcome)) = self.state_save_rx.try_recv() {
-            if let Some(save) = self
-                .state_saves
-                .iter_mut()
-                .find(|save| save.sequence == sequence)
-            {
-                save.outcome = Some(outcome);
-            }
+        while let Ok(completion) = self.state_save_rx.try_recv() {
+            self.record_state_save_completion(completion);
         }
         let mut delivered = false;
         while self
@@ -5708,14 +5828,8 @@ impl LivePythonPane {
             "save_id": self.next_state_save, "payload": payload,
         }));
         while !self.state_saves.is_empty() {
-            let (sequence, outcome) = self.state_save_rx.recv().unwrap();
-            if let Some(save) = self
-                .state_saves
-                .iter_mut()
-                .find(|save| save.sequence == sequence)
-            {
-                save.outcome = Some(outcome);
-            }
+            let completion = self.state_save_rx.recv().unwrap();
+            self.record_state_save_completion(completion);
             self.drain_state_save_results();
         }
     }
@@ -6225,6 +6339,11 @@ impl LivePythonPane {
         self.last_unexpected_tree_at = None;
         self.initialized = false;
         self.state_saves.clear();
+        self.state_save_history.clear();
+        (self.state_save_tx, self.state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&self.repaint))),
+            "plugin_state_save",
+        );
         self.deferred_state_notices.clear();
         self.presence = PanePresence::default();
         self.ready = false;
@@ -12659,6 +12778,157 @@ def view():
                 .contains("Recovered view")
         });
         assert!(pane.view_refusal.is_none());
+    }
+
+    #[test]
+    fn plugin_state_dependency_failure_keeps_independent_save_and_result_order() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
+        let mut config = file_state_config(
+            app.path(),
+            "test.ordered-saves",
+            root.path(),
+            StateFormat::Json,
+        );
+        config.state_scopes.push(StateScope::Global);
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+results = []
+
+def init(size, args):
+    return [
+        PersistState({"item": "A"}, scope="context"),
+        PersistState({"item": "B"}, scope="context"),
+        PersistState({"item": "C"}, scope="global"),
+    ]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        results.append(f'{event.source}:{event.attempted["item"]}:{event.values["item"]}')
+        return [SetTitle(",".join(results))]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let context_file = context_state_file(root.path(), &config.plugin_id, "json");
+        let global_resource = PluginState::resolve(
+            StateScope::Global,
+            &config.plugin_id,
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(context_file.parent().unwrap()).unwrap();
+        std::fs::write(&context_file, br#"{"item":"initial"}"#).unwrap();
+        let held = hold_directory_lock(context_file.parent().unwrap());
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        for item in ["A", "B", "C"] {
+            let save = pane.take_state_save_for_test();
+            assert_eq!(save["payload"]["item"], item);
+            pane.submit_state_save_for_test(save);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !global_resource.path.exists() {
+            pane.background_tick();
+            assert!(Instant::now() < deadline, "independent C did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.title.is_none(), "C's callback passed earlier saves");
+        std::fs::write(&context_file, br#"{"item":"winner"}"#).unwrap();
+        held.release();
+        let expected = "conflict:A:winner,conflict:B:winner,saved:C:C";
+        while pane.title.as_deref() != Some(expected) {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "unexpected callbacks: {:?}",
+                pane.title
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read(&context_file).unwrap(),
+            br#"{"item":"winner"}"#
+        );
+    }
+
+    #[test]
+    fn plugin_state_reload_does_not_deliver_old_result_for_reused_save_id() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.reload-save",
+            root.path(),
+            StateFormat::Json,
+        );
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+def init(size, args):
+    return [PersistState({"value": "attempt"})]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        return [SetTitle(event.source)]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let held = hold_directory_lock(directory);
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        let old = pane.take_state_save_for_test();
+        let old_id = old["save_id"].clone();
+        pane.submit_state_save_for_test(old);
+        pane.relaunch_for_test().unwrap();
+        pane.background_tick();
+        let mut new = pane.take_state_save_for_test();
+        assert_eq!(new["save_id"], old_id);
+        // The old job will commit. The new request names the pre-reload
+        // revision, so only the new guest's own conflict should reach it.
+        new["payload"]["value"] = json!("new");
+        pane.submit_state_save_for_test(new);
+        held.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.title.is_none() {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "the new guest did not receive its result"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": "attempt"}),
+        );
     }
 
     /// The seam the other state tests skip: they call `save_state` directly,

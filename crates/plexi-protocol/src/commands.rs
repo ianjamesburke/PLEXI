@@ -405,6 +405,10 @@ pub enum HostRequest {
         save_id: u64,
         /// Revision against which the plugin prepared the replacement.
         expected_revision: Option<String>,
+        /// Earlier save in this guest for the same scope, binding, and observed revision.
+        /// The host checks that save's committed revision before writing this snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        predecessor_save_id: Option<u64>,
     },
     /// Request to start a run. Host surfaces in Run palette (Cmd+R).
     RunGet {

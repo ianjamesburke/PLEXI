@@ -241,6 +241,7 @@ Save the plugin's durable snapshot in its declared format.
 | `binding` | `string` | yes |
 | `expected_revision` | `string?` | no |
 | `payload` | `any` | yes |
+| `predecessor_save_id` | `integer?` | no |
 | `save_id` | `integer` | yes |
 | `scope` | `string` | yes |
 

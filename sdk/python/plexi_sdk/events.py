@@ -407,7 +407,8 @@ class StateChanged:
     """A confirmed state snapshot or the outcome of a persist.
 
     ``values`` contains the latest confirmed values for the scope. Pane-only
-    values and pending edits are available through ``state.get``. A
+    values and pending edits are available through ``state.get``. Each
+    persist receives one result in submission order across scopes. A
     ``saved`` result means the temporary file synced and the rename succeeded.
     ``conflict`` and ``write_error`` include a reason and the attempted edit
     so the plugin can review it and retry. ``external`` and ``retarget``

@@ -847,6 +847,152 @@ mod tests {
         todo_add_with_locked_state("write_error", Some(&evidence_png!()));
     }
 
+    #[track_caller]
+    fn wait_for_todo_label(h: &mut PlexiUiHarness, label: &str) {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(6));
+        loop {
+            h.step();
+            if h.host_has_label(label) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Todo UI did not show {label:?}. Painted: {:?}",
+                painted_texts(h)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open_seeded_todo(initial: &str) -> (PlexiUiHarness, PaneId, std::path::PathBuf) {
+        use crate::host::state_scope::{state_file, StateFormat, StateScope};
+
+        let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
+        let root = h.workspace_root().to_path_buf();
+        let file = state_file(StateScope::Context, "todo", StateFormat::Markdown, &root).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, initial).unwrap();
+        h.with_app_mut(|app| {
+            let context = app.windows[app.active_window].context_id;
+            app.set_context_root(root, Some(context));
+        });
+        let todo = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
+        let pane = h.open_view_at(&todo, &[]).unwrap();
+        h.wait_for_view_frame(pane, Duration::from_secs(10))
+            .unwrap();
+        h.focus_pane(pane).unwrap();
+        (h, pane, file)
+    }
+
+    fn wait_for_todo_draft(h: &mut PlexiUiHarness, pane: PaneId, draft: &str) {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(6));
+        loop {
+            h.step();
+            if h.with_app(|app| {
+                app.windows[app.active_window].panes[&pane]
+                    .as_view()
+                    .unwrap()
+                    .semantic_state()
+                    .nodes
+                    .iter()
+                    .any(|node| node.value.as_deref() == Some(draft))
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Todo did not receive draft {draft:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn todo_failed_add_remains_visible_beside_new_typing() {
+        todo_failed_add_with_new_typing(None);
+    }
+
+    #[test]
+    fn screenshot_todo_unsaved_entry() {
+        todo_failed_add_with_new_typing(Some(&evidence_png!()));
+    }
+
+    fn todo_failed_add_with_new_typing(screenshot: Option<&str>) {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let (mut h, pane, file) = open_seeded_todo("- [ ] Existing item\n");
+        let held = hold_directory_lock(file.parent().unwrap());
+        injected(&mut h, key_tap(egui::Key::A));
+        wait_for_todo_label(&mut h, "Cancel");
+        injected(&mut h, vec![egui::Event::Text("Buy milk".into())]);
+        wait_for_todo_draft(&mut h, pane, "Buy milk");
+        injected(&mut h, key_tap(egui::Key::Enter));
+        // The form retains the submitted text until its result. Replace it
+        // before releasing the writer so the first result sees the new draft.
+        let mut edit = Vec::new();
+        for _ in "Buy milk".chars() {
+            edit.extend(key_tap(egui::Key::Backspace));
+        }
+        edit.push(egui::Event::Text("Call Sam".into()));
+        injected(&mut h, edit);
+        wait_for_todo_draft(&mut h, pane, "Call Sam");
+        let winner = "- [x] Existing item\n";
+        crate::platform::fs::atomic_write(&file, winner.as_bytes()).unwrap();
+        held.release();
+
+        wait_for_todo_label(&mut h, "Retry");
+        let texts = painted_texts(&mut h);
+        for expected in ["Existing item", "Buy milk (unsaved)", "Call Sam"] {
+            assert!(texts.iter().any(|(_, text)| text == expected), "{texts:?}");
+        }
+        wait_for_todo_label(&mut h, "Dismiss");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), winner);
+        if let Some(path) = screenshot {
+            h.save_screenshot(path).unwrap();
+        }
+
+        h.harness().get_by_label("Retry").click();
+        wait_for_todo_label(&mut h, "Buy milk");
+        wait_for_todo_draft(&mut h, pane, "Call Sam");
+        wait_for_todo_document(&file, "- [x] Existing item\n- [ ] Buy milk\n");
+    }
+
+    #[test]
+    fn todo_toggle_and_add_commit_after_pane_closes() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let (mut h, pane, file) = open_seeded_todo("- [ ] Existing item\n");
+        let held = hold_directory_lock(file.parent().unwrap());
+        injected(&mut h, key_tap(egui::Key::Space));
+        wait_for_todo_label(&mut h, "done");
+        injected(&mut h, key_tap(egui::Key::A));
+        wait_for_todo_label(&mut h, "Cancel");
+        injected(&mut h, vec![egui::Event::Text("Buy milk".into())]);
+        wait_for_todo_draft(&mut h, pane, "Buy milk");
+        injected(&mut h, key_tap(egui::Key::Enter));
+        wait_for_todo_label(&mut h, "Saving…");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [ ] Existing item\n"
+        );
+        h.close_pane(pane).unwrap();
+        held.release();
+
+        wait_for_todo_document(&file, "- [x] Existing item\n- [ ] Buy milk\n");
+    }
+
+    fn wait_for_todo_document(file: &Path, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let document = std::fs::read_to_string(file).unwrap();
+            if document == expected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Todo on disk: {document:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn todo_add_with_locked_state(outcome: &str, screenshot: Option<&str>) {
         use crate::host::plugin_state::tests::hold_directory_lock;
         use crate::host::state_scope::{state_file, StateFormat, StateScope};

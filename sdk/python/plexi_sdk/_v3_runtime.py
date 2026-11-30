@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import importlib.util
 import json
 import math
@@ -55,13 +55,10 @@ _TREE_SIZE_CHECK_INTERVAL = 30
 @dataclass
 class _PendingSave:
     save_id: int
-    binding: str | None
-    generation: int
-    revision: str | None
+    visible_base: tuple[str | None, int, str | None] | None
+    observed_revision: str | None
     payload: dict
     attempted: dict
-    sent: bool = False
-    publications: list[dict] = field(default_factory=list)
 
 
 def _dump_line(obj: dict) -> str:
@@ -114,6 +111,15 @@ def _begin_emit_batch() -> None:
         if _EMIT_BATCH is not None:
             raise RuntimeError("nested protocol output batch")
         _EMIT_BATCH = []
+
+
+def _flush_emit_batch() -> None:
+    """Send accumulated effects without ending the current handler batch."""
+    with _LOCK:
+        if _EMIT_BATCH:
+            sys.stdout.write("".join(_EMIT_BATCH))
+            sys.stdout.flush()
+            _EMIT_BATCH.clear()
 
 
 def _finish_emit_batch() -> None:
@@ -519,20 +525,6 @@ class PluginRuntime:
             self._state_revisions.get(scope),
         )
 
-    def _send_next_state_save(self, scope: str) -> None:
-        queue = self._pending_saves[scope]
-        if queue and not queue[0].sent:
-            save = queue[0]
-            save.sent = True
-            _emit({
-                "type": "save_plugin_state",
-                "scope": scope,
-                "binding": save.binding,
-                "save_id": save.save_id,
-                "expected_revision": save.revision,
-                "payload": save.payload,
-            })
-
     def _handle_state_changed(self, ev: dict) -> None:
         scope = ev.get("scope") or self._scopes[0]
         if scope not in self._confirmed_values:
@@ -544,7 +536,7 @@ class PluginRuntime:
         save_id = ev.get("save_id")
         save = None
         if source in ("saved", "conflict", "write_error"):
-            if not queue or not queue[0].sent or queue[0].save_id != save_id:
+            if not queue or queue[0].save_id != save_id:
                 return
             save = queue.popleft()
 
@@ -560,35 +552,17 @@ class PluginRuntime:
             self._state_generations[scope] = generation
             self._state_revisions[scope] = revision
 
-        new_base = self._state_save_base(scope)
-        accepted_save = (
-            save is not None and source == "saved" and observes_current
-            and new_base == (binding, generation, revision)
-            and old_base == (save.binding, save.generation, save.revision)
-        )
-        if accepted_save:
-            # The whole snapshots in this chain include their predecessor's edit.
+        if save is not None and save.visible_base == old_base:
+            # The host owns the chain. Advance the optimistic display on
+            # success, or stop using that chain as the base for new edits.
+            new_base = self._state_save_base(scope)
+            committed = (
+                source == "saved" and observes_current
+                and new_base == (binding, generation, revision)
+            )
             for dependent in queue:
-                if (dependent.binding, dependent.generation, dependent.revision) == old_base:
-                    dependent.binding, dependent.generation, dependent.revision = new_base
-
-        refused = []
-        if save:
-            attempted_base = (save.binding, save.generation, save.revision)
-            # Hold dependent callbacks until their predecessor has settled.
-            # An edit created after a watcher refresh has its own base.
-            kept = deque()
-            for dependent in queue:
-                base = (dependent.binding, dependent.generation, dependent.revision)
-                if base != new_base or (not accepted_save and base == attempted_base):
-                    refused.append(dependent)
-                else:
-                    kept.append(dependent)
-            self._pending_saves[scope] = kept
-
-        if save:
-            for publication in save.publications:
-                _emit(publication)
+                if dependent.visible_base == old_base:
+                    dependent.visible_base = new_base if committed else None
 
         self._dispatch(events.StateChanged(
             scope=scope,
@@ -598,16 +572,6 @@ class PluginRuntime:
             save_id=save_id,
             attempted=deepcopy(save.attempted) if save else None,
         ))
-        for dependent in refused:
-            self._dispatch(events.StateChanged(
-                scope=scope,
-                values=deepcopy(self._confirmed_values[scope]),
-                source="conflict",
-                error="An earlier save or external edit changed the base. Review and retry.",
-                save_id=dependent.save_id,
-                attempted=deepcopy(dependent.attempted),
-            ))
-        self._send_next_state_save(scope)
 
     def _handle_init(self, ev: dict) -> None:
         protocol = ev.get("protocol")
@@ -1038,12 +1002,16 @@ class PluginRuntime:
         if schedule_render:
             _emit({"type": "schedule_render", "after_ms": 16})
 
-    def _visible_durable_values(self, scope: str) -> dict:
+    def _visible_save(self, scope: str) -> _PendingSave | None:
         base = self._state_save_base(scope)
-        for save in reversed(self._pending_saves[scope]):
-            if (save.binding, save.generation, save.revision) == base:
-                return save.payload
-        return self._confirmed_values[scope]
+        return next(
+            (save for save in reversed(self._pending_saves[scope]) if save.visible_base == base),
+            None,
+        )
+
+    def _visible_durable_values(self, scope: str) -> dict:
+        save = self._visible_save(scope)
+        return save.payload if save else self._confirmed_values[scope]
 
     def _resolve_scope(self, scope: str | None) -> str:
         if scope is None:
@@ -1074,7 +1042,6 @@ class PluginRuntime:
 
     def _apply_effects(self, app_effects) -> None:
         state_changed = False
-        preceding_save = None
         for effect in app_effects or []:
             if isinstance(effect, effects.SetState):
                 scope = self._resolve_scope(effect.scope)
@@ -1082,15 +1049,27 @@ class PluginRuntime:
                 state_changed = True
             elif isinstance(effect, effects.PersistState):
                 scope = self._resolve_scope(effect.scope)
+                base = self._state_save_base(scope)
+                predecessor = self._visible_save(scope)
+                observed = predecessor.observed_revision if predecessor else base[2]
                 attempted = deepcopy(effect.data)
-                payload = deepcopy(self._visible_durable_values(scope))
+                payload = deepcopy(predecessor.payload if predecessor else self._confirmed_values[scope])
                 self._merge_state_effect(payload, attempted)
-                preceding_save = _PendingSave(
-                    self._next_save_id, *self._state_save_base(scope), payload, attempted,
-                )
-                self._pending_saves[scope].append(preceding_save)
+                save = _PendingSave(self._next_save_id, base, observed, payload, attempted)
+                self._pending_saves[scope].append(save)
                 self._next_save_id += 1
-                self._send_next_state_save(scope)
+                request = {
+                    "type": "save_plugin_state",
+                    "scope": scope,
+                    "binding": base[0],
+                    "save_id": save.save_id,
+                    "expected_revision": observed,
+                    "payload": payload,
+                }
+                if predecessor is not None:
+                    request["predecessor_save_id"] = predecessor.save_id
+                _emit(request)
+                _flush_emit_batch()
                 state_changed = True
             elif isinstance(effect, effects.SetStatus):
                 _emit({"type": "status_summary", "text": effect.text})
@@ -1249,7 +1228,7 @@ class PluginRuntime:
                     ],
                 })
             elif isinstance(effect, effects.EmitEvent):
-                publication = {
+                _emit({
                     "type": "emit_event",
                     "event": effect.event,
                     "actor": effect.actor,
@@ -1265,12 +1244,7 @@ class PluginRuntime:
                     "rollback_token": effect.rollback_token,
                     "changed_resources": effect.changed_resources,
                     "suggested_trigger": effect.suggested_trigger,
-                }
-                if preceding_save is not None:
-                    # Preserve the order between the outbox save and publication.
-                    preceding_save.publications.append(publication)
-                else:
-                    _emit(publication)
+                })
             elif isinstance(effect, effects.SubscribeEventStreams):
                 _emit({
                     "type": "subscribe_event_streams",

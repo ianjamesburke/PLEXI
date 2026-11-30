@@ -279,6 +279,7 @@ pub enum PlexiEvent {
     InjectState { payload: serde_json::Value },
     /// A confirmed state snapshot or terminal result of a save.
     /// A saved result means the temporary file synced and the rename succeeded.
+    /// Save results are ordered across scopes for the originating guest.
     StateChanged {
         scope: String,
         /// Full confirmed values for the scope.

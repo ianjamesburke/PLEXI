@@ -99,13 +99,8 @@ def _human_authorization(game_id: str) -> dict:
 
 
 def _publish(game: dict) -> list:
-    """Persist the game with its outbox, emit the outbox, then clear it."""
-    drained, pending = domain.drain_outbox(game)
-    effects: list = [PersistState({"game": game})]
-    effects += [_emit(event) for event in pending]
-    if pending:
-        effects.append(PersistState({"game": drained}))
-    return effects
+    """Save the outbox with the game. StateChanged drives publication."""
+    return [PersistState({"game": game})]
 
 
 def _emit(event: dict) -> EmitEvent:
@@ -229,11 +224,26 @@ def update(event) -> list:
         return handled
 
     if isinstance(event, StateChanged):
+        effects = []
+        attempted = (event.attempted or {}).get("game")
+        if attempted is not None:
+            outbox = attempted.get("outbox", [])
+            published = state.get("outbox_published", [])
+            effects.extend(_emit(entry) for entry in outbox if entry not in published)
+            effects.append(SetState({"outbox_published": outbox}))
         if event.error:
             log.warn(f"chess: state file error: {event.error}")
-            return [SetStatus(f"chess: {event.error}")]
+            return [*effects, SetStatus(f"chess: {event.error}")]
+
         game = _game()
-        return [SetStatus(_status_text(game))] if game else []
+        if game:
+            effects.append(SetStatus(_status_text(game)))
+            if event.source == "saved" and game == event.values.get("game") and game.get("outbox"):
+                # A newer optimistic game carries this outbox forward and
+                # gets its own result before the outbox is cleared.
+                drained, _ = domain.drain_outbox(game)
+                effects.append(PersistState({"game": drained}))
+        return effects
 
     if isinstance(event, Resize):
         _pane_size = (float(event.width), float(event.height))

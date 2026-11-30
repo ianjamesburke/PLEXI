@@ -258,9 +258,10 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     runtime._dispatch(events.KeyEvent("down"))
     runtime._dispatch(events.KeyEvent("space"))
     saves = _find_events(messages, "save_plugin_state")
-    assert len(saves) == 1
-    assert saves[0]["expected_revision"] == "initial"
+    assert len(saves) == 2
+    assert saves[0]["expected_revision"] == saves[1]["expected_revision"] == "initial"
     assert saves[0]["payload"] == {"document": "- [x] A\n- [ ] B\n"}
+    assert saves[1]["predecessor_save_id"] == saves[0]["save_id"]
 
     def reply(save, source, document, generation, revision, error=None):
         runtime._handle_state_changed({
@@ -270,12 +271,15 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
         })
 
     reply(saves[0], "write_error", initial, 3, "initial", "disk full")
-    assert [event.source for event in outcomes] == ["write_error", "conflict"]
-    assert outcomes[1].attempted == {"document": "- [x] A\n- [x] B\n"}
+    assert [event.source for event in outcomes] == ["write_error"]
     assert state.get("document") == initial
 
     runtime._dispatch(events.KeyEvent("space"))
     retry = _find_events(messages, "save_plugin_state")[-1]
+    assert "predecessor_save_id" not in retry
+    reply(saves[1], "conflict", initial, 3, "initial", "previous save failed")
+    assert [event.source for event in outcomes] == ["write_error", "conflict"]
+    assert outcomes[1].attempted == {"document": "- [x] A\n- [x] B\n"}
     second_saved = "- [ ] A\n- [x] B\n"
     assert retry["expected_revision"] == "initial"
     assert retry["payload"] == {"document": second_saved}
@@ -291,8 +295,8 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     assert next_save["payload"] == {"document": "- [x] A\n- [x] B\n"}
 
 
-def test_publication_follows_its_save_and_precedes_the_dependent_save(tmp_path, monkeypatch):
-    from plexi_sdk import _v3_runtime
+def test_save_flushes_preceding_effects_and_keeps_its_observation(tmp_path, monkeypatch):
+    from plexi_sdk import _v3_runtime, state
     from plexi_sdk.effects import EmitEvent, PersistState
 
     messages = []
@@ -308,15 +312,21 @@ def test_publication_follows_its_save_and_precedes_the_dependent_save(tmp_path, 
         EmitEvent("move", "player", "Moved", "game", "1"),
         PersistState({"outbox": []}),
     ])
-    assert [m["type"] for m in messages] == ["ready", "save_plugin_state"]
-    save = messages[-1]
+    assert [m["type"] for m in messages] == [
+        "ready", "save_plugin_state", "emit_event", "save_plugin_state",
+    ]
+    save, _, dependent = messages[1:]
+    assert dependent["predecessor_save_id"] == save["save_id"]
+    assert dependent["expected_revision"] == "missing"
+    assert dependent["payload"] == {"outbox": []}
     runtime._handle_state_changed({
         "scope": "global", "binding": "binding", "source": "saved",
         "save_id": save["save_id"], "revision": "observed", "state_generation": 1,
         "payload": save["payload"],
     })
-    assert [m["type"] for m in messages if m["type"] != "schedule_render"] == [
-        "ready", "save_plugin_state", "emit_event", "save_plugin_state",
-    ]
-    assert messages[-1]["expected_revision"] == "observed"
-    assert messages[-1]["payload"] == {"outbox": []}
+    assert state.get("outbox") == []
+    runtime._apply_effects([PersistState({"extra": True})])
+    next_save = messages[-1]
+    assert next_save["predecessor_save_id"] == dependent["save_id"]
+    assert next_save["expected_revision"] == "missing"
+    assert next_save["payload"] == {"outbox": [], "extra": True}

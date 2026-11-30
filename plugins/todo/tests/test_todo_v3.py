@@ -58,6 +58,7 @@ def _flatten(component) -> list[dict]:
         out.append(node)
         for child in node.get("children") or []:
             walk(child)
+        walk(node.get("child"))
 
     walk(component.to_node())
     return out
@@ -227,7 +228,7 @@ def test_seeded_todos_list_renders_with_trailing_status() -> None:
 
 
 
-def test_add_keeps_the_draft_until_its_own_save_is_confirmed():
+def test_add_keeps_an_unsaved_entry_until_its_retry_is_confirmed():
     _set_state(_seeded(adding=True, draft="keep this"))
     effects = todo.update(UiAction(todo.ADD))
     pending = _transient(effects)
@@ -242,7 +243,8 @@ def test_add_keeps_the_draft_until_its_own_save_is_confirmed():
     form = _flatten(todo.view())
     assert any(n.get("value") == "keep this" for n in form)
     assert any("The disk is full." in n.get("text", "") for n in form)
-    retry = todo.update(UiAction(todo.ADD))
+    failed_entry = next(n for n in form if n.get("label") == "Retry")
+    retry = todo.update(UiAction(failed_entry["on_click"]))
     assert _persisted_items(retry) == [{"text": "keep this", "done": False}]
 
     _set_state(_seeded(_document(retry), **_transient(retry)))
@@ -259,4 +261,38 @@ def test_saved_add_leaves_newer_typing_in_the_form():
     result = todo.update(StateChanged(
         scope="context", values={"document": _document(added)}, source="saved", save_id=1,
     ))
-    assert _transient(result) == {"submissions": []}
+    changes = _transient(result)
+    assert changes["submissions"] == []
+    assert changes["entries"] == {}
+    assert "draft" not in changes and "adding" not in changes
+
+
+def test_identical_pending_adds_settle_and_dismiss_by_entry():
+    _set_state(_seeded(adding=True, draft="same", draft_version=1))
+    first = todo.update(UiAction(todo.ADD))
+    ui = {**_transient(first), "draft": "same", "draft_version": 2}
+    _set_state(_seeded(_document(first), **ui))
+    second = todo.update(UiAction(todo.ADD))
+    assert len(_persisted_items(second)) == 2
+    ui.update(_transient(second))
+    _set_state(_seeded(_document(second), **ui))
+    rows = next(n["items"] for n in _flatten(todo.view()) if n.get("type") == "select_list")
+    assert [row["trailing"] for row in rows] == ["Saving…", "Saving…"]
+
+    ui.update(_transient(todo.update(StateChanged(
+        scope="context", values={"document": _document(first)}, source="saved", save_id=1,
+    ))))
+    _set_state(_seeded(_document(first), **ui))
+    ui.update(_transient(todo.update(StateChanged(
+        scope="context", values={"document": _document(first)}, source="write_error",
+        save_id=2, error="The disk is full.",
+    ))))
+    _set_state(_seeded(_document(first), **ui))
+    nodes = _flatten(todo.view())
+    assert [n.get("text") for n in nodes].count("same (unsaved)") == 1
+    dismiss = next(n["on_click"] for n in nodes if n.get("label") == "Dismiss")
+    ui.update(_transient(todo.update(UiAction(dismiss))))
+    _set_state(_seeded(_document(first), **ui))
+    rows = next(n["items"] for n in _flatten(todo.view()) if n.get("type") == "select_list")
+    assert [(row["name"], row["trailing"]) for row in rows] == [("same", "open")]
+    assert any(n.get("value") == "same" for n in _flatten(todo.view()))

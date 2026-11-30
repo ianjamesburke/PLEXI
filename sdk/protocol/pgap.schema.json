@@ -922,6 +922,15 @@
               ]
             },
             "payload": true,
+            "predecessor_save_id": {
+              "description": "Earlier save in this guest for the same scope, binding, and observed revision.\nThe host checks that save's committed revision before writing this snapshot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "save_id": {
               "description": "Identity of this attempt, echoed by its terminal result.",
               "format": "uint64",
@@ -6332,7 +6341,7 @@
           "type": "object"
         },
         {
-          "description": "A confirmed state snapshot or terminal result of a save.\nA saved result means the temporary file synced and the rename succeeded.",
+          "description": "A confirmed state snapshot or terminal result of a save.\nA saved result means the temporary file synced and the rename succeeded.\nSave results are ordered across scopes for the originating guest.",
           "properties": {
             "binding": {
               "description": "Opaque identity of the state binding.",

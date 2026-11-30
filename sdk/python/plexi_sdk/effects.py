@@ -17,7 +17,7 @@ class SetState:
 
 @dataclass
 class PersistState:
-    """Merge ``data`` into a scope's durable values and queue a save.
+    """Merge ``data`` into a scope's durable values and submit the save to the host.
 
     ``scope=None`` targets the default scope. Pending values can appear in
     the pane immediately. Handle ``events.StateChanged`` to confirm success

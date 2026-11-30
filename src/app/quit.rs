@@ -541,6 +541,18 @@ impl super::PlexiApp {
             trace("restart_scheduled");
         }
         if quit.hide == WindowHide::NotRequested {
+            if crate::host::plugin_state::saves_pending() {
+                let now = Instant::now();
+                let deadline = quit
+                    .plugin_save_deadline
+                    .get_or_insert(now + Duration::from_secs(2));
+                if now < *deadline {
+                    self.ctx
+                        .request_repaint_after(Duration::from_millis(15).min(*deadline - now));
+                    return true;
+                }
+                crate::host::plugin_state::warn_unsettled_saves();
+            }
             trace("window_hide_requested");
             // AppKit confirmation is distinct from egui's occlusion flag:
             // occluded means covered, and cannot prove the window disappeared.
@@ -1529,6 +1541,84 @@ mod tests {
                 .contains("quit: event log writer did not confirm within 200ms; ending without it"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn ordinary_quit_waits_for_a_queued_plugin_state_save() {
+        use crate::host::plugin_state::{self, PluginState};
+        use crate::host::state_scope::{StateFormat, StateScope};
+
+        const CHILD: &str = "PLEXI_TEST_QUEUED_SAVE_QUIT_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let resource = PluginState::resolve(
+                StateScope::Context,
+                "test.quit-save",
+                StateFormat::Json,
+                &root,
+            )
+            .unwrap();
+            plugin_state::tests::queue_test_commit(resource);
+            std::fs::write(root.join("queued"), "").unwrap();
+
+            let mut h = crate::testing::HostHarness::new();
+            h.add_test_pane();
+            HIDE_RESULT.with(|slot| slot.set(Some(Err("test window"))));
+            h.app.request_quit(ExitReason::WindowClosed);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                h.app
+                    .service_quit_with_restart(&eframe::Frame::_new_kittest(), || Ok(()));
+                assert!(Instant::now() < deadline, "ordinary quit did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let resource = PluginState::resolve(
+            StateScope::Context,
+            "test.quit-save",
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(resource.directory()).unwrap();
+        let held = plugin_state::tests::hold_directory_lock(resource.directory());
+        let mut host = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::quit::tests::ordinary_quit_waits_for_a_queued_plugin_state_save",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = host.id();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+        while !root.path().join("queued").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let the quit coordinator reach the exit path while the lock is held.
+        std::thread::sleep(Duration::from_millis(300));
+        let before_release = host.try_wait().unwrap();
+        held.release();
+        while host.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if host.try_wait().unwrap().is_none() {
+            host.kill().unwrap();
+        }
+        let output = host.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(format!("/tmp/plexi-t-{pid}"));
+        assert!(
+            before_release.is_none(),
+            "quit exited while the save was queued: {}",
+            child_report(&output)
+        );
+        assert!(output.status.success(), "{}", child_report(&output));
+        assert_eq!(std::fs::read(&resource.path).unwrap(), b"{}");
     }
 
     /// Stint 1542: the window is cosmetic and the quit is not. A native hide
