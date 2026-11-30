@@ -31,6 +31,7 @@ fn write_workspace(root: &Path, workspace_id: &str, inject: &[&str]) {
         format!("fallback = true\n\n[terminal.env]\ninject = [{names}]\n"),
     )
     .unwrap();
+    crate::workspace::secrets::approve_workspace_for_test(root);
 }
 
 #[test]

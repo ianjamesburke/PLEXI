@@ -1,7 +1,7 @@
 //! Shared names-only inventory and user-initiated secret mutations.
 //! Read admission and click-only approvals remain owned by the permission monitor.
 pub(crate) use super::folder::valid_env_name;
-use super::{SecretStore, WorkspaceConfig};
+use super::{FolderAccess, HeldFolder, NonDestructiveStore, SecretStore, WorkspaceConfig};
 use crate::broker::custody::host_process;
 use crate::broker::gate::PermissionMonitor;
 use std::path::{Path, PathBuf};
@@ -48,17 +48,25 @@ impl SecretTarget {
         }
     }
 
-    fn account(&self, name: &str) -> Result<String, String> {
+    /// The account `name` is stored under, for a target the caller may use.
+    pub(crate) fn account(
+        &self,
+        monitor: &PermissionMonitor,
+        store: &dyn NonDestructiveStore,
+        name: &str,
+    ) -> Result<String, String> {
         match self {
             Self::Global => Ok(super::keychain_user_name(name)),
-            Self::Workspace { id, .. } => {
-                let account = super::keychain_workspace_name(id, name);
-                if super::workspace_id_is_reserved(id)
-                    || super::secret_account_is_reserved(&account)
-                {
-                    return Err(super::reserved_secret_error(id));
+            Self::Workspace { id, root } => {
+                match super::bind_workspace(monitor, store, id, root, 0)? {
+                    FolderAccess::Bound(workspace) => {
+                        Ok(super::keychain_workspace_name(&workspace, name))
+                    }
+                    FolderAccess::Held(held) => Err(held.message()),
+                    FolderAccess::Empty { .. } => {
+                        Err(HeldFolder::for_save(monitor, id, root).message())
+                    }
                 }
-                Ok(account)
             }
             Self::Folder(folder) => {
                 if !crate::release::feature_enabled(crate::release::ReleaseFeature::FolderSecrets) {
@@ -125,6 +133,14 @@ pub enum SkippedSecrets {
         path: PathBuf,
         pane_context_root: PathBuf,
         pane_context_name: Option<String>,
+    },
+    /// The folder is not approved for its workspace id (stint 1878).
+    FolderNotApproved {
+        scope: String,
+        path: PathBuf,
+        /// Names held back; absent when the store could not say.
+        count: Option<usize>,
+        message: String,
     },
     ExperimentDisabled {
         scope: String,
@@ -321,7 +337,29 @@ fn inventory_for_scope(
     for target in targets {
         let prefix = match &target {
             SecretTarget::Global => super::keychain_user_name(""),
-            SecretTarget::Workspace { id, .. } => super::keychain_workspace_name(id, ""),
+            SecretTarget::Workspace { id, root } => {
+                // Outside the host nothing can be approved, so nothing is listed.
+                let Ok(monitor) = PermissionMonitor::for_profile(&crate::config::config_dir())
+                else {
+                    continue;
+                };
+                match super::bind_workspace(&monitor, super::system_store(&host), id, root, 0)? {
+                    FolderAccess::Bound(workspace) => {
+                        super::keychain_workspace_name(&workspace, "")
+                    }
+                    FolderAccess::Empty { .. } => continue,
+                    FolderAccess::Held(held) => {
+                        held.ask_in_passing(&monitor);
+                        skipped.push(SkippedSecrets::FolderNotApproved {
+                            scope: "workspace".into(),
+                            path: held.folder().to_path_buf(),
+                            count: held.saved(),
+                            message: held.message(),
+                        });
+                        continue;
+                    }
+                }
+            }
             SecretTarget::Folder(_) => continue,
         };
         let names;
@@ -405,6 +443,30 @@ fn inventory_for_scope(
     })
 }
 
+/// Why this target's secrets cannot be used or changed, when its folder is not
+/// approved. Files the folder's ask.
+pub(crate) fn held_notice(target: &SecretTarget) -> Result<Option<String>, String> {
+    let SecretTarget::Workspace { id, root } = target else {
+        return Ok(None);
+    };
+    let host = host_process()?;
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir())?;
+    Ok(
+        match super::bind_workspace(&monitor, super::system_store(&host), id, root, 0)? {
+            FolderAccess::Bound(_) | FolderAccess::Empty { new_id: true } => None,
+            FolderAccess::Empty { new_id: false } => {
+                let held = HeldFolder::for_save(&monitor, id, root);
+                held.ask_in_passing(&monitor);
+                Some(held.message())
+            }
+            FolderAccess::Held(held) => {
+                held.ask_in_passing(&monitor);
+                Some(held.message())
+            }
+        },
+    )
+}
+
 pub enum Mutation<'a> {
     Set(&'a str),
     SetRouted { canonical: &'a str, value: &'a str },
@@ -431,10 +493,18 @@ pub fn mutate_secret(
         }
         Mutation::Delete => (name, None),
     };
-    let account = target.account(name)?;
     if value == Some("") {
         return Err("Value cannot be empty.".into());
     }
+    // The first save under a workspace id no folder holds approves this one.
+    if let (SecretTarget::Workspace { id, root }, Some(_)) = (target, value) {
+        if let FolderAccess::Empty { new_id: true } =
+            super::bind_workspace(monitor, store, id, root, 0)?
+        {
+            monitor.approve_first_save(&crate::platform::path::canonical_or_self(root), id)?;
+        }
+    }
+    let account = target.account(monitor, store, name)?;
     let operation = if value.is_some() { "set" } else { "delete" };
     let resource = target.resource(name);
     let call_id = format!("secret-mutation-{}", uuid::Uuid::new_v4());
@@ -664,7 +734,7 @@ mod tests {
         let owner = workspace_target(original.path()).unwrap().unwrap();
         mutate_secret(&store, &monitor, &owner, "OWNED", Mutation::Set("original-canary")).unwrap();
 
-        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "OWNED");
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "OWNED");
         let held = || store.get(&account).map(|value| value.to_string());
         let mut changed = Vec::new();
         for (op, mutation) in [

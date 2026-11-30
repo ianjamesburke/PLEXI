@@ -5,7 +5,9 @@ use crate::cli::run::{resolve_command_target, ResolvedRunTarget};
 use plexi_protocol::{
     ApprovedBundle, BundleDefinition, BundleValue, SecretBundleReply, SecretInput,
 };
-use crate::workspace::secrets::{self, ResolveOutcome, WorkspaceConfig, WorkspaceSecrets};
+use crate::workspace::secrets::{
+    self, BoundWorkspace, FolderAccess, ResolveOutcome, WorkspaceConfig, WorkspaceSecrets,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -14,7 +16,7 @@ pub(super) struct Bundle {
     cwd: PathBuf,
     // A folder account shadows a workspace route with the same name.
     pub(super) names: BTreeMap<String, Option<PathBuf>>,
-    workspace: Option<(WorkspaceConfig, WorkspaceSecrets)>,
+    workspace: Option<(BoundWorkspace, WorkspaceSecrets)>,
     definition: Option<BundleDefinition>,
     input: String,
     digest: String,
@@ -25,7 +27,9 @@ impl Bundle {
         cwd: PathBuf,
         command: Option<(String, Option<PathBuf>)>,
         pane_root: Option<&Path>,
+        monitor: &PermissionMonitor,
         host: &HostProcess,
+        await_folder: AwaitFolder<'_>,
     ) -> Result<Self, TargetError> {
         let root = crate::cli::resolve_commands_workspace_root(&cwd);
         if let (Some(pane), Some(workspace)) = (pane_root, root.as_deref()) {
@@ -97,13 +101,35 @@ impl Bundle {
         {
             return Err(format!("Invalid environment variable name '{name}'. Check the workspace secret configuration.").into());
         }
+        // The folder's own files chose these names, so it must be approved
+        // before any of them resolves, global values included.
+        let routed = names.values().filter(|folder| folder.is_none()).count();
+        let workspace = match (config.zip(router), root.as_deref()) {
+            (Some((config, router)), Some(root)) if routed > 0 => {
+                let store = secrets::system_store(host);
+                let bind = || secrets::bind_workspace(monitor, store, &config.id, root, routed);
+                let mut access = bind()?;
+                if let FolderAccess::Held(held) = access {
+                    await_folder(held)?;
+                    access = bind()?;
+                }
+                let FolderAccess::Bound(workspace) = access else {
+                    return Err(TargetError::Unavailable(
+                        "The folder's approval changed. Rerun the command.".into(),
+                    ));
+                };
+                input["workspace_id"] = workspace.id().into();
+                Some((workspace, router))
+            }
+            _ => None,
+        };
         input["names"] = json!(names.keys().collect::<Vec<_>>());
         let input = input.to_string();
         let digest = crate::broker::gate::bundle_digest(&input)?;
         Ok(Self {
             cwd,
             names,
-            workspace: config.zip(router),
+            workspace,
             definition,
             input,
             digest,
@@ -129,13 +155,13 @@ impl Bundle {
         for (name, folder) in &self.names {
             let value = if let Some(folder) = folder {
                 folders.get_interactive(&secrets::folder_account_name(folder, name))
-            } else if let Some((config, router)) = &self.workspace {
+            } else if let Some((workspace_id, router)) = &self.workspace {
                 let consumer = if self.definition.is_some() {
                     crate::cli::PLUGIN_ID
                 } else {
                     "terminal"
                 };
-                secrets::resolve_interactive(&config.id, consumer, name, router, &workspace).map(
+                secrets::resolve_interactive(workspace_id, consumer, name, router, &workspace).map(
                     |outcome| match outcome {
                         ResolveOutcome::Found(value) => Some(value),
                         ResolveOutcome::HardMissing { reason } => {
@@ -236,6 +262,15 @@ impl SecretRequest {
             stream_reply(&self.reply_path, json!({"status":"denied"}));
             return Ok(());
         };
+        if bundle
+            .workspace
+            .as_ref()
+            .is_some_and(|(workspace, _)| !workspace.is_current(monitor))
+        {
+            log::info!("secret.exec: folder approval withdrawn {label}");
+            stream_reply(&self.reply_path, json!({"status":"denied"}));
+            return Ok(());
+        }
         let actor = RecordOwner::requester(&principal);
         let audit = format!(
             "{resource_id} names={}",
@@ -313,21 +348,40 @@ impl SecretRequest {
 mod tests {
     use super::*;
 
+    fn discover(
+        cwd: PathBuf,
+        command: Option<(String, Option<PathBuf>)>,
+        pane_root: Option<&Path>,
+    ) -> Result<Bundle, TargetError> {
+        let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+        Bundle::discover(
+            cwd,
+            command,
+            pane_root,
+            &monitor,
+            crate::broker::custody::TEST_HOST,
+            &unexpected_wait,
+        )
+    }
+
     #[test]
     fn bundle_nested_pane_refuses_parent_before_admission() {
         let dir = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(dir.path().join("profile"));
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile);
         let parent = dir.path().canonicalize().unwrap();
         let pane = parent.join("nested");
         std::fs::create_dir(&pane).unwrap();
         let config =
             secrets::init_workspace(&parent, &crate::config::workspace_channel_dir()).unwrap();
-        let account = secrets::keychain_workspace_name(&config.id, "PARENT_ONLY");
+        let account = secrets::workspace_account_for_test(&config.id, "PARENT_ONLY");
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "parent-canary")
             .unwrap();
         secrets::write_terminal_env_inject(&parent, "PARENT_ONLY", true).unwrap();
-        let outside = Bundle::discover(pane.clone(), None, None, crate::broker::custody::TEST_HOST).unwrap();
+        secrets::approve_workspace_for_test(&parent);
+        let outside = discover(pane.clone(), None, None).unwrap();
         let SecretBundleReply::Values(approved) =
             outside.fetch(secrets::folder_store(crate::broker::custody::TEST_HOST), secrets::system_store(crate::broker::custody::TEST_HOST), &|| true)
         else {
@@ -350,6 +404,7 @@ mod tests {
             &principal,
             &monitor,
             crate::broker::custody::TEST_HOST,
+            &unexpected_wait,
         ) else {
             panic!("nested pane reached bundle admission");
         };
@@ -360,7 +415,8 @@ mod tests {
             .unwrap()
             .contains("outside the pane context"));
         assert!(reply.get("values").is_none());
-        assert!(monitor.host_records().open().is_empty());
+        let open = monitor.host_records().open();
+        assert!(open.is_empty(), "{open:?}");
         assert!(monitor.host_records().audit().iter().any(|row| {
             row.actor == RecordOwner::requester(&principal)
                 && row.call_id == "secret.exec"
@@ -412,10 +468,7 @@ mod tests {
             cwd: PathBuf::from("/workspace"),
             names: BTreeMap::new(),
             workspace: Some((
-                WorkspaceConfig {
-                    id: "ws".into(),
-                    context: None,
-                },
+                BoundWorkspace::for_test("ws", Path::new("/workspace")),
                 WorkspaceSecrets::parse("fallback = true").unwrap(),
             )),
             definition: None,
@@ -432,7 +485,7 @@ mod tests {
             .insert("SECOND".into(), Some(bundle.cwd.clone()));
         for first_folder in [None, Some(bundle.cwd.clone())] {
             let first_account = first_folder.as_ref().map_or_else(
-                || secrets::keychain_workspace_name("ws", "FIRST"),
+                || secrets::workspace_account_for_test("ws", "FIRST"),
                 |path| secrets::folder_account_name(path, "FIRST"),
             );
             bundle.names.insert("FIRST".into(), first_folder);
@@ -471,6 +524,7 @@ mod tests {
         let cwd = ancestor.join("work");
         std::fs::create_dir(&cwd).unwrap();
         secrets::init_workspace(&cwd, &crate::config::workspace_channel_dir()).unwrap();
+        secrets::approve_workspace_for_test(&cwd);
         secrets::write_terminal_env_inject(&cwd, "SHARED", true).unwrap();
         for (name, path, value) in [
             ("PARENT", &ancestor, "p"),
@@ -479,7 +533,7 @@ mod tests {
         ] {
             secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), name, path, value).unwrap();
         }
-        let discover = |root| Bundle::discover(cwd.clone(), None, root, crate::broker::custody::TEST_HOST).unwrap();
+        let discover = |root| discover(cwd.clone(), None, root).unwrap();
         let outside = discover(None);
         let pane = discover(Some(&cwd));
         assert_ne!(outside.digest, pane.digest);
@@ -500,11 +554,10 @@ mod tests {
 
         let file = crate::cli::ensure_commands_file(Some(&cwd));
         let run = || {
-            Bundle::discover(
+            super::tests::discover(
                 cwd.clone(),
                 Some(("build".into(), Some(cwd.clone()))),
                 Some(&cwd),
-                crate::broker::custody::TEST_HOST,
             )
             .unwrap()
         };

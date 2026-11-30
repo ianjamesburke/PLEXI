@@ -789,13 +789,15 @@ impl PlexiApp {
                 crate::host::plugin_admission::LOAD_INSTALLED_TOOL
                     | crate::host::plugin_admission::TRUST_FOLDER_TOOL
             );
+            let is_secret_folder =
+                pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
             let is_secret = crate::broker::command_secret_tool(&pending.tool)
                 && (pending.actor_id == crate::broker::principal::EXTERNAL_ID
                     || pending.tool == "secret.exec");
             let is_outside_dashboard_read = pending.tool
                 == <crate::broker::permit::ReadDashboard as crate::broker::permit::Operation>::NAME
                 && pending.actor_id == crate::broker::principal::EXTERNAL_ID;
-            let cmd_text = if is_cli_operation || is_plugin_admission || is_secret {
+            let cmd_text = if is_cli_operation || is_plugin_admission || is_secret_folder || is_secret {
                 // The summary is already a full sentence naming plugin, workspace,
                 // program and ambient authority; a tool-name prefix adds nothing.
                 pending.input_summary.clone()
@@ -831,6 +833,8 @@ impl PlexiApp {
                     )
                 } else if pending.tool == crate::host::plugin_admission::TRUST_FOLDER_TOOL {
                     "A plugin folder wants to load in Plexi".to_string()
+                } else if is_secret_folder {
+                    "A folder wants to use saved secrets".to_string()
                 } else if is_plugin_admission {
                     format!(
                         "Plugin {} is not bundled with Plexi and wants to load",
@@ -851,7 +855,7 @@ impl PlexiApp {
                         pane_send_ask_options()
                     } else if is_cli_operation {
                         cli_operation_ask_options()
-                    } else if is_plugin_admission {
+                    } else if is_plugin_admission || is_secret_folder {
                         plugin_admission_ask_options()
                     } else {
                         default_ask_options()

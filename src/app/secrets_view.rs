@@ -32,6 +32,8 @@ pub struct SecretsView {
     pending_import: Option<PendingImport>,
     picker: Arc<dyn crate::host::services::PickerService>,
     terminal_inject: Vec<String>,
+    /// Why this folder's workspace secrets are held back.
+    held: Option<(SecretTarget, String)>,
     status_msg: String,
 }
 
@@ -54,14 +56,11 @@ impl SecretsView {
             pending_import: None,
             picker: crate::host::services::default_picker_service(),
             terminal_inject: Vec::new(),
+            held: None,
             status_msg: String::new(),
         };
-        match manager::workspace_target(&app.cwd) {
-            Ok(Some(target)) => app.target = target,
-            Ok(None) => {}
-            Err(error) => app.report_error(error),
-        }
         app.refresh();
+        app.target = app.default_target();
         log::info!(
             "secrets_manager: opened cwd={} count={}",
             app.cwd.display(),
@@ -75,24 +74,59 @@ impl SecretsView {
         self.status_msg = error;
     }
 
+    /// The workspace, when its secrets may be changed here, else global.
+    fn default_target(&mut self) -> SecretTarget {
+        match manager::workspace_target(&self.cwd) {
+            Ok(Some(target)) if self.held.is_none() => return target,
+            Ok(_) => {}
+            Err(error) => self.report_error(error),
+        }
+        SecretTarget::Global
+    }
+
     fn refresh(&mut self) {
+        self.held = None;
         match manager::secret_inventory(&self.cwd, false) {
             Ok(entries) => self.entries = entries,
             Err(error) => self.report_error(error),
         }
         self.terminal_inject.clear();
         match manager::workspace_target(&self.cwd) {
-            Ok(Some(SecretTarget::Workspace { root, .. })) => {
-                match crate::workspace::secrets::WorkspaceSecrets::load(&root) {
-                    Ok(Some(router)) => self.terminal_inject = router.terminal.env.inject,
-                    Ok(None) => {}
-                    Err(error) => self.report_error(error),
-                }
-            }
-            Ok(_) => {}
+            Ok(Some(target)) => match manager::held_notice(&target) {
+                Ok(Some(held)) => self.held = Some((target, held)),
+                Ok(None) => self.load_terminal_inject(&target),
+                Err(error) => self.report_error(error),
+            },
+            Ok(None) => {}
             Err(error) => self.report_error(error),
         }
+        // Workspace edits stay off until the folder is approved.
+        if self.held.is_some()
+            && !self.form_open
+            && matches!(self.target, SecretTarget::Workspace { .. })
+        {
+            self.target = SecretTarget::Global;
+        }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    fn approved_since_held(&self) -> bool {
+        let Some((SecretTarget::Workspace { id, root }, _)) = &self.held else {
+            return false;
+        };
+        crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
+            .is_some_and(|monitor| monitor.secret_folders(id).contains(root))
+    }
+
+    fn load_terminal_inject(&mut self, target: &SecretTarget) {
+        let SecretTarget::Workspace { root, .. } = target else {
+            return;
+        };
+        match crate::workspace::secrets::WorkspaceSecrets::load(root) {
+            Ok(Some(router)) => self.terminal_inject = router.terminal.env.inject,
+            Ok(None) => {}
+            Err(error) => self.report_error(error),
+        }
     }
 
     fn begin_add(&mut self) {
@@ -231,12 +265,16 @@ impl SecretsView {
         // Preserve the existing explicit clipboard action for user/workspace
         // secrets. Folder reads retain their existing actor/click admission.
         let result = match &entry.target {
-            SecretTarget::Global => Ok(store
-                .get(&secrets::keychain_user_name(&entry.name))
-                .map_or(ReadResult::NotFound, ReadResult::Value)),
-            SecretTarget::Workspace { id, .. } => Ok(store
-                .get(&secrets::keychain_workspace_name(id, &entry.name))
-                .map_or(ReadResult::NotFound, ReadResult::Value)),
+            SecretTarget::Global | SecretTarget::Workspace { .. } => {
+                crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                    .map_err(|error| error.to_string())
+                    .and_then(|monitor| entry.target.account(&monitor, store, &entry.name))
+                    .map(|account| {
+                        store
+                            .get(&account)
+                            .map_or(ReadResult::NotFound, ReadResult::Value)
+                    })
+            }
             SecretTarget::Folder(folder) => {
                 crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
                     .map_err(|error| error.to_string())
@@ -340,6 +378,7 @@ impl SecretsView {
                 SecretTarget::Folder(_) => "Folder",
             };
             let cwd = self.cwd.clone();
+            let held = self.held.is_some();
             crate::ui::dropdown::select_value(
                 ui,
                 "secret_scope",
@@ -347,7 +386,10 @@ impl SecretsView {
                 &mut self.target,
                 || {
                     let mut options = vec![(SecretTarget::Global, "Global")];
-                    if let Ok(Some(target)) = manager::workspace_target(&cwd) {
+                    if let Some(target) = (!held)
+                        .then(|| manager::workspace_target(&cwd).ok().flatten())
+                        .flatten()
+                    {
                         options.push((target, "Workspace"));
                     }
                     if crate::release::feature_enabled(
@@ -451,6 +493,10 @@ impl SecretsView {
     }
 
     fn toggle_terminal_env(&mut self, name: &str, root: &Path) {
+        self.refresh();
+        if let Some((_, held)) = self.held.clone() {
+            return self.report_error(held);
+        }
         let enabled = !self.terminal_inject.iter().any(|key| key == name);
         match crate::workspace::secrets::write_terminal_env_inject(root, name, enabled) {
             Ok(()) => {
@@ -479,13 +525,10 @@ impl View for SecretsView {
     fn sync_cwd(&mut self, cwd: &Path) {
         if self.cwd != cwd {
             self.cwd = cwd.into();
-            if !self.form_open && self.pending_import.is_none() {
-                match manager::workspace_target(cwd) {
-                    Ok(target) => self.target = target.unwrap_or(SecretTarget::Global),
-                    Err(error) => self.report_error(error),
-                }
-            }
             self.refresh();
+            if !self.form_open && self.pending_import.is_none() {
+                self.target = self.default_target();
+            }
         }
     }
     fn background_tick(&mut self) {
@@ -592,6 +635,9 @@ impl View for SecretsView {
         if self.pick_requested {
             self.start_picker(ui.ctx());
         }
+        if self.approved_since_held() {
+            self.refresh();
+        }
         if self.copy_pending {
             self.copy_selected(ui.ctx());
         }
@@ -608,6 +654,9 @@ impl View for SecretsView {
             }
             // Fixed status space keeps async import completion from moving rows.
             labels::description_label(ui, if self.status_msg.is_empty() { "Values stay hidden. Permissions apply per caller." } else { &self.status_msg }, colors);
+            if let Some((_, held)) = &self.held {
+                labels::description_label(ui, held, colors);
+            }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("secrets_body").show(ui, |ui| {
                 if self.form_open { self.form(ui, ctx); return; }
@@ -836,7 +885,7 @@ mod tests {
         );
         *app.new_value = "canary-app-second".into();
         app.commit_add();
-        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "APP_TEST_TOKEN");
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "APP_TEST_TOKEN");
         assert_eq!(
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)
@@ -901,7 +950,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&fixture).unwrap(), bytes);
         let account =
-            crate::workspace::secrets::keychain_workspace_name(&cfg.id, "PICKER_0858_TOKEN");
+            crate::workspace::secrets::workspace_account_for_test(&cfg.id, "PICKER_0858_TOKEN");
         assert_eq!(
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)

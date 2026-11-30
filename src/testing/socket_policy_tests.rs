@@ -1752,12 +1752,12 @@ fn external_secret_set_and_delete_ask_then_apply_once() {
 #[test]
 fn pane_secret_mutations_ask_as_the_pane_within_its_root() {
     use crate::workspace::secrets::{
-        init_workspace, keychain_workspace_name, system_store, WorkspaceSecrets,
+        init_workspace, workspace_account_for_test, system_store, WorkspaceSecrets,
     };
     let mut h = HostHarness::new();
     let root = h.workspace_root();
     let cfg = init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
-    let account = keychain_workspace_name(&cfg.id, "vendor.prod");
+    let account = workspace_account_for_test(&cfg.id, "vendor.prod");
     let pane = h.add_focused_terminal();
     let peer = pane_witness(&h, pane);
     let other = tempfile::tempdir().unwrap();
@@ -1920,6 +1920,7 @@ fn workspace_secret(h: &HostHarness, id: &str, name: &str, value: &str) -> std::
     crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
         .set(&format!("plexi:{id}:{name}"), value)
         .unwrap();
+    crate::workspace::secrets::approve_workspace_for_test(&root);
     root
 }
 

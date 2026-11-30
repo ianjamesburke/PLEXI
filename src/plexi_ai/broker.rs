@@ -364,7 +364,10 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
     {
         let host = crate::broker::custody::host_process()?;
         let store = crate::workspace::secrets::system_store(&host);
+        let monitor =
+            crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())?;
         match resolve_openrouter_api_key_from_store(
+            &monitor,
             API_KEY_NAME,
             workspace_root,
             process_env.as_deref(),
@@ -390,14 +393,15 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn resolve_openrouter_api_key_from_store(
+    monitor: &crate::broker::gate::PermissionMonitor,
     api_key_env: &str,
     workspace_root: Option<&std::path::Path>,
     process_env: Option<&str>,
     store: &dyn crate::workspace::secrets::NonDestructiveStore,
 ) -> Result<Option<String>, String> {
     use crate::workspace::secrets::{
-        keychain_user_name, resolve_with_source, ResolveWithSourceOutcome, WorkspaceConfig,
-        WorkspaceSecrets,
+        bind_workspace, keychain_user_name, resolve_with_source, FolderAccess,
+        ResolveWithSourceOutcome, WorkspaceConfig, WorkspaceSecrets,
     };
 
     // Set when `resolve_with_source`'s user-scope fallback step already read
@@ -408,7 +412,18 @@ fn resolve_openrouter_api_key_from_store(
     if let Some(root) = workspace_root {
         match (WorkspaceConfig::load(root), WorkspaceSecrets::load(root)) {
             (Ok(Some(cfg)), Ok(Some(router))) => {
-                match resolve_with_source(&cfg.id, "host", api_key_env, &router, store) {
+                let workspace = match bind_workspace(monitor, store, &cfg.id, root, 0)
+                    .map_err(|error| format!("api_key_missing: {api_key_env}: {error}"))?
+                {
+                    FolderAccess::Bound(workspace) => Some(workspace),
+                    FolderAccess::Empty { .. } => None,
+                    FolderAccess::Held(held) => {
+                        held.ask_in_passing(monitor);
+                        log::info!("ai_broker: workspace secrets held back, folder not approved");
+                        return Err(format!("api_key_missing: {api_key_env}: {}", held.message()));
+                    }
+                };
+                match resolve_with_source(workspace.as_ref(), "host", api_key_env, &router, store) {
                     ResolveWithSourceOutcome::Found(found) => {
                         log::info!(
                             "ai_broker: resolved {api_key_env} from workspace secrets source={:?}",
@@ -1180,6 +1195,30 @@ mod tests {
     use super::*;
     use crate::config::{AiConfig, ResolvedModelMode, ResolvedModelModes};
     use std::sync::{Arc, Mutex};
+
+    /// The lookup for a folder the person approved.
+    #[cfg(target_os = "macos")]
+    fn resolve_openrouter_api_key_from_store(
+        api_key_env: &str,
+        workspace_root: Option<&std::path::Path>,
+        process_env: Option<&str>,
+        store: &dyn crate::workspace::secrets::NonDestructiveStore,
+    ) -> Result<Option<String>, String> {
+        let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+        if let Some((root, cfg)) = workspace_root.and_then(|root| {
+            let cfg = crate::workspace::secrets::WorkspaceConfig::load(root).ok()??;
+            Some((root, cfg))
+        }) {
+            monitor.allow_secret_folder_for_test(root, &cfg.id);
+        }
+        super::resolve_openrouter_api_key_from_store(
+            &monitor,
+            api_key_env,
+            workspace_root,
+            process_env,
+            store,
+        )
+    }
 
     /// Test broker: records every request and returns a canned response.
     pub struct CannedBroker {

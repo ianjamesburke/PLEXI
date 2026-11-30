@@ -11,8 +11,10 @@ use crate::broker::gate::{
 use crate::broker::permit::{mint_pane, Coverage, Permit, PermitError, SecretRelease};
 use crate::broker::principal::Principal;
 use crate::host::plugin_timeline::{AdmittedScope, AdmittedScopeError};
+use crate::broker::secret_folder::FolderAsk;
 use crate::workspace::secrets::{
-    NonDestructiveStore, ReadResult, SecretActor, SecretError, SecretScope,
+    bind_workspace, FolderAccess, HeldFolder, NonDestructiveStore, ReadResult, SecretActor,
+    SecretError, SecretScope,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -181,6 +183,15 @@ impl PlexiApp {
                 log::info!("{tool}: withheld before admission: {error}");
                 stream_reply(&reply, caller_denial(error));
             } else {
+                let wait = FolderWait {
+                    tool,
+                    subject: &subject,
+                    posture: posture.as_ref(),
+                    peer,
+                    reply_path: &reply,
+                    repaint: &repaint,
+                    monitor: &monitor,
+                };
                 match ask.discover_target(
                     tool,
                     name,
@@ -188,6 +199,7 @@ impl PlexiApp {
                     &subject.principal(),
                     &monitor,
                     &host,
+                    &|held| wait.approved(held),
                 ) {
                     Ok(target) => work(
                         SecretRequest {
@@ -202,6 +214,9 @@ impl PlexiApp {
                         },
                         monitor,
                     ),
+                    Err(denial) if denial["reason"] == "client_gone" => {
+                        crate::rpc::ReplyRegistry::remove(&reply.to_string_lossy())
+                    }
                     Err(denial) => stream_reply(&reply, denial),
                 }
             }
@@ -231,6 +246,12 @@ fn spawn_secret_worker(tool: &str, run: impl FnOnce() + Send + 'static) -> std::
 enum TargetError {
     #[error("{0}")]
     Unavailable(String),
+    /// The folder is not approved and the wait for its ask ended.
+    #[error("{message}")]
+    Held {
+        stopped: AdmissionStopped,
+        message: String,
+    },
     #[error("The discovered workspace {} is outside the pane context {}. Run from the workspace's own pane.", workspace.display(), pane.display())]
     OutsidePane { workspace: PathBuf, pane: PathBuf },
 }
@@ -240,6 +261,9 @@ impl From<String> for TargetError {
         Self::Unavailable(error)
     }
 }
+
+/// Waits for a held folder's ask to be answered.
+type AwaitFolder<'a> = &'a dyn Fn(HeldFolder) -> Result<(), TargetError>;
 
 /// Scope requested on the wire. Folder discovery runs on the secret worker.
 #[derive(Debug)]
@@ -311,8 +335,9 @@ impl SecretAsk {
         principal: &Principal,
         monitor: &PermissionMonitor,
         host: &HostProcess,
+        await_folder: AwaitFolder<'_>,
     ) -> Result<SecretTarget, serde_json::Value> {
-        self.target_for(tool, name, discovery_root, host).map_err(|error| {
+        self.target_for(tool, name, discovery_root, monitor, host, await_folder).map_err(|error| {
             log::info!("{tool}: scope unavailable: {error}");
             if let TargetError::OutsidePane { pane, .. } = &error {
                 monitor.note_denial(
@@ -325,6 +350,8 @@ impl SecretAsk {
                 serde_json::json!({
                     "status":"denied", "error_code":"permission_denied", "reason":error.to_string()
                 })
+            } else if let TargetError::Held { stopped, message } = &error {
+                stopped.body(Some(message))
             } else {
                 serde_json::json!({"status":"error","error":error.to_string()})
             }
@@ -336,17 +363,38 @@ impl SecretAsk {
         tool: &str,
         name: String,
         discovery_root: Option<&Path>,
+        monitor: &PermissionMonitor,
         host: &HostProcess,
+        await_folder: AwaitFolder<'_>,
     ) -> Result<SecretTarget, TargetError> {
         let scope: Result<SecretScope, String> = match self {
             Self::Bundle { cwd, command } => {
-                return Bundle::discover(cwd, command, discovery_root, host).map(|bundle| SecretTarget::Bundle(Box::new(bundle)));
+                return Bundle::discover(cwd, command, discovery_root, monitor, host, await_folder).map(|bundle| SecretTarget::Bundle(Box::new(bundle)));
             }
             Self::Global => Ok(SecretScope::Global),
             Self::Inventory(inventory) => return Ok(SecretTarget::Inventory(inventory)),
             Self::Workspace(root) => {
                 if let Some(root) = root {
                     if let Some(cfg) = crate::workspace::secrets::WorkspaceConfig::load(&root)? {
+                        let store = crate::workspace::secrets::system_store(host);
+                        match bind_workspace(monitor, store, &cfg.id, &root, 0)? {
+                            FolderAccess::Bound(_) => {}
+                            FolderAccess::Held(held) => await_folder(held)?,
+                            // Nothing of this folder's to read: the global value only.
+                            FolderAccess::Empty { .. } if tool == "secret.get" => {
+                                return Ok(SecretTarget::One {
+                                    name,
+                                    scope: SecretScope::Global,
+                                })
+                            }
+                            FolderAccess::Empty { .. } if tool == "secret.delete" => {
+                                return Err(format!("secret '{name}' not found").into())
+                            }
+                            FolderAccess::Empty { new_id: true } => {}
+                            FolderAccess::Empty { new_id: false } => {
+                                await_folder(HeldFolder::for_save(monitor, &cfg.id, &root))?
+                            }
+                        }
                         return Ok(SecretTarget::One {
                             name,
                             scope: SecretScope::Workspace { id: cfg.id, root },
@@ -445,6 +493,95 @@ enum AdmissionStopped {
     Denied,
 }
 
+impl AdmissionStopped {
+    fn body(self, message: Option<&str>) -> serde_json::Value {
+        let reason = match self {
+            Self::ClientGone => "client_gone",
+            Self::Caller(error) => return caller_denial(error),
+            Self::PeerRevoked => "revoked",
+            Self::Expired => "expired",
+            Self::Denied => "denied",
+        };
+        let mut body = serde_json::json!({"status":"denied","reason":reason});
+        if let Some(message) = message {
+            body["error"] = message.into();
+        }
+        body
+    }
+}
+
+/// One caller waiting for a held folder's ask. The ask is shared, so a caller
+/// that stops waiting leaves it open.
+struct FolderWait<'a> {
+    tool: &'static str,
+    subject: &'a Subject,
+    posture: Option<&'a crate::broker::PermissionPosture>,
+    peer: Option<PeerHop>,
+    reply_path: &'a Path,
+    repaint: &'a egui::Context,
+    monitor: &'a PermissionMonitor,
+}
+
+impl FolderWait<'_> {
+    fn approved(&self, held: HeldFolder) -> Result<(), TargetError> {
+        let stop = |stopped| {
+            log::info!("{}: folder not approved: {stopped:?}", self.tool);
+            Err(TargetError::Held {
+                stopped,
+                message: held.message(),
+            })
+        };
+        // A caller that may not use the tool puts no ask to the person.
+        if self.posture.is_some_and(|posture| posture.denies(self.tool)) {
+            return stop(AdmissionStopped::Denied);
+        }
+        let pending = match held.ask(self.monitor) {
+            FolderAsk::Approved => return Ok(()),
+            FolderAsk::Denied => return stop(AdmissionStopped::Denied),
+            FolderAsk::Waiting(pending) => pending,
+        };
+        log::info!("{}: parked on folder ask pending={pending}", self.tool);
+        self.repaint.request_repaint();
+        let deadline = std::time::Instant::now() + crate::workspace::secrets::APPROVAL_TIMEOUT;
+        let token = self.reply_path.to_string_lossy();
+        loop {
+            if let Some(stopped) =
+                wait_stopped(&token, self.subject, self.peer, deadline, false)
+            {
+                return stop(stopped);
+            }
+            match self.monitor.approval_resolution(&pending) {
+                Some(ApprovalChoice::Always) => return Ok(()),
+                Some(_) => return stop(AdmissionStopped::Denied),
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+/// Why a parked request should stop waiting, if it should.
+fn wait_stopped(
+    token: &str,
+    subject: &Subject,
+    peer: Option<PeerHop>,
+    deadline: std::time::Instant,
+    _claim: bool,
+) -> Option<AdmissionStopped> {
+    #[cfg(test)]
+    let deadline = worker_test::deadline(deadline, _claim);
+    if crate::rpc::ReplyRegistry::connected(token) != Some(true) {
+        Some(AdmissionStopped::ClientGone)
+    } else if let Err(error) = subject.current() {
+        Some(AdmissionStopped::Caller(error))
+    } else if peer.is_some_and(|peer| !peer.is_live()) {
+        Some(AdmissionStopped::PeerRevoked)
+    } else if std::time::Instant::now() >= deadline {
+        Some(AdmissionStopped::Expired)
+    } else {
+        None
+    }
+}
+
 /// Host-classified request carried into the secret worker.
 struct SecretRequest {
     host: HostProcess,
@@ -526,21 +663,7 @@ impl SecretRequest {
             }
         };
         let token = self.reply_path.to_string_lossy();
-        let stopped = |_claim: bool| {
-            #[cfg(test)]
-            let deadline = worker_test::deadline(deadline, _claim);
-            if crate::rpc::ReplyRegistry::connected(&token) != Some(true) {
-                Some(AdmissionStopped::ClientGone)
-            } else if let Err(error) = self.subject.current() {
-                Some(AdmissionStopped::Caller(error))
-            } else if self.peer.is_some_and(|peer| !peer.is_live()) {
-                Some(AdmissionStopped::PeerRevoked)
-            } else if std::time::Instant::now() >= deadline {
-                Some(AdmissionStopped::Expired)
-            } else {
-                None
-            }
-        };
+        let stopped = |claim: bool| wait_stopped(&token, &self.subject, self.peer, deadline, claim);
         let reason = loop {
             if let Some(reason) = stopped(false) {
                 break reason;
@@ -582,19 +705,11 @@ impl SecretRequest {
                 log::error!("{tool}: withdraw {id}: {error}");
             }
         }
-        let body = match reason {
-            AdmissionStopped::ClientGone => {
-                crate::rpc::ReplyRegistry::remove(&token);
-                return None;
-            }
-            AdmissionStopped::Caller(error) => caller_denial(error),
-            AdmissionStopped::PeerRevoked => {
-                serde_json::json!({"status":"denied","reason":"revoked"})
-            }
-            AdmissionStopped::Expired => serde_json::json!({"status":"denied","reason":"expired"}),
-            AdmissionStopped::Denied => serde_json::json!({"status":"denied","reason":"denied"}),
-        };
-        stream_reply(&self.reply_path, body);
+        if matches!(reason, AdmissionStopped::ClientGone) {
+            crate::rpc::ReplyRegistry::remove(&token);
+            return None;
+        }
+        stream_reply(&self.reply_path, reason.body(None));
         None
     }
 
@@ -737,6 +852,11 @@ fn stream_reply(path: &Path, body: serde_json::Value) {
         "secret: reply {} token={token}",
         if sent { "sent" } else { "lost" }
     );
+}
+
+#[cfg(test)]
+fn unexpected_wait(held: HeldFolder) -> Result<(), TargetError> {
+    panic!("the fixture folder is not approved: {}", held.message())
 }
 
 #[cfg(test)]
@@ -1179,7 +1299,7 @@ mod list_tests {
         std::fs::create_dir(&nested).unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let (hidden, parent) = (format!("HIDDEN_{suffix}"), format!("PARENT_{suffix}"));
-        let account = secrets::keychain_workspace_name(&cfg.id, &parent);
+        let account = secrets::workspace_account_for_test(&cfg.id, &parent);
         let host = crate::broker::custody::TEST_HOST;
         secrets::set_folder_secret(secrets::folder_store(host), &hidden, &nested, "fixture").unwrap();
         secrets::system_store(host).set(&account, "fixture").unwrap();
@@ -1258,14 +1378,15 @@ mod list_tests {
         let store = secrets::folder_store(host);
         let name = format!("WORKER_{}", uuid::Uuid::new_v4().simple());
         secrets::set_folder_secret(store, &name, &root, "fixture").unwrap();
+        let monitor = PermissionMonitor::ephemeral();
         let discover = || {
             super::SecretAsk::DiscoverFolder(root.clone())
-                .target_for("secret.read", name.clone(), None, host)
+                .target_for("secret.read", name.clone(), None, &monitor, host, &super::unexpected_wait)
                 .map(drop)
                 .map_err(|error| error.to_string())
         };
         let exec = || {
-            super::Bundle::discover(root.clone(), None, None, host)
+            super::Bundle::discover(root.clone(), None, None, &monitor, host, &super::unexpected_wait)
                 .map(|bundle| bundle.names.contains_key(&name))
                 .map_err(|error| error.to_string())
         };
@@ -1342,8 +1463,9 @@ mod list_tests {
         let context = target.context_id.to_string();
         h.app.router.push(target);
         let cfg = secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
+        secrets::approve_workspace_for_test(&root);
         let name = format!("CONTEXT_{}", uuid::Uuid::new_v4().simple());
-        let account = secrets::keychain_workspace_name(&cfg.id, &name);
+        let account = secrets::workspace_account_for_test(&cfg.id, &name);
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "not-for-output")
             .unwrap();
@@ -1543,6 +1665,7 @@ mod list_tests {
         let root = h.workspace_root().canonicalize().unwrap();
         let config =
             secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
+        secrets::approve_workspace_for_test(&root);
         let ancestor = format!("ANCESTOR_{}", uuid::Uuid::new_v4().simple());
         secrets::set_folder_secret(
             secrets::folder_store(crate::broker::custody::TEST_HOST),
@@ -1596,7 +1719,7 @@ mod list_tests {
                 serde_json::json!({"status":"missing","names":["REQUIRED"]})
             );
             super::worker_test::join();
-            let account = secrets::keychain_workspace_name(&config.id, "REQUIRED");
+            let account = secrets::workspace_account_for_test(&config.id, "REQUIRED");
             secrets::system_store(crate::broker::custody::TEST_HOST)
                 .set(&account, "terminal-canary")
                 .unwrap();
@@ -1676,7 +1799,14 @@ mod list_tests {
         let name = format!("DISCOVERY_{}", uuid::Uuid::new_v4().simple());
         let discover = |cwd: &std::path::Path, authority: Option<&std::path::Path>| {
             super::SecretAsk::DiscoverFolder(cwd.into())
-                .target_for("secret.read", name.clone(), authority, crate::broker::custody::TEST_HOST)
+                .target_for(
+                    "secret.read",
+                    name.clone(),
+                    authority,
+                    &PermissionMonitor::ephemeral(),
+                    crate::broker::custody::TEST_HOST,
+                    &super::unexpected_wait,
+                )
                 .map_err(|error| error.to_string())
                 .map(|target| match target {
                     super::SecretTarget::One { scope, .. } => scope.label(),
@@ -1741,9 +1871,10 @@ mod list_tests {
         let mut h = HostHarness::new();
         let ws = h.workspace_root();
         let cfg = secrets::init_workspace(&ws, &crate::config::workspace_channel_dir()).unwrap();
+        secrets::approve_workspace_for_test(&ws);
         let secret_name = "STREAM_ONLY_SECRET";
         let secret_val = "plaintext-never-hits-disk-0970";
-        let account = secrets::keychain_workspace_name(&cfg.id, secret_name);
+        let account = secrets::workspace_account_for_test(&cfg.id, secret_name);
         secrets::system_store(crate::broker::custody::TEST_HOST).set(&account, secret_val).unwrap();
 
         write_agent_role(
@@ -1851,7 +1982,8 @@ mod list_tests {
         let target_pane = h.add_focused_terminal();
         let ws = h.workspace_root();
         let cfg = secrets::init_workspace(&ws, &crate::config::workspace_channel_dir()).unwrap();
-        let account = secrets::keychain_workspace_name(&cfg.id, "FOO");
+        secrets::approve_workspace_for_test(&ws);
+        let account = secrets::workspace_account_for_test(&cfg.id, "FOO");
         secrets::system_store(crate::broker::custody::TEST_HOST).set(&account, "top-secret").unwrap();
 
         write_agent_role(
@@ -1974,7 +2106,7 @@ mod list_tests {
         let target_pane = h.add_focused_terminal();
         let ws = h.workspace_root();
         let cfg = secrets::init_workspace(&ws, &crate::config::workspace_channel_dir()).unwrap();
-        let account = secrets::keychain_workspace_name(&cfg.id, "QUAL");
+        let account = secrets::workspace_account_for_test(&cfg.id, "QUAL");
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "qual-secret")
             .unwrap();
@@ -2245,8 +2377,9 @@ mod list_tests {
         let root = h.workspace_root();
         let channel_dir = crate::config::workspace_channel_dir();
         let config = secrets::init_workspace(&root, &channel_dir).unwrap();
+        secrets::approve_workspace_for_test(&root);
         let name = "WORKSPACE_REPUBLISHED_1716";
-        let account = secrets::keychain_workspace_name(&config.id, name);
+        let account = secrets::workspace_account_for_test(&config.id, name);
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "original-workspace-canary")
             .unwrap();
@@ -2403,7 +2536,8 @@ mod list_tests {
                 .child_pid()
         };
         let cfg = secrets::init_workspace(&ws, &crate::config::workspace_channel_dir()).unwrap();
-        let account = secrets::keychain_workspace_name(&cfg.id, "BAR");
+        secrets::approve_workspace_for_test(&ws);
+        let account = secrets::workspace_account_for_test(&cfg.id, "BAR");
         secrets::system_store(crate::broker::custody::TEST_HOST).set(&account, "bar-secret").unwrap();
 
         write_agent_role(
@@ -3230,11 +3364,12 @@ mod cli_tests {
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let root = f.h.workspace_root().canonicalize().unwrap();
         let cfg = secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
+        secrets::approve_workspace_for_test(&root);
         secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), "LOCAL", &root, "host-canary").unwrap();
         secrets::write_terminal_env_inject(&root, "EXTRA", true).unwrap();
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(
-                &secrets::keychain_workspace_name(&cfg.id, "EXTRA"),
+                &secrets::workspace_account_for_test(&cfg.id, "EXTRA"),
                 "terminal-canary",
             )
             .unwrap();

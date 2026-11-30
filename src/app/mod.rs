@@ -1908,6 +1908,13 @@ impl PlexiApp {
             .err()
             .filter(|error| error.save_block().is_some())
             .cloned();
+        // Before any pane is restored, so a terminal open today keeps its names.
+        if workspace_load_failure.is_none() {
+            seed_secret_folders(
+                &profile_dir,
+                loaded.as_ref().map_or(&[], |ws| ws.contexts.as_slice()),
+            );
+        }
         if let Ok(ws) = loaded {
             if let Some(restored) = restore_workspace(
                 ws,
@@ -5991,6 +5998,28 @@ pub(crate) struct RestoredWorkspace {
     pub minimap_visible: bool,
     pub next_pane_id: u64,
     pub next_window_id: u64,
+}
+
+/// Hand the saved layout's workspaces to the one-time approved-folder seed.
+fn seed_secret_folders(profile_dir: &std::path::Path, contexts: &[crate::host::context::Context]) {
+    let monitor = match crate::broker::gate::PermissionMonitor::for_profile(profile_dir) {
+        Ok(monitor) => monitor,
+        Err(error) => {
+            log::error!("secret_folder: seed skipped: {error}");
+            return;
+        }
+    };
+    let folders: std::collections::BTreeSet<_> = contexts
+        .iter()
+        .filter(|context| registry::is_workspace_root_candidate(&context.root))
+        .filter_map(|context| {
+            let folder = std::fs::canonicalize(&context.root).ok()?;
+            let config = crate::workspace::secrets::WorkspaceConfig::load(&folder).ok()??;
+            (!crate::workspace::secrets::workspace_id_is_reserved(&config.id))
+                .then_some((folder, config.id))
+        })
+        .collect();
+    monitor.seed_secret_folders(&folders.into_iter().collect::<Vec<_>>());
 }
 
 /// Reconstruct windows, contexts, heartbeats, and focus state from a loaded

@@ -918,6 +918,7 @@ fn secret_socket_admission_matrix() {
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     crate::workspace::secrets::init_workspace(&root, &crate::config::workspace_channel_dir())
         .unwrap();
+    crate::workspace::secrets::approve_workspace_for_test(&root);
     let commands = crate::cli::ensure_commands_file(Some(&root));
     std::fs::write(
         commands,

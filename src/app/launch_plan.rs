@@ -2842,7 +2842,7 @@ mod tests {
     const TERMINAL_SECRET_FIXTURE_VALUE: &str = "fixture-terminal-secret-1834";
 
     fn terminal_secret_workspace(root: &Path, name: &str) {
-        use crate::workspace::secrets::{keychain_workspace_name, system_store};
+        use crate::workspace::secrets::{workspace_account_for_test, system_store};
 
         let id = root.file_name().unwrap().to_str().unwrap();
         let channel = root.join(crate::config::workspace_channel_dir());
@@ -2855,10 +2855,11 @@ mod tests {
         .unwrap();
         system_store(crate::broker::custody::TEST_HOST)
             .set(
-                &keychain_workspace_name(id, name),
+                &workspace_account_for_test(id, name),
                 TERMINAL_SECRET_FIXTURE_VALUE,
             )
             .unwrap();
+        crate::workspace::secrets::approve_workspace_for_test(root);
     }
 
     #[test]
@@ -3002,6 +3003,19 @@ mod tests {
         assert_eq!(observed.get(&agent), Some(&(None, false)));
     }
 
+    fn monitor_of(h: &HostHarness) -> std::sync::Arc<crate::broker::gate::PermissionMonitor> {
+        crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap()
+    }
+
+    fn folder_asks(h: &HostHarness) -> Vec<crate::broker::gate::PendingView> {
+        monitor_of(h)
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
+            .collect()
+    }
+
     /// What a Finder duplicate does: every file, at a new path.
     fn copy_folder(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -3095,9 +3109,10 @@ mod tests {
         );
     }
 
-    /// Renaming a project on the same disk keeps its terminals' secrets.
+    /// A renamed project is at a path nobody approved: withheld, one ask, and
+    /// one Allow brings the same stored value back.
     #[test]
-    fn launch_plan_terminal_secrets_follow_a_same_disk_move() {
+    fn launch_plan_terminal_secrets_follow_a_same_disk_move_after_one_allow() {
         let mut h = HostHarness::new();
         h.add_test_pane();
         let parent = tempfile::tempdir().unwrap();
@@ -3112,9 +3127,18 @@ mod tests {
         std::fs::rename(&before, &after).unwrap();
         h.app.set_context_root(after.clone(), None);
         let launch = spec(&h, "split_h", None, None);
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1, "one ask per folder and id: {asks:?}");
+        assert!(asks[0].input_summary.contains("no longer there"), "{asks:?}");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Always,
+            )
+            .unwrap();
         let moved = launch_observed(&mut h, &launch);
-        assert!(moved.reads.iter().any(|(kind, root)| *kind == "terminal"
-            && *root == crate::platform::path::canonical_or_self(&after)));
         assert_eq!(
             moved.env.get(secret).map(String::as_str),
             Some(TERMINAL_SECRET_FIXTURE_VALUE)
@@ -3255,6 +3279,9 @@ mod tests {
         let profile2 = tempfile::tempdir().unwrap();
         let pane = {
             let mut h = HostHarness::from_profile_dir(profile2.path());
+            for root in [&first, &last] {
+                crate::workspace::secrets::approve_workspace_for_test(root.path());
+            }
             let pane = h.add_focused_terminal();
             h.app.set_context_root(first.path().to_path_buf(), None);
             h.app.set_context_root(last.path().to_path_buf(), None);
@@ -3318,6 +3345,8 @@ mod tests {
         let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
         assert_eq!(seen.get(&pane), Some(&(false, false)));
         restored.app.set_context_root(after.clone(), None);
+        // The new path needs its own approval (stint 1878).
+        crate::workspace::secrets::approve_workspace_for_test(&after);
         let launch = spec(&restored, "split_h", None, None);
         let fresh = launch_observed(&mut restored, &launch);
         assert!(fresh.env.contains_key(secret));
@@ -4208,7 +4237,7 @@ mod tests {
             &crate::config::workspace_channel_dir(),
         )
         .unwrap();
-        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "GRANT_1632");
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "GRANT_1632");
         crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "not-for-output")
             .unwrap();

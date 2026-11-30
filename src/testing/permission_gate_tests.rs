@@ -2241,6 +2241,9 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
     let cfg_a = secrets::init_workspace(&root_a, &channel_dir).unwrap();
     let cfg_b = secrets::init_workspace(&root_b, &channel_dir).unwrap();
     let cfg_nested = secrets::init_workspace(&nested_b, &channel_dir).unwrap();
+    for root in [&root_a, &root_b, &nested_b] {
+        secrets::approve_workspace_for_test(root);
+    }
 
     let _exp =
         crate::release::set_test_experiments(&[
@@ -2253,19 +2256,19 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
 
     sys_store
         .set(
-            &secrets::keychain_workspace_name(&cfg_a.id, "SECRET_A"),
+            &secrets::workspace_account_for_test(&cfg_a.id, "SECRET_A"),
             "canary-a-0888",
         )
         .unwrap();
     sys_store
         .set(
-            &secrets::keychain_workspace_name(&cfg_b.id, "SECRET_B"),
+            &secrets::workspace_account_for_test(&cfg_b.id, "SECRET_B"),
             "canary-b-0888",
         )
         .unwrap();
     sys_store
         .set(
-            &secrets::keychain_workspace_name(&cfg_nested.id, "SECRET_NESTED"),
+            &secrets::workspace_account_for_test(&cfg_nested.id, "SECRET_NESTED"),
             "canary-nested-0888",
         )
         .unwrap();

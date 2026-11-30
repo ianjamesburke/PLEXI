@@ -839,6 +839,11 @@ pub struct PermissionMonitor {
     /// False after an integrity fault or with the seal key unreadable; every
     /// retirement path, the sweep included, checks it (stint 1383).
     retire_trusted: std::sync::atomic::AtomicBool,
+    /// The verified audit predates the approved-folder list, so this start may
+    /// seed it once (`secret_folder`).
+    pub(super) seed_folders_due: AtomicBool,
+    /// Folder and workspace id pairs the person denied since the host started.
+    pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
     /// "Allow once" when the accesskit tree has not published that label.
     sheet_buttons: Mutex<Vec<SheetButton>>,
@@ -1218,6 +1223,10 @@ impl PermissionMonitor {
             Some(*host),
         );
         if let Ok(history) = history {
+            monitor.seed_folders_due.store(
+                faults.is_empty() && super::seal::predates_secret_folders(&history),
+                Ordering::SeqCst,
+            );
             monitor.restore_audit_window(&history);
         }
         // Restore before filing new seal faults or clearing an untrusted seal
@@ -1443,6 +1452,8 @@ impl PermissionMonitor {
             retire_trigger: Mutex::new(""),
             retire_failed: Mutex::new(std::collections::BTreeSet::new()),
             retire_trusted: std::sync::atomic::AtomicBool::new(true),
+            seed_folders_due: AtomicBool::new(false),
+            refused_folders: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
             sheet_published_epoch: AtomicU64::new(0),
@@ -1566,6 +1577,12 @@ impl PermissionMonitor {
         posture: Option<&crate::broker::PermissionPosture>,
     ) -> Admission {
         self.admit_inner(req, posture, None, None)
+    }
+
+    /// Admit a request whose approval shows `disclosure` in place of its
+    /// argument JSON. Display only, never part of a binding.
+    pub(super) fn admit_disclosed(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
+        self.admit_inner(req, None, Some(disclosure), None)
     }
 
     /// Admit one typed CLI operation. `disclosure` is the text the approval
@@ -1977,7 +1994,7 @@ impl PermissionMonitor {
     }
 
     /// The exact binding a request is decided on.
-    fn exact_binding(&self, req: &AdmitRequest<'_>, fingerprint: String) -> ExactBinding {
+    pub(super) fn exact_binding(&self, req: &AdmitRequest<'_>, fingerprint: String) -> ExactBinding {
         let (resource_scope, resource_id) = resource_of(req.tool, req.input_json);
         ExactBinding {
             agent_run: None,
@@ -2398,17 +2415,22 @@ impl PermissionMonitor {
             .to_string());
         }
         // Plugin code is allowed for one exact copy or folder, or not at all
-        // (stint 1398); a once or session load has no meaning for a scan.
-        if pending.binding.target_type == TargetType::Package
+        // (stint 1398); a once or session load has no meaning for a scan. A
+        // folder's use of saved secrets is the same kind of decision.
+        if is_standing_place(&pending.binding)
             && matches!(
                 choice,
                 ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::AllowTool
             )
         {
-            return Err(
-                "loading a plugin is allowed or denied, never once: choose Allow or Deny"
-                    .to_string(),
-            );
+            let what = if pending.binding.target_type == TargetType::Package {
+                "loading a plugin"
+            } else {
+                "a folder's use of saved secrets"
+            };
+            return Err(format!(
+                "{what} is allowed or denied, never once: choose Allow or Deny"
+            ));
         }
         if matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways) {
             let grant_id = if choice == ApprovalChoice::DenyAlways {
@@ -2417,6 +2439,16 @@ impl PermissionMonitor {
             } else {
                 String::new()
             };
+            if let (super::secret_folder::USE_FOLDER_TOOL, Some(_), Some(id)) = (
+                pending.tool.as_str(),
+                evidence,
+                pending.binding.resource_id.clone(),
+            ) {
+                self.refused_folders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((pending.binding.workspace_root.clone(), id));
+            }
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2480,6 +2512,9 @@ impl PermissionMonitor {
             // 1279 owns content binding).
             ApprovalChoice::Always if pending.binding.target_type == TargetType::Package => {
                 (GrantDuration::PackageIdentity, None, None)
+            }
+            ApprovalChoice::Always if is_standing_place(&pending.binding) => {
+                (GrantDuration::Path, None, None)
             }
             ApprovalChoice::Always => (
                 GrantDuration::Always,
@@ -5346,7 +5381,7 @@ impl PermissionMonitor {
     }
 
     /// Commit one mutation and advance the monitor epoch if it went live.
-    fn commit_grants<T>(
+    pub(super) fn commit_grants<T>(
         &self,
         mutation: &'static str,
         persist: Persist,
@@ -5356,7 +5391,7 @@ impl PermissionMonitor {
     }
 
     /// [`Self::commit_grants`] under the guard that checked the rows.
-    fn commit_held<T>(
+    pub(super) fn commit_held<T>(
         &self,
         mut store: std::sync::MutexGuard<'_, GrantStore>,
         mutation: &'static str,
@@ -6722,7 +6757,7 @@ impl PermissionMonitor {
         }
     }
 
-    fn audit(&self, fact: &AuditFact) -> Result<(), String> {
+    pub(super) fn audit(&self, fact: &AuditFact) -> Result<(), String> {
         let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.audit_locked(fact)
     }
@@ -7067,6 +7102,13 @@ fn is_plugin_capability(binding: &ExactBinding) -> bool {
     binding.actor.kind() == ActorType::Plugin && binding.target_type == TargetType::Capability
 }
 
+/// A decision about a place that stands until revoked: never once, and with
+/// no expiry.
+fn is_standing_place(binding: &ExactBinding) -> bool {
+    binding.target_type == TargetType::Package
+        || binding.target_id == super::secret_folder::USE_FOLDER_TOOL
+}
+
 fn same_pending(row: &Pending, binding: &ExactBinding) -> bool {
     if binding
         .target_type
@@ -7154,6 +7196,14 @@ pub(crate) fn resource_of(tool: &str, input_json: &str) -> (ResourceScope, Optio
             .and_then(|item| item.as_str())
             .map(str::to_string);
         return (ResourceScope::Workspace, scope);
+    }
+    if tool == super::secret_folder::USE_FOLDER_TOOL {
+        let id = parsed
+            .as_ref()
+            .and_then(|value| value.get("workspace_id"))
+            .and_then(|item| item.as_str())
+            .map(str::to_string);
+        return (ResourceScope::Path, id);
     }
     if tool == "secret.exec" {
         let resource = parsed.as_ref().and_then(|input| {

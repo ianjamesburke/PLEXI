@@ -480,8 +480,23 @@ pub(crate) fn build_env_with_secrets(
                 #[cfg(test)]
                 secret_reads::record("terminal", root);
                 let store = crate::workspace::secrets::system_store(host);
-                match crate::workspace::secrets::resolve_terminal_env(root, store) {
-                    Ok(resolved) => {
+                let resolved =
+                    crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                        .map_err(|error| error.to_string())
+                        .and_then(|monitor| {
+                            let resolved = crate::workspace::secrets::resolve_terminal_env(
+                                &monitor, root, store,
+                            )?;
+                            if let crate::workspace::secrets::TerminalEnv::Held(held) = &resolved {
+                                held.ask_in_passing(&monitor);
+                            }
+                            Ok(resolved)
+                        });
+                match resolved {
+                    Ok(crate::workspace::secrets::TerminalEnv::Held(_)) => {
+                        "withheld_unapproved_root"
+                    }
+                    Ok(crate::workspace::secrets::TerminalEnv::Resolved(resolved)) => {
                         for (key, value) in resolved {
                             if !is_shell_env_name(&key) {
                                 log::warn!(

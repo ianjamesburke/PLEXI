@@ -20,6 +20,7 @@ pub(crate) mod pane_authority;
 pub(crate) mod permit;
 pub mod principal;
 pub(crate) mod seal;
+pub(crate) mod secret_folder;
 mod staged;
 
 use crate::app::permissions::{Capability, PermissionState, PermissionStore};
