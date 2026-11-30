@@ -77,10 +77,39 @@ fn pat_strings(pat: &syn::Pat, out: &mut BTreeSet<String>) {
     }
 }
 
-/// String patterns of every `match message_type { .. }` in non-test code.
+fn is_inline_message_type(expr: &syn::Expr) -> bool {
+    let syn::Expr::MethodCall(and_then) = expr else {
+        return false;
+    };
+    let syn::Expr::MethodCall(get) = and_then.receiver.as_ref() else {
+        return false;
+    };
+    let Some(syn::Expr::Path(as_str)) = and_then.args.first() else {
+        return false;
+    };
+    let Some(syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(key),
+        ..
+    })) = get.args.first()
+    else {
+        return false;
+    };
+
+    get.method == "get"
+        && get.args.len() == 1
+        && key.value() == "type"
+        && and_then.method == "and_then"
+        && and_then.args.len() == 1
+        && as_str.path.segments.len() == 2
+        && as_str.path.segments[0].ident == "Value"
+        && as_str.path.segments[1].ident == "as_str"
+}
+
+/// String patterns from `match message_type` and the decoder's inline type lookup.
 #[derive(Default)]
 struct MessageTypeMatches {
     kinds: BTreeSet<String>,
+    in_decode_loop: bool,
 }
 
 impl<'ast> Visit<'ast> for MessageTypeMatches {
@@ -89,8 +118,16 @@ impl<'ast> Visit<'ast> for MessageTypeMatches {
             syn::visit::visit_item_mod(self, item);
         }
     }
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let was_in_decode_loop = self.in_decode_loop;
+        self.in_decode_loop = item.sig.ident == "decode_loop";
+        syn::visit::visit_item_fn(self, item);
+        self.in_decode_loop = was_in_decode_loop;
+    }
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        if matches!(&*node.expr, syn::Expr::Path(p) if p.path.is_ident("message_type")) {
+        if matches!(&*node.expr, syn::Expr::Path(p) if p.path.is_ident("message_type"))
+            || (self.in_decode_loop && is_inline_message_type(&node.expr))
+        {
             for arm in &node.arms {
                 pat_strings(&arm.pat, &mut self.kinds);
             }
