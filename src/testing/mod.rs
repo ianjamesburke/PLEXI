@@ -1116,6 +1116,8 @@ mod agent_chat_tests;
 mod agent_result_tests;
 #[cfg(all(test, unix))]
 mod agent_submission_tests;
+#[cfg(all(test, unix))]
+mod host_launch_env_tests;
 
 #[cfg(test)]
 mod agent_security_tests;
