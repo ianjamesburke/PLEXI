@@ -453,6 +453,10 @@ clean-stale-targets:
 reap-merged-worktrees mode="":
     bash scripts/reap-merged-worktrees.sh {{mode}}
 
+# List PLEXI build dirs on the build volume whose worktree is gone; `delete` removes them.
+sweep-build-dirs mode="":
+    python3 scripts/build_volume.py sweep {{mode}}
+
 # Run `cargo clean` in every worktree to reclaim incremental/debug artifacts.
 # Deps cache is preserved (only removes target/debug and incremental/).
 # Use when disk is low and you don't want to full-clean.
@@ -555,6 +559,7 @@ test-infra-scripts: test-build-inputs
     uv run --no-project python scripts/test_run_logged.py
     uv run --no-project python scripts/test_build_lifecycle.py
     uv run --no-project python scripts/test_build_cache_sources.py
+    uv run --no-project python scripts/test_build_volume.py
     uv run --no-project python scripts/test_distribution_cache.py
     uv run --no-project python scripts/test_publish_pr_image.py
     uv run --no-project python scripts/test_probe_one_note_authority.py

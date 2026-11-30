@@ -139,6 +139,10 @@ do_cleanup() {
     echo "==> Cleaning up PR #$PR lane artifacts"
     just channel-clean "pr-${PR}"
     if git worktree list --porcelain | grep -Fqx "worktree $WORKTREE_PATH"; then
+        # Asked before the lane goes: Cargo cannot name its build dir afterwards.
+        local BUILD_DIR
+        BUILD_DIR=$(python3 "$SCRIPT_DIR/build_volume.py" path "$WORKTREE_PATH") ||
+            echo "NOTICE: build dir of $WORKTREE_PATH unknown; after cleanup run: just sweep-build-dirs delete" >&2
         # Git removes ignored files even without --force. Keep the entire lane
         # when they exist, and allow the merged stint to close truthfully.
         local IGNORED
@@ -154,6 +158,10 @@ do_cleanup() {
         fi
         echo "==> Retiring lane with recognized generated artifacts (if present)"
         git worktree remove "$WORKTREE_PATH"
+        if [ -n "$BUILD_DIR" ]; then
+            python3 "$SCRIPT_DIR/build_volume.py" discard "$BUILD_DIR" "$WORKTREE_PATH" ||
+                echo "NOTICE: build dir $BUILD_DIR not removed; run: just sweep-build-dirs delete" >&2
+        fi
     fi
     # Compare-and-delete: a commit made on the lane after the checks above
     # keeps the branch. update-ref does not check worktrees, so refuse first.

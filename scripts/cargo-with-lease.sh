@@ -47,6 +47,11 @@ if [[ "${1:-}" == "--class" ]]; then
 fi
 export PLEXI_CARGO_JOB_CLASS="$job_class"
 
+# Refuse before any compile when the configured build volume is unusable, and log
+# where this build writes (contract in scripts/build_volume.py). Runs before the
+# nesting guard: a nested call may build a different tree.
+python3 "$(dirname "${BASH_SOURCE[0]}")/build_volume.py" check
+
 # Inside a persistent build-cache slot, register this tree's sources before
 # Cargo checks freshness, so the slot never serves an artifact compiled from
 # another worktree's sources (stint 1630; contract in scripts/build-cache.py).

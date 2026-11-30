@@ -175,6 +175,14 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
     continue
   fi
 
+  # Once the worktree is gone, Cargo can no longer say which build dir on the
+  # build volume was its own.
+  if ! build_dir=$(python3 "$REPO_ROOT/scripts/build_volume.py" path "$wt_path"); then
+    echo "  KEEP  $name  ($branch — MERGED but its build dir could not be checked; error on stderr)"
+    ((kept++)) || true
+    continue
+  fi
+
   # Gate 4: no ignored files beyond generated artifacts. Last, so the answer is
   # fresh when the worktree is removed.
   if ! ignored=$(python3 "$REPO_ROOT/scripts/cleanup-ignored.py" "$wt_path"); then
@@ -195,6 +203,11 @@ for wt_path in "$WORKTREES_DIR"/feature/* "$WORKTREES_DIR"/fix/* "$WORKTREES_DIR
   else
     echo "  reap  $name  ($branch — MERGED, clean, pushed)"
     (cd "$REPO_ROOT" && wtp remove --with-branch --force-branch -- "$name")
+    # After the worktree, so deleting it cannot make gate 4's answer stale.
+    if [[ -n "$build_dir" ]]; then
+      python3 "$REPO_ROOT/scripts/build_volume.py" discard "$build_dir" "$wt_path" ||
+        echo "warn: build dir $build_dir not removed (error above); run: just sweep-build-dirs delete" >&2
+    fi
   fi
   ((removed++)) || true
 done

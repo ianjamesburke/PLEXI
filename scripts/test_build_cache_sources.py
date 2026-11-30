@@ -46,7 +46,8 @@ class Fixture(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.env = {**utf8_env(), 'PLEXI_BUILD_CACHE_ROOT': str(self.root / 'cache'),
                     'PLEXI_BUILD_MIN_FREE_BYTES': '1', 'PLEXI_CARGO_LOCK': str(self.root / 'lease/lock'),
-                    'CARGO_TERM_COLOR': 'never'}
+                    # The fixture has no .gitignore; a __pycache__ would count as a source.
+                    'PYTHONDONTWRITEBYTECODE': '1', 'CARGO_TERM_COLOR': 'never'}
         for name in ('CARGO_TARGET_DIR', 'PLEXI_BUILD_CACHE_SLOT', 'PLEXI_BUILD_CACHE_RUN',
                      'PLEXI_BUILD_CACHE_OWNER', 'PLEXI_BUILD_TEST_CHANNEL', 'PLEXI_BUILD_TELEMETRY'):
             self.env.pop(name, None)
@@ -56,7 +57,7 @@ class Fixture(unittest.TestCase):
         write(self.repo / 'app/src/main.rs', 'fn main() { println!("{}", lib::SOURCE); }\n')
         write(self.repo / 'crates/lib/Cargo.toml', '[package]\nname = "lib"\nversion = "0.1.0"\nedition = "2021"\n')
         write(self.repo / 'crates/lib/src/lib.rs', 'pub const SOURCE: &str = "one";\n')
-        for script in ('build-cache.py', 'cargo-with-lease.sh'):
+        for script in ('build-cache.py', 'build_volume.py', 'cargo-with-lease.sh'):
             write(self.repo / 'scripts' / script, (ROOT / 'scripts' / script).read_text())
         self.git('init', '-q', '-b', 'main')
         self.call('cargo', 'generate-lockfile', cwd=self.repo)

@@ -18,23 +18,32 @@ fi
 trim() {
   local dir="$1"
   local label="$2"
-  if [[ ! -d "$dir/target/debug" ]]; then
+  local build
+  build=$(python3 "$REPO_ROOT/scripts/build_volume.py" path "$dir") ||
+    echo "warn: build dir of $dir left alone (error above)" >&2
+  [[ -n "$build" ]] && trim_dir "$build" "$label build dir"
+  trim_dir "$dir/target" "$label"
+}
+
+trim_dir() {
+  local target="$1" label="$2"
+  if [[ ! -d "$target/debug" ]]; then
     echo "  skip  $label (nothing to reclaim)"
     return
   fi
   local before
-  before=$(du -sh "$dir/target" 2>/dev/null | cut -f1)
+  before=$(du -sh "$target" 2>/dev/null | cut -f1)
   if [[ "$MODE" == "dry-run" ]]; then
     local reclaim
-    reclaim=$(du -sh "$dir/target/debug" 2>/dev/null | cut -f1)
+    reclaim=$(du -sh "$target/debug" 2>/dev/null | cut -f1)
     echo "  would  $label  (target $before, reclaims $reclaim)"
     return
   fi
   # Remove debug and incremental dirs directly — faster than cargo clean
   # and avoids needing a Cargo.toml in scope.
-  rm -rf "$dir/target/debug" "$dir/target/.rustc_info.json"
+  rm -rf "$target/debug" "$target/.rustc_info.json"
   local after
-  after=$(du -sh "$dir/target" 2>/dev/null | cut -f1)
+  after=$(du -sh "$target" 2>/dev/null | cut -f1)
   echo "  trim  $label  ($before → $after)"
 }
 

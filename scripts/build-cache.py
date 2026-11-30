@@ -15,6 +15,9 @@ import time
 import tomllib
 import uuid
 
+import build_volume
+from build_volume import tree_bytes
+
 MARKER = "plexi-owned-build-cache-v1"
 GIB = 1024**3
 # Defaults; both overridable (stint 1495). Documented in src/testing/TESTING.md.
@@ -66,24 +69,16 @@ def require_free_space(path, floor, free=None):
     print(f"build-cache: free_bytes={free} floor_bytes={floor} volume={path}", flush=True)
 
 
-def tree_bytes(path):
-    """Bytes in regular files under `path`. Another lane's cargo may be writing
-    there: a file or directory that vanishes mid-walk counts as nothing."""
-    total = 0
-    for directory, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                info = os.lstat(os.path.join(directory, name))
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-    return total
-
-
 def seed_codex(source, worktree):
-    """Clone a warm debug tree before launching Codex in a fresh worktree."""
-    target = worktree / "target"
+    """Clone a warm debug tree before launching Codex in a fresh worktree.
+
+    `source` is named `<warm tree>/target/<profile>`. With a build volume, the
+    intermediates of both trees are in their build dirs there instead."""
+    warm, lane = build_volume.locate_own(source.parent.parent), build_volume.locate_own(worktree)
+    if warm and warm.volume:
+        source = warm.build / source.name
+    target = lane.build if lane and lane.volume else worktree / "target"
+    volume = build_volume.existing(target.parent)
     if target.is_symlink() or (target.exists() and (not target.is_dir() or any(target.iterdir()))):
         print(f"build-cache: skip Codex seed: target already populated path={target}", flush=True)
         return
@@ -91,10 +86,10 @@ def seed_codex(source, worktree):
     if source.is_symlink() or fingerprints.is_symlink() or not fingerprints.is_dir():
         print(f"build-cache: skip Codex seed: no warm target path={source}", flush=True)
         return
-    if (sys.platform != "darwin" or source.stat().st_dev != worktree.stat().st_dev
-            or subprocess.run(["/bin/df", "-T", "apfs", str(worktree)],
+    if (sys.platform != "darwin" or source.stat().st_dev != volume.stat().st_dev
+            or subprocess.run(["/bin/df", "-T", "apfs", str(volume)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
-        print("build-cache: skip Codex seed: source and worktree need the same APFS volume", flush=True)
+        print("build-cache: skip Codex seed: source and destination need the same APFS volume", flush=True)
         return
 
     floor = positive_bytes("PLEXI_BUILD_MIN_FREE_BYTES", DEFAULT_MIN_FREE_BYTES)
@@ -110,16 +105,16 @@ def seed_codex(source, worktree):
                 print(f"build-cache: skip Codex seed: warm target busy path={source}", flush=True)
                 return
         size = tree_bytes(source)
-        free = free_bytes(worktree)
+        free = free_bytes(volume)
         if free - size < floor:
             print(f"build-cache: skip Codex seed: free_bytes={free} reserve_bytes={size} "
                   f"PLEXI_BUILD_MIN_FREE_BYTES={floor}", flush=True)
             return
-        target.mkdir(exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".seed-", dir=target) as stage:
             debug = Path(stage) / "debug"
             subprocess.run(["/bin/cp", "-c", "-R", str(source), str(debug)], check=True)
-            require_free_space(worktree, floor)
+            require_free_space(volume, floor)
 
             # Cargo keys path packages by relative source paths and mtimes.
             # Force a rebuild even if a different checkout has older files.
@@ -155,6 +150,8 @@ def prune_slot(slot):
                     inner.unlink()
         else:
             shutil.rmtree(child)
+    if not any(target.iterdir()):
+        target.rmdir()  # Cargo creates it again, marked as excluded from backups
     freed = before - tree_bytes(target)
     print(f"build-cache: pruned slot={slot} freed_bytes={freed} kept={ARTIFACT if keep.is_file() else 'nothing'}",
           flush=True)
@@ -358,6 +355,17 @@ def sync_from_environment():
     return 0
 
 
+def cache_root():
+    """Where slots live: the explicit override, the build volume, or the home cache.
+    A configured volume that is unusable refuses here, before anything is created."""
+    override = os.environ.get("PLEXI_BUILD_CACHE_ROOT")
+    if override is not None:
+        build_volume.verify(override)
+        return Path(override)
+    volume = build_volume.machine_volume()
+    return volume / "plexi-build" if volume else Path.home() / ".cache/plexi-build"
+
+
 def run(channel, command):
     if not any(channel.startswith(prefix) and channel[len(prefix):].isascii() and channel[len(prefix):].isdigit() for prefix in ("pr-", "task-")):
         raise ValueError("expected pr-<number> or task-<number>")
@@ -371,7 +379,7 @@ def run(channel, command):
         raise ValueError("task cache owner must match task")
     common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
     namespace = hashlib.sha256(common.encode()).hexdigest()[:16]
-    base = Path(os.environ.get("PLEXI_BUILD_CACHE_ROOT", str(Path.home() / ".cache/plexi-build"))) / namespace
+    base = cache_root() / namespace
     base.mkdir(parents=True, exist_ok=True)
     if base.is_symlink():
         raise ValueError("cache namespace must not be a symlink")
@@ -432,12 +440,14 @@ def run(channel, command):
                     if total > maximum:
                         print(f"build-cache: prune owned oversized slot bytes={total}", flush=True)
                         total -= prune_slot(slot)
-                    target.mkdir(exist_ok=True)
                     prune_to_cap(base.parent, total_cap, keep=slot)
                     require_free_space(base, floor)
                     (slot / "last-channel").write_text(owner)
                     run_id = uuid.uuid4().hex
-                    env = {**os.environ, "CARGO_TARGET_DIR": str(target),
+                    # Cargo creates `target` itself: only a directory Cargo creates is
+                    # marked as excluded from backups. The build dir is pinned so a
+                    # machine-wide build-dir cannot move output out of the slot.
+                    env = {**os.environ, "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
                            "PLEXI_BUILD_TELEMETRY": str(slot / "telemetry.jsonl"),
                            "PLEXI_BUILD_CACHE_SLOT": str(slot), "PLEXI_BUILD_CACHE_RUN": run_id}
                     if channel.startswith("pr-"):

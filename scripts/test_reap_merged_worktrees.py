@@ -1,4 +1,5 @@
 """reap-merged-worktrees.sh fixtures in temporary repositories with stubbed gh and wtp."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -7,8 +8,11 @@ import sys
 import tempfile
 import unittest
 
+from fake_build_volume import fake_source
+
 SCRIPT = Path(__file__).resolve().parent / 'reap-merged-worktrees.sh'
 CLASSIFIER = SCRIPT.parent / 'cleanup-ignored.py'
+BUILD_VOLUME = SCRIPT.parent / 'build_volume.py'
 
 # Like wtp 2.10.3, select the first managed worktree whose branch, basename,
 # or name relative to the configured base matches. Record what would be removed.
@@ -28,6 +32,9 @@ for block in blocks[1:]:
     if name in (branch, path.name, str(path.relative_to(base))):
         with open(os.environ['REMOVED_FILE'], 'a') as log:
             print(path, file=log)
+        if os.environ.get('WTP_REMOVES'):
+            print('build dir present:', os.path.exists(os.environ['WTP_REMOVES']))
+            subprocess.check_call(['git', 'worktree', 'remove', '--force', str(path)])
         sys.exit(0)
 sys.exit(f'worktree not found: {name}')
 """
@@ -42,7 +49,7 @@ class Reap(unittest.TestCase):
         self.bin = root / 'bin'
         self.bin.mkdir()
         (self.repo / 'scripts').mkdir(parents=True)
-        for source in (SCRIPT, CLASSIFIER):
+        for source in (SCRIPT, CLASSIFIER, BUILD_VOLUME):
             (self.repo / 'scripts' / source.name).write_text(source.read_text())
         shutil.copy(SCRIPT.parent.parent / '.wtp.yml', self.repo / '.wtp.yml')
         self.removed = root / 'removed.log'
@@ -157,6 +164,61 @@ class Reap(unittest.TestCase):
         out = self.reap()
         self.assertIn('reap  feature/6-generated', out)
         self.assertEqual(self.removal_targets(), [str(path)])
+
+    def volume_worktrees(self):
+        """A merged lane, a live lane and a foreign project, each with a build dir on a fake volume."""
+        volumes = self.repo.parent / 'Volumes'
+        home = self.repo.parent / 'home'
+        (volumes / 'Build').mkdir(parents=True)
+        home.mkdir()
+        (home / 'config.toml').write_text(f'[build]\nbuild-dir = "{volumes}/Build/cargo/{{workspace-path-hash}}"\n')
+        self.env['CARGO_HOME'] = str(home)
+        self.env['RUSTUP_HOME'] = os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))
+        for name in ('CARGO_BUILD_BUILD_DIR', 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR'):
+            self.env.pop(name, None)
+        (self.repo / 'scripts' / BUILD_VOLUME.name).write_text(fake_source(volumes, {'Build': {'container': 'disk3'}}))
+        (self.repo / 'src').mkdir()
+        (self.repo / 'src/lib.rs').write_text('')
+        (self.repo / 'Cargo.toml').write_text('[workspace]\n[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n')
+        self.commit(self.repo, 'project')
+        done, live = self.merged_worktree('feature/20-done'), self.worktree('feature/21-live', True)
+        foreign = self.repo.parent / 'foreign'
+        shutil.copytree(self.repo / 'src', foreign / 'src')
+        shutil.copy(self.repo / 'Cargo.toml', foreign)
+        builds = []
+        for tree in (done, live, foreign):
+            data = subprocess.check_output(['cargo', 'metadata', '--no-deps', '--offline', '--format-version', '1'],
+                                           cwd=tree, env=self.env, text=True)
+            builds.append(Path(json.loads(data)['build_directory']))
+            (builds[-1] / 'debug').mkdir(parents=True)
+        return done, builds
+
+    def test_reaping_removes_only_that_worktrees_build_dir(self):
+        path, (done, live, foreign) = self.volume_worktrees()
+        self.reap('dry-run')
+        self.assertTrue(done.exists(), 'a dry run removes nothing')
+        self.env['WTP_REMOVES'] = str(done)
+        out = self.reap()
+        # Deleting tens of GB before the worktree would make the ignored-file answer stale.
+        self.assertIn('build dir present: True', out)
+        self.assertEqual(self.removal_targets(), [str(path)])
+        self.assertFalse(path.exists())
+        self.assertEqual([done.exists(), live.exists(), foreign.exists()], [False, True, True])
+
+    def test_a_worktree_that_is_not_removed_keeps_its_build_dir(self):
+        _path, (done, _live, _foreign) = self.volume_worktrees()
+        self.reap()  # this wtp reports success but leaves the directory
+        self.assertTrue(done.exists())
+        self.assertIn('still exists', self.stderr)
+
+    def test_unusable_build_volume_keeps_the_worktree(self):
+        _path, (done, _live, _foreign) = self.volume_worktrees()
+        (self.repo / 'scripts' / BUILD_VOLUME.name).write_text(fake_source(self.repo.parent / 'Volumes', {}))
+        out = self.reap()
+        self.assertIn('build dir could not be checked', out)
+        self.assertIn('ordinary folder', self.stderr)
+        self.assertEqual(self.removal_targets(), [])
+        self.assertTrue(done.exists())
 
     def test_failing_classifier_keeps_the_worktree(self):
         self.merged_worktree('feature/7-unclassified')
