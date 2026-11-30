@@ -734,6 +734,11 @@ pub(crate) struct LivePaneAuthority {
     durable_key: String,
     grant: PaneAuthority,
     scope: RwLock<LiveScope>,
+    /// The root workspace injection is bound to in the saved record. A
+    /// host-authorized root change or move re-stamps it, so a pane whose
+    /// context root was set after it opened still restores with injection.
+    /// A root that changes out of band never reaches here.
+    secret_root: RwLock<Option<PathBuf>>,
     state: AtomicU8,
 }
 
@@ -751,6 +756,7 @@ impl LivePaneAuthority {
         Arc::new(Self {
             incarnation,
             durable_key: uuid::Uuid::new_v4().to_string(),
+            secret_root: RwLock::new(grant.secrets.workspace_root.clone()),
             grant,
             scope: RwLock::new(scope),
             state: AtomicU8::new(Lifecycle::Constructing as u8),
@@ -794,6 +800,20 @@ impl LivePaneAuthority {
         self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Re-stamp the saved injection root after a host-authorized root change
+    /// or move. Panes without terminal injection are untouched.
+    fn restamp_secret_root(&self, workspace_root: &Path) {
+        if !self.grant.secrets.workspace_terminal_env {
+            return;
+        }
+        *self.secret_root.write().unwrap_or_else(|e| e.into_inner()) =
+            terminal_secret_root(Some(workspace_root));
+        log::info!(
+            "pane_authority: pane {} terminal injection root re-stamped",
+            self.grant.pane_id
+        );
+    }
+
     /// Publish a host-authorized context root and return the new scope revision.
     /// Every publish advances the revision because the workspace identity or
     /// symlink target can change while the root path stays the same.
@@ -801,6 +821,7 @@ impl LivePaneAuthority {
         let mut scope = self.scope.write().unwrap_or_else(|e| e.into_inner());
         scope.workspace_root = workspace_root;
         scope.revision += 1;
+        self.restamp_secret_root(&scope.workspace_root);
         log::info!(
             "pane_authority: pane {} scope -> {} (revision {})",
             self.grant.pane_id,
@@ -818,6 +839,7 @@ impl LivePaneAuthority {
         scope.context_id = context_id;
         scope.workspace_root = workspace_root;
         scope.revision += 1;
+        self.restamp_secret_root(&scope.workspace_root);
         log::info!(
             "pane_authority: pane {} moved to context {context_id} root {} (revision {})",
             self.grant.pane_id,
@@ -865,8 +887,14 @@ pub(crate) struct SavedPaneAuthority {
 
 impl SavedPaneAuthority {
     pub(crate) fn of(live: &LivePaneAuthority) -> Self {
+        let mut grant = live.grant().clone();
+        grant.secrets.workspace_root = live
+            .secret_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Self {
-            grant: live.grant().clone(),
+            grant,
             scope: live.scope(),
         }
     }

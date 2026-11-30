@@ -3083,6 +3083,39 @@ mod tests {
         assert!(!fresh.env.contains_key(old_secret));
     }
 
+    /// A terminal admitted before the root was set through the host restores
+    /// with its context's names; the last host-made change wins.
+    #[test]
+    fn launch_plan_terminal_secrets_opened_before_host_root_change_still_get_names_after_restore() {
+        let profile = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let last = tempfile::tempdir().unwrap();
+        let (a, b) = ("PLEXI_TEST_FIRST_ROOT_SECRET_1834", "PLEXI_TEST_LAST_ROOT_SECRET_1834");
+        let once = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(first.path(), a);
+            terminal_secret_workspace(last.path(), b);
+            let once = h.add_focused_terminal();
+            h.app.set_context_root(first.path().to_path_buf(), None);
+            assert!(h.app.save_workspace_now());
+            once
+        };
+        let (_h, seen) = restored_names(profile.path(), [a, b]);
+        assert_eq!(seen.get(&once), Some(&(true, false)));
+
+        let profile2 = tempfile::tempdir().unwrap();
+        let pane = {
+            let mut h = HostHarness::from_profile_dir(profile2.path());
+            let pane = h.add_focused_terminal();
+            h.app.set_context_root(first.path().to_path_buf(), None);
+            h.app.set_context_root(last.path().to_path_buf(), None);
+            assert!(h.app.save_workspace_now());
+            pane
+        };
+        let (_h, seen) = restored_names(profile2.path(), [a, b]);
+        assert_eq!(seen.get(&pane), Some(&(false, true)));
+    }
+
     #[test]
     fn launch_plan_terminal_secrets_kept_when_symlinked_root_is_stable() {
         let profile = tempfile::tempdir().unwrap();
@@ -5024,9 +5057,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (agent, plain) = {
             let mut h = HostHarness::from_profile_dir(profile.path());
-            h.app.set_context_root(root.path().to_path_buf(), None);
             let plain = h.add_focused_terminal();
             let agent = h.add_focused_terminal();
+            h.app.set_context_root(root.path().to_path_buf(), None);
             let win = window_of(&h, agent);
             let terminal = h.app.windows[win]
                 .panes
@@ -5072,8 +5105,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let agent = {
             let mut h = HostHarness::from_profile_dir(profile.path());
-            h.app.set_context_root(root.path().to_path_buf(), None);
             let agent = h.add_focused_terminal();
+            h.app.set_context_root(root.path().to_path_buf(), None);
             let win = window_of(&h, agent);
             let terminal = h.app.windows[win]
                 .panes
