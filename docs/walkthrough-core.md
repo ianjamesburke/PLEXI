@@ -21,8 +21,8 @@ The numbers skip 10: Check spelling left the journey on 2026-11-29.
 
 | # | Do | Expect |
 |---|---|---|
-| 1 | Cmd+P. Tab, Tab (chip reads Agents). Type `walker`. Enter. | The row shows `walker`, "not running". Enter opens a new chat beside the terminal. Close that pane, repeat: the last chat resumes. Repeat with the pane open: focus jumps to it. |
-| 2 | In the agent pane, ask: "Ask me a question with two choices, then wait for my answer." Click the terminal pane. When the agent has asked, press Cmd+I. | Nothing took focus when the question arrived. The queue lists the question. Enter on it opens the answer card. Press 1 or 2 (or move with J, K or the arrows, then Enter). The agent continues with your choice. Esc closes the card and leaves the question queued. |
+| 1 | Cmd+P. Tab, Tab (chip reads Agents). Type `walker`. Enter. | The row shows `walker`, "not running". Enter opens a new chat beside the terminal. Close that pane, repeat: the last chat resumes. Repeat with the pane open: focus jumps to it. Repeat with an editor focused before Cmd+P: the agent pane has no banner about refused permissions. |
+| 2 | In the agent pane, ask: "Ask me a question with two choices, then wait for my answer." Click the terminal pane. When the agent has asked, press Cmd+I. | Repeat for each harness you have. Nothing took focus when the question arrived. The queue lists the question. Enter on it opens the answer card. Press 1 or 2 (or move with J, K or the arrows, then Enter). The agent continues with your choice. Esc closes the card and leaves the question queued. |
 | 3 | Focus the terminal. Cmd+E. Type `rea`. Press Cmd+Shift+. . | Explorer covers the terminal as an overlay, not a split. The field reads `rea` and the list shows only matching names, letters in order, with no key needed first. Cmd+Shift+. toggles hidden files. Close Explorer, focus a terminal in another folder, Cmd+E: the hidden-files choice is the same. |
 | 4 | With `rea` still filtering, select `README.md` and press Enter. | The file opens in the editor. It opens beside the Explorer, the text shows, and the Explorer stays open. |
 | 5 | Close the Explorer. Cmd+P. Tab (chip reads Files). Type `readme`. | The list shows files under the workspace folder with a preview on the right, and no Explorer is open. Enter opens the file in the editor beside the focused pane. Tab again is Agents, a third Tab is Commands, Shift+Tab goes back. The query stays across stops. |
@@ -30,7 +30,7 @@ The numbers skip 10: Check spelling left the journey on 2026-11-29.
 | | `/`, type `new file cancel.md`, Esc. Then `/`, `new file t.md`, Enter. | No `cancel.md` exists. Plexi says `t.md` already exists and its contents do not change. |
 | 12 | Type some text in the open editor and leave it unsaved. Cmd+Q. | A dialog asks about the unsaved text. Choose Save, then confirm Plexi quits. |
 | | Open Plexi again. | The layout returns: terminal, agent pane and editor where they were. |
-| | Cmd+P, Tab, Tab, `walker`, Enter. | The same chat resumes, with its earlier messages. |
+| | Cmd+P, Tab, Tab, `walker`, Enter. | The same chat resumes, with its earlier messages, and the agent still follows its persona. Check both the pane that reopened by itself and one reopened from Cmd+P. |
 | | In a Plexi terminal: `plexi-alpha agent new-chat walker`. Then open `walker` as above. | The old chat is archived and a new, empty one opens. The memory folder is untouched: ask the agent for something you told it before. |
 
 ## Where a step depends on this build
