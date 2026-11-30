@@ -6119,6 +6119,10 @@ impl LivePythonPane {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
+    #[cfg(test)]
+    pub(crate) fn view_refusal(&self) -> Option<&str> {
+        self.view_refusal.as_deref()
+    }
     /// Queue `command` as if the current guest had sent it and it passed
     /// admission, without draining it.
     #[cfg(test)]

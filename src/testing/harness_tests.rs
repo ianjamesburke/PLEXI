@@ -12158,8 +12158,9 @@ fn guest_title_log_and_stderr_text_are_escaped_and_capped() {
     );
 }
 
-/// Write a Python fixture plugin whose `init` runs `body` (indented code).
-fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str) {
+/// Write a Python fixture whose `init` runs `body` (indented code) and whose
+/// `view()` returns the given expression.
+fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str, view: &str) {
     std::fs::write(
         dir.join("manifest.toml"),
         format!(
@@ -12178,7 +12179,7 @@ fn write_guest_text_fixture(dir: &std::path::Path, id: &str, body: &str) {
              def update(event):\n\
              \x20   return []\n\n\
              def view():\n\
-             \x20   return Column([])\n"
+             \x20   return {view}\n"
         ),
     )
     .expect("write main.py");
@@ -12209,8 +12210,8 @@ fn wait_for_pane_error(h: &mut HostHarness, pane_id: PaneId, needle: &str) -> St
     }
 }
 
-/// Stint 1344: a decoder error that quotes the guest's own value (an unknown
-/// node type) reaches the pane and the log escaped and capped.
+/// A rejected tree can quote the guest's unknown node type. The pane keeps
+/// the refusal escaped and capped and leaves the fatal error empty.
 #[test]
 fn guest_decode_error_is_escaped_before_it_reaches_the_pane() {
     let tmp = tempfile::tempdir().expect("plugin dir");
@@ -12218,23 +12219,48 @@ fn guest_decode_error_is_escaped_before_it_reaches_the_pane() {
         tmp.path(),
         "decode-error-probe",
         "\x20   _emit({'type': 'component_tree', 'frame_id': 1, 'tree': {'root': 0, 'nodes': [{'id': 0, 'key': 'k', 'data': {'type': 'EVIL\\x1b[31m\\n' + 'B' * 5000}}]}})",
+        // A valid tree commit would clear the refusal before the test reads it.
+        "None",
     );
     let mut h = HostHarness::new();
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
-    let error = wait_for_pane_error(&mut h, pane_id, "unsupported CPython-WASM UINode type");
+    let start = std::time::Instant::now();
+    let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+    let refusal = loop {
+        h.run_frames(1);
+        let pane = python_runtime_mut(&mut h, pane_id);
+        assert_eq!(
+            pane.error(),
+            None,
+            "a refused view must keep the pane running"
+        );
+        if let Some(refusal) = pane.view_refusal() {
+            break refusal.to_owned();
+        }
+        assert!(start.elapsed() < timeout, "view refusal never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     assert!(
-        !error
+        refusal.contains("unsupported CPython-WASM UINode type"),
+        "{:?}",
+        refusal.chars().take(120).collect::<String>()
+    );
+    assert!(
+        !refusal
             .chars()
             .any(crate::host::guest_text::is_unsafe_to_print),
         "{:?}",
-        error.chars().take(80).collect::<String>()
+        refusal.chars().take(80).collect::<String>()
     );
     assert!(
-        error.contains("EVIL\\u{1b}[31m\\n"),
+        refusal.contains("EVIL\\u{1b}[31m\\n"),
         "{:?}",
-        error.chars().take(120).collect::<String>()
+        refusal.chars().take(120).collect::<String>()
     );
-    assert!(error.ends_with(crate::host::guest_text::TRUNCATED));
+    assert!(
+        refusal.ends_with(crate::host::guest_text::TRUNCATED),
+        "view refusal must end with [truncated]"
+    );
 }
 
 /// Stint 1344: the exception line read from a guest traceback on stderr is
@@ -12247,6 +12273,7 @@ fn guest_stderr_exception_is_escaped_before_it_reaches_the_pane() {
         "stderr-exception-probe",
         "\x20   sys.stderr.write('Traceback (most recent call last):\\n  File \"main.py\", line 1, in init\\nRuntimeError: EXCMARK\\x1b]0;forged\\x07' + 'C' * 5000 + '\\n')\n\
          \x20   sys.stderr.flush()",
+        "Column([])",
     );
     let mut h = HostHarness::new();
     let pane_id = launch_guest_text_fixture(&mut h, tmp.path());
@@ -12338,6 +12365,7 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
          \x20   sys.stderr.write('ERR' + H + '\\n')\n\
          \x20   sys.stderr.flush()\n\
          \x20   _emit({'type': 'set_title', 'title': 'DONE'})",
+        "Column([])",
     );
     // Declare what a plugin may declare, so the messages get past their
     // capability gates and reach the host's own handling and its log lines.
