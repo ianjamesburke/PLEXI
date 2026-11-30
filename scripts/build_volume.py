@@ -139,6 +139,8 @@ def own_environment():
 def locate_own(tree):
     """`locate` for `tree` as its own workspace: never a parent checkout's, never the
     caller's environment."""
+    if not (Path(tree) / "Cargo.toml").is_file():
+        return None
     here = locate(tree, own_environment())
     return here if here and here.workspace.resolve() == Path(tree).resolve() else None
 
