@@ -90,6 +90,16 @@ impl PluginState {
         })
     }
 
+    /// The state file as shown to plugins and users: relative to the context
+    /// root when inside it, else the bare file name. Never the absolute path.
+    pub(crate) fn display_path(&self) -> String {
+        self.path
+            .strip_prefix(&self.context_root)
+            .unwrap_or_else(|_| Path::new(self.path.file_name().unwrap_or_default()))
+            .display()
+            .to_string()
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }
@@ -124,7 +134,17 @@ impl PluginState {
                     self.path.display()
                 ))
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(missing),
+            // A dangling symlink is a broken state file, not a missing one; a
+            // later commit would otherwise replace the link itself.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(&self.path).is_ok() {
+                    return Err(format!(
+                        "plugin state {} is not a regular file",
+                        self.path.display()
+                    ));
+                }
+                return Ok(missing);
+            }
             Err(error) => return Err(describe(error)),
         }
         match fs::read(&self.path) {

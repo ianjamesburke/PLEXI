@@ -2340,7 +2340,11 @@ impl StateSaveOutcome {
         match resource.commit(expected, &bytes) {
             Ok(revision) => Self::Saved(revision, payload, bytes.len()),
             Err(CommitError::Failed(error)) => {
-                Self::WriteError(state_file_error("Could not save state.", &error))
+                Self::WriteError(state_file_error(
+                    "Could not save state.",
+                    &error,
+                    &resource.display_path(),
+                ))
             }
             Err(CommitError::Conflict(snapshot)) => Self::Conflict(
                 plugin_state::CONFLICT_REASON.into(),
@@ -2360,31 +2364,39 @@ fn decode_python_state(resource: &PluginState, snapshot: plugin_state::Snapshot)
             Ok(values) => state.values = values,
             Err(error) => {
                 log::error!("plugin_state: decode {}: {error}", resource.path.display());
-                state.error = Some(error);
+                state.error = Some(format!("{error} ({})", resource.display_path()));
             }
         }
     }
     state
 }
 
-// Keep file addresses in the host log. The file service and atomic writer
-// attach them to their diagnostics, which the standalone CLI also prints.
-fn state_file_error(action: &str, error: &str) -> String {
-    log::error!("plugin_state: {error}");
+/// The state file as shown to the plugin and the user: relative to the
+/// context root when inside it, else the bare file name. The host log keeps the
+/// absolute address through the service's own diagnostic.
+fn state_file_label(path: &Path, context_root: &Path) -> String {
+    path.strip_prefix(context_root)
+        .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
+        .display()
+        .to_string()
+}
+
+fn state_file_error(action: &str, error: &str, file: &str) -> String {
+    log::error!("plugin_state: {file}: {error}");
     let os_error = error
         .rsplit_once(" (os error ")
         .and_then(|(_, code)| code.strip_suffix(')'))
         .and_then(|code| code.parse().ok());
     if let Some(code) = os_error {
-        return format!("{action} {}", std::io::Error::from_raw_os_error(code));
+        return format!("{action} {} ({file})", std::io::Error::from_raw_os_error(code));
     }
     if error.ends_with("is not a regular file") {
-        return format!("{action} The state file is not a regular file.");
+        return format!("{action} The state file is not a regular file ({file}).");
     }
     if error.contains("escapes its ") {
-        return format!("{action} The state directory resolves outside its scope.");
+        return format!("{action} The state directory resolves outside its scope ({file}).");
     }
-    action.to_owned()
+    format!("{action} ({file})")
 }
 
 fn read_python_state(
@@ -2397,7 +2409,15 @@ fn read_python_state(
         Ok(resource) => resource,
         Err(error) => {
             return ScopeState {
-                error: Some(state_file_error("Could not read state.", &error)),
+                error: Some(state_file_error(
+                    "Could not read state.",
+                    &error,
+                    &state_file_label(
+                        &crate::host::state_scope::state_file(scope, plugin_id, format, root)
+                            .unwrap_or_default(),
+                        root,
+                    ),
+                )),
                 ..ScopeState::default()
             }
         }
@@ -2416,7 +2436,11 @@ fn read_python_state(
             state
         }
         Err(error) => ScopeState {
-            error: Some(state_file_error("Could not read state.", &error)),
+            error: Some(state_file_error(
+                "Could not read state.",
+                &error,
+                &state_file_label(&resource.path, root),
+            )),
             ..ScopeState::default()
         },
     };
@@ -9698,7 +9722,11 @@ mod tests {
         std::fs::create_dir_all(canonical.parent().expect("canonical parent")).expect("mkdir");
         let assert_load_error = |reason: &str| {
             let error = load_python_state(&config).unwrap_err();
-            assert!(error.contains(&*canonical.to_string_lossy()), "{error}");
+            // Guest-visible text names the state file relative to the context
+            // root, never the host absolute path; the host log carries that.
+            let relative = canonical.strip_prefix(workspace.path()).expect("inside root");
+            assert!(error.contains(&*relative.to_string_lossy()), "{error}");
+            assert!(!error.contains(&*workspace.path().to_string_lossy()), "{error}");
             assert!(error.contains(reason), "{error}");
         };
 
