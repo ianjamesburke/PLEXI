@@ -323,6 +323,10 @@ sdk-dev:
     uv pip install -e sdk/python
 
 # Headless SDK/app contract smoke: Init -> Ready -> Render -> FrameDone.
+# SDK suite plus every bundled plugin suite, one result line each; needs uv only.
+python-suites:
+    bash scripts/test-python-suites.sh
+
 # Pin to the bundled runtime's minor version so uv never falls back to a
 # system Python (e.g. CommandLineTools 3.9) that predates the SDK's floor.
 sdk-smoke:

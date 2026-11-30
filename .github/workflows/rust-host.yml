@@ -34,6 +34,11 @@ jobs:
           cpython-bundle: 'true'
           cache-on-failure: 'true'
 
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Test the SDK and every bundled plugin (pytest)
+        run: bash scripts/test-python-suites.sh
+
       - name: Build host and tests
         # Closed-stdout regression drives the real CLI, never a libtest child.
         # Cargo goes through cargo-channel-inputs.py: CI has no .channel, and
