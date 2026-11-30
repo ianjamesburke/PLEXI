@@ -2913,6 +2913,9 @@ impl PlexiApp {
                     delivery.plugin_id,
                     delivery.event
                 );
+                if !delivery.ready_to_emit() {
+                    continue;
+                }
                 self.queue_event_to_view_pane_anywhere(
                     pane_id,
                     plexi_protocol::PlexiEvent::PluginEvent {

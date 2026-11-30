@@ -140,13 +140,32 @@ fn socket_call_provider(
     target_pane: Option<u64>,
     input: serde_json::Value,
 ) -> serde_json::Value {
+    let reply = socket_call_reply(
+        h,
+        credential,
+        ancestry,
+        (plugin_id, "chess.play"),
+        target_pane,
+        input,
+    );
+    serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+}
+
+fn socket_call_reply(
+    h: &mut HostHarness,
+    credential: Option<&str>,
+    ancestry: &[u32],
+    (plugin_id, tool): (&str, &str),
+    target_pane: Option<u64>,
+    input: serde_json::Value,
+) -> PathBuf {
     let reply = h
         .workspace_root()
         .join(format!("socket-{}.json", uuid::Uuid::new_v4()));
     let request = HostRequest::CallPluginTool {
         wait_approved: false,
         plugin_id: plugin_id.to_string(),
-        tool: "chess.play".to_string(),
+        tool: tool.to_string(),
         input_json: input.to_string(),
         call_credential: credential.map(str::to_string),
         target_pane_id: target_pane,
@@ -161,7 +180,7 @@ fn socket_call_provider(
                 .map(|meta| meta.len() > 0)
                 .unwrap_or(false)
     });
-    serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+    reply
 }
 
 fn assistant_begin(h: &mut HostHarness, assistant: u64, input: &serde_json::Value) -> PathBuf {
@@ -1160,42 +1179,148 @@ fn plugin_call_rejects_forged_or_missing_identity() {
 }
 
 #[test]
-fn chess_receipt_survives_lost_reply() {
+fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
     let mut h = HostHarness::new();
     isolate_tool_context(&mut h);
-    let _chess = h.launch_bundled_view("chess", &[]);
+    let chess = h.launch_bundled_view("chess", &[]);
+    let view = h.app.windows[h.app.active_window]
+        .panes
+        .get(&chess)
+        .and_then(crate::host::pane::Pane::as_view)
+        .unwrap();
+    let crate::host::pane::ViewRuntime::Python(provider) = &view.runtime else {
+        panic!("expected the real Chess provider");
+    };
+    let deliveries = Arc::new(AtomicU64::new(0));
+    let delivery_count = Arc::clone(&deliveries);
+    provider.tool_event_sender().on_push_for_test(
+        r#""name":"chess.play""#,
+        Arc::new(move || {
+            delivery_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     let mon = monitor();
     let (_caller, credential, caller_pid) = terminal_caller(&mut h);
+    let state = |h: &mut HostHarness| -> serde_json::Value {
+        let reply = socket_call_reply(
+            h,
+            Some(&credential),
+            &[caller_pid],
+            ("chess", "chess.state"),
+            Some(chess),
+            serde_json::json!({}),
+        );
+        serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap()
+    };
+    let read_approval = state(&mut h);
+    assert_eq!(read_approval["error_code"], "permission_required");
+    mon.approve_pending(
+        read_approval["pending_request_id"].as_str().unwrap(),
+        ApprovalChoice::Session,
+    )
+    .unwrap();
+    let initial = state(&mut h);
+    assert_eq!(initial["output"]["revision"], 0, "{initial}");
+    assert_eq!(
+        initial["output"]["moves"],
+        serde_json::json!([]),
+        "{initial}"
+    );
+
     let start = event_len();
     let op = "lost-reply-op";
     let input = play(0, op, "e2e4", "game-1");
     let first = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
     assert_eq!(first["error_code"], "permission_required", "{first}");
+    let first_pending = first["pending_request_id"].as_str().unwrap();
+    mon.approve_pending(first_pending, ApprovalChoice::Once)
+        .unwrap();
+    // The host writes its response, but the caller loses it before reading it.
+    let lost_reply = socket_call_reply(
+        &mut h,
+        Some(&credential),
+        &[caller_pid],
+        ("chess", "chess.play"),
+        None,
+        input.clone(),
+    );
+    std::fs::remove_file(lost_reply).unwrap();
+    expect_commits(&mut h, start, op, 1);
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    let after_move = state(&mut h);
+    assert_eq!(after_move["output"]["revision"], 1, "{after_move}");
+    let moves = after_move["output"]["moves"].as_array().unwrap();
+    assert_eq!(moves.len(), 1, "{after_move}");
+    assert_eq!(moves[0]["uci"], "e2e4");
+    assert_eq!(moves[0]["operation_id"], op);
+
+    let refused = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    println!("lost-reply retry response: {refused}");
+    let retry_pending = refused["pending_request_id"].as_str().unwrap_or_default();
+    assert!(!retry_pending.is_empty(), "{refused}");
+    assert_ne!(retry_pending, first_pending);
+    let encoded = refused["error"].as_str().unwrap();
+    let error: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    let call_id = error["call_id"].as_str().unwrap();
+    assert!(call_id.starts_with("cli-"), "{refused}");
+    assert_eq!(
+        refused,
+        serde_json::json!({
+            "ok": false,
+            "error_code": "permission_required",
+            "pending_request_id": retry_pending,
+            "error": encoded,
+        })
+    );
+    assert_eq!(
+        error,
+        serde_json::json!({
+            "schema_version": 1,
+            "call_id": call_id,
+            "error": {
+                "code": "permission_required",
+                "state": "needs-grant",
+                "pending_request_id": retry_pending,
+                "retry": "resume_exact_request",
+            },
+        })
+    );
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1, "retry reached Chess");
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+
+    mon.approve_pending(retry_pending, ApprovalChoice::Once)
+        .unwrap();
+    let recovered = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["output"]["duplicate"], true, "{recovered}");
+    assert_eq!(recovered["output"]["revision_after"], 1, "{recovered}");
+    assert_eq!(recovered["output"]["operation_id"], op, "{recovered}");
+    assert_eq!(deliveries.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+
+    let audit_approval = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    assert_eq!(audit_approval["error_code"], "permission_required");
     mon.approve_pending(
-        first["pending_request_id"].as_str().unwrap(),
+        audit_approval["pending_request_id"].as_str().unwrap(),
         ApprovalChoice::Once,
     )
     .unwrap();
-    let committed = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
-    assert_eq!(committed["output"]["revision_after"], 1, "{committed}");
-    // The caller drops that reply. The retry is the same operation.
-    let recovered = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
-    assert_eq!(recovered["output"]["duplicate"], true, "{recovered}");
-    expect_commits(&mut h, start, op, 1);
-
     mon.fail_audit(true);
-    let blocked = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
+    let blocked = socket_call(&mut h, Some(&credential), &[caller_pid], input);
     mon.fail_audit(false);
     assert_eq!(
         blocked["error_code"], "permission_denied",
-        "audit failure before a consumed-once retry blocks execution: {blocked}"
+        "audit failure before an approved retry blocks execution: {blocked}"
     );
-    assert_eq!(
-        commits_for(start, op),
-        1,
-        "the blocked retry must not move again"
-    );
+    assert_eq!(deliveries.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&mut h), after_move);
+    expect_commits(&mut h, start, op, 1);
+}
 
+#[test]
+fn structured_tool_errors_round_trip() {
     let encoded = crate::broker::gate::structured_error("stale_revision", "call-1", None);
     let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(parsed["error"]["code"], "stale_revision");
@@ -1214,7 +1339,6 @@ fn chess_receipt_survives_lost_reply() {
     assert_eq!(mcp_error_code(&mcp).as_deref(), Some("operation_conflict"));
     let tool = ToolCallResult::coded("outcome_unknown", "c2", None);
     assert_eq!(tool.error_code.as_deref(), Some("outcome_unknown"));
-    log::info!("permission_gate: lost reply recovered as one mutation");
 }
 
 #[test]

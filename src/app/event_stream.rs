@@ -3,7 +3,7 @@ use super::ui_mailbox::UiMailbox;
 use crate::broker::ActorType;
 use crate::host::event_subscriptions::{HostSubscribeReply, HostSubscribeRequest};
 use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
-use crate::host::plugin_timeline::{self, lifecycle_matches, PluginEventRecord};
+use crate::host::plugin_timeline::{self, lifecycle_matches, LifecycleEmission, PluginEventRecord};
 use crate::platform::ipc::IpcStream;
 use plexi_protocol::{HostRequest, PayloadMode, TriggerMode};
 use serde_json::{json, Value};
@@ -112,7 +112,7 @@ impl Drop for Connection {
 /// What `pane wait` and `pane events` tell a caller outside every pane.
 const OUTSIDE_LIFECYCLE_REFUSAL: &str = "pane wait and pane events are for callers inside a Plexi pane; this process is outside every pane, and the host does not stream pane lifecycle to outside callers. Run it from a Plexi pane, or poll from here with `plexi pane list`, `plexi pane state <id>` or `plexi pane slot wait <slot> --pane-id <id> --until <regex>`.";
 
-fn send(socket: &mut IpcStream, value: Value) -> bool {
+fn send(socket: &mut impl Write, value: Value) -> bool {
     if let Err(error) = writeln!(socket, "{value}").and_then(|()| socket.flush()) {
         log::info!("events: writing connection reply failed: {error}");
         false
@@ -121,7 +121,7 @@ fn send(socket: &mut IpcStream, value: Value) -> bool {
     }
 }
 
-fn error(socket: &mut IpcStream, message: impl AsRef<str>) {
+fn error(socket: &mut impl Write, message: impl AsRef<str>) {
     send(socket, json!({"type":"error", "message":message.as_ref()}));
 }
 
@@ -132,16 +132,56 @@ fn event_line(event: &PluginEventRecord, subscription: &str) -> Value {
     line
 }
 
-fn wait_match(
-    records: &[PluginEventRecord],
-    snapshot: Result<Option<PluginEventRecord>, String>,
-    predicate: &str,
-) -> Result<Option<PluginEventRecord>, String> {
-    match records
-        .iter()
-        .find(|event| lifecycle_matches(event, predicate))
+fn send_emission(
+    socket: &mut impl Write,
+    value: Value,
+    recheck: impl FnOnce() -> Result<(), crate::broker::permit::PermitError>,
+) -> bool {
+    let line = format!("{value}\n");
+    if let Err(stale) = recheck() {
+        log::info!("events: withheld event before socket write: {stale}");
+        error(socket, stale.to_string());
+        return false;
+    }
+    // The check is per complete frame, and no admission or timeline lock
+    // is held while a slow reader receives it.
+    if let Err(error) = socket
+        .write_all(line.as_bytes())
+        .and_then(|()| socket.flush())
     {
-        Some(event) => Ok(Some(event.clone())),
+        log::info!("events: writing connection reply failed: {error}");
+        return false;
+    }
+    true
+}
+
+fn send_event_batch(
+    socket: &mut impl Write,
+    deliveries: Vec<plugin_timeline::EventDelivery>,
+) -> bool {
+    for delivery in deliveries {
+        if !send_emission(
+            socket,
+            json!({"type":"event", "subscription_id":delivery.subscription_id,
+            "plugin_id":delivery.plugin_id, "event":delivery.event, "event_id":delivery.event_id,
+            "resource_id":delivery.resource_id, "trigger_mode":delivery.trigger_mode,
+            "summary":delivery.summary, "payload":delivery.payload, "state_ref":delivery.state_ref,
+            "created_at":delivery.created_at}),
+            || delivery.recheck(),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn wait_match<T>(
+    records: impl IntoIterator<Item = T>,
+    snapshot: Result<Option<T>, String>,
+    predicate: impl Fn(&T) -> bool,
+) -> Result<Option<T>, String> {
+    match records.into_iter().find(predicate) {
+        Some(event) => Ok(Some(event)),
         None => snapshot,
     }
 }
@@ -308,7 +348,10 @@ pub(super) fn handle_events_subscribe(
         log::error!(
             "events: {subscription_id} registered as {subscriber_type:?} '{subscriber_id}', not the connection's key"
         );
-        error(&mut socket, "subscription registered under an unexpected key");
+        error(
+            &mut socket,
+            "subscription registered under an unexpected key",
+        );
         return;
     }
     log::info!("events: registered {subscription_id} plugin={plugin_id} lifecycle={lifecycle}");
@@ -363,7 +406,10 @@ pub(super) fn handle_events_subscribe(
             let deliveries = timeline.take_deliveries_for(subscriber_type, &subscriber_id);
             let records: Vec<_> = deliveries
                 .iter()
-                .filter_map(|delivery| timeline.lifecycle_record(delivery.event_id).cloned())
+                .filter_map(|delivery| {
+                    let record = timeline.lifecycle_record(delivery.event_id)?;
+                    Some(delivery.lifecycle_emission(record.clone()))
+                })
                 .collect();
             (deliveries, records)
         };
@@ -371,13 +417,21 @@ pub(super) fn handle_events_subscribe(
             // Queue first: a transient match after registration is still a match,
             // even if the state changed again before we acquired the snapshot.
             match wait_match(
-                &records,
+                records,
                 std::mem::replace(&mut snapshot, Ok(None)),
-                predicate,
+                |event: &LifecycleEmission| lifecycle_matches(&event.record, predicate),
             ) {
                 Ok(Some(event)) => {
-                    send(&mut socket, event_line(&event, &subscription_id));
-                    log::info!("pane_wait: matched {predicate} event={}", event.event_id);
+                    if send_emission(
+                        &mut socket,
+                        event_line(&event.record, &subscription_id),
+                        || event.recheck(),
+                    ) {
+                        log::info!(
+                            "pane_wait: matched {predicate} event={}",
+                            event.record.event_id
+                        );
+                    }
                     return;
                 }
                 Err(message) => {
@@ -393,23 +447,16 @@ pub(super) fn handle_events_subscribe(
             }
         } else if lifecycle {
             for record in records {
-                if !send(&mut socket, event_line(&record, &subscription_id)) {
-                    return;
-                }
-            }
-        } else {
-            for delivery in deliveries {
-                if !send(
+                if !send_emission(
                     &mut socket,
-                    json!({"type":"event", "subscription_id":delivery.subscription_id,
-                    "plugin_id":delivery.plugin_id, "event":delivery.event, "event_id":delivery.event_id,
-                    "resource_id":delivery.resource_id, "trigger_mode":delivery.trigger_mode,
-                    "summary":delivery.summary, "payload":delivery.payload, "state_ref":delivery.state_ref,
-                    "created_at":delivery.created_at}),
+                    event_line(&record.record, &subscription_id),
+                    || record.recheck(),
                 ) {
                     return;
                 }
             }
+        } else if !send_event_batch(&mut socket, deliveries) {
+            return;
         }
         // Publication and cancellation notify under this same mutex. Checking
         // the queue before sleeping makes the handover free of lost wakeups.
@@ -432,6 +479,7 @@ pub(super) fn handle_events_subscribe(
                 _ => None,
             };
             if let Err(message) = pending.lifecycle_snapshot(&subscription_id, pane, predicate) {
+                drop(pending);
                 log::info!("pane_wait: pane={pane} refused: {message}");
                 error(&mut socket, message);
                 return;
@@ -587,6 +635,120 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_permit_revocation_between_batch_writes_withholds_the_second_event() {
+        use crate::broker::{
+            gate::PermissionMonitor,
+            permit::{mint_unbound, Coverage, DeliverEvents},
+            principal::Principal,
+            ActorScope, ExactBinding, GrantDuration, GrantRecord, GrantSource, PermissionRequest,
+        };
+        use crate::host::pane_lifecycle::{PaneLifecycleEvent, Provenance, Source};
+
+        struct RevokeAfterLine {
+            output: Vec<u8>,
+            monitor: Arc<PermissionMonitor>,
+        }
+
+        impl Write for RevokeAfterLine {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.output.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.monitor.revoke_grant_id("batch-write-permit").unwrap();
+                Ok(())
+            }
+        }
+
+        let monitor = PermissionMonitor::ephemeral();
+        let principal = Principal::agent("agent:batch-write").unwrap();
+        let subscriber = principal.actor_id();
+        let workspace = std::path::Path::new("/workspace/batch-write");
+        let target = format!("{PUBLISHER}::{STREAM}");
+        let mut grant = GrantRecord::event_stream_allow(
+            &principal,
+            ActorScope::User,
+            &target,
+            workspace,
+            GrantDuration::Always,
+            GrantSource::User,
+            None,
+        );
+        grant.grant_id = "batch-write-permit".into();
+        monitor.store().record(grant);
+        let question = PermissionRequest::exact(&ExactBinding::event_stream(
+            &principal,
+            ActorScope::User,
+            &target,
+            workspace,
+            None,
+        ));
+        let (approved, _) = monitor
+            .admit_questions(vec![question], None)
+            .unwrap()
+            .remove(0);
+        let permit = mint_unbound(
+            "agent",
+            DeliverEvents::target(ActorType::Agent, subscriber, PUBLISHER),
+            Coverage::new(Arc::clone(&monitor), vec![(STREAM.into(), approved)]),
+        );
+        let mut timeline = plugin_timeline::PluginTimeline::default();
+        timeline.add_subscription(plugin_timeline::SubscriptionRecord {
+            subscription_id: "batch-write".into(),
+            subscriber_type: ActorType::Agent,
+            subscriber_id: subscriber.into(),
+            plugin_id: PUBLISHER.into(),
+            event_names: vec![STREAM.into()],
+            payload_mode: PayloadMode::Full,
+            trigger_mode: TriggerMode::Conversation,
+            resource_id: None,
+            duration: GrantDuration::Always,
+            subscriber_context_id: 1,
+            created_at: "test".into(),
+            permit,
+        });
+        for pane in [7, 8] {
+            timeline
+                .record_pane_lifecycle(
+                    1,
+                    pane,
+                    &PaneLifecycleEvent::AgentIdle {
+                        provenance: Provenance {
+                            source: Source::HostObservation,
+                            agent_label: format!("pane-{pane}"),
+                            session_id: None,
+                            raw_event: None,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let deliveries = timeline.take_deliveries_for(ActorType::Agent, subscriber);
+        assert_eq!(
+            deliveries.len(),
+            2,
+            "both events must have passed the drain check"
+        );
+        let mut writer = RevokeAfterLine {
+            output: Vec::new(),
+            monitor,
+        };
+        send_event_batch(&mut writer, deliveries);
+        let output = String::from_utf8(writer.output).unwrap();
+        let lines: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["resource_id"], "7");
+        assert_eq!(lines.len(), 2, "one event and one refusal: {output}");
+        assert_eq!(lines[1]["type"], "error", "{output}");
+        assert!(lines[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer allowed"));
+    }
+
+    #[test]
     fn pane_consumer_queued_match_survives_close_before_snapshot() {
         use crate::host::pane_lifecycle::{PaneLifecycleEvent, Provenance, Source};
         let mut timeline = plugin_timeline::PluginTimeline::default();
@@ -605,11 +767,13 @@ mod tests {
             )
             .unwrap();
         let event = timeline.lifecycle_record(outcome.event_id).unwrap().clone();
-        let matched = wait_match(&[event], Err("pane is closed".into()), "idle")
+        let snapshot_error = || Err("pane is closed".into());
+        let is_idle = |event: &PluginEventRecord| lifecycle_matches(event, "idle");
+        let matched = wait_match([event], snapshot_error(), is_idle)
             .unwrap()
             .unwrap();
         assert_eq!(matched.event_id, outcome.event_id);
-        assert!(wait_match(&[], Err("pane is closed".into()), "idle").is_err());
+        assert!(wait_match([], snapshot_error(), is_idle).is_err());
     }
 
     /// Stint 1840: a caller outside every pane is refused before any

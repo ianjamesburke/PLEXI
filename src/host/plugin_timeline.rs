@@ -293,6 +293,60 @@ pub struct EventDelivery {
     pub permit: DeliveryPermit,
 }
 
+impl EventDelivery {
+    fn target(&self) -> String {
+        crate::broker::permit::DeliverEvents::target(
+            self.subscriber_type,
+            &self.subscriber_id,
+            &self.plugin_id,
+        )
+    }
+
+    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::PermitError> {
+        self.permit.commit(&self.target(), &self.event).map(drop)
+    }
+
+    pub(crate) fn ready_to_emit(&self) -> bool {
+        match self.recheck() {
+            Ok(()) => true,
+            Err(stale) => {
+                log::info!(
+                    "plugin_timeline: withheld delivery {} of '{}' to {:?} '{}': {stale}",
+                    self.delivery_id,
+                    self.event,
+                    self.subscriber_type,
+                    self.subscriber_id
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn lifecycle_emission(&self, record: PluginEventRecord) -> LifecycleEmission {
+        LifecycleEmission {
+            record,
+            target: self.target(),
+            permit: self.permit.clone(),
+        }
+    }
+}
+
+/// A lifecycle record staged from the snapshot or paired with a drained
+/// delivery. The same permit stays with it until the socket handoff.
+pub(crate) struct LifecycleEmission {
+    pub(crate) record: PluginEventRecord,
+    target: String,
+    permit: DeliveryPermit,
+}
+
+impl LifecycleEmission {
+    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::PermitError> {
+        self.permit
+            .commit(&self.target, &self.record.event)
+            .map(drop)
+    }
+}
+
 /// How many recent events [`PluginTimeline`] keeps in memory. A host left open for
 /// days would otherwise grow this without bound.
 pub(crate) const EVENT_RING_CAP: usize = 4096;
@@ -770,7 +824,7 @@ impl PluginTimeline {
         subscription_id: &str,
         pane_id: u64,
         predicate: Option<&str>,
-    ) -> Result<Option<PluginEventRecord>, String> {
+    ) -> Result<Option<LifecycleEmission>, String> {
         use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
         let sub = self
             .subscriptions
@@ -841,7 +895,15 @@ impl PluginTimeline {
                 sub.matches(PUBLISHER, event)
                     && predicate.is_some_and(|predicate| lifecycle_matches(event, predicate))
             })
-            .cloned())
+            .map(|record| LifecycleEmission {
+                record: record.clone(),
+                target: crate::broker::permit::DeliverEvents::target(
+                    sub.subscriber_type,
+                    &sub.subscriber_id,
+                    PUBLISHER,
+                ),
+                permit: sub.permit.clone(),
+            }))
     }
 
     // ── Subscriptions ───────────────────────────────────────────────────────
@@ -944,9 +1006,8 @@ impl PluginTimeline {
     /// it whether to inject and trigger a turn (`conversation`), run a
     /// bounded workflow (`ambient`), or prompt the user first (`ask`).
     ///
-    /// Every production drain comes through here. Each delivery's permit is
-    /// checked at hand-over; one whose admitted pane incarnation or scope
-    /// revision no longer holds is dropped, not delivered (stint 1716).
+    /// Each delivery is checked at drain and retains its proof for the
+    /// recipient's own emission check (stint 1716).
     pub fn take_deliveries_for(
         &mut self,
         subscriber_type: ActorType,
@@ -959,22 +1020,8 @@ impl PluginTimeline {
                 kept.push_back(d);
                 continue;
             }
-            let target = crate::broker::permit::DeliverEvents::target(
-                d.subscriber_type,
-                &d.subscriber_id,
-                &d.plugin_id,
-            );
-            // The drain is the commit: a revoke that finished first withholds
-            // it. The recipient's socket write comes after, outside the lock.
-            match d.permit.commit(&target, &d.event).map(drop) {
-                Ok(()) => taken.push(d),
-                Err(stale) => log::info!(
-                    "plugin_timeline: withheld delivery {} of '{}' to {:?} '{}': {stale}",
-                    d.delivery_id,
-                    d.event,
-                    d.subscriber_type,
-                    d.subscriber_id
-                ),
+            if d.ready_to_emit() {
+                taken.push(d);
             }
         }
         self.deliveries = kept;

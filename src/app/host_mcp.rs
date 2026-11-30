@@ -410,6 +410,61 @@ fn tool_defs(dispatcher: &crate::plexi_ai::tool_dispatch::ToolDispatcher) -> ser
     serde_json::Value::Array(tools)
 }
 
+enum McpToolReply {
+    Text(String),
+    Tool(crate::plexi_ai::tool_dispatch::ToolReply),
+    Event(Box<crate::host::plugin_timeline::EventDelivery>),
+}
+
+fn encode_tool_reply(id: &serde_json::Value, result: Result<&str, &str>) -> Vec<u8> {
+    let (text, is_error) = match result {
+        Ok(text) => (text, false),
+        Err(message) => (message, true),
+    };
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": { "content": [{ "type": "text", "text": text }], "isError": is_error }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+impl McpToolReply {
+    fn stage(&self, id: &serde_json::Value) -> Vec<u8> {
+        match self {
+            Self::Text(text) => encode_tool_reply(id, Ok(text)),
+            Self::Tool(reply) => reply.stage(|result| {
+                let content = match result.error.as_deref() {
+                    Some(error) => Err(error),
+                    None => Ok(result.output_json.as_deref().unwrap_or("null")),
+                };
+                encode_tool_reply(id, content)
+            }),
+            Self::Event(d) => {
+                let text = serde_json::json!({
+                    "plugin_id": d.plugin_id,
+                    "event": d.event,
+                    "event_id": d.event_id,
+                    "resource_id": d.resource_id,
+                    "summary": d.summary,
+                    "payload": d.payload,
+                    "state_ref": d.state_ref,
+                    "created_at": d.created_at,
+                })
+                .to_string();
+                let staged = encode_tool_reply(id, Ok(&text));
+                match d.recheck() {
+                    Ok(()) => staged,
+                    Err(stale) => {
+                        log::info!("host_mcp: withheld event before socket write: {stale}");
+                        encode_tool_reply(id, Err(&stale.to_string()))
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn handle_connection(
     stream: std::net::TcpStream,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
@@ -422,13 +477,11 @@ fn handle_connection(
     crate::mcp_http::handle_connection(stream, authenticate, |json, caller| {
         let Some(principal) = caller.principal() else {
             log::info!("host_mcp: refused bearer without a requester principal");
-            return serde_json::json!({"jsonrpc":"2.0","id":json.get("id"),"error":{"code":-32001,"message":"missing requester"}});
+            return serde_json::json!({"jsonrpc":"2.0","id":json.get("id"),"error":{"code":-32001,"message":"missing requester"}}).to_string().into_bytes();
         };
         let dispatcher = crate::plexi_ai::tool_dispatch::ToolDispatcher::from_namespaced_registry(
             crate::plexi_ai::tool_dispatch::DispatchScope {
-                // The pane's ceiling, from the grant its bearer carries. A
-                // sealed grant never reaches here: `call_route` refuses it.
-                posture: caller.ceiling().ok().flatten(),
+                subject: caller.tool_subject(),
                 ..crate::plexi_ai::tool_dispatch::DispatchScope::new(
                     caller.pane_id,
                     principal,
@@ -481,16 +534,10 @@ fn handle_connection(
                     subscribe_tx,
                     profile,
                 );
-                match result {
-                    Ok(text) => serde_json::json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "result": { "content": [{ "type": "text", "text": text }], "isError": false }
-                    }),
-                    Err(msg) => serde_json::json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "result": { "content": [{ "type": "text", "text": msg }], "isError": true }
-                    }),
-                }
+                return match result {
+                    Ok(reply) => reply.stage(&id),
+                    Err(message) => encode_tool_reply(&id, Err(&message)),
+                };
             }
             other => serde_json::json!({
                 "jsonrpc": "2.0", "id": id,
@@ -498,7 +545,7 @@ fn handle_connection(
             }),
         };
 
-        response_body
+        response_body.to_string().into_bytes()
     })
 }
 
@@ -510,6 +557,20 @@ impl McpCaller {
         Some(crate::broker::principal::Principal::Pane(
             self.authority.as_ref()?.principal(),
         ))
+    }
+
+    fn tool_subject(&self) -> crate::broker::permit::ToolSubject {
+        use crate::broker::permit::ToolSubject;
+        use crate::host::plugin_timeline::AdmittedScope;
+        if self.run_id.is_none() {
+            if let (Some(authority), Some(revision)) = (&self.authority, self.scope_revision) {
+                return ToolSubject::Pane(AdmittedScope {
+                    authority: authority.clone(),
+                    revision,
+                });
+            }
+        }
+        ToolSubject::Unbound(self.ceiling().ok().flatten())
     }
 
     /// The pane ceiling every route of this caller is bounded by: the
@@ -591,7 +652,7 @@ fn call_route(
     dispatcher: &crate::plexi_ai::tool_dispatch::ToolDispatcher,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
     profile: &std::path::Path,
-) -> Result<String, String> {
+) -> Result<McpToolReply, String> {
     let ceiling = caller.ceiling().map_err(|sealed| {
         log::info!("host_mcp: pane {} is sealed; refused", caller.pane_id);
         serde_json::json!({"ok": false, "error_code": "permission_denied", "error": sealed.to_string()})
@@ -610,8 +671,10 @@ fn call_route(
         }
     }
     match route {
-        McpRoute::Permissions(op) => tool_permissions(op, arguments, profile, caller),
-        McpRoute::ListEventStreams => tool_list_event_streams(caller),
+        McpRoute::Permissions(op) => {
+            tool_permissions(op, arguments, profile, caller).map(McpToolReply::Text)
+        }
+        McpRoute::ListEventStreams => tool_list_event_streams(caller).map(McpToolReply::Text),
         McpRoute::SubscribeAndWait => tool_subscribe_and_wait(arguments, subscribe_tx, caller),
         McpRoute::Agents(tool) => {
             let input_json = serde_json::to_string(arguments)
@@ -626,19 +689,15 @@ fn call_route(
                 context_id: caller.context_id,
                 posture: ceiling,
             };
-            crate::agent::runs::mcp_call(&auth, tool, &input_json)
+            crate::agent::runs::mcp_call(&auth, tool, &input_json).map(McpToolReply::Text)
         }
-        // The dispatcher was built with the same ceiling in its scope.
         McpRoute::Dispatched(tool) => {
             let input_json = serde_json::to_string(arguments)
                 .map_err(|error| format!("serialize tool arguments: {error}"))?;
             let call_id = format!("mcp-{}", uuid::Uuid::new_v4());
-            let result = dispatcher.dispatch_call(call_id, tool, input_json);
-            match (result.output_json, result.error) {
-                (_, Some(error)) => Err(error),
-                (Some(output), None) => Ok(output),
-                (None, None) => Ok("null".to_string()),
-            }
+            Ok(McpToolReply::Tool(
+                dispatcher.dispatch_for_reply(call_id, tool, input_json),
+            ))
         }
     }
 }
@@ -726,7 +785,7 @@ fn tool_subscribe_and_wait(
     args: &serde_json::Value,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
     caller: &McpCaller,
-) -> Result<String, String> {
+) -> Result<McpToolReply, String> {
     let plugin_id = args
         .get("plugin_id")
         .and_then(|v| v.as_str())
@@ -830,27 +889,10 @@ fn tool_subscribe_and_wait(
         .clear_subscriber(subscriber_type, &subscriber_id);
 
     match first {
-        Some(d) => {
-            let out = serde_json::json!({
-                "plugin_id": d.plugin_id,
-                "event": d.event,
-                "event_id": d.event_id,
-                "resource_id": d.resource_id,
-                "summary": d.summary,
-                "payload": d.payload,
-                "state_ref": d.state_ref,
-                "created_at": d.created_at,
-            });
-            log::info!(
-                "host_mcp: subscribe_and_wait delivered event {} from {}",
-                d.event,
-                d.plugin_id
-            );
-            serde_json::to_string(&out).map_err(|e| format!("serialize failed: {e}"))
-        }
-        None => Ok(format!(
+        Some(delivery) => Ok(McpToolReply::Event(Box::new(delivery))),
+        None => Ok(McpToolReply::Text(format!(
             "{{\"timeout\":true,\"message\":\"no event within {timeout_secs}s\"}}"
-        )),
+        ))),
     }
 }
 
@@ -1321,6 +1363,94 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
         );
         assert_eq!(status, 401, "closed-pane credentials must be revoked");
+    }
+
+    #[test]
+    fn dispatch_permit_withholds_mcp_reply_after_caller_scope_changes() {
+        use crate::broker::{
+            ActorScope, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource,
+            ResourceScope, TargetType,
+        };
+        use crate::plexi_ai::tool_dispatch::{self, PluginEventSender, ToolCallResult};
+        use plexi_protocol::{AiTool, PlexiEvent};
+
+        let (port, _, profile) = start_test_server(None);
+        let context = 901_719;
+        let provider = 901_720;
+        let workspace = PathBuf::from("/workspace/dispatch-permit-mcp");
+        let token = register_pane_credential_for_test(901_721, context, workspace.clone());
+        let caller = authenticate(&token).unwrap();
+        let authority = caller.authority.clone().unwrap();
+        let principal = caller.principal().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let timeout = crate::testing::load_aware_timeout(Duration::from_secs(3));
+        tool_dispatch::register(
+            provider,
+            tool_dispatch::ViewInstanceKey::detached(),
+            "reply-permit".to_string(),
+            vec![AiTool {
+                name: "inspect".into(),
+                description: "Inspect a protected value".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: serde_json::json!({"type": "object"}),
+                timeout_ms: Some(timeout.as_millis() as u64),
+                read_only: true,
+            }],
+            PluginEventSender::Channel(tx),
+            test_provider_origin(context, provider),
+        );
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(&profile).unwrap();
+        monitor.store().record(GrantRecord::from_binding(
+            &ExactBinding {
+                agent_run: None,
+                actor: principal.into(),
+                actor_scope: ActorScope::User,
+                trust_origin: "host".into(),
+                workspace_root: workspace,
+                target_type: TargetType::PluginConnector,
+                target_id: "reply-permit__inspect".into(),
+                resource_scope: ResourceScope::Workspace,
+                resource_id: None,
+                args_fingerprint: crate::broker::gate::fingerprint_args("{}").unwrap(),
+                session_id: Some(monitor.session_id().to_string()),
+                package_id: "reply-permit".into(),
+                instance_id: Some(provider),
+                context_id: Some(context),
+                call_id: String::new(),
+                operation_id: String::new(),
+            },
+            Decision::Allow,
+            GrantDuration::Session,
+            GrantSource::Session,
+            "reply-permit-mcp",
+        ));
+
+        let reply = std::thread::scope(|scope| {
+            let request = scope.spawn(|| tool_call(port, &token, "reply-permit__inspect", "{}"));
+            let raw = rx
+                .recv_timeout(timeout)
+                .expect("provider received ToolCall");
+            let PlexiEvent::ToolCall { call_id, .. } = serde_json::from_str(&raw).unwrap() else {
+                panic!("expected ToolCall");
+            };
+            authority.publish_scope(PathBuf::from("/workspace/dispatch-permit-moved"));
+            tool_dispatch::resolve_pending(
+                &call_id,
+                ToolCallResult::ok(r#"{"private":"before-move"}"#),
+            );
+            request.join().unwrap()
+        });
+        revoke_pane_bearer(&token);
+        tool_dispatch::unregister(provider);
+
+        let (is_error, text) = reply;
+        assert!(is_error, "MCP returned the protected result: {text}");
+        assert!(text.contains("ran") && text.contains("withheld"), "{text}");
+        assert!(
+            text.contains("scope changed") && !text.contains("before-move"),
+            "{text}"
+        );
+        assert!(!text.contains("send the request again"), "{text}");
     }
 
     /// End-to-end proof the MCP adapter is wired, not just that a host test can

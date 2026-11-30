@@ -1467,6 +1467,9 @@ impl AgentHost {
                     .map(|p| format!(" payload={p}"))
                     .unwrap_or_default(),
             );
+            if !d.ready_to_emit() {
+                continue;
+            }
             agent.push_transcript("event", line.clone());
             match d.trigger_mode {
                 TriggerMode::Conversation if !self_caused => conversation_events.push(line),
@@ -1503,7 +1506,7 @@ impl AgentHost {
                 workspace_root: self.workspace_root.clone(),
                 context_id: self.context_id,
                 trust_origin: "host".to_string(),
-                posture: Some(agent.def.posture.clone()),
+                subject: crate::broker::permit::ToolSubject::Unbound(Some(agent.def.posture.clone())),
             },
             std::sync::Arc::clone(&self.monitor),
         );

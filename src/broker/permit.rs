@@ -19,7 +19,7 @@
 use std::marker::PhantomData;
 use std::sync::{Arc, MutexGuard};
 
-use super::gate::{Approved, PermissionMonitor};
+use super::gate::{AdmitRequest, Approved, PermissionMonitor};
 use crate::host::plugin_timeline::{AdmittedScope, AdmittedScopeError};
 
 #[derive(Debug, thiserror::Error)]
@@ -117,6 +117,135 @@ impl DeliverEvents {
         plugin_id: &str,
     ) -> String {
         format!("{subscriber_type:?}:{subscriber_id}->{plugin_id}")
+    }
+}
+
+/// The authority carried from transport classification into deferred tool work.
+#[derive(Debug, Clone)]
+pub(crate) enum ToolSubject {
+    Pane(AdmittedScope),
+    Unbound(Option<super::PermissionPosture>),
+}
+
+impl ToolSubject {
+    pub(super) fn posture<'a>(
+        &'a self,
+        request: &AdmitRequest<'_>,
+    ) -> Result<Option<&'a super::PermissionPosture>, PermitError> {
+        match self {
+            Self::Pane(scope) => {
+                let live = scope.current()?;
+                if *request.principal != super::principal::Principal::Pane(live.principal()) {
+                    return Err(PermitError::Refused(
+                        "The request does not belong to this pane.".into(),
+                    ));
+                }
+                live.grant()
+                    .posture()
+                    .map_err(|sealed| PermitError::Refused(sealed.to_string()))
+            }
+            Self::Unbound(posture) => {
+                if request.principal.actor_type() == super::ActorType::Pane {
+                    return Err(PermitError::Refused(
+                        "The pane's admitted scope is missing.".into(),
+                    ));
+                }
+                Ok(posture.as_ref())
+            }
+        }
+    }
+}
+
+enum DispatchTool {}
+impl Operation for DispatchTool {
+    const NAME: &'static str = "tool.dispatch";
+}
+
+enum ReplyTool {}
+impl Operation for ReplyTool {
+    const NAME: &'static str = "tool.reply";
+}
+
+/// A broker-minted, single dispatch of an exact plugin or caller-local tool call.
+pub(crate) struct ToolDispatchPermit(Permit<DispatchTool>);
+
+/// Authority to release the result of that same dispatch. Commit never claims
+/// another Once row and cannot substitute a new pane scope for the old one.
+pub(crate) struct ToolReplyPermit(Permit<ReplyTool>);
+
+fn tool_target(request: &AdmitRequest<'_>) -> String {
+    serde_json::json!([
+        request.principal.actor_type(),
+        request.principal.actor_id(),
+        request.actor_scope,
+        request.trust_origin,
+        request.workspace_root.to_string_lossy(),
+        request.context_id,
+        request.package_id,
+        request.instance_id,
+        request.target_type,
+        request.call_id,
+    ]).to_string()
+}
+
+fn tool_member(request: &AdmitRequest<'_>) -> Result<String, PermitError> {
+    let fingerprint =
+        super::gate::fingerprint_args(request.input_json).map_err(PermitError::Refused)?;
+    Ok(format!("{}:{fingerprint}", request.tool))
+}
+
+impl ToolDispatchPermit {
+    pub(super) fn mint(
+        monitor: Arc<PermissionMonitor>,
+        subject: &ToolSubject,
+        request: &AdmitRequest<'_>,
+        approved: Approved,
+    ) -> Result<Self, PermitError> {
+        subject.posture(request)?;
+        let subject = match subject {
+            ToolSubject::Pane(scope) => PermitSubject::Pane(scope.clone()),
+            ToolSubject::Unbound(_) => PermitSubject::Unbound {
+                class: "tool caller",
+            },
+        };
+        let coverage = Coverage::new(monitor, vec![(tool_member(request)?, approved)]);
+        Ok(Self(minted(subject, tool_target(request), coverage)))
+    }
+
+    /// Take the broker lock before the provider registry lock, then validate
+    /// against current authority after both locks are in hand.
+    pub(crate) fn commit<T>(
+        &self,
+        request: &AdmitRequest<'_>,
+        lock_provider: impl FnOnce() -> T,
+    ) -> Result<(MutexGuard<'_, ()>, T), PermitError> {
+        let member = tool_member(request)?;
+        let approved = self.0.approved_for(&tool_target(request), &member)?;
+        let monitor = &self.0.coverage.monitor;
+        let guard = monitor.lock_admission();
+        let provider = lock_provider();
+        let decision = monitor.check_approved(approved, &guard);
+        self.0.check_subject()?;
+        decision.map_err(PermitError::Refused)?;
+        Ok((guard, provider))
+    }
+
+    pub(crate) fn into_reply(self) -> ToolReplyPermit {
+        let Permit {
+            subject,
+            target,
+            coverage,
+            ..
+        } = self.0;
+        ToolReplyPermit(minted(subject, target, coverage))
+    }
+}
+
+impl ToolReplyPermit {
+    pub(crate) fn recheck(&self) -> Result<(), PermitError> {
+        let guard = self.0.commit(&self.0.target, &self.0.coverage.members[0].0);
+        self.0.check_subject()?;
+        guard.map(drop)
     }
 }
 
@@ -269,6 +398,13 @@ impl<Op: Operation> Permit<Op> {
         target: &str,
         member: &str,
     ) -> Result<MutexGuard<'_, ()>, PermitError> {
+        let approved = self.approved_for(target, member)?;
+        let guard = self.coverage.monitor.commit(approved).map_err(PermitError::Refused)?;
+        self.check_subject()?;
+        Ok(guard)
+    }
+
+    fn approved_for(&self, target: &str, member: &str) -> Result<&Approved, PermitError> {
         if target != self.target {
             return Err(PermitError::Refused(format!(
                 "{} permit is for {}, not {target}",
@@ -276,21 +412,16 @@ impl<Op: Operation> Permit<Op> {
                 self.target
             )));
         }
-        let Some((_, approved)) = self.coverage.members.iter().find(|(m, _)| m == member) else {
-            return Err(PermitError::Refused(format!(
-                "{} permit does not cover {member}",
-                Op::NAME
-            )));
-        };
-        let guard = self
-            .coverage
-            .monitor
-            .commit(approved)
-            .map_err(PermitError::Refused)?;
+        self.coverage.members.iter().find(|(m, _)| m == member)
+            .map(|(_, approved)| approved)
+            .ok_or_else(|| PermitError::Refused(format!("{} permit does not cover {member}", Op::NAME)))
+    }
+
+    fn check_subject(&self) -> Result<(), PermitError> {
         if let PermitSubject::Pane(scope) = &self.subject {
             scope.current()?;
         }
-        Ok(guard)
+        Ok(())
     }
 }
 

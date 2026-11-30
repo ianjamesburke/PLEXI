@@ -880,6 +880,7 @@ pub struct AdmitRequest<'a> {
 pub(crate) struct Approved {
     request: PermissionRequest,
     posture: Option<crate::broker::PermissionPosture>,
+    required_grant: Option<String>,
 }
 
 impl Approved {
@@ -935,10 +936,8 @@ pub enum PluginStartDecision<'m> {
 
 pub enum Admission {
     Proceed {
-        run: Option<RunHandle>,
         grant_id: String,
         fingerprint: String,
-        resource_scope: ResourceScope,
         resource_id: Option<String>,
     },
     Required {
@@ -947,6 +946,27 @@ pub enum Admission {
     Denied {
         code: &'static str,
     },
+}
+
+pub(crate) struct ToolAdmission {
+    pub dispatch: super::permit::ToolDispatchPermit,
+    pub run: Option<RunHandle>,
+    pub grant_id: String,
+    pub fingerprint: String,
+    pub resource_scope: ResourceScope,
+    pub resource_id: Option<String>,
+}
+
+pub(crate) enum ToolRefusal {
+    Required(String),
+    Denied(&'static str),
+    Authority(super::permit::PermitError),
+}
+
+impl From<super::permit::PermitError> for ToolRefusal {
+    fn from(error: super::permit::PermitError) -> Self {
+        Self::Authority(error)
+    }
 }
 
 impl ApprovalChoice {
@@ -1511,6 +1531,60 @@ impl PermissionMonitor {
         UseDecision::Denied
     }
 
+    /// Admit one tool call for dispatch. Client operation IDs still correlate
+    /// its audit and approval records. Only a broker-generated use ID can
+    /// match a spent Once row at the dispatch or reply boundary.
+    pub(crate) fn admit_tool(
+        self: &Arc<Self>,
+        req: &AdmitRequest<'_>,
+        subject: &super::permit::ToolSubject,
+    ) -> Result<ToolAdmission, ToolRefusal> {
+        if !matches!(req.target_type, TargetType::PluginConnector | TargetType::HostTool)
+            || req.workspace_root.as_os_str().is_empty()
+        {
+            return Err(ToolRefusal::Denied("permission_denied"));
+        }
+        let fingerprint = fingerprint_args(req.input_json)
+            .map_err(|_| ToolRefusal::Denied("invalid_argument"))?;
+        let binding = self.exact_binding(req, fingerprint);
+        let mut question = PermissionRequest::exact(&binding);
+        question.operation_id.clear();
+        let posture = subject.posture(req)?;
+        let current = || subject.posture(req).is_ok();
+        self.expire_soft_grants();
+        for _ in 0..2 {
+            match self.admit_locked(vec![question.clone()], posture, None, Some(&current)) {
+                Ok(mut claimed) => {
+                    let (mut approved, grant_id) = claimed.remove(0);
+                    approved.required_grant = Some(grant_id.clone());
+                    let dispatch = super::permit::ToolDispatchPermit::mint(
+                        self.clone(), subject, req, approved,
+                    )?;
+                    let run = self.admitted_run(&binding, &grant_id);
+                    return Ok(ToolAdmission {
+                        dispatch,
+                        run,
+                        grant_id,
+                        fingerprint: binding.args_fingerprint,
+                        resource_scope: binding.resource_scope,
+                        resource_id: binding.resource_id,
+                    });
+                }
+                Err(_) => {
+                    subject.posture(req)?;
+                }
+            }
+            match self.admit_with_posture(*req, posture) {
+                Admission::Required { pending_request_id } => {
+                    return Err(ToolRefusal::Required(pending_request_id));
+                }
+                Admission::Denied { code } => return Err(ToolRefusal::Denied(code)),
+                Admission::Proceed { .. } => continue,
+            }
+        }
+        Err(ToolRefusal::Denied("permission_denied"))
+    }
+
     /// Decide every question of one effect together under the admission
     /// lock. When all allow, each once grant one rests on (with no standing
     /// row covering it) is claimed for one fresh use id; otherwise the
@@ -1598,13 +1672,19 @@ impl PermissionMonitor {
                     store
                         .records()
                         .iter()
-                        .find(|r| r.decision == Decision::Allow && r.matches(&request, now))
+                        .find(|r| {
+                            r.decision == Decision::Allow
+                                && r.duration_admissible()
+                                && (r.duration != GrantDuration::Once || r.consumed)
+                                && r.matches(&request, now)
+                        })
                         .map(|r| r.grant_id.clone())
                         .unwrap_or_default()
                 };
                 let approved = Approved {
                     request,
                     posture: posture.cloned(),
+                    required_grant: None,
                 };
                 (approved, grant_id)
             })
@@ -1619,21 +1699,44 @@ impl PermissionMonitor {
         &self,
         approved: &Approved,
     ) -> Result<std::sync::MutexGuard<'_, ()>, String> {
-        let guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_admission();
+        self.check_approved(approved, &guard)?;
+        Ok(guard)
+    }
+
+    pub(super) fn lock_admission(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admission.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn check_approved(
+        &self,
+        approved: &Approved,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), String> {
         let now = self.now_secs();
         let request = &approved.request;
-        match self
-            .store()
-            .decide_at_commit(request, approved.posture.as_ref(), now)
-        {
-            Decision::Allow => Ok(guard),
-            decision => Err(format!(
+        let store = self.store();
+        let decision = store.decide_at_commit(request, approved.posture.as_ref(), now);
+        if decision != Decision::Allow {
+            return Err(format!(
                 "{} on {} is no longer allowed ({})",
                 request.actor_id,
                 request.target_id,
                 decision.as_str()
-            )),
+            ));
         }
+        if let Some(grant_id) = &approved.required_grant {
+            if !store.records().iter().any(|r| {
+                &r.grant_id == grant_id
+                    && r.decision == Decision::Allow
+                    && r.duration_admissible()
+                    && (r.duration != GrantDuration::Once || r.consumed)
+                    && r.matches(request, now)
+            }) {
+                return Err(format!("The grant for {} is no longer current.", request.target_id));
+            }
+        }
+        Ok(())
     }
 
     /// Decide a live plugin start (stint 1398). When the stored decision
@@ -1828,12 +1931,9 @@ impl PermissionMonitor {
                     .map(|record| record.grant_id.clone())
                     .unwrap_or_default();
                 trace("allow", mechanism, &format!("grant={grant_id}"));
-                let run = self.admitted_run(&binding, &grant_id);
                 Admission::Proceed {
-                    run,
                     grant_id,
                     fingerprint: binding.args_fingerprint.clone(),
-                    resource_scope: binding.resource_scope,
                     resource_id: binding.resource_id.clone(),
                 }
             }
@@ -7154,7 +7254,11 @@ mod tests {
     }
 
     fn admit_of(monitor: &PermissionMonitor, binding: &ExactBinding, args: &str) -> Admission {
-        monitor.admit(AdmitRequest {
+        monitor.admit(request_of(binding, args))
+    }
+
+    fn request_of<'a>(binding: &'a ExactBinding, args: &'a str) -> AdmitRequest<'a> {
+        AdmitRequest {
             call_id: &binding.call_id,
             tool: &binding.target_id,
             input_json: args,
@@ -7166,7 +7270,7 @@ mod tests {
             package_id: &binding.package_id,
             instance_id: binding.instance_id.unwrap_or(0),
             target_type: binding.target_type,
-        })
+        }
     }
 
     fn agent_caller() -> PermissionCaller {
@@ -7924,12 +8028,15 @@ mod tests {
             .is_none());
         let before = monitor.host_records().run(&a).unwrap();
         monitor.approve_pending(&b, ApprovalChoice::Once).unwrap();
-        let Admission::Proceed {
+        let Ok(ToolAdmission {
             run: Some(handle),
             grant_id,
             fingerprint,
             ..
-        } = admit_of(&monitor, &base, second)
+        }) = monitor.admit_tool(
+            &request_of(&base, second),
+            &crate::broker::permit::ToolSubject::Unbound(None),
+        )
         else {
             panic!("the approved request must return its run");
         };
@@ -11341,7 +11448,7 @@ mod tests {
                 "operation_id": format!("op-{call_id}"),
             })
             .to_string();
-            monitor.admit(AdmitRequest {
+            let request = AdmitRequest {
                 call_id,
                 tool: "clip-editor-probe__clip.crop",
                 input_json: &input,
@@ -11353,12 +11460,13 @@ mod tests {
                 package_id: "clip-editor-probe",
                 instance_id: 2,
                 target_type: TargetType::PluginConnector,
-            })
+            };
+            monitor.admit_tool(&request, &crate::broker::permit::ToolSubject::Unbound(None))
         };
 
         // Ask for clip "intro" and grant session-wide tool allowance (`AllowTool`)
         let pending_intro = match admit_clip("c1", "intro", "9:16") {
-            Admission::Required { pending_request_id } => pending_request_id,
+            Err(ToolRefusal::Required(pending_request_id)) => pending_request_id,
             _ => panic!("expected Required for intro"),
         };
         monitor
@@ -11367,11 +11475,11 @@ mod tests {
 
         // Different preset on the SAME clip ("intro") is covered by AllowTool
         match admit_clip("c2", "intro", "1:1") {
-            Admission::Proceed {
+            Ok(ToolAdmission {
                 resource_scope,
                 resource_id,
                 ..
-            } => {
+            }) => {
                 assert_eq!(resource_scope, ResourceScope::Document);
                 assert_eq!(resource_id.as_deref(), Some("intro"));
             }
@@ -11380,7 +11488,7 @@ mod tests {
 
         // Different clip ("outro") is NOT covered and still requires its own approval
         match admit_clip("c3", "outro", "9:16") {
-            Admission::Required { .. } => {}
+            Err(ToolRefusal::Required(_)) => {}
             _ => panic!("expected Required for outro"),
         }
     }
