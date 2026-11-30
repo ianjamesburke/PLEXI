@@ -11,7 +11,7 @@ use super::PlexiApp;
 use crate::agent::fleet::{self, AgentInput, BlockedOn, DisplayState};
 use crate::broker::gate::{NeedsYouRecord, PermissionMonitor};
 use plexi_host_model::picker::{
-    AttentionRank, PickerRow, PreviewBody, RowAction, RowKey, AGENTS_SOURCE,
+    AttentionRank, InputOrigin, PickerRow, PreviewBody, RowAction, RowKey, AGENTS_SOURCE,
 };
 use plexi_protocol::AgentState;
 use plexi_host_model::model::PaneId;
@@ -121,6 +121,7 @@ pub(crate) enum AgentTarget {
 
 pub(crate) struct AgentActivation {
     origin: AgentOrigin,
+    input: InputOrigin,
     target: AgentTarget,
     action: &'static str,
 }
@@ -445,10 +446,12 @@ impl PlexiApp {
         &mut self,
         target: AgentTarget,
         action: &'static str,
+        input: InputOrigin,
     ) {
         if let Some(origin) = self.palette_agents.origin.clone() {
             self.palette_agent_activation = Some(AgentActivation {
                 origin,
+                input,
                 target,
                 action,
             });
@@ -469,6 +472,7 @@ impl PlexiApp {
     fn run_palette_agent_action(&mut self, activation: AgentActivation) -> Result<(), String> {
         let AgentActivation {
             origin,
+            input,
             target,
             action,
         } = activation;
@@ -483,7 +487,7 @@ impl PlexiApp {
                     &name,
                     &origin.cwd,
                     origin.caller,
-                    &crate::broker::caller::RequestOrigin::HostUi,
+                    &crate::broker::caller::RequestOrigin::from_input(input),
                 )?;
             }
             (AgentTarget::Pane { ask: Some(id), .. }, "answer") => {

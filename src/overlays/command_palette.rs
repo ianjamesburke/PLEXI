@@ -490,6 +490,8 @@ pub(crate) struct PendingUserCommand {
     source_context: u64,
     source_tile: Option<egui_tiles::TileId>,
     caller: Option<u64>,
+    /// The input that ran it: who its agent launches act for.
+    input: InputOrigin,
 }
 
 #[cfg(test)]
@@ -1310,7 +1312,7 @@ impl PlexiApp {
                             #[cfg(test)]
                             palette_test_log::activated(row.clone());
                             self.palette_sources.usage.record(row.as_str());
-                            self.queue_palette_agent_activation(target, action);
+                            self.queue_palette_agent_activation(target, action, input.origin);
                         } else {
                             log::warn!("palette: no target for an activated agent row");
                         }
@@ -2795,7 +2797,7 @@ impl PlexiApp {
         if invocation.commands_workspace.is_none() {
             invocation.commands_workspace = self.commands_workspace_root_at_focus();
         }
-        self.queue_registered_user_command(name.into(), scope, &invocation);
+        self.queue_registered_user_command(name.into(), scope, &invocation, InputOrigin::Human);
     }
 
     /// Queue the existing step runner with the shared dispatcher's captured target.
@@ -2804,6 +2806,7 @@ impl PlexiApp {
         name: String,
         expected_scope: Option<crate::cli::UserCommandScope>,
         invocation: &PaletteInvocation,
+        input: InputOrigin,
     ) {
         let focus = invocation.focus;
         let source_tile = self
@@ -2823,6 +2826,7 @@ impl PlexiApp {
             source_context: focus.context_id,
             source_tile,
             caller: focus.pane_id,
+            input,
         });
         self.ctx.request_repaint();
     }
@@ -3496,7 +3500,7 @@ impl PlexiApp {
                     return HostStepOutcome::Exited(1);
                 };
                 let reply = self.agent_spawn_reply_admitted(
-                    &crate::broker::caller::RequestOrigin::HostUi,
+                    &crate::broker::caller::RequestOrigin::from_input(command.input),
                     default_pane_id,
                     &req,
                     admitted,
@@ -3522,7 +3526,7 @@ impl PlexiApp {
                     &name,
                     &eff_cwd,
                     default_pane_id,
-                    &crate::broker::caller::RequestOrigin::HostUi,
+                    &crate::broker::caller::RequestOrigin::from_input(command.input),
                 ) {
                     Ok(_) => HostStepOutcome::Exited(0),
                     Err(error) => {
@@ -3577,7 +3581,7 @@ impl PlexiApp {
                     return HostStepOutcome::Exited(1);
                 };
                 let reply = self.agent_spawn_reply_admitted(
-                    &crate::broker::caller::RequestOrigin::HostUi,
+                    &crate::broker::caller::RequestOrigin::from_input(command.input),
                     from_id,
                     &req,
                     admitted,

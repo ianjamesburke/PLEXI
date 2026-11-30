@@ -26641,7 +26641,7 @@ fn named_agent_palette_launch_uses_shell_cwd_after_cd() {
     let _shell = use_inert_agent_shell(fx.home.path());
     h.app.begin_palette_agents_session();
     h.app
-        .queue_palette_agent_activation(AgentTarget::Definition("researcher".into()), "focus");
+        .queue_palette_agent_activation(AgentTarget::Definition("researcher".into()), "focus", Default::default());
     h.app.service_palette_agent_activation();
 
     let pane = h.app.active_focused_pane_id().expect("focused pane");

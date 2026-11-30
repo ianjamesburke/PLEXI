@@ -5056,7 +5056,7 @@ impl PlexiApp {
                 self.run_registered_app(&id, source, invocation);
             }
             Action::RunUserCommand(name, scope) => {
-                self.queue_registered_user_command(name, scope, invocation);
+                self.queue_registered_user_command(name, scope, invocation, input.origin);
             }
             Action::RunPluginCommand(target) => self.run_plugin_command(target, input.origin),
         }

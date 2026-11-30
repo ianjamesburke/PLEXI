@@ -100,13 +100,28 @@ impl TerminalDestination {
 /// `context new`) gets from [`PlexiApp::resolve_launch_source`] (stint 1632).
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchCaller {
-    /// The verified pane that asked (or the pane in-process host code
-    /// names). Only a verified pane supplies parent authority; a claimed
-    /// pane id from the wire never does.
+    /// The pane that asked, which becomes the new pane's parent. Only a
+    /// verified pane, or the pane injected input was delivered to, is one; a
+    /// claimed pane id never is.
     pub(crate) caller_pane: Option<PaneId>,
+    /// The pane a host gesture opens beside: placement, never lineage or
+    /// authority (stint 1798).
+    pub(crate) anchor_pane: Option<PaneId>,
     /// The source the new pane's grant is admitted from.
     pub(crate) source: crate::broker::pane_authority::GrantSource,
     pub(crate) spawned_by: String,
+}
+
+#[cfg(test)]
+impl LaunchCaller {
+    pub(crate) fn outside_for_test() -> Self {
+        Self {
+            caller_pane: None,
+            anchor_pane: None,
+            source: crate::broker::pane_authority::GrantSource::OutsideProcess,
+            spawned_by: "outside".into(),
+        }
+    }
 }
 
 /// The caller incarnation a plan was admitted for. Commit refuses unless
@@ -454,7 +469,9 @@ impl PlexiApp {
     /// caller in a pane bounds the new pane by that pane's grant; an outside
     /// process is an outside process; an unidentified caller is refused.
     /// Host-owned input acts on the person's own gesture: the pane it names
-    /// is placement and tree parent, never a grant to inherit.
+    /// is placement, never a parent or a grant to inherit. Injected input is
+    /// not the person's: it is bounded by the pane it was delivered to, and
+    /// refused when no pane was (stint 1798).
     pub(crate) fn resolve_launch_source(
         &self,
         origin: &crate::broker::caller::RequestOrigin,
@@ -462,7 +479,7 @@ impl PlexiApp {
     ) -> Result<LaunchCaller, String> {
         use crate::broker::caller::{RequestOrigin, SocketCaller};
         use crate::broker::pane_authority::GrantSource;
-        let (caller_pane, grant_source) = match origin {
+        let (caller_pane, anchor_pane, grant_source) = match origin {
             RequestOrigin::Socket(SocketCaller::Unidentified(reason)) => {
                 return Err(refused(format!(
                     "the launch's caller could not be identified: {reason}"
@@ -470,15 +487,29 @@ impl PlexiApp {
             }
             RequestOrigin::Socket(SocketCaller::Pane(pane)) => (
                 Some(pane.terminal_pane),
+                None,
                 self.caller_grant_source(pane.terminal_pane),
             ),
             RequestOrigin::Socket(SocketCaller::External(_)) => {
-                (None, GrantSource::OutsideProcess)
+                (None, None, GrantSource::OutsideProcess)
             }
-            RequestOrigin::HostUi => (claimed, GrantSource::DesktopInput),
-            RequestOrigin::HostSystem => (claimed, GrantSource::HostSystem),
-            RequestOrigin::SpawnQueue => (None, GrantSource::SpawnQueue),
+            RequestOrigin::HostUi => (None, claimed, GrantSource::DesktopInput),
+            RequestOrigin::InjectedInput(pane) => {
+                let pane = pane
+                    .filter(|pane| self.find_pane_in_any_window(*pane).is_some())
+                    .ok_or_else(|| {
+                        log::info!(
+                            "launch_plan: refused origin={} pane={pane:?}: no live pane supplies authority",
+                            origin.class()
+                        );
+                        refused("injected input has no live pane to act for".into())
+                    })?;
+                (Some(pane), None, self.caller_grant_source(pane))
+            }
+            RequestOrigin::HostSystem => (None, claimed, GrantSource::HostSystem),
+            RequestOrigin::SpawnQueue => (None, None, GrantSource::SpawnQueue),
             RequestOrigin::PluginGuest(instance) => (
+                None,
                 None,
                 GrantSource::PluginInstance {
                     pane_id: instance.instance_id.unwrap_or_default(),
@@ -487,11 +518,12 @@ impl PlexiApp {
         };
         let spawned_by = self.spawned_by_for(&grant_source);
         log::info!(
-            "launch_plan: resolved origin={} claimed={claimed:?} -> caller={caller_pane:?} spawned_by={spawned_by}",
+            "launch_plan: resolved origin={} claimed={claimed:?} -> caller={caller_pane:?} anchor={anchor_pane:?} spawned_by={spawned_by}",
             origin.class()
         );
         Ok(LaunchCaller {
             caller_pane,
+            anchor_pane,
             source: grant_source,
             spawned_by,
         })
@@ -4728,8 +4760,7 @@ mod tests {
         let reply = h.app.reopen_agent_record(
             &record,
             None,
-            None,
-            crate::broker::pane_authority::GrantSource::OutsideProcess,
+            crate::app::launch_plan::LaunchCaller::outside_for_test(),
         );
         let reopened = reply["pane_id"].as_u64().expect("reopened");
         let grant = grant_of(&h, reopened);

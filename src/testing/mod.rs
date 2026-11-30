@@ -1104,6 +1104,8 @@ impl HostHarness {
 mod cargo_lease;
 #[cfg(test)]
 mod daw_gate;
+#[cfg(all(test, unix))]
+mod desktop_launch_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]

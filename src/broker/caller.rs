@@ -268,11 +268,24 @@ pub enum RequestOrigin {
     PluginGuest(PluginInstance),
     /// Host-owned input: palette, menus, builtin views, desktop gestures.
     HostUi,
+    /// Input injected through the command socket that drove the host's own
+    /// UI, with the pane it was delivered to. It is never the person: it acts
+    /// for that pane, and for nobody when no pane received it (stint 1798).
+    InjectedInput(Option<u64>),
     /// The host itself: boot, restore, routines, approved continuations.
     HostSystem,
 }
 
 impl RequestOrigin {
+    /// Who acted on the host's UI, from the provenance of the input that did.
+    pub(crate) fn from_input(origin: plexi_host_model::picker::InputOrigin) -> Self {
+        use plexi_host_model::picker::InputOrigin;
+        match origin {
+            InputOrigin::Human => Self::HostUi,
+            InputOrigin::Synthetic(pane) => Self::InjectedInput(pane),
+        }
+    }
+
     /// The origin name every policy trace uses.
     pub fn class(&self) -> &'static str {
         match self {
@@ -280,6 +293,7 @@ impl RequestOrigin {
             Self::SpawnQueue => "spawn_queue",
             Self::PluginGuest(_) => "plugin_guest",
             Self::HostUi => "host_ui",
+            Self::InjectedInput(_) => "injected_input",
             Self::HostSystem => "host_system",
         }
     }

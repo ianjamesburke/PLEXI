@@ -119,7 +119,7 @@ fn records_for_origin<'a>(
             Some(monitor.records_for(&crate::broker::principal::Principal::Plugin(plugin.clone())))
         }
         HostUi | HostSystem => Some(monitor.host_records()),
-        SpawnQueue => None,
+        InjectedInput(_) | SpawnQueue => None,
     }
 }
 
