@@ -133,39 +133,51 @@ fn placement_to_layout(spec: &PaneSpec) -> Result<&'static str, String> {
     }
 }
 
-/// The pane/context-scoped `PLEXI_*` vars that must never leak into a
-/// `host start`-launched process — reading them to decide what to launch
-/// would reintroduce the exact channel-leak trap this command exists to
-/// eliminate (see root CLAUDE.md Traps: "`PLEXI_CHANNEL` leaks into plugin
-/// tooling"). `PLEXI_CHANNEL` itself is stripped unconditionally too, then
-/// re-added explicitly from the resolved channel — never inherited.
-const STRIP_VARS: &[&str] = &[
-    "PLEXI_SOCKET",
-    "PLEXI_PANE_ID",
-    crate::host::process_cleanup::SESSION_ENV,
-    "PLEXI_CONTEXT_ID",
-    "PLEXI_CONTEXT_NAME",
-    "PLEXI_CONTEXT_DESCRIPTION",
-    "PLEXI_CONTEXT_ROOT",
-    "PLEXI_CONTEXT_DEPTH",
-    "PLEXI_RUNNING",
-    "PLEXI_CALL_CREDENTIAL",
-    "PLEXI_AGENT_SPAWNED",
-    "PLEXI_AGENT_HARNESS",
-    "PLEXI_AGENT_ROLE",
-    "PLEXI_AGENT_ID",
-    "PLEXI_PARENT_PANE",
-    "PLEXI_EPHEMERAL",
-    "PLEXI_RESUME_COMMAND",
-    "PLEXI_HOST_MCP_PORT",
-    "PLEXI_HOST_MCP_TOKEN",
-    "PLEXI_CHANNEL",
-    // Never inherited: a pane inside an ephemeral host must not silently
-    // launch further ephemeral hosts. Re-added only for an explicit
-    // `host start --ephemeral`.
-    crate::workspace::EPHEMERAL_SESSION_ENV,
-    // Background mode is also an explicit launch choice, never ambient state.
-    crate::workspace::BACKGROUND_SESSION_ENV,
+/// The only names a launched host takes from the environment it was launched
+/// in. The launcher may be a pane, whose environment carries its injected
+/// secrets and its Plexi identity, and every pane the new host opens inherits
+/// the host's environment. The rest of the user's environment comes from the
+/// login shell (`install_login_shell_env`), as it does for a Dock launch.
+///
+/// Names whose value in a pane is Plexi's and not the person's stay off this
+/// list, or the login shell's own value is never adopted: the zsh integration
+/// `ZDOTDIR`, the `LANG` and `LC_ALL` defaults of `build_env`, and the old
+/// host's `XPC_SERVICE_NAME` and `__CFBundleIdentifier`.
+const LAUNCH_ENV: &[&str] = &[
+    // Account and session.
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PATH",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "XPC_FLAGS",
+    "COMMAND_MODE",
+    "__CF_USER_TEXT_ENCODING",
+    // Locale.
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    // Read by the host itself.
+    "RUST_BACKTRACE",
+    "WGPU_BACKEND",
+    "XDG_DATA_HOME",
+    "PLEXI_DISTRIBUTION_HOME",
+    "PLEXI_SDK_PATH",
+    crate::host::wasm_python::CPYTHON_BUNDLE_CACHE_ENV,
+    "PLEXI_QUIT_GRACE_MS",
+    "PLEXI_DEBUG_CARD_GALLERY",
+    "PLEXI_UI_LAYOUT_REPORT",
+    "PLEXI_UI_PROFILE",
+    "PLEXI_VIDEO",
+    "PLEXI_VIDEO_WIDTH",
+    "PLEXI_VIDEO_HEIGHT",
+    "PLEXI_VIDEO_FPS",
+    "PLEXI_VIDEO_DURATION_MS",
 ];
 
 type HostEnv = Vec<(OsString, OsString)>;
@@ -173,15 +185,17 @@ type HostEnv = Vec<(OsString, OsString)>;
 /// Pure env-filter used to build the launched child's environment. Takes the
 /// parent env as a plain `Vec` (rather than reading `std::env::vars_os()`
 /// directly) so it is deterministically testable without mutating real
-/// process env.
+/// process env. `PLEXI_CHANNEL` is never inherited, only set from `channel`.
 pub(crate) fn filter_child_env(parent_env: HostEnv, channel: Option<&str>) -> HostEnv {
-    let keep_test_hooks = crate::config::is_test_channel(channel);
+    let test_channel = crate::config::is_test_channel(channel);
     let mut env: HostEnv = parent_env
         .into_iter()
         .filter(|(key, _)| {
-            key.to_str().is_none_or(|name| {
-                !STRIP_VARS.contains(&name)
-                    && (keep_test_hooks || !crate::config::test_hooks::is_hook(name))
+            key.to_str().is_some_and(|name| {
+                LAUNCH_ENV.contains(&name)
+                    || (test_channel
+                        && (name == crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV
+                            || crate::config::test_hooks::is_hook(name)))
             })
         })
         .collect();
@@ -189,6 +203,18 @@ pub(crate) fn filter_child_env(parent_env: HostEnv, channel: Option<&str>) -> Ho
         env.push(("PLEXI_CHANNEL".into(), c.into()));
     }
     env
+}
+
+/// The names `child` did not take from `parent`, for the launch trace. Never
+/// values.
+fn dropped_names(parent: &HostEnv, child: &HostEnv) -> Vec<String> {
+    let mut names: Vec<String> = parent
+        .iter()
+        .filter(|(name, _)| !child.iter().any(|(kept, _)| kept == name))
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// Constructs launch env from explicit boot flags after stripping all
@@ -916,15 +942,18 @@ pub fn host_start_cli(
         }
     }
 
+    let parent_env: HostEnv = std::env::vars_os().collect();
     let child_env = host_child_env(
-        std::env::vars_os().collect(),
+        parent_env.clone(),
         target.channel.as_deref(),
         ephemeral,
         background,
     );
+    let dropped = dropped_names(&parent_env, &child_env);
     log::info!(
-        "host_start: child env constructed — {} vars retained, PLEXI_CHANNEL={:?}, profile={:?}, ephemeral={ephemeral}, background={background}",
+        "host_start: child env constructed — {} vars retained, {} dropped {dropped:?}, PLEXI_CHANNEL={:?}, profile={:?}, ephemeral={ephemeral}, background={background}",
         child_env.len(),
+        dropped.len(),
         target.channel,
         target.profile
     );
@@ -1286,9 +1315,18 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
             },
             |old_pid, stop| {
                 let exe = std::env::current_exe()?;
+                let parent_env: HostEnv = std::env::vars_os().collect();
+                let dropped = dropped_names(
+                    &parent_env,
+                    &restart_coordinator_env(parent_env.clone(), target.channel.as_deref()),
+                );
+                log::info!(
+                    "host_restart: coordinator env constructed — {} dropped {dropped:?}",
+                    dropped.len()
+                );
                 let mut child = restart_coordinator_command(
                     &exe,
-                    std::env::vars_os().collect(),
+                    parent_env,
                     &target,
                     old_pid,
                     stop,
@@ -3284,12 +3322,108 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
     #[test]
     fn anchors_matching_pr_child_env_preserves_test_overrides() {
         let channel = env!("PLEXI_BUILD_TEST_CHANNEL");
-        let parent = test_hook_env();
+        let mut parent = test_hook_env();
+        parent.push((
+            crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV.into(),
+            "mock".into(),
+        ));
         let child = filter_child_env(parent.clone(), Some(channel));
         assert!(parent.iter().all(|entry| child.contains(entry)));
     }
 
     // ── filter_child_env ─────────────────────────────────────────────────
+
+    fn pane_env_with_secrets() -> HostEnv {
+        [
+            ("STRIPE_KEY", "sentinel"),
+            ("PLEXI_TERMINAL_ENV_NAMES", "STRIPE_KEY"),
+            ("PLEXI_TERMINAL_ENV_VALUE_STRIPE_KEY", "sentinel"),
+            ("PLEXI_STRIPE_KEY", "sentinel"),
+            ("HOME", "/Users/someone"),
+            ("PATH", "/usr/bin"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("PLEXI_SDK_PATH", "/sdk"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into()
+    }
+
+    fn assert_no_pane_secrets(env: HostEnv) {
+        let mut names: Vec<_> = env.iter().filter_map(|(key, _)| key.to_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["HOME", "PATH", "PLEXI_CHANNEL", "PLEXI_SDK_PATH", "SSH_AUTH_SOCK"]
+        );
+    }
+
+    #[test]
+    fn host_child_env_drops_the_launching_panes_secrets() {
+        assert_no_pane_secrets(host_child_env(
+            pane_env_with_secrets(),
+            Some("alpha"),
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn launch_trace_names_what_was_dropped_and_no_value() {
+        let parent = pane_env_with_secrets();
+        let child = host_child_env(parent.clone(), Some("alpha"), false, false);
+        assert_eq!(
+            dropped_names(&parent, &child),
+            [
+                "PLEXI_STRIPE_KEY",
+                "PLEXI_TERMINAL_ENV_NAMES",
+                "PLEXI_TERMINAL_ENV_VALUE_STRIPE_KEY",
+                "STRIPE_KEY",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_env_drops_undecodable_and_prefix_matching_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let parent = vec![
+            (OsString::from_vec(b"HOME\xff".to_vec()), "x".into()),
+            ("LC_PAPER".into(), "x".into()),
+            ("PLEXI_VIDEO_KEY".into(), "x".into()),
+            ("NO_COLOR".into(), "1".into()),
+        ];
+        assert!(filter_child_env(parent, None).is_empty());
+    }
+
+    #[test]
+    fn test_api_key_never_crosses_to_a_release_channel() {
+        let parent: HostEnv = vec![(
+            crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV.into(),
+            "mock".into(),
+        )];
+        for channel in [None, Some("alpha"), Some("beta")] {
+            assert!(!filter_child_env(parent.clone(), channel).contains(&parent[0]));
+        }
+    }
+
+    #[test]
+    fn restart_coordinator_command_drops_the_launching_panes_secrets() {
+        let target = HostTarget::resolve(Some("alpha".into()), None, Path::new("/home"));
+        let (stop, _host) = IpcStream::pair().unwrap();
+        let command = restart_coordinator_command(
+            Path::new("/bin/true"),
+            pane_env_with_secrets(),
+            &target,
+            42,
+            stop,
+        );
+        assert_no_pane_secrets(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+                .collect(),
+        );
+    }
 
     #[test]
     fn filter_child_env_strips_pane_scoped_vars_and_sets_channel() {

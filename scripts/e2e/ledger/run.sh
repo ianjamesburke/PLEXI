@@ -73,7 +73,7 @@ if [[ -z "${PORT}" ]]; then
   echo "FAIL: mock did not print PORT" >&2
   exit 1
 fi
-export OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-sk-e2e-ledger}"
+export PLEXI_TEST_OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-sk-e2e-ledger}"
 export PLEXI_OPENROUTER_BASE_URL="http://127.0.0.1:${PORT}/v1"
 echo "mock ${PLEXI_OPENROUTER_BASE_URL}"
 
@@ -82,8 +82,8 @@ echo "mock ${PLEXI_OPENROUTER_BASE_URL}"
 : >"$LEDGER"
 
 echo "starting ${BIN} host (log ${LOG})"
-# Inherit the mock base URL. host start forwards the parent environment
-# except the stripped PLEXI routing vars.
+# host start forwards only its launch allowlist; on a test channel that
+# includes the mock base URL and PLEXI_TEST_OPENROUTER_API_KEY.
 if ! "$BIN" host start --background >"$LOG" 2>&1; then
   echo "FAIL: host start" >&2
   cat "$LOG" >&2 || true

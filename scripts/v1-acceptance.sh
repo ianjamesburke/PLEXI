@@ -567,6 +567,8 @@ with_config() {
 OPENROUTER_MODE="mock"
 if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
   OPENROUTER_MODE="real key"
+  # host start forwards no other name for the key.
+  export PLEXI_TEST_OPENROUTER_API_KEY="$OPENROUTER_API_KEY"
   unset PLEXI_OPENROUTER_BASE_URL || true
 elif [[ -f "$REPO/scripts/e2e/ledger/mock_openrouter.py" ]]; then
   python3 "$REPO/scripts/e2e/ledger/mock_openrouter.py" >"$EVID/mock-openrouter.out" 2>&1 &
@@ -584,13 +586,13 @@ elif [[ -f "$REPO/scripts/e2e/ledger/mock_openrouter.py" ]]; then
   done
   if [[ -n "$mock_port" ]]; then
     export PLEXI_OPENROUTER_BASE_URL="http://127.0.0.1:${mock_port}/v1"
-    export OPENROUTER_API_KEY="sk-v1-acceptance-mock"
+    export PLEXI_TEST_OPENROUTER_API_KEY="sk-v1-acceptance-mock"
   else
     OPENROUTER_MODE="mock unavailable"
   fi
 else
   OPENROUTER_MODE="mock script not on this tree"
-  unset OPENROUTER_API_KEY || true
+  unset OPENROUTER_API_KEY PLEXI_TEST_OPENROUTER_API_KEY || true
 fi
 
 declare -a ROWS=()
