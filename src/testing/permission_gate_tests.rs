@@ -2678,34 +2678,37 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     let mut h = HostHarness::new();
     let workspace = h.workspace_root();
     let mon = monitor();
-    // Keep probe rows ahead of the app's automatic timer grant without
-    // depending on wall-clock seconds or grant-id ordering.
+    // Keep probe rows ahead of another plugin's grant without depending on
+    // wall-clock seconds or grant-id ordering.
     let now = mon.now_secs();
     mon.set_now_for_test(now - 1);
     let pending = admit_probe(&mon, &workspace, "call-pending", "probe.pending");
     mon.set_now_for_test(now);
+    mon.seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            "bystander",
+            &workspace,
+            crate::app::permissions::Capability::FsRead,
+            crate::broker::Decision::Allow,
+        )],
+        TestGrantSeed::Seal,
+    );
+    // Synthetic clicks must preserve this grant as well as the probe asks.
+    let other_grants: Vec<_> = entry_kinds(&mon)
+        .into_iter()
+        .filter(|(_, kind)| kind != "pending")
+        .collect();
+    assert_eq!(other_grants.len(), 1, "only the bystander grant");
+    assert_eq!(other_grants[0].1, "allow");
+    let before_launch = entry_kinds(&mon);
 
     let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace.clone())
         .expect("launch bundled Permissions");
     h.wait_for_first_render(pane);
-
-    // Launching the app legitimately auto-grants its declared timer capability.
-    // Synthetic clicks must preserve those grants as well as the probe asks.
-    let launch_grants: Vec<_> = entry_kinds(&mon)
-        .into_iter()
-        .filter(|(_, kind)| kind != "pending")
-        .collect();
-    assert_eq!(launch_grants.len(), 1, "only the timer launch grant");
-    assert_eq!(launch_grants[0].1, "allow");
-    let timer = mon
-        .host_records()
-        .entries()
-        .into_iter()
-        .find(|row| row.id == launch_grants[0].0)
-        .unwrap();
     assert_eq!(
-        (timer.actor_id.as_str(), timer.tool.as_str()),
-        ("permissions", "timer")
+        entry_kinds(&mon),
+        before_launch,
+        "launching a plugin that declares a timer grants nothing (stint 1238)"
     );
     let before_allow = entry_kinds(&mon);
 
@@ -2745,7 +2748,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     });
     assert_eq!(
         entry_kinds(&mon),
-        launch_grants,
+        other_grants,
         "Revoke removes only the ask"
     );
     // The ask is gone, so the Allow item that named it is retired (stint 1383).
@@ -2771,7 +2774,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
         .unwrap()
         .created_at = now - 1;
     mon.seed_grants_for_test(records, TestGrantSeed::ReplaceLive);
-    // Refresh the list before opening the denial; the timer grant remains.
+    // Refresh the list before opening the denial; the other grant remains.
     click_permissions_node(&mut h, pane, "Back", &back_before_revoke);
     node_click_permissions_button(&mut h, pane, "Reload");
     pump_until(&mut h, |h| {
@@ -2820,7 +2823,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     node_click_permissions_button(&mut h, pane, "Allow");
     pump_until(&mut h, |_| permission_changes(&mon).len() == 2);
     let unchanged = entry_kinds(&mon);
-    let mut expected = launch_grants.clone();
+    let mut expected = other_grants.clone();
     expected.push((deny.clone(), "deny".to_string()));
     expected.sort();
     let mut actual = unchanged.clone();
@@ -3002,7 +3005,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     assert!(
         entry_kinds(&mon)
             .iter()
-            .any(|(id, kind)| id != &launch_grants[0].0 && kind == "allow"),
+            .any(|(id, kind)| id != &other_grants[0].0 && kind == "allow"),
         "the desktop click applied the allow"
     );
 }

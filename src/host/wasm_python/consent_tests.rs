@@ -22,7 +22,7 @@ const PLUGIN: &str = "consent-probe";
 
 const PROBE: &str = r#"from plexi_sdk.effects import FileRead, FileWrite, HttpFetch, OpenFilePicker, RequestCapability, SetTitle
 from plexi_sdk.events import CapabilityDenied, CapabilityGranted, FilePickCancelled, FilePicked
-from plexi_sdk.events import FileReadResult, FileWriteResult, HttpResponse
+from plexi_sdk.events import FileReadResult, FileWriteResult, HostLogResult, HttpResponse
 from plexi_sdk.ui import Column
 
 seen = []
@@ -45,6 +45,8 @@ def update(event):
         return note("write:" + ("error" if event.error else "ok"))
     if isinstance(event, FileReadResult):
         return note("read:" + ("error" if event.content is None else event.content.decode()))
+    if isinstance(event, HostLogResult):
+        return note("log:" + ("refused" if event.refused else "error" if event.error else "ok"))
     if isinstance(event, FilePicked):
         return note(f"picked:{len(event.paths)}")
     if isinstance(event, FilePickCancelled):
@@ -1261,4 +1263,789 @@ fn a_first_pick_and_read_asks_twice_then_not_at_all() {
         .filter(|record| record.actor.label() == PLUGIN)
         .count();
     assert_eq!(asked, 2, "two prompts in all");
+}
+
+/// Admit `message` under a standing grant, then revoke that grant before the
+/// effect body runs.
+fn admit_then_revoke(
+    h: &mut HostHarness,
+    pane: PaneId,
+    capability: &str,
+    resource: Option<&str>,
+    message: &serde_json::Value,
+) -> consent::Admitted {
+    let root = python(h, pane).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, capability, resource.map(str::to_string))
+        .expect("remember");
+    let admitted = python(h, pane)
+        .consent_gate(capability, message)
+        .expect("admitted under the standing grant");
+    revoke_allow(capability);
+    admitted
+}
+
+/// Review of #3453, follow-up 2. Every consent effect body asks the live
+/// broker again: a revoke that lands after the admission stops the read, the
+/// write, the request, the picker and the capability answer.
+#[test]
+fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
+    let (port, server) = loopback_server();
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(
+        &mut h,
+        dir.path(),
+        "fs.read\", \"fs.write\", \"fs.pick\", \"net.http\", \"ai.query\", \"logs.read",
+    );
+    let picker = Arc::new(CountingPicker(Default::default(), dir.path().join("a.txt")));
+    python(&mut h, pane).picker = picker.clone();
+    let written = python(&mut h, pane)
+        .config
+        .workspace_root
+        .join("revoked-out.txt");
+    let cases = [
+        (
+            "fs.read",
+            None,
+            json!({"type": "file_read", "path": "a.txt"}),
+            "read:error",
+        ),
+        (
+            "fs.write",
+            None,
+            json!({"type": "file_write", "path": "revoked-out.txt", "content_b64": "aGk="}),
+            "write:error",
+        ),
+        (
+            "net.http",
+            Some("*"),
+            json!({"type": "http_request", "request_id": "r", "method": "GET",
+                   "url": format!("http://127.0.0.1:{port}/revoked")}),
+            "refused",
+        ),
+        (
+            "fs.pick",
+            None,
+            json!({"type": "open_file_picker", "request_id": "p"}),
+            "cancelled",
+        ),
+        (
+            "ai.query",
+            None,
+            json!({"type": "capability_request", "capability": "ai.query"}),
+            "denied:ai.query",
+        ),
+        (
+            "logs.read",
+            None,
+            json!({"type": "read_host_log", "max_bytes": 64}),
+            "log:refused",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (capability, resource, message, reply) in cases {
+        let admitted = admit_then_revoke(&mut h, pane, capability, resource, &message);
+        python(&mut h, pane).run_consented(capability, &message, admitted);
+        expected.push(reply);
+        assert_eq!(
+            wait_for_title(&mut h, pane, &expected.join(" ")),
+            expected.join(" "),
+            "{capability}"
+        );
+    }
+    h.run_frames(10);
+    assert!(!written.exists(), "nothing is written");
+    assert!(hits(&server).is_empty(), "no request is sent");
+    assert_eq!(
+        picker.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no dialog opens"
+    );
+}
+
+/// Review of #3453, follow-up 1. The write happens while the commit holds off
+/// a revoke: one that starts during the write completes only after it. The
+/// target is a FIFO and the bytes are more than it buffers, so the write stays
+/// open until this test reads them.
+#[cfg(unix)]
+#[test]
+fn a_revoke_waits_for_the_write_it_could_not_stop() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use base64::Engine;
+
+    const BYTES: usize = 256 * 1024;
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.write");
+    let outside = tempfile::tempdir().expect("outside the workspace");
+    let fifo = outside.path().join("out.fifo");
+    let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    let target = &python(&mut h, pane).register_picked_grants(&[fifo])[0].clone();
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let live = &monitor();
+    let grant_id = &live
+        .remember_plugin_capability(PLUGIN, &root, "fs.write", None)
+        .expect("remember");
+    let message = json!({
+        "type": "file_write",
+        "path": target.display().to_string(),
+        "content_b64": base64::engine::general_purpose::STANDARD.encode(vec![b'x'; BYTES]),
+    });
+
+    let revoked = &AtomicBool::new(false);
+    let opened = &AtomicBool::new(false);
+    let finished_during_the_write = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            // Opens once the write end opens, so the write is under way.
+            let mut read_end = std::fs::File::open(target).expect("open the read end");
+            opened.store(true, Ordering::SeqCst);
+            let revoker = scope.spawn(move || {
+                let outcome = live.revoke_grant_id(grant_id);
+                revoked.store(true, Ordering::SeqCst);
+                outcome
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let finished = revoked.load(Ordering::SeqCst);
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut read_end, &mut bytes).expect("read the write");
+            assert!(revoker.join().expect("revoker").expect("revoke saved"));
+            (finished, bytes.len())
+        });
+        python(&mut h, pane).handle_message(message);
+        if !opened.load(Ordering::SeqCst) {
+            // Nothing was written: free the reader so the test can fail.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(target);
+        }
+        reader.join().expect("reader")
+    });
+    assert_eq!(finished_during_the_write, (false, BYTES));
+    assert_eq!(wait_for_title(&mut h, pane, "write:"), "write:ok");
+}
+
+/// Park `MAX_PARKED` reads of `a.txt` in `pane`.
+fn park_reads(h: &mut HostHarness, pane: PaneId) {
+    for _ in 0..consent::MAX_PARKED {
+        guest_read(h, pane, "a.txt");
+    }
+    assert_eq!(python(h, pane).consent.waiting.len(), consent::MAX_PARKED);
+}
+
+/// Review of #3453, follow-up 3. `file_read_result` names no request, so a
+/// read refused because the pane is full is answered in its turn, not first:
+/// a guest that matches replies by order never takes one file's bytes as
+/// another's. The refusals hold no request and file no ask.
+#[test]
+fn a_refused_read_is_answered_in_request_order() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    write_probe(dir.path(), "fs.read", &[], "SetTitle(\"idle\")");
+    // One letter per reply: the title of so many replies would be cut.
+    let main = std::fs::read_to_string(dir.path().join("main.py")).unwrap();
+    let compact = main.replace(
+        "\" \".join(seen)",
+        "\"\".join(text.removeprefix(\"read:\")[0] for text in seen)",
+    );
+    assert_ne!(compact, main);
+    std::fs::write(dir.path().join("main.py"), compact).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+    let mut h = HostHarness::new();
+    let pane = launch(&mut h, dir.path());
+    wait_until(&mut h, "the idle probe", |h| {
+        python(h, pane).pane_owner.is_some() && title(h, pane) == "idle"
+    });
+
+    park_reads(&mut h, pane);
+    guest_read(&mut h, pane, "b.txt");
+    for _ in 0..1000 {
+        guest_read(&mut h, pane, "b.txt");
+    }
+    h.run_frames(10);
+    assert_eq!(title(&mut h, pane), "idle", "nothing is answered early");
+    assert!(
+        python(&mut h, pane).consent.waiting.len() <= consent::MAX_PARKED + 1,
+        "a thousand refusals hold one place"
+    );
+    assert_eq!(
+        monitor()
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|view| view.actor_id == PLUGIN)
+            .count(),
+        1,
+        "only the first read asks"
+    );
+
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    let in_order = format!("{}{}", "a".repeat(consent::MAX_PARKED), "e");
+    wait_for_title(&mut h, pane, &in_order);
+    assert!(python(&mut h, pane).consent.waiting.is_empty());
+}
+
+/// Review of #3453, follow-up 4. A pane full of parked reads still sends a
+/// request the person has already allowed, and a stored denial is reported as
+/// a denial. Only a request that would ask is refused for the backlog.
+#[test]
+fn a_full_pane_still_runs_an_allowed_effect() {
+    let (port, server) = loopback_server();
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read\", \"net.http\", \"ai.query");
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    park_reads(&mut h, pane);
+
+    guest_fetch(&mut h, pane, port, "/unasked");
+    assert_eq!(wait_for_title(&mut h, pane, "refused"), "refused");
+
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "net.http", Some("*".to_string()))
+        .expect("remember");
+    guest_fetch(&mut h, pane, port, "/allowed");
+    assert_eq!(
+        wait_for_title(&mut h, pane, "http:200"),
+        "refused http:200"
+    );
+    assert_eq!(hits(&server), vec!["/allowed"]);
+
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::AiQuery,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    let request = json!({"type": "capability_request", "capability": "ai.query"});
+    assert!(matches!(
+        python(&mut h, pane).consent_decide("ai.query", &request, "pycap_test"),
+        consent::Gate::Refused(consent::Refusal::Stored { .. })
+    ));
+    assert_eq!(
+        python(&mut h, pane).consent.waiting.len(),
+        consent::MAX_PARKED
+    );
+}
+
+/// A guest `read_host_log` handled as if the plugin had just sent it.
+fn guest_log_read(h: &mut HostHarness, pane: PaneId) {
+    python(h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 64}));
+}
+
+/// Open the idle probe declaring `logs.read`, with a host log to read.
+fn open_log_reader(h: &mut HostHarness, dir: &std::path::Path) -> PaneId {
+    let log = crate::platform::logging::log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "[2026-11-30 00:00:00] [INFO] [probe] line\n").expect("write log");
+    open_idle(h, dir, "logs.read")
+}
+
+/// Stint 1238 slice 4b. The host log is read only under a live `logs.read`:
+/// the first read asks, a standing grant answers the next, and after a revoke
+/// the read in the same open pane asks again and returns no text.
+#[test]
+fn a_revoked_log_read_parks_in_the_open_pane() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert_eq!(title(&mut h, pane), "idle", "no text before the answer");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(wait_for_title(&mut h, pane, "log:"), "log:ok");
+    guest_log_read(&mut h, pane);
+    assert_eq!(wait_for_title(&mut h, pane, "ok log:"), "log:ok log:ok");
+
+    revoke_allow("logs.read");
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    h.run_frames(10);
+    assert_eq!(title(&mut h, pane), "log:ok log:ok");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "refused"),
+        "log:ok log:ok log:refused"
+    );
+}
+
+/// `host_log_result` names no request: a second read waits behind the first
+/// one's ask. "Grant once" is the follow, so it answers both, in order; another
+/// question asks for itself and does not end the follow.
+#[test]
+fn log_reads_are_answered_in_request_order() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert_eq!(python(&mut h, pane).consent.waiting[1].pending_id, None);
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_eq!(wait_for_title(&mut h, pane, "ok log:"), "log:ok log:ok");
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+
+    python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    wait_for_title(&mut h, pane, "log:refused");
+    poll_log_title(&mut h, pane, "log:ok log:ok log:refused log:ok");
+    assert_eq!(log_read_uses(PLUGIN), 1);
+}
+
+/// Read the host log once more and wait for `title`, with no prompt.
+fn poll_log_title(h: &mut HostHarness, pane: PaneId, title: &str) {
+    guest_log_read(h, pane);
+    assert!(!python(h, pane).has_pending_capability_prompt());
+    wait_for_title(h, pane, title);
+}
+
+/// The audit rows that record a use by `plugin`.
+fn log_read_uses(plugin: &str) -> usize {
+    monitor()
+        .host_records()
+        .audit()
+        .iter()
+        .filter(|row| row.kind == "use" && row.actor.label() == plugin)
+        .count()
+}
+
+/// Read the host log once and wait for its text, with no prompt.
+fn poll_log(h: &mut HostHarness, pane: PaneId, replies: usize) {
+    poll_log_title(h, pane, &vec!["log:ok"; replies].join(" "));
+}
+
+/// Following the host log is one admission: each poll asks the live broker and
+/// records nothing new. A poll that had to be admitted again (its grant
+/// revoked and given back) is recorded again, and a replaced guest starts over.
+#[test]
+fn following_the_log_is_one_recorded_admission() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let remember = || {
+        monitor()
+            .remember_plugin_capability(PLUGIN, &root, "logs.read", None)
+            .expect("remember")
+    };
+    let grant = remember();
+    for replies in 1..=4 {
+        poll_log(&mut h, pane, replies);
+    }
+    assert_eq!(log_read_uses(PLUGIN), 1, "four polls, one admission");
+
+    // Another grant is another admission, even with no poll in between.
+    assert!(monitor().revoke_grant_id(&grant).expect("revoke saved"));
+    remember();
+    poll_log(&mut h, pane, 5);
+    poll_log(&mut h, pane, 6);
+    assert_eq!(log_read_uses(PLUGIN), 2);
+
+    // The same question only: another read is admitted for itself.
+    python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
+    wait_for_title(&mut h, pane, &["log:ok"; 7].join(" "));
+    assert_eq!(log_read_uses(PLUGIN), 3);
+
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    assert!(
+        python(&mut h, pane).consent.log_follow.is_none(),
+        "the old guest's admission ends with it"
+    );
+}
+
+/// Open the bundled Logs plugin on a host log holding `first`.
+fn open_logs(h: &mut HostHarness, first: &str) -> PaneId {
+    let log = crate::platform::logging::log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "").unwrap();
+    append_log(first);
+    let root = h.workspace_root();
+    crate::testing::open_bundled_view(&mut h.app, "logs", &[], root).expect("open Logs")
+}
+
+fn append_log(message: &str) {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(crate::platform::logging::log_path())
+        .expect("host log");
+    writeln!(log, "[2026-11-30 00:00:00] [INFO] [probe] {message}").unwrap();
+}
+
+/// Whether Logs shows a row for `message`.
+fn logs_shows(h: &mut HostHarness, pane: PaneId, message: &str) -> bool {
+    python(h, pane)
+        .semantic_state()
+        .nodes
+        .iter()
+        .any(|node| node.label.as_deref().is_some_and(|text| text.contains(message)))
+}
+
+/// Let Logs' own poll timer come due now.
+fn poll_due(h: &mut HostHarness, pane: PaneId) {
+    for timer in python(h, pane).timers.values_mut() {
+        timer.deadline = std::time::Instant::now();
+    }
+}
+
+fn questions_from(plugin: &str) -> usize {
+    monitor()
+        .host_records()
+        .questions(false)
+        .into_iter()
+        .filter(|record| record.actor.label() == plugin)
+        .count()
+}
+
+/// Review of #3454, B1. In the real Logs plugin, "Grant once" admits this one
+/// follow: its poll loop shows new lines with no further prompt and one audit
+/// row. A replaced guest asks again.
+#[test]
+fn grant_once_follows_the_log_until_the_guest_ends() {
+    let mut h = HostHarness::new();
+    let pane = open_logs(&mut h, "line-zero");
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert!(!logs_shows(&mut h, pane, "line-zero"));
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+    for message in ["line-one", "line-two", "line-three"] {
+        append_log(message);
+        poll_due(&mut h, pane);
+        wait_until(&mut h, message, |h| {
+            assert!(
+                !python(h, pane).has_pending_capability_prompt(),
+                "a poll asked again before {message}"
+            );
+            logs_shows(h, pane, message)
+        });
+    }
+    assert_eq!(questions_from("logs"), 1, "one prompt");
+    assert_eq!(log_read_uses("logs"), 1, "one recorded admission");
+
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    assert!(python(&mut h, pane).consent.log_follow.is_none());
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert!(!logs_shows(&mut h, pane, "line-zero"));
+}
+
+/// A follow admitted once serves its own pane only: the same plugin's other
+/// pane asks, and the spent grant is claimed by nobody else.
+#[test]
+fn a_once_follow_serves_no_other_pane() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_for_title(&mut h, pane, "log:ok");
+
+    let other = launch(&mut h, dir.path());
+    wait_until(&mut h, "the second pane", |h| title(h, other) == "idle");
+    guest_log_read(&mut h, other);
+    wait_for_prompt(&mut h, other, "logs.read");
+    h.run_frames(5);
+    assert_eq!(title(&mut h, other), "idle");
+    poll_log_title(&mut h, pane, "log:ok log:ok");
+    assert_eq!(log_read_uses(PLUGIN), 1);
+}
+
+/// A denial stored while Logs follows under "Grant once" stops its next poll.
+#[test]
+fn a_denial_stored_mid_follow_stops_the_next_poll() {
+    let mut h = HostHarness::new();
+    let pane = open_logs(&mut h, "line-zero");
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            "logs",
+            &root,
+            crate::app::permissions::Capability::LogsRead,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    append_log("line-secret");
+    poll_due(&mut h, pane);
+    wait_until(&mut h, "the refusal", |h| {
+        assert!(!logs_shows(h, pane, "line-secret"));
+        logs_shows(h, pane, "Host log access was not allowed")
+    });
+    assert!(python(&mut h, pane).consent.log_follow.is_none());
+    h.run_frames(10);
+    assert!(!logs_shows(&mut h, pane, "line-secret"));
+}
+
+/// A pane that moved to another context does not carry its admission along: a
+/// session grant names the context it was given in.
+#[test]
+fn a_held_log_admission_is_for_the_pane_that_was_admitted() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    let pending = wait_for_prompt(&mut h, pane, "logs.read");
+    monitor()
+        .approve_pending(&pending, ApprovalChoice::Session)
+        .expect("allow for the session");
+    python(&mut h, pane).poll_consent();
+    assert!(python(&mut h, pane).consent.log_follow.is_some());
+
+    let (pane_id, context_id) = python(&mut h, pane).pane_owner.expect("owner");
+    python(&mut h, pane).set_pipe_owner(crate::host::scope::Scope::Pane {
+        pane_id,
+        context_id: context_id + 1,
+    });
+    guest_log_read(&mut h, pane);
+    assert_eq!(
+        prompt(&mut h, pane).map(|(_, tool)| tool).as_deref(),
+        Some("logs.read"),
+        "the moved pane asks"
+    );
+}
+
+/// `timer` is implicit when declared (ledger 234 decision 2): nothing is
+/// asked and no row is stored, but each `set_timer` meets a standing denial
+/// live, and `cancel_timer` always runs.
+#[test]
+fn a_declared_timer_is_implicit_until_it_is_denied() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "timer");
+    let set = |h: &mut HostHarness, id: &str| {
+        python(h, pane).handle_message(
+            json!({"type": "set_timer", "timer_id": id, "after_ms": 600_000, "repeat": true}),
+        );
+    };
+    set(&mut h, "first");
+    assert!(python(&mut h, pane).timers.contains_key("first"));
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    assert!(python(&mut h, pane).config.capabilities.is_empty());
+    assert!(!monitor()
+        .grant_store()
+        .records()
+        .iter()
+        .any(|row| row.actor.id() == PLUGIN));
+
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::Timer,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    set(&mut h, "second");
+    assert!(!python(&mut h, pane).timers.contains_key("second"));
+    assert_eq!(wait_for_title(&mut h, pane, "denied:"), "denied:timer");
+    python(&mut h, pane).handle_message(json!({"type": "cancel_timer", "timer_id": "first"}));
+    assert!(python(&mut h, pane).timers.is_empty());
+
+    let other_dir = tempfile::tempdir().expect("plugin dir");
+    let other = open_idle(&mut h, other_dir.path(), "fs.read");
+    python(&mut h, other)
+        .handle_message(json!({"type": "set_timer", "timer_id": "t", "after_ms": 1}));
+    assert!(
+        python(&mut h, other).timers.is_empty(),
+        "undeclared is refused"
+    );
+}
+
+/// Launching stores no row for any consent capability, and neither the
+/// declaration nor a coarse allow row (the kind the launch mint wrote) puts
+/// one in the launch set or answers a use.
+#[test]
+fn no_consent_capability_is_granted_by_launching() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let declared: Vec<&str> = consent::CONSENT_CAPABILITIES
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), &declared.join("\", \""));
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let rows = monitor()
+        .grant_store()
+        .records()
+        .iter()
+        .filter(|row| row.actor.id() == PLUGIN)
+        .count();
+    assert_eq!(rows, 0, "launching mints no row");
+
+    monitor().seed_grants_for_test(
+        consent::CONSENT_CAPABILITIES.map(|capability| {
+            crate::broker::GrantRecord::plugin_capability(
+                PLUGIN,
+                &root,
+                capability,
+                crate::broker::Decision::Allow,
+            )
+        }),
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    let second = launch(&mut h, dir.path());
+    wait_until(&mut h, "the second pane", |h| title(h, second) == "idle");
+    assert!(python(&mut h, second).config.capabilities.is_empty());
+    for capability in declared {
+        let request = json!({"type": "capability_request", "capability": capability});
+        assert!(!python(&mut h, second).has_capability(capability));
+        assert!(
+            matches!(
+                python(&mut h, second).consent_decide(capability, &request, "pycap_test"),
+                consent::Gate::Waiting(_)
+            ),
+            "{capability} asks"
+        );
+    }
+}
+
+/// The protected pane commands: capability, guest message, and the command
+/// the dispatcher is handed.
+fn pane_commands() -> [(&'static str, serde_json::Value, &'static str); 5] {
+    [
+        (
+            "spawn.plugin",
+            json!({"type": "spawn_view", "plugin_id": "calc"}),
+            "SpawnView",
+        ),
+        (
+            "panes.spawn",
+            json!({"type": "spawn_pane", "plugin_id": "calc", "layout": "split_h"}),
+            "SpawnPane",
+        ),
+        (
+            "panes.control",
+            json!({"type": "focus_pane", "pane_id": 1}),
+            "ForwardPaneRequest",
+        ),
+        (
+            "terminal.bindings",
+            json!({"type": "insert_path_token", "terminal_pane_id": 1, "path": "x"}),
+            "InsertPathToken",
+        ),
+        (
+            "terminal.bindings",
+            json!({"type": "command_preview", "terminal_pane_id": 1, "command": "ls"}),
+            "RequestCommandPreview",
+        ),
+    ]
+}
+
+const PANE_CAPABILITIES: &str =
+    "spawn.plugin\", \"panes.spawn\", \"panes.control\", \"terminal.bindings";
+
+/// The commands the dispatcher would take from `pane` now. Runs no frame, so
+/// nothing dispatches them.
+fn taken(h: &mut HostHarness, pane: PaneId) -> Vec<&'static str> {
+    python(h, pane)
+        .take_pending_commands()
+        .iter()
+        .map(|command| command.verb())
+        .collect()
+}
+
+/// Stint 1238 slice 4b. A declared pane command asks at its first use and is
+/// handed to the dispatcher only once allowed; after a revoke the next one, in
+/// the same pane, asks again.
+#[test]
+fn a_pane_command_asks_at_use_and_again_after_a_revoke() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    for (capability, message, verb) in pane_commands() {
+        python(&mut h, pane).handle_message(message.clone());
+        assert!(taken(&mut h, pane).is_empty(), "{verb} before the answer");
+        let (pending, tool) = prompt(&mut h, pane).expect("the command asks");
+        assert_eq!(tool, capability, "{verb}");
+
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect("always allow");
+        python(&mut h, pane).poll_consent();
+        assert_eq!(taken(&mut h, pane), [verb]);
+        python(&mut h, pane).handle_message(message.clone());
+        assert_eq!(taken(&mut h, pane), [verb], "a standing grant asks nothing");
+
+        revoke_allow(capability);
+        python(&mut h, pane).handle_message(message);
+        assert!(taken(&mut h, pane).is_empty(), "{verb} after the revoke");
+        let (pending, tool) = prompt(&mut h, pane).expect("the command asks again");
+        assert_eq!(tool, capability, "{verb}");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Deny)
+            .expect("deny");
+        python(&mut h, pane).poll_consent();
+        assert!(taken(&mut h, pane).is_empty(), "{verb} after the denial");
+    }
+}
+
+/// "Grant once" hands over exactly one command, and a revoke that lands after
+/// the admission and before the dispatcher takes it stops it.
+#[test]
+fn a_pane_command_is_handed_over_once_and_only_while_allowed() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    for (capability, message, verb) in pane_commands() {
+        python(&mut h, pane).handle_message(message.clone());
+        python(&mut h, pane).handle_message(message.clone());
+        let (pending, _) = prompt(&mut h, pane).expect("the command asks");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Once)
+            .expect("grant once");
+        python(&mut h, pane).poll_consent();
+        assert_eq!(taken(&mut h, pane), [verb], "one command, not two");
+        let (pending, _) = prompt(&mut h, pane).expect("the second asks");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Deny)
+            .expect("deny");
+        python(&mut h, pane).poll_consent();
+
+        let root = python(&mut h, pane).config.workspace_root.clone();
+        monitor()
+            .remember_plugin_capability(PLUGIN, &root, capability, None)
+            .expect("remember");
+        python(&mut h, pane).handle_message(message);
+        assert!(!python(&mut h, pane).has_pending_capability_prompt());
+        revoke_allow(capability);
+        assert!(taken(&mut h, pane).is_empty(), "{verb} was revoked");
+    }
+    // The denied second command, then the withdrawn one.
+    wait_for_title(&mut h, pane, "denied:spawn.plugin denied:spawn.plugin");
+}
+
+/// `notify` cannot be declared, so a notification is refused before anyone is
+/// asked, whatever is stored, and the plugin hears the refusal.
+#[test]
+fn a_notification_is_refused_as_undeclared() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "notify", None)
+        .expect("remember");
+    python(&mut h, pane).handle_message(
+        json!({"type": "show_notification", "notify_id": "n", "title": "t", "body": "b"}),
+    );
+    assert!(taken(&mut h, pane).is_empty());
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    assert_eq!(
+        wait_for_title(&mut h, pane, "denied:notify"),
+        "denied:notify"
+    );
 }

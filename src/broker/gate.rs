@@ -957,6 +957,11 @@ pub(crate) struct Approved {
 }
 
 impl Approved {
+    /// Pin this approval to `grant_id`: it stands only while that grant does.
+    pub(super) fn hold_to(&mut self, grant_id: &str) {
+        self.required_grant = Some(grant_id.to_string());
+    }
+
     /// An outside process's one-use claim of `tool`: a standing or session
     /// row never reaches here, since another process sharing the external
     /// principal could reuse it.
@@ -1592,6 +1597,49 @@ impl PermissionMonitor {
         self.admit_use(req, None, Some(disclosure), None)
     }
 
+    /// [`Self::admit_plugin_use`] for a pane with no room to wait on another
+    /// ask: `None` when a person would have to be asked, and nothing is filed.
+    pub(crate) fn admit_plugin_use_unasked(&self, req: AdmitRequest<'_>) -> Option<UseDecision> {
+        debug_assert!(req.principal.actor_type() == ActorType::Plugin);
+        debug_assert!(req.target_type == TargetType::Capability);
+        let Ok(fingerprint) = fingerprint_args(req.input_json) else {
+            return Some(UseDecision::Denied);
+        };
+        let binding = self.exact_binding(&req, fingerprint);
+        match self.claim_use(PermissionRequest::exact(&binding), None, None) {
+            Ok(allowed) => Some(allowed),
+            Err(Decision::Deny) => {
+                self.note_denial(
+                    &binding.owner(),
+                    &binding.call_id,
+                    binding.resource_id.as_deref().unwrap_or(""),
+                    &binding.operation_id,
+                    "deny",
+                );
+                Some(UseDecision::Denied)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Decide one use under the admission lock and claim a once grant it rests
+    /// on. Files nothing.
+    fn claim_use(
+        &self,
+        request: PermissionRequest,
+        posture: Option<&crate::broker::PermissionPosture>,
+        before_claim: Option<&dyn Fn() -> bool>,
+    ) -> Result<UseDecision, Decision> {
+        let mut claimed = self.admit_locked(vec![request], posture, None, before_claim, false)?;
+        let (approved, grant_id) = claimed.remove(0);
+        Ok(UseDecision::Allowed {
+            fingerprint: approved.request.args_fingerprint.clone(),
+            resource_id: approved.request.resource_id.clone().unwrap_or_default(),
+            approved: Box::new(approved),
+            grant_id,
+        })
+    }
+
     /// Decide one use and, on allow, claim a once grant it rests on for one
     /// fresh use id, under the admission lock every revoke takes. An ask is
     /// filed as [`Self::admit`] files it.
@@ -1633,16 +1681,8 @@ impl PermissionMonitor {
         for _ in 0..2 {
             // A deny or an ask goes through the ordinary admission below,
             // which records the denial or files the ask.
-            if let Ok(mut claimed) =
-                self.admit_locked(vec![request.clone()], posture, None, before_claim, false)
-            {
-                let (approved, grant_id) = claimed.remove(0);
-                return UseDecision::Allowed {
-                    fingerprint: approved.request.args_fingerprint.clone(),
-                    resource_id: approved.request.resource_id.clone().unwrap_or_default(),
-                    approved: Box::new(approved),
-                    grant_id,
-                };
+            if let Ok(allowed) = self.claim_use(request.clone(), posture, before_claim) {
+                return allowed;
             }
             if before_claim.is_some() {
                 return UseDecision::Denied;
@@ -5631,6 +5671,23 @@ impl PermissionMonitor {
             granted.into_iter().collect(),
             blocked.into_iter().collect(),
             mint,
+        )
+    }
+
+    /// Whether a standing denial (or an explicit ask) withholds `capability_id`
+    /// from a plugin that declares it: the launch rule, read live. For the
+    /// capabilities that are implicit when declared (stint 1238).
+    pub(crate) fn withholds_capability(
+        &self,
+        plugin_id: &str,
+        workspace_root: &Path,
+        capability_id: &str,
+    ) -> bool {
+        let ws = crate::platform::path::canonical_or_self(workspace_root);
+        let now = self.now_secs();
+        matches!(
+            stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now),
+            Some(Decision::Deny | Decision::Ask)
         )
     }
 

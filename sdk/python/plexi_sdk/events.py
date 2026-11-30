@@ -149,11 +149,14 @@ class HostLogResult:
     `content` is the raw tail text (whole log records, newline-separated) on
     success; `error` names why the log could not be reached otherwise. `path` is
     the host-resolved channel-log path, echoed back for the app to display in its
-    empty/error state. Exactly one of `content` / `error` is set.
+    empty/error state. Exactly one of `content` / `error` is set. `refused` names
+    the capability (`logs.read`) when the host refused the read; reading again
+    asks the person again, so do not retry it on a timer.
     """
     content: Optional[bytes]
     path: Optional[str]
     error: Optional[str]
+    refused: Optional[str] = None
 
 
 @dataclass

@@ -20,25 +20,57 @@ use crate::broker::{ActorScope, TargetType};
 use crate::host::guest_text;
 
 /// The capabilities a Python plugin is asked about in its pane, at use. None
-/// of them enters the launch set, and declaring one mints no grant. Every
-/// other capability keeps the launch-set rule until stint 1238 moves all of
-/// them to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 5] = [
+/// of them enters the launch set, and declaring one mints no grant. A
+/// capability neither here nor implicit keeps the launch-set rule until stint
+/// 1238 moves it to broker admission.
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 12] = [
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
     Capability::FsPick,
     Capability::AiQuery,
+    Capability::SpawnView,
+    Capability::PanesSpawn,
+    Capability::PanesRead,
+    Capability::PanesControl,
+    Capability::TerminalBindings,
+    Capability::PermissionsManage,
+    Capability::LogsRead,
 ];
+
+/// The raw id `show_notification` needs. It is not a [`Capability`], so no
+/// manifest can declare it and the gate refuses it as undeclared.
+pub(crate) const NOTIFY: &str = "notify";
 
 /// Asks one pane may wait on at once. A plugin that keeps asking (a poll
 /// timer) cannot grow the list without bound.
 pub(crate) const MAX_PARKED: usize = 32;
 
-pub(crate) fn is_consent_capability(capability: &str) -> bool {
-    CONSENT_CAPABILITIES
+/// The capabilities implicit when declared: the explicitly specified implicit
+/// effects of decisions ledger row 234, decision 2. Neither protects anything
+/// by itself. `timer` wakes the plugin, which the ungated render scheduling
+/// already does; `cli.operations` only lets it ask for one exact operation.
+/// No row is stored for them; a standing denial is read live at each use
+/// ([`implicit`]).
+const IMPLICIT_CAPABILITIES: [Capability; 2] = [Capability::Timer, Capability::CliOperations];
+
+pub(crate) fn is_implicit_capability(capability: &str) -> bool {
+    IMPLICIT_CAPABILITIES
         .iter()
         .any(|candidate| candidate.as_str() == capability)
+}
+
+/// Whether a Python plugin's `capability` is decided at each use. No such
+/// capability enters the launch set, and declaring one stores no row.
+pub(crate) fn decided_at_use(capability: &str) -> bool {
+    is_consent_capability(capability) || is_implicit_capability(capability)
+}
+
+pub(crate) fn is_consent_capability(capability: &str) -> bool {
+    capability == NOTIFY
+        || CONSENT_CAPABILITIES
+            .iter()
+            .any(|candidate| candidate.as_str() == capability)
 }
 
 /// Why a consent capability was refused. Each reason has its own way back.
@@ -136,9 +168,20 @@ pub(crate) struct Admitted {
     permit: Permit<UsePluginCapability>,
     target: String,
     capability: String,
+    grant_id: String,
 }
 
 impl Admitted {
+    /// This admission, held for one long use that commits many times.
+    fn held(self) -> Self {
+        let permit = self.permit.held_to(&self.grant_id);
+        Self { permit, ..self }
+    }
+
+    pub(crate) fn capability(&self) -> &str {
+        &self.capability
+    }
+
     /// Ask the live broker again as the effect is handed over: bytes to the
     /// guest, a write to disk, a request to the network. The guard holds off
     /// revoke and reset until it is dropped; never hold it across a blocking
@@ -214,10 +257,11 @@ impl Request<'_> {
 }
 
 /// Decide one use of a consent capability. Refuses without asking when the
-/// capability is undeclared, there is no monitor or pane owner, or the pane
-/// already waits on [`MAX_PARKED`] asks. Otherwise the monitor decides, and
-/// claims a one-shot grant in the same step, so two uses never share one. An
-/// admitted use is recorded (`note_use`) before the effect runs.
+/// capability is undeclared, or there is no monitor or pane owner. Otherwise
+/// the monitor decides, and claims a one-shot grant in the same step, so two
+/// uses never share one. A pane that already waits on [`MAX_PARKED`] asks is
+/// refused only where a person would have to be asked. An admitted use is
+/// recorded (`note_use`) before the effect runs.
 pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'_>) -> Gate {
     let refuse = |refusal: Refusal| {
         request.trace("deny", refusal.mechanism(), "");
@@ -236,14 +280,18 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
     let Some((pane_id, context_id)) = request.owner else {
         return refuse(Refusal::NoPane);
     };
-    // Checked before the broker is asked, so a full pane files no ask that
-    // nothing waits on.
-    if request.waiting >= MAX_PARKED {
-        return refuse(Refusal::Backlog);
-    }
+    // A full pane files no ask that nothing waits on.
+    let full = request.waiting >= MAX_PARKED;
     let decision = with_admit_request(request, pane_id, context_id, |req, disclosure| {
-        monitor.admit_plugin_use(req, disclosure)
+        if full {
+            monitor.admit_plugin_use_unasked(req)
+        } else {
+            Some(monitor.admit_plugin_use(req, disclosure))
+        }
     });
+    let Some(decision) = decision else {
+        return refuse(Refusal::Backlog);
+    };
     match decision {
         UseDecision::Allowed {
             approved,
@@ -272,6 +320,7 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
                 permit: mint_unbound("plugin view", target.clone(), coverage),
                 target,
                 capability,
+                grant_id,
             })
         }
         UseDecision::Required { pending_request_id } => Gate::Waiting(pending_request_id),
@@ -279,6 +328,31 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
             entry_id: deny_entry_id(monitor, request),
         }),
     }
+}
+
+/// Decide one use of a capability that is implicit when declared.
+pub(crate) fn implicit(
+    monitor: Option<&Arc<PermissionMonitor>>,
+    request: &Request<'_>,
+) -> Result<(), Refusal> {
+    if !request
+        .declared
+        .iter()
+        .any(|item| item == request.capability)
+    {
+        return Err(Refusal::Undeclared);
+    }
+    let monitor = monitor.ok_or(Refusal::NotHost)?;
+    if monitor.withholds_capability(
+        request.plugin_id,
+        request.workspace_root,
+        request.capability,
+    ) {
+        return Err(Refusal::Stored {
+            entry_id: deny_entry_id(monitor, request),
+        });
+    }
+    Ok(())
 }
 
 /// The exact broker request and disclosure for `request` from pane `pane_id`
@@ -353,6 +427,13 @@ fn deny_entry_id(monitor: &PermissionMonitor, request: &Request<'_>) -> String {
         .unwrap_or_default()
 }
 
+/// Trace and describe the refusal of a request that cannot wait its turn in a
+/// full pane.
+pub(crate) fn refuse_backlog(request: &Request<'_>) -> Refusal {
+    request.trace("deny", Refusal::Backlog.mechanism(), "");
+    Refusal::Backlog
+}
+
 /// Trace and describe the refusal of a waiting request whose ask was denied.
 pub(crate) fn refuse_denied(request: &Request<'_>) -> Refusal {
     request.trace("deny", Refusal::Denied.mechanism(), "");
@@ -365,10 +446,11 @@ fn answered_in_order(message: &Value) -> Option<&str> {
     message
         .get("type")
         .and_then(Value::as_str)
-        .filter(|kind| matches!(*kind, "file_read" | "file_write"))
+        .filter(|kind| matches!(*kind, "file_read" | "file_write" | "read_host_log"))
 }
 
-/// One request this pane waits on.
+/// One request this pane waits on, or a run of requests it has refused whose
+/// answers wait their turn.
 pub(crate) struct Waiting {
     /// The broker ask. `None` while an earlier request of the same kind
     /// waits: it is decided when it becomes the first (`behind`).
@@ -376,8 +458,39 @@ pub(crate) struct Waiting {
     /// Fresh per ask shown; the consent guard arms on it.
     pub prompt_seq: u64,
     pub capability: String,
+    /// The request. A refused run keeps only its message type.
     pub message: Value,
     pub call_id: String,
+    /// How many requests of this kind were refused here for the backlog. Zero
+    /// for a request that waits.
+    pub refused: usize,
+}
+
+/// A host log follow: one use that answers every poll asking the same question
+/// from the same place (stint 1238). Each poll commits its admission against
+/// the live broker. "Grant once" is this one follow.
+pub(crate) struct LogFollow {
+    owner: Option<(u64, u64)>,
+    workspace_root: std::path::PathBuf,
+    message: Value,
+    pub(crate) admitted: Admitted,
+}
+
+impl LogFollow {
+    pub(crate) fn start(request: &Request<'_>, admitted: Admitted) -> Self {
+        Self {
+            owner: request.owner,
+            workspace_root: request.workspace_root.to_path_buf(),
+            message: request.message.clone(),
+            admitted: admitted.held(),
+        }
+    }
+
+    pub(crate) fn answers(&self, request: &Request<'_>) -> bool {
+        self.owner == request.owner
+            && self.workspace_root == request.workspace_root
+            && self.message == *request.message
+    }
 }
 
 /// One pane's consent state: the asks it waits on, and the last decision that
@@ -391,6 +504,8 @@ pub(crate) struct PaneConsent {
     /// `(pending_id, error)` of a click whose decision was not saved. The
     /// prompt stays open and shows it.
     pub(crate) last_error: Option<(String, String)>,
+    /// The host log follow this guest holds. Ends with the guest.
+    pub(crate) log_follow: Option<LogFollow>,
 }
 
 impl PaneConsent {
@@ -399,6 +514,39 @@ impl PaneConsent {
             monitor: PermissionMonitor::loaded(&crate::config::config_dir()),
             ..Self::default()
         }
+    }
+
+    /// How many requests wait, not counting refused runs.
+    pub(crate) fn asks(&self) -> usize {
+        self.waiting
+            .iter()
+            .filter(|waiting| waiting.refused == 0)
+            .count()
+    }
+
+    /// Refuse `message` for the backlog once every earlier request of its
+    /// kind is answered. Consecutive refusals share one place in the list, so
+    /// a plugin that keeps sending cannot grow it.
+    pub(crate) fn refuse_in_turn(&mut self, capability: &str, message: &Value) {
+        let kind = answered_in_order(message);
+        if let Some(last) = self
+            .waiting
+            .iter_mut()
+            .rev()
+            .find(|waiting| answered_in_order(&waiting.message) == kind)
+            .filter(|waiting| waiting.refused > 0)
+        {
+            last.refused += 1;
+            return;
+        }
+        self.waiting.push(Waiting {
+            pending_id: None,
+            prompt_seq: crate::broker::consent::next_consent_request_id(),
+            capability: capability.to_string(),
+            message: serde_json::json!({ "type": kind }),
+            call_id: String::new(),
+            refused: 1,
+        });
     }
 
     /// Whether `message` must wait for one of the first `earlier` waiting

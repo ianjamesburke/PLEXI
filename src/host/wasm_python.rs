@@ -1563,7 +1563,12 @@ pub struct LivePythonPane {
     /// per-pane, live for the pane's lifetime (deliberately kept across
     /// hot-reload `relaunch`), and are never persisted.
     granted_fs_roots: Vec<PathBuf>,
-    pending_commands: Vec<crate::app::view_trait::ViewCommand>,
+    /// Commands the host has not drained. A protected one carries the
+    /// admission its drain commits.
+    pending_commands: Vec<(
+        crate::app::view_trait::ViewCommand,
+        Option<consent::Admitted>,
+    )>,
     /// Stint 0426: `ui()`'s caller (`tiling.rs`/`render.rs`) removes a queued
     /// `PendingPaneClick` from `PlexiApp::pending_pane_clicks` *before*
     /// calling `ui()`, so this is the pane's only chance to consume it. `ui()`
@@ -4037,13 +4042,8 @@ impl LivePythonPane {
                     )
                 })
             }
-            Some("set_timer" | "cancel_timer") if !self.has_capability("timer") => {
-                log::info!(
-                    "plugin::{}: {} denied: missing capability timer",
-                    self.plugin_id,
-                    guest_text::shown(message_type.unwrap_or("<missing>"))
-                );
-            }
+            // Refused and answered; `cancel_timer` needs no capability.
+            Some("set_timer") if !self.timer_admitted(&message) => {}
             Some("set_timer") => {
                 if let (Some(id), Some(after_ms)) = (
                     message.get("timer_id").and_then(Value::as_str),
@@ -4212,6 +4212,12 @@ impl LivePythonPane {
                     if let Some(capability) =
                         required_capability_for_python_plugin_command(&command)
                     {
+                        if consent::is_consent_capability(capability) {
+                            if let Some(admitted) = self.consent_gate(capability, &message) {
+                                self.run_consented(capability, &message, admitted);
+                            }
+                            return;
+                        }
                         if !self.has_capability(capability) {
                             log::info!(
                                 "plugin::{}: {} denied: missing capability {capability}",
@@ -4248,11 +4254,7 @@ impl LivePythonPane {
                             return;
                         }
                     }
-                    // Python notifications are denied for every plugin today
-                    // (admission matrix row Python/Notify); should that change,
-                    // the text is already made safe here.
-                    sanitize_guest_notification(&self.plugin_id, &mut command);
-                    self.pending_commands.push(command);
+                    self.pending_commands.push((command, None));
                 }
                 Ok(None) => self.warn_unhandled_cpython_message(&message),
                 Err(error) => log::warn!(
@@ -4270,12 +4272,16 @@ impl LivePythonPane {
     }
 
     /// The principal is this pane's plugin and the host-stamped pane owner
-    /// (`set_pipe_owner`), the same identity `cli_identity` uses. Launch-set
-    /// capabilities only: a consent capability (`consent.rs`) is admitted by
-    /// `consent_gate` at each use, never by the launch snapshot.
+    /// (`set_pipe_owner`), the same identity `cli_identity` uses. A consent
+    /// capability (`consent.rs`) is admitted by `consent_gate` at each use and
+    /// never here; an implicit one is decided live; the rest come from the
+    /// launch snapshot.
     fn has_capability(&self, capability: &str) -> bool {
         if consent::is_consent_capability(capability) {
             return false;
+        }
+        if consent::is_implicit_capability(capability) {
+            return self.implicit_decide(capability).is_ok();
         }
         launch_set_admits(
             &self.principal(),
@@ -4284,6 +4290,36 @@ impl LivePythonPane {
             &self.launch_admissions,
             std::time::Instant::now(),
         )
+    }
+
+    /// Decide one use of a capability that is implicit when declared, traced
+    /// like a launch-set check: a plugin may re-arm a timer at any rate.
+    fn implicit_decide(&self, capability: &str) -> Result<(), consent::Refusal> {
+        let decided = consent::implicit(
+            self.consent.monitor.as_ref(),
+            &self.consent_request(capability, &Value::Null, ""),
+        );
+        trace_admission(
+            &self.principal(),
+            capability,
+            decided.is_ok(),
+            "python_implicit",
+            &self.launch_admissions,
+            std::time::Instant::now(),
+        );
+        decided
+    }
+
+    /// Whether this `set_timer` may arm. A refusal is answered.
+    fn timer_admitted(&mut self, message: &Value) -> bool {
+        let capability = crate::app::permissions::Capability::Timer.as_str();
+        match self.implicit_decide(capability) {
+            Ok(()) => true,
+            Err(refusal) => {
+                self.refuse_consent(capability, message, &refusal);
+                false
+            }
+        }
     }
 
     fn principal(&self) -> crate::broker::principal::Principal {
@@ -4298,8 +4334,15 @@ impl LivePythonPane {
     /// (polled by `poll_consent`) or was refused and already answered.
     fn consent_gate(&mut self, capability: &str, message: &Value) -> Option<consent::Admitted> {
         let call_id = format!("pycap_{}", uuid::Uuid::new_v4().simple());
-        let waiting = self.consent.waiting.len();
-        let pending_id = if waiting < consent::MAX_PARKED && self.consent.behind(message, waiting) {
+        let pending_id = if self.consent.behind(message, self.consent.waiting.len()) {
+            if self.consent.asks() >= consent::MAX_PARKED {
+                // An earlier request of this kind still waits for its answer.
+                let refusal =
+                    consent::refuse_backlog(&self.consent_request(capability, message, &call_id));
+                log::info!("plugin::{}: {capability} refused in turn: {refusal:?}", self.plugin_id);
+                self.consent.refuse_in_turn(capability, message);
+                return None;
+            }
             None
         } else {
             match self.consent_decide(capability, message, &call_id) {
@@ -4322,6 +4365,7 @@ impl LivePythonPane {
             capability: capability.to_string(),
             message: message.clone(),
             call_id,
+            refused: 0,
         });
         self.request_repaint();
         None
@@ -4330,18 +4374,27 @@ impl LivePythonPane {
     fn consent_decide(&self, capability: &str, message: &Value, call_id: &str) -> consent::Gate {
         consent::gate(
             self.consent.monitor.as_ref(),
-            &consent::Request {
-                plugin_id: &self.plugin_id,
-                owner: self.pane_owner,
-                workspace_root: &self.config.workspace_root,
-                declared: &self.config.declared_capabilities,
-                allowed_hosts: &self.config.allowed_hosts,
-                capability,
-                message,
-                call_id,
-                waiting: self.consent.waiting.len(),
-            },
+            &self.consent_request(capability, message, call_id),
         )
+    }
+
+    fn consent_request<'a>(
+        &'a self,
+        capability: &'a str,
+        message: &'a Value,
+        call_id: &'a str,
+    ) -> consent::Request<'a> {
+        consent::Request {
+            plugin_id: &self.plugin_id,
+            owner: self.pane_owner,
+            workspace_root: &self.config.workspace_root,
+            declared: &self.config.declared_capabilities,
+            allowed_hosts: &self.config.allowed_hosts,
+            capability,
+            message,
+            call_id,
+            waiting: self.consent.asks(),
+        }
     }
 
     /// The broker's decision on this pane's exact request, claiming nothing.
@@ -4354,17 +4407,7 @@ impl LivePythonPane {
         let (pane_id, context_id) = self.pane_owner.expect("pane owner");
         consent::admit_request(
             self.consent.monitor.as_deref().expect("monitor"),
-            &consent::Request {
-                plugin_id: &self.plugin_id,
-                owner: self.pane_owner,
-                workspace_root: &self.config.workspace_root,
-                declared: &self.config.declared_capabilities,
-                allowed_hosts: &self.config.allowed_hosts,
-                capability,
-                message,
-                call_id: "pycap_matrix",
-                waiting: 0,
-            },
+            &self.consent_request(capability, message, "pycap_matrix"),
             pane_id,
             context_id,
         )
@@ -4383,6 +4426,12 @@ impl LivePythonPane {
             }),
             Some("file_read") => json!({"type": "file_read_result", "error": text}),
             Some("file_write") => json!({"type": "file_write_result", "error": text}),
+            Some("read_host_log") => json!({
+                "type": "host_log_result",
+                "error": text,
+                "refused": capability,
+                "path": crate::platform::logging::log_path().display().to_string(),
+            }),
             Some("open_file_picker") => {
                 self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                     request_id: message
@@ -4405,26 +4454,57 @@ impl LivePythonPane {
         message: &Value,
     ) {
         if let Some(admitted) = self.consent_gate(capability.as_str(), message) {
-            self.run_consented(capability.as_str(), message, &admitted);
+            self.run_consented(capability.as_str(), message, admitted);
         }
     }
 
     /// Run an admitted consent request's effect. A grant withdrawn since the
     /// admission refuses it.
-    fn run_consented(&mut self, capability: &str, message: &Value, admitted: &consent::Admitted) {
+    fn run_consented(&mut self, capability: &str, message: &Value, admitted: consent::Admitted) {
         let ran = match message.get("type").and_then(Value::as_str) {
-            Some("http_request") => self.run_http_request(message, admitted),
-            Some("file_read") => self.run_file_read(message, admitted),
-            Some("file_write") => self.run_file_write(message, admitted),
-            Some("open_file_picker") => self.run_open_file_picker(message, admitted),
-            _ => admitted.commit().map(|_live| {
+            Some("http_request") => self.run_http_request(message, &admitted),
+            Some("file_read") => self.run_file_read(message, &admitted),
+            Some("file_write") => self.run_file_write(message, &admitted),
+            Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
+            Some("read_host_log") => self.run_read_host_log(message, &admitted).map(|()| {
+                self.consent.log_follow = Some(consent::LogFollow::start(
+                    &self.consent_request(capability, message, ""),
+                    admitted,
+                ));
+            }),
+            Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
                 );
             }),
+            _ => {
+                self.queue_admitted_command(message, admitted);
+                Ok(())
+            }
         };
         if let Err(refusal) = ran {
             self.refuse_consent(capability, message, &refusal);
+        }
+    }
+
+    /// Queue an admitted pane command for the dispatcher, which takes it only
+    /// while its grant stands ([`Self::take_pending_commands`]).
+    fn queue_admitted_command(&mut self, message: &Value, admitted: consent::Admitted) {
+        match plugin_command_from_python_message(&self.plugin_id, message) {
+            Ok(Some(mut command)) => {
+                sanitize_guest_notification(&self.plugin_id, &mut command);
+                log::info!(
+                    "plugin::{}: queued admitted command {}",
+                    self.plugin_id,
+                    command.verb()
+                );
+                self.pending_commands.push((command, Some(admitted)));
+            }
+            // Parsed once already, before it was gated.
+            Ok(None) | Err(_) => log::error!(
+                "plugin::{}: admitted message no longer parses as a command",
+                self.plugin_id
+            ),
         }
     }
 
@@ -4454,6 +4534,16 @@ impl LivePythonPane {
                 continue;
             }
             let entry = self.consent.waiting.remove(index);
+            if entry.refused > 0 {
+                for _ in 0..entry.refused {
+                    self.refuse_consent(
+                        &entry.capability,
+                        &entry.message,
+                        &consent::Refusal::Backlog,
+                    );
+                }
+                continue;
+            }
             if self
                 .consent
                 .last_error
@@ -4473,18 +4563,19 @@ impl LivePythonPane {
                     Some(_) => false,
                 }
             });
+            // The read before it started the follow that answers it.
+            if pending_id.is_none()
+                && entry.message.get("type").and_then(Value::as_str) == Some("read_host_log")
+                && self.poll_followed_log(&entry.message)
+            {
+                continue;
+            }
             if refused {
-                let refusal = consent::refuse_denied(&consent::Request {
-                    plugin_id: &self.plugin_id,
-                    owner: self.pane_owner,
-                    workspace_root: &self.config.workspace_root,
-                    declared: &self.config.declared_capabilities,
-                    allowed_hosts: &self.config.allowed_hosts,
-                    capability: &entry.capability,
-                    message: &entry.message,
-                    call_id: &entry.call_id,
-                    waiting: self.consent.waiting.len(),
-                });
+                let refusal = consent::refuse_denied(&self.consent_request(
+                    &entry.capability,
+                    &entry.message,
+                    &entry.call_id,
+                ));
                 self.refuse_consent(&entry.capability, &entry.message, &refusal);
                 continue;
             }
@@ -4496,7 +4587,7 @@ impl LivePythonPane {
                         entry.capability,
                         pending_id.as_deref().unwrap_or("none")
                     );
-                    self.run_consented(&entry.capability, &entry.message, &admitted);
+                    self.run_consented(&entry.capability, &entry.message, admitted);
                 }
                 consent::Gate::Waiting(next) => {
                     self.consent.waiting.insert(
@@ -4524,6 +4615,7 @@ impl LivePythonPane {
     fn retire_consent_asks(&mut self) {
         let waiting = std::mem::take(&mut self.consent.waiting);
         self.consent.last_error = None;
+        self.consent.log_follow = None;
         if waiting.is_empty() {
             return;
         }
@@ -4858,7 +4950,8 @@ impl LivePythonPane {
         message: &Value,
         admitted: &consent::Admitted,
     ) -> Result<(), consent::Refusal> {
-        drop(admitted.commit()?);
+        // Held across the write, so a revoke cannot complete before it.
+        let _live = admitted.commit()?;
         let result: Result<(), String> = message
             .get("path")
             .and_then(Value::as_str)
@@ -4893,17 +4986,60 @@ impl LivePythonPane {
     /// empty/error state. Both success and failure surface distinctly — a log
     /// the plugin cannot reach must never render as a silent blank pane.
     fn handle_read_host_log(&mut self, message: &Value) {
-        let path = crate::platform::logging::log_path();
-        let result = if !self.has_capability("logs.read") {
-            Err("missing capability logs.read".to_string())
-        } else {
-            let max_bytes = message
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
-                .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
-            read_host_log_tail(&path, max_bytes)
+        if !self.consent.behind(message, self.consent.waiting.len())
+            && self.poll_followed_log(message)
+        {
+            return;
+        }
+        self.consent_then_run(crate::app::permissions::Capability::LogsRead, message);
+    }
+
+    /// Answer a poll of the log this pane already follows, while its grant
+    /// stands. False when the read must be admitted for itself.
+    fn poll_followed_log(&mut self, message: &Value) -> bool {
+        let capability = crate::app::permissions::Capability::LogsRead.as_str();
+        let request = self.consent_request(capability, message, "");
+        if !self
+            .consent
+            .log_follow
+            .as_ref()
+            .is_some_and(|follow| follow.answers(&request))
+        {
+            return false;
+        }
+        let Some(follow) = self.consent.log_follow.take() else {
+            return false;
         };
+        if let Err(refusal) = self.run_read_host_log(message, &follow.admitted) {
+            log::info!("plugin::{}: host log follow ended: {refusal:?}", self.plugin_id);
+            return false;
+        }
+        trace_admission(
+            &self.principal(),
+            capability,
+            true,
+            "python_log_follow",
+            &self.launch_admissions,
+            std::time::Instant::now(),
+        );
+        self.consent.log_follow = Some(follow);
+        true
+    }
+
+    fn run_read_host_log(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        let path = crate::platform::logging::log_path();
+        let max_bytes = message
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(DEFAULT_HOST_LOG_TAIL_BYTES);
+        let result = read_host_log_tail(&path, max_bytes);
+        // Text is released only while the grant stands.
+        let _live = admitted.commit()?;
         let response = match result {
             Ok(content) => json!({
                 "type": "host_log_result",
@@ -4916,9 +5052,8 @@ impl LivePythonPane {
                 "path": path.display().to_string(),
             }),
         };
-        if let Err(error) = self.runtime.send(&response) {
-            log::error!("plugin::{}: send host_log_result: {error}", self.plugin_id);
-        }
+        self.send_to_runtime(&response);
+        Ok(())
     }
 
     fn permission_entries() -> Vec<crate::broker::gate::PermissionEntry> {
@@ -5373,7 +5508,7 @@ impl LivePythonPane {
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
             if let Some(admitted) = self.consent_gate(&capability, message) {
-                self.run_consented(&capability, message, &admitted);
+                self.run_consented(&capability, message, admitted);
             }
             return;
         }
@@ -6129,7 +6264,18 @@ impl LivePythonPane {
         self.runtime.stdin.clone()
     }
     pub fn take_pending_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
-        std::mem::take(&mut self.pending_commands)
+        let mut commands = Vec::new();
+        for (command, admitted) in std::mem::take(&mut self.pending_commands) {
+            if let Some(admitted) = admitted {
+                if let Err(refusal) = admitted.commit() {
+                    let capability = admitted.capability().to_string();
+                    self.refuse_consent(&capability, &Value::Null, &refusal);
+                    continue;
+                }
+            }
+            commands.push(command);
+        }
+        commands
     }
 
     /// Service the guest while the pane is not rendering (stint 0688).
@@ -6386,7 +6532,7 @@ impl LivePythonPane {
     /// admission, without draining it.
     #[cfg(test)]
     pub fn queue_guest_command_for_test(&mut self, command: crate::app::view_trait::ViewCommand) {
-        self.pending_commands.push(command);
+        self.pending_commands.push((command, None));
     }
     #[cfg(test)]
     pub fn record_runtime_stderr_for_test(&mut self, stderr: &str) {
@@ -6495,7 +6641,7 @@ impl LivePythonPane {
         }
         let dropped = std::mem::take(&mut self.pending_commands);
         if !dropped.is_empty() {
-            let verbs: Vec<&str> = dropped.iter().map(|c| c.verb()).collect();
+            let verbs: Vec<&str> = dropped.iter().map(|(c, _)| c.verb()).collect();
             log::info!(
                 "plugin::{}: relaunch dropped {} command(s) the old guest queued: {verbs:?}",
                 self.plugin_id,
@@ -7123,8 +7269,11 @@ fn required_capability_for_python_plugin_command(
             request: plexi_protocol::HostRequest::FocusPane { .. },
             ..
         } => Some(Capability::PanesControl.as_str()),
-        // Raw WASM capability string, not a `Capability` variant (same literal as WIT).
-        ViewCommand::ShowNotification { .. } => Some("notify"),
+        ViewCommand::ShowNotification { .. } => Some(consent::NOTIFY),
+        // Dispatch refuses both anyway: the bridge names no sending pane (stint 1277).
+        ViewCommand::InsertPathToken { .. } | ViewCommand::RequestCommandPreview { .. } => {
+            Some(Capability::TerminalBindings.as_str())
+        }
         // Pipes reach other panes: both directed-pipe effects need `pipe.open`.
         ViewCommand::OpenDirectedPipe { .. } | ViewCommand::DeliverPipeMessage { .. } => {
             Some(Capability::PipeOpen.as_str())
@@ -7215,8 +7364,7 @@ impl Drop for LaunchAdmissionMemo {
     }
 }
 
-/// Launch-set admission. Denials, sensitive capabilities and every changed
-/// line trace at info; an identical repeat of a non-sensitive allow at debug.
+/// Launch-set admission.
 fn launch_set_admits(
     principal: &crate::broker::principal::Principal,
     launch_set: &[String],
@@ -7225,12 +7373,27 @@ fn launch_set_admits(
     now: std::time::Instant,
 ) -> bool {
     let admitted = manifest_declares(launch_set, capability);
+    trace_admission(principal, capability, admitted, "python_launch_set", memo, now);
+    admitted
+}
+
+/// Trace one admission decided without a new broker record. Denials,
+/// sensitive capabilities and every changed line trace at info; an identical
+/// repeat of a non-sensitive allow at debug.
+fn trace_admission(
+    principal: &crate::broker::principal::Principal,
+    capability: &str,
+    admitted: bool,
+    mechanism: &str,
+    memo: &LaunchAdmissionMemo,
+    now: std::time::Instant,
+) {
     let trace = crate::broker::principal::AdmissionTrace {
         principal,
         effect: capability,
         resource_class: "capability",
         decision: if admitted { "allow" } else { "deny" },
-        mechanism: "python_launch_set",
+        mechanism,
         call_id: "",
         outcome_ref: "",
     };
@@ -7249,7 +7412,7 @@ fn launch_set_admits(
             run.summarize(now);
         }
         trace.emit();
-        return admitted;
+        return;
     }
     match runs.get_mut(&key) {
         Some(run) if run.line == line => {
@@ -7275,7 +7438,6 @@ fn launch_set_admits(
             );
         }
     }
-    admitted
 }
 
 /// A plugin's notification title and body reach the notification card, the
@@ -8960,7 +9122,7 @@ mod fatal_error;
 
 #[path = "wasm_python/consent.rs"]
 mod consent;
-pub(crate) use consent::is_consent_capability;
+pub(crate) use consent::{decided_at_use, is_consent_capability};
 
 #[path = "wasm_python/control_room.rs"]
 pub(crate) mod control_room;
@@ -11787,7 +11949,7 @@ mod tests {
         assert!(pane.timers.is_empty(), "undeclared timer must not be armed");
         assert!(logs.records().iter().any(|(level, line)| {
             *level == log::Level::Info
-                && line == "plugin::test.timer: set_timer denied: missing capability timer"
+                && line == "plugin::test.timer: timer refused: missing capability timer"
         }));
     }
 
@@ -11801,8 +11963,9 @@ mod tests {
             "def init(size, args): return []\n",
         )
         .expect("write plugin");
+        let _monitor = timer_monitor();
         let mut config = state_test_config(app.path(), "test.timer");
-        config.capabilities = vec!["timer".to_string()];
+        config.declared_capabilities = vec!["timer".to_string()];
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         pane.handle_message(
             json!({"type": "set_timer", "timer_id": "tick", "after_ms": 1, "repeat": true}),
@@ -11819,7 +11982,7 @@ mod tests {
     }
 
     #[test]
-    fn python_timer_cancel_without_capability_preserves_timer() {
+    fn python_timer_cancel_needs_no_capability() {
         let app = tempdir().expect("plugin dir");
         let _profile = crate::config::set_test_profile_dir(app.path().join("profile"));
         let _shared = crate::config::set_test_shared_dir(app.path().join("shared"));
@@ -11828,18 +11991,23 @@ mod tests {
             "def init(size, args): return []\n",
         )
         .expect("write plugin");
+        let _monitor = timer_monitor();
         let mut config = state_test_config(app.path(), "test.timer");
-        config.capabilities = vec!["timer".to_string()];
+        config.declared_capabilities = vec!["timer".to_string()];
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         pane.handle_message(json!({"type": "set_timer", "timer_id": "tick", "after_ms": 1}));
-        pane.config.capabilities.clear();
-        let logs = crate::testing::test_log::capture();
+        assert!(pane.timers.contains_key("tick"), "armed");
+        pane.config.declared_capabilities.clear();
         pane.handle_message(json!({"type": "cancel_timer", "timer_id": "tick"}));
-        assert!(pane.timers.contains_key("tick"));
-        assert!(logs.records().iter().any(|(level, line)| {
-            *level == log::Level::Info
-                && line == "plugin::test.timer: cancel_timer denied: missing capability timer"
-        }));
+        assert!(pane.timers.is_empty());
+    }
+
+    /// The profile's monitor, opened before a pane as the launch gate does.
+    fn timer_monitor() -> Arc<crate::broker::gate::PermissionMonitor> {
+        // The monitor is cached by the canonical path, so the folder exists first.
+        std::fs::create_dir_all(crate::config::config_dir()).expect("profile dir");
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+            .expect("tests run as the host")
     }
 
     #[test]
@@ -14056,6 +14224,7 @@ default = true
             Family::Pipes,
             Family::Notify,
             Family::HostRead,
+            Family::Mcp,
         ];
         let checked = matrix::verify(Runtime::Python, &families, ws, |family, id, state| {
             let monitor = PermissionMonitor::ephemeral();
@@ -14085,7 +14254,8 @@ default = true
                     call_id: "pycap_matrix",
                     waiting: 0,
                 };
-                if !matrix::plugin_declares(state) {
+                if declared.is_empty() {
+                    matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
                     let outcome = match consent::gate(Some(&monitor), &request) {
                         consent::Gate::Refused(_) => Outcome::Deny,
                         consent::Gate::Waiting(_) => Outcome::Ask,
@@ -14098,24 +14268,27 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
-            if family != Family::CliExec {
-                matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
-            }
-            let permissions = monitor.materialize_plugin_permissions(
-                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
-                ws,
-                &declared,
-                Vec::new(),
-            );
-            let launch_set: Vec<String> = permissions
-                .capabilities
-                .iter()
-                .map(|capability| capability.as_str().to_string())
-                .collect();
-            let in_launch_set = manifest_declares(&launch_set, id);
             if family == Family::CliExec {
-                if !in_launch_set {
-                    return (Outcome::Deny, Mech::PythonLaunchSet);
+                let declared: Vec<String> = declared
+                    .iter()
+                    .map(|cap| cap.as_str().to_string())
+                    .collect();
+                let stage_one = consent::implicit(
+                    Some(&monitor),
+                    &consent::Request {
+                        plugin_id: PLUGIN,
+                        owner: Some((4, 9)),
+                        workspace_root: ws,
+                        declared: &declared,
+                        allowed_hosts: &[],
+                        capability: id,
+                        message: &Value::Null,
+                        call_id: "",
+                        waiting: 0,
+                    },
+                );
+                if stage_one.is_err() {
+                    return (Outcome::Deny, Mech::PythonConsent);
                 }
                 let input = r#"{"cli_operation_id":"task.set","binding":"task.set#bind-1","values":{"priority":"p1"}}"#;
                 let outcome = matrix::drive_exact(&monitor, state, "cli.op.mutate", &|_posture| {
@@ -14141,6 +14314,19 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
+            matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
+            let permissions = monitor.materialize_plugin_permissions(
+                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
+                ws,
+                &declared,
+                Vec::new(),
+            );
+            let launch_set: Vec<String> = permissions
+                .capabilities
+                .iter()
+                .map(|capability| capability.as_str().to_string())
+                .collect();
+            let in_launch_set = manifest_declares(&launch_set, id);
             if in_launch_set {
                 let mech = if matrix::manifest_minted(&monitor, PLUGIN, id) {
                     Mech::ManifestAsGrant
@@ -14161,13 +14347,12 @@ default = true
         assert_eq!(checked, 15 * matrix::STATES.len());
     }
 
-    /// Characterisation pin (stint 1238 step 1 review): `insert_path_token` and
-    /// `command_preview` have no capability gate. They stay refused only because
-    /// the Python bridge emits `sender_pane_id: 0`, which the dispatch link check
-    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects. Tracing
-    /// the principal from `pane_owner` must not change either.
+    /// `insert_path_token` and `command_preview` need `terminal.bindings`
+    /// (stint 1238), and stay refused after it is allowed because the Python
+    /// bridge emits `sender_pane_id: 0`, which the dispatch link check
+    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects.
     #[test]
-    fn python_path_token_and_command_preview_keep_sender_zero_and_no_gate() {
+    fn python_path_token_and_command_preview_keep_sender_zero_behind_the_gate() {
         use crate::app::view_trait::ViewCommand;
 
         let insert = plugin_command_from_python_message("test-plugin", &json!({
@@ -14175,7 +14360,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&insert).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&insert),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             insert,
             ViewCommand::InsertPathToken {
@@ -14189,7 +14377,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&preview).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&preview),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             preview,
             ViewCommand::RequestCommandPreview {
@@ -14216,16 +14407,16 @@ default = true
         )
         .expect("write plugin");
         let mut config = state_test_config(app.path(), &plugin_id);
-        config.capabilities = vec!["logs.read".to_string(), "fs.read".to_string()];
+        config.capabilities = vec!["pipe.open".to_string(), "fs.read".to_string()];
         let pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        assert!(pane.has_capability("logs.read"));
+        assert!(pane.has_capability("pipe.open"));
         assert!(
             !pane.has_capability("fs.read"),
             "a consent capability is never admitted from the launch set"
         );
         assert!(!pane.has_capability("net.http"));
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=logs.read resource_class=capability decision=allow mechanism=python_launch_set"
+            "admission: principal=plugin/{plugin_id} effect=pipe.open resource_class=capability decision=allow mechanism=python_launch_set"
         )));
         // A consent capability is decided by the gate, which refuses an
         // undeclared one before asking the broker (stint 1489).

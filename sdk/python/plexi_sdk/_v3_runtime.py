@@ -354,6 +354,7 @@ class PluginRuntime:
                 content=content.encode("utf-8") if isinstance(content, str) else None,
                 path=ev.get("path"),
                 error=ev.get("error"),
+                refused=ev.get("refused"),
             ))
         elif t == "capability_decision":
             self._handle_capability_decision(ev)
