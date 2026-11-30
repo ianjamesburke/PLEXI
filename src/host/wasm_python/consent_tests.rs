@@ -1172,18 +1172,23 @@ fn file_reads_are_answered_in_request_order() {
     );
 }
 
+/// A picker that always chooses one file and counts how often it opened.
+struct CountingPicker(std::sync::atomic::AtomicUsize, std::path::PathBuf);
+
+impl crate::host::services::PickerService for CountingPicker {
+    fn pick(
+        &self,
+        _request: &crate::host::services::FilePickRequest,
+    ) -> crate::host::services::FilePickOutcome {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::host::services::FilePickOutcome::Picked(vec![self.1.clone()])
+    }
+}
+
 /// `fs.pick` asks before the picker opens; a denial answers the plugin with a
 /// cancelled pick, and an allow opens the picker.
 #[test]
 fn the_file_picker_opens_only_after_the_person_allows_it() {
-    use crate::host::services::{FilePickOutcome, FilePickRequest, PickerService};
-    struct CountingPicker(std::sync::atomic::AtomicUsize, std::path::PathBuf);
-    impl PickerService for CountingPicker {
-        fn pick(&self, _request: &FilePickRequest) -> FilePickOutcome {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            FilePickOutcome::Picked(vec![self.1.clone()])
-        }
-    }
     let dir = tempfile::tempdir().expect("plugin dir");
     let chosen = dir.path().join("chosen.txt");
     std::fs::write(&chosen, "chosen").unwrap();
@@ -1209,4 +1214,51 @@ fn the_file_picker_opens_only_after_the_person_allows_it() {
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
     assert_eq!(wait_for_title(&mut h, pane, "picked"), "cancelled picked:1");
     assert_eq!(opened(), 1);
+}
+
+/// The first time a plugin opens the picker and reads the chosen file the
+/// person answers two prompts, one per capability. With "Always allow" on
+/// both, the next pick and read ask nothing.
+#[test]
+fn a_first_pick_and_read_asks_twice_then_not_at_all() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let outside = tempfile::tempdir().expect("outside the workspace");
+    let chosen = outside.path().join("chosen.txt");
+    std::fs::write(&chosen, "chosen").unwrap();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.pick\", \"fs.read");
+    python(&mut h, pane).picker = Arc::new(CountingPicker(Default::default(), chosen.clone()));
+    let path = chosen.canonicalize().unwrap().display().to_string();
+    let pick = |h: &mut HostHarness| {
+        python(h, pane).handle_message(json!({"type": "open_file_picker", "request_id": "pick"}));
+    };
+
+    pick(&mut h);
+    wait_for_prompt(&mut h, pane, "fs.pick");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    wait_for_title(&mut h, pane, "picked:1");
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    guest_read(&mut h, pane, &path);
+    wait_for_prompt(&mut h, pane, "fs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "read:"),
+        "picked:1 read:chosen"
+    );
+
+    pick(&mut h);
+    wait_for_title(&mut h, pane, "chosen picked:1");
+    guest_read(&mut h, pane, &path);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "picked:1 read:chosen picked:1 read:chosen"),
+        "picked:1 read:chosen picked:1 read:chosen"
+    );
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    let asked = monitor()
+        .host_records()
+        .questions(false)
+        .into_iter()
+        .filter(|record| record.actor.label() == PLUGIN)
+        .count();
+    assert_eq!(asked, 2, "two prompts in all");
 }
