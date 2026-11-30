@@ -270,8 +270,7 @@ fn archived_claude_chat_reopens_with_its_agent_memory() {
         let reply = h.app.reopen_agent_record(
             &record,
             None,
-            None,
-            crate::broker::pane_authority::GrantSource::OutsideProcess,
+            crate::app::launch_plan::LaunchCaller::outside_for_test(),
         );
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["session_id"], "archived-claude");
@@ -358,8 +357,7 @@ fn claude_reopen_keeps_the_launched_memory_after_workspace_shadowing() {
     let reply = h.app.reopen_agent_record(
         &record,
         None,
-        None,
-        crate::broker::pane_authority::GrantSource::OutsideProcess,
+        crate::app::launch_plan::LaunchCaller::outside_for_test(),
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_claude_memory_command(
@@ -741,8 +739,7 @@ fn admission_builds_claude_argv_and_identity_from_the_same_definition() {
         let reply = h.app.reopen_agent_record(
             &history,
             None,
-            None,
-            crate::broker::pane_authority::GrantSource::OutsideProcess,
+            crate::app::launch_plan::LaunchCaller::outside_for_test(),
         );
         assert_eq!(reply["ok"], true, "{reply}");
         let reopened = reply["pane_id"].as_u64().unwrap();
@@ -854,8 +851,7 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
         let reply = h.app.reopen_agent_record(
             &record,
             None,
-            None,
-            crate::broker::pane_authority::GrantSource::OutsideProcess,
+            crate::app::launch_plan::LaunchCaller::outside_for_test(),
         );
         assert_eq!(reply["ok"], true, "{reply}");
         let pane = reply["pane_id"].as_u64().unwrap();
@@ -931,8 +927,7 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     let reply = h.app.reopen_agent_record(
         &record,
         None,
-        None,
-        crate::broker::pane_authority::GrantSource::OutsideProcess,
+        crate::app::launch_plan::LaunchCaller::outside_for_test(),
     );
     assert_eq!(reply["ok"], true, "{reply}");
     let reopened = reply["pane_id"].as_u64().unwrap();

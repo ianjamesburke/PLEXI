@@ -317,6 +317,7 @@ impl PlexiApp {
             | RequestOrigin::HostUi
             | RequestOrigin::HostSystem => Ok(()),
             RequestOrigin::Socket(SocketCaller::Unidentified(_))
+            | RequestOrigin::InjectedInput(_)
             | RequestOrigin::SpawnQueue
             | RequestOrigin::PluginGuest(_) => {
                 Err(format!("this caller cannot place a worker beside pane {anchor}"))
@@ -507,7 +508,9 @@ impl PlexiApp {
             RequestOrigin::Socket(caller) => self
                 .admit_dashboard_workspace(caller, &workspace.to_string_lossy())
                 .map(Some),
-            RequestOrigin::PluginGuest(_) | RequestOrigin::SpawnQueue => {
+            RequestOrigin::InjectedInput(_)
+            | RequestOrigin::PluginGuest(_)
+            | RequestOrigin::SpawnQueue => {
                 Err(super::socket_policy::Refusal {
                     code: "permission_denied",
                     message: format!("the agents dashboard is not served to {}", origin.class()),
@@ -539,7 +542,9 @@ impl PlexiApp {
             RequestOrigin::Socket(SocketCaller::Unidentified(reason)) => Err(format!(
                 "permission_denied: caller identity could not be established: {reason}"
             )),
-            RequestOrigin::PluginGuest(_) | RequestOrigin::SpawnQueue => Err(format!(
+            RequestOrigin::InjectedInput(_)
+            | RequestOrigin::PluginGuest(_)
+            | RequestOrigin::SpawnQueue => Err(format!(
                 "permission_denied: set_context_root is not served to {}",
                 origin.class()
             )),
@@ -576,13 +581,13 @@ impl PlexiApp {
 
     /// Continue a spawn owned by an already admitted request. Consuming the
     /// proof avoids a second config read and trace during `AgentOpen`.
-    /// `host_parent` places the worker under a pane host code chose (the
+    /// `host_pane` is the pane host code opens the worker beside (the
     /// palette's focused pane); it is honored only for host origins and is
-    /// never a grant (`resolve_launch_source`).
+    /// never a parent or a grant (`resolve_launch_source`).
     pub(crate) fn agent_spawn_reply_admitted(
         &mut self,
         origin: &crate::broker::caller::RequestOrigin,
-        host_parent: Option<plexi_host_model::model::PaneId>,
+        host_pane: Option<plexi_host_model::model::PaneId>,
         request: &plexi_protocol::HostRequest,
         _admitted: super::agent_open::AdmittedAgentMeshRoute,
         prepared: Option<&crate::pane_ops::create::ConfiguredAgentLaunch>,
@@ -608,9 +613,10 @@ impl PlexiApp {
         };
         let super::launch_plan::LaunchCaller {
             caller_pane: effective_parent,
+            anchor_pane: host_anchor,
+            source,
             spawned_by,
-            ..
-        } = match self.resolve_launch_source(origin, host_parent) {
+        } = match self.resolve_launch_source(origin, host_pane) {
             Ok(resolved) => resolved,
             Err(error) => {
                 log::warn!("pane_ipc: agent_spawn refused: {error}");
@@ -648,7 +654,8 @@ impl PlexiApp {
         let result = self.spawn_agent_worker_attributed(
             crate::pane_ops::create::WorkerAttribution {
                 spawned_by: Some(spawned_by.clone()),
-                anchor_pane: *anchor_pane,
+                anchor_pane: anchor_pane.or(host_anchor),
+                source: Some(source),
             },
             crate::pane_ops::create::WorkerSpawn {
                 role,
@@ -668,7 +675,7 @@ impl PlexiApp {
                 let target_ctx_id = worker.context_id;
                 self.record_pane_provenance(new_pane_id);
                 if *focus {
-                    self.focus_started_agent_pane(new_pane_id, effective_parent);
+                    self.focus_started_agent_pane(new_pane_id, effective_parent.or(host_anchor));
                 }
                 if let Some(ref custom_name) = name {
                     if !custom_name.is_empty() {
@@ -717,17 +724,16 @@ impl PlexiApp {
     /// Resume one closed agent run from its history record in a new pane, with
     /// the harness resume command, and return the JSON reply. Shared by
     /// `plexi agent reopen` and `agent open` (stint 1396).
-    /// A reopen is a new admission under the authenticated `caller` and its
-    /// `source`, narrowed by the restrictions the record kept (stint 1632).
-    /// The record's own parent is history, never authority: with no
-    /// authenticated caller the run opens beside the focused pane with no
-    /// parent.
+    /// A reopen is a new admission under the authenticated `caller`, narrowed
+    /// by the restrictions the record kept (stint 1632): a record kept from a
+    /// sealed pane reopens sealed, whoever asks. The record's own parent is
+    /// history, never authority: with no authenticated caller pane the run
+    /// opens beside its anchor, or else the focused pane, with no parent.
     pub(crate) fn reopen_agent_record(
         &mut self,
         record: &crate::workspace::AgentHistoryRecord,
         subcontext: Option<&str>,
-        caller: Option<u64>,
-        source: crate::broker::pane_authority::GrantSource,
+        caller: super::launch_plan::LaunchCaller,
     ) -> serde_json::Value {
         let adapter = crate::cli::agent::harness_adapter(&record.harness);
         let claude = adapter.filter(|adapter| adapter.harness == crate::cli::AgentHarness::Claude);
@@ -763,12 +769,13 @@ impl PlexiApp {
             record.pane_id,
         );
         let result = self
-            .resolve_agent_spawn_location(
+            .resolve_anchored_spawn_location(
                 subcontext.map(crate::pane_ops::create::SubcontextTarget::Named),
-                caller,
+                caller.caller_pane,
+                caller.anchor_pane,
+                None,
                 Some(record.cwd.clone()),
                 false,
-                crate::pane_ops::create::AgentOrigin::Active,
             )
             .and_then(|placement| {
                 let role_grant = match record.config_name.as_deref() {
@@ -791,12 +798,12 @@ impl PlexiApp {
                 self.launch_agent_worker(
                     crate::pane_ops::create::AgentWorkerLaunch {
                         grant: crate::pane_ops::create::AgentWorkerGrant {
-                            source,
+                            source: caller.source,
                             role: role_grant,
                             recorded,
                         },
                         pane_id: None,
-                        spawned_by: None,
+                        spawned_by: Some(caller.spawned_by),
                         role: &role,
                         harness: &record.harness,
                         command: &launch_command,
@@ -4561,7 +4568,9 @@ impl PlexiApp {
                         // Host-key IPC enters after raw_input_hook, which marks
                         // queued pane input. Mark this pass too: approval paths
                         // must never mistake these injected events for desktop input.
+                        // No pane received it, so none supplies its authority.
                         self.synthetic_input_frame = true;
+                        self.synthetic_input_pane = None;
                         self.ctx.input_mut(|input| {
                             input.modifiers = modifiers;
                             input.events.extend(raw.events);
@@ -6100,12 +6109,9 @@ impl PlexiApp {
                     return;
                 };
                 let payload = match self.resolve_launch_source(&origin, None) {
-                    Ok(caller) => self.reopen_agent_record(
-                        &record,
-                        subcontext.as_deref(),
-                        caller.caller_pane,
-                        caller.source,
-                    ),
+                    Ok(caller) => {
+                        self.reopen_agent_record(&record, subcontext.as_deref(), caller)
+                    }
                     Err(error) => serde_json::json!({ "ok": false, "error": error }),
                 };
                 write_json_response(response_file, payload);

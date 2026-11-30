@@ -667,7 +667,9 @@ impl PlexiApp {
                     reason: reason.to_string(),
                 })
             }
-            RequestOrigin::SpawnQueue | RequestOrigin::PluginGuest(_) => {
+            RequestOrigin::InjectedInput(_)
+            | RequestOrigin::SpawnQueue
+            | RequestOrigin::PluginGuest(_) => {
                 return Err(FileOpenError::CallerUnidentified {
                     reason: format!("file.open is not served to {}", origin.class()),
                 })

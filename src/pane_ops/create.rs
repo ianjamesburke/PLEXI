@@ -2333,6 +2333,48 @@ impl PlexiApp {
         })
     }
 
+    /// [`Self::resolve_agent_spawn_location`] beside `anchor_pane` when the
+    /// worker lands in that pane's context. The anchor only places.
+    pub(crate) fn resolve_anchored_spawn_location(
+        &self,
+        subcontext: Option<SubcontextTarget<'_>>,
+        parent_pane: Option<u64>,
+        anchor_pane: Option<u64>,
+        origin_context_id: Option<u64>,
+        cwd_override: Option<std::path::PathBuf>,
+        conjoined: bool,
+    ) -> Result<AgentPlacement, String> {
+        let anchor_at = anchor_pane.and_then(|pane| {
+            let (window, _) = self.find_pane_in_any_window(pane)?;
+            Some((pane, window, self.windows[window].context_id))
+        });
+        let origin = origin_context_id
+            .or(anchor_at.map(|(_, _, context_id)| context_id))
+            .map_or(AgentOrigin::Active, AgentOrigin::Context);
+        let mut placement = self.resolve_agent_spawn_location(
+            subcontext,
+            parent_pane,
+            cwd_override,
+            conjoined,
+            origin,
+        )?;
+        if let (
+            Some((pane, anchor_window, anchor_context)),
+            AgentTarget::Window {
+                win_idx,
+                context_id,
+                split_at,
+            },
+        ) = (anchor_at, &mut placement.target)
+        {
+            if *context_id == anchor_context {
+                *win_idx = anchor_window;
+                *split_at = self.agent_split_at(anchor_window, Some(pane));
+            }
+        }
+        Ok(placement)
+    }
+
     /// Where a worker lands in an existing window now: beside its parent pane
     /// when that is in the window, else beside the window's focus. A planned
     /// launch replaces this with the anchor it bound at admission.
@@ -2539,6 +2581,7 @@ impl PlexiApp {
             WorkerAttribution {
                 spawned_by: None,
                 anchor_pane: None,
+                source: None,
             },
             WorkerSpawn {
                 role,
@@ -2560,8 +2603,8 @@ impl PlexiApp {
         .map(|worker| (worker.pane_id, worker.context_id))
     }
 
-    /// [`Self::spawn_agent_worker_pane`] with the attribution and placement
-    /// anchor its admission already decided. Neither grants anything.
+    /// [`Self::spawn_agent_worker_pane`] with the attribution, placement
+    /// anchor and source its admission already decided.
     pub(crate) fn spawn_agent_worker_attributed(
         &mut self,
         attribution: WorkerAttribution,
@@ -2570,6 +2613,7 @@ impl PlexiApp {
         let WorkerAttribution {
             spawned_by,
             anchor_pane,
+            source,
         } = attribution;
         let WorkerSpawn {
             role,
@@ -2582,35 +2626,22 @@ impl PlexiApp {
             conjoined,
             origin_context_id,
         } = spawn;
-        let anchor_at = anchor_pane.and_then(|pane| {
-            let (window, _) = self.find_pane_in_any_window(pane)?;
-            Some((pane, window, self.windows[window].context_id))
-        });
-        let origin = origin_context_id
-            .or(anchor_at.map(|(_, _, context_id)| context_id))
-            .map_or(AgentOrigin::Active, AgentOrigin::Context);
-        let mut placement = self.resolve_agent_spawn_location(
+        let placement = self.resolve_anchored_spawn_location(
             subcontext.map(SubcontextTarget::Named),
             from_pane_id,
+            anchor_pane,
+            origin_context_id,
             cwd_override,
             conjoined,
-            origin,
         )?;
-        if let (Some((pane, anchor_window, anchor_context)), AgentTarget::Window { win_idx, context_id, split_at }) =
-            (anchor_at, &mut placement.target)
-        {
-            if *context_id == anchor_context {
-                *win_idx = anchor_window;
-                *split_at = self.agent_split_at(anchor_window, Some(pane));
-            }
-        }
-        // The worker's source is its verified parent's grant, a team run, or
-        // an outside caller; a named role must resolve or nothing starts.
-        let source = match (run_token, placement.parent_pane_id) {
+        // An admitted request names its own source. In-process spawns derive
+        // theirs: the parent's grant, a team run, or an outside caller. A
+        // named role must resolve or nothing starts.
+        let source = source.unwrap_or_else(|| match (run_token, placement.parent_pane_id) {
             (_, Some(parent)) => self.caller_grant_source(parent),
             (Some(_), None) => crate::broker::pane_authority::GrantSource::Team,
             (None, None) => crate::broker::pane_authority::GrantSource::OutsideProcess,
-        };
+        });
         let resolved;
         let (role, harness, command, ephemeral, result_schema, claude_memory, role_grant) =
             match command {
@@ -4914,11 +4945,15 @@ fn sanitize_wasm_path_component(input: &str) -> String {
     }
 }
 
-/// Who an agent worker is attributed to and where its admission placed it,
-/// both decided before the spawn. Neither grants anything.
+/// What a worker's admission decided before the spawn.
 pub(crate) struct WorkerAttribution {
+    /// Display attribution. It grants nothing.
     pub(crate) spawned_by: Option<String>,
+    /// The pane it opens beside. It grants nothing.
     pub(crate) anchor_pane: Option<u64>,
+    /// The source an admitted request resolved to; `None` derives it from
+    /// the worker's parent.
+    pub(crate) source: Option<crate::broker::pane_authority::GrantSource>,
 }
 
 /// What agent worker to start, and from where.
