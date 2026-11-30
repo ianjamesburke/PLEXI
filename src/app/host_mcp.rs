@@ -24,7 +24,9 @@
 //! The authenticated pane credential supplies the same lifetime principal used on the command socket.
 
 use crate::app::ui_mailbox::UiMailbox;
+use crate::broker::permit::DeliveryRefused;
 use crate::host::event_subscriptions::{HostSubscribeReply, HostSubscribeRequest};
+use crate::host::plugin_timeline::SubscriptionRecord;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -414,6 +416,10 @@ enum McpToolReply {
     Text(String),
     Tool(crate::plexi_ai::tool_dispatch::ToolReply),
     Event(Box<crate::host::plugin_timeline::EventDelivery>),
+    EventTimeout {
+        timeout_secs: u64,
+        subscription: Option<Box<SubscriptionRecord>>,
+    },
 }
 
 fn encode_tool_reply(id: &serde_json::Value, result: Result<&str, &str>) -> Vec<u8> {
@@ -427,6 +433,21 @@ fn encode_tool_reply(id: &serde_json::Value, result: Result<&str, &str>) -> Vec<
     })
     .to_string()
     .into_bytes()
+}
+
+fn stage_event_reply(
+    id: &serde_json::Value,
+    text: &str,
+    recheck: impl FnOnce() -> Result<(), DeliveryRefused>,
+) -> Vec<u8> {
+    let staged = encode_tool_reply(id, Ok(text));
+    match recheck() {
+        Ok(()) => staged,
+        Err(stale) => {
+            log::info!("host_mcp: withheld event reply before socket write: {stale}");
+            encode_tool_reply(id, Err(&stale.to_string()))
+        }
+    }
 }
 
 impl McpToolReply {
@@ -452,14 +473,17 @@ impl McpToolReply {
                     "created_at": d.created_at,
                 })
                 .to_string();
-                let staged = encode_tool_reply(id, Ok(&text));
-                match d.recheck() {
-                    Ok(()) => staged,
-                    Err(stale) => {
-                        log::info!("host_mcp: withheld event before socket write: {stale}");
-                        encode_tool_reply(id, Err(&stale.to_string()))
-                    }
-                }
+                stage_event_reply(id, &text, || d.recheck())
+            }
+            Self::EventTimeout {
+                timeout_secs,
+                subscription,
+            } => {
+                let text =
+                    format!("{{\"timeout\":true,\"message\":\"no event within {timeout_secs}s\"}}");
+                stage_event_reply(id, &text, || {
+                    subscription.as_deref().ok_or(DeliveryRefused)?.recheck()
+                })
             }
         }
     }
@@ -865,15 +889,16 @@ fn tool_subscribe_and_wait(
     // the user answers the host consent modal. Kept short enough that the
     // consent wait plus the long-poll stay under common MCP client timeouts;
     // once the user picks "Always" the grant persists and this is instant.
-    let (subscriber_type, subscriber_id) = match reply_rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(HostSubscribeReply::Ok {
-            subscriber_type,
-            subscriber_id,
-            ..
-        }) => (subscriber_type, subscriber_id),
-        Ok(HostSubscribeReply::Err { message }) => return Err(message),
-        Err(_) => return Err("subscribe consent timed out".to_string()),
-    };
+    let (subscription_id, subscriber_type, subscriber_id) =
+        match reply_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(HostSubscribeReply::Ok {
+                subscription_id,
+                subscriber_type,
+                subscriber_id,
+            }) => (subscription_id, subscriber_type, subscriber_id),
+            Ok(HostSubscribeReply::Err { message }) => return Err(message),
+            Err(_) => return Err("subscribe consent timed out".to_string()),
+        };
 
     // Long-poll the global timeline for the next delivery.
     let timeline = crate::host::plugin_timeline::global();
@@ -890,18 +915,17 @@ fn tool_subscribe_and_wait(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // One-shot: drop the subscription and any extra queued deliveries.
-    timeline
-        .lock()
-        .unwrap()
-        .clear_subscriber(subscriber_type, &subscriber_id);
-
-    match first {
-        Some(delivery) => Ok(McpToolReply::Event(Box::new(delivery))),
-        None => Ok(McpToolReply::Text(format!(
-            "{{\"timeout\":true,\"message\":\"no event within {timeout_secs}s\"}}"
-        ))),
-    }
+    // Keep the authority for the response through staging, even after cleanup.
+    let mut timeline = timeline.lock().unwrap();
+    let reply = match first {
+        Some(delivery) => McpToolReply::Event(Box::new(delivery)),
+        None => McpToolReply::EventTimeout {
+            timeout_secs,
+            subscription: timeline.subscription(&subscription_id).cloned().map(Box::new),
+        },
+    };
+    timeline.clear_subscriber(subscriber_type, &subscriber_id);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -1530,6 +1554,84 @@ mod tests {
         assert_eq!(event["event"], stream);
         assert_eq!(event["summary"], "it tick 1");
         assert_eq!(event["payload"]["count"], 1);
+    }
+
+    #[test]
+    fn dispatch_permit_rechecks_mcp_timeout_after_subscription_cleanup() {
+        use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource, GrantStore};
+        use crate::host::event_subscriptions::HostSubscriptionService;
+        use crate::host::plugin_timeline;
+        use plexi_protocol::EventStreamDecl;
+        use serde_json::json;
+
+        let app = "mcp-timeout-proof";
+        let context = crate::testing::reserve_test_context_id();
+        let pane = crate::testing::reserve_pane_id_block();
+        let workspace = tempfile::tempdir().unwrap();
+        let token = register_pane_credential_for_test(pane, context, workspace.path().into());
+        let caller = authenticate(&token).unwrap();
+        let principal = caller.principal().unwrap();
+        let timeline = plugin_timeline::global();
+        let mut store = GrantStore::default();
+        let mut grant_ids = Vec::new();
+        let streams = ["one", "two"].map(|stream| {
+            let grant = GrantRecord::event_stream_allow(
+                &principal,
+                ActorScope::User,
+                &format!("{app}::{stream}"),
+                workspace.path(),
+                GrantDuration::Always,
+                GrantSource::User,
+                None,
+            );
+            grant_ids.push(grant.grant_id.clone());
+            store.record(grant);
+            EventStreamDecl {
+                name: stream.into(),
+                schema: json!({"type": "object"}),
+                description: None,
+            }
+        });
+        timeline
+            .lock()
+            .unwrap()
+            .declare_streams(context, app, Vec::from(streams))
+            .unwrap();
+        let service = HostSubscriptionService::new_for_test(store, Arc::clone(&timeline));
+        let (subscribe, requests) = UiMailbox::channel(
+            Arc::new(crate::app::ui_mailbox::RecordingWake::new()),
+            "mcp-timeout-proof",
+        );
+        let worker = std::thread::spawn(move || {
+            tool_subscribe_and_wait(
+                &json!({"plugin_id":app, "all":true, "timeout_secs":1}),
+                &subscribe,
+                &caller,
+            )
+            .unwrap()
+        });
+        let request = requests.recv().unwrap();
+        let subscriber = request.subscriber_override.clone().unwrap();
+        assert!(service.classify_subscribe_request(request).is_none());
+        let reply = worker.join().unwrap();
+        assert!(timeline
+            .lock()
+            .unwrap()
+            .subscriptions()
+            .iter()
+            .all(|sub| sub.subscriber_id != subscriber));
+        let id = json!(1);
+        let allowed = reply.stage(&id);
+        assert_eq!(
+            allowed,
+            encode_tool_reply(&id, Ok(r#"{"timeout":true,"message":"no event within 1s"}"#))
+        );
+        assert!(service.monitor().revoke_grant_id(&grant_ids[0]).unwrap());
+        assert_eq!(
+            reply.stage(&id),
+            encode_tool_reply(&id, Err("Event delivery is no longer allowed."))
+        );
+        revoke_pane_bearer(&token);
     }
 
     /// A second bearer for the pane `token` belongs to, under `posture`.

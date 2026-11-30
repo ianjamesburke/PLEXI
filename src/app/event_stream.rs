@@ -1,5 +1,6 @@
 //! CLI consumers of the existing brokered event connection.
 use super::ui_mailbox::UiMailbox;
+use crate::broker::permit::DeliveryRefused;
 use crate::broker::ActorType;
 use crate::host::event_subscriptions::{HostSubscribeReply, HostSubscribeRequest};
 use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
@@ -135,7 +136,7 @@ fn event_line(event: &PluginEventRecord, subscription: &str) -> Value {
 fn send_emission(
     socket: &mut impl Write,
     value: Value,
-    recheck: impl FnOnce() -> Result<(), crate::broker::permit::DeliveryRefused>,
+    recheck: impl FnOnce() -> Result<(), DeliveryRefused>,
 ) -> bool {
     let line = format!("{value}\n");
     if let Err(stale) = recheck() {
@@ -365,7 +366,7 @@ pub(super) fn handle_events_subscribe(
     }
     log::info!("events: registered {subscription_id} plugin={plugin_id} lifecycle={lifecycle}");
     let timeline = plugin_timeline::global();
-    let snapshot = {
+    let (subscription, snapshot) = {
         let timeline = match timeline.lock() {
             Ok(t) => t,
             Err(err) => {
@@ -373,7 +374,12 @@ pub(super) fn handle_events_subscribe(
                 return;
             }
         };
-        match consumer.pane() {
+        let Some(subscription) = timeline.subscription(&subscription_id).cloned() else {
+            drop(timeline);
+            error(&mut socket, DeliveryRefused.to_string());
+            return;
+        };
+        let snapshot = match consumer.pane() {
             Some(pane) => timeline.lifecycle_snapshot(
                 &subscription_id,
                 pane,
@@ -383,14 +389,19 @@ pub(super) fn handle_events_subscribe(
                 },
             ),
             None => Ok(None),
-        }
+        };
+        (subscription, snapshot)
     };
     #[cfg(test)]
     tests::snapshot_selected(false);
     let mut snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(message) => {
-            error(&mut socket, message);
+            send_emission(
+                &mut socket,
+                json!({"type":"error", "message":message}),
+                || subscription.recheck(),
+            );
             return;
         }
     };
@@ -401,9 +412,10 @@ pub(super) fn handle_events_subscribe(
         }
     }
     if !matches!(consumer, Consumer::Wait { .. })
-        && !send(
+        && !send_emission(
             &mut socket,
             json!({"type":"subscribed", "subscription_id":subscription_id, "plugin_id":plugin_id}),
+            || subscription.recheck(),
         )
     {
         return;
@@ -448,8 +460,11 @@ pub(super) fn handle_events_subscribe(
                 return;
             }
             if consumer.expired() {
-                send(&mut socket, json!({"type":"timeout"}));
-                log::info!("pane_wait: timed out predicate={predicate}");
+                if send_emission(&mut socket, json!({"type":"timeout"}), || {
+                    subscription.recheck()
+                }) {
+                    log::info!("pane_wait: timed out predicate={predicate}");
+                }
                 return;
             }
         } else if lifecycle {
@@ -491,7 +506,11 @@ pub(super) fn handle_events_subscribe(
                 }
                 Err(message) => {
                     drop(pending);
-                    error(&mut socket, message);
+                    send_emission(
+                        &mut socket,
+                        json!({"type":"error", "message":message}),
+                        || subscription.recheck(),
+                    );
                     return;
                 }
                 Ok(None) => {}

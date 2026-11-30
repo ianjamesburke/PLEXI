@@ -255,6 +255,11 @@ impl SubscriptionRecord {
         )
     }
 
+    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::DeliveryRefused> {
+        self.permit
+            .check_subscription_emission(&self.delivery_target())
+    }
+
     fn matches(&self, plugin_id: &str, record: &PluginEventRecord) -> bool {
         if !self.selects(plugin_id, record) {
             return false;
@@ -830,9 +835,7 @@ impl PluginTimeline {
     ) -> Result<Option<LifecycleEmission>, String> {
         use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
         let sub = self
-            .subscriptions
-            .iter()
-            .find(|sub| sub.subscription_id == subscription_id)
+            .subscription(subscription_id)
             .ok_or("lifecycle subscription is no longer active")?;
         if sub.plugin_id != PUBLISHER || !sub.event_names.iter().any(|name| name == STREAM) {
             return Err("not a pane lifecycle subscription".into());
@@ -921,6 +924,12 @@ impl PluginTimeline {
     }
 
     // ── Subscriptions ───────────────────────────────────────────────────────
+
+    pub(crate) fn subscription(&self, id: &str) -> Option<&SubscriptionRecord> {
+        self.subscriptions
+            .iter()
+            .find(|sub| sub.subscription_id == id)
+    }
 
     /// Add a broker-approved subscription. Callers MUST have evaluated a
     /// `TargetType::PluginEventStream` request to `Allow` first.

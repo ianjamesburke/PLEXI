@@ -1262,7 +1262,7 @@ pub(crate) fn serve_test_socket(
 /// `events_declare`, `events_emit`) are intercepted before `HostRequest` parsing
 /// because they keep the socket open and stream NDJSON back — a transport the
 /// normal request/response-file path does not support.
-fn handle_socket_connection(
+pub(crate) fn handle_socket_connection(
     trace_profile: &std::path::Path,
     stream: crate::platform::ipc::IpcStream,
     mailbox: ui_mailbox::UiMailbox<socket_caller::PaneIpcMessage>,

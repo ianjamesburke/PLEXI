@@ -77,6 +77,113 @@ fn pane_witness(h: &HostHarness, pane: u64) -> PeerWitness {
 }
 
 #[test]
+fn revoked_lifecycle_follows_give_the_same_first_reply_for_own_and_foreign_panes() {
+    use crate::app::ui_mailbox::{EguiWake, UiMailbox};
+    use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource, ResourceScope};
+    use crate::host::event_subscriptions::HostSubscribeReply;
+    use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
+    use crate::host::plugin_timeline;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let mut h = HostHarness::new();
+    let own = h.add_focused_terminal();
+    let foreign = crate::testing::reserve_pane_id_block();
+    let context = h.app.windows[h.app.active_window].context_id;
+    let foreign_context = crate::testing::reserve_test_context_id();
+    let timeline = plugin_timeline::global();
+    timeline
+        .lock()
+        .unwrap()
+        .locate_lifecycle_pane(foreign, foreign_context);
+    let peer = pane_witness(&h, own);
+    let principal = h
+        .app
+        .classify_socket_peer(Some(&peer))
+        .principal()
+        .unwrap();
+    let workspace = h.app.context_authority_root(context).unwrap();
+    let monitor = Arc::clone(h.app.host_subscriptions.monitor());
+    let timeout = crate::testing::load_aware_timeout(Duration::from_secs(3));
+
+    let mut follow_after_revoke = |target: u64| {
+        let mut grant = GrantRecord::event_stream_allow(
+            &principal,
+            ActorScope::User,
+            &format!("{PUBLISHER}::{STREAM}"),
+            &workspace,
+            GrantDuration::Session,
+            GrantSource::Session,
+            Some(monitor.session_id().to_owned()),
+        );
+        grant.resource_scope = ResourceScope::Pane;
+        grant.resource_id = Some(target.to_string());
+        let grant_id = grant.grant_id.clone();
+        monitor.store().record(grant);
+
+        let wake = Arc::new(EguiWake::new(h.app.ctx.clone()));
+        let (subscribe, requests) = UiMailbox::channel(wake.clone(), "follow-revoke-test");
+        let (publish, _publications) = UiMailbox::channel(wake, "follow-revoke-test-publish");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let ipc = h.ipc_tx.clone();
+        let peer = peer.clone();
+        let profile = h.profile_dir().to_owned();
+        let worker = std::thread::spawn(move || {
+            crate::app::handle_socket_connection(&profile, server, ipc, subscribe, publish, Some(peer))
+        });
+        let frame = serde_json::json!({"type":"pane_lifecycle_follow", "pane_id":target});
+        writeln!(client, "{frame}").unwrap();
+
+        let deadline = Instant::now() + timeout;
+        let mut request = loop {
+            match requests.try_recv() {
+                Ok(request) => break request,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "follow request did not arrive");
+                    h.hidden_frame();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("follow request: {error}"),
+            }
+        };
+        // Hold the transport reply until the registered permit has gone stale.
+        let (registered, registration) = mpsc::sync_channel(1);
+        let reply = std::mem::replace(&mut request.reply, registered);
+        h.app.admit_subscribe_request(request);
+        let admitted = registration.recv_timeout(timeout).unwrap();
+        if let HostSubscribeReply::Err { message } = &admitted {
+            panic!("follow did not register before revocation: {message}");
+        }
+        assert!(monitor.revoke_grant_id(&grant_id).unwrap());
+        reply.send(admitted).unwrap();
+
+        let mut client = BufReader::new(client);
+        let mut bytes = Vec::new();
+        client.read_until(b'\n', &mut bytes).unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // A refusal must close the stream. An erroneous acknowledgement
+        // leaves it open, so disconnect after capturing that first frame.
+        if frame["type"] == "error" {
+            client.read_to_end(&mut bytes).unwrap();
+        }
+        drop(client);
+        worker.join().unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let own_reply = follow_after_revoke(own);
+    let foreign_reply = follow_after_revoke(foreign);
+    timeline.lock().unwrap().close_lifecycle_pane(foreign);
+    assert_eq!(own_reply, foreign_reply);
+    assert_eq!(
+        own_reply,
+        "{\"message\":\"Event delivery is no longer allowed.\",\"type\":\"error\"}\n"
+    );
+}
+
+#[test]
 fn a_terminal_shell_is_a_pane_caller_only_at_its_own_incarnation() {
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();

@@ -131,6 +131,21 @@ impl Permit<DeliverEvents> {
             .map(drop)
             .map_err(|_| DeliveryRefused)
     }
+
+    /// A subscription acknowledgement or timeout covers the whole subscription.
+    pub(crate) fn check_subscription_emission(&self, target: &str) -> Result<(), DeliveryRefused> {
+        if target != self.target {
+            return Err(DeliveryRefused);
+        }
+        let monitor = &self.coverage.monitor;
+        let guard = monitor.lock_admission();
+        for (_, approved) in &self.coverage.members {
+            monitor
+                .check_approved(approved, &guard)
+                .map_err(|_| DeliveryRefused)?;
+        }
+        self.check_subject().map_err(|_| DeliveryRefused)
+    }
 }
 
 /// The authority carried from transport classification into deferred tool work.
