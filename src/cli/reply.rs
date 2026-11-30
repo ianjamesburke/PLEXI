@@ -2,6 +2,7 @@
 
 use crate::rpc::{PollError, SlotReply};
 use serde_json::Value;
+use std::io::Write;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OutputMode {
@@ -43,6 +44,10 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
+    pub(super) fn host_message(&self) -> Option<&str> {
+        host_error_message(&self.fields)
+    }
+
     pub(crate) fn coded_reason(&self) -> String {
         match self.code.as_deref() {
             Some(code) if !self.reason.contains(code) => format!("{code}: {}", self.reason),
@@ -56,6 +61,11 @@ impl Refusal {
             self.code,
             self.timed_out
         );
+        if self.fields["status"] == "denied" {
+            if let Some(message) = self.host_message() {
+                return message.to_owned();
+            }
+        }
         let reason = self.coded_reason();
         // Only the socket listener's parse refusal names the host build.
         match self.fields["host"]["version_text"].as_str() {
@@ -76,12 +86,34 @@ impl Refusal {
     }
 
     fn report_with(&self, mode: OutputMode, print_body: impl FnOnce(&str)) -> i32 {
-        eprintln!("{}", self.stderr_line());
+        let code = self.write_stderr(&mut std::io::stderr().lock());
         if mode.is_json() {
             print_body(self.json_body());
         }
-        1
+        code
     }
+
+    pub(super) fn write_stderr(&self, errors: &mut impl Write) -> i32 {
+        report_error(&self.stderr_line(), errors)
+    }
+}
+
+pub(super) fn report_error(message: &str, errors: &mut impl Write) -> i32 {
+    let _ = writeln!(errors, "{message}");
+    1
+}
+
+fn host_error_message(fields: &Value) -> Option<&str> {
+    fields["error"]
+        .as_str()
+        .or_else(|| {
+            if fields["type"] == "error" {
+                fields["message"].as_str()
+            } else {
+                None
+            }
+        })
+        .filter(|message| !message.is_empty())
 }
 
 impl HostReply {
@@ -123,10 +155,7 @@ impl HostReply {
     fn classify(body: String, framed_refusal: bool) -> Self {
         let fields = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
         let event_error = fields["type"] == "error";
-        let error = fields["error"]
-            .as_str()
-            .or_else(|| event_error.then(|| fields["message"].as_str()).flatten())
-            .filter(|message| !message.is_empty());
+        let error = host_error_message(&fields);
         let status = fields["status"].as_str();
         let code = fields["error_code"]
             .as_str()
@@ -460,7 +489,7 @@ mod waiter_tests {
         let _channel = crate::config::set_test_channel("reply-fixture");
         let _profile =
             crate::config::set_test_profile_dir(std::env::current_dir().unwrap().join("profile"));
-        if entry.starts_with("dashboard cancel") {
+        if entry.starts_with("dashboard ") {
             std::fs::create_dir_all(crate::config::workspace_channel_dir()).unwrap();
         }
         let mode = OutputMode::from(entry.ends_with(" json"));
@@ -502,6 +531,48 @@ mod waiter_tests {
             }),
             "spawn" => open::pane_new_cli(spawn),
             "secret get" => workspace::workspace_secret_get("FIXTURE", true),
+            "secret delete" => workspace::workspace_secret_delete("FIXTURE", true),
+            "secret list" => workspace::workspace_secret_list(
+                false,
+                Some(&crate::cli::ContextTarget("fixture".into())),
+                mode,
+            ),
+            "run declared secret" => {
+                let cwd = std::env::current_dir().unwrap();
+                let commands = crate::cli::ensure_commands_file(Some(&cwd));
+                std::fs::write(
+                    commands,
+                    "[commands]\nbuild = { run = '/usr/bin/touch command-ran', secrets = ['FIXTURE'] }",
+                )
+                .unwrap();
+                crate::cli::run::run_command("build", &[], mode)
+            }
+            "secret exec" => {
+                let _experiment = crate::release::set_test_experiments(&[
+                    crate::release::ReleaseFeature::FolderSecrets,
+                ]);
+                workspace::folder_secret_exec(
+                    std::path::Path::new("."),
+                    &["/usr/bin/touch".into(), "command-ran".into()],
+                )
+            }
+            "plugin call" => plugin::plugin_call_cli("fixture", "inspect", "{}", mode, None, true),
+            "events subscribe" => crate::cli::events::events_subscribe_cli(
+                "fixture",
+                Some("tick"),
+                false,
+                "full",
+                "never",
+                None,
+            ),
+            "events declare" => {
+                crate::cli::events::events_declare_cli("fixture", "tick", "{}", None, 2.0)
+            }
+            "pane wait" => crate::cli::events::pane_lifecycle_wait_cli(42, "idle", 1.0),
+            "dashboard list" => agents_api::command_view_cli("list", mode),
+            "dashboard open" => agents_api::command_view_cli("open", mode),
+            "dashboard follow" => agents_api::command_view_follow_cli(),
+            "context set-root" => context_cli::context_set_root_cli(None, mode),
             "assistant send" => plugin::assistant_send_cli(
                 Some("fixture"),
                 None,
@@ -562,15 +633,18 @@ mod waiter_tests {
             .env("PLEXI_REPLY_TEST_ENTRY", entry)
             .env("PLEXI_SOCKET", &socket)
             .env("PLEXI_PANE_ID", "7")
+            .env_remove("PLEXI_CALL_CREDENTIAL")
+            .env_remove("PLEXI_RUN_CALL_CHAIN")
             .env_remove("PLEXI_CHANNEL")
             .env_remove("PLEXI_CONTEXT_ID")
-            .current_dir(workspace)
+            .current_dir(&workspace)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         listener.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -587,20 +661,27 @@ mod waiter_tests {
             }
         };
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .set_read_timeout(Some(crate::testing::load_aware_timeout(
+                std::time::Duration::from_secs(2),
+            )))
             .unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
-        stream.write_all(b"\x06").unwrap();
-        if slot_error {
-            stream.write_all(b"\x00PLEXI_ERR:").unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if request["response_file"].is_string() {
+            stream.write_all(b"\x06").unwrap();
+            if slot_error {
+                stream.write_all(b"\x00PLEXI_ERR:").unwrap();
+            }
         }
         stream.write_all(body.as_bytes()).unwrap();
         drop(stream);
-        (
-            child.wait_with_output().unwrap(),
-            serde_json::from_str(&line).unwrap(),
-        )
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !workspace.join("command-ran").exists(),
+            "{entry} ran the child"
+        );
+        (output, request)
     }
 
     fn refusal_mismatches(entry: &str, body: &str, slot_error: bool, json: bool) -> Vec<String> {
@@ -941,16 +1022,147 @@ mod waiter_tests {
 
     #[test]
     fn secret_get_scope_changed_prints_the_resend_sentence() {
-        let sentence = "pane 42's scope changed when it was republished (revision 3 -> 4). Please send the request again.";
         let body = serde_json::json!({
             "status": "denied",
             "reason": "scope_changed",
-            "error": sentence,
+            "error": RESEND,
         });
         let (output, _) = run_against_host("secret get", &body.to_string(), false);
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.lines().any(|line| line == sentence), "{stderr}");
+        assert!(stderr.lines().any(|line| line == RESEND), "{stderr}");
+    }
+
+    const RESEND: &str =
+        "pane 42's scope changed when it was republished (revision 3 -> 4). Please send the request again.";
+
+    fn assert_scope_changed(entry: &str, request_type: &str, body: serde_json::Value) {
+        let (output, request) = run_against_host(entry, &body.to_string(), false);
+        assert_eq!(request["type"], request_type, "{entry}");
+        assert_eq!(output.status.code(), Some(1), "{entry}: {output:?}");
+        assert_eq!(stdout_of(&output), "", "{entry}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(RESEND), "{entry}: {stderr}");
+        assert!(
+            !stderr.contains("Review the request in Plexi"),
+            "{entry}: {stderr}"
+        );
+    }
+
+    #[test]
+    fn run_scope_changed_prints_the_resend_sentence_without_running() {
+        assert_scope_changed(
+            "run declared secret",
+            "run_secrets",
+            serde_json::json!({"status":"denied", "reason":"scope_changed", "error":RESEND}),
+        );
+    }
+
+    #[test]
+    fn secret_exec_scope_changed_prints_the_resend_sentence_without_running() {
+        assert_scope_changed(
+            "secret exec",
+            "folder_secret_exec",
+            serde_json::json!({"status":"denied", "reason":"scope_changed", "error":RESEND}),
+        );
+    }
+
+    #[test]
+    fn bundle_denial_without_host_text_keeps_legacy_diagnostics() {
+        for (body, expected) in [
+            (
+                r#"{"status":"denied"}"#,
+                "run build: request denied (permission denied). Review the request in Plexi.",
+            ),
+            (
+                r#"{"status":"denied","reason":"revoked"}"#,
+                "run build: request denied (revoked). Review the request in Plexi.",
+            ),
+            (
+                r#"{"status":"denied","reason":"scope_changed"}"#,
+                "run build: request denied (scope_changed).",
+            ),
+        ] {
+            let (output, _) = run_against_host("run declared secret", body, false);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.trim(), expected);
+        }
+    }
+
+    #[test]
+    fn secret_mutation_and_inventory_scope_changed_print_the_resend_sentence() {
+        assert_scope_changed(
+            "secret delete",
+            "secret_delete",
+            serde_json::json!({"status":"error", "error":RESEND}),
+        );
+        assert_scope_changed(
+            "secret list",
+            "pane_secret_list",
+            serde_json::json!({"error_code":"permission_denied", "error":RESEND}),
+        );
+    }
+
+    #[test]
+    fn plugin_call_scope_changed_prints_the_resend_sentence() {
+        assert_scope_changed(
+            "plugin call",
+            "call_plugin_tool",
+            serde_json::json!({"ok":false, "error":format!("scope_changed: {RESEND}"),
+                "error_code":null, "pending_request_id":null}),
+        );
+    }
+
+    #[test]
+    fn event_stream_publish_and_pane_wait_scope_changed_print_the_resend_sentence() {
+        for (entry, request_type) in [
+            ("events subscribe", "events_subscribe"),
+            ("events declare", "events_declare"),
+            ("pane wait", "pane_lifecycle_wait"),
+        ] {
+            assert_scope_changed(
+                entry,
+                request_type,
+                serde_json::json!({"type":"error", "message":RESEND}),
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_and_context_root_scope_changed_print_the_resend_sentence() {
+        for (entry, request_type) in [
+            ("dashboard list", "agents_dashboard"),
+            ("dashboard open", "agents_dashboard"),
+        ] {
+            assert_scope_changed(
+                entry,
+                request_type,
+                serde_json::json!({"ok":false, "error_code":"permission_denied", "error":RESEND}),
+            );
+        }
+        assert_scope_changed(
+            "dashboard follow",
+            "command_view_follow",
+            serde_json::json!({"type":"error", "ok":false, "error_code":"permission_denied",
+                "error":RESEND, "message":RESEND}),
+        );
+        assert_scope_changed(
+            "context set-root",
+            "set_context_root",
+            serde_json::json!({"error":RESEND}),
+        );
+    }
+
+    #[test]
+    fn pane_submit_scope_changed_reports_the_unknown_outcome() {
+        let message = "scope_changed: pane 42's scope changed when it was republished (revision 3 -> 4). Check whether the original submit took effect before resending.";
+        let body = serde_json::json!({"error":message, "error_code":"outcome_unknown"});
+        let (output, _) = run_against_host("submit", &body.to_string(), false);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(stdout_of(&output), "", "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
     }
     refusal_test!(
         assistant_send_reports_refusal,

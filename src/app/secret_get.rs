@@ -709,11 +709,11 @@ fn release_secret<T: serde::Serialize>(
 }
 
 fn caller_denial(error: AdmittedScopeError) -> serde_json::Value {
-    let mut body = serde_json::json!({"status":"denied","reason":error.reason()});
-    if matches!(error, AdmittedScopeError::ScopeChanged { .. }) {
-        body["error"] = error.request_error().into();
-    }
-    body
+    serde_json::json!(plexi_protocol::SecretBundleReply::Denied {
+        reason: Some(error.reason().into()),
+        error: matches!(error, AdmittedScopeError::ScopeChanged { .. })
+            .then(|| error.request_error()),
+    })
 }
 
 fn release_denial(error: PermitError) -> serde_json::Value {

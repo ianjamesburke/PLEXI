@@ -210,10 +210,7 @@ fn read_publish_reply<W: Write, E: Write>(
     }
     let reply = match HostReply::decode(Ok(reply)) {
         HostReply::Payload(reply) => reply,
-        HostReply::Refused(refusal) => {
-            let _ = writeln!(errors, "{}", refusal.stderr_line());
-            return 1;
-        }
+        HostReply::Refused(refusal) => return refusal.write_stderr(errors),
         HostReply::Transport(error) => {
             let _ = writeln!(errors, "error: {error}");
             return 1;
@@ -433,10 +430,7 @@ fn consume_lifecycle<R: BufRead, W: Write, E: Write>(
     for line in reader.lines() {
         let line = match HostReply::decode(line.map_err(PollError::Unreadable)) {
             HostReply::Payload(line) => line,
-            HostReply::Refused(refusal) => {
-                let _ = writeln!(errors, "{}", refusal.stderr_line());
-                return 1;
-            }
+            HostReply::Refused(refusal) => return refusal.write_stderr(errors),
             HostReply::Transport(error) => {
                 let _ = writeln!(errors, "error: {error}");
                 return 1;
