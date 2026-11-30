@@ -891,6 +891,7 @@ impl PlexiApp {
                         }
                         .to_string()
                     });
+                    drop(result);
                     crate::rpc::write_response(response_file, body.as_bytes());
                 }
             });

@@ -2998,6 +2998,22 @@ fn answer_permission_bridge(
     (inventory(monitor.host_records().entries(), &notice, status), None)
 }
 
+#[cfg(test)]
+pub(crate) fn bundled_permission_bridge_for_test(
+    monitor: &crate::broker::gate::PermissionMonitor,
+    message: &Value,
+) -> Value {
+    let (reply, refusal) = answer_permission_bridge(
+        PermissionUiTrust::BundledPermissionsUi,
+        permission_bridge_kind(message["type"].as_str()).expect("Permissions bridge message"),
+        message,
+        monitor,
+        "permissions",
+    );
+    assert!(refusal.is_none());
+    reply
+}
+
 /// The refusal for every guest that is not the bundled Permissions copy:
 /// one constant reply and a refusal record. Runs before any permission state is opened.
 fn refuse_unless_bundled(

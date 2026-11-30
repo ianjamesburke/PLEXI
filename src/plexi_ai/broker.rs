@@ -1840,6 +1840,141 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dispatch_permit_model_sees_only_outcome_unknown_on_audit_failure() {
+        use crate::broker::gate::{fingerprint_args, PermissionMonitor};
+        use crate::broker::principal::Principal;
+        use crate::broker::{
+            ActorScope, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource,
+            ResourceScope, TargetType,
+        };
+        use crate::plexi_ai::backend::{
+            AiBackend, AiBackendError, AiBackendRequest, RawToolCall, StreamEvent,
+        };
+        use crate::plexi_ai::tool_dispatch::{DispatchScope, ToolCallResult, ToolDispatcher};
+        use std::sync::{mpsc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingModel(Mutex<Option<serde_json::Value>>);
+
+        impl AiBackend for RecordingModel {
+            fn name(&self) -> &str {
+                "recording-model"
+            }
+
+            fn stream_to_channel(
+                &self,
+                request: AiBackendRequest,
+                tx: mpsc::Sender<StreamEvent>,
+            ) -> Result<(), AiBackendError> {
+                match request
+                    .messages
+                    .iter()
+                    .find(|message| message["role"] == "tool")
+                {
+                    None => tx
+                        .send(StreamEvent::ToolCalls(vec![RawToolCall {
+                            id: "audit-proof".into(),
+                            name: "probe.audit".into(),
+                            arguments: "{}".into(),
+                        }]))
+                        .unwrap(),
+                    Some(message) => {
+                        *self.0.lock().unwrap() = Some(message.clone());
+                        tx.send(StreamEvent::Text("done".into())).unwrap();
+                    }
+                }
+                tx.send(StreamEvent::Done {
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
+                    generation_id: None,
+                })
+                .unwrap();
+                Ok(())
+            }
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let monitor = PermissionMonitor::ephemeral();
+        let principal = Principal::agent("agent:model-audit-test").unwrap();
+        let workspace = profile.path().join("workspace");
+        let scope = DispatchScope::new(0, principal.clone(), workspace.clone(), 901_747);
+        monitor.store().record(GrantRecord::from_binding(
+            &ExactBinding {
+                agent_run: None,
+                actor: principal.into(),
+                actor_scope: ActorScope::User,
+                trust_origin: "host".into(),
+                workspace_root: workspace,
+                target_type: TargetType::HostTool,
+                target_id: "probe.audit".into(),
+                resource_scope: ResourceScope::Workspace,
+                resource_id: None,
+                args_fingerprint: fingerprint_args("{}").unwrap(),
+                session_id: Some(monitor.session_id().into()),
+                package_id: "host".into(),
+                instance_id: Some(0),
+                context_id: Some(scope.context_id),
+                call_id: String::new(),
+                operation_id: String::new(),
+            },
+            Decision::Allow,
+            GrantDuration::Once,
+            GrantSource::Session,
+            "model-outcome-audit",
+        ));
+        let mut dispatcher = ToolDispatcher::from_registry(scope, Arc::clone(&monitor));
+        dispatcher.add_host_tools(
+            vec![plexi_protocol::AiTool {
+                name: "probe.audit".into(),
+                description: "return a sentinel before the audit write".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                output_schema: serde_json::json!({"type":"object"}),
+                timeout_ms: None,
+                read_only: false,
+            }],
+            Arc::new(move |_, _| {
+                monitor.fail_audit(true);
+                ToolCallResult::ok(r#"{"PRIVATE_MODEL_OUTPUT":true}"#)
+            }),
+        );
+        let model = RecordingModel::default();
+        let response = run_turn_and_respond(
+            AiBrokerRequest {
+                plugin_id: "model-outcome-audit".into(),
+                model_mode: ModelMode::Fast,
+                concrete_model: None,
+                reasoning_effort: None,
+                system: "# no-host-context".into(),
+                messages: vec![],
+                tools: vec![],
+                workspace_root: None,
+                open_panes: Arc::new(vec![]),
+                tool_dispatcher: Some(Arc::new(dispatcher)),
+                cancel: CancelToken::new(),
+                max_tool_iterations: Some(2),
+                client: None,
+                kind: None,
+            },
+            &model,
+            BillingModel::Subscription,
+            "test-model".into(),
+            String::new(),
+            &mut |_| {},
+        );
+        assert_eq!(response.content.as_deref(), Some("done"));
+        let message = model
+            .0
+            .into_inner()
+            .unwrap()
+            .expect("model received a tool message");
+        let content = message["content"].as_str().unwrap();
+        assert!(content.contains("outcome_unknown"), "{content}");
+        assert!(!content.contains("PRIVATE_MODEL_OUTPUT"), "{content}");
+    }
+
     /// Hitting `max_tool_iterations` must never truncate the turn on a bare
     /// canned stub — the broker asks the model for one more, tool-free round
     /// and uses that reply. A backend that always requests a tool call when

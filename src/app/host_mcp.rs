@@ -465,6 +465,14 @@ impl McpToolReply {
     }
 }
 
+#[cfg(test)]
+pub(super) fn stage_event_for_test(
+    delivery: crate::host::plugin_timeline::EventDelivery,
+) -> serde_json::Value {
+    serde_json::from_slice(&McpToolReply::Event(Box::new(delivery)).stage(&serde_json::json!(1)))
+        .unwrap()
+}
+
 fn handle_connection(
     stream: std::net::TcpStream,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,

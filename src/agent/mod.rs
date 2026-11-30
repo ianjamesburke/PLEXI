@@ -1449,14 +1449,6 @@ impl AgentHost {
             // → turn → move feedback loop plays the game against itself.
             let self_caused =
                 d.actor_id == self_id || d.caused_by.as_deref() == Some(self_id.as_str());
-            if self_caused {
-                log::info!(
-                    "agent[{}]: delivery {} of '{}' is self-caused — recorded, no turn",
-                    agent.def.id,
-                    d.delivery_id,
-                    d.event
-                );
-            }
             let line = format!(
                 "[{}] {} {}{}",
                 d.plugin_id,
@@ -1469,6 +1461,14 @@ impl AgentHost {
             );
             if !d.ready_to_emit() {
                 continue;
+            }
+            if self_caused {
+                log::info!(
+                    "agent[{}]: delivery {} of '{}' is self-caused — recorded, no turn",
+                    agent.def.id,
+                    d.delivery_id,
+                    d.event
+                );
             }
             agent.push_transcript("event", line.clone());
             match d.trigger_mode {

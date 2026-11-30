@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::broker::gate::{AdmitRequest, ToolAdmission, ToolRefusal};
+use crate::broker::gate::{AdmitRequest, ToolAdmission, ToolRefusal, RESULT_WITHHELD};
 use crate::broker::permit::{PermitError, ToolDispatchPermit, ToolReplyPermit, ToolSubject};
 use crate::host::scope::{evaluate_reach, Reach, ScopeOrigin};
 use plexi_protocol::{AiTool, PlexiEvent};
@@ -678,10 +678,16 @@ impl ToolCallResult {
     }
 }
 
-/// A provider result stays private until its caller-facing handoff.
+/// A provider result stays private until its checked observation.
 pub(crate) struct ToolReply {
     result: ToolCallResult,
-    permit: Option<ToolReplyPermit>,
+    handoff: ToolHandoff,
+}
+
+enum ToolHandoff {
+    NotDispatched,
+    OutcomeUnknown,
+    Returned(ToolReplyPermit),
 }
 
 impl ToolReply {
@@ -689,31 +695,121 @@ impl ToolReply {
         result.output_json = None;
         Self {
             result,
-            permit: None,
+            handoff: ToolHandoff::NotDispatched,
         }
     }
 
-    /// Stage the caller's payload locally, then decide which reply may leave
-    /// the host. The renderer must have no side effects.
-    pub(crate) fn stage<T>(&self, render: impl Fn(&ToolCallResult) -> T) -> T {
-        let staged = render(&self.result);
-        match self.permit.as_ref().map(ToolReplyPermit::recheck) {
-            Some(Err(reason)) => {
-                // The call already ran. In particular, a scope change here
-                // must not suggest resending a possibly mutating call.
-                let reason = match reason {
-                    PermitError::Caller(caller) => caller.to_string(),
-                    PermitError::Refused(message) => message,
-                };
-                log::info!("tool_dispatch: withheld result after execution: {reason}");
-                let mut refusal = ToolCallResult::err(format!(
-                    "The tool call ran, but its result was withheld. {reason}"
-                ));
-                refusal.error_code = Some("result_withheld".into());
-                render(&refusal)
-            }
-            _ => staged,
+    fn after_handoff(mut result: ToolCallResult) -> Self {
+        result.output_json = None;
+        Self {
+            result,
+            handoff: ToolHandoff::OutcomeUnknown,
         }
+    }
+
+    fn returned(result: ToolCallResult, permit: ToolReplyPermit) -> Self {
+        Self {
+            result,
+            handoff: ToolHandoff::Returned(permit),
+        }
+    }
+
+    fn check(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, PermitError> {
+        match &self.handoff {
+            ToolHandoff::Returned(permit) => permit.check().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Take a projection under the reply check. Invoke observers and acquire
+    /// any persistence locks only after this guard has been released.
+    fn project<T>(&self, project: impl FnOnce(&ToolCallResult) -> T) -> Result<T, PermitError> {
+        let _guard = self.check()?;
+        Ok(project(&self.result))
+    }
+
+    /// Serialize a checked copy locally. Authorize the complete staged frame
+    /// immediately before handing it over, with no guard held across I/O.
+    pub(crate) fn stage<T>(&self, render: impl Fn(&ToolCallResult) -> T) -> T {
+        let staged = self.project(Clone::clone).and_then(|projection| {
+            let staged = render(&projection);
+            drop(self.check()?);
+            Ok(staged)
+        });
+        staged.unwrap_or_else(|reason| {
+            // A post-dispatch refusal must not invite a retry of the effect.
+            let reason = match reason {
+                PermitError::Caller(caller) => caller.to_string(),
+                PermitError::Refused(message) => message,
+            };
+            let mut refusal = ToolCallResult::err(format!(
+                "The tool call ran, but its result was withheld. {reason}"
+            ));
+            refusal.error_code = Some(RESULT_WITHHELD.into());
+            render(&refusal)
+        })
+    }
+
+    fn audit_projection(&self) -> (&'static str, String, String) {
+        match self.handoff {
+            ToolHandoff::NotDispatched => ("not_dispatched", String::new(), String::new()),
+            ToolHandoff::OutcomeUnknown => ("outcome_unknown", String::new(), String::new()),
+            ToolHandoff::Returned(_) => self
+                .project(|result| {
+                    let decision = if result.error.is_none() {
+                        "ok"
+                    } else {
+                        "error"
+                    };
+                    let (before, after) =
+                        crate::broker::gate::revisions_from_output(result.output_json.as_deref());
+                    (decision, before, after)
+                })
+                .unwrap_or_else(|_| (RESULT_WITHHELD, String::new(), String::new())),
+        }
+    }
+
+    fn log_outcome(&self, name: &str, call_id: &str) {
+        let disposition = self
+            .project(|result| match self.handoff {
+                ToolHandoff::NotDispatched => "not_dispatched".into(),
+                ToolHandoff::OutcomeUnknown => "outcome_unknown".into(),
+                ToolHandoff::Returned(_) => {
+                    if result.error.is_some() {
+                        result
+                            .error_code
+                            .as_deref()
+                            .map(|code| {
+                                format!("error code={}", crate::host::guest_text::shown(code))
+                            })
+                            .unwrap_or_else(|| "error".into())
+                    } else {
+                        "ok".into()
+                    }
+                }
+            })
+            .unwrap_or_else(|_| RESULT_WITHHELD.into());
+        log::info!(
+            "tool_dispatch: tool={} call_id={} disposition={disposition}",
+            crate::host::guest_text::shown(name),
+            crate::host::guest_text::shown(call_id),
+        );
+    }
+
+    fn completion_projection(&self) -> serde_json::Value {
+        self.project(|result| {
+            serde_json::json!({
+                "ok": result.error.is_none(),
+                "error_code": result.error_code,
+                "pending_request_id": result.pending_request_id,
+                "output": result.output_json.as_deref().map(|out| {
+                    serde_json::from_str::<serde_json::Value>(out)
+                        .unwrap_or_else(|_| serde_json::Value::String(out.to_string()))
+                }),
+                "error": result.error,
+            })
+        })
+        .unwrap_or_else(|_| serde_json::json!({ "error_code": RESULT_WITHHELD }))
     }
 }
 
@@ -1101,19 +1197,11 @@ impl ToolDispatcher {
         let reply = self
             .dispatch_call_admitted(call_id, name, input_json)
             .unwrap_or_else(ToolReply::refused);
-        let completed = reply.stage(|result| {
-            serde_json::json!({
-                "ok": result.error.is_none(),
-                "error_code": result.error_code,
-                "pending_request_id": result.pending_request_id,
-                "output": result.output_json.as_deref().map(|out| {
-                    serde_json::from_str::<serde_json::Value>(out)
-                        .unwrap_or_else(|_| serde_json::Value::String(out.to_string()))
-                }),
-                "error": result.error,
-            })
-        });
-        trace("tool_call_completed", &recorded_call_id, completed);
+        trace(
+            "tool_call_completed",
+            &recorded_call_id,
+            reply.completion_projection(),
+        );
         reply
     }
 
@@ -1302,23 +1390,7 @@ impl ToolDispatcher {
             }
         })();
         let mut reply = attempt.unwrap_or_else(ToolReply::refused);
-        let result = &mut reply.result;
-        if result.error.is_some() {
-            let code = result.error_code.as_deref().unwrap_or("error");
-            crate::broker::gate::trace_gate(format!(
-                "tool_dispatch: result code={code} caller={} tool={name} call_id={call_id}",
-                self.scope.principal.label(),
-                name = crate::host::guest_text::shown(name),
-                call_id = crate::host::guest_text::shown(&call_id)
-            ));
-        }
-        let outcome = if result.error.is_none() {
-            "ok"
-        } else {
-            "error"
-        };
-        let (revision_before, revision_after) =
-            crate::broker::gate::revisions_from_output(result.output_json.as_deref());
+        let (outcome, revision_before, revision_after) = reply.audit_projection();
         if self
             .monitor
             .note_outcome(
@@ -1334,15 +1406,15 @@ impl ToolDispatcher {
                 &revision_after,
             )
             .is_err()
-            && result.error.is_none()
         {
-            result.error_code = Some("outcome_unknown".to_string());
-            result.error = Some(crate::broker::gate::structured_error(
-                "outcome_unknown",
-                &call_id,
-                None,
-            ));
+            let unknown = ToolCallResult::coded("outcome_unknown", &call_id, None);
+            reply = if outcome == "not_dispatched" {
+                ToolReply::refused(unknown)
+            } else {
+                ToolReply::after_handoff(unknown)
+            };
         }
+        reply.log_outcome(name, &call_id);
         // The observer can expose a preview in the Assistant. It must see
         // the same permitted result or refusal as the caller.
         if let Some(hooks) = self.hooks.as_ref().filter(|_| observed_start) {
@@ -1393,10 +1465,7 @@ impl ToolDispatcher {
         // The handler may call back into the monitor or wait on the UI.
         drop(dispatch.commit(request, || ()).map_err(dispatch_refusal)?);
         let result = handler(request.tool, request.input_json);
-        Ok(ToolReply {
-            result,
-            permit: Some(dispatch.into_reply()),
-        })
+        Ok(ToolReply::returned(result, dispatch.into_reply()))
     }
 
     /// Pick the exposed name for a plugin tool. One live instance keeps
@@ -1550,36 +1619,25 @@ impl ToolDispatcher {
             .cancel
             .recv_timeout(&result_rx, Duration::from_millis(timeout_ms))
         {
-            Ok(result) => {
-                log::info!(
-                    "tool_dispatch: tool={name} call_id={call_id} result={}",
-                    if result.error.is_none() {
-                        "ok"
-                    } else {
-                        "error"
-                    },
-                    name = crate::host::guest_text::shown(name),
-                    call_id = crate::host::guest_text::shown(call_id)
-                );
-                Ok(ToolReply {
-                    result,
-                    permit: Some(reply),
-                })
-            }
+            Ok(result) => Ok(ToolReply::returned(result, reply)),
             Err(_) => {
                 // Clean up the stale pending entry.
                 pending_calls().lock().unwrap().remove(call_id);
                 if self.cancel.is_cancelled() {
-                    return Err(ToolCallResult::coded("cancelled", call_id, None));
+                    return Ok(ToolReply::after_handoff(ToolCallResult::coded(
+                        "cancelled",
+                        call_id,
+                        None,
+                    )));
                 }
                 log::warn!(
                     "tool_dispatch: tool {name} call_id={call_id} timed out after {timeout_ms}ms",
                     name = crate::host::guest_text::shown(name),
                     call_id = crate::host::guest_text::shown(call_id)
                 );
-                Err(ToolCallResult::err(format!(
+                Ok(ToolReply::after_handoff(ToolCallResult::err(format!(
                     "tool_timeout: tool {name:?} did not respond within {timeout_ms}ms"
-                )))
+                ))))
             }
         }
     }
@@ -2188,6 +2246,18 @@ mod tests {
 
     impl DispatchFixture {
         fn new(pane: u64, duration: crate::broker::GrantDuration) -> Self {
+            Self::with_monitor(
+                pane,
+                duration,
+                crate::broker::gate::PermissionMonitor::ephemeral(),
+            )
+        }
+
+        fn with_monitor(
+            pane: u64,
+            duration: crate::broker::GrantDuration,
+            monitor: Arc<crate::broker::gate::PermissionMonitor>,
+        ) -> Self {
             use crate::broker::{
                 ActorScope, Decision, ExactBinding, GrantRecord, GrantSource, ResourceScope,
                 TargetType,
@@ -2205,7 +2275,6 @@ mod tests {
                 PluginEventSender::Channel(sender.clone()),
                 origin(context, pane),
             );
-            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
             let principal =
                 crate::broker::principal::Principal::agent("agent:permit-test").unwrap();
             let workspace = PathBuf::from("/ws-dispatch-permit");
@@ -2270,6 +2339,259 @@ mod tests {
         fn drop(&mut self) {
             unregister(self.pane);
         }
+    }
+
+    fn permissions_bridge(
+        monitor: &crate::broker::gate::PermissionMonitor,
+        action: Option<&str>,
+    ) -> serde_json::Value {
+        let message = match action {
+            Some(action) => serde_json::json!({
+                "type": "permission_decision", "action": action, "id": "dispatch-permit-test",
+            }),
+            None => serde_json::json!({"type": "read_permission_decisions"}),
+        };
+        crate::host::wasm_python::bundled_permission_bridge_for_test(monitor, &message)
+    }
+
+    fn permissions_grant(
+        monitor: &crate::broker::gate::PermissionMonitor,
+    ) -> Option<serde_json::Value> {
+        permissions_bridge(monitor, None)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "dispatch-permit-test")
+            .cloned()
+    }
+
+    #[test]
+    fn dispatch_permit_permissions_revokes_once_at_provider_and_between_observers() {
+        use crate::broker::GrantDuration;
+        let mut inventory = Vec::new();
+        for (pane, revoke_at_provider) in [(901_731, true), (901_732, false)] {
+            let fixture = DispatchFixture::new(pane, GrantDuration::Once);
+            assert_eq!(
+                permissions_grant(&fixture.monitor).unwrap()["kind"],
+                "allow"
+            );
+            let (held_row, first, reply, mutation, second) = std::thread::scope(|scope| {
+                let dispatcher = &fixture.dispatcher;
+                let worker = scope.spawn(move || {
+                    dispatcher.dispatch_for_reply(
+                        format!("permission-bridge-{pane}"),
+                        "permit.probe",
+                        "{}".into(),
+                    )
+                });
+                let held = fixture.receive();
+                let held_row = permissions_grant(&fixture.monitor);
+                assert_eq!(
+                    fixture
+                        .call("bridge-competing-dispatch")
+                        .error_code
+                        .as_deref(),
+                    Some("permission_required")
+                );
+                assert!(fixture.provider.try_recv().is_err());
+                let revoked = revoke_at_provider
+                    .then(|| permissions_bridge(&fixture.monitor, Some("revoke")));
+                DispatchFixture::accept(&held, ToolCallResult::ok(r#"{"visible":true}"#));
+                let reply = worker.join().unwrap();
+                let first = reply.stage(Clone::clone);
+                let staged_row = permissions_grant(&fixture.monitor);
+                let mutation =
+                    revoked.unwrap_or_else(|| permissions_bridge(&fixture.monitor, Some("revoke")));
+                let second = reply.stage(Clone::clone);
+                (held_row, first, (reply, staged_row), mutation, second)
+            });
+            let (reply, staged_row) = reply;
+            inventory.push((held_row, staged_row, mutation));
+            if !revoke_at_provider {
+                assert_eq!(first.output_json.as_deref(), Some(r#"{"visible":true}"#));
+            }
+            assert_eq!(
+                second.error_code.as_deref(),
+                Some("result_withheld"),
+                "{inventory:?}"
+            );
+            assert!(second.output_json.is_none());
+            drop(reply);
+            assert!(permissions_grant(&fixture.monitor).is_none());
+        }
+        for (index, (held, staged, mutation)) in inventory.iter().enumerate() {
+            assert!(
+                held.as_ref()
+                    .is_some_and(|row| row["summary"].as_str().unwrap().contains("in use")),
+                "{inventory:?}"
+            );
+            assert_eq!(staged.is_some(), index == 1);
+            assert_eq!(mutation["status"], "applied", "{mutation}");
+        }
+    }
+
+    #[derive(Default)]
+    struct ResultHook(Mutex<Vec<(Option<String>, Option<String>)>>);
+
+    impl ToolCallHooks for ResultHook {
+        fn before_call(&self, _: &str, _: &str) {}
+
+        fn after_call(&self, _: &str, error: Option<&str>, output: Option<&str>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((error.map(str::to_owned), output.map(str::to_owned)));
+        }
+    }
+
+    #[test]
+    fn dispatch_permit_withheld_provider_observations_are_neutral() {
+        use crate::broker::gate::{ApprovalChoice, ContinuationState, PermissionMonitor};
+        use crate::broker::GrantDuration;
+        let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
+        for (pane, fail, revoke) in [
+            (901_733, false, true),
+            (901_734, true, true),
+            (901_735, false, false),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+            let mut fixture = DispatchFixture::with_monitor(pane, GrantDuration::Session, monitor);
+            fixture.monitor.store().records_mut().clear();
+            let call_id = format!("checked-projection-{pane}");
+            let pending = fixture.call(&call_id).pending_request_id.unwrap();
+            fixture
+                .monitor
+                .approve_pending(&pending, ApprovalChoice::Session)
+                .unwrap();
+            let grant = fixture
+                .monitor
+                .host_records()
+                .entries()
+                .into_iter()
+                .find(|row| row.kind == "allow")
+                .unwrap()
+                .id;
+            let hook = Arc::new(ResultHook::default());
+            fixture.dispatcher.set_hooks(hook.clone());
+            let output = r#"{"revision_before":{"PRIVATE_REVISION":[1,2]},"revision_after":["PRIVATE_REVISION"],"visible":true}"#;
+            let (result, logs) = std::thread::scope(|scope| {
+                let dispatcher = &fixture.dispatcher;
+                let worker = scope.spawn(|| {
+                    let capture = crate::testing::test_log::capture();
+                    let result =
+                        dispatcher.dispatch_call(call_id.clone(), "permit.probe", "{}".into());
+                    (result, capture.lines())
+                });
+                let held = fixture.receive();
+                if revoke {
+                    assert!(fixture.monitor.revoke_grant_id(&grant).unwrap());
+                }
+                let mut result = ToolCallResult::ok(output);
+                if fail {
+                    result.error = Some("PRIVATE_ERROR".into());
+                    result.error_code = Some("PRIVATE_CODE".into());
+                }
+                DispatchFixture::accept(&held, result);
+                worker.join().unwrap()
+            });
+            let records = fixture
+                .monitor
+                .records_for(&fixture.dispatcher.scope.principal);
+            let audit = records
+                .audit()
+                .into_iter()
+                .find(|row| row.kind == "outcome" && row.call_id == call_id)
+                .unwrap();
+            let run = records.run(&pending).unwrap();
+            assert!(records.runs(None, None, None).contains(&run));
+            let audit_file =
+                std::fs::read_to_string(profile.path().join("permission-audit.jsonl")).unwrap();
+            let (flight, _) = crate::host::flight_recorder::read_session(
+                profile.path(),
+                fixture.monitor.session_id(),
+            )
+            .unwrap();
+            let permission = flight
+                .iter()
+                .find(|row| {
+                    row["call_id"] == call_id
+                        && row["kind"] == "permission_audit"
+                        && row["data"]["audit_kind"] == "outcome"
+                })
+                .unwrap();
+            let completion = flight
+                .iter()
+                .find(|row| {
+                    row["call_id"] == call_id
+                        && row["kind"] == "tool_call_completed"
+                        && row["data"]["error_code"] != "permission_required"
+                })
+                .unwrap();
+            if revoke {
+                assert_eq!(result.error_code.as_deref(), Some("result_withheld"));
+                assert!(result.output_json.is_none());
+                assert!(hook.0.lock().unwrap()[0].1.is_none());
+                assert_eq!(audit.decision, "result_withheld", "{audit:?}");
+                assert!(
+                    audit.revision_before.is_empty() && audit.revision_after.is_empty(),
+                    "{audit:?}"
+                );
+                assert_eq!(run.state, ContinuationState::OutcomeUnknown);
+                assert_eq!(run.run_outcome.as_deref(), Some("outcome_unknown"));
+                assert!(run
+                    .receipt
+                    .as_deref()
+                    .unwrap()
+                    .contains("decision=result_withheld"));
+                assert!(!run.receipt.as_deref().unwrap().contains("rev_"));
+                assert!(!audit_file.contains("PRIVATE_REVISION"));
+                assert_eq!(permission["data"]["decision"], "result_withheld");
+                assert_eq!(completion["data"]["error_code"], "result_withheld");
+                assert!(logs
+                    .iter()
+                    .any(|line| line.contains("disposition=result_withheld")));
+                for field in ["ok", "output", "error"] {
+                    assert!(completion["data"].get(field).is_none(), "{completion}");
+                }
+                assert!(
+                    !logs.iter().any(|line| line.contains("PRIVATE_")
+                        || line.contains("disposition=ok")
+                        || line.contains("disposition=error")),
+                    "{logs:?}"
+                );
+            } else {
+                assert_eq!(result.output_json.as_deref(), Some(output));
+                assert_eq!(hook.0.lock().unwrap()[0].1.as_deref(), Some(output));
+                assert_eq!(audit.decision, "ok");
+                assert!(audit.revision_before.contains("PRIVATE_REVISION"));
+                assert!(audit_file.contains("PRIVATE_REVISION"));
+                assert_eq!(run.state, ContinuationState::Completed);
+                assert_eq!(permission["data"]["decision"], "ok");
+                assert_eq!(completion["data"]["ok"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_permit_audit_failure_discards_output_before_observation() {
+        let mut fixture = DispatchFixture::new(901_736, crate::broker::GrantDuration::Once);
+        let hook = Arc::new(ResultHook::default());
+        fixture.dispatcher.set_hooks(hook.clone());
+        let result = std::thread::scope(|scope| {
+            let dispatcher = &fixture.dispatcher;
+            let worker = scope.spawn(|| {
+                dispatcher.dispatch_call("failed-outcome-audit".into(), "permit.probe", "{}".into())
+            });
+            let held = fixture.receive();
+            fixture.monitor.fail_audit(true);
+            DispatchFixture::accept(&held, ToolCallResult::ok(r#"{"private":"audit-failed"}"#));
+            worker.join().unwrap()
+        });
+        assert_eq!(result.error_code.as_deref(), Some("outcome_unknown"));
+        assert!(result.output_json.is_none(), "{result:?}");
+        assert!(hook.0.lock().unwrap()[0].1.is_none());
+        assert!(permissions_grant(&fixture.monitor).is_none());
     }
 
     #[test]
@@ -2594,5 +2916,86 @@ mod tests {
         assert_eq!(state_entry.provider_name, "calc.state");
         assert_eq!(state_entry.pane_id, 1901);
         assert!(state_entry.read_only);
+    }
+    #[test]
+    fn dispatch_permit_once_inventory_lifetime_ends_on_cancel_unwind_or_reply_drop() {
+        use crate::broker::gate::PermissionMonitor;
+        use crate::broker::GrantDuration;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicAfterInventory {
+            monitor: Arc<PermissionMonitor>,
+            saw_in_use: AtomicBool,
+        }
+        impl ToolCallHooks for PanicAfterInventory {
+            fn before_call(&self, _: &str, _: &str) {
+                let row = permissions_grant(&self.monitor);
+                self.saw_in_use.store(
+                    row.is_some_and(|row| row["kind"] == "in use"),
+                    Ordering::Relaxed,
+                );
+                panic!("test unwind after tool admission");
+            }
+            fn after_call(&self, _: &str, _: Option<&str>, _: Option<&str>) {}
+        }
+
+        let mut fixture = DispatchFixture::new(901_737, GrantDuration::Once);
+        let panic_hook = Arc::new(PanicAfterInventory {
+            monitor: Arc::clone(&fixture.monitor),
+            saw_in_use: AtomicBool::new(false),
+        });
+        fixture.dispatcher.set_hooks(panic_hook.clone());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.call("inventory-unwind")
+        }));
+        assert!(panic.is_err());
+        assert!(fixture.provider.try_recv().is_err());
+        assert!(permissions_grant(&fixture.monitor).is_none());
+
+        let mut fixture = DispatchFixture::new(901_738, GrantDuration::Once);
+        let cancel = crate::plexi_ai::CancelToken::new();
+        fixture.dispatcher.set_cancel(cancel.clone());
+        let (held, cancelled) = std::thread::scope(|scope| {
+            let dispatcher = &fixture.dispatcher;
+            let worker = scope.spawn(|| {
+                dispatcher.dispatch_call("inventory-cancel".into(), "permit.probe", "{}".into())
+            });
+            let _ = fixture.receive();
+            let held = permissions_grant(&fixture.monitor);
+            cancel.cancel();
+            (held, worker.join().unwrap())
+        });
+        assert_eq!(cancelled.error_code.as_deref(), Some("cancelled"));
+        assert!(permissions_grant(&fixture.monitor).is_none());
+
+        let mut returned_rows = Vec::new();
+        for (pane, duration) in [
+            (901_739, GrantDuration::Once),
+            (901_746, GrantDuration::Session),
+        ] {
+            let fixture = DispatchFixture::new(pane, duration);
+            let reply = std::thread::scope(|scope| {
+                let dispatcher = &fixture.dispatcher;
+                let worker = scope.spawn(move || {
+                    dispatcher.dispatch_for_reply(
+                        format!("inventory-drop-{pane}"),
+                        "permit.probe",
+                        "{}".into(),
+                    )
+                });
+                DispatchFixture::accept(&fixture.receive(), ToolCallResult::ok("{}"));
+                worker.join().unwrap()
+            });
+            returned_rows.push(permissions_grant(&fixture.monitor));
+            drop(reply);
+            assert_eq!(
+                permissions_grant(&fixture.monitor).is_some(),
+                duration == GrantDuration::Session
+            );
+        }
+        assert!(panic_hook.saw_in_use.load(Ordering::Relaxed));
+        assert_eq!(held.unwrap()["kind"], "in use");
+        assert_eq!(returned_rows[0].as_ref().unwrap()["kind"], "in use");
+        assert_eq!(returned_rows[1].as_ref().unwrap()["kind"], "allow");
     }
 }

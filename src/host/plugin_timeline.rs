@@ -224,7 +224,7 @@ impl SubscriptionRecord {
     /// is ever issued yet), the event name is one of the subscribed names
     /// (or the subscription covers all of the plugin's streams), and the
     /// resource filter (if any) matches.
-    fn matches(&self, plugin_id: &str, record: &PluginEventRecord) -> bool {
+    fn selects(&self, plugin_id: &str, record: &PluginEventRecord) -> bool {
         if self.plugin_id != plugin_id {
             return false;
         }
@@ -241,22 +241,32 @@ impl SubscriptionRecord {
         if !self.event_names.contains(&record.event) {
             return false;
         }
-        let target = crate::broker::permit::DeliverEvents::target(
-            self.subscriber_type,
-            &self.subscriber_id,
-            &self.plugin_id,
-        );
-        if let Err(stale) = self.permit.commit(&target, &record.event).map(drop) {
-            log::info!(
-                "plugin_timeline: subscription {} delivers nothing: {stale}",
-                self.subscription_id
-            );
-            return false;
-        }
         match &self.resource_id {
             None => true,
             Some(rid) => *rid == record.resource_id,
         }
+    }
+
+    fn delivery_target(&self) -> String {
+        crate::broker::permit::DeliverEvents::target(
+            self.subscriber_type,
+            &self.subscriber_id,
+            &self.plugin_id,
+        )
+    }
+
+    fn matches(&self, plugin_id: &str, record: &PluginEventRecord) -> bool {
+        if !self.selects(plugin_id, record) {
+            return false;
+        }
+        if let Err(refusal) = self
+            .permit
+            .check_emission(&self.delivery_target(), &record.event)
+        {
+            log::info!("plugin_timeline: withheld delivery: {refusal}");
+            return false;
+        }
+        true
     }
 }
 
@@ -302,21 +312,15 @@ impl EventDelivery {
         )
     }
 
-    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::PermitError> {
-        self.permit.commit(&self.target(), &self.event).map(drop)
+    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::DeliveryRefused> {
+        self.permit.check_emission(&self.target(), &self.event)
     }
 
     pub(crate) fn ready_to_emit(&self) -> bool {
         match self.recheck() {
             Ok(()) => true,
-            Err(stale) => {
-                log::info!(
-                    "plugin_timeline: withheld delivery {} of '{}' to {:?} '{}': {stale}",
-                    self.delivery_id,
-                    self.event,
-                    self.subscriber_type,
-                    self.subscriber_id
-                );
+            Err(refusal) => {
+                log::info!("plugin_timeline: withheld delivery: {refusal}");
                 false
             }
         }
@@ -324,26 +328,25 @@ impl EventDelivery {
 
     pub(crate) fn lifecycle_emission(&self, record: PluginEventRecord) -> LifecycleEmission {
         LifecycleEmission {
-            record,
+            result: Ok(record),
             target: self.target(),
             permit: self.permit.clone(),
         }
     }
 }
 
-/// A lifecycle record staged from the snapshot or paired with a drained
-/// delivery. The same permit stays with it until the socket handoff.
+/// A lifecycle result selected from retained state or a drained delivery.
+/// Even a failed lookup holds the authority required to emit its result.
 pub(crate) struct LifecycleEmission {
-    pub(crate) record: PluginEventRecord,
+    pub(crate) result: Result<PluginEventRecord, String>,
     target: String,
     permit: DeliveryPermit,
 }
 
 impl LifecycleEmission {
-    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::PermitError> {
+    pub(crate) fn recheck(&self) -> Result<(), crate::broker::permit::DeliveryRefused> {
         self.permit
-            .commit(&self.target, &self.record.event)
-            .map(drop)
+            .check_emission(&self.target, crate::host::pane_lifecycle::STREAM)
     }
 }
 
@@ -834,6 +837,25 @@ impl PluginTimeline {
         if sub.plugin_id != PUBLISHER || !sub.event_names.iter().any(|name| name == STREAM) {
             return Err("not a pane lifecycle subscription".into());
         }
+        let result = match self.select_lifecycle(sub, pane_id, predicate) {
+            Ok(Some(record)) => Ok(record),
+            Err(message) => Err(message),
+            Ok(None) => return Ok(None),
+        };
+        Ok(Some(LifecycleEmission {
+            result,
+            target: sub.delivery_target(),
+            permit: sub.permit.clone(),
+        }))
+    }
+
+    fn select_lifecycle(
+        &self,
+        sub: &SubscriptionRecord,
+        pane_id: u64,
+        predicate: Option<&str>,
+    ) -> Result<Option<PluginEventRecord>, String> {
+        use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
         let records = || {
             self.events.iter().rev().filter(|event| {
                 event.plugin_id == PUBLISHER && event.event == STREAM && event.pane_id == pane_id
@@ -892,18 +914,10 @@ impl PluginTimeline {
         }
         Ok(record
             .filter(|event| {
-                sub.matches(PUBLISHER, event)
+                sub.selects(PUBLISHER, event)
                     && predicate.is_some_and(|predicate| lifecycle_matches(event, predicate))
             })
-            .map(|record| LifecycleEmission {
-                record: record.clone(),
-                target: crate::broker::permit::DeliverEvents::target(
-                    sub.subscriber_type,
-                    &sub.subscriber_id,
-                    PUBLISHER,
-                ),
-                permit: sub.permit.clone(),
-            }))
+            .cloned())
     }
 
     // ── Subscriptions ───────────────────────────────────────────────────────

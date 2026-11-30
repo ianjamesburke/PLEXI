@@ -135,7 +135,7 @@ fn event_line(event: &PluginEventRecord, subscription: &str) -> Value {
 fn send_emission(
     socket: &mut impl Write,
     value: Value,
-    recheck: impl FnOnce() -> Result<(), crate::broker::permit::PermitError>,
+    recheck: impl FnOnce() -> Result<(), crate::broker::permit::DeliveryRefused>,
 ) -> bool {
     let line = format!("{value}\n");
     if let Err(stale) = recheck() {
@@ -153,6 +153,18 @@ fn send_emission(
         return false;
     }
     true
+}
+
+fn send_lifecycle(
+    socket: &mut impl Write,
+    emission: LifecycleEmission,
+    subscription: &str,
+) -> bool {
+    let line = match &emission.result {
+        Ok(record) => event_line(record, subscription),
+        Err(message) => json!({"type":"error", "message":message}),
+    };
+    send_emission(socket, line, || emission.recheck())
 }
 
 fn send_event_batch(
@@ -177,13 +189,10 @@ fn send_event_batch(
 
 fn wait_match<T>(
     records: impl IntoIterator<Item = T>,
-    snapshot: Result<Option<T>, String>,
+    snapshot: Option<T>,
     predicate: impl Fn(&T) -> bool,
-) -> Result<Option<T>, String> {
-    match records.into_iter().find(predicate) {
-        Some(event) => Ok(Some(event)),
-        None => snapshot,
-    }
+) -> Option<T> {
+    records.into_iter().find(predicate).or(snapshot)
 }
 
 pub(super) fn handle_events_subscribe(
@@ -376,10 +385,18 @@ pub(super) fn handle_events_subscribe(
             None => Ok(None),
         }
     };
-    let mut snapshot = snapshot;
-    if !matches!(consumer, Consumer::Wait { .. }) {
-        if let Err(message) = &snapshot {
+    #[cfg(test)]
+    tests::snapshot_selected(false);
+    let mut snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(message) => {
             error(&mut socket, message);
+            return;
+        }
+    };
+    if !matches!(consumer, Consumer::Wait { .. }) {
+        if let Some(emission) = snapshot.take() {
+            send_lifecycle(&mut socket, emission, &subscription_id);
             return;
         }
     }
@@ -416,29 +433,19 @@ pub(super) fn handle_events_subscribe(
         if let Consumer::Wait { predicate, .. } = &consumer {
             // Queue first: a transient match after registration is still a match,
             // even if the state changed again before we acquired the snapshot.
-            match wait_match(
-                records,
-                std::mem::replace(&mut snapshot, Ok(None)),
-                |event: &LifecycleEmission| lifecycle_matches(&event.record, predicate),
-            ) {
-                Ok(Some(event)) => {
-                    if send_emission(
-                        &mut socket,
-                        event_line(&event.record, &subscription_id),
-                        || event.recheck(),
-                    ) {
-                        log::info!(
-                            "pane_wait: matched {predicate} event={}",
-                            event.record.event_id
-                        );
-                    }
-                    return;
+            let matched = wait_match(records, snapshot.take(), |event: &LifecycleEmission| {
+                event
+                    .result
+                    .as_ref()
+                    .is_ok_and(|record| lifecycle_matches(record, predicate))
+            });
+            if let Some(emission) = matched {
+                let event_id = emission.result.as_ref().ok().map(|record| record.event_id);
+                let sent = send_lifecycle(&mut socket, emission, &subscription_id);
+                if let Some(event_id) = event_id.filter(|_| sent) {
+                    log::info!("pane_wait: matched {predicate} event={event_id}");
                 }
-                Err(message) => {
-                    error(&mut socket, message);
-                    return;
-                }
-                Ok(None) => {}
+                return;
             }
             if consumer.expired() {
                 send(&mut socket, json!({"type":"timeout"}));
@@ -447,11 +454,7 @@ pub(super) fn handle_events_subscribe(
             }
         } else if lifecycle {
             for record in records {
-                if !send_emission(
-                    &mut socket,
-                    event_line(&record.record, &subscription_id),
-                    || record.recheck(),
-                ) {
+                if !send_lifecycle(&mut socket, record, &subscription_id) {
                     return;
                 }
             }
@@ -478,11 +481,20 @@ pub(super) fn handle_events_subscribe(
                 Consumer::Wait { predicate, .. } => Some(predicate.as_str()),
                 _ => None,
             };
-            if let Err(message) = pending.lifecycle_snapshot(&subscription_id, pane, predicate) {
-                drop(pending);
-                log::info!("pane_wait: pane={pane} refused: {message}");
-                error(&mut socket, message);
-                return;
+            match pending.lifecycle_snapshot(&subscription_id, pane, predicate) {
+                Ok(Some(emission)) => {
+                    drop(pending);
+                    #[cfg(test)]
+                    tests::snapshot_selected(true);
+                    send_lifecycle(&mut socket, emission, &subscription_id);
+                    return;
+                }
+                Err(message) => {
+                    drop(pending);
+                    error(&mut socket, message);
+                    return;
+                }
+                Ok(None) => {}
             }
         }
         let ready = pending.event_ready();
@@ -503,6 +515,310 @@ pub(super) fn handle_events_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type SnapshotObserver = Box<dyn FnMut(bool)>;
+
+    thread_local! {
+        static SNAPSHOT_OBSERVER: std::cell::RefCell<Option<SnapshotObserver>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn snapshot_selected(before_sleep: bool) {
+        SNAPSHOT_OBSERVER.with(|observer| {
+            if let Some(observer) = &mut *observer.borrow_mut() {
+                observer(before_sleep);
+            }
+        });
+    }
+
+    fn grant_delivery(
+        monitor: &Arc<crate::broker::gate::PermissionMonitor>,
+        actor: &crate::broker::principal::Principal,
+        subscriber: &str,
+        publisher: &str,
+        streams: &[&str],
+    ) -> plugin_timeline::DeliveryPermit {
+        use crate::broker::permit::{mint_unbound, Coverage, DeliverEvents};
+        use crate::broker::{
+            ActorScope, ExactBinding, GrantDuration, GrantRecord, GrantSource, PermissionRequest,
+        };
+        let workspace = std::path::Path::new("/workspace/delivery-proof");
+        let questions = streams
+            .iter()
+            .map(|stream| {
+                let target = format!("{publisher}::{stream}");
+                let mut grant = GrantRecord::event_stream_allow(
+                    actor,
+                    ActorScope::User,
+                    &target,
+                    workspace,
+                    GrantDuration::Always,
+                    GrantSource::User,
+                    None,
+                );
+                grant.grant_id = target.clone();
+                monitor.store().record(grant);
+                PermissionRequest::exact(&ExactBinding::event_stream(
+                    actor,
+                    ActorScope::User,
+                    &target,
+                    workspace,
+                    None,
+                ))
+            })
+            .collect();
+        let approved = monitor.admit_questions(questions, None).unwrap();
+        let coverage = streams
+            .iter()
+            .zip(approved)
+            .map(|(stream, (approved, _))| (stream.to_string(), approved))
+            .collect();
+        mint_unbound(
+            "test",
+            DeliverEvents::target(actor.actor_type(), subscriber, publisher),
+            Coverage::new(Arc::clone(monitor), coverage),
+        )
+    }
+
+    #[test]
+    fn dispatch_permit_stream_refusals_match_across_members_and_transports() {
+        struct RevokeAfterFirstFrame {
+            bytes: Vec<u8>,
+            monitor: Arc<crate::broker::gate::PermissionMonitor>,
+        }
+        impl Write for RevokeAfterFirstFrame {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                for stream in ["member-alpha", "member-beta"] {
+                    self.monitor
+                        .revoke_grant_id(&format!("all-stream-proof::{stream}"))
+                        .unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let mut refusals = Vec::new();
+        let capture = crate::testing::test_log::capture();
+        for member in ["member-alpha", "member-beta"] {
+            use crate::broker::principal::Principal;
+            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            let actor = Principal::agent("agent:all-stream-proof").unwrap();
+            let permit = grant_delivery(
+                &monitor,
+                &actor,
+                actor.actor_id(),
+                "all-stream-proof",
+                &["primer", "member-alpha", "member-beta"],
+            );
+            let delivery = |event: &str| plugin_timeline::EventDelivery {
+                delivery_id: 1,
+                subscription_id: "all-stream-proof".into(),
+                subscriber_type: ActorType::Agent,
+                subscriber_id: actor.actor_id().to_string(),
+                trigger_mode: TriggerMode::Conversation,
+                plugin_id: "all-stream-proof".into(),
+                event: event.into(),
+                event_id: 1,
+                resource_id: "resource".into(),
+                actor: plexi_protocol::PluginEventActor::System,
+                actor_id: "system".into(),
+                caused_by: None,
+                summary: Some("protected".into()),
+                payload: None,
+                state_ref: None,
+                created_at: "test".into(),
+                permit: permit.clone(),
+            };
+            let mut writer = RevokeAfterFirstFrame {
+                bytes: Vec::new(),
+                monitor,
+            };
+            assert!(!send_event_batch(
+                &mut writer,
+                vec![delivery("primer"), delivery(member)]
+            ));
+            let output = String::from_utf8(writer.bytes).unwrap();
+            let frames: Vec<Value> = output
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(frames.len(), 2, "{output}");
+            assert_eq!(frames[0]["event"], "primer");
+            assert_eq!(frames[1]["type"], "error");
+            let mcp = super::super::host_mcp::stage_event_for_test(delivery(member));
+            assert_eq!(mcp["result"]["isError"], true);
+            assert_eq!(frames[1]["message"], mcp["result"]["content"][0]["text"]);
+            assert!(!delivery(member).ready_to_emit());
+            refusals.push(frames[1]["message"].clone());
+        }
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(capture
+            .lines()
+            .iter()
+            .filter(|line| line.contains("withheld"))
+            .all(|line| !line.contains("member-")));
+    }
+
+    #[test]
+    fn dispatch_permit_lifecycle_location_and_exit_failures_require_delivery_authority() {
+        use crate::broker::caller::{PaneCaller, PeerWitness, SocketCaller};
+        use crate::broker::pane_authority::{Ceiling, LivePaneAuthority, PaneAuthority};
+        use crate::host::pane_lifecycle::{ExitStatus, PaneLifecycleEvent};
+        use std::io::BufRead as _;
+        let mut withheld = Vec::new();
+        for (i, (kind, revoke)) in [
+            ("exited", true),
+            ("missing", true),
+            ("foreign", true),
+            ("moved", true),
+            ("exited", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let caller_id = 901_740 + i as u64;
+            let pane = caller_id + 100;
+            let context = caller_id;
+            let authority = LivePaneAuthority::admitted(PaneAuthority::for_test(
+                caller_id,
+                Ceiling::Baseline,
+                context,
+                "/workspace/lifecycle-delivery".into(),
+            ));
+            authority.mark_live();
+            let caller = PaneCaller {
+                terminal_pane: caller_id,
+                visible_pane: caller_id,
+                context_id: context,
+                window_id: 1,
+                peer: PeerWitness::capture(std::process::id()),
+                authority,
+                scope_revision: 0,
+            };
+            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            let principal = caller.principal();
+            let wake = Arc::new(crate::app::ui_mailbox::EguiWake::new(
+                egui::Context::default(),
+            ));
+            let (subscribe, subscribe_rx) =
+                UiMailbox::<HostSubscribeRequest>::channel(wake.clone(), "event_subscribe");
+            let (host, _host_rx) =
+                UiMailbox::<crate::app::socket_caller::PaneIpcMessage>::channel(wake, "pane_ipc");
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let timeout = crate::testing::load_aware_timeout(Duration::from_secs(3));
+            client.set_read_timeout(Some(timeout)).unwrap();
+            let mut replies = BufReader::new(client).lines();
+            let lines = BufReader::new(server.try_clone().unwrap()).lines();
+            let frame = if kind == "moved" {
+                json!({"type": "pane_lifecycle_follow", "pane_id": pane})
+            } else {
+                json!({"type": "pane_lifecycle_wait", "pane_id": pane, "until": "idle", "timeout": timeout.as_secs_f64()})
+            };
+            let hook_monitor = Arc::clone(&monitor);
+            let worker = std::thread::spawn(move || {
+                let logs = crate::testing::test_log::capture();
+                SNAPSHOT_OBSERVER.with(|observer| {
+                    *observer.borrow_mut() = Some(Box::new(move |before_sleep| {
+                        if revoke && (kind == "moved") == before_sleep {
+                            assert!(hook_monitor
+                                .revoke_grant_id(&format!("{PUBLISHER}::{STREAM}"))
+                                .unwrap());
+                        }
+                    }));
+                });
+                handle_events_subscribe(
+                    server,
+                    lines,
+                    frame,
+                    &subscribe,
+                    &host,
+                    SocketCaller::Pane(caller),
+                );
+                logs.lines()
+            });
+            let request = subscribe_rx.recv().unwrap();
+            let subscriber = request.subscriber_override.unwrap();
+            let timeline = plugin_timeline::global();
+            let mut registered = timeline.lock().unwrap();
+            match kind {
+                "exited" => {
+                    registered
+                        .record_pane_lifecycle(
+                            context,
+                            pane,
+                            &PaneLifecycleEvent::Exited {
+                                status: ExitStatus::Code(2),
+                            },
+                        )
+                        .unwrap();
+                }
+                "foreign" => registered.locate_lifecycle_pane(pane, context + 1),
+                "moved" => registered.locate_lifecycle_pane(pane, context),
+                _ => {}
+            }
+            let permit = grant_delivery(&monitor, &principal, &subscriber, PUBLISHER, &[STREAM]);
+            registered.add_subscription(plugin_timeline::SubscriptionRecord {
+                subscription_id: subscriber.clone(),
+                subscriber_type: ActorType::Pane,
+                subscriber_id: subscriber.clone(),
+                plugin_id: PUBLISHER.into(),
+                event_names: vec![STREAM.into()],
+                payload_mode: PayloadMode::Full,
+                trigger_mode: TriggerMode::Conversation,
+                resource_id: Some(pane.to_string()),
+                duration: crate::broker::GrantDuration::Always,
+                subscriber_context_id: context,
+                created_at: "test".into(),
+                permit,
+            });
+            drop(registered);
+            request
+                .reply
+                .send(HostSubscribeReply::Ok {
+                    subscription_id: subscriber.clone(),
+                    subscriber_type: ActorType::Pane,
+                    subscriber_id: subscriber,
+                })
+                .unwrap();
+            let mut next_frame =
+                || serde_json::from_str::<Value>(&replies.next().unwrap().unwrap()).unwrap();
+            if kind == "moved" {
+                assert_eq!(next_frame()["type"], "subscribed");
+                let mut timeline = timeline.lock().unwrap();
+                timeline.locate_lifecycle_pane(pane, context + 1);
+            }
+            let reply = next_frame();
+            assert_eq!(reply["type"], "error", "{kind}: {reply}");
+            let logs = worker.join().unwrap();
+            plugin_timeline::global()
+                .lock()
+                .unwrap()
+                .close_lifecycle_pane(pane);
+            if revoke {
+                withheld.push((reply["message"].clone(), logs));
+            } else {
+                assert!(reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("exited before it was idle"));
+            }
+        }
+        for (message, logs) in &withheld {
+            assert_eq!(*message, withheld[0].0, "{withheld:?}");
+            assert!(
+                !logs
+                    .iter()
+                    .any(|line| line.contains("outside the subscriber's context")
+                        || line.contains("exited before it was idle")
+                        || line.contains("no retained exit")),
+                "{logs:?}"
+            );
+        }
+    }
 
     /// Codex 3290 r2/r3: an outside process's subscription is registered
     /// under the key its connection bound before the request was enqueued.
@@ -767,13 +1083,17 @@ mod tests {
             )
             .unwrap();
         let event = timeline.lifecycle_record(outcome.event_id).unwrap().clone();
-        let snapshot_error = || Err("pane is closed".into());
-        let is_idle = |event: &PluginEventRecord| lifecycle_matches(event, "idle");
-        let matched = wait_match([event], snapshot_error(), is_idle)
+        let snapshot_error = || Some(Err("pane is closed"));
+        let is_idle = |event: &Result<PluginEventRecord, &str>| {
+            event
+                .as_ref()
+                .is_ok_and(|event| lifecycle_matches(event, "idle"))
+        };
+        let matched = wait_match([Ok(event)], snapshot_error(), is_idle)
             .unwrap()
             .unwrap();
         assert_eq!(matched.event_id, outcome.event_id);
-        assert!(wait_match([], snapshot_error(), is_idle).is_err());
+        assert!(wait_match([], snapshot_error(), is_idle).unwrap().is_err());
     }
 
     /// Stint 1840: a caller outside every pane is refused before any

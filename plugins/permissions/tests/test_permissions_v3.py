@@ -17,6 +17,17 @@ def _rendered_action(label: str) -> str:
                 if node["data"].get("label") == label)
 
 
+def test_in_use_once_renders_revoke_for_original_grant() -> None:
+    state = {**permissions.DEFAULT_STATE, "mode": "detail", "entries": [
+        {"id": "original-once", "kind": "in use", "duration": "once", "tool": "probe.run"},
+    ]}
+    _set_state(state)
+    assert any("in use" in line for line in _texts(permissions.view()))
+    effects = permissions.update(UiAction(_rendered_action("Revoke")))
+    decision = next(effect for effect in effects if isinstance(effect, PermissionDecision))
+    assert (decision.id, decision.action) == ("original-once", "revoke")
+
+
 @pytest.mark.parametrize("label,action,kind", [
     ("Allow", "allow", "deny"),
     ("Revoke", "revoke", "allow"),

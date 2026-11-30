@@ -428,7 +428,7 @@ pub struct PermissionEntry {
     #[serde(skip)]
     owner: RecordOwner,
     pub id: String,
-    /// `allow`, `deny`, `pending`, or inactive `history`.
+    /// `allow`, `in use`, `deny`, `pending`, or inactive `history`.
     pub kind: String,
     /// `once`, `pane`, `session`, `until`, `always`, or `ask`.
     pub duration: String,
@@ -535,6 +535,9 @@ struct Pending {
     created_at: i64,
 }
 
+/// A tool was handed off and its returned outcome was withheld.
+pub(crate) const RESULT_WITHHELD: &str = "result_withheld";
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct AuditFact {
     pub kind: String,
@@ -545,7 +548,9 @@ pub struct AuditFact {
     pub args_fingerprint: String,
     pub operation_id: String,
     pub decision: String,
+    #[serde(default)]
     pub revision_before: String,
+    #[serde(default)]
     pub revision_after: String,
 }
 
@@ -740,6 +745,7 @@ pub struct PermissionMonitor {
     session_id: String,
     credentials: Mutex<std::collections::HashMap<String, SessionCredential>>,
     admission: Mutex<()>,
+    outstanding_tool_uses: OutstandingToolUses,
     epoch: AtomicU64,
     audit_path: Option<PathBuf>,
     /// Profile whose `<profile>/host` queue this monitor persists. `None` for
@@ -873,6 +879,26 @@ pub struct AdmitRequest<'a> {
     pub target_type: TargetType,
 }
 
+type OutstandingToolUses = Arc<Mutex<BTreeMap<String, String>>>;
+
+/// The dispatch and reply permits own this lease through their approval.
+/// The grant store continues to enforce the original, spent Once claim.
+#[derive(Debug)]
+struct OutstandingToolUse {
+    uses: OutstandingToolUses,
+    grant_id: String,
+    use_id: String,
+}
+
+impl Drop for OutstandingToolUse {
+    fn drop(&mut self) {
+        let mut uses = self.uses.lock().unwrap_or_else(|e| e.into_inner());
+        if uses.get(&self.grant_id) == Some(&self.use_id) {
+            uses.remove(&self.grant_id);
+        }
+    }
+}
+
 /// The exact question the broker allowed, under the posture it was decided
 /// with. A permit carries it to its effect, where [`PermissionMonitor::commit`]
 /// asks it again (stint 1716, `.stint/runs/codex-3306/design.md`).
@@ -881,6 +907,7 @@ pub(crate) struct Approved {
     request: PermissionRequest,
     posture: Option<crate::broker::PermissionPosture>,
     required_grant: Option<String>,
+    _outstanding_tool_use: Option<Arc<OutstandingToolUse>>,
 }
 
 impl Approved {
@@ -1349,6 +1376,7 @@ impl PermissionMonitor {
             session_id,
             credentials: Mutex::new(std::collections::HashMap::new()),
             admission: Mutex::new(()),
+            outstanding_tool_uses: Default::default(),
             epoch: AtomicU64::new(1),
             audit_path,
             profile_dir,
@@ -1507,7 +1535,7 @@ impl PermissionMonitor {
             // A deny or an ask goes through the ordinary admission below,
             // which records the denial or files the ask.
             if let Ok(mut claimed) =
-                self.admit_locked(vec![request.clone()], posture, None, before_claim)
+                self.admit_locked(vec![request.clone()], posture, None, before_claim, false)
             {
                 let (approved, grant_id) = claimed.remove(0);
                 return UseDecision::Allowed {
@@ -1553,7 +1581,7 @@ impl PermissionMonitor {
         let current = || subject.posture(req).is_ok();
         self.expire_soft_grants();
         for _ in 0..2 {
-            match self.admit_locked(vec![question.clone()], posture, None, Some(&current)) {
+            match self.admit_locked(vec![question.clone()], posture, None, Some(&current), true) {
                 Ok(mut claimed) => {
                     let (mut approved, grant_id) = claimed.remove(0);
                     approved.required_grant = Some(grant_id.clone());
@@ -1594,7 +1622,7 @@ impl PermissionMonitor {
         requests: Vec<PermissionRequest>,
         posture: Option<&crate::broker::PermissionPosture>,
     ) -> Result<Vec<(Approved, String)>, Decision> {
-        self.admit_locked(requests, posture, None, None)
+        self.admit_locked(requests, posture, None, None, false)
     }
 
     /// [`Self::admit_questions`] after a person allowed this one use: under
@@ -1607,7 +1635,7 @@ impl PermissionMonitor {
         posture: Option<&crate::broker::PermissionPosture>,
         once_row: &dyn Fn(&PermissionRequest) -> GrantRecord,
     ) -> Result<Vec<(Approved, String)>, Decision> {
-        self.admit_locked(requests, posture, Some(once_row), None)
+        self.admit_locked(requests, posture, Some(once_row), None, false)
     }
 
     fn admit_locked(
@@ -1616,6 +1644,7 @@ impl PermissionMonitor {
         posture: Option<&crate::broker::PermissionPosture>,
         once_row: Option<&dyn Fn(&PermissionRequest) -> GrantRecord>,
         before_claim: Option<&dyn Fn() -> bool>,
+        track_tool_use: bool,
     ) -> Result<Vec<(Approved, String)>, Decision> {
         let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.now_secs();
@@ -1665,6 +1694,17 @@ impl PermissionMonitor {
                 let claim = claim_once
                     .then(|| store.claim_once(&request, now, &use_id))
                     .flatten();
+                let outstanding_tool_use = claim.as_ref().filter(|_| track_tool_use).map(|id| {
+                    let uses = &self.outstanding_tool_uses;
+                    uses.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.clone(), use_id.clone());
+                    Arc::new(OutstandingToolUse {
+                        uses: Arc::clone(uses),
+                        grant_id: id.clone(),
+                        use_id: use_id.clone(),
+                    })
+                });
                 let grant_id = if let Some(id) = claim {
                     request.operation_id = use_id.clone();
                     id
@@ -1685,6 +1725,7 @@ impl PermissionMonitor {
                     request,
                     posture: posture.cloned(),
                     required_grant: None,
+                    _outstanding_tool_use: outstanding_tool_use,
                 };
                 (approved, grant_id)
             })
@@ -4013,7 +4054,10 @@ impl PermissionMonitor {
             let previous = map.get(&key).expect("checked key").clone();
             let entry = map.get_mut(&key).expect("checked key");
             entry.state = state;
-            if entry.request_fingerprint.is_some() || effective_answer.is_some() {
+            if state == ContinuationState::OutcomeUnknown
+                || entry.request_fingerprint.is_some()
+                || effective_answer.is_some()
+            {
                 entry.run_outcome = Some(state.as_str().to_string());
             }
             if let Some(answer) = effective_answer {
@@ -4859,14 +4903,17 @@ impl PermissionMonitor {
         });
         if let Some(handle) = run {
             audited?;
-            let state = if decision == "ok" {
-                ContinuationState::Completed
-            } else {
-                ContinuationState::Failed
+            let state = match decision {
+                "ok" => ContinuationState::Completed,
+                RESULT_WITHHELD | "outcome_unknown" => ContinuationState::OutcomeUnknown,
+                _ => ContinuationState::Failed,
             };
-            let receipt = Some(format!(
-                "call_id={call_id};grant_id={grant_id};decision={decision};rev_before={revision_before};rev_after={revision_after}"
-            ));
+            let receipt = format!("call_id={call_id};grant_id={grant_id};decision={decision}");
+            let receipt = Some(if decision == RESULT_WITHHELD {
+                receipt
+            } else {
+                format!("{receipt};rev_before={revision_before};rev_after={revision_after}")
+            });
             self.complete_continuation(handle, state, receipt)?;
             return Ok(());
         }
@@ -4957,34 +5004,49 @@ impl PermissionMonitor {
         self.expire_soft_grants();
         let now = self.now_secs();
         let mut entries = Vec::new();
-        for (index, record) in self.store().records().iter().enumerate() {
-            if record.is_legacy_pane_history() {
-                let mut entry = entry_from_record(record);
-                entry.kind = "history".into();
-                entry.summary = format!("Legacy grant (inactive): {}", entry.summary);
-                if entry.id.is_empty() {
-                    entry.id = format!("legacy-history-{index}");
-                }
-                entries.push(entry);
-                continue;
-            }
-            if let Some(expires) = record.expires_at {
-                if now >= expires {
+        {
+            let store = self.store();
+            let uses = self
+                .outstanding_tool_uses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (index, record) in store.records().iter().enumerate() {
+                if record.is_legacy_pane_history() {
+                    let mut entry = entry_from_record(record);
+                    entry.kind = "history".into();
+                    entry.summary = format!("Legacy grant (inactive): {}", entry.summary);
+                    if entry.id.is_empty() {
+                        entry.id = format!("legacy-history-{index}");
+                    }
+                    entries.push(entry);
                     continue;
                 }
+                let spent = record.duration == GrantDuration::Once && record.consumed;
+                let in_use = spent
+                    && uses
+                        .get(&record.grant_id)
+                        .is_some_and(|use_id| record.bound_operation_id.as_ref() == Some(use_id));
+                if spent && !in_use {
+                    continue;
+                }
+                if !in_use && record.expires_at.is_some_and(|expires| now >= expires) {
+                    continue;
+                }
+                if record.duration == GrantDuration::Session
+                    && record.session_id.as_deref() != Some(self.session_id.as_str())
+                {
+                    continue;
+                }
+                if record.grant_id.is_empty() {
+                    continue;
+                }
+                let mut entry = entry_from_record(record);
+                if in_use {
+                    entry.kind = "in use".into();
+                    entry.summary.push_str(" (in use)");
+                }
+                entries.push(entry);
             }
-            if record.duration == GrantDuration::Once && record.consumed {
-                continue;
-            }
-            if record.duration == GrantDuration::Session
-                && record.session_id.as_deref() != Some(self.session_id.as_str())
-            {
-                continue;
-            }
-            if record.grant_id.is_empty() {
-                continue;
-            }
-            entries.push(entry_from_record(record));
         }
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for row in pending.iter() {
@@ -5391,6 +5453,12 @@ impl PermissionMonitor {
         if action == "allow" && entry.kind == "allow" {
             return PermissionMutation::Applied {
                 entry_id: id.to_string(),
+            };
+        }
+        if action == "allow" && entry.kind == "in use" {
+            return PermissionMutation::Rejected {
+                entry_id: id.to_string(),
+                error: "allow replaces a denial or approves a pending ask".to_string(),
             };
         }
         use super::principal::GrantLifetime;
@@ -6483,7 +6551,8 @@ pub fn gate_log_contains(fragment: &str) -> bool {
 impl serde::Serialize for AuditFact {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut row = serializer.serialize_struct("AuditFact", 10)?;
+        let withheld = self.kind == "outcome" && self.decision == RESULT_WITHHELD;
+        let mut row = serializer.serialize_struct("AuditFact", if withheld { 8 } else { 10 })?;
         row.serialize_field("kind", &self.kind)?;
         row.serialize_field("actor", self.actor.label())?;
         row.serialize_field("call_id", &self.call_id)?;
@@ -6492,8 +6561,10 @@ impl serde::Serialize for AuditFact {
         row.serialize_field("args_fingerprint", &self.args_fingerprint)?;
         row.serialize_field("operation_id", &self.operation_id)?;
         row.serialize_field("decision", &self.decision)?;
-        row.serialize_field("revision_before", &self.revision_before)?;
-        row.serialize_field("revision_after", &self.revision_after)?;
+        if !withheld {
+            row.serialize_field("revision_before", &self.revision_before)?;
+            row.serialize_field("revision_after", &self.revision_after)?;
+        }
         row.end()
     }
 }

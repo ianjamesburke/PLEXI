@@ -961,6 +961,179 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
 }
 
 #[test]
+fn dispatch_permit_socket_audit_and_needs_you_use_the_withheld_projection() {
+    use super::socket_policy_tests::{read_client, send};
+    use crate::broker::caller::PeerWitness;
+    use serde_json::json;
+
+    let mut h = HostHarness::new();
+    let (caller, credential, pid) = terminal_caller(&mut h);
+    let peer = PeerWitness::for_live_pids(&[pid]);
+    let target = h.add_test_pane();
+    let context_id = h.app.windows[h.app.active_window].context_id;
+    let workspace = h.workspace_root();
+    let timeout = super::load_aware_timeout(Duration::from_secs(4));
+    let (sender, provider) = std::sync::mpsc::channel();
+    tool_dispatch::register(
+        target,
+        tool_dispatch::ViewInstanceKey::detached(),
+        "reply-audit-probe".into(),
+        vec![AiTool {
+            name: "probe.run".into(),
+            description: "test provider reply".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            timeout_ms: Some(timeout.as_millis() as u64),
+            read_only: false,
+        }],
+        PluginEventSender::Channel(sender),
+        crate::host::scope::ScopeOrigin {
+            context_id,
+            context_root: workspace.clone(),
+            window_id: 1,
+            pane_id: target,
+            plugin_id: Some("reply-audit-probe".into()),
+        },
+    );
+    let monitor = monitor();
+    for disconnect in [false, true] {
+        let operation = if disconnect {
+            "transport-gone"
+        } else {
+            "socket-audit-withheld"
+        };
+        let mut request = json!({
+            "type":"call_plugin_tool", "plugin_id":"reply-audit-probe", "tool":"probe.run",
+            "input_json":json!({"operation_id":operation}).to_string(),
+            "call_credential":credential, "target_pane_id":target,
+        });
+        let ask = send(&mut h, request.clone(), Some(peer.clone()));
+        let pending = ask["pending_request_id"]
+            .as_str()
+            .expect("approval request");
+        monitor
+            .approve_pending(pending, ApprovalChoice::Once)
+            .unwrap();
+        let grant = monitor
+            .host_records()
+            .entries()
+            .into_iter()
+            .find(|row| row.tool == "reply-audit-probe__probe.run" && row.kind == "allow")
+            .expect("approved grant")
+            .id;
+
+        let reply_file = crate::rpc::response_file("dispatch-permit-proof", "json");
+        request["response_file"] = json!(reply_file);
+        let line = request.to_string();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        crate::app::handle_socket_line_in(
+            h.profile_dir(),
+            &line,
+            &h.ipc_tx,
+            Some(&peer),
+            &mut server,
+        );
+        drop(server);
+        let mut event = None;
+        pump_until(&mut h, |_| {
+            event = provider.try_recv().ok();
+            event.is_some()
+        });
+        let plexi_protocol::PlexiEvent::ToolCall { call_id, .. } =
+            serde_json::from_str(&event.unwrap()).unwrap()
+        else {
+            panic!("expected a tool call");
+        };
+        let in_use = || {
+            crate::host::wasm_python::bundled_permission_bridge_for_test(
+                &monitor,
+                &json!({"type":"read_permission_decisions"}),
+            )["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == grant)
+                .map(|entry| entry["kind"].clone())
+        };
+        let held = in_use();
+        let client = if disconnect {
+            drop(client);
+            None
+        } else {
+            // Republishing even the same root invalidates the admitted scope.
+            h.app
+                .pane_authority(caller)
+                .unwrap()
+                .publish_scope(workspace.clone());
+            Some(client)
+        };
+        tool_dispatch::resolve_pending(
+            &call_id,
+            ToolCallResult::ok(
+                r#"{"revision_before":{"PRIVATE_SOCKET_REV":[]}, "revision_after":["PRIVATE_SOCKET_REV"]}"#,
+            ),
+        );
+        let reply = client.map(|client| read_client(client, &line));
+        pump_until(&mut h, |_| {
+            monitor
+                .host_records()
+                .run(pending)
+                .is_some_and(|row| row.receipt.is_some())
+                && in_use().is_none()
+        });
+        if let Some(reply) = reply {
+            let audit = send(
+                &mut h,
+                json!({"type":"list_permission_requests"}),
+                Some(peer.clone()),
+            );
+            let show = send(
+                &mut h,
+                json!({"type":"needs_you_api", "op":"show", "payload":{"id":pending}}),
+                Some(peer.clone()),
+            );
+            let reconcile = send(
+                &mut h,
+                json!({"type":"needs_you_api", "op":"reconcile", "payload":{"id":operation}}),
+                Some(peer.clone()),
+            );
+            assert_eq!(reply["error_code"], "result_withheld", "{reply}");
+            assert!(reply.get("output").is_none());
+            let fact = audit["audit"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == "outcome" && row["operation_id"] == operation)
+                .unwrap();
+            assert_eq!(fact["decision"], "result_withheld", "{fact}");
+            assert!(fact.get("revision_before").is_none() && fact.get("revision_after").is_none());
+            assert_eq!(show["continuation"]["state"], "outcome_unknown", "{show}");
+            assert_eq!(
+                show["continuation"], reconcile["continuations"][0],
+                "{reconcile}"
+            );
+            for seen in [audit, show, reconcile] {
+                assert!(!seen.to_string().contains("PRIVATE_SOCKET_REV"), "{seen}");
+            }
+        }
+        if disconnect {
+            assert_eq!(
+                held.as_ref().and_then(serde_json::Value::as_str),
+                Some("in use")
+            );
+            assert!(in_use().is_none());
+        }
+        assert!(!Path::new(&reply_file).exists());
+        if !disconnect {
+            // The continuation was read by the exact same pane incarnation at
+            // its new revision. The second call starts from that revision.
+            assert!(h.app.pane_authority(caller).is_some());
+        }
+    }
+    tool_dispatch::unregister(target);
+}
+
+#[test]
 fn all_dispatchers_require_monitor() {
     let mut h = HostHarness::new();
     let workspace = h.workspace_root();

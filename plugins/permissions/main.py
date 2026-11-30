@@ -272,7 +272,7 @@ def _detail_view(data: dict):
     kind = entry["kind"]
     resource = entry["resource_id"] or "any"
     buttons = []
-    if kind in {"allow", "pending"}:
+    if kind in {"allow", "in use", "pending"}:
         buttons.append(Button("Revoke", f"permissions:revoke:{entry['id']}", style="danger"))
     if kind == "deny":
         buttons.append(Button("Ask again", f"permissions:reset:{entry['id']}"))

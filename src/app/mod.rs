@@ -2907,15 +2907,15 @@ impl PlexiApp {
                 &crate::host::event_subscriptions::plugin_subscriber_id(pane_id),
             );
             for delivery in deliveries {
+                if !delivery.ready_to_emit() {
+                    continue;
+                }
                 log::info!(
                     "plugin events: deliver subscription={} publisher={} stream={} to pane={pane_id}",
                     delivery.subscription_id,
                     delivery.plugin_id,
                     delivery.event
                 );
-                if !delivery.ready_to_emit() {
-                    continue;
-                }
                 self.queue_event_to_view_pane_anywhere(
                     pane_id,
                     plexi_protocol::PlexiEvent::PluginEvent {

@@ -120,6 +120,19 @@ impl DeliverEvents {
     }
 }
 
+/// A stale subscriber may learn only that delivery is no longer authorized.
+#[derive(Debug, thiserror::Error)]
+#[error("Event delivery is no longer allowed.")]
+pub(crate) struct DeliveryRefused;
+
+impl Permit<DeliverEvents> {
+    pub(crate) fn check_emission(&self, target: &str, member: &str) -> Result<(), DeliveryRefused> {
+        self.commit(target, member)
+            .map(drop)
+            .map_err(|_| DeliveryRefused)
+    }
+}
+
 /// The authority carried from transport classification into deferred tool work.
 #[derive(Debug, Clone)]
 pub(crate) enum ToolSubject {
@@ -242,10 +255,10 @@ impl ToolDispatchPermit {
 }
 
 impl ToolReplyPermit {
-    pub(crate) fn recheck(&self) -> Result<(), PermitError> {
+    pub(crate) fn check(&self) -> Result<MutexGuard<'_, ()>, PermitError> {
         let guard = self.0.commit(&self.0.target, &self.0.coverage.members[0].0);
         self.0.check_subject()?;
-        guard.map(drop)
+        guard
     }
 }
 
