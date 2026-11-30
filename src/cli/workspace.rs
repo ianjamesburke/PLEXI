@@ -838,8 +838,10 @@ pub fn folder_secret_exec(cwd: &std::path::Path, command: &[String]) -> i32 {
         Err(code) => return code,
     };
     let pane_env = crate::host::shell::build_env_with_secrets(
-        Some(&bundle.cwd),
+        None,
+        None,
         crate::host::shell::SecretPolicy::NONE,
+        None,
     );
     log::info!(
         "folder_secrets: exec cwd={} program={}",

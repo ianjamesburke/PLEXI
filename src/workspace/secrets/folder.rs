@@ -813,10 +813,12 @@ mod tests {
 
         let withheld = crate::host::shell::build_env_with_secrets(
             Some(&folder_a),
+            Some(&folder_a),
             crate::host::shell::SecretPolicy {
                 terminal: true,
                 folder: false,
             },
+            None,
         );
         assert!(
             !withheld.contains_key(name),
@@ -1071,7 +1073,12 @@ mod lazy_startup_tests {
             } else {
                 crate::host::shell::SecretPolicy::ALL
             };
-            let env = crate::host::shell::build_env_with_secrets(Some(&folder), policy);
+            let env = crate::host::shell::build_env_with_secrets(
+                Some(&folder),
+                Some(&folder),
+                policy,
+                None,
+            );
             assert!(!env.contains_key("DEMO_TOKEN_0957"));
             assert_eq!(
                 super::super::store::take_test_value_reads(),

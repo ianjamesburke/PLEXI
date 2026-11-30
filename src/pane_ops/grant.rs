@@ -85,7 +85,7 @@ impl PlexiApp {
         source: GrantSource,
         parent: Option<PaneId>,
         role: Option<AdmittedRole>,
-        scope: CredentialScope,
+        context: &PaneContextEnv,
         secret_directory: Option<PathBuf>,
         folder_secrets: bool,
         agent_command: bool,
@@ -104,7 +104,8 @@ impl PlexiApp {
                 source,
                 parent,
                 role,
-                scope,
+                scope: credential_scope(context, secret_directory.as_deref()),
+                workspace_secret_root: context.root.clone(),
                 secret_directory,
                 folder_secrets,
                 agent_command,
@@ -114,7 +115,8 @@ impl PlexiApp {
     }
 
     /// A plain terminal launch admitted from `source` into `context`, in
-    /// `cwd`. Secrets, if the source may have any, are bound to `cwd`.
+    /// `cwd`. Workspace injection uses the context root and folder injection
+    /// uses the launch directory.
     pub(crate) fn terminal_launch(
         &mut self,
         source: GrantSource,
@@ -135,13 +137,12 @@ impl PlexiApp {
         folder_secrets: bool,
     ) -> TerminalLaunch {
         let pane_id = self.host.alloc_pane_id();
-        let scope = credential_scope(&context, cwd.as_deref());
         let authority = self.admit_grant(
             pane_id,
             source,
             None,
             None,
-            scope,
+            &context,
             cwd.clone(),
             folder_secrets,
             false,

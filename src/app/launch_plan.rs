@@ -634,8 +634,7 @@ impl PlexiApp {
         // The credential scope is the destination context's, bound now.
         let context = self.pane_context_env_for_context(destination.context_id());
         let scope = crate::pane_ops::grant::credential_scope(&context, cwd.as_deref());
-        // Secrets belong to one directory decided now. A checkout's
-        // directory does not exist yet, so a checkout launch gets none.
+        // A prepared checkout has no admitted directory for folder secrets.
         let secret_directory = if worktree.is_some() {
             None
         } else {
@@ -656,6 +655,7 @@ impl PlexiApp {
                 parent,
                 role: None,
                 scope,
+                workspace_secret_root: context.root,
                 secret_directory,
                 folder_secrets: true,
                 agent_command: spec.agent.is_some(),
@@ -1387,6 +1387,7 @@ mod tests {
     use plexi_protocol::HostRequest;
     use crate::testing::HostHarness;
     use std::collections::HashMap;
+    use std::path::Path;
 
     fn view_pane(h: &HostHarness, pane_id: PaneId) -> Pane {
         let root = h.workspace_root();
@@ -2836,6 +2837,170 @@ mod tests {
         }
     }
 
+    const TERMINAL_SECRET_FIXTURE_VALUE: &str = "fixture-terminal-secret-1834";
+
+    fn terminal_secret_workspace(root: &Path, name: &str) {
+        use crate::workspace::secrets::{keychain_workspace_name, system_store};
+
+        let id = root.file_name().unwrap().to_str().unwrap();
+        let channel = root.join(crate::config::workspace_channel_dir());
+        std::fs::create_dir_all(&channel).unwrap();
+        std::fs::write(channel.join("workspace.toml"), format!("id = \"{id}\"\n")).unwrap();
+        std::fs::write(
+            channel.join("secrets.toml"),
+            format!("fallback = false\n[terminal.env]\ninject = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        system_store(crate::broker::custody::TEST_HOST)
+            .set(
+                &keychain_workspace_name(id, name),
+                TERMINAL_SECRET_FIXTURE_VALUE,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn launch_plan_terminal_secrets_do_not_inherit_parent_workspace() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent_root = h.workspace_root();
+        let secret = "PLEXI_TEST_PARENT_SECRET_1834";
+        terminal_secret_workspace(&parent_root, secret);
+        h.app.set_context_root(parent_root.clone(), None);
+
+        let child_root = parent_root.join("child");
+        std::fs::create_dir(&child_root).unwrap();
+        let parent_id = h.app.windows[0].context_id;
+        let child = push_context(&mut h, "child", Some(parent_id));
+        let pos = h.app.router.position(|c| c.context_id == child).unwrap();
+        h.app.router.get_mut(pos).root = child_root.clone();
+        let win = push_window(&mut h, child, 0);
+        let panes = views(&mut h, 1);
+        lay_out(&mut h, win, panes);
+
+        let mut launch = spec(&h, "split_h", None, Some("child"));
+        launch.cwd = Some(child_root.clone());
+        let logs = crate::testing::test_log::capture();
+        let launched = launch_observed(&mut h, &launch);
+        assert_eq!(h.app.windows[window_of(&h, launched.pane)].context_id, child);
+        assert_eq!(launched.cwd, Some(child_root));
+        assert!(
+            !launched.env.contains_key(secret),
+            "parent secret was injected"
+        );
+        assert!(!launched.reads.contains(&("terminal", parent_root)));
+        assert!(logs.records().contains(&(
+            log::Level::Info,
+            format!("shell::build_env: terminal secrets context_id={child} count=0 status=resolved"),
+        )));
+    }
+
+    #[test]
+    fn launch_plan_terminal_secrets_do_not_follow_cwd_outside_context() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let root = h.workspace_root();
+        h.app.set_context_root(root, None);
+        let neighbor = tempfile::tempdir().unwrap();
+        let secret = "PLEXI_TEST_NEIGHBOR_SECRET_1834";
+        terminal_secret_workspace(neighbor.path(), secret);
+
+        let mut launch = spec(&h, "split_h", None, None);
+        launch.cwd = Some(neighbor.path().to_path_buf());
+        let launched = launch_observed(&mut h, &launch);
+        assert_eq!(window_of(&h, launched.pane), 0);
+        assert_eq!(launched.cwd.as_deref(), Some(neighbor.path()));
+        assert!(
+            !launched.env.contains_key(secret),
+            "neighbor secret was injected"
+        );
+        assert!(!launched.reads.contains(&("terminal", neighbor.path().to_path_buf())));
+    }
+
+    #[test]
+    fn launch_plan_terminal_secrets_follow_owner_on_launch_and_restore() {
+        let profile = tempfile::tempdir().unwrap();
+        let owner = tempfile::tempdir().unwrap();
+        let neighbor = tempfile::tempdir().unwrap();
+        let own_secret = "PLEXI_TEST_OWN_SECRET_1834";
+        let other_secret = "PLEXI_TEST_OTHER_SECRET_1834";
+        let (desktop, legacy, agent) = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(owner.path(), own_secret);
+            terminal_secret_workspace(neighbor.path(), other_secret);
+            h.add_test_pane();
+            h.app.set_context_root(owner.path().to_path_buf(), None);
+
+            let mut launch = spec(&h, "split_h", None, None);
+            launch.cwd = Some(neighbor.path().to_path_buf());
+            let logs = crate::testing::test_log::capture();
+            let desktop = launch_observed(&mut h, &launch);
+            assert_eq!(
+                desktop.env.get(own_secret).map(String::as_str),
+                Some(TERMINAL_SECRET_FIXTURE_VALUE)
+            );
+            assert!(!desktop.env.contains_key(other_secret));
+            let legacy = launch_observed(&mut h, &launch);
+            launch.agent = Some(crate::app::launch_spec::AgentBootSpec {
+                command: "true".into(),
+                timeout: std::time::Duration::from_secs(1),
+            });
+            let agent = launch_observed(&mut h, &launch);
+            assert!(!agent.env.contains_key(own_secret));
+            assert!(!agent.env.contains_key(other_secret));
+            assert!(agent.reads.is_empty());
+            let context_id = h.app.windows[0].context_id;
+            let records = logs.records();
+            for (count, status) in [(1, "resolved"), (0, "withheld")] {
+                assert!(records.contains(&(
+                    log::Level::Info,
+                    format!("shell::build_env: terminal secrets context_id={context_id} count={count} status={status}"),
+                )));
+            }
+            assert!(records
+                .iter()
+                .all(|(_, line)| !line.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+            assert!(h.app.save_workspace_now());
+            (desktop.pane, legacy.pane, agent.pane)
+        };
+
+        let mut saved = crate::workspace::WorkspaceFile::load_from(profile.path()).unwrap();
+        let old_pane = saved
+            .windows
+            .iter_mut()
+            .flat_map(|win| &mut win.panes)
+            .find(|pane| pane.id == legacy)
+            .unwrap();
+        // Simulate the older grant format whose only secret directory was the cwd.
+        let eligibility = old_pane.authority.as_mut().unwrap()["grant"]["secrets"]
+            .as_object_mut()
+            .unwrap();
+        assert!(eligibility.remove("workspace_root").is_some());
+        saved.save_to(profile.path()).unwrap();
+
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
+        let record = observed.clone();
+        let _entry = crate::pane_ops::construct::probes::on_backend_entry(move |settings| {
+            let pane = settings.env["PLEXI_PANE_ID"].parse::<PaneId>().unwrap();
+            record.borrow_mut().insert(
+                pane,
+                (
+                    settings
+                        .env
+                        .get(own_secret)
+                        .is_some_and(|value| value == TERMINAL_SECRET_FIXTURE_VALUE),
+                    settings.env.contains_key(other_secret),
+                ),
+            );
+            Ok(())
+        });
+        let _restored = HostHarness::from_profile_dir(profile.path());
+        let observed = observed.borrow();
+        assert_eq!(observed.get(&desktop), Some(&(true, false)));
+        assert_eq!(observed.get(&legacy), Some(&(true, false)));
+        assert_eq!(observed.get(&agent), Some(&(false, false)));
+    }
+
     /// Cover `pane` with a builtin overlay, as a user opening an app over
     /// it does.
     fn cover_with_overlay(h: &mut HostHarness, pane: PaneId) {
@@ -3166,8 +3331,8 @@ mod tests {
             "tab context root"
         );
 
-        // A split beside a pane with no directory: the backend default, and
-        // no directory-derived secret read at all.
+        // A split beside a pane with no directory uses the backend default
+        // cwd and still checks the owning context for workspace secrets.
         let bare = h.app.host.alloc_pane_id();
         let bare_pane = Pane::Portal(Box::new(PortalPane {
             pane_id: bare,
@@ -3180,7 +3345,13 @@ mod tests {
         default_cwd.cwd = None;
         let launched = launch_observed(&mut h, &default_cwd);
         assert_eq!(launched.cwd, None, "backend default cwd");
-        assert_eq!(launched.reads, Vec::new(), "no directory, no secret read");
+        assert_eq!(
+            launched.reads,
+            vec![(
+                "terminal",
+                crate::platform::path::canonical_or_self(root_b.path())
+            )]
+        );
 
         // A socket caller, human-owned pane or agent, gets no secret: only
         // host-owned input does (stint 1285's rule, applied here).

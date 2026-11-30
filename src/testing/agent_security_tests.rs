@@ -802,6 +802,7 @@ fn restored_routine_grant_drops_its_saved_secret_eligibility() {
     assert_eq!(saved.grant.provenance, Provenance::HostSystem);
     saved.grant.secrets = SecretEligibility {
         workspace_terminal_env: true,
+        workspace_root: None,
         folder: true,
         directory: Some(root.clone()),
     };
