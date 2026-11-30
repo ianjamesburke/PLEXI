@@ -1577,7 +1577,8 @@ fn a_revoked_log_read_parks_in_the_open_pane() {
 }
 
 /// `host_log_result` names no request: a second read waits behind the first
-/// one's ask, and "Grant once" answers one read.
+/// one's ask. "Grant once" is the follow, so it answers both, in order; another
+/// question asks for itself and does not end the follow.
 #[test]
 fn log_reads_are_answered_in_request_order() {
     let dir = tempfile::tempdir().expect("plugin dir");
@@ -1585,34 +1586,45 @@ fn log_reads_are_answered_in_request_order() {
     let pane = open_log_reader(&mut h, dir.path());
     guest_log_read(&mut h, pane);
     guest_log_read(&mut h, pane);
-    let first = wait_for_prompt(&mut h, pane, "logs.read");
+    wait_for_prompt(&mut h, pane, "logs.read");
     assert_eq!(python(&mut h, pane).consent.waiting[1].pending_id, None);
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
-    assert_eq!(wait_for_title(&mut h, pane, "log:"), "log:ok");
-    assert_ne!(wait_for_prompt(&mut h, pane, "logs.read"), first);
+    assert_eq!(wait_for_title(&mut h, pane, "ok log:"), "log:ok log:ok");
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+
+    python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    wait_for_title(&mut h, pane, "log:refused");
+    poll_log_title(&mut h, pane, "log:ok log:ok log:refused log:ok");
+    assert_eq!(log_read_uses(PLUGIN), 1);
 }
 
-/// The audit rows that record a use of `logs.read`.
-fn log_read_uses() -> usize {
+/// Read the host log once more and wait for `title`, with no prompt.
+fn poll_log_title(h: &mut HostHarness, pane: PaneId, title: &str) {
+    guest_log_read(h, pane);
+    assert!(!python(h, pane).has_pending_capability_prompt());
+    wait_for_title(h, pane, title);
+}
+
+/// The audit rows that record a use by `plugin`.
+fn log_read_uses(plugin: &str) -> usize {
     monitor()
         .host_records()
         .audit()
         .iter()
-        .filter(|row| row.kind == "use" && row.actor.label() == PLUGIN)
+        .filter(|row| row.kind == "use" && row.actor.label() == plugin)
         .count()
 }
 
 /// Read the host log once and wait for its text, with no prompt.
 fn poll_log(h: &mut HostHarness, pane: PaneId, replies: usize) {
-    guest_log_read(h, pane);
-    assert!(!python(h, pane).has_pending_capability_prompt());
-    wait_for_title(h, pane, &vec!["log:ok"; replies].join(" "));
+    poll_log_title(h, pane, &vec!["log:ok"; replies].join(" "));
 }
 
-/// Following the host log is one admission while a standing grant holds: each
-/// poll asks the live broker and records nothing new. A poll that had to be
-/// admitted again (its grant revoked and given back) is recorded again, and a
-/// replaced guest starts over.
+/// Following the host log is one admission: each poll asks the live broker and
+/// records nothing new. A poll that had to be admitted again (its grant
+/// revoked and given back) is recorded again, and a replaced guest starts over.
 #[test]
 fn following_the_log_is_one_recorded_admission() {
     let dir = tempfile::tempdir().expect("plugin dir");
@@ -1628,19 +1640,19 @@ fn following_the_log_is_one_recorded_admission() {
     for replies in 1..=4 {
         poll_log(&mut h, pane, replies);
     }
-    assert_eq!(log_read_uses(), 1, "four polls, one admission");
+    assert_eq!(log_read_uses(PLUGIN), 1, "four polls, one admission");
 
     // Another grant is another admission, even with no poll in between.
     assert!(monitor().revoke_grant_id(&grant).expect("revoke saved"));
     remember();
     poll_log(&mut h, pane, 5);
     poll_log(&mut h, pane, 6);
-    assert_eq!(log_read_uses(), 2);
+    assert_eq!(log_read_uses(PLUGIN), 2);
 
     // The same question only: another read is admitted for itself.
     python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
     wait_for_title(&mut h, pane, &["log:ok"; 7].join(" "));
-    assert_eq!(log_read_uses(), 3);
+    assert_eq!(log_read_uses(PLUGIN), 3);
 
     python(&mut h, pane).relaunch_for_test().expect("relaunch");
     assert!(
@@ -1649,9 +1661,85 @@ fn following_the_log_is_one_recorded_admission() {
     );
 }
 
-/// "Grant once" is one poll: nothing is held for the next.
+/// Open the bundled Logs plugin on a host log holding `first`.
+fn open_logs(h: &mut HostHarness, first: &str) -> PaneId {
+    let log = crate::platform::logging::log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "").unwrap();
+    append_log(first);
+    let root = h.workspace_root();
+    crate::testing::open_bundled_view(&mut h.app, "logs", &[], root).expect("open Logs")
+}
+
+fn append_log(message: &str) {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(crate::platform::logging::log_path())
+        .expect("host log");
+    writeln!(log, "[2026-11-30 00:00:00] [INFO] [probe] {message}").unwrap();
+}
+
+/// Whether Logs shows a row for `message`.
+fn logs_shows(h: &mut HostHarness, pane: PaneId, message: &str) -> bool {
+    python(h, pane)
+        .semantic_state()
+        .nodes
+        .iter()
+        .any(|node| node.label.as_deref().is_some_and(|text| text.contains(message)))
+}
+
+/// Let Logs' own poll timer come due now.
+fn poll_due(h: &mut HostHarness, pane: PaneId) {
+    for timer in python(h, pane).timers.values_mut() {
+        timer.deadline = std::time::Instant::now();
+    }
+}
+
+fn questions_from(plugin: &str) -> usize {
+    monitor()
+        .host_records()
+        .questions(false)
+        .into_iter()
+        .filter(|record| record.actor.label() == plugin)
+        .count()
+}
+
+/// Review of #3454, B1. In the real Logs plugin, "Grant once" admits this one
+/// follow: its poll loop shows new lines with no further prompt and one audit
+/// row. A replaced guest asks again.
 #[test]
-fn a_once_grant_is_one_log_poll() {
+fn grant_once_follows_the_log_until_the_guest_ends() {
+    let mut h = HostHarness::new();
+    let pane = open_logs(&mut h, "line-zero");
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert!(!logs_shows(&mut h, pane, "line-zero"));
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+    for message in ["line-one", "line-two", "line-three"] {
+        append_log(message);
+        poll_due(&mut h, pane);
+        wait_until(&mut h, message, |h| {
+            assert!(
+                !python(h, pane).has_pending_capability_prompt(),
+                "a poll asked again before {message}"
+            );
+            logs_shows(h, pane, message)
+        });
+    }
+    assert_eq!(questions_from("logs"), 1, "one prompt");
+    assert_eq!(log_read_uses("logs"), 1, "one recorded admission");
+
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    assert!(python(&mut h, pane).consent.log_follow.is_none());
+    wait_for_prompt(&mut h, pane, "logs.read");
+    assert!(!logs_shows(&mut h, pane, "line-zero"));
+}
+
+/// A follow admitted once serves its own pane only: the same plugin's other
+/// pane asks, and the spent grant is claimed by nobody else.
+#[test]
+fn a_once_follow_serves_no_other_pane() {
     let dir = tempfile::tempdir().expect("plugin dir");
     let mut h = HostHarness::new();
     let pane = open_log_reader(&mut h, dir.path());
@@ -1659,11 +1747,45 @@ fn a_once_grant_is_one_log_poll() {
     wait_for_prompt(&mut h, pane, "logs.read");
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
     wait_for_title(&mut h, pane, "log:ok");
-    assert!(python(&mut h, pane).consent.log_follow.is_none());
-    guest_log_read(&mut h, pane);
-    wait_for_prompt(&mut h, pane, "logs.read");
+
+    let other = launch(&mut h, dir.path());
+    wait_until(&mut h, "the second pane", |h| title(h, other) == "idle");
+    guest_log_read(&mut h, other);
+    wait_for_prompt(&mut h, other, "logs.read");
     h.run_frames(5);
-    assert_eq!(title(&mut h, pane), "log:ok");
+    assert_eq!(title(&mut h, other), "idle");
+    poll_log_title(&mut h, pane, "log:ok log:ok");
+    assert_eq!(log_read_uses(PLUGIN), 1);
+}
+
+/// A denial stored while Logs follows under "Grant once" stops its next poll.
+#[test]
+fn a_denial_stored_mid_follow_stops_the_next_poll() {
+    let mut h = HostHarness::new();
+    let pane = open_logs(&mut h, "line-zero");
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            "logs",
+            &root,
+            crate::app::permissions::Capability::LogsRead,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    append_log("line-secret");
+    poll_due(&mut h, pane);
+    wait_until(&mut h, "the refusal", |h| {
+        assert!(!logs_shows(h, pane, "line-secret"));
+        logs_shows(h, pane, "Host log access was not allowed")
+    });
+    assert!(python(&mut h, pane).consent.log_follow.is_none());
+    h.run_frames(10);
+    assert!(!logs_shows(&mut h, pane, "line-secret"));
 }
 
 /// A pane that moved to another context does not carry its admission along: a

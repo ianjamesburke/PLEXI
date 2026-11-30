@@ -172,11 +172,10 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
-    /// This admission kept for later uses of the same question, or `None`
-    /// when it is a one-shot.
-    fn held(self) -> Option<Self> {
-        let permit = self.permit.held_to(&self.grant_id)?;
-        Some(Self { permit, ..self })
+    /// This admission, held for one long use that commits many times.
+    fn held(self) -> Self {
+        let permit = self.permit.held_to(&self.grant_id);
+        Self { permit, ..self }
     }
 
     pub(crate) fn capability(&self) -> &str {
@@ -467,9 +466,9 @@ pub(crate) struct Waiting {
     pub refused: usize,
 }
 
-/// A host log follow: one admission under a standing grant that answers every
-/// poll asking the same question from the same place (stint 1238). Each poll
-/// commits it against the live broker.
+/// A host log follow: one use that answers every poll asking the same question
+/// from the same place (stint 1238). Each poll commits its admission against
+/// the live broker. "Grant once" is this one follow.
 pub(crate) struct LogFollow {
     owner: Option<(u64, u64)>,
     workspace_root: std::path::PathBuf,
@@ -478,13 +477,13 @@ pub(crate) struct LogFollow {
 }
 
 impl LogFollow {
-    pub(crate) fn start(request: &Request<'_>, admitted: Admitted) -> Option<Self> {
-        Some(Self {
+    pub(crate) fn start(request: &Request<'_>, admitted: Admitted) -> Self {
+        Self {
             owner: request.owner,
             workspace_root: request.workspace_root.to_path_buf(),
             message: request.message.clone(),
-            admitted: admitted.held()?,
-        })
+            admitted: admitted.held(),
+        }
     }
 
     pub(crate) fn answers(&self, request: &Request<'_>) -> bool {

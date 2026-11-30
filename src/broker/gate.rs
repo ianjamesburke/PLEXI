@@ -957,15 +957,9 @@ pub(crate) struct Approved {
 }
 
 impl Approved {
-    /// Keep this approval for later uses of the same question: it stands only
-    /// while `grant_id` itself does. False when it rests on a claimed once
-    /// grant, which is one use.
-    pub(super) fn hold_to(&mut self, grant_id: &str) -> bool {
-        if grant_id.is_empty() || !self.request.operation_id.is_empty() {
-            return false;
-        }
+    /// Pin this approval to `grant_id`: it stands only while that grant does.
+    pub(super) fn hold_to(&mut self, grant_id: &str) {
         self.required_grant = Some(grant_id.to_string());
-        true
     }
 
     /// An outside process's one-use claim of `tool`: a standing or session

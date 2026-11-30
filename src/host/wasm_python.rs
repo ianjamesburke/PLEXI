@@ -4467,10 +4467,10 @@ impl LivePythonPane {
             Some("file_write") => self.run_file_write(message, &admitted),
             Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
             Some("read_host_log") => self.run_read_host_log(message, &admitted).map(|()| {
-                self.consent.log_follow = consent::LogFollow::start(
+                self.consent.log_follow = Some(consent::LogFollow::start(
                     &self.consent_request(capability, message, ""),
                     admitted,
-                );
+                ));
             }),
             Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
@@ -4563,6 +4563,13 @@ impl LivePythonPane {
                     Some(_) => false,
                 }
             });
+            // The read before it started the follow that answers it.
+            if pending_id.is_none()
+                && entry.message.get("type").and_then(Value::as_str) == Some("read_host_log")
+                && self.poll_followed_log(&entry.message)
+            {
+                continue;
+            }
             if refused {
                 let refusal = consent::refuse_denied(&self.consent_request(
                     &entry.capability,
@@ -4979,31 +4986,32 @@ impl LivePythonPane {
     /// empty/error state. Both success and failure surface distinctly — a log
     /// the plugin cannot reach must never render as a silent blank pane.
     fn handle_read_host_log(&mut self, message: &Value) {
-        let capability = crate::app::permissions::Capability::LogsRead;
-        if self.poll_followed_log(capability, message) {
+        if !self.consent.behind(message, self.consent.waiting.len())
+            && self.poll_followed_log(message)
+        {
             return;
         }
-        self.consent_then_run(capability, message);
+        self.consent_then_run(crate::app::permissions::Capability::LogsRead, message);
     }
 
     /// Answer a poll of the log this pane already follows, while its grant
     /// stands. False when the read must be admitted for itself.
-    fn poll_followed_log(
-        &mut self,
-        capability: crate::app::permissions::Capability,
-        message: &Value,
-    ) -> bool {
-        if self.consent.behind(message, self.consent.waiting.len()) {
+    fn poll_followed_log(&mut self, message: &Value) -> bool {
+        let capability = crate::app::permissions::Capability::LogsRead.as_str();
+        let request = self.consent_request(capability, message, "");
+        if !self
+            .consent
+            .log_follow
+            .as_ref()
+            .is_some_and(|follow| follow.answers(&request))
+        {
             return false;
         }
         let Some(follow) = self.consent.log_follow.take() else {
             return false;
         };
-        let capability = capability.as_str();
-        if !follow.answers(&self.consent_request(capability, message, ""))
-            || self.run_read_host_log(message, &follow.admitted).is_err()
-        {
-            log::info!("plugin::{}: host log follow ended", self.plugin_id);
+        if let Err(refusal) = self.run_read_host_log(message, &follow.admitted) {
+            log::info!("plugin::{}: host log follow ended: {refusal:?}", self.plugin_id);
             return false;
         }
         trace_admission(
