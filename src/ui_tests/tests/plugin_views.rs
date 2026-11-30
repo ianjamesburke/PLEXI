@@ -316,6 +316,65 @@ fn keyed_list_pointer_release_checks_the_presented_item_after_refresh() {
 }
 
 #[test]
+fn keyed_list_fix_round_uses_the_literal_declared_list_key() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
+        if !native {
+            assert!(
+                h.pane_has_label(pane, "Activated list: grants"),
+                "the Python event must name the declared list, independently of its layout path"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_requires_navigation_after_removal() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        for (key, label) in [
+            (egui::Key::ArrowDown, "Selection: b"),
+            (egui::Key::D, "Inventory: remove"),
+        ] {
+            h.harness().key_press(key);
+            h.step();
+            wait_for_keyed_list_label(&mut h, pane, label);
+        }
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        assert!(h.pane_has_label(pane, "Activations: "));
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_accesskit_row_click_selects_only() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        let row = h.harness().get_by_label("Grant b");
+        row.click_accesskit();
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        h.harness().key_press(egui::Key::S);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+        assert!(h.pane_has_label(pane, "Activations: "));
+    }
+}
+
+#[test]
 fn keyed_list_renders_empty_and_thousands_of_items_on_both_runtimes() {
     for native in [true, false] {
         for mode in ["empty", "large"] {

@@ -2365,6 +2365,90 @@ fn admit_probe(mon: &PermissionMonitor, workspace: &Path, call: &str, tool: &str
     }
 }
 
+fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path) {
+    let now = mon.now_secs();
+    for (offset, id) in ["grant-a", "grant-b"].into_iter().enumerate() {
+        let binding = ExactBinding {
+            agent_run: None,
+            actor: crate::broker::principal::Principal::agent(&format!("agent:{id}"))
+                .unwrap()
+                .into(),
+            actor_scope: ActorScope::User,
+            trust_origin: "host".into(),
+            workspace_root: workspace.into(),
+            target_type: TargetType::HostTool,
+            target_id: "probe.same-tool".into(),
+            resource_scope: ResourceScope::Workspace,
+            resource_id: None,
+            args_fingerprint: fingerprint_args("{}").unwrap(),
+            session_id: None,
+            package_id: "synthetic-probe".into(),
+            instance_id: None,
+            context_id: None,
+            call_id: String::new(),
+            operation_id: String::new(),
+        };
+        let mut grant = GrantRecord::from_binding(
+            &binding,
+            Decision::Allow,
+            GrantDuration::Always,
+            GrantSource::User,
+            id,
+        );
+        grant.created_at = now - 2 + offset as i64;
+        mon.store().record(grant);
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
+    use egui::Key::{ArrowDown, X};
+
+    for (keys, revoked, survivor) in [
+        ([ArrowDown, X], "grant-b", "grant-a"),
+        ([X, ArrowDown], "grant-a", "grant-b"),
+    ] {
+        let mut h = HostHarness::new();
+        let mon = monitor();
+        let workspace = h.workspace_root();
+        seed_keyed_permission_grants(&mon, &workspace);
+        let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace)
+            .expect("launch bundled Permissions");
+        h.wait_for_first_render(pane);
+        h.focus_pane(pane).run_frames(3);
+        h.frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: keys
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let revocations = || {
+            mon.host_records()
+                .audit()
+                .into_iter()
+                .filter(|fact| fact.kind == "revoke")
+                .map(|fact| fact.grant_id)
+                .collect::<Vec<_>>()
+        };
+        pump_until(&mut h, |_| !revocations().is_empty());
+        assert_eq!(revocations(), [revoked], "broker effects for {keys:?}");
+        let remaining = entry_kinds(&mon);
+        assert!(remaining.iter().any(|(id, _)| id == survivor));
+        assert!(!remaining.iter().any(|(id, _)| id == revoked));
+    }
+}
+
 /// Stint 1264 guarantee under synthetic input. A node click on the genuine
 /// bundled Permissions view reaches the plugin, and the plugin's message is
 /// never a human decision: Allow and Ask again only file a Needs you item and

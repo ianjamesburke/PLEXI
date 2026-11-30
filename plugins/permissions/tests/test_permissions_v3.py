@@ -68,6 +68,16 @@ def test_keyboard_revoke_uses_current_selection() -> None:
     assert (decision.id, decision.action) == ("grant-allow", "revoke")
 
 
+def test_footer_open_uses_host_selection_before_guest_tree_refresh() -> None:
+    _set_state(_sample_state())
+    footer = _rendered_action("Open")
+    # Keep the previous tree's footer while the host highlight has moved to B.
+    event = UiAction(footer, node_key="permission-entries",
+                     action_id=footer, item_key="grant-deny")
+    _set_state(_state_effect(permissions.update(event)))
+    assert "Id: grant-deny" in _texts(permissions.view())
+
+
 def test_back_node_survives_inventory_rebuild_after_revoke() -> None:
     from plexi_sdk._adapter import _encode_uitree
     from plexi_sdk._v3_runtime import PluginRuntime
@@ -98,10 +108,11 @@ def test_back_node_survives_inventory_rebuild_after_revoke() -> None:
     # Choose the remaining grant explicitly. A later poll can add a denial
     # before it. Back still denotes
     # navigation, while none of the prior decision's actions may be retargeted.
-    list_state = permissions._state()
-    list_state["mode"] = "list"
-    _set_state(list_state)
-    _set_state(_state_effect(permissions.update(UiAction("permissions:detail", item_key="timer"))))
+    for key in ("down", "enter"):
+        effects = permissions.update(KeyEvent(key))
+        if effects:
+            _set_state(_state_effect(effects))
+    assert "Id: timer" in _texts(permissions.view())
     after = runtime._stabilize_tree_ids(_encode_uitree(permissions.view()))
     back = next(node for node in after["nodes"] if node["data"].get("label") == "Back")
     runtime._last_tree = after

@@ -44,10 +44,13 @@ def update(event):
         if isinstance(event, UiValueChange) and event.handler_id == "selection":
             return [SetState({"selected_key": event.value})]
         if isinstance(event, UiAction) and (
-            event.node_key == "keyed-list/@grants" and event.action_id == "open"
+            event.node_key in {"keyed-list/@grants", "grants"} and event.action_id == "open"
             and event.handler_id == "open" and event.item_key and event.args == {}
         ):
-            return [SetState({"activation": f"{state.get('activation', '')}/{event.item_key}"})]
+            return [SetState({
+                "activation": f"{state.get('activation', '')}/{event.item_key}",
+                "activated_list": event.node_key,
+            })]
         if isinstance(event, KeyEvent) and event.pressed:
             mode = {"s": "reorder", "d": "remove", "m": "duplicate"}.get(event.key)
             if mode:
@@ -88,6 +91,7 @@ def view():
             Text(f"Selection: {state.get('selected_key', '')}"),
             Text(f"Activations: {state.get('activation', '')}"),
             Text(f"Inventory: {mode}"),
+            Text(f"Activated list: {state.get('activated_list', '')}"),
             SelectList(rows, key="grants", initial_selection="a" if mode != "large" else "0000",
                        on_selection_change="selection"),
         ], key="keyed-list", title="Permission inventory")
