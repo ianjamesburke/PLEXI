@@ -388,11 +388,6 @@ class PluginRuntime:
             from ._theme import theme as _theme
             _theme.update_from(ev.get("colors"))
             _emit({"type": "schedule_render", "after_ms": 16})
-        elif t == "inject_state":
-            payload = ev.get("payload") or {}
-            if isinstance(payload, dict):
-                self._default_values().update(payload)
-                self._set_state(in_view=False)
         elif t == "state_changed":
             self._handle_state_changed(ev)
         elif t == "pipe_message":
