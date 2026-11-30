@@ -3662,6 +3662,7 @@ mod tests {
                 id: "ws".into(),
                 root: root.path().to_owned(),
             };
+            monitor.allow_secret_folder_for_test(root.path(), "ws");
             let first = Self::read(&monitor, &store, &actor, &scope, root.path(), false);
             let ReadResult::PermissionRequired { pending_id, .. } = first else {
                 panic!("expected a pending approval, got {first:?}");
@@ -3755,6 +3756,8 @@ mod tests {
                     .host_records()
                     .entries()
                     .iter()
+                    // The fixture folder's own approval is not the decision under test.
+                    .filter(|e| e.tool != crate::broker::secret_folder::USE_FOLDER_TOOL)
                     .any(|e| e.kind == "allow" || e.kind == "deny"),
                 "{origin}: a grant or denial was minted"
             );
