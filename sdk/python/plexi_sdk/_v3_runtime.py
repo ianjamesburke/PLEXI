@@ -11,7 +11,9 @@ and async responses (http_response, capability_decision) arrive as events.
 from __future__ import annotations
 
 import base64
+from collections import deque
 from copy import deepcopy
+from dataclasses import dataclass, field
 import importlib.util
 import json
 import math
@@ -48,6 +50,18 @@ _PIPE_WAITING_LIMIT = 64
 #: every full frame resets the countdown so the first delta-eligible frame
 #: after one always re-measures.
 _TREE_SIZE_CHECK_INTERVAL = 30
+
+
+@dataclass
+class _PendingSave:
+    save_id: int
+    binding: str | None
+    generation: int
+    revision: str | None
+    payload: dict
+    attempted: dict
+    sent: bool = False
+    publications: list[dict] = field(default_factory=list)
 
 
 def _dump_line(obj: dict) -> str:
@@ -140,9 +154,13 @@ class PluginRuntime:
         # ``_scopes`` is the app's default scope; ``_values`` always aliases
         # the default scope's dict.
         self._scopes: list[str] = ["global"]
-        self._scoped_values: dict[str, dict] = {"global": {}}
-        self._durable_values: dict[str, dict] = {"global": {}}
+        self._confirmed_values: dict[str, dict] = {"global": {}}
+        self._pane_values: dict[str, dict] = {"global": {}}
+        self._pending_saves: dict[str, deque[_PendingSave]] = {"global": deque()}
+        self._state_bindings: dict[str, str] = {}
+        self._state_revisions: dict[str, str | None] = {}
         self._state_generations: dict[str, int] = {}
+        self._next_save_id = 1
         self._last_render_time: float | None = None
         self._last_tree: dict | None = None
         self._force_full_tree = True
@@ -494,50 +512,102 @@ class PluginRuntime:
             data=payload,
         ))
 
-    def _handle_state_changed(self, ev: dict) -> None:
-        """A scope's backing file changed outside our own persist flow.
+    def _state_save_base(self, scope: str) -> tuple[str | None, int, str | None]:
+        return (
+            self._state_bindings.get(scope),
+            self._state_generations.get(scope, 0),
+            self._state_revisions.get(scope),
+        )
 
-        Replaces the scope's values WHOLESALE (deleted keys must vanish —
-        never a merge), then dispatches ``events.StateChanged`` through the
-        normal update path so ``update()`` runs against the fresh snapshot
-        and a render is scheduled. On a decode error the host kept the
-        previous values, so we keep ours too and only surface the error.
-        """
+    def _send_next_state_save(self, scope: str) -> None:
+        queue = self._pending_saves[scope]
+        if queue and not queue[0].sent:
+            save = queue[0]
+            save.sent = True
+            _emit({
+                "type": "save_plugin_state",
+                "scope": scope,
+                "binding": save.binding,
+                "save_id": save.save_id,
+                "expected_revision": save.revision,
+                "payload": save.payload,
+            })
+
+    def _handle_state_changed(self, ev: dict) -> None:
         scope = ev.get("scope") or self._scopes[0]
-        if scope not in self._scoped_values:
-            _host_log(
-                "error",
-                f"state_changed for undeclared scope '{scope}' ignored "
-                f"(declared: {self._scopes})",
-            )
+        if scope not in self._confirmed_values:
+            _host_log("error", f"state_changed for undeclared scope '{scope}'")
             return
-        payload = ev.get("payload")
-        error = ev.get("error")
+        queue = self._pending_saves[scope]
         source = str(ev.get("source", "external"))
-        generation = ev.get("state_generation")
-        previous_generation = self._state_generations.get(scope, 0)
-        if generation is not None:
+        error = ev.get("error")
+        save_id = ev.get("save_id")
+        save = None
+        if source in ("saved", "conflict", "write_error"):
+            if not queue or not queue[0].sent or queue[0].save_id != save_id:
+                return
+            save = queue.popleft()
+
+        old_base = self._state_save_base(scope)
+        binding = ev.get("binding", old_base[0])
+        generation = ev.get("state_generation", old_base[1])
+        revision = ev.get("revision", old_base[2])
+        values = ev.get("payload")
+        observes_current = binding == old_base[0] or source == "retarget"
+        if observes_current and generation >= old_base[1] and isinstance(values, dict):
+            self._confirmed_values[scope] = deepcopy(values)
+            self._state_bindings[scope] = binding
             self._state_generations[scope] = generation
-        values = dict(payload) if isinstance(payload, dict) else {}
-        # Several queued saves may lose to the same refresh. Every conflict
-        # is reported, but applying the snapshot twice could discard a save
-        # the plugin already issued after the first notification.
-        refresh = error is None if generation is None else generation != previous_generation
-        if source == "write_error":
-            scoped = self._scoped_values[scope]
-            for key in self._durable_values[scope].keys() - values.keys():
-                scoped.pop(key, None)
-            scoped.update(deepcopy(values))
-        elif refresh and (error is None or source == "retarget"):
-            self._scoped_values[scope] = values
-        if refresh or source == "write_error":
-            self._durable_values[scope] = deepcopy(values)
+            self._state_revisions[scope] = revision
+
+        new_base = self._state_save_base(scope)
+        accepted_save = (
+            save is not None and source == "saved" and observes_current
+            and new_base == (binding, generation, revision)
+            and old_base == (save.binding, save.generation, save.revision)
+        )
+        if accepted_save:
+            # The whole snapshots in this chain include their predecessor's edit.
+            for dependent in queue:
+                if (dependent.binding, dependent.generation, dependent.revision) == old_base:
+                    dependent.binding, dependent.generation, dependent.revision = new_base
+
+        refused = []
+        if save:
+            attempted_base = (save.binding, save.generation, save.revision)
+            # Hold dependent callbacks until their predecessor has settled.
+            # An edit created after a watcher refresh has its own base.
+            kept = deque()
+            for dependent in queue:
+                base = (dependent.binding, dependent.generation, dependent.revision)
+                if base != new_base or (not accepted_save and base == attempted_base):
+                    refused.append(dependent)
+                else:
+                    kept.append(dependent)
+            self._pending_saves[scope] = kept
+
+        if save:
+            for publication in save.publications:
+                _emit(publication)
+
         self._dispatch(events.StateChanged(
             scope=scope,
-            values=dict(self._scoped_values[scope]),
+            values=deepcopy(self._confirmed_values[scope]),
             source=source,
             error=error,
+            save_id=save_id,
+            attempted=deepcopy(save.attempted) if save else None,
         ))
+        for dependent in refused:
+            self._dispatch(events.StateChanged(
+                scope=scope,
+                values=deepcopy(self._confirmed_values[scope]),
+                source="conflict",
+                error="An earlier save or external edit changed the base. Review and retry.",
+                save_id=dependent.save_id,
+                attempted=deepcopy(dependent.attempted),
+            ))
+        self._send_next_state_save(scope)
 
     def _handle_init(self, ev: dict) -> None:
         protocol = ev.get("protocol")
@@ -568,14 +638,17 @@ class PluginRuntime:
         scopes = ev.get("state_scopes")
         if isinstance(scopes, list) and scopes:
             self._scopes = [str(s) for s in scopes]
-        self._scoped_values = {s: {} for s in self._scopes}
+        self._confirmed_values = {s: {} for s in self._scopes}
         states = ev.get("states")
         if isinstance(states, dict):
             for scope_name in self._scopes:
                 scoped_state = states.get(scope_name)
                 if isinstance(scoped_state, dict):
-                    self._scoped_values[scope_name] = dict(scoped_state)
-        self._durable_values = deepcopy(self._scoped_values)
+                    self._confirmed_values[scope_name] = deepcopy(scoped_state)
+        self._pane_values = {s: {} for s in self._scopes}
+        self._pending_saves = {s: deque() for s in self._scopes}
+        self._state_bindings = dict(ev.get("state_bindings") or {})
+        self._state_revisions = dict(ev.get("state_revisions") or {})
         self._state_generations = dict(ev.get("state_generations") or {})
 
         _emit({
@@ -965,27 +1038,33 @@ class PluginRuntime:
         if schedule_render:
             _emit({"type": "schedule_render", "after_ms": 16})
 
-    def _default_values(self) -> dict:
-        return self._scoped_values[self._scopes[0]]
+    def _visible_durable_values(self, scope: str) -> dict:
+        base = self._state_save_base(scope)
+        for save in reversed(self._pending_saves[scope]):
+            if (save.binding, save.generation, save.revision) == base:
+                return save.payload
+        return self._confirmed_values[scope]
 
-    def _resolve_scope(self, scope: "str | None") -> str:
+    def _resolve_scope(self, scope: str | None) -> str:
         if scope is None:
             return self._scopes[0]
-        if scope not in self._scoped_values:
+        if scope not in self._confirmed_values:
             raise ValueError(
                 f"state scope '{scope}' is not declared in this plugin's manifest "
                 f"[state] scopes {self._scopes}"
             )
         return scope
 
-    def _scope_dict(self, scope: "str | None") -> dict:
-        return self._scoped_values[self._resolve_scope(scope)]
-
     def _set_state(self, in_view: bool) -> None:
+        visible = {}
+        for scope in self._scopes:
+            values = dict(self._visible_durable_values(scope))
+            self._merge_state_effect(values, self._pane_values[scope])
+            visible[scope] = values
         snapshot = StateSnapshot(
-            dict(self._default_values()),
+            visible[self._scopes[0]],
             {},
-            {name: dict(values) for name, values in self._scoped_values.items()},
+            visible,
             tuple(self._scopes),
         )
         setattr(sdk, "_state", snapshot)
@@ -995,23 +1074,24 @@ class PluginRuntime:
 
     def _apply_effects(self, app_effects) -> None:
         state_changed = False
+        preceding_save = None
         for effect in app_effects or []:
             if isinstance(effect, effects.SetState):
-                self._merge_state_effect(self._scope_dict(getattr(effect, "scope", None)), effect.data)
+                scope = self._resolve_scope(effect.scope)
+                self._merge_state_effect(self._pane_values[scope], effect.data)
                 state_changed = True
             elif isinstance(effect, effects.PersistState):
-                scope_name = self._resolve_scope(getattr(effect, "scope", None))
-                scoped = self._scoped_values[scope_name]
-                self._merge_state_effect(scoped, effect.data)
-                durable = self._durable_values[scope_name]
-                self._merge_state_effect(durable, deepcopy(effect.data))
+                scope = self._resolve_scope(effect.scope)
+                attempted = deepcopy(effect.data)
+                payload = deepcopy(self._visible_durable_values(scope))
+                self._merge_state_effect(payload, attempted)
+                preceding_save = _PendingSave(
+                    self._next_save_id, *self._state_save_base(scope), payload, attempted,
+                )
+                self._pending_saves[scope].append(preceding_save)
+                self._next_save_id += 1
+                self._send_next_state_save(scope)
                 state_changed = True
-                _emit({
-                    "type": "save_plugin_state",
-                    "scope": scope_name,
-                    "state_generation": self._state_generations.get(scope_name, 0),
-                    "payload": dict(durable),
-                })
             elif isinstance(effect, effects.SetStatus):
                 _emit({"type": "status_summary", "text": effect.text})
             elif isinstance(effect, effects.SetTitle):
@@ -1169,7 +1249,7 @@ class PluginRuntime:
                     ],
                 })
             elif isinstance(effect, effects.EmitEvent):
-                _emit({
+                publication = {
                     "type": "emit_event",
                     "event": effect.event,
                     "actor": effect.actor,
@@ -1185,7 +1265,12 @@ class PluginRuntime:
                     "rollback_token": effect.rollback_token,
                     "changed_resources": effect.changed_resources,
                     "suggested_trigger": effect.suggested_trigger,
-                })
+                }
+                if preceding_save is not None:
+                    # Preserve the order between the outbox save and publication.
+                    preceding_save.publications.append(publication)
+                else:
+                    _emit(publication)
             elif isinstance(effect, effects.SubscribeEventStreams):
                 _emit({
                     "type": "subscribe_event_streams",

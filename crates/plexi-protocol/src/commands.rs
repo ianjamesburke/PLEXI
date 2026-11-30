@@ -398,10 +398,13 @@ pub enum HostRequest {
     /// Save the plugin's durable snapshot in its declared format.
     SavePluginState {
         payload: serde_json::Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scope: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        state_generation: Option<u64>,
+        scope: String,
+        /// Opaque state binding from Init or StateChanged.
+        binding: String,
+        /// Identity of this attempt, echoed by its terminal result.
+        save_id: u64,
+        /// Revision against which the plugin prepared the replacement.
+        expected_revision: Option<String>,
     },
     /// Request to start a run. Host surfaces in Run palette (Cmd+R).
     RunGet {

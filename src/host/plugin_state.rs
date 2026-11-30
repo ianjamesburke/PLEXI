@@ -1,17 +1,19 @@
 //! The channel-neutral state resource shared by the CLI and plugin runtimes.
 //!
-//! Older Plexi builds that do not take this lock can still write between the
-//! revision check and our atomic rename. Alpha already has that window between
-//! its digest check and write. Closing it requires cooperation from both writers.
+//! Older Plexi builds and ordinary editors can write without taking this lock,
+//! including between the revision check and atomic rename.
 
-use super::state_scope::{assert_within_scope, state_file, StateFormat, StateScope, UserDataKind};
+use super::state_scope::{
+    assert_within_scope, resolve_existing_prefix, state_file, StateFormat, StateScope, UserDataKind,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, TryLockError};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Revision {
@@ -44,25 +46,29 @@ impl std::str::FromStr for Revision {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) revision: Revision,
     pub(crate) bytes: Option<Vec<u8>>,
 }
 
+pub(super) const CONFLICT_REASON: &str = "state changed since it was read; reload state and retry";
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommitError {
-    #[error("state changed since it was read; reload state and retry")]
-    Conflict,
+    #[error("{CONFLICT_REASON}")]
+    Conflict(Snapshot),
     #[error("{0}")]
     Failed(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PluginState {
     pub(crate) path: PathBuf,
     pub(crate) scope: StateScope,
     pub(crate) format: StateFormat,
     context_root: PathBuf,
+    directory: PathBuf,
 }
 
 impl PluginState {
@@ -72,27 +78,39 @@ impl PluginState {
         format: StateFormat,
         context_root: &Path,
     ) -> Result<Self, String> {
-        let resource = Self {
-            path: state_file(scope, plugin_id, format, context_root)?,
+        let path = state_file(scope, plugin_id, format, context_root)?;
+        let directory =
+            assert_within_scope(&path, scope, UserDataKind::PluginStates, context_root)?;
+        Ok(Self {
+            path,
             scope,
             format,
             context_root: context_root.to_path_buf(),
-        };
-        resource.checked_parent()?;
-        Ok(resource)
+            directory,
+        })
     }
 
-    fn checked_parent(&self) -> Result<PathBuf, String> {
-        assert_within_scope(
-            &self.path,
-            self.scope,
-            UserDataKind::PluginStates,
-            &self.context_root,
-        )
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    fn check_parent(&self) -> Result<(), String> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or("plugin state path has no parent")?;
+        let actual = resolve_existing_prefix(parent)?;
+        if actual != self.directory {
+            return Err(format!(
+                "plugin state directory {} escapes its pinned scope",
+                parent.display()
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn read(&self) -> Result<Snapshot, String> {
-        self.checked_parent()?;
+        self.check_parent()?;
         let missing = Snapshot {
             revision: Revision::Missing,
             bytes: None,
@@ -119,10 +137,12 @@ impl PluginState {
         }
     }
 
+    /// Success means the temporary file synced and its rename succeeded.
     pub(crate) fn commit(&self, expected: Revision, bytes: &[u8]) -> Result<Revision, CommitError> {
         decode(bytes, self.format).map_err(CommitError::Failed)?;
-        let parent = self.checked_parent().map_err(CommitError::Failed)?;
-        fs::create_dir_all(&parent).map_err(|error| {
+        self.check_parent().map_err(CommitError::Failed)?;
+        let parent = self.directory();
+        fs::create_dir_all(parent).map_err(|error| {
             CommitError::Failed(format!(
                 "create plugin state directory {}: {error}",
                 parent.display()
@@ -131,13 +151,14 @@ impl PluginState {
         // A state file's inode changes on every atomic write. Lock the stable
         // directory instead, so two Plexi processes use the same lock without
         // adding sidecar files to the user-data tier.
-        let lock = lock_directory(&parent)?;
-        if self.read().map_err(CommitError::Failed)?.revision != expected {
+        let lock = lock_directory(parent)?;
+        let observed = self.read().map_err(CommitError::Failed)?;
+        if observed.revision != expected {
             log::info!(
                 "plugin_state: stale commit rejected for {}",
                 self.path.display()
             );
-            return Err(CommitError::Conflict);
+            return Err(CommitError::Conflict(observed));
         }
         if self.scope == StateScope::Context {
             ensure_context_gitignore(&self.context_root);
@@ -161,24 +182,53 @@ fn lock_directory(parent: &Path) -> Result<File, CommitError> {
         ))
     };
     let dir = File::open(parent).map_err(describe)?;
-    // Python saves call this on the UI thread. Allow brief contention and
-    // report the failure to the writer if the lock stays busy.
-    let deadline = Instant::now() + Duration::from_millis(25);
-    loop {
-        match dir.try_lock() {
-            Ok(()) => return Ok(dir),
-            Err(TryLockError::Error(error)) => return Err(describe(error)),
-            Err(TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(CommitError::Failed(format!(
-                        "plugin state directory is busy at {}. Retry the save",
-                        parent.display()
-                    )));
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(5)));
-            }
+    dir.lock().map_err(describe)?;
+    Ok(dir)
+}
+
+/// A single worker drains each active directory, retiring when its FIFO is
+/// empty. Registry locking covers queue operations only.
+type SaveJob = Box<dyn FnOnce() + Send>;
+static SAVE_QUEUES: LazyLock<Mutex<HashMap<PathBuf, VecDeque<SaveJob>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_QUEUED_SAVES: usize = 64;
+
+pub(super) fn enqueue_save(directory: PathBuf, job: SaveJob) -> Result<(), String> {
+    use std::collections::hash_map::Entry;
+    let mut queues = SAVE_QUEUES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match queues.entry(directory.clone()) {
+        Entry::Occupied(mut active) if active.get().len() < MAX_QUEUED_SAVES => {
+            active.get_mut().push_back(job);
         }
+        Entry::Occupied(_) => return Err("The state save queue is full. Retry the save.".into()),
+        Entry::Vacant(idle) => {
+            std::thread::Builder::new()
+                .name("plugin-state-save".into())
+                .spawn(move || drain_saves(directory))
+                .map_err(|error| format!("Start state save worker: {error}"))?;
+            idle.insert(VecDeque::from([job]));
+        }
+    }
+    Ok(())
+}
+
+fn drain_saves(directory: PathBuf) {
+    loop {
+        let job = {
+            let mut queues = SAVE_QUEUES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match queues.get_mut(&directory).and_then(VecDeque::pop_front) {
+                Some(job) => job,
+                None => {
+                    queues.remove(&directory);
+                    return;
+                }
+            }
+        };
+        job();
     }
 }
 
@@ -239,7 +289,7 @@ fn value_kind(value: &Value) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Barrier;
 
@@ -291,7 +341,65 @@ mod tests {
     }
 
     #[test]
-    fn commit_reports_a_held_directory_lock_before_it_is_released() {
+    fn hold_state_directory_lock_in_child() {
+        use std::io::{self, Write};
+        let Some(directory) = std::env::var_os("PLEXI_TEST_STATE_LOCK_DIRECTORY") else {
+            return;
+        };
+        let lock = File::open(directory).unwrap();
+        lock.lock().unwrap();
+        std::io::stdout().write_all(b"directory locked\n").unwrap();
+        std::io::stdout().flush().unwrap();
+        io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+    }
+
+    pub(crate) struct HeldDirectoryLock {
+        child: std::process::Child,
+        release: Option<std::process::ChildStdin>,
+    }
+
+    impl HeldDirectoryLock {
+        pub(crate) fn release(mut self) {
+            self.release.take();
+            assert!(self.child.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for HeldDirectoryLock {
+        fn drop(&mut self) {
+            self.release.take();
+            let _ = self.child.wait();
+        }
+    }
+
+    pub(crate) fn hold_directory_lock(parent: &Path) -> HeldDirectoryLock {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::plugin_state::tests::hold_state_directory_lock_in_child",
+                "--nocapture",
+            ])
+            .env("PLEXI_TEST_STATE_LOCK_DIRECTORY", parent)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut held = HeldDirectoryLock {
+            child,
+            release: None,
+        };
+        held.release = held.child.stdin.take();
+        let output = std::io::BufReader::new(held.child.stdout.as_mut().unwrap());
+        assert!(output
+            .lines()
+            .any(|line| line.unwrap().contains("directory locked")));
+        held
+    }
+
+    #[test]
+    fn commit_waits_for_a_held_directory_lock() {
         let root = tempfile::tempdir().unwrap();
         let resource = PluginState::resolve(
             StateScope::Context,
@@ -302,21 +410,22 @@ mod tests {
         .unwrap();
         let parent = resource.path.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
-        let held_lock = File::open(parent).unwrap();
-        held_lock.lock().unwrap();
-
+        let held = hold_directory_lock(parent);
         let (tx, rx) = std::sync::mpsc::channel();
-        let result = std::thread::scope(|threads| {
+        std::thread::scope(|threads| {
             threads.spawn(|| tx.send(resource.commit(Revision::Missing, b"{}")).unwrap());
-            let result = rx.recv_timeout(crate::testing::load_aware_timeout(
-                std::time::Duration::from_secs(1),
-            ));
-            drop(held_lock);
-            result
+            let while_locked = rx.recv_timeout(std::time::Duration::from_millis(250));
+            held.release();
+            assert!(
+                matches!(
+                    while_locked,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "commit completed while directory was locked: {while_locked:?}"
+            );
+            assert!(rx.recv().unwrap().is_ok());
         });
-        let error = result.expect("commit must return while the lock is held").unwrap_err();
-        assert!(error.to_string().contains("state directory is busy"), "{error}");
-        assert!(!resource.path.exists());
+        assert_eq!(fs::read(&resource.path).unwrap(), b"{}");
     }
 
     #[test]
@@ -345,8 +454,8 @@ mod tests {
             (a.join().unwrap(), b.join().unwrap())
         });
         let winner = match (a, b) {
-            (Ok(_), Err(CommitError::Conflict)) => first,
-            (Err(CommitError::Conflict), Ok(_)) => second,
+            (Ok(_), Err(CommitError::Conflict(_))) => first,
+            (Err(CommitError::Conflict(_)), Ok(_)) => second,
             outcomes => panic!("expected one commit and one conflict, got {outcomes:?}"),
         };
         assert_eq!(resource.read().unwrap().bytes.unwrap(), winner);

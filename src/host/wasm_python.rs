@@ -6,7 +6,7 @@
 //! subprocess path when the CPython WASM bundle is unavailable.
 
 use crate::host::guest_text;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(test)]
@@ -1492,10 +1492,12 @@ pub struct LivePythonPane {
     perf_ui_render: std::time::Duration,
     perf_canvas_render: std::time::Duration,
     /// Per-scope in-memory copy of persisted state, keyed by declared scope.
-    /// Each entry also caches a content digest of the backing file from the last
-    /// successful read/write so a persist can detect an external write that
-    /// landed since (disk wins — see `save_state`).
-    persisted_states: HashMap<crate::host::state_scope::StateScope, ScopeState>,
+    persisted_states: HashMap<StateScope, ScopeState>,
+    state_save_tx: crate::app::ui_mailbox::UiMailbox<(u64, StateSaveOutcome)>,
+    state_save_rx: crate::app::ui_mailbox::MailboxReceiver<(u64, StateSaveOutcome)>,
+    state_saves: VecDeque<PendingStateSave>,
+    next_state_save: u64,
+    deferred_state_notices: HashSet<StateScope>,
     /// The root of this pane's context, refreshed by the host on every `ui`
     /// pass. State paths resolve against this at persist time, so
     /// `plexi context set-root` redirects where context-scoped state lands
@@ -1629,6 +1631,24 @@ enum DecodedOutput {
 /// lazily on the first `ui()` call (egui's `Context` only exists then) and
 /// shared across `relaunch` so a fresh decoder inherits it immediately.
 type RepaintHook = Arc<Mutex<Option<(egui::Context, egui::ViewportId)>>>;
+
+struct StateSaveWake(RepaintHook);
+
+impl crate::app::ui_mailbox::UiWake for StateSaveWake {
+    fn wake(&self, _source: &'static str) {
+        let target = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some((ctx, viewport)) = target {
+            let frame = ctx.input_for(viewport, |input| input.predicted_dt);
+            let delay = Duration::try_from_secs_f32(frame).unwrap_or_default()
+                + crate::app::ui_mailbox::IPC_WAKE_DELAY;
+            ctx.request_repaint_after_for(delay, viewport);
+        }
+    }
+}
 
 /// The repaint the paint thread has already scheduled, published for the
 /// decoder thread so a frame arrival does not request a second wake for a paint
@@ -2216,9 +2236,86 @@ struct ScopeState {
     values: serde_json::Map<String, Value>,
     revision: Option<Revision>,
     error: Option<String>,
-    // Advances when the host replaces the guest's snapshot. Saves already
-    // queued by the guest still name the old snapshot, even after a reload.
     generation: u64,
+    binding: String,
+    resource: Option<PluginState>,
+}
+
+struct PendingStateSave {
+    sequence: u64,
+    scope: String,
+    save_id: Option<u64>,
+    base: ScopeState,
+    outcome: Option<StateSaveOutcome>,
+}
+
+enum StateSaveOutcome {
+    Saved(Revision, serde_json::Map<String, Value>, usize),
+    Conflict(String, Option<Box<ScopeState>>),
+    WriteError(String),
+}
+
+impl StateSaveOutcome {
+    fn commit(
+        resource: PluginState,
+        expected: Revision,
+        mut payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let bytes = match plugin_state::encode(&payload, resource.format) {
+            Ok(bytes) => bytes,
+            Err(error) => return Self::WriteError(error),
+        };
+        if resource.format == StateFormat::Markdown {
+            payload.retain(|key, _| key == "document");
+        }
+        match resource.commit(expected, &bytes) {
+            Ok(revision) => Self::Saved(revision, payload, bytes.len()),
+            Err(CommitError::Failed(error)) => {
+                Self::WriteError(state_file_error("Could not save state.", &error))
+            }
+            Err(CommitError::Conflict(snapshot)) => Self::Conflict(
+                plugin_state::CONFLICT_REASON.into(),
+                Some(Box::new(decode_python_state(&resource, snapshot))),
+            ),
+        }
+    }
+}
+
+fn decode_python_state(resource: &PluginState, snapshot: plugin_state::Snapshot) -> ScopeState {
+    let mut state = ScopeState {
+        revision: Some(snapshot.revision),
+        ..ScopeState::default()
+    };
+    if let Some(bytes) = snapshot.bytes {
+        match plugin_state::decode(&bytes, resource.format) {
+            Ok(values) => state.values = values,
+            Err(error) => {
+                log::error!("plugin_state: decode {}: {error}", resource.path.display());
+                state.error = Some(error);
+            }
+        }
+    }
+    state
+}
+
+// Keep file addresses in the host log. The file service and atomic writer
+// attach them to their diagnostics, which the standalone CLI also prints.
+fn state_file_error(action: &str, error: &str) -> String {
+    log::error!("plugin_state: {error}");
+    let os_error = error
+        .rsplit_once(" (os error ")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse().ok());
+    if let Some(code) = os_error {
+        return format!("{action} {}", std::io::Error::from_raw_os_error(code));
+    }
+    if error.ends_with("is not a regular file") {
+        return format!("{action} The state file is not a regular file.");
+    }
+    if error.contains("escapes its ") {
+        return format!("{action} The state directory resolves outside its scope.");
+    }
+    action.to_owned()
 }
 
 fn read_python_state(
@@ -2227,42 +2324,34 @@ fn read_python_state(
     format: StateFormat,
     root: &Path,
 ) -> ScopeState {
-    let resource = PluginState::resolve(scope, plugin_id, format, root);
-    let (resource, snapshot) = match resource.and_then(|resource| {
-        let snapshot = resource.read()?;
-        Ok((resource, snapshot))
-    }) {
-        Ok(read) => read,
+    let resource = match PluginState::resolve(scope, plugin_id, format, root) {
+        Ok(resource) => resource,
         Err(error) => {
             return ScopeState {
-                error: Some(error),
+                error: Some(state_file_error("Could not read state.", &error)),
                 ..ScopeState::default()
             }
         }
     };
-    let mut state = ScopeState {
-        revision: Some(snapshot.revision),
-        ..ScopeState::default()
-    };
-    let hit = if let Some(bytes) = snapshot.bytes {
-        match plugin_state::decode(&bytes, format) {
-            Ok(values) => {
-                let hit = Some((bytes.len(), values.len()));
-                state.values = values;
-                hit
+    let mut state = match resource.read() {
+        Ok(snapshot) => {
+            let byte_count = snapshot.bytes.as_ref().map(Vec::len);
+            let state = decode_python_state(&resource, snapshot);
+            if state.error.is_none() {
+                let hit = byte_count.map(|count| (count, state.values.len()));
+                log::info!(
+                    "{}",
+                    format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
+                );
             }
-            Err(error) => {
-                state.error = Some(format!("state file {}: {error}", resource.path.display()));
-                return state;
-            }
+            state
         }
-    } else {
-        None
+        Err(error) => ScopeState {
+            error: Some(state_file_error("Could not read state.", &error)),
+            ..ScopeState::default()
+        },
     };
-    log::info!(
-        "{}",
-        format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
-    );
+    state.resource = Some(resource);
     state
 }
 
@@ -2327,7 +2416,7 @@ fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeS
         .state_scopes
         .iter()
         .map(|&scope| {
-            let state = read_python_state(
+            let mut state = read_python_state(
                 &config.plugin_id,
                 scope,
                 config.state_format,
@@ -2339,6 +2428,7 @@ fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeS
                     config.plugin_id
                 );
             }
+            state.binding = uuid::Uuid::new_v4().to_string();
             (scope, state)
         })
         .collect()
@@ -2951,6 +3041,10 @@ impl LivePythonPane {
         let runtime = WasmPythonRuntime::launch(&config)?;
         drop(start);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
+        let (state_save_tx, state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&repaint))),
+            "plugin_state_save",
+        );
         let wake_schedule: WakeSchedule = Arc::new(Mutex::new(WakeScheduleState::default()));
         let decoder = PythonOutputDecoder::spawn(
             &runtime,
@@ -3028,6 +3122,11 @@ impl LivePythonPane {
             perf_ui_render: std::time::Duration::ZERO,
             perf_canvas_render: std::time::Duration::ZERO,
             persisted_states,
+            state_save_tx,
+            state_save_rx,
+            state_saves: VecDeque::new(),
+            next_state_save: 0,
+            deferred_state_notices: HashSet::new(),
             context_root,
             http_tx,
             http_rx,
@@ -3224,6 +3323,7 @@ impl LivePythonPane {
             );
             self.context_root = root.to_path_buf();
             if self.config.state_scopes.contains(&StateScope::Context) {
+                self.deferred_state_notices.remove(&StateScope::Context);
                 self.refresh_state(StateScope::Context, "retarget");
             }
         }
@@ -3580,6 +3680,7 @@ impl LivePythonPane {
     }
 
     fn drain_runtime(&mut self) {
+        self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
         while let Ok((request_id, response)) = self.http_rx.try_recv() {
@@ -3914,14 +4015,7 @@ impl LivePythonPane {
                 }
             }
             Some("close_self") => self.wants_close = true,
-            Some("save_plugin_state") => self.save_state(
-                message.get("scope"),
-                message.get("payload"),
-                message
-                    .get("state_generation")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default(),
-            ),
+            Some("save_plugin_state") => self.save_state(&message),
             Some("file_read") => self.handle_file_read(&message),
             Some("file_write") => self.handle_file_write(&message),
             Some("open_file_picker") => self.handle_open_file_picker(&message),
@@ -5194,6 +5288,21 @@ impl LivePythonPane {
             .iter()
             .map(|(scope, state)| (scope.as_str(), state.generation))
             .collect();
+        let state_bindings: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), &state.binding))
+            .collect();
+        let state_revisions: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| {
+                (
+                    scope.as_str(),
+                    state.revision.map(|revision| revision.to_string()),
+                )
+            })
+            .collect();
         log::info!(
             "plugin::{}: sending Python init size={}x{}",
             self.plugin_id,
@@ -5210,6 +5319,8 @@ impl LivePythonPane {
             "states": self.states_json(),
             "state_scopes": self.scope_names(),
             "state_generations": state_generations,
+            "state_bindings": state_bindings,
+            "state_revisions": state_revisions,
             "theme": {},
             "args": self.config.launch_args,
             "command_handlers": self.origin.command_handlers(),
@@ -5307,25 +5418,39 @@ impl LivePythonPane {
         }
     }
 
-    fn send_state_changed(&self, scope: StateScope, source: &str, error: Option<&str>) {
-        if let Some(state) = self
-            .persisted_states
-            .get(&scope)
-            .filter(|_| self.initialized)
-        {
-            self.send_to_runtime(&json!({
-                "type": "state_changed",
-                "scope": scope.as_str(),
-                "payload": state.values,
-                "error": error.or(state.error.as_deref()),
-                "source": source,
-                "state_generation": state.generation,
-            }));
+    fn send_state_changed(
+        &self,
+        scope: &str,
+        source: &str,
+        state: &ScopeState,
+        save_id: Option<u64>,
+        reason: Option<&str>,
+    ) {
+        if !self.initialized {
+            return;
+        }
+        let mut event = json!({
+            "type": "state_changed",
+            "scope": scope,
+            "binding": state.binding,
+            "payload": state.values,
+            "revision": state.revision.map(|revision| revision.to_string()),
+            "error": reason.or(state.error.as_deref()),
+            "source": source,
+            "state_generation": state.generation,
+        });
+        if let Some(id) = save_id {
+            event["save_id"] = json!(id);
+        }
+        if let Err(error) = self.runtime.send(&event) {
+            log::error!(
+                "plugin::{}: state_changed source={source} scope={scope} save_id={save_id:?} delivery failed: {error}",
+                self.plugin_id
+            );
         }
     }
 
-    /// Reload the newest snapshot after a watcher notification, a stale save,
-    /// or a context address change. Only watcher echoes may be skipped.
+    /// Re-read after a watcher notification or a context address change.
     fn refresh_state(&mut self, scope: StateScope, source: &str) {
         let mut fresh = read_python_state(
             &self.plugin_id,
@@ -5348,120 +5473,251 @@ impl LivePythonPane {
             }
         }
         fresh.generation = cached.generation + u64::from(self.initialized);
+        fresh.binding = if source == "retarget" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            cached.binding.clone()
+        };
         *cached = fresh;
-        self.send_state_changed(scope, source, None);
+        self.send_state_changed(
+            scope.as_str(),
+            source,
+            &self.persisted_states[&scope],
+            None,
+            None,
+        );
     }
 
-    /// Re-read one declared scope after a watcher notification.
+    /// While a save is pending, a filesystem notice may be its own rename.
+    /// Observe it after the ordered result so it cannot invalidate that save's
+    /// dependent edit or replace a newer snapshot with an older completion.
     pub fn apply_external_state(&mut self, scope: StateScope) {
-        if self.config.state_scopes.contains(&scope) {
-            self.refresh_state(scope, "external");
-        } else {
+        let Some(state) = self.persisted_states.get(&scope) else {
             log::warn!(
                 "plugin::{}: external state change for undeclared scope '{}' ignored",
                 self.plugin_id,
                 scope.as_str()
             );
+            return;
+        };
+        if self
+            .state_saves
+            .iter()
+            .any(|save| save.base.binding == state.binding)
+        {
+            self.deferred_state_notices.insert(scope);
+        } else {
+            self.refresh_state(scope, "external");
         }
     }
 
-    fn save_state(&mut self, scope_raw: Option<&Value>, payload: Option<&Value>, generation: u64) {
-        let Some(payload) = payload.and_then(Value::as_object) else {
-            return;
+    fn save_state(&mut self, message: &Value) {
+        let scope = message.get("scope").and_then(Value::as_str).unwrap_or("");
+        let save_id = message.get("save_id").and_then(Value::as_u64);
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope))
+            .cloned();
+
+        let mut pending = PendingStateSave {
+            sequence: self.next_state_save,
+            scope: scope.to_owned(),
+            save_id,
+            base: base.clone().unwrap_or_default(),
+            outcome: None,
         };
-        let scope = match scope_raw
+        self.next_state_save += 1;
+        if let Err(outcome) = self.queue_state_save(message, base, pending.sequence, save_id) {
+            pending.outcome = Some(outcome);
+        }
+        self.state_saves.push_back(pending);
+        self.drain_state_save_results();
+    }
+
+    fn queue_state_save(
+        &self,
+        message: &Value,
+        base: Option<ScopeState>,
+        sequence: u64,
+        save_id: Option<u64>,
+    ) -> Result<(), StateSaveOutcome> {
+        use StateSaveOutcome::{Conflict, WriteError};
+        if save_id.is_none() {
+            return Err(WriteError("Missing or invalid state save ID.".into()));
+        }
+        let base = base.ok_or_else(|| WriteError("The state scope is not declared.".into()))?;
+        if message.get("binding").and_then(Value::as_str) != Some(&base.binding) {
+            return Err(Conflict(
+                "The state binding changed. Review and retry.".into(),
+                None,
+            ));
+        }
+        if let Some(error) = base.error {
+            return Err(WriteError(error));
+        }
+        let expected: Revision = message
+            .get("expected_revision")
             .and_then(Value::as_str)
-            .map(StateScope::parse)
-            .transpose()
+            .ok_or_else(|| WriteError("Missing expected state revision.".into()))?
+            .parse()
+            .map_err(|error: &str| WriteError(error.into()))?;
+        let payload = message
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| WriteError("State values must be a JSON object.".into()))?;
+        let resource = base
+            .resource
+            .ok_or_else(|| WriteError("The state file is unavailable.".into()))?;
+        let mailbox = self.state_save_tx.clone();
+        plugin_state::enqueue_save(
+            resource.directory().to_path_buf(),
+            Box::new(move || {
+                let outcome = StateSaveOutcome::commit(resource, expected, payload);
+                if mailbox.send((sequence, outcome)).is_err() {
+                    log::info!("plugin_state: pane closed before save result could be delivered");
+                }
+            }),
+        )
+        .map_err(WriteError)
+    }
+
+    fn drain_state_save_results(&mut self) {
+        while let Ok((sequence, outcome)) = self.state_save_rx.try_recv() {
+            if let Some(save) = self
+                .state_saves
+                .iter_mut()
+                .find(|save| save.sequence == sequence)
+            {
+                save.outcome = Some(outcome);
+            }
+        }
+        let mut delivered = false;
+        while self
+            .state_saves
+            .front()
+            .is_some_and(|save| save.outcome.is_some())
         {
-            Ok(scope) => scope.unwrap_or_else(|| self.default_scope()),
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected: {error}",
-                    self.plugin_id
-                );
-                return;
-            }
-        };
-        let Some(cached) = self.persisted_states.get(&scope) else {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected: scope '{}' is not declared",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        };
-        if generation != cached.generation {
-            log::info!(
-                "plugin::{}: save from superseded state snapshot rejected for scope={}",
-                self.plugin_id,
-                scope.as_str()
-            );
-            self.send_state_changed(scope, "conflict", None);
-            return;
+            delivered = true;
+            let Some(mut save) = self.state_saves.pop_front() else {
+                break;
+            };
+            let Some(outcome) = save.outcome.take() else {
+                break;
+            };
+            self.deliver_state_save_result(save, outcome);
         }
-        if cached.error.is_some() {
-            self.send_state_changed(scope, "write_error", None);
-            return;
+        if delivered {
+            for scope in std::mem::take(&mut self.deferred_state_notices) {
+                self.apply_external_state(scope);
+            }
         }
-        let Some(expected) = cached.revision else {
-            return;
+    }
+
+    fn deliver_state_save_result(&mut self, save: PendingStateSave, outcome: StateSaveOutcome) {
+        let mut state = save.base;
+        let cached = StateScope::parse(&save.scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get_mut(&scope))
+            .filter(|cached| cached.binding == state.binding);
+        if let Some(cached) = cached.as_ref() {
+            state = (*cached).clone();
+        }
+        let (source, reason) = match outcome {
+            StateSaveOutcome::Saved(revision, values, byte_count) => {
+                if let Some(resource) = &state.resource {
+                    log::info!(
+                        "{}",
+                        format_python_state_persist_trace(
+                            &self.plugin_id,
+                            resource.scope,
+                            resource.format,
+                            &resource.path,
+                            byte_count,
+                            state.revision != Some(Revision::Missing),
+                        )
+                    );
+                }
+                state.revision = Some(revision);
+                state.values = values;
+                state.error = None;
+                state.generation += 1;
+                ("saved", None)
+            }
+            StateSaveOutcome::Conflict(reason, observed) => {
+                if let Some(observed) = observed {
+                    if state.revision != observed.revision || state.error != observed.error {
+                        state.generation += 1;
+                        state.revision = observed.revision;
+                        state.error = observed.error;
+                        if state.error.is_none() {
+                            state.values = observed.values;
+                        }
+                    }
+                }
+                ("conflict", Some(reason))
+            }
+            StateSaveOutcome::WriteError(reason) => ("write_error", Some(reason)),
         };
-        let result = (|| {
-            let resource = PluginState::resolve(
-                scope,
-                &self.plugin_id,
-                self.config.state_format,
-                &self.context_root,
-            )
-            .map_err(CommitError::Failed)?;
-            let bytes =
-                plugin_state::encode(payload, resource.format).map_err(CommitError::Failed)?;
-            let revision = resource.commit(expected, &bytes)?;
-            Ok((resource.path, revision, bytes.len()))
-        })();
-        match result {
-            Ok((path, revision, byte_count)) => {
-                self.persisted_states.insert(
-                    scope,
-                    ScopeState {
-                        values: payload.clone(),
-                        revision: Some(revision),
-                        generation,
-                        error: None,
-                    },
-                );
-                log::info!(
-                    "{}",
-                    format_python_state_persist_trace(
-                        &self.plugin_id,
-                        scope,
-                        self.config.state_format,
-                        &path,
-                        byte_count,
-                        expected != Revision::Missing,
-                    )
-                );
+        if let Some(cached) = cached {
+            *cached = state.clone();
+        }
+        log::info!(
+            "plugin::{}: state save scope={} id={:?} result={source} reason={reason:?}",
+            self.plugin_id,
+            save.scope,
+            save.save_id
+        );
+        self.send_state_changed(&save.scope, source, &state, save.save_id, reason.as_deref());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_state_save_for_test(&mut self) -> Value {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        loop {
+            if let Ok(DecodedOutput::Message { value, .. }) = self.decoder.try_recv() {
+                if value["type"] == "save_plugin_state" {
+                    return value;
+                }
+                self.handle_message(value);
             }
-            Err(CommitError::Conflict) => self.refresh_state(scope, "conflict"),
-            Err(CommitError::Failed(error)) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state failed: {error}",
-                    self.plugin_id
-                );
-                self.send_state_changed(scope, "write_error", Some(&error));
-            }
+            assert!(
+                Instant::now() < deadline,
+                "Python guest did not emit a state save"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn submit_state_save_for_test(&mut self, save: Value) {
+        self.handle_message(save);
+    }
+
+    #[cfg(test)]
     fn save_synced_state(&mut self, scope: Option<&Value>, payload: Option<&Value>) {
-        let generation = scope
+        let scope = scope
             .and_then(Value::as_str)
-            .and_then(|name| StateScope::parse(name).ok())
-            .and_then(|scope| self.persisted_states.get(&scope))
-            .map_or(0, |state| state.generation);
-        self.save_state(scope, payload, generation);
+            .unwrap_or(self.default_scope().as_str());
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope));
+        self.save_state(&json!({
+            "scope": scope, "binding": base.map(|base| &base.binding),
+            "expected_revision": base.and_then(|base| base.revision).map(|rev| rev.to_string()),
+            "save_id": self.next_state_save, "payload": payload,
+        }));
+        while !self.state_saves.is_empty() {
+            let (sequence, outcome) = self.state_save_rx.recv().unwrap();
+            if let Some(save) = self
+                .state_saves
+                .iter_mut()
+                .find(|save| save.sequence == sequence)
+            {
+                save.outcome = Some(outcome);
+            }
+            self.drain_state_save_results();
+        }
     }
 
     fn fire_due_timers(&mut self) {
@@ -5968,6 +6224,8 @@ impl LivePythonPane {
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
         self.initialized = false;
+        self.state_saves.clear();
+        self.deferred_state_notices.clear();
         self.presence = PanePresence::default();
         self.ready = false;
         self.frame_scheduler.reset(std::time::Instant::now());
@@ -11607,10 +11865,10 @@ mod tests {
         }
         std::fs::write(
             &config.entry,
-            "from plexi_sdk.effects import SetTitle\n\
+            "from plexi_sdk.effects import PersistState, SetTitle\n\
              from plexi_sdk.events import StateChanged\n\
              from plexi_sdk.ui import Text\n\
-             def init(size, args): return []\n\
+             def init(size, args): return [PersistState({'value': 'stale'})]\n\
              def update(event):\n\
              \x20   if isinstance(event, StateChanged):\n\
              \x20       return [SetTitle(event.source + ':' + event.values['value'])]\n\
@@ -11619,11 +11877,9 @@ mod tests {
         .unwrap();
         let mut pane = LivePythonPane::launch_for_test(config).unwrap();
         pane.background_tick();
+        let save = pane.take_state_save_for_test();
         pane.set_context_root(new_root.path());
-        pane.handle_message(json!({
-            "type": "save_plugin_state", "scope": "context", "state_generation": 0,
-            "payload": {"value": "stale"}
-        }));
+        pane.submit_state_save_for_test(save);
 
         assert_eq!(std::fs::read(&old_file).unwrap(), original);
         assert_eq!(std::fs::read(&new_file).unwrap(), original);

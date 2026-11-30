@@ -1,8 +1,28 @@
 use super::primitives::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+
+/// Live state information supplied with Init.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Default)]
+pub struct InitState {
+    /// Declared state scopes in manifest order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_scopes: Vec<String>,
+    /// Confirmed values by declared state scope.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub states: HashMap<String, serde_json::Value>,
+    /// Opaque identities of the live state bindings by scope.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub state_bindings: HashMap<String, String>,
+    /// Observed file revisions by scope. Null when the file could not be read.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub state_revisions: HashMap<String, Option<String>>,
+    /// Observation generations by scope.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub state_generations: HashMap<String, u64>,
+}
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -47,6 +67,8 @@ pub enum PlexiEvent {
         /// Omitted in live (non-headless) Init events.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<serde_json::Value>,
+        #[serde(flatten)]
+        state_info: Box<InitState>,
         /// Initial pane width in logical pixels. Plugins use this to size
         /// layout before the first Resize event arrives.
         #[serde(default)]
@@ -255,20 +277,27 @@ pub enum PlexiEvent {
     /// Sent at startup with persisted plugin state (workspace if available, else global).
     /// Also usable from `pgap_test_harness` to seed deterministic state.
     InjectState { payload: serde_json::Value },
-    /// A state scope's backing file changed outside the plugin's own persist
-    /// flow — an external edit, or a persist the plugin lost to a concurrent
-    /// external write (disk wins; the dropped persist is answered with this
-    /// event). `payload` is the scope's full on-disk value set; the SDK
-    /// replaces the scope wholesale (deleted keys vanish — never a merge).
-    /// `error` is set when the file exists but could not be decoded; the
-    /// previous values are kept in that case and persists to the scope are
-    /// blocked until a successful re-read.
+    /// A confirmed state snapshot or terminal result of a save.
+    /// A saved result means the temporary file synced and the rename succeeded.
     StateChanged {
         scope: String,
+        /// Full confirmed values for the scope.
         payload: serde_json::Value,
+        /// Reason for a conflict, write failure, or invalid backing file.
         #[serde(default)]
         error: Option<String>,
+        /// One of saved, conflict, write_error, external, or retarget.
         source: String,
+        /// Opaque identity of the state binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
+        /// Observed revision, if readable.
+        #[serde(default)]
+        revision: Option<String>,
+        /// Save ID echoed on terminal results. External and retarget omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_id: Option<u64>,
+        /// Observation generation for this scope.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state_generation: Option<u64>,
     },
@@ -744,6 +773,7 @@ mod tests {
             state: None,
             width: 800.0,
             height: 450.0,
+            state_info: Default::default(),
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

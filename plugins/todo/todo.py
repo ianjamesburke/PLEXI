@@ -71,6 +71,9 @@ def _data() -> dict:
         "selected": _clamp(items, int(state.get("selected", 0) or 0)),
         "adding": bool(state.get("adding", False)),
         "draft": str(state.get("draft", "") or ""),
+        "draft_version": state.get("draft_version", 0),
+        "submissions": state.get("submissions", []),
+        "save_error": state.get("save_error", ""),
     }
 
 
@@ -92,7 +95,7 @@ def _ui_effects(data: dict) -> list:
     ]
 
 
-def _item_effects(data: dict) -> list:
+def _item_effects(data: dict, *, draft_version: int | None = None) -> list:
     """The items changed: re-render the checklist and persist it to disk."""
     data["selected"] = _clamp(data["items"], data["selected"])
     document = render_checklist(
@@ -100,7 +103,10 @@ def _item_effects(data: dict) -> list:
     )
     return [
         PersistState({"document": document}),
-        SetState({"selected": data["selected"], "adding": data["adding"], "draft": data["draft"]}),
+        SetState({
+            "selected": data["selected"], "adding": data["adding"], "draft": data["draft"],
+            "submissions": [*data["submissions"], draft_version], "save_error": "",
+        }),
         SetStatus(_status(data)),
     ]
 
@@ -111,8 +117,6 @@ def _add(data: dict, text: str) -> dict:
         data["items"].append({"text": text, "done": False})
         data["selected"] = len(data["items"]) - 1
         log.info(f"todo: added item ({len(data['items'])} total)")
-    data["adding"] = False
-    data["draft"] = ""
     return data
 
 
@@ -160,25 +164,38 @@ def update(event) -> list:
     if handled is not None:
         return handled
 
-    if isinstance(event, StateChanged):
-        if event.error:
-            log.warn(f"todo: state file error: {event.error}")
-            return [SetStatus(f"todo: {event.error}")]
-        log.info("todo: external write to the state file repainted the list")
-        return [SetStatus(_status(_data()))]
-
     data = _data()
+    if isinstance(event, StateChanged):
+        changes = {}
+        # The SDK dispatches each effect's result in order within this scope.
+        # Only a result for the submitted version may clear an Add draft.
+        if event.save_id is not None and data["submissions"]:
+            submitted, *remaining = data["submissions"]
+            changes["submissions"] = remaining
+            if event.source == "saved" and submitted == data["draft_version"]:
+                changes.update(adding=False, draft="")
+        if event.error:
+            log.warn(f"todo: state save or refresh failed: {event.error}")
+            changes["save_error"] = event.error
+        return [SetState(changes), SetStatus(_status(data))]
 
     if isinstance(event, UiValueChange) and event.handler_id == DRAFT:
-        data["draft"] = event.value
-        return [SetState({"draft": data["draft"]})]
+        return [SetState({"draft": event.value, "draft_version": data["draft_version"] + 1})]
 
     action = event.handler_id if isinstance(event, UiAction) else None
     key = event.key if isinstance(event, KeyEvent) and event.pressed else None
 
+    adding_pending = any(version is not None for version in data["submissions"])
     if action == ADD:
-        return _item_effects(_add(data, data["draft"]))
+        if (
+            not data["adding"] or adding_pending or not data["draft"].strip()
+            or (data["save_error"] and data["submissions"])
+        ):
+            return []
+        return _item_effects(_add(data, data["draft"]), draft_version=data["draft_version"])
     if action == CANCEL or (data["adding"] and key == "escape"):
+        if adding_pending:
+            return []
         data["adding"] = False
         data["draft"] = ""
         return _ui_effects(data)
@@ -220,17 +237,22 @@ def update(event) -> list:
 
 def view():
     data = _data()
+    error = [Text(data["save_error"])] if data["save_error"] else []
     if data["adding"]:
+        saving = any(version is not None for version in data["submissions"])
+        label = "Saving…" if saving else "Retry" if error else "Add"
+        retry_waits = bool(error and data["submissions"])
         return Column([
             SurfaceHeader("Todo", "New item"),
             # autofocus: the field takes the cursor the frame the form appears.
             FormField("todo-draft", "Item", placeholder="What needs doing?",
                       value=data["draft"], autofocus=True,
                       on_change=DRAFT, on_submit=ADD),
-            Actions([Button("Add", ADD, style="primary", disabled=not data["draft"].strip()),
-                     Button("Cancel", CANCEL, style="ghost")]),
+            *error,
+            Actions([Button(label, ADD, style="primary", disabled=saving or retry_waits or not data["draft"].strip()),
+                     Button("Cancel", CANCEL, style="ghost", disabled=saving)]),
             Spacer(grow=True),
-            FooterKeys([("↩", "add"), ("esc", "cancel")]),
+            FooterKeys([("↩", "retry" if error else "add"), ("esc", "cancel")]),
         ], grow=True)
 
     rows = [
@@ -243,6 +265,7 @@ def view():
     ]
     return Column([
         SurfaceHeader("Todo", _status(data)),
+        *error,
         SelectList(rows, selected_idx=data["selected"], on_select=SELECT) if rows
         else Text("Nothing yet — press a to add an item.", size=13.0),
         Spacer(grow=True),

@@ -835,6 +835,129 @@ mod tests {
         h.run_steps(2);
     }
 
+    #[test]
+    fn todo_add_while_state_directory_is_locked() {
+        for outcome in ["saved", "conflict", "write_error"] {
+            todo_add_with_locked_state(outcome, None);
+        }
+    }
+
+    #[test]
+    fn screenshot_todo_retained_draft_after_write_error() {
+        todo_add_with_locked_state("write_error", Some(&evidence_png!()));
+    }
+
+    fn todo_add_with_locked_state(outcome: &str, screenshot: Option<&str>) {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+        use crate::host::state_scope::{state_file, StateFormat, StateScope};
+        use std::os::unix::fs::PermissionsExt;
+
+        #[track_caller]
+        fn wait_for(h: &mut PlexiUiHarness, label: &str) {
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(6));
+            loop {
+                h.step();
+                if h.host_has_label(label) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Todo UI did not show {label:?}. Painted: {:?}",
+                    painted_texts(h)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        const DRAFT: &str = "Keep this draft";
+        const DRAFT_BYTES: &str = "- [ ] Keep this draft\n";
+        let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
+        let root = h.workspace_root().to_path_buf();
+        let file = state_file(StateScope::Context, "todo", StateFormat::Markdown, &root).unwrap();
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        h.with_app_mut(|app| {
+            let context = app.windows[app.active_window].context_id;
+            app.set_context_root(root, Some(context));
+        });
+        let todo = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
+        let pane = h.open_view_at(&todo, &[]).unwrap();
+        h.wait_for_view_frame(pane, Duration::from_secs(10))
+            .unwrap();
+        h.focus_pane(pane).unwrap();
+        injected(&mut h, key_tap(egui::Key::A));
+        wait_for(&mut h, "Cancel");
+        injected(&mut h, vec![egui::Event::Text(DRAFT.into())]);
+
+        let held = hold_directory_lock(directory);
+        injected(&mut h, key_tap(egui::Key::Enter));
+        wait_for(&mut h, "Saving…");
+        assert!(
+            !file.exists(),
+            "the worker cannot write while the lock is held"
+        );
+
+        // A separate host action completes before the child releases its lock.
+        let other_root = h.workspace_root().to_path_buf();
+        let other = h
+            .open_target(HarnessOpenTarget::Builtin {
+                id: "button-gallery-fixture",
+                cwd: &other_root,
+                args: &[],
+            })
+            .unwrap();
+        h.focus_pane(other).unwrap();
+        h.step();
+        assert_eq!(h.with_app(|app| app.active_focused_pane_id()), Some(other));
+        h.close_pane(other).unwrap();
+        h.focus_pane(pane).unwrap();
+        wait_for(&mut h, "Saving…");
+        assert!(painted_texts(&mut h).iter().any(|(_, text)| text == DRAFT));
+
+        let winner = "- [x] Changed elsewhere\n";
+        if outcome == "conflict" {
+            // Model an editor that writes while the lock holder is active.
+            crate::platform::fs::atomic_write(&file, winner.as_bytes()).unwrap();
+        } else if outcome == "write_error" {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        held.release();
+
+        if outcome == "saved" {
+            wait_for(&mut h, "Add item");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), DRAFT_BYTES);
+        } else {
+            wait_for(&mut h, "Retry");
+            let reason = if outcome == "conflict" {
+                "state changed since"
+            } else {
+                "Permission denied"
+            };
+            assert!(painted_texts(&mut h)
+                .iter()
+                .any(|(_, text)| text.contains(reason)));
+            assert!(painted_texts(&mut h).iter().any(|(_, text)| text == DRAFT));
+            if outcome == "write_error" {
+                assert!(!file.exists());
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                if let Some(path) = screenshot {
+                    h.save_screenshot(path).unwrap();
+                }
+            } else {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), winner);
+            }
+            injected(&mut h, key_tap(egui::Key::Enter));
+            wait_for(&mut h, "Add item");
+            let document = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(document.matches(DRAFT).count(), 1);
+            if outcome == "conflict" {
+                assert!(document.contains(winner));
+            }
+        }
+    }
+
     fn key_tap(key: egui::Key) -> Vec<egui::Event> {
         [true, false]
             .map(|pressed| egui::Event::Key {

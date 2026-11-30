@@ -114,13 +114,18 @@ def test_persist_does_not_include_pane_only_values(tmp_path):
         proc.kill()
 
 
-def test_todo_write_error_restores_the_durable_checklist():
-    from plexi_sdk import events, state
-    from plexi_sdk._v3_runtime import PluginRuntime
+def test_todo_write_error_restores_the_durable_checklist(monkeypatch):
+    from plexi_sdk import events, state, tools
+    from plexi_sdk import _v3_runtime
     from plexi_sdk.effects import SetState
 
+    monkeypatch.setattr(tools, "_REGISTRY", {})
+
+    messages = []
+    monkeypatch.setattr(_v3_runtime, "_emit", messages.append)
+
     todo = Path(__file__).resolve().parents[3] / "plugins/todo/todo.py"
-    runtime = PluginRuntime(todo)
+    runtime = _v3_runtime.PluginRuntime(todo)
     unchecked = "- [ ] buy milk\n"
     runtime._handle_init({
         "protocol": "pgap/5",
@@ -144,6 +149,7 @@ def test_todo_write_error_restores_the_durable_checklist():
         "scope": "context",
         "source": "write_error",
         "error": "state directory is busy",
+        "save_id": _find_events(messages, "save_plugin_state")[0]["save_id"],
         "state_generation": 0,
         "payload": {"document": unchecked},
     })
@@ -219,3 +225,98 @@ def test_undeclared_scope_never_persists(tmp_path):
         assert saves == [], "an undeclared scope must not emit a persist"
     finally:
         proc.kill()
+
+
+def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
+    from plexi_sdk import events, state, tools
+    from plexi_sdk import _v3_runtime
+
+    messages = []
+    monkeypatch.setattr(tools, "_REGISTRY", {})
+    monkeypatch.setattr(_v3_runtime, "_emit", messages.append)
+    todo = Path(__file__).resolve().parents[3] / "plugins/todo/todo.py"
+    runtime = _v3_runtime.PluginRuntime(todo)
+    initial = "- [ ] A\n- [ ] B\n"
+    runtime._handle_init({
+        "protocol": "pgap/5",
+        "state_scopes": ["context"],
+        "states": {"context": {"document": initial}},
+        "state_bindings": {"context": "binding"},
+        "state_revisions": {"context": "initial"},
+        "state_generations": {"context": 3},
+    })
+    outcomes = []
+    update = runtime._module.update
+
+    def record(event):
+        if isinstance(event, events.StateChanged):
+            outcomes.append(event)
+        return update(event)
+
+    runtime._module.update = record
+    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.KeyEvent("down"))
+    runtime._dispatch(events.KeyEvent("space"))
+    saves = _find_events(messages, "save_plugin_state")
+    assert len(saves) == 1
+    assert saves[0]["expected_revision"] == "initial"
+    assert saves[0]["payload"] == {"document": "- [x] A\n- [ ] B\n"}
+
+    def reply(save, source, document, generation, revision, error=None):
+        runtime._handle_state_changed({
+            "scope": "context", "binding": "binding", "source": source,
+            "save_id": save["save_id"], "error": error, "revision": revision,
+            "state_generation": generation, "payload": {"document": document},
+        })
+
+    reply(saves[0], "write_error", initial, 3, "initial", "disk full")
+    assert [event.source for event in outcomes] == ["write_error", "conflict"]
+    assert outcomes[1].attempted == {"document": "- [x] A\n- [x] B\n"}
+    assert state.get("document") == initial
+
+    runtime._dispatch(events.KeyEvent("space"))
+    retry = _find_events(messages, "save_plugin_state")[-1]
+    second_saved = "- [ ] A\n- [x] B\n"
+    assert retry["expected_revision"] == "initial"
+    assert retry["payload"] == {"document": second_saved}
+    reply(retry, "saved", second_saved, 4, "saved")
+    reply(saves[0], "write_error", initial, 3, "initial", "disk full")
+    assert len(outcomes) == 3
+    assert state.get("document") == second_saved
+
+    runtime._dispatch(events.KeyEvent("up"))
+    runtime._dispatch(events.KeyEvent("space"))
+    next_save = _find_events(messages, "save_plugin_state")[-1]
+    assert next_save["expected_revision"] == "saved"
+    assert next_save["payload"] == {"document": "- [x] A\n- [x] B\n"}
+
+
+def test_publication_follows_its_save_and_precedes_the_dependent_save(tmp_path, monkeypatch):
+    from plexi_sdk import _v3_runtime
+    from plexi_sdk.effects import EmitEvent, PersistState
+
+    messages = []
+    monkeypatch.setattr(_v3_runtime, "_emit", messages.append)
+    runtime = _v3_runtime.PluginRuntime(_write_app(tmp_path, ""))
+    runtime._handle_init({
+        "protocol": "pgap/5",
+        "state_bindings": {"global": "binding"},
+        "state_revisions": {"global": "missing"},
+    })
+    runtime._apply_effects([
+        PersistState({"outbox": ["move"]}),
+        EmitEvent("move", "player", "Moved", "game", "1"),
+        PersistState({"outbox": []}),
+    ])
+    assert [m["type"] for m in messages] == ["ready", "save_plugin_state"]
+    save = messages[-1]
+    runtime._handle_state_changed({
+        "scope": "global", "binding": "binding", "source": "saved",
+        "save_id": save["save_id"], "revision": "observed", "state_generation": 1,
+        "payload": save["payload"],
+    })
+    assert [m["type"] for m in messages if m["type"] != "schedule_render"] == [
+        "ready", "save_plugin_state", "emit_event", "save_plugin_state",
+    ]
+    assert messages[-1]["expected_revision"] == "observed"
+    assert messages[-1]["payload"] == {"outbox": []}

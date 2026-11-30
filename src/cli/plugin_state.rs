@@ -655,7 +655,11 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), winner);
     }
 
-    fn launch_python_state_view(app: &Path, root: &Path) -> crate::host::wasm_python::LivePythonPane {
+    fn launch_python_state_view(
+        app: &Path,
+        root: &Path,
+        observe_only: bool,
+    ) -> crate::host::wasm_python::LivePythonPane {
         use crate::host::wasm_python::{LivePythonPane, PythonLaunchConfig};
 
         let entry = app.join("main.py");
@@ -665,10 +669,17 @@ mod tests {
              from plexi_sdk.effects import PersistState, SetTitle\n\
              from plexi_sdk.events import KeyEvent, StateChanged\n\
              from plexi_sdk.ui import Text\n\
-             def init(size, args): return [SetTitle(str(state.get('count')))]\n\
+             observe_only = False\n\
+             def init(size, args):\n\
+             \x20   global observe_only\n\
+             \x20   observe_only = bool(args)\n\
+             \x20   return [SetTitle(str(state.get('count')))]\n\
              def update(event):\n\
              \x20   if isinstance(event, StateChanged):\n\
-             \x20       return [PersistState({'seen_by_python': state.get('count')})]\n\
+             \x20       if observe_only:\n\
+             \x20           return [SetTitle(f'{event.source}:{event.save_id}:{state.get(\"count\")}')]\n\
+             \x20       if event.source == 'external':\n\
+             \x20           return [PersistState({'seen_by_python': state.get('count')})]\n\
              \x20   if isinstance(event, KeyEvent) and event.pressed:\n\
              \x20       return [PersistState({'count': state.get('count') + 1})]\n\
              def view(): return Text('state')\n",
@@ -679,7 +690,7 @@ mod tests {
             plugin_dir: app.to_path_buf(),
             entry,
             module_name: "main".into(),
-            launch_args: Vec::new(),
+            launch_args: observe_only.then(|| "observe".into()).into_iter().collect(),
             workspace_root: app.to_path_buf(),
             capabilities: Vec::new(),
             declared_capabilities: Vec::new(),
@@ -731,7 +742,7 @@ mod tests {
         let root = tempdir().unwrap();
         let app = tempdir().unwrap();
         let resource = seed_python_state(root.path());
-        let mut pane = launch_python_state_view(app.path(), root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path(), false);
         wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "1");
 
         assert_eq!(
@@ -758,7 +769,7 @@ mod tests {
         let root = tempdir().unwrap();
         let app = tempdir().unwrap();
         let resource = seed_python_state(root.path());
-        let mut pane = launch_python_state_view(app.path(), root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path(), false);
         wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "1");
         replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
         pane.apply_external_state(StateScope::Context);
@@ -792,12 +803,117 @@ mod tests {
         let root = tempdir().unwrap();
         let app = tempdir().unwrap();
         let resource = seed_python_state(root.path());
-        let mut pane = launch_python_state_view(app.path(), root.path());
+        let mut pane = launch_python_state_view(app.path(), root.path(), false);
         replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
         let (mut watcher, _notices) = StateWatcher::new(std::sync::Arc::new(RecordingWake::new()));
         watcher.watch(1, &pane.state_paths());
         wait_for_python_state(&mut pane, 60, |pane| pane.display_name() != "test.state");
         assert_eq!(pane.display_name(), "2");
+    }
+
+    #[test]
+    fn cli_state_set_in_child() {
+        let Some(root) = std::env::var_os("PLEXI_TEST_CLI_STATE_ROOT") else {
+            return;
+        };
+        let revision = std::env::var("PLEXI_TEST_CLI_STATE_REVISION").unwrap();
+        let (_plugins, registry) = install_plugin(Some(CONTEXT_ONLY));
+        with_context_root(Path::new(&root), || {
+            assert_eq!(
+                set_from(
+                    "test.state",
+                    || Ok(std::io::stdin()),
+                    None,
+                    Some(&revision),
+                    &registry,
+                    OutputMode::Text
+                ),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn independent_cli_and_python_pane_contend_on_the_same_revision() {
+        use crate::app::input_router::PlexiInput;
+        use crate::app::ui_mailbox::RecordingWake;
+        use crate::host::state_watch::StateWatcher;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let root = tempdir().unwrap();
+        let app = tempdir().unwrap();
+        let resource = seed_python_state(root.path());
+        let revision = resource.read().unwrap().revision.to_string();
+        let mut pane = launch_python_state_view(app.path(), root.path(), true);
+        let (mut watcher, notices) = StateWatcher::new(std::sync::Arc::new(RecordingWake::new()));
+        watcher.watch(1, &pane.state_paths());
+        wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "1");
+
+        let mut cli = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::plugin_state::tests::cli_state_set_in_child",
+                "--nocapture",
+            ])
+            .env("PLEXI_TEST_CLI_STATE_ROOT", root.path())
+            .env("PLEXI_TEST_CLI_STATE_REVISION", &revision)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        pane.handle_key(&PlexiInput::synthetic(
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        ));
+        // Capture the guest's request before letting CLI stdin reach EOF.
+        // Both replacements now name the same base, regardless of delivery order.
+        let save = pane.take_state_save_for_test();
+        assert_eq!(save["expected_revision"], revision);
+        assert_eq!(save["payload"], serde_json::json!({"count":2}));
+
+        let winner = br#"{"count":99}"#;
+        cli.stdin.take().unwrap().write_all(winner).unwrap();
+        let result = cli.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        let notice = loop {
+            if let Ok(notice) = notices.try_recv() {
+                break notice;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the OS watcher missed the CLI rename"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(notice.pane_id, 1);
+        assert_eq!(notice.scope, StateScope::Context);
+        pane.apply_external_state(notice.scope);
+        wait_for_python_state(&mut pane, 10, |pane| {
+            pane.display_name() == "external:None:99"
+        });
+
+        let id = save["save_id"].as_u64().unwrap();
+        pane.submit_state_save_for_test(save);
+        wait_for_python_state(&mut pane, 10, |pane| {
+            pane.display_name() == format!("conflict:{id}:99")
+        });
+        assert_eq!(std::fs::read(&resource.path).unwrap(), winner);
     }
 
     #[test]

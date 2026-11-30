@@ -45,18 +45,12 @@ app did not declare raises at apply time — never a silent fallback.
 PersistState(data: dict, scope: str | None = None)
 ```
 
-Merge ``data`` into a scope's durable snapshot and write it to disk.
-The same values are also available in the pane. The host owns path
-construction: ``global`` state lives in
-``~/.plexi/app_states/``, ``context`` state in
-``<context_root>/.plexi/app_states/`` — resolved against the pane's
-context root at call time. ``scope=None`` targets the default scope.
+Merge ``data`` into a scope's durable values and queue a save.
 
-Read-back rule (disk wins): the host checks the file before writing. A
-persist based on an outdated snapshot is dropped. The host answers with
-``events.StateChanged`` with ``source="conflict"``. To retry, compute the
-change again against the refreshed values. Plexi writes state atomically
-using a temporary file and rename.
+``scope=None`` targets the default scope. Pending values can appear in
+the pane immediately. Handle ``events.StateChanged`` to confirm success
+or recover an attempted edit. On failure, recompute a retry from the
+confirmed values before submitting it.
 
 ### `SetSchedulerMode`
 
@@ -707,22 +701,17 @@ other end's view closed (``reason == "peer_closed"``), its app reloaded
 ### `StateChanged`
 
 ```python
-StateChanged(scope: str, values: dict, source: str = 'external', error: Optional[str] = None)
+StateChanged(scope: str, values: dict, source: str = 'external', error: Optional[str] = None, save_id: Optional[int] = None, attempted: Optional[dict] = None)
 ```
 
-A state scope's backing file changed outside this app's own persist
-flow — an external edit (CLI, agent, editor), or a persist this app lost
-to a concurrent external write (disk wins: the dropped persist is
-answered with this event).
+A confirmed state snapshot or the outcome of a persist.
 
-``values`` is the scope's full value set after the change; the runtime
-has already replaced the scope wholesale (deleted keys are gone — never a
-merge) before dispatching this event, so ``state.get`` reads are fresh
-inside ``update()``. ``source="conflict"`` reports a rejected stale save.
-``source="retarget"`` reports a context root change. When a file cannot
-be read, ``error`` carries the reason and the last valid values for that
-resource are kept until a successful re-read. ``source="write_error"``
-reports other save failures.
+``values`` contains the latest confirmed values for the scope. Pane-only
+values and pending edits are available through ``state.get``. A
+``saved`` result means the temporary file synced and the rename succeeded.
+``conflict`` and ``write_error`` include a reason and the attempted edit
+so the plugin can review it and retry. ``external`` and ``retarget``
+report changes to the confirmed file or binding and have no save ID.
 
 ### `CapabilityGranted`
 

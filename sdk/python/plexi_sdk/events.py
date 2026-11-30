@@ -404,24 +404,21 @@ class PipeClosed:
 
 @dataclass
 class StateChanged:
-    """A state scope's backing file changed outside this app's own persist
-    flow — an external edit (CLI, agent, editor), or a persist this app lost
-    to a concurrent external write (disk wins: the dropped persist is
-    answered with this event).
+    """A confirmed state snapshot or the outcome of a persist.
 
-    ``values`` is the scope's full value set after the change; the runtime
-    has already replaced the scope wholesale (deleted keys are gone — never a
-    merge) before dispatching this event, so ``state.get`` reads are fresh
-    inside ``update()``. ``source="conflict"`` reports a rejected stale save.
-    ``source="retarget"`` reports a context root change. When a file cannot
-    be read, ``error`` carries the reason and the last valid values for that
-    resource are kept until a successful re-read. ``source="write_error"``
-    reports other save failures.
+    ``values`` contains the latest confirmed values for the scope. Pane-only
+    values and pending edits are available through ``state.get``. A
+    ``saved`` result means the temporary file synced and the rename succeeded.
+    ``conflict`` and ``write_error`` include a reason and the attempted edit
+    so the plugin can review it and retry. ``external`` and ``retarget``
+    report changes to the confirmed file or binding and have no save ID.
     """
     scope: str
     values: dict
     source: str = "external"
     error: Optional[str] = None
+    save_id: Optional[int] = None
+    attempted: Optional[dict] = None
 
 
 @dataclass

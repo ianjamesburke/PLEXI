@@ -238,9 +238,11 @@ Save the plugin's durable snapshot in its declared format.
 
 | Field | Type | Required |
 |-------|------|----------|
+| `binding` | `string` | yes |
+| `expected_revision` | `string?` | no |
 | `payload` | `any` | yes |
-| `scope` | `string?` | no |
-| `state_generation` | `integer?` | no |
+| `save_id` | `integer` | yes |
+| `scope` | `string` | yes |
 
 ### `run_get`
 
@@ -1607,6 +1609,11 @@ Sent exactly once on startup. App must reply with DrawCommand::Ready.
 | `protocol` | `string` | yes |
 | `regular_threshold` | `number` | no |
 | `state` | `any` | no |
+| `state_bindings` | `object` | no |
+| `state_generations` | `object` | no |
+| `state_revisions` | `object` | no |
+| `state_scopes` | `string[]` | no |
+| `states` | `object` | no |
 | `theme` | `object` | no |
 | `width` | `number` | no |
 | `workspace_root` | `string` | yes |
@@ -1917,12 +1924,15 @@ Drop a JSON payload into the plugin's `on_inject` hook. Sent at startup with per
 
 ### `state_changed`
 
-A state scope's backing file changed outside the plugin's own persist flow — an external edit, or a persist the plugi...
+A confirmed state snapshot or terminal result of a save. A saved result means the temporary file synced and the renam...
 
 | Field | Type | Required |
 |-------|------|----------|
+| `binding` | `string?` | no |
 | `error` | `string?` | no |
 | `payload` | `any` | yes |
+| `revision` | `string?` | no |
+| `save_id` | `integer?` | no |
 | `scope` | `string` | yes |
 | `source` | `string` | yes |
 | `state_generation` | `integer?` | no |

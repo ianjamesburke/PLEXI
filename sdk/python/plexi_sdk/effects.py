@@ -17,18 +17,13 @@ class SetState:
 
 @dataclass
 class PersistState:
-    """Merge ``data`` into a scope's durable snapshot and write it to disk.
-    The same values are also available in the pane. The host owns path
-    construction: ``global`` state lives in
-    ``~/.plexi/app_states/``, ``context`` state in
-    ``<context_root>/.plexi/app_states/`` — resolved against the pane's
-    context root at call time. ``scope=None`` targets the default scope.
+    """Merge ``data`` into a scope's durable values and queue a save.
 
-    Read-back rule (disk wins): the host checks the file before writing. A
-    persist based on an outdated snapshot is dropped. The host answers with
-    ``events.StateChanged`` with ``source="conflict"``. To retry, compute the
-    change again against the refreshed values. Plexi writes state atomically
-    using a temporary file and rename."""
+    ``scope=None`` targets the default scope. Pending values can appear in
+    the pane immediately. Handle ``events.StateChanged`` to confirm success
+    or recover an attempted edit. On failure, recompute a retry from the
+    confirmed values before submitting it.
+    """
     data: dict
     scope: str | None = None
 

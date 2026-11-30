@@ -82,7 +82,7 @@ def test_add_toggle_and_delete_through_ui_actions() -> None:
     added = todo.update(UiAction(todo.ADD))
     assert _persisted_items(added) == [{"text": "Write tests", "done": False}]
     ui = _transient(added)
-    assert ui["adding"] is False and ui["draft"] == ""
+    assert ui["adding"] is True and ui["draft"] == "Write tests"
 
     document = _document(added)
     _set_state(_seeded(document))
@@ -225,3 +225,38 @@ def test_seeded_todos_list_renders_with_trailing_status() -> None:
     ]
     assert root["children"][0]["subtitle"] == "1 open · 2 total"
 
+
+
+def test_add_keeps_the_draft_until_its_own_save_is_confirmed():
+    _set_state(_seeded(adding=True, draft="keep this"))
+    effects = todo.update(UiAction(todo.ADD))
+    pending = _transient(effects)
+    assert pending["adding"] and pending["draft"] == "keep this"
+
+    _set_state(_seeded(**pending))
+    failed = _transient(todo.update(StateChanged(
+        scope="context", values={}, source="write_error",
+        save_id=1, error="The disk is full.",
+    )))
+    _set_state(_seeded(**{**pending, **failed}))
+    form = _flatten(todo.view())
+    assert any(n.get("value") == "keep this" for n in form)
+    assert any("The disk is full." in n.get("text", "") for n in form)
+    retry = todo.update(UiAction(todo.ADD))
+    assert _persisted_items(retry) == [{"text": "keep this", "done": False}]
+
+    _set_state(_seeded(_document(retry), **_transient(retry)))
+    confirmed = _transient(todo.update(StateChanged(
+        scope="context", values={"document": _document(retry)}, source="saved", save_id=2,
+    )))
+    assert confirmed["draft"] == "" and not confirmed["adding"]
+
+
+def test_saved_add_leaves_newer_typing_in_the_form():
+    _set_state(_seeded(adding=True, draft="first", draft_version=1))
+    added = todo.update(UiAction(todo.ADD))
+    _set_state(_seeded(**{**_transient(added), "draft": "second", "draft_version": 2}))
+    result = todo.update(StateChanged(
+        scope="context", values={"document": _document(added)}, source="saved", save_id=1,
+    ))
+    assert _transient(result) == {"submissions": []}
