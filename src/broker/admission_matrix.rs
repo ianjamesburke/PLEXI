@@ -1035,7 +1035,7 @@ fn subscription_timeline() -> Arc<Mutex<PluginTimeline>> {
 }
 
 fn subscription_service() -> HostSubscriptionService {
-    HostSubscriptionService::new_for_test(GrantStore::default(), subscription_timeline())
+    HostSubscriptionService::new_for_test([], subscription_timeline())
 }
 
 fn classify_subscription(

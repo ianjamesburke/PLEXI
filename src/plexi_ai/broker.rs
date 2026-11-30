@@ -15,6 +15,8 @@
 //! thread with a blocking call. The broker's `dispatch` method is therefore
 //! expected to be invoked from a worker thread spawned by the routing layer.
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::config::{AiConfig, ResolvedModelModes};
@@ -1901,30 +1903,33 @@ mod tests {
         let principal = Principal::agent("agent:model-audit-test").unwrap();
         let workspace = profile.path().join("workspace");
         let scope = DispatchScope::new(0, principal.clone(), workspace.clone(), 901_747);
-        monitor.store().record(GrantRecord::from_binding(
-            &ExactBinding {
-                agent_run: None,
-                actor: principal.into(),
-                actor_scope: ActorScope::User,
-                trust_origin: "host".into(),
-                workspace_root: workspace,
-                target_type: TargetType::HostTool,
-                target_id: "probe.audit".into(),
-                resource_scope: ResourceScope::Workspace,
-                resource_id: None,
-                args_fingerprint: fingerprint_args("{}").unwrap(),
-                session_id: Some(monitor.session_id().into()),
-                package_id: "host".into(),
-                instance_id: Some(0),
-                context_id: Some(scope.context_id),
-                call_id: String::new(),
-                operation_id: String::new(),
-            },
-            Decision::Allow,
-            GrantDuration::Once,
-            GrantSource::Session,
-            "model-outcome-audit",
-        ));
+        monitor.seed_grants_for_test(
+            [GrantRecord::from_binding(
+                &ExactBinding {
+                    agent_run: None,
+                    actor: principal.into(),
+                    actor_scope: ActorScope::User,
+                    trust_origin: "host".into(),
+                    workspace_root: workspace,
+                    target_type: TargetType::HostTool,
+                    target_id: "probe.audit".into(),
+                    resource_scope: ResourceScope::Workspace,
+                    resource_id: None,
+                    args_fingerprint: fingerprint_args("{}").unwrap(),
+                    session_id: Some(monitor.session_id().into()),
+                    package_id: "host".into(),
+                    instance_id: Some(0),
+                    context_id: Some(scope.context_id),
+                    call_id: String::new(),
+                    operation_id: String::new(),
+                },
+                Decision::Allow,
+                GrantDuration::Once,
+                GrantSource::Session,
+                "model-outcome-audit",
+            )],
+            TestGrantSeed::Live,
+        );
         let mut dispatcher = ToolDispatcher::from_registry(scope, Arc::clone(&monitor));
         dispatcher.add_host_tools(
             vec![plexi_protocol::AiTool {

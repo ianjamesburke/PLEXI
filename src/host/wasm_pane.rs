@@ -4617,7 +4617,7 @@ mod tests {
         );
         // 3. The monitor's GrantStore.
         assert!(monitor
-            .store()
+            .grant_store()
             .records()
             .iter()
             .any(|record| record.grant_id == grant_id && record.decision == Decision::Allow));
@@ -4677,7 +4677,7 @@ mod tests {
             None
         );
         assert!(!monitor
-            .store()
+            .grant_store()
             .records()
             .iter()
             .any(|record| record.target_id == cap));

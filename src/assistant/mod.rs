@@ -28,10 +28,13 @@ use std::sync::{Arc, Mutex};
 use crate::agent::{AgentDefinition, AgentRegistry, AgentSource};
 use crate::app::view_trait::ViewCommand;
 use crate::app::view_trait::{KeyDisposition, View, ViewRenderContext};
+use crate::broker::gate::{AssistantGrantSave, AssistantGrantWrite};
 use crate::broker::{
-    ActorScope, ActorType, Decision, GrantDuration, GrantRecord, GrantSource, GrantStore,
-    PermissionRequest, ResourceScope, TargetType,
+    ActorScope, ActorType, Decision, GrantDuration, GrantSource, GrantStore, PermissionRequest,
+    TargetType,
 };
+#[cfg(test)]
+use crate::broker::{GrantRecord, ResourceScope};
 use crate::host::plugin_timeline::PluginTimeline;
 use crate::platform::text;
 use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, ReasoningEffort};
@@ -857,18 +860,6 @@ fn wildcard_stream_refusal(
     ))
 }
 
-/// One grant row the Assistant writes, with the decision that admits it.
-struct GrantWrite<'a, 'e> {
-    actor_id: &'a str,
-    actor_scope: ActorScope,
-    target_type: TargetType,
-    target: &'a str,
-    duration: GrantDuration,
-    source: GrantSource,
-    decision: Decision,
-    evidence: Option<crate::broker::consent::CoveredDecision<'e>>,
-}
-
 impl AssistantView {
     fn service_settings_watches(
         &mut self,
@@ -1436,8 +1427,8 @@ impl AssistantView {
             .collect()
     }
 
-    fn grants(&self) -> std::sync::MutexGuard<'_, GrantStore> {
-        self.monitor.store()
+    fn grants(&self) -> impl std::ops::Deref<Target = GrantStore> + '_ {
+        self.monitor.grant_store()
     }
 
     /// Build the dispatcher for one turn. Discovery filters are configuration
@@ -3009,18 +3000,20 @@ impl AssistantView {
             }
             PermissionChoice::Deny | PermissionChoice::DenyAlways => {
                 if choice == PermissionChoice::DenyAlways {
-                    let before = self.durable_grant_ids();
-                    self.record_grant_with_decision(GrantWrite {
-                        actor_id: ASSISTANT_ACTOR_ID,
-                        actor_scope: ActorScope::BuiltIn,
-                        target_type: TargetType::PluginEventStream,
-                        target: &target,
-                        duration: GrantDuration::Always,
-                        source: GrantSource::User,
-                        decision: Decision::Deny,
-                        evidence,
-                    });
-                    if let Err(error) = self.save_durable_grants(&before) {
+                    if let Err(error) = self.monitor.write_assistant_grant(
+                        &self.workspace_root,
+                        AssistantGrantWrite {
+                            actor_id: ASSISTANT_ACTOR_ID,
+                            actor_scope: ActorScope::BuiltIn,
+                            target_type: TargetType::PluginEventStream,
+                            target: &target,
+                            duration: GrantDuration::Always,
+                            source: GrantSource::User,
+                            decision: Decision::Deny,
+                            evidence,
+                        },
+                        AssistantGrantSave::Required,
+                    ) {
                         return ToolCallResult::err(error);
                     }
                 }
@@ -3032,12 +3025,26 @@ impl AssistantView {
                 return ToolCallResult::err(message);
             }
         };
-        let before = self.durable_grant_ids();
-        self.record_assistant_grant(TargetType::PluginEventStream, &target, duration, source, evidence);
-        if choice == PermissionChoice::AllowAlways {
-            if let Err(error) = self.save_durable_grants(&before) {
-                return ToolCallResult::err(error);
-            }
+        let save = if choice == PermissionChoice::AllowAlways {
+            AssistantGrantSave::Required
+        } else {
+            AssistantGrantSave::Live
+        };
+        if let Err(error) = self.monitor.write_assistant_grant(
+            &self.workspace_root,
+            AssistantGrantWrite {
+                    actor_id: ASSISTANT_ACTOR_ID,
+                    actor_scope: ActorScope::BuiltIn,
+                    target_type: TargetType::PluginEventStream,
+                    target: &target,
+                    duration,
+                    source,
+                    decision: Decision::Allow,
+                    evidence,
+            },
+            save,
+        ) {
+            return ToolCallResult::err(error);
         }
         self.subscribe_stream(&app, &event);
         let _ = self.audit.append(&AuditEvent::now(
@@ -3080,23 +3087,25 @@ impl AssistantView {
             choice,
             PermissionChoice::AllowAlways | PermissionChoice::DenyAlways
         ) {
-            let before = self.durable_grant_ids();
             let decision = if choice == PermissionChoice::AllowAlways {
                 Decision::Allow
             } else {
                 Decision::Deny
             };
-            self.record_grant_with_decision(GrantWrite {
-                actor_id: ASSISTANT_ACTOR_ID,
-                actor_scope: ActorScope::BuiltIn,
-                target_type: TargetType::PluginEventStream,
-                target: &target,
-                duration: GrantDuration::Always,
-                source: GrantSource::User,
-                decision,
-                evidence,
-            });
-            if let Err(error) = self.save_durable_grants(&before) {
+            if let Err(error) = self.monitor.write_assistant_grant(
+                &self.workspace_root,
+                AssistantGrantWrite {
+                    actor_id: ASSISTANT_ACTOR_ID,
+                    actor_scope: ActorScope::BuiltIn,
+                    target_type: TargetType::PluginEventStream,
+                    target: &target,
+                    duration: GrantDuration::Always,
+                    source: GrantSource::User,
+                    decision,
+                    evidence,
+                },
+                AssistantGrantSave::Required,
+            ) {
                 self.fail_subscribe_save(reply, error);
                 return;
             }
@@ -3106,13 +3115,22 @@ impl AssistantView {
             PermissionChoice::DenyAlways => "deny_always",
             PermissionChoice::AllowOnce => "allow_once",
             PermissionChoice::AllowSession => {
-                self.record_assistant_grant(
-                    TargetType::PluginEventStream,
-                    &target,
-                    GrantDuration::Session,
-                    GrantSource::Session,
-                    None,
-                );
+                self.monitor
+                    .write_assistant_grant(
+                        &self.workspace_root,
+                        AssistantGrantWrite {
+                            actor_id: ASSISTANT_ACTOR_ID,
+                            actor_scope: ActorScope::BuiltIn,
+                            target_type: TargetType::PluginEventStream,
+                            target: &target,
+                            duration: GrantDuration::Session,
+                            source: GrantSource::Session,
+                            decision: Decision::Allow,
+                            evidence: None,
+                        },
+                        AssistantGrantSave::Live,
+                    )
+                    .expect("live grant does not write to disk");
                 "allow_session"
             }
             PermissionChoice::AllowAlways => "allow_always",
@@ -3169,42 +3187,22 @@ impl AssistantView {
             .pending_connector_actor
             .clone()
             .unwrap_or_else(|| self.connector_actor());
-        self.record_grant_with_decision(GrantWrite {
-            actor_id: &actor_id,
-            actor_scope,
-            target_type,
-            target,
-            duration,
-            source,
-            decision: Decision::Allow,
-            evidence: None,
-        });
-    }
-
-    fn durable_grant_ids(&self) -> Vec<String> {
-        self.grants()
-            .records()
-            .iter()
-            .map(|record| record.grant_id.clone())
-            .collect()
-    }
-
-    /// Seal the records added after `before`. A failed write drops those rows
-    /// so memory matches disk.
-    fn save_durable_grants(&mut self, before: &[String]) -> Result<(), String> {
-        // The monitor is the one writer of the profile's grants.
-        let saved = self.monitor.save_grants();
-        match saved {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.grants()
-                    .records_mut()
-                    .retain(|record| before.iter().any(|id| id == &record.grant_id));
-                let message = crate::broker::gate::grant_not_saved(&error);
-                log::error!("assistant: {message}");
-                Err(message)
-            }
-        }
+        self.monitor
+            .write_assistant_grant(
+                &self.workspace_root,
+                AssistantGrantWrite {
+                    actor_id: &actor_id,
+                    actor_scope,
+                    target_type,
+                    target,
+                    duration,
+                    source,
+                    decision: Decision::Allow,
+                    evidence: None,
+                },
+                AssistantGrantSave::Live,
+            )
+            .unwrap();
     }
 
     /// The sheet closed because the grant never reached disk. The pending ask
@@ -3234,97 +3232,6 @@ impl AssistantView {
         let effects = self.model.push_error(error);
         self.execute_effects(effects);
         self.model.pending_permission = None;
-    }
-
-    /// Record an Allow grant for the shared Assistant event actor on `target`.
-    fn record_assistant_grant(
-        &mut self,
-        target_type: TargetType,
-        target: &str,
-        duration: GrantDuration,
-        source: GrantSource,
-        evidence: Option<crate::broker::consent::CoveredDecision<'_>>,
-    ) {
-        self.record_grant_with_decision(GrantWrite {
-            actor_id: ASSISTANT_ACTOR_ID,
-            actor_scope: ActorScope::BuiltIn,
-            target_type,
-            target,
-            duration,
-            source,
-            decision: Decision::Allow,
-            evidence,
-        });
-    }
-
-    fn record_grant_with_decision(&mut self, write: GrantWrite<'_, '_>) {
-        let GrantWrite {
-            actor_id,
-            actor_scope,
-            target_type,
-            target,
-            duration,
-            source,
-            decision,
-            evidence,
-        } = write;
-        let Some(principal) = crate::broker::principal::Principal::agent(actor_id) else {
-            log::error!("assistant: refused grant for reserved identity {actor_id}");
-            return;
-        };
-        // Canonicalize to match `PermissionRequest`'s workspace normalization
-        // (macOS tempdirs resolve `/var` → `/private/var`).
-        let workspace_root = self
-            .workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace_root.clone());
-        if target_type == TargetType::PluginEventStream {
-            let session_id = if duration == GrantDuration::Session {
-                Some(self.monitor.session_id().to_string())
-            } else {
-                None
-            };
-            let mut record = GrantRecord::event_stream_allow(
-                &principal,
-                ActorScope::User,
-                target,
-                &workspace_root,
-                duration,
-                source,
-                session_id,
-            );
-            record.decision = decision;
-            self.store_sheet_grant(record, evidence);
-            return;
-        }
-        let record = GrantRecord {
-            actor: principal.into(),
-            actor_scope,
-            workspace_root: Some(workspace_root),
-            target_type,
-            target_id: target.to_string(),
-            resource_scope: ResourceScope::Workspace,
-            resource_id: None,
-            decision,
-            duration,
-            source,
-            created_at: crate::platform::clock::now_secs() as i64,
-            expires_at: None,
-            ..GrantRecord::unbound()
-        };
-        self.store_sheet_grant(record, evidence);
-    }
-
-    /// A row that says the person decided it goes in only on their evidence.
-    fn store_sheet_grant(
-        &mut self,
-        record: GrantRecord,
-        evidence: Option<crate::broker::consent::CoveredDecision<'_>>,
-    ) {
-        match evidence {
-            Some(evidence) => self.grants().record_decided(record, evidence),
-            None => self.grants().record(record),
-        }
     }
 
     /// Compare the combined settings/agent posture, ignoring list ordering,
@@ -4386,13 +4293,8 @@ impl AssistantView {
                 };
             match row.decision {
                 Decision::Ask => {
-                    let removed = self
-                        .grants()
-                        .revoke(ActorType::Agent, &actor_id, &row.target_id);
-                    let unsubscribed = self.unsubscribe_stream(&row.target_id);
-                    if removed > 0 {
-                        self.grants().save();
-                    }
+                    let (removed, unsubscribed) =
+                        self.revoke_grants_and_subscriptions(&actor_id, &row.target_id);
                     let _ = self.audit.append(&AuditEvent::now(
                         &self.audit_actor(),
                         "revoke",
@@ -4424,17 +4326,22 @@ impl AssistantView {
                         );
                         continue;
                     };
-                    self.record_grant_with_decision(GrantWrite {
-                        actor_id: &actor_id,
-                        actor_scope,
-                        target_type,
-                        target: &row.target_id,
-                        duration,
-                        source,
-                        decision: row.decision,
-                        evidence,
-                    });
-                    self.grants().save();
+                    self.monitor
+                        .write_assistant_grant(
+                            &self.workspace_root,
+                            AssistantGrantWrite {
+                                actor_id: &actor_id,
+                                actor_scope,
+                                target_type,
+                                target: &row.target_id,
+                                duration,
+                                source,
+                                decision: row.decision,
+                                evidence,
+                            },
+                            AssistantGrantSave::BestEffort,
+                        )
+                        .expect("best-effort saves log errors");
                     let _ = self.audit.append(&AuditEvent::now(
                         &self.audit_actor(),
                         "permission_set",
@@ -4492,14 +4399,10 @@ impl AssistantView {
         } else {
             ASSISTANT_ACTOR_ID.to_string()
         };
-        let removed = self.grants().revoke(ActorType::Agent, &actor_id, target_id);
-        let unsubscribed = self.unsubscribe_stream(target_id);
+        let (removed, unsubscribed) = self.revoke_grants_and_subscriptions(&actor_id, target_id);
         let text = if removed == 0 && unsubscribed == 0 {
             format!("No grants found for '{target_id}'. See /permissions for target ids.")
         } else {
-            if removed > 0 {
-                self.grants().save();
-            }
             let _ = self.audit.append(&AuditEvent::now(
                 &self.audit_actor(),
                 "revoke",
@@ -4518,6 +4421,11 @@ impl AssistantView {
         };
         let effects = self.model.push_command_output(text);
         self.execute_effects(effects);
+    }
+
+    fn revoke_grants_and_subscriptions(&mut self, actor_id: &str, target_id: &str) -> (usize, usize) {
+        Arc::clone(&self.monitor)
+            .revoke_assistant_grants(actor_id, target_id, || self.unsubscribe_stream(target_id))
     }
 
     /// `/audit`: recent audit events as an info row.
@@ -5344,6 +5252,7 @@ impl View for AssistantView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::gate::TestGrantSeed;
     use crate::plexi_ai::broker::AiBrokerResponse;
 
     #[test]
@@ -6263,21 +6172,24 @@ enabled = ["allowed.tool"]
             .workspace_root
             .canonicalize()
             .unwrap_or_else(|_| app.workspace_root.clone());
-        app.grants().record(GrantRecord {
-            actor: crate::broker::principal::Principal::agent(actor_id).unwrap().into(),
-            actor_scope,
-            workspace_root: Some(workspace_root),
-            target_type: TargetType::PluginConnector,
-            target_id: target.to_string(),
-            resource_scope: ResourceScope::Workspace,
-            resource_id: None,
-            decision,
-            duration: GrantDuration::Always,
-            source: GrantSource::User,
-            created_at: 0,
-            expires_at: None,
-            ..GrantRecord::unbound()
-        });
+        app.monitor.seed_grants_for_test(
+            [GrantRecord {
+                actor: crate::broker::principal::Principal::agent(actor_id).unwrap().into(),
+                actor_scope,
+                workspace_root: Some(workspace_root),
+                target_type: TargetType::PluginConnector,
+                target_id: target.to_string(),
+                resource_scope: ResourceScope::Workspace,
+                resource_id: None,
+                decision,
+                duration: GrantDuration::Always,
+                source: GrantSource::User,
+                created_at: 0,
+                expires_at: None,
+                ..GrantRecord::unbound()
+            }],
+            TestGrantSeed::Live,
+        );
     }
 
     fn pump_until(app: &mut AssistantView, what: &str, cond: impl Fn(&AssistantView) -> bool) {
@@ -6636,7 +6548,7 @@ enabled = ["allowed.tool"]
         register_echo_provider(9190, &["gated.tool"], 9190);
         {
             let _hold = crate::broker::host_key::ExclusiveHostKey::acquire();
-            app.grants().try_save().expect("seed a readable seal key");
+            app.monitor.seed_grants_for_test([], TestGrantSeed::Seal);
         }
         let grants_before = std::fs::read(ws.path().join("grants.toml")).unwrap();
 
@@ -6945,16 +6857,9 @@ enabled = ["allowed.tool"]
         let timeline = chess_timeline();
         // Persist an event-stream grant, as allow-always would.
         {
-            let mut first = test_plugin_with_timeline(ws.path(), timeline.clone());
+            let first = test_plugin_with_timeline(ws.path(), timeline.clone());
             assert!(first.live_subs.is_empty(), "no grant yet = no subscription");
-            first.record_assistant_grant(
-                TargetType::PluginEventStream,
-                "chess::move.played",
-                GrantDuration::Always,
-                GrantSource::User,
-                None,
-            );
-            first.grants().save();
+            record_stream_allow(&first, "chess::move.played");
         }
         assert!(ws.path().join("grants.toml").is_file());
 
@@ -7099,16 +7004,18 @@ enabled = ["allowed.tool"]
 
     fn record_stream_allow(app: &AssistantView, target: &str) {
         let workspace = app.workspace_root.clone();
-        app.grants().record(GrantRecord::event_stream_allow(
-            &crate::broker::principal::Principal::agent(ASSISTANT_ACTOR_ID).unwrap(),
-            ActorScope::User,
-            target,
-            &workspace,
-            GrantDuration::Always,
-            GrantSource::User,
-            None,
-        ));
-        app.monitor.save_grants().unwrap();
+        app.monitor.seed_grants_for_test(
+            [GrantRecord::event_stream_allow(
+                &crate::broker::principal::Principal::agent(ASSISTANT_ACTOR_ID).unwrap(),
+                ActorScope::User,
+                target,
+                &workspace,
+                GrantDuration::Always,
+                GrantSource::User,
+                None,
+            )],
+            TestGrantSeed::Seal,
+        );
     }
 
     /// Stint 1716: the Assistant's subscription rests on the grant that

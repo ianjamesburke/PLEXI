@@ -297,11 +297,10 @@ fn a_seal_key_reset_drops_admissions_and_fails_closed() {
     rig.admission().trust_folder_for_test(&rig.repo_plugins());
     assert!(rig.start(&mine).is_ok() && rig.start(&repo_tool).is_ok());
 
-    crate::broker::seal::reset_unverified_profile(
-        &crate::broker::custody::HostProcess::for_test(),
-        rig.profile.path(),
-    )
-    .unwrap();
+    PermissionMonitor::for_profile(rig.profile.path())
+        .unwrap()
+        .reset_grants_for_test()
+        .unwrap();
     PermissionMonitor::reload_for_test(rig.profile.path());
 
     assert!(rig

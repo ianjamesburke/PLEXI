@@ -1,5 +1,7 @@
 //! CLI consumers of the existing brokered event connection.
 use super::ui_mailbox::UiMailbox;
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use crate::broker::permit::DeliveryRefused;
 use crate::broker::ActorType;
 use crate::host::event_subscriptions::{HostSubscribeReply, HostSubscribeRequest};
@@ -576,7 +578,7 @@ mod tests {
                     None,
                 );
                 grant.grant_id = target.clone();
-                monitor.store().record(grant);
+                monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
                 PermissionRequest::exact(&ExactBinding::event_stream(
                     actor,
                     ActorScope::User,
@@ -1010,7 +1012,7 @@ mod tests {
             None,
         );
         grant.grant_id = "batch-write-permit".into();
-        monitor.store().record(grant);
+        monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
         let question = PermissionRequest::exact(&ExactBinding::event_stream(
             &principal,
             ActorScope::User,

@@ -4,6 +4,8 @@
 //! host MCP parser, and socket identity handler. They do not call
 //! `chess_domain.play` directly.
 
+#[cfg(test)]
+use crate::broker::gate::TestGrantSeed;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -530,7 +532,7 @@ fn run_ingress(ingress: Ingress) {
 
     // Revoke the grant that would have authorized a repeat, then refuse.
     let grant_id = mon
-        .store()
+        .grant_store()
         .records()
         .iter()
         .find(|record| record.actor.id() == actor && record.decision == Decision::Allow)
@@ -1235,19 +1237,22 @@ fn all_dispatchers_require_monitor() {
         call_id: String::new(),
         operation_id: String::new(),
     };
-    mon.store().record(GrantRecord::from_binding(
-        &binding,
-        Decision::Allow,
-        GrantDuration::Always,
-        GrantSource::User,
-        "grant-probe",
-    ));
+    mon.seed_grants_for_test(
+        [GrantRecord::from_binding(
+            &binding,
+            Decision::Allow,
+            GrantDuration::Always,
+            GrantSource::User,
+            "grant-probe",
+        )],
+        TestGrantSeed::Live,
+    );
     assert!(mon.revoke_grant_id("grant-probe").expect("revoke saved"));
     let refused = agent.dispatch_call("probe-1".to_string(), "probe.ping", args.to_string());
     assert_eq!(refused.error_code.as_deref(), Some("permission_required"));
 
     let decision = crate::host::event_subscriptions::evaluate_subscription(
-        &mon.store(),
+        &mon.grant_store(),
         None,
         Some(&workspace),
         "chess",
@@ -2759,12 +2764,13 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
         .0;
     // Stored decisions stamp the wall clock rather than the monitor's test
     // clock. Give this fixture denial the same deterministic row ordering.
-    mon.store()
-        .records_mut()
+    let mut records = mon.grant_store().records().to_vec();
+    records
         .iter_mut()
         .find(|record| record.grant_id == deny)
         .unwrap()
         .created_at = now - 1;
+    mon.seed_grants_for_test(records, TestGrantSeed::ReplaceLive);
     // Refresh the list before opening the denial; the timer grant remains.
     click_permissions_node(&mut h, pane, "Back", &back_before_revoke);
     node_click_permissions_button(&mut h, pane, "Reload");

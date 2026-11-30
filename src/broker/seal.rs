@@ -1048,7 +1048,7 @@ pub(crate) fn ensure_readable_mac_key(
 ///
 /// The previous bytes are copied aside. The new files are sealed with the
 /// current key and are not an integrity failure.
-pub(crate) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result<(), String> {
+pub(super) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result<(), String> {
     let seal_state = seal_state_path(dir);
     if seal_state.is_file() {
         copy_aside(&seal_state, "seal-state.json.before-key-rotation");
