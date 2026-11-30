@@ -3014,7 +3014,7 @@ impl AssistantView {
                         },
                         AssistantGrantSave::Required,
                     ) {
-                        return ToolCallResult::err(error);
+                        return ToolCallResult::err(error.message);
                     }
                 }
                 let message = format!(
@@ -3044,7 +3044,7 @@ impl AssistantView {
             },
             save,
         ) {
-            return ToolCallResult::err(error);
+            return ToolCallResult::err(error.message);
         }
         self.subscribe_stream(&app, &event);
         let _ = self.audit.append(&AuditEvent::now(
@@ -3106,7 +3106,7 @@ impl AssistantView {
                 },
                 AssistantGrantSave::Required,
             ) {
-                self.fail_subscribe_save(reply, error);
+                self.fail_subscribe_save(reply, error.message);
                 return;
             }
         }
@@ -4340,14 +4340,17 @@ impl AssistantView {
                         &self.audit_actor(),
                         "permission_set",
                         &row.target_id,
-                        row.decision.as_str(),
+                        match &saved {
+                            Err(error) if !error.live => "not_applied",
+                            _ => row.decision.as_str(),
+                        },
                         match &saved {
                             Ok(()) => "via permissions manager",
-                            Err(error) => error,
+                            Err(error) => &error.message,
                         },
                     ));
                     if let Err(error) = saved {
-                        unsaved.push(error);
+                        unsaved.push(error.message);
                         continue;
                     }
                 }
@@ -4428,23 +4431,37 @@ impl AssistantView {
         self.execute_effects(effects);
     }
 
+    /// One event for what went and one for what still stands.
     fn audit_revoke(&self, target_id: &str, revoke: &AssistantRevoke, via: &str) {
-        if revoke.removed == 0 && revoke.unsubscribed == 0 && via.is_empty() {
-            return;
+        let record = |decision: &str, summary: String| {
+            let _ = self.audit.append(&AuditEvent::now(
+                &self.audit_actor(),
+                "revoke",
+                target_id,
+                decision,
+                &summary,
+            ));
+        };
+        let went = revoke.removed > 0 || revoke.unsubscribed > 0;
+        if went || (!via.is_empty() && revoke.error.is_none()) {
+            record(
+                if revoke.owed && revoke.removed > 0 {
+                    "revoked_not_saved"
+                } else {
+                    "revoked"
+                },
+                format!(
+                    "{} grant(s), {} subscription(s) removed{via}",
+                    revoke.removed, revoke.unsubscribed
+                ),
+            );
         }
-        let _ = self.audit.append(&AuditEvent::now(
-            &self.audit_actor(),
-            "revoke",
-            target_id,
-            match revoke.error {
-                Some(_) => "revoked_not_saved",
-                None => "revoked",
-            },
-            &format!(
-                "{} grant(s), {} subscription(s) removed{via}",
-                revoke.removed, revoke.unsubscribed
-            ),
-        ));
+        if revoke.kept > 0 {
+            record(
+                "not_revoked",
+                format!("{} stored grant(s) still stand{via}", revoke.kept),
+            );
+        }
     }
 
     fn revoke_grants_and_subscriptions(
@@ -6810,14 +6827,42 @@ enabled = ["allowed.tool"]
         );
     }
 
+    /// Stint 1716: a denial whose clearing cannot be saved stands, and the
+    /// audit does not claim it was revoked.
+    #[test]
+    fn an_unsaved_revoke_of_a_denial_is_audited_as_not_revoked() {
+        let _hold = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = test_app(ws.path());
+        seed_grant(&mut app, "app.view.tool", Decision::Deny);
+        app.monitor.seed_grants_for_test([], TestGrantSeed::Seal);
+        let _unreadable =
+            crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
+
+        app.model.composer = "/revoke app.view.tool".to_string();
+        let effects = app.model.submit();
+        app.execute_effects(effects);
+
+        assert!(last_error(&app).contains("still stands"));
+        assert_eq!(app.grants().records().len(), 1);
+        let revokes: Vec<String> = app
+            .audit
+            .tail(5)
+            .into_iter()
+            .filter(|event| event.kind == "revoke")
+            .map(|event| event.decision)
+            .collect();
+        assert_eq!(revokes, ["not_revoked"]);
+    }
+
     /// Stint 1716: a block the permissions manager cannot save holds and is
     /// reported; an allow it cannot save never takes effect.
     #[test]
     fn unsaved_permissions_manager_edits_are_shown_as_errors() {
         let _hold = crate::broker::host_key::ExclusiveHostKey::acquire();
-        for (seeded, cycles, text) in [
-            (Decision::Allow, 2, "Denied now"),
-            (Decision::Deny, 1, "grant was not saved"),
+        for (seeded, cycles, text, audited) in [
+            (Decision::Allow, 2, "Denied now", "deny"),
+            (Decision::Deny, 1, "grant was not saved", "not_applied"),
         ] {
             let ws = tempfile::tempdir().unwrap();
             let mut app = test_app(ws.path());
@@ -6846,6 +6891,7 @@ enabled = ["allowed.tool"]
                 .map(|row| row.decision)
                 .collect();
             assert_eq!(live, [Decision::Deny], "from {seeded:?}");
+            assert_eq!(app.audit.tail(1).remove(0).decision, audited);
         }
     }
 

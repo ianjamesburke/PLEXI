@@ -49,8 +49,20 @@ pub(crate) enum AssistantGrantSave {
 pub(crate) struct AssistantRevoke {
     pub(crate) removed: usize,
     pub(crate) unsubscribed: usize,
-    /// The removal is not on disk: the text for the person.
+    /// Stored blocks that still stand.
+    pub(crate) kept: usize,
+    /// What was removed may come back after a restart.
+    pub(crate) owed: bool,
+    /// Part of the revoke is not saved: the text for the person.
     pub(crate) error: Option<String>,
+}
+
+/// An Assistant decision that is not saved.
+#[derive(Debug)]
+pub(crate) struct AssistantUnsaved {
+    pub(crate) message: String,
+    /// It is in effect until a restart.
+    pub(crate) live: bool,
 }
 
 #[cfg(test)]
@@ -138,16 +150,6 @@ pub(crate) const KEYCHAIN_ACCESS_SUMMARY: &str =
 /// agent and do not record an allow.
 pub(crate) fn grant_not_saved(detail: &str) -> String {
     format!("grant was not saved: {detail}. The permission was not denied.")
-}
-
-/// A revoke did not reach disk: what the person is told.
-fn revoke_not_saved(name: &str, unsaved: Unsaved) -> String {
-    match unsaved {
-        Unsaved::NotApplied(error) => {
-            format!("revoke of {name} was not saved: {error}. The grant still stands.")
-        }
-        live => live.message("Revoked"),
-    }
 }
 
 impl NeedsYouKind {
@@ -3219,12 +3221,22 @@ impl PermissionMonitor {
 
     #[cfg(test)]
     pub(super) fn apply_mutation_for_test(&self, id: &str, action: &str) -> PermissionMutation {
+        self.apply_choice_for_test(id, action, ApprovalChoice::Always)
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_choice_for_test(
+        &self,
+        id: &str,
+        action: &str,
+        choice: ApprovalChoice,
+    ) -> PermissionMutation {
         let evidence = DecisionEvidence::for_test(id, action);
         // As `mutate_entry`: the sweep cannot see the swap, and what it
         // removed retires from settled state.
         let outcome = {
             let _mutating = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
-            self.apply_mutation(id, action, evidence.admit(id, action).ok(), ApprovalChoice::Always)
+            self.apply_mutation(id, action, evidence.admit(id, action).ok(), choice)
         };
         self.drain_retirements();
         outcome
@@ -4858,26 +4870,21 @@ impl PermissionMonitor {
         if !self.store().records().iter().any(ours) {
             return 0;
         }
-        // Allows go at once. A durable block can hide a standing allow, so it
-        // goes only once its removal is sealed.
-        let mut removed = 0;
-        for blocks_too in [false, true] {
-            let (matched, saved) =
-                self.commit_grants("revoke_run_grants", Persist::WhenWidening, |rows| {
-                    let before = rows.len();
-                    rows.retain(|row| {
-                        !ours(row)
-                            || (!blocks_too && row.is_durable() && row.decision != Decision::Allow)
-                    });
-                    before - rows.len()
-                });
-            match saved {
-                Ok(()) => removed += matched,
-                Err(unsaved) => log::error!(
+        let (matched, saved) =
+            self.commit_grants("revoke_run_grants", Persist::WhenWidening, |rows| {
+                let before = rows.len();
+                rows.retain(|row| !ours(row));
+                before - rows.len()
+            });
+        let removed = match saved {
+            Ok(()) => matched,
+            Err(unsaved) => {
+                log::error!(
                     "permission_monitor: run {run_id} finished, and a block bound to it still stands: {unsaved:?}"
-                ),
+                );
+                unsaved.removed
             }
-        }
+        };
         if removed > 0 {
             log::info!(
                 "permission_monitor: revoked {removed} run-scoped grant(s) for finished run {run_id}"
@@ -5160,7 +5167,7 @@ impl PermissionMonitor {
         workspace: &Path,
         write: AssistantGrantWrite<'_, '_>,
         save: AssistantGrantSave,
-    ) -> Result<(), String> {
+    ) -> Result<(), AssistantUnsaved> {
         let evidence = write.evidence;
         let Some(record) = self.assistant_row(workspace, write) else {
             return Ok(());
@@ -5184,7 +5191,10 @@ impl PermissionMonitor {
         saved.map_err(|unsaved| {
             let message = unsaved.message(done);
             log::error!("assistant: {message}");
-            message
+            AssistantUnsaved {
+                message,
+                live: unsaved.live,
+            }
         })
     }
 
@@ -5251,21 +5261,19 @@ impl PermissionMonitor {
                 });
         }
         let unsubscribed = unsubscribe();
-        let (removed, error) = match saved {
-            Ok(()) => (matched, None),
+        let (removed, owed, error) = match saved {
+            Ok(()) => (matched, false, None),
             Err(unsaved) => {
-                let removed = match unsaved {
-                    Unsaved::NotApplied(_) => 0,
-                    Unsaved::Live(_) => matched,
-                };
-                let error = revoke_not_saved(target_id, unsaved);
+                let error = unsaved.revoke_message(target_id);
                 log::error!("permission_monitor: {error}");
-                (removed, Some(error))
+                (unsaved.removed, unsaved.owed, Some(error))
             }
         };
         AssistantRevoke {
             removed,
             unsubscribed,
+            kept: matched - removed,
+            owed,
             error,
         }
     }
@@ -5296,7 +5304,10 @@ impl PermissionMonitor {
         change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
     ) -> (T, Result<(), Unsaved>) {
         let (out, saved) = store.commit_rows(mutation, persist, change);
-        if !matches!(saved, Err(Unsaved::NotApplied(_))) {
+        if saved
+            .as_ref()
+            .map_or_else(|unsaved| unsaved.live, |()| true)
+        {
             self.epoch.fetch_add(1, Ordering::SeqCst);
         }
         (out, saved)
@@ -5322,7 +5333,7 @@ impl PermissionMonitor {
     /// `Ok(true)` when the grant was removed and nothing about the removal is
     /// left to save. A removed allow stays removed when the save fails, and
     /// the error says it may come back; a block whose removal cannot be saved
-    /// stands (stint 1716).
+    /// stands. An id shared by both gets both (stint 1716).
     fn revoke_locked(&self, grant_id: &str) -> Result<bool, String> {
         if !self.holds_or_owes(|row| row.grant_id == grant_id) {
             return Ok(false);
@@ -5336,29 +5347,37 @@ impl PermissionMonitor {
             actor
         });
         let found = actor.is_some();
-        let live = !matches!(saved, Err(Unsaved::NotApplied(_)));
-        if let Some(actor) = actor.filter(|_| live) {
-            let decision = if saved.is_ok() {
-                "revoked"
-            } else {
-                "revoked_not_saved"
-            };
-            let _ = self.audit_locked(&AuditFact {
-                kind: "revoke".to_string(),
-                actor,
-                call_id: String::new(),
-                grant_id: grant_id.to_string(),
-                resource_id: String::new(),
-                args_fingerprint: String::new(),
-                operation_id: String::new(),
-                decision: decision.to_string(),
-                revision_before: String::new(),
-                revision_after: String::new(),
-            });
-            log::info!("permission_monitor: {decision} {grant_id}");
+        // One fact for what went and one for what still stands.
+        let (went, stands) = match &saved {
+            Ok(()) => (Some("revoked"), None),
+            Err(unsaved) => (
+                (unsaved.removed > 0).then_some(if unsaved.owed {
+                    "revoked_not_saved"
+                } else {
+                    "revoked"
+                }),
+                unsaved.withheld.then_some("not_revoked"),
+            ),
+        };
+        if let Some(actor) = actor {
+            for decision in [went, stands].into_iter().flatten() {
+                let _ = self.audit_locked(&AuditFact {
+                    kind: "revoke".to_string(),
+                    actor: actor.clone(),
+                    call_id: String::new(),
+                    grant_id: grant_id.to_string(),
+                    resource_id: String::new(),
+                    args_fingerprint: String::new(),
+                    operation_id: String::new(),
+                    decision: decision.to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                });
+                log::info!("permission_monitor: {decision} {grant_id}");
+            }
         }
         saved.map(|()| found).map_err(|unsaved| {
-            let message = revoke_not_saved(grant_id, unsaved);
+            let message = unsaved.revoke_message(grant_id);
             log::error!("permission_monitor: {message}");
             message
         })

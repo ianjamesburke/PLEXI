@@ -5,10 +5,11 @@
 //! what the live rows admit stays within the last sealed durable rows plus
 //! the ephemeral grants in force.
 //!
-//! A change that could admit more than the live rows do is sealed before it
-//! is published. Any other change is published at once and then sealed; if
-//! that seal fails the change stays live and the store remembers that its
-//! durable rows are not on disk.
+//! A mutation is taken apart. What it takes away goes live at once and is
+//! then sealed; if that seal fails it stays live, and the store remembers
+//! that its durable rows are not on disk. What it adds or unblocks is sealed
+//! before it goes live; if that seal fails it never does. A replacement that
+//! does both to one row waits as a whole.
 
 use super::{gate, Decision, GrantRecord, GrantStore, TargetType};
 
@@ -32,24 +33,60 @@ impl Persist {
     }
 }
 
-/// The live durable rows differ from what the caller asked to be sealed.
+/// A mutation is not fully live and sealed.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Unsaved {
-    /// A widening. Nothing changed.
-    NotApplied(String),
-    /// A narrowing is in effect, and the disk still holds what it removed.
-    Live(String),
+pub(super) struct Unsaved {
+    error: String,
+    /// The part that takes away, or all of the mutation, is in effect.
+    pub(super) live: bool,
+    /// Rows that part took out of the live store.
+    pub(super) removed: usize,
+    /// A part that adds or unblocks is not in effect.
+    pub(super) withheld: bool,
+    /// The disk still admits something the live rows do not.
+    pub(super) owed: bool,
 }
 
 impl Unsaved {
     /// What the person is told. `done` is the past tense of what they asked
-    /// for, used when it is in effect now.
-    pub(super) fn message(self, done: &str) -> String {
-        match self {
-            Self::NotApplied(error) => gate::grant_not_saved(&error),
-            Self::Live(error) => format!(
+    /// for, used for what is in effect now.
+    pub(super) fn message(&self, done: &str) -> String {
+        let error = &self.error;
+        match (self.live, self.withheld) {
+            (false, _) => gate::grant_not_saved(error),
+            (true, false) => format!(
                 "{done} now, but the change could not be saved, so the earlier permission may come back after a restart: {error}"
             ),
+            (true, true) => format!(
+                "{done} only in part: what this takes away is gone now{}, and the rest could not be saved and is not in effect: {error}",
+                self.comes_back()
+            ),
+        }
+    }
+
+    /// What the person is told about revoking `name`.
+    pub(super) fn revoke_message(&self, name: &str) -> String {
+        let error = &self.error;
+        match (self.live, self.withheld) {
+            (false, _) => {
+                format!("revoke of {name} was not saved: {error}. The grant still stands.")
+            }
+            (true, false) if self.removed == 0 => format!(
+                "Nothing stored for {name} is in effect now, but an earlier change could not be saved and may come back after a restart: {error}"
+            ),
+            (true, false) => self.message("Revoked"),
+            (true, true) => format!(
+                "Revoked what {name} was allowed now{}. A stored Deny or Ask for it still stands, because clearing it could not be saved: {error}",
+                self.comes_back()
+            ),
+        }
+    }
+
+    fn comes_back(&self) -> &'static str {
+        if self.owed {
+            ", but that could not be saved and may come back after a restart"
+        } else {
+            ""
         }
     }
 }
@@ -76,18 +113,67 @@ impl DurableChange {
         if added.is_empty() && removed.is_empty() {
             return Self::None;
         }
-        let unblocks = |row: &GrantRecord| {
-            row.decision != Decision::Allow
-                && !staged
-                    .iter()
-                    .any(|kept| kept.is_durable() && still_blocks(kept, row))
-        };
-        if added.iter().any(|row| row.decision == Decision::Allow) || removed.iter().any(unblocks) {
+        if added.iter().any(|row| row.decision == Decision::Allow)
+            || removed.iter().any(|row| unblocks(row, staged))
+        {
             Self::Widens
         } else {
             Self::Narrows
         }
     }
+}
+
+/// Whether dropping `row` in favour of `staged` lets through what it blocked.
+fn unblocks(row: &GrantRecord, staged: &[GrantRecord]) -> bool {
+    row.is_durable()
+        && row.decision != Decision::Allow
+        && !staged
+            .iter()
+            .any(|kept| kept.is_durable() && still_blocks(kept, row))
+}
+
+/// Whether one row can replace the other.
+fn same_row(a: &GrantRecord, b: &GrantRecord) -> bool {
+    a.actor == b.actor && a.target_id == b.target_id && a.workspace_root == b.workspace_root
+}
+
+/// The part of `live -> staged` that takes away: every removed row goes
+/// except a block whose removal admits more and a row an added Allow
+/// replaces; every added block comes except one replacing a block that stays.
+fn narrowed(live: &[GrantRecord], staged: &[GrantRecord]) -> Vec<GrantRecord> {
+    let allows: Vec<&GrantRecord> = staged
+        .iter()
+        .filter(|row| row.decision == Decision::Allow && !live.contains(row))
+        .collect();
+    let blocks: Vec<&GrantRecord> = live
+        .iter()
+        .filter(|row| !staged.contains(row) && unblocks(row, staged))
+        .collect();
+    let stays = |row: &GrantRecord| {
+        staged.contains(row)
+            || blocks.contains(&row)
+            || allows.iter().any(|added| same_row(added, row))
+    };
+    let comes = |row: &GrantRecord| {
+        row.decision != Decision::Allow
+            && !live.contains(row)
+            && !blocks.iter().any(|kept| same_row(kept, row))
+    };
+    let part: Vec<GrantRecord> = live
+        .iter()
+        .filter(|row| stays(row))
+        .chain(staged.iter().filter(|row| comes(row)))
+        .cloned()
+        .collect();
+    if DurableChange::between(live, &part) != DurableChange::Widens {
+        return part;
+    }
+    // A block that goes is covered only by one that waits, so every durable
+    // block stays.
+    live.iter()
+        .filter(|row| stays(row) || (row.is_durable() && row.decision != Decision::Allow))
+        .cloned()
+        .collect()
 }
 
 /// Whether `new` blocks every request `old` blocked, at least as firmly and
@@ -142,18 +228,31 @@ impl GrantStore {
         persist: Persist,
         staged: Vec<GrantRecord>,
     ) -> Result<(), Unsaved> {
-        let effect = DurableChange::between(self.records(), &staged);
-        if effect == DurableChange::Widens {
-            if let Err(error) = self.seal_rows(&staged) {
-                log::warn!("grant_store: {mutation} was not saved and changed nothing: {error}");
-                return Err(Unsaved::NotApplied(error));
-            }
-            *self.records_mut() = staged;
-            self.note_sealed(mutation);
-            return Ok(());
+        if DurableChange::between(self.records(), &staged) == DurableChange::Widens {
+            let part = narrowed(self.records(), &staged);
+            let live = part != self.records();
+            let removed = self.go_live(mutation, part);
+            return match self.seal_rows(&staged) {
+                Ok(()) => {
+                    self.go_live(mutation, staged);
+                    self.note_sealed(mutation);
+                    Ok(())
+                }
+                Err(error) => {
+                    log::warn!(
+                        "grant_store: {mutation} was not saved; {removed} row(s) removed live, nothing added or unblocked: {error}"
+                    );
+                    Err(Unsaved {
+                        error,
+                        live,
+                        removed,
+                        withheld: true,
+                        owed: live && self.unsaved,
+                    })
+                }
+            };
         }
-        *self.records_mut() = staged;
-        self.unsaved |= effect == DurableChange::Narrows;
+        let removed = self.go_live(mutation, staged);
         if persist == Persist::WhenWidening {
             return Ok(());
         }
@@ -166,7 +265,13 @@ impl GrantStore {
                 log::warn!(
                     "grant_store: {mutation} is live but was not saved; the next save writes it: {error}"
                 );
-                Err(Unsaved::Live(error))
+                Err(Unsaved {
+                    error,
+                    live: true,
+                    removed,
+                    withheld: false,
+                    owed: true,
+                })
             }
             // Only ephemeral rows changed, and the disk never holds those.
             Err(error) => {
@@ -176,6 +281,22 @@ impl GrantStore {
                 Ok(())
             }
         }
+    }
+
+    /// Publish `rows`, which never widen on what is sealed. Returns how many
+    /// rows went.
+    fn go_live(&mut self, mutation: &str, rows: Vec<GrantRecord>) -> usize {
+        let live = std::mem::replace(self.records_mut(), rows);
+        let rows = self.records();
+        let removed = live.iter().filter(|row| !rows.contains(row)).count();
+        for row in rows.iter().filter(|row| !live.contains(row)) {
+            row.log_recorded();
+        }
+        if removed > 0 {
+            log::info!("grant_store: {mutation} removed {removed} row(s)");
+        }
+        self.unsaved |= DurableChange::between(&live, self.records()) == DurableChange::Narrows;
+        removed
     }
 
     /// The live durable rows are the sealed ones.

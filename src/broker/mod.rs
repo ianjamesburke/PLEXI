@@ -209,6 +209,20 @@ impl GrantRecord {
             || self.owner().pane() == Some(pane)
     }
 
+    /// Logged when the row goes live, never while it is staged.
+    fn log_recorded(&self) {
+        log::info!(
+            "grant_store: recorded {:?} {} -> {:?}:{} = {} ({:?}/{:?})",
+            self.actor.kind(),
+            self.actor.id(),
+            self.target_type,
+            self.target_id,
+            self.decision.as_str(),
+            self.duration,
+            self.source,
+        );
+    }
+
     fn is_durable(&self) -> bool {
         !self.has_pane_owner()
             && (self.is_legacy_pane_history()
@@ -1349,6 +1363,7 @@ impl GrantStore {
     /// update in place instead of accumulating contradictions.
     fn record(&mut self, record: GrantRecord) {
         if self.accepts(&record, None) {
+            record.log_recorded();
             insert_row(&mut self.file.data.records, record);
         }
     }
@@ -1678,16 +1693,6 @@ fn insert_row(rows: &mut Vec<GrantRecord>, record: GrantRecord) {
                 && r.context_id == record.context_id
                 && r.source == record.source)
     });
-    log::info!(
-        "grant_store: recorded {:?} {} -> {:?}:{} = {} ({:?}/{:?})",
-        record.actor.kind(),
-        record.actor.id(),
-        record.target_type,
-        record.target_id,
-        record.decision.as_str(),
-        record.duration,
-        record.source,
-    );
     rows.push(record);
 }
 
@@ -1711,14 +1716,6 @@ fn upsert_capability_row(
     });
     let record =
         GrantRecord::capability_id(plugin_id, workspace_root, capability_id, decision, source);
-    log::info!(
-        "grant_store: upserted {} {} -> {} = {} ({:?})",
-        record.actor.id(),
-        record.grant_id,
-        record.target_id,
-        record.decision.as_str(),
-        record.source,
-    );
     rows.push(record);
 }
 
@@ -1734,11 +1731,7 @@ fn revoke_rows(
     rows.retain(|r| {
         !(r.actor.kind() == actor_type && r.actor.id() == actor_id && r.target_id == target_id)
     });
-    let removed = before - rows.len();
-    log::info!(
-        "grant_store: revoking {removed} record(s) for {actor_type:?} '{actor_id}' -> '{target_id}'"
-    );
-    removed
+    before - rows.len()
 }
 
 fn fill_capability_grant_ids(records: &mut [GrantRecord]) {
