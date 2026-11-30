@@ -154,7 +154,7 @@ def main_checkout() -> Path:
 def load_stints() -> dict[str, Stint]:
     exe = shutil.which("stint")
     if exe is not None:
-        exe = os.path.abspath(exe)  # the call runs in the main checkout; a relative PATH hit must not re-resolve there
+        exe = os.path.join(os.getcwd(), exe)  # no normalisation: abspath would collapse `..` before symlinks resolve; the call runs in the main checkout; a relative PATH hit must not re-resolve there
     if exe is None:
         raise CheckError("the `stint` CLI is not on PATH; install it (cargo install stint)")
     checkout = main_checkout()
