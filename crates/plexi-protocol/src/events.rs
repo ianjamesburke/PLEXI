@@ -24,6 +24,13 @@ pub struct InitState {
     pub state_generations: HashMap<String, u64>,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum StateChangeCode {
+    /// The pane's save window is full. Retry after an admitted save resolves.
+    Busy,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlexiEvent {
@@ -277,16 +284,19 @@ pub enum PlexiEvent {
     /// Sent at startup with persisted plugin state (workspace if available, else global).
     /// Also usable from `pgap_test_harness` to seed deterministic state.
     InjectState { payload: serde_json::Value },
-    /// A confirmed state snapshot or terminal result of a save.
+    /// A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately.
     /// A saved result means the temporary file synced and the rename succeeded.
-    /// Save results are ordered across scopes for the originating guest.
+    /// Admitted save results are ordered across scopes for the originating guest.
     StateChanged {
         scope: String,
-        /// Full confirmed values for the scope.
+        /// Full confirmed values for the scope. Null for a busy refusal.
         payload: serde_json::Value,
         /// Reason for a conflict, write failure, or invalid backing file.
         #[serde(default)]
         error: Option<String>,
+        /// Typed reason for a save refusal when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<StateChangeCode>,
         /// One of saved, conflict, write_error, external, or retarget.
         source: String,
         /// Opaque identity of the state binding.

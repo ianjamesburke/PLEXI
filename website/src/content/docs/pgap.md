@@ -1925,11 +1925,12 @@ Drop a JSON payload into the plugin's `on_inject` hook. Sent at startup with per
 
 ### `state_changed`
 
-A confirmed state snapshot or terminal result of a save. A saved result means the temporary file synced and the renam...
+A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately. A saved ...
 
 | Field | Type | Required |
 |-------|------|----------|
 | `binding` | `string?` | no |
+| `code` | `variant` | no |
 | `error` | `string?` | no |
 | `payload` | `any` | yes |
 | `revision` | `string?` | no |

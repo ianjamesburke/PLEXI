@@ -400,6 +400,14 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Barrier;
 
+    pub(crate) fn pending_jobs_for(plugin_id: &str) -> usize {
+        saves()
+            .pending
+            .values()
+            .filter(|(plugin, _)| plugin == plugin_id)
+            .count()
+    }
+
     #[test]
     fn state_read_follows_a_symlinked_filename() {
         let root = tempfile::tempdir().unwrap();

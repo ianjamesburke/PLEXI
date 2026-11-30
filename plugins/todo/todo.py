@@ -75,7 +75,8 @@ def _data() -> dict:
         "adding": bool(state.get("adding", False)),
         "draft": str(state.get("draft", "") or ""),
         "draft_version": state.get("draft_version", 0),
-        "submissions": state.get("submissions", []),
+        "submissions": dict(state.get("submissions", {})),
+        "next_save_id": state.get("next_save_id", 1),
         "entries": dict(state.get("entries", {})),
         "next_entry": state.get("next_entry", 1),
         "row_positions": (
@@ -110,11 +111,15 @@ def _item_effects(data: dict, *, entry_id: int | None = None) -> list:
     document = render_checklist(
         [ChecklistItem(item["text"], item["done"]) for item in data["items"]]
     )
+    # Every Todo persist goes through here. Count them in effect order to
+    # match the SDK's save IDs, which start at 1 for each guest.
+    save_id = data["next_save_id"]
+    data["submissions"][save_id] = entry_id
     return [
         PersistState({"document": document}),
         SetState({
             "selected": data["selected"], "adding": data["adding"], "draft": data["draft"],
-            "submissions": [*data["submissions"], entry_id], "save_error": "",
+            "submissions": data["submissions"], "next_save_id": save_id + 1, "save_error": "",
             "entries": data["entries"], "next_entry": data["next_entry"],
             "row_positions": data["row_positions"], "projected_document": document,
         }),
@@ -202,9 +207,9 @@ def update(event) -> list:
     if isinstance(event, StateChanged):
         changes = {}
         entry = None
-        if event.save_id is not None and data["submissions"]:
-            entry_id, *remaining = data["submissions"]
-            changes["submissions"] = remaining
+        if event.save_id in data["submissions"]:
+            entry_id = data["submissions"].pop(event.save_id)
+            changes["submissions"] = data["submissions"]
             entry = data["entries"].get(entry_id)
             if entry is not None:
                 if event.source == "saved":

@@ -295,6 +295,49 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     assert next_save["payload"] == {"document": "- [x] A\n- [x] B\n"}
 
 
+def test_busy_result_resolves_by_id_and_keeps_earlier_optimistic_save(tmp_path, monkeypatch):
+    from plexi_sdk import _v3_runtime, events, state
+    from plexi_sdk.effects import PersistState
+
+    messages = []
+    outcomes = []
+    monkeypatch.setattr(_v3_runtime, "_emit", messages.append)
+    runtime = _v3_runtime.PluginRuntime(_write_app(tmp_path, ""))
+    runtime._handle_init({
+        "protocol": "pgap/5",
+        "state_bindings": {"global": "binding"},
+        "state_revisions": {"global": "missing"},
+    })
+    runtime._module.update = lambda event: outcomes.append(event)
+    runtime._apply_effects([
+        PersistState({"earlier": True}),
+        PersistState({"refused": True}),
+        PersistState({"dependent": True}),
+    ])
+    earlier, refused, dependent = _find_events(messages, "save_plugin_state")
+    assert dependent["predecessor_save_id"] == refused["save_id"]
+
+    busy = {"scope": "global", "source": "write_error", "code": "busy",
+            "save_id": refused["save_id"], "error": "State save window is full.", "payload": None}
+    runtime._handle_state_changed(busy)
+    runtime._handle_state_changed(busy)
+    changes = [event for event in outcomes if isinstance(event, events.StateChanged)]
+    assert [event.save_id for event in changes] == [refused["save_id"]]
+    assert changes[0].code == "busy"
+    assert changes[0].attempted == {"refused": True}
+    assert changes[0].values == {}
+    assert state.get("earlier") is True
+    assert state.get("refused") is None and state.get("dependent") is None
+
+    runtime._handle_state_changed({
+        "scope": "global", "binding": "binding", "source": "saved",
+        "save_id": earlier["save_id"], "revision": "saved", "state_generation": 1,
+        "payload": earlier["payload"],
+    })
+    assert state.get("earlier") is True
+    assert state.get("refused") is None and state.get("dependent") is None
+
+
 def test_save_flushes_preceding_effects_and_keeps_its_observation(tmp_path, monkeypatch):
     from plexi_sdk import _v3_runtime, state
     from plexi_sdk.effects import EmitEvent, PersistState

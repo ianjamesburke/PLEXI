@@ -932,7 +932,7 @@
               ]
             },
             "save_id": {
-              "description": "Identity of this attempt, echoed by its terminal result.",
+              "description": "Strictly increasing ID for this guest, echoed by its terminal result.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -5357,6 +5357,15 @@
           ],
           "type": "object"
         },
+        "StateChangeCode": {
+          "oneOf": [
+            {
+              "const": "busy",
+              "description": "The pane's save window is full. Retry after an admitted save resolves.",
+              "type": "string"
+            }
+          ]
+        },
         "StreamChannel": {
           "description": "Output channel selector for `DrawCommand::StreamProcess`.\nv1: `structured` emits the same bytes as `stdout`.",
           "oneOf": [
@@ -6341,7 +6350,7 @@
           "type": "object"
         },
         {
-          "description": "A confirmed state snapshot or terminal result of a save.\nA saved result means the temporary file synced and the rename succeeded.\nSave results are ordered across scopes for the originating guest.",
+          "description": "A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately.\nA saved result means the temporary file synced and the rename succeeded.\nAdmitted save results are ordered across scopes for the originating guest.",
           "properties": {
             "binding": {
               "description": "Opaque identity of the state binding.",
@@ -6349,6 +6358,17 @@
                 "string",
                 "null"
               ]
+            },
+            "code": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StateChangeCode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Typed reason for a save refusal when available."
             },
             "error": {
               "default": null,
@@ -6359,7 +6379,7 @@
               ]
             },
             "payload": {
-              "description": "Full confirmed values for the scope."
+              "description": "Full confirmed values for the scope. Null for a busy refusal."
             },
             "revision": {
               "default": null,

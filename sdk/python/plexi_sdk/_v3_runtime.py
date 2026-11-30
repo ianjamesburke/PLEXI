@@ -536,9 +536,10 @@ class PluginRuntime:
         save_id = ev.get("save_id")
         save = None
         if source in ("saved", "conflict", "write_error"):
-            if not queue or queue[0].save_id != save_id:
+            save = next((pending for pending in queue if pending.save_id == save_id), None)
+            if save is None:
                 return
-            save = queue.popleft()
+            queue.remove(save)
 
         old_base = self._state_save_base(scope)
         binding = ev.get("binding", old_base[0])
@@ -560,8 +561,10 @@ class PluginRuntime:
                 source == "saved" and observes_current
                 and new_base == (binding, generation, revision)
             )
+            # A refusal can arrive before admitted saves. Only later saves
+            # could have used this edit as their base.
             for dependent in queue:
-                if dependent.visible_base == old_base:
+                if dependent.save_id > save.save_id and dependent.visible_base == old_base:
                     dependent.visible_base = new_base if committed else None
 
         self._dispatch(events.StateChanged(
@@ -571,6 +574,7 @@ class PluginRuntime:
             error=error,
             save_id=save_id,
             attempted=deepcopy(save.attempted) if save else None,
+            code=ev.get("code"),
         ))
 
     def _handle_init(self, ev: dict) -> None:

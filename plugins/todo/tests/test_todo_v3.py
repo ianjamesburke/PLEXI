@@ -262,9 +262,50 @@ def test_saved_add_leaves_newer_typing_in_the_form():
         scope="context", values={"document": _document(added)}, source="saved", save_id=1,
     ))
     changes = _transient(result)
-    assert changes["submissions"] == []
+    assert changes["submissions"] == {}
     assert changes["entries"] == {}
     assert "draft" not in changes and "adding" not in changes
+
+
+def test_busy_add_can_retry_after_earlier_saves_finish():
+    document = ""
+    ui = {}
+    snapshots = []
+    for i in range(1, 18):
+        _set_state(_seeded(document, **ui))
+        effects = todo.update(_tool("todo.add", text=f"Item {i}"))
+        document = _document(effects)
+        snapshots.append(document)
+        ui.update(_transient(effects))
+
+    # The host refuses the seventeenth save while the preceding ones wait.
+    document = snapshots[15]
+    _set_state(_seeded(document, **ui))
+    ui.update(_transient(todo.update(StateChanged(
+        scope="context", values={}, source="write_error", save_id=17,
+        error="The state save window is full. Retry the save.", code="busy",
+    ))))
+    _set_state(_seeded(document, **ui))
+    nodes = _flatten(todo.view())
+    assert any(n.get("text") == "Item 17 (unsaved)" for n in nodes)
+    assert not any(n.get("text") == "Item 1 (unsaved)" for n in nodes)
+    retry = next(n["on_click"] for n in nodes if n.get("label") == "Retry")
+
+    for save_id, document in enumerate(snapshots[:16], 1):
+        _set_state(_seeded(document, **ui))
+        ui.update(_transient(todo.update(StateChanged(
+            scope="context", values={"document": document}, source="saved", save_id=save_id,
+        ))))
+    _set_state(_seeded(document, **ui))
+    effects = todo.update(UiAction(retry))
+    document = _document(effects)
+    assert document == snapshots[16]
+    ui.update(_transient(effects))
+    _set_state(_seeded(document, **ui))
+    confirmed = _transient(todo.update(StateChanged(
+        scope="context", values={"document": document}, source="saved", save_id=18,
+    )))
+    assert confirmed["submissions"] == confirmed["entries"] == {}
 
 
 def test_identical_pending_adds_settle_and_dismiss_by_entry():

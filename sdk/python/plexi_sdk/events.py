@@ -407,9 +407,11 @@ class StateChanged:
     """A confirmed state snapshot or the outcome of a persist.
 
     ``values`` contains the latest confirmed values for the scope. Pane-only
-    values and pending edits are available through ``state.get``. Each
-    persist receives one result in submission order across scopes. A
-    ``saved`` result means the temporary file synced and the rename succeeded.
+    values and pending edits are available through ``state.get``. Admitted
+    saves resolve in submission order across scopes. A full pane save window
+    returns an immediate ``write_error`` with ``code="busy"`` and the refused
+    ``save_id``. A ``saved`` result means the temporary file synced and the
+    rename succeeded.
     ``conflict`` and ``write_error`` include a reason and the attempted edit
     so the plugin can review it and retry. ``external`` and ``retarget``
     report changes to the confirmed file or binding and have no save ID.
@@ -420,6 +422,7 @@ class StateChanged:
     error: Optional[str] = None
     save_id: Optional[int] = None
     attempted: Optional[dict] = None
+    code: Optional[str] = None
 
 
 @dataclass

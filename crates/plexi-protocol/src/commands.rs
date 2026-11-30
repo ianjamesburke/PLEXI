@@ -401,7 +401,7 @@ pub enum HostRequest {
         scope: String,
         /// Opaque state binding from Init or StateChanged.
         binding: String,
-        /// Identity of this attempt, echoed by its terminal result.
+        /// Strictly increasing ID for this guest, echoed by its terminal result.
         save_id: u64,
         /// Revision against which the plugin prepared the replacement.
         expected_revision: Option<String>,
