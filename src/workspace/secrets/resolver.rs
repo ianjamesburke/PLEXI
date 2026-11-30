@@ -282,14 +282,18 @@ fn resolve_using<E>(
     })
 }
 
+/// Resolve the terminal allowlist at this root. An unconfigured root has
+/// no terminal allowlist.
 pub fn resolve_terminal_env(
     workspace_root: &Path,
     store: &dyn NonDestructiveStore,
 ) -> Result<HashMap<String, Zeroizing<String>>, String> {
-    let cfg = WorkspaceConfig::load(workspace_root)?
-        .ok_or_else(|| format!("workspace.toml missing at {}", workspace_root.display()))?;
-    let router = WorkspaceSecrets::load(workspace_root)?
-        .ok_or_else(|| format!("secrets.toml missing at {}", workspace_root.display()))?;
+    let Some(cfg) = WorkspaceConfig::load(workspace_root)? else {
+        return Ok(HashMap::new());
+    };
+    let Some(router) = WorkspaceSecrets::load(workspace_root)? else {
+        return Ok(HashMap::new());
+    };
 
     let mut env = HashMap::new();
     for canonical_name in &router.terminal.env.inject {

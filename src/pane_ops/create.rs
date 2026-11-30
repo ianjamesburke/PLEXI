@@ -2802,6 +2802,7 @@ impl PlexiApp {
                     parent: parent_pane_id,
                     role: grant.role,
                     scope,
+                    workspace_secret_root: None,
                     secret_directory: None,
                     folder_secrets: false,
                     agent_command: true,

@@ -364,15 +364,14 @@ fn fallback_path_with_homebrew() -> Option<String> {
 
 #[cfg(test)]
 pub fn build_env(working_directory: Option<&Path>) -> HashMap<String, String> {
-    build_env_with_secrets(working_directory, SecretPolicy::ALL)
+    build_env_with_secrets(working_directory, working_directory, SecretPolicy::ALL, None)
 }
 
 /// Which secret classes a terminal environment may resolve (stint 1632).
 /// A withheld class is never read, so nothing has to be stripped later.
-/// Both classes come only from an explicit working directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SecretPolicy {
-    /// The workspace's `[terminal.env]` allowlist for the cwd's workspace.
+    /// The owning context's `[terminal.env]` allowlist.
     pub(crate) terminal: bool,
     /// Folder secrets for the cwd and its ancestors (experiment-gated).
     pub(crate) folder: bool,
@@ -421,8 +420,10 @@ fn is_plexi_zsh_integration_dir(candidate: &str) -> bool {
 /// Decide injection before resolving any values: a withheld class is never
 /// read only to be removed afterwards.
 pub(crate) fn build_env_with_secrets(
+    workspace_root: Option<&Path>,
     working_directory: Option<&Path>,
     secrets: SecretPolicy,
+    context_id: Option<u64>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
 
@@ -452,8 +453,17 @@ pub(crate) fn build_env_with_secrets(
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let host = working_directory
-        .filter(|_| secrets.terminal || secrets.folder)
+    let terminal_root = workspace_root.filter(|_| secrets.terminal);
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let folder_dir = working_directory.filter(|_| {
+        secrets.folder
+            && crate::release::feature_enabled(crate::release::ReleaseFeature::FolderSecrets)
+    });
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let host = terminal_root
+        .or(folder_dir)
         .and_then(|_| match crate::broker::custody::host_process() {
             Ok(host) => Some(host),
             Err(error) => {
@@ -463,65 +473,49 @@ pub(crate) fn build_env_with_secrets(
         });
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Some((dir, host)) = working_directory
-        .filter(|_| secrets.terminal)
-        .zip(host.as_ref())
     {
-        // The spawn cwd is the only directory this environment is about: no
-        // process directory, active workspace or login home stands in for it.
-        log::info!("shell::build_env: spawn cwd {}", dir.display());
-        let workspace_root = crate::app::registry::resolve_workspace_root(dir);
-        if workspace_root.is_none() {
-            log::info!(
-                "shell::build_env: no workspace above spawn cwd {}; no terminal secrets",
-                dir.display()
-            );
-        }
-        if let Some(root) = workspace_root {
-            #[cfg(test)]
-            secret_reads::record("terminal", &root);
-            let store = crate::workspace::secrets::system_store(host);
-            match crate::workspace::secrets::resolve_terminal_env(&root, store) {
-                Ok(resolved) => {
-                    log::info!(
-                        "shell::build_env: resolved {} allowlisted terminal env secrets for workspace {}",
-                        resolved.len(),
-                        root.display()
-                    );
-                    let mut names = Vec::new();
-                    for (key, value) in resolved {
-                        if !is_shell_env_name(&key) {
-                            log::warn!(
-                                "shell::build_env: skipped invalid terminal env secret name {key}"
-                            );
-                            continue;
+        let mut names = Vec::new();
+        let status = match (terminal_root, host.as_ref()) {
+            (Some(root), Some(host)) if crate::app::registry::is_workspace_root_candidate(root) => {
+                #[cfg(test)]
+                secret_reads::record("terminal", root);
+                let store = crate::workspace::secrets::system_store(host);
+                match crate::workspace::secrets::resolve_terminal_env(root, store) {
+                    Ok(resolved) => {
+                        for (key, value) in resolved {
+                            if !is_shell_env_name(&key) {
+                                log::warn!(
+                                    "shell::build_env: skipped invalid terminal env secret name {key}"
+                                );
+                                continue;
+                            }
+                            names.push(key.clone());
+                            env.insert(preserved_terminal_env_name(&key), value.to_string());
+                            env.insert(key, value.to_string());
                         }
-                        names.push(key.clone());
-                        env.insert(preserved_terminal_env_name(&key), value.to_string());
-                        env.insert(key, value.to_string());
+                        "resolved"
                     }
-                    if !names.is_empty() {
-                        env.insert(TERMINAL_ENV_NAMES_VAR.into(), names.join(":"));
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "shell::build_env: terminal env secret resolution skipped for {}: {e}",
-                        root.display()
-                    );
+                    // TOML parse errors can include source text from the file.
+                    Err(_) => "invalid_or_unreadable_config",
                 }
             }
+            (Some(_), _) => "refused",
+            (None, _) if secrets.terminal => "no_context_root",
+            (None, _) => "withheld",
+        };
+        if let Some(context_id) = context_id {
+            log::info!(
+                "shell::build_env: terminal secrets context_id={context_id} count={} status={status}",
+                names.len()
+            );
+        }
+        if !names.is_empty() {
+            env.insert(TERMINAL_ENV_NAMES_VAR.into(), names.join(":"));
         }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Some((dir, host)) = working_directory
-        .filter(|_| {
-            secrets.folder
-                && crate::release::feature_enabled(crate::release::ReleaseFeature::FolderSecrets)
-        })
-        .zip(host.as_ref())
-    {
+    if let Some((dir, host)) = folder_dir.zip(host.as_ref()) {
         #[cfg(test)]
         secret_reads::record("folder", dir);
         match crate::workspace::secrets::env_for_cwd(
