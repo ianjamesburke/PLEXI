@@ -716,60 +716,106 @@ pub(crate) fn choice_button(
     resp
 }
 
+const CODICON_COPY: &str = "\u{ebcc}";
+const CODICON_CHECK: &str = "\u{eab2}";
+
+/// A copy button on a colored surface with room for a visible confirmation.
+pub(crate) struct CopyButtonLabel {
+    pub(crate) action: &'static str,
+    pub(crate) surface: Color32,
+}
+
 pub(crate) fn copy_button(
     ui: &mut egui::Ui,
     id: egui::Id,
     text: &str,
     colors: &Colors,
-) -> egui::Response {
-    let now = ui.ctx().input(|i| i.time);
-    let copied_at: Option<f64> = ui.ctx().memory(|m| m.data.get_temp(id));
-    let just_copied = copied_at.is_some_and(|t| now - t < 2.0);
-    let feedback = style::micro_motion(
-        ui.ctx(),
-        id.with("copy_feedback"),
-        just_copied,
-        style::DURATION_MICRO_MS,
-    );
-    let resp = ui
-        .add(
-            KitButton::new("", colors)
-                .kind(ButtonKind::Ghost)
-                .compact()
-                .min_size(egui::vec2(
-                    style::BUTTON_H_MD - style::SPACE_SM,
-                    style::BUTTON_H_MD - style::SPACE_SM,
-                )),
-        )
+) {
+    copy_button_with_label(ui, id, text, colors, None);
+}
+
+/// Returns whether the host copied text on this pass.
+pub(crate) fn copy_button_with_label(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &str,
+    colors: &Colors,
+    label: Option<CopyButtonLabel>,
+) -> bool {
+    let compact = label.is_none();
+    let dwell = if compact { 2.0 } else { 1.5 };
+    let (now, predicted_dt) = ui.input(|i| (i.time, f64::from(i.predicted_dt)));
+    let copied_at = ui.ctx().data(|data| data.get_temp::<f64>(id));
+    let copied_until = copied_at.map(|at| at + dwell).filter(|&until| until > now);
+    let just_copied = copied_until.is_some();
+
+    let copied_label = format!("{CODICON_CHECK} Copied");
+    let (button, name, tooltip) = if let Some(label) = label {
+        let (contents, name) = if just_copied {
+            (copied_label.as_str(), "Copied")
+        } else {
+            (CODICON_COPY, label.action)
+        };
+        let button = KitButton::new(contents, colors)
+            .kind(ButtonKind::Ghost)
+            .surface(label.surface)
+            .min_size(egui::Vec2::splat(style::BUTTON_H_MD));
+        (button, name, name.to_string())
+    } else {
+        let button = KitButton::new("", colors)
+            .kind(ButtonKind::Ghost)
+            .compact()
+            .min_size(egui::Vec2::splat(style::BUTTON_H_MD - style::SPACE_SM));
+        (button, "Copy", format!("Copy `{text}`"))
+    };
+    let response = ui
+        .add(button)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Copy `{text}`"));
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Copy")
-    });
-    for (icon, opacity, color) in [
-        ("\u{f0c5}", 1.0 - feedback, ui.visuals().text_color()),
-        ("✓", feedback, ui.visuals().selection.stroke.color),
-    ] {
-        if opacity > 0.0 {
-            crate::ui::snap::text_snapped(
-                ui.painter(),
-                resp.rect.center(),
-                Align2::CENTER_CENTER,
-                icon,
-                egui::FontId::proportional(style::TEXT_CAPTION),
-                color.gamma_multiply(opacity),
-            );
+        .on_hover_text(tooltip);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    if compact {
+        let feedback = style::micro_motion(
+            ui.ctx(),
+            id.with("copy_feedback"),
+            just_copied,
+            style::DURATION_MICRO_MS,
+        );
+        for (icon, opacity, color) in [
+            ("\u{f0c5}", 1.0 - feedback, ui.visuals().text_color()),
+            (CODICON_CHECK, feedback, ui.visuals().selection.stroke.color),
+        ] {
+            if opacity > 0.0 {
+                crate::ui::snap::text_snapped(
+                    ui.painter(),
+                    response.rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    egui::FontId::proportional(style::TEXT_CAPTION),
+                    color.gamma_multiply(opacity),
+                );
+            }
         }
     }
-    if resp.clicked() && !just_copied {
-        ui.ctx().copy_text(text.to_string());
-        ui.ctx().memory_mut(|m| m.data.insert_temp(id, now));
-    }
-    if just_copied {
+    if let Some(until) = copied_until {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
+            .request_repaint_after(std::time::Duration::from_secs_f64(
+                until - now + predicted_dt,
+            ));
     }
-    resp
+    if response.clicked() && !just_copied {
+        ui.ctx().copy_text(text.to_owned());
+        ui.ctx().data_mut(|data| data.insert_temp(id, now));
+        ui.ctx().request_repaint();
+        return true;
+    }
+    false
+}
+
+#[test]
+fn copy_button_uses_bundled_codicon_check() {
+    // JetBrainsMonoNerdFont-Regular.ttf cmap: cod-check, checked with fontTools.
+    assert_eq!(CODICON_CHECK, "\u{eab2}", "cod-check glyph");
 }
 
 /// Keep egui's sizing, accessibility, focus and click semantics, applying the

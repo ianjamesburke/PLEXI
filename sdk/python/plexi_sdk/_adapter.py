@@ -4,7 +4,7 @@ import base64
 import importlib
 import json
 from dataclasses import asdict, fields, is_dataclass
-from typing import Any, cast
+from typing import Any, Callable, cast
 
 import plexi_sdk as sdk
 
@@ -158,7 +158,9 @@ def _require_view_component(root: Any) -> None:
         )
 
 
-def _encode_uitree(root: Any) -> dict[str, Any]:
+def _encode_uitree(
+    root: Any, *, check_data: Callable[[str, dict], None] | None = None,
+) -> dict[str, Any]:
     _require_view_component(root)
     arena: list[dict[str, Any]] = []
 
@@ -189,6 +191,12 @@ def _encode_uitree(root: Any) -> dict[str, Any]:
             explicit_key = own_key
         declared_list_key = data.pop("_declared_list_key", None)
         data = _normalize_node_data(data, explicit_key, flatten)
+        if check_data is not None:
+            name = type(node).__name__
+            if isinstance(node, dict):
+                tag = str(node.get("type") or node.get("kind") or "UI node")
+                name = "".join(part[:1].upper() + part[1:] for part in tag.split("_"))
+            check_data(name, data)
         arena[node_id] = {"id": node_id, "key": declared_list_key or explicit_key, "data": data}
         return node_id
 

@@ -34,6 +34,7 @@ pub mod pane_result;
 pub(crate) mod path_watch;
 pub(crate) mod picker_sources;
 pub(crate) mod plugin_admission;
+pub(crate) mod plugin_failure;
 pub(crate) mod plugin_state;
 pub mod plugin_timeline;
 pub(crate) mod resource_leases;

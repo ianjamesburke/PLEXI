@@ -1044,6 +1044,7 @@ mod tests {
                 command: "sample".into(),
                 handler: "sample".into(),
                 plugin: "sample".into(),
+                plugin_name: "Sample".into(),
                 pane_id: 1,
                 incarnation: Default::default(),
             }),

@@ -665,6 +665,7 @@ class PluginRuntime:
 
         self._phase = "view"
         self._set_state(in_view=True)
+        encoded = None
         try:
             try:
                 root = _v3_errors.call_entry(self._module, "view")
@@ -672,9 +673,23 @@ class PluginRuntime:
                 self._set_state(in_view=False)
             if root is not None:
                 from ._adapter import _encode_uitree
-                self._emit_tree(frame_id, _encode_uitree(root))
+                encoded = _encode_uitree(root)
+                self._emit_tree(frame_id, encoded)
         except (_v3_errors.NonFiniteNumberError, _v3_errors.InvalidSelectListError) as error:
-            _host_log("warn", f"refused UI update: {error}")
+            reason = str(error)
+            if encoded is not None:
+                # Serialization knows wire offsets. Diagnose against the SDK
+                # components only on failure, without changing the delta base.
+                def check_data(name: str, data: dict) -> None:
+                    field = _nonfinite_field(data, name, set())
+                    if field is not None:
+                        raise _v3_errors.NonFiniteNumberError(f"{field} must be finite")
+
+                try:
+                    _encode_uitree(root, check_data=check_data)
+                except _v3_errors.NonFiniteNumberError as field_error:
+                    reason = str(field_error)
+            _emit({"type": "render_refusal", "reason": reason})
 
         _emit({"type": "frame_done", "frame_id": frame_id})
 

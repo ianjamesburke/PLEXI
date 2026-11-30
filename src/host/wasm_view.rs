@@ -861,8 +861,14 @@ pub struct WasmView {
     store: Store<HostCtx>,
     lifecycle: LifecycleGuest,
     last_admitted_view: Option<UiTree>,
+    pub(crate) update_revision: u64,
     // Some only when the component exports `audio-rt-process` (audio/full worlds).
     audio: Option<AudioProcessGuest>,
+}
+
+pub(crate) enum ViewFailure {
+    Refused(String),
+    Trapped(wasmtime::Error),
 }
 
 /// Derive the capability grants a component needs from the interfaces it
@@ -1116,6 +1122,7 @@ impl WasmView {
             store,
             lifecycle,
             last_admitted_view: None,
+            update_revision: 0,
             audio,
         })
     }
@@ -1142,6 +1149,7 @@ impl WasmView {
                 wasmtime::Error::msg(reason)
             })?;
         }
+        self.update_revision = self.update_revision.wrapping_add(1);
         self.lifecycle.call_update(&mut self.store, event)
     }
 
@@ -1150,21 +1158,39 @@ impl WasmView {
     }
 
     pub fn view(&mut self) -> wasmtime::Result<UiTree> {
-        match self.admitted_view()? {
+        match self.refresh_view() {
             Ok(tree) => Ok(tree),
-            Err(reason) => self.last_admitted_view.clone().ok_or_else(|| wasmtime::Error::msg(reason)),
+            Err(ViewFailure::Refused(reason)) => self
+                .last_admitted_view
+                .clone()
+                .ok_or_else(|| wasmtime::Error::msg(reason)),
+            Err(ViewFailure::Trapped(error)) => Err(error),
         }
     }
 
-    pub(super) fn admitted_view(&mut self) -> wasmtime::Result<Result<UiTree, String>> {
-        let tree = self.lifecycle.call_view(&mut self.store)?;
-        match admission::admit(&tree) {
-            Ok(()) => {
-                self.last_admitted_view = Some(tree.clone());
-                Ok(Ok(tree))
-            }
-            Err(reason) => Ok(Err(reason)),
-        }
+    pub(crate) fn refresh_view(&mut self) -> Result<UiTree, ViewFailure> {
+        let tree = self
+            .lifecycle
+            .call_view(&mut self.store)
+            .map_err(ViewFailure::Trapped)?;
+        admission::admit(&tree).map_err(ViewFailure::Refused)?;
+        self.last_admitted_view = Some(tree.clone());
+        Ok(tree)
+    }
+
+    pub(crate) fn last_admitted_view(&self) -> Option<&UiTree> {
+        self.last_admitted_view.as_ref()
+    }
+
+    pub(crate) fn state_for_reload(&self) -> (StateStore, bool) {
+        let state = &self.store.data().state;
+        (
+            StateStore {
+                data: state.data.clone(),
+                path: state.path.clone(),
+            },
+            state.path.is_some(),
+        )
     }
 
     /// Pull one buffer of output samples from the guest's RT `process-output`

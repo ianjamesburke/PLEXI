@@ -8248,12 +8248,19 @@ fn node_activation_during_hot_reload_is_refused_and_old_refs_go_stale() {
         during["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("no committed tree"),
+            .contains("waiting for its first reloaded view"),
         "{during:?}"
     );
 
+    // The last good tree stays painted while the new guest boots, so a
+    // visible label no longer shows the reload finished: wait until the pane
+    // stops refusing activation as waiting for its first reloaded view.
     let start = std::time::Instant::now();
-    while !has_label(&pane_semantics(&h, pane_id), "Increment") {
+    while activate_now(&mut h, pane_id, &before)["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("waiting for its first reloaded view")
+    {
         h.run_frames(1);
         assert!(
             start.elapsed()
@@ -12407,14 +12414,24 @@ fn wait_for_pane_error(h: &mut HostHarness, pane_id: PaneId, needle: &str) -> St
     let start = std::time::Instant::now();
     loop {
         h.run_frames(1);
-        if let Some(error) = python_pane_error(h, pane_id).filter(|e| e.contains(needle)) {
-            return error;
+        let error = h.app.windows[h.app.active_window]
+            .panes
+            .get(&pane_id)
+            .and_then(Pane::as_view)
+            .and_then(|pane| match &pane.runtime {
+                ViewRuntime::Python(pane) => {
+                    pane.failures.latest.as_ref().map(|failure| &failure.reason)
+                }
+                _ => None,
+            });
+        if let Some(error) = error.filter(|e| e.contains(needle)) {
+            return error.clone();
         }
         assert!(
             start.elapsed()
                 < crate::testing::load_aware_timeout(std::time::Duration::from_secs(30)),
             "pane error containing {needle:?} never arrived (last: {:?})",
-            python_pane_error(h, pane_id)
+            error
         );
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -12468,8 +12485,8 @@ fn guest_decode_error_is_escaped_before_it_reaches_the_pane() {
         refusal.chars().take(120).collect::<String>()
     );
     assert!(
-        refusal.ends_with(crate::host::guest_text::TRUNCATED),
-        "view refusal must end with [truncated]"
+        refusal.contains(crate::host::guest_text::TRUNCATED),
+        "view refusal must carry the [truncated] marker before the host detail"
     );
 }
 
@@ -12496,7 +12513,9 @@ fn guest_stderr_exception_is_escaped_before_it_reaches_the_pane() {
         error.chars().take(80).collect::<String>()
     );
     assert!(error.contains("EXCMARK\\u{1b}]0;forged\\u{7}"));
-    assert!(error.ends_with(crate::host::guest_text::TRUNCATED));
+    // The strip's elided reason ends with the host's ellipsis; the full
+    // escaped-and-capped text lives in the log and the copied text.
+    assert!(error.ends_with('…'), "{error:?}");
 }
 
 /// Every log line captured while a test ran, checked for raw guest bytes:

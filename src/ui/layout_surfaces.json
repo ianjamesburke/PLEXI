@@ -26,6 +26,15 @@
       "minimum": "Host ToastShell wraps explanation above the named Dismiss action; narrow matrix scene coverage"
     },
     {
+      "id": "src/app/plugin_commands.rs::draw_plugin_failure_toasts",
+      "fixture": {
+        "file": "src/ui_tests/tests/palette.rs",
+        "test": "screenshot_plugin_error_toast"
+      },
+      "states": "Palette command refused after its plugin view closes",
+      "minimum": "Show the plugin name above copy and dismiss controls in ToastShell"
+    },
+    {
       "id": "src/app/focus.rs::draw_config_notice",
       "fixture": {
         "file": "src/ui_tests/tests/notes.rs",
@@ -422,6 +431,15 @@
           "test": "palette_files_capped_walk_shows_truncation_notice"
         }
       ]
+    },
+    {
+      "id": "src/ui/plugin_failure.rs",
+      "fixture": {
+        "file": "src/ui_tests/tests/plugin_views.rs",
+        "test": "screenshot_plugin_error_strip"
+      },
+      "states": "Repeated malformed updates above a retained working view",
+      "minimum": "Fit the diagnostic on a bounded line and wrap whole kit controls when needed"
     },
     {
       "id": "src/ui/provenance.rs",

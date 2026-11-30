@@ -1839,6 +1839,8 @@ impl crate::app::view_trait::View for PluginCommandRecorder {
 
 const SPELL_PLUGIN: &str = "palette-spell";
 const SPELL_ROW: &str = "commands:plugin/palette-spell.check";
+const CLOSED_SPELL_COMMAND_MESSAGE: &str =
+    "This command is unavailable because the plugin view was closed. Reopen the view and try again.";
 
 /// Install a workspace plugin that contributes one manifest command.
 fn install_spell_plugin(root: &std::path::Path) {
@@ -2036,24 +2038,121 @@ fn palette_refuses_command_after_its_listed_view_closes() {
         "the surviving view {survivor} must not run the closed view's command"
     );
     assert!(!h.with_app(|app| app.command_palette_open()));
-    h.with_app(|app| {
-        let (hint, _) = app
-            .attention_queue
-            .transient_hint
-            .as_ref()
-            .expect("visible refusal");
-        assert!(
-            hint.contains("palette-spell.check") && hint.contains("closed"),
-            "{hint}"
-        );
-    });
-    assert!(painted_texts(&mut h).iter().any(|(_, text)| {
-        text.contains("palette-spell.check") && text.contains("view closed")
-    }));
+    assert!(h.harness().query_by_label("Palette Spell").is_some());
+    assert!(h
+        .harness()
+        .query_by_label(CLOSED_SPELL_COMMAND_MESSAGE)
+        .is_some());
     assert!(logs
         .lines()
         .iter()
-        .any(|line| line.contains("command: rejected id=palette-spell.check")));
+        .any(|line| line.contains("plugin::palette-spell:") && line.contains("view closed")));
+}
+
+fn closed_plugin_palette_command_toast() -> PlexiUiHarness {
+    use crate::host::keys::Action;
+    use plexi_host_model::picker::InputOrigin;
+
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h).canonicalize().unwrap();
+    install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    let (pane, _) = open_spell_view(&mut h, &root);
+    h.with_app_mut(|app| {
+        let context = app.windows[app.active_window].context_id;
+        let target = app
+            .context_plugin_commands(context, Some(pane))
+            .into_iter()
+            .find_map(|entry| match entry.action {
+                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                    Some(target)
+                }
+                _ => None,
+            })
+            .expect("the palette captured this command while the plugin was open");
+        app.close_pane_by_id(pane);
+        app.run_plugin_command(target, InputOrigin::Human);
+    });
+    h.run_steps(2);
+    assert_eq!(
+        h.harness().query_all_by_label("Copy plugin error").count(),
+        1
+    );
+    h
+}
+
+#[test]
+fn closed_plugin_palette_command_copies_its_logged_toast() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = closed_plugin_palette_command_toast();
+    h.harness().get_by_label("Copy plugin error").click();
+    h.step();
+    let copied = h
+        .harness()
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("host emits the toast copy");
+    assert!(copied.contains("palette-spell.check") && copied.contains("view closed"));
+    assert_eq!(
+        logs.lines()
+            .iter()
+            .filter(|line| line.as_str() == copied)
+            .count(),
+        1
+    );
+    h.step();
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{eab2} Copied"));
+    assert!(h.harness().query_by_label("Palette Spell").is_some());
+    assert!(h
+        .harness()
+        .query_by_label(CLOSED_SPELL_COMMAND_MESSAGE)
+        .is_some());
+    let message = h
+        .harness()
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == CLOSED_SPELL_COMMAND_MESSAGE => {
+                Some(&text.galley)
+            }
+            _ => None,
+        })
+        .expect("the toast paints its full explanation");
+    assert_eq!(message.rows.len(), 2, "the toast needs two readable lines");
+    assert!(!message.elided);
+    let first_line = message.rows[0].text();
+    let second_line = message.rows[1].text();
+    assert_eq!(
+        format!("{} {}", first_line.trim_end(), second_line.trim_start()),
+        CLOSED_SPELL_COMMAND_MESSAGE,
+        "the toast wraps between words"
+    );
+}
+
+#[test]
+fn screenshot_plugin_error_toast() {
+    let mut h = closed_plugin_palette_command_toast();
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{ebcc}"));
+    h.save_screenshot(&evidence_png!())
+        .expect("plugin error toast");
+    h.harness().get_by_label("Copy plugin error").click();
+    h.run_steps(2);
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{eab2} Copied"));
+    h.save_screenshot(&evidence_png!("_copied"))
+        .expect("plugin error toast copied state");
 }
 
 fn open_python_spell_view(h: &mut PlexiUiHarness) -> PaneId {
@@ -2136,6 +2235,7 @@ fn palette_runs_command_in_real_python_view() {
 
 #[test]
 fn palette_spell_refuses_before_reloaded_python_view_init() {
+    use egui_kittest::kittest::NodeT;
     use plexi_host_model::picker::PickerCommand;
 
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -2164,23 +2264,26 @@ fn palette_spell_refuses_before_reloaded_python_view_init() {
     );
     assert!(lines
         .iter()
-        .any(|line| line.contains("command: rejected id=palette-spell.check")));
-    h.with_app(|app| {
-        let (hint, _) = app
-            .attention_queue
-            .transient_hint
-            .as_ref()
-            .expect("visible refusal");
-        assert!(
-            hint.contains("palette-spell.check") && hint.contains("initializing"),
-            "{hint}"
-        );
-    });
+        .any(|line| line.contains("palette-spell.check") && line.contains("initializing")));
 
     h.step();
+    assert!(h.harness().query_by_label("Reloading...").is_some());
+    assert!(h
+        .harness()
+        .get_by_label("Reload plugin")
+        .accesskit_node()
+        .is_disabled());
     assert!(painted_texts(&mut h).iter().any(|(_, text)| {
         text.contains("palette-spell.check") && text.contains("initializing")
     }));
+    // The retained tree already says "Command runs: 0", but its buttons
+    // cannot deliver input until the replacement's first frame commits.
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+    while h.harness().query_by_label("Copy plugin error").is_some() {
+        assert!(Instant::now() < deadline, "the replacement never admitted a view");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     wait_for_spell_label(&mut h, pane, "Command runs: 0");
     click_spell_button(&mut h, pane, 1);
     assert_spell_runs(&mut h, pane, 0, 1);
@@ -2302,22 +2405,12 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
             .expect("discovered command");
         target.command = "palette-spell.missing".into();
         app.run_plugin_command(target, InputOrigin::Human);
-        let hint = app
-            .attention_queue
-            .transient_hint
-            .as_ref()
-            .map(|(hint, _)| hint.as_str());
-        assert!(
-            hint.is_some_and(
-                |hint| hint.contains("palette-spell.missing") && hint.contains("manifest")
-            ),
-            "expected a manifest refusal from the palette sink, got {hint:?}",
-        );
     });
     assert!(logs.lines().iter().any(|line| {
-        line.contains("command: rejected id=palette-spell.missing")
-            && line.contains("manifest does not declare")
+        line.contains("palette-spell.missing") && line.contains("manifest does not declare")
     }));
+    h.step();
+    assert!(h.harness().query_by_label("Copy plugin error").is_some());
     click_spell_button(&mut h, pane, 1);
     assert_spell_runs(&mut h, pane, 0, 1);
 }

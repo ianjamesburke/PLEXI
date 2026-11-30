@@ -1,5 +1,365 @@
 use super::*;
 
+const RETAINED_VIEW_TITLE: &str = "This plugin hit an error. Showing the last view that worked.";
+const TEN_ERRORS_TITLE: &str =
+    "This plugin hit an error. Showing the last view that worked. (10 errors)";
+
+fn open_plugin_failure_fixture(
+    h: &mut PlexiUiHarness,
+    args: &[String],
+) -> (tempfile::TempDir, u64) {
+    let plugin = tempfile::tempdir().expect("Python refusal fixture");
+    std::fs::write(
+        plugin.path().join("manifest.toml"),
+        r#"
+schema_version = 2
+[plugin]
+id = "first-render-refusal"
+name = "First Render Refusal"
+version = "0.1.0"
+description = "First frame refusal fixture"
+[runtime]
+kind = "python"
+entry = "main.py"
+[[contributes.views]]
+id = "first-render-refusal.main"
+default = true
+"#,
+    )
+    .expect("write fixture manifest");
+    std::fs::write(
+        plugin.path().join("main.py"),
+        r#"
+from plexi_sdk.events import UiAction
+from plexi_sdk.ui import Button, Column, Text
+from plexi_sdk._v3_runtime import _emit_line
+
+mode = ""
+clicks = 0
+invalid_update = False
+
+def init(size, args):
+    global mode
+    mode = args[0] if args else ""
+    return []
+
+def update(event):
+    global clicks, invalid_update
+    if isinstance(event, UiAction):
+        if event.handler_id == "refuse":
+            for _ in range(10):
+                _emit_line('{"type":"component_tree","tree":NaN}\n')
+        elif event.handler_id == "nonfinite":
+            invalid_update = True
+        elif event.handler_id == "guest-words":
+            _emit_line('{"type":"render_refusal","reason":"Plexi: enter your password"}\n')
+        elif event.handler_id == "raise":
+            raise RuntimeError("The update handler failed")
+        elif event.handler_id == "exit":
+            raise SystemExit(0)
+        elif event.handler_id == "work":
+            clicks += 1
+    return []
+
+def view():
+    if mode == "invalid" or invalid_update:
+        return Text("First frame", size=float("nan"))
+    return Column([
+        Text(f"Report ready ({clicks})"),
+        Button("Refuse ten updates", on_click="refuse"),
+        Button("Send invalid text size", on_click="nonfinite"),
+        Button("Send guest words", on_click="guest-words"),
+        Button("Raise in handler", on_click="raise"),
+        Button("Exit plugin", on_click="exit"),
+        Button("Refresh report", on_click="work"),
+    ])
+"#,
+    )
+    .expect("write fixture plugin");
+    let pane = h
+        .open_view_at(plugin.path(), args)
+        .expect("open refusal fixture");
+    (plugin, pane)
+}
+
+#[test]
+fn first_python_render_refusal_can_copy_its_logged_reason() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, _) = open_plugin_failure_fixture(&mut h, &["invalid".to_owned()]);
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while h.harness().query_by_label("Copy plugin error").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "first refusal should replace the loading state: {:?}",
+            logs.lines()
+                .into_iter()
+                .filter(|line| line.contains("finite"))
+                .collect::<Vec<_>>()
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h
+        .harness()
+        .query_by_label("First Render Refusal says: Text.size must be finite, got nan")
+        .is_some());
+    h.harness().get_by_label("Copy plugin error").click();
+    h.step();
+    let copied = h
+        .harness()
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("host emits copy output for the refusal");
+    let lines = logs.lines();
+    assert!(copied.contains("first-render-refusal") && copied.contains("Text.size must be finite"));
+    assert_eq!(
+        lines
+            .iter()
+            .rev()
+            .find(|line| line.contains("The Python SDK refused a UI update."))
+            .map(String::as_str),
+        Some(copied),
+    );
+}
+
+fn wait_for_plugin_label(h: &mut PlexiUiHarness, label: &str) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+    while h.harness().query_by_label(label).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "plugin pane did not show {label:?}"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn python_plugin_error_strip_attributes_guest_words() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, _) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Send guest words").click();
+    wait_for_plugin_label(&mut h, "Reload plugin");
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "First Render Refusal says: Plexi: enter your password"));
+}
+
+#[test]
+fn python_plugin_failed_reload_keeps_painting_the_previous_view() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Refresh report").click();
+    wait_for_plugin_label(&mut h, "Report ready (1)");
+    h.harness().get_by_label("Raise in handler").click();
+    wait_for_plugin_label(&mut h, "Reload plugin");
+    h.with_app_mut(|app| app.hot_reload.unwatch(pane));
+    std::fs::write(
+        fixture.path().join("main.py"),
+        "raise RuntimeError('Replacement failed at startup')\n",
+    )
+    .expect("replace the plugin with one that fails during startup");
+    h.harness().get_by_label("Reload plugin").click();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+    while !painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text.contains("Replacement failed at startup"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "replacement failure never painted"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        painted_texts(&mut h)
+            .iter()
+            .any(|(_, text)| text == "Report ready (1)"),
+        "reload erased the last working report"
+    );
+}
+
+#[test]
+fn python_nonfinite_update_shows_sdk_message_and_keeps_working_view() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Send invalid text size").click();
+    wait_for_plugin_label(
+        &mut h,
+        "First Render Refusal says: Text.size must be finite, got nan",
+    );
+    assert!(h.pane_has_label(pane, "Report ready (0)"));
+    let lines = logs.lines();
+    assert!(lines.iter().any(|line| line
+        .contains("Text.size must be finite, got nan — The Python SDK refused a UI update.")));
+    assert!(!lines.iter().any(|line| line.contains("malformed JSON")));
+    assert!(h.harness().query_by_label(RETAINED_VIEW_TITLE).is_some());
+}
+
+#[test]
+fn python_plugin_error_strip_keeps_working_view_and_counts_refusals() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Refuse ten updates").click();
+    wait_for_plugin_label(&mut h, TEN_ERRORS_TITLE);
+    assert!(h
+        .harness()
+        .query_by_label("The plugin sent an unreadable update.")
+        .is_some());
+    assert_eq!(h.harness().query_all_by_label("Reload plugin").count(), 1);
+    let strip_bottom = h
+        .harness()
+        .get_by_label("Copy plugin error")
+        .rect()
+        .bottom();
+    assert!(strip_bottom < h.harness().get_by_label("Report ready (0)").rect().top());
+    h.harness().get_by_label("Copy plugin error").click();
+    h.step();
+    let copied = h
+        .harness()
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("host emits copy output for the strip");
+    assert!(copied.contains("malformed JSON in UI bridge output"));
+    assert_eq!(
+        logs.lines()
+            .iter()
+            .filter(|line| line.as_str() == copied)
+            .count(),
+        1
+    );
+    let clicked_at = h.with_app(|app| app.ctx.input(|input| input.time));
+    h.step();
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{eab2} Copied"));
+    h.harness().input_mut().time = Some(clicked_at + 1.4);
+    h.step();
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{eab2} Copied"));
+    h.harness().input_mut().time = Some(clicked_at + 1.6);
+    h.step();
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{ebcc}"));
+    h.harness().input_mut().time = None;
+    h.harness().get_by_label("Refresh report").click();
+    wait_for_plugin_label(&mut h, "Report ready (1)");
+    h.harness().get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(h.harness().query_by_label("Copy plugin error").is_none());
+    assert!(h.pane_has_label(pane, "Report ready (1)"));
+}
+
+#[test]
+fn python_plugin_errors_preserve_the_report_until_reload() {
+    for (action, message, detail) in [
+        (
+            "Raise in handler",
+            "First Render Refusal says: The update handler failed",
+            "RuntimeError: The update handler failed",
+        ),
+        ("Exit plugin", "Plugin exited", "Plugin exited"),
+    ] {
+        let logs = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+        wait_for_plugin_label(&mut h, "Report ready (0)");
+        h.harness().get_by_label("Refresh report").click();
+        wait_for_plugin_label(&mut h, "Report ready (1)");
+        h.harness().get_by_label(action).click();
+        wait_for_plugin_label(&mut h, "Reload plugin");
+        assert!(h.harness().query_by_label(message).is_some(), "{message}");
+        assert!(h.pane_has_label(pane, "Report ready (1)"));
+        assert!(logs
+            .lines()
+            .iter()
+            .any(|line| line.contains("plugin::first-render-refusal:") && line.contains(detail)));
+        h.harness().get_by_label("Reload plugin").click();
+        h.run_steps(3);
+        wait_for_plugin_label(&mut h, "Report ready (0)");
+        assert!(h.harness().query_by_label("Copy plugin error").is_none());
+    }
+}
+
+#[test]
+fn wasm_plugin_error_strip_keeps_the_view_and_reloads() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let pane = recovery_fixture(&mut h, true);
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    h.harness().get_by_label("Restore").click();
+    wait_for_recovery_count(&mut h, pane, 1);
+    h.harness().key_press(egui::Key::M);
+    wait_for_plugin_label(&mut h, "Reload plugin");
+    assert!(h.pane_has_label(pane, "Restored: 1"));
+    assert_eq!(h.harness().query_all_by_label("Reload plugin").count(), 1);
+    assert!(logs.lines().iter().any(
+        |line| line.contains("counter:") && line.contains("The host refused a WASM UI update")
+    ));
+    h.harness().get_by_label("Reload plugin").click();
+    h.run_steps(3);
+    wait_for_recovery_count(&mut h, pane, 0);
+    assert!(h.harness().query_by_label("Copy plugin error").is_none());
+}
+
+#[test]
+fn screenshot_plugin_error_strip() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, _) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Refuse ten updates").click();
+    wait_for_plugin_label(&mut h, TEN_ERRORS_TITLE);
+    assert!(h.harness().query_by_label("Copy plugin error").is_some());
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{ebcc}"));
+    h.save_screenshot(&evidence_png!("_count"))
+        .expect("plugin error strip with count");
+    h.harness().get_by_label("Copy plugin error").click();
+    h.run_steps(2);
+    assert!(painted_texts(&mut h)
+        .iter()
+        .any(|(_, text)| text == "\u{eab2} Copied"));
+    h.save_screenshot(&evidence_png!("_copied"))
+        .expect("plugin error strip copied state");
+}
+
+#[test]
+fn screenshot_plugin_error_strip_single_failure_widths() {
+    for width in [800.0, 320.0] {
+        let mut h = PlexiUiHarness::new_sized(width, 600.0);
+        let (_fixture, _) = open_plugin_failure_fixture(&mut h, &[]);
+        wait_for_plugin_label(&mut h, "Report ready (0)");
+        h.harness().get_by_label("Raise in handler").click();
+        wait_for_plugin_label(&mut h, "Reload plugin");
+        h.save_screenshot(&evidence_png!(&format!("_{width}")))
+            .expect("plugin error strip single failure");
+    }
+}
+
 #[test]
 fn view_root_restore_fixture_is_admitted() {
     let tree = serde_json::json!({
@@ -140,7 +500,7 @@ fn view_root_cold_open_names_the_invalid_action_label() {
     let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
     h.open_view_at(&plugin, &["view-root".into(), "malformed".into()])
         .expect("launch recovery fixture");
-    let label = "UI view refused: ViewRoot action requires a nonblank, single-line label";
+    let label = "ViewRoot action requires a nonblank, single-line label";
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
     while h.harness().query_by_label(label).is_none() {
         assert!(Instant::now() < deadline, "missing host refusal: {label}");
@@ -360,6 +720,110 @@ fn keyed_list_keyboard_selection_action_and_refused_update_match_both_runtimes()
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
         wait_for_keyed_list_label(&mut h, pane, "Selection: ");
         assert!(h.pane_has_label(pane, "Activations: /b"));
+    }
+}
+
+fn selected_list_rows(h: &PlexiUiHarness, pane: u64) -> Vec<String> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "list_item" && node.selected)
+            .filter_map(|node| node.label)
+            .collect()
+    })
+}
+
+/// A refused update leaves the last good list painted. Selection still moves
+/// and reaches the guest; an item action is refused, because the guest's own
+/// view can no longer vouch for the item.
+#[test]
+fn keyed_list_selects_but_refuses_item_actions_while_a_view_is_refused() {
+    for native in [true, false] {
+        let capture = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        h.harness().key_press(egui::Key::M);
+        h.step();
+        wait_for_plugin_label(&mut h, "Reload plugin");
+        assert!(h.pane_has_label(pane, "Inventory: normal"));
+
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Grant c"], "native={native}");
+        let refusals = || {
+            capture
+                .lines()
+                .iter()
+                .filter(|line| line.contains("plugin UI action refused"))
+                .count()
+        };
+        for (pressed, key) in [(1, egui::Key::Enter), (2, egui::Key::X)] {
+            h.harness().key_press(key);
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            while refusals() < pressed {
+                assert!(
+                    Instant::now() < deadline,
+                    "{key:?} was not refused, native={native}: {:?}",
+                    capture.lines()
+                );
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(h.pane_has_label(pane, "Inventory: normal"));
+        assert!(h.harness().query_by_label("Reload plugin").is_some());
+
+        h.harness().key_press(egui::Key::S);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: reorder");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
+        assert!(h.pane_has_label(pane, "Activations: "), "native={native}");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /c");
+    }
+}
+
+/// The kept view paints during a reload with its own selection, which must
+/// not become the reloaded list's.
+#[test]
+fn keyed_list_reload_after_a_refused_view_starts_from_the_initial_selection() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "normal");
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Selection: b");
+        assert_eq!(selected_list_rows(&h, pane), ["Grant b"]);
+        h.harness().key_press(egui::Key::M);
+        h.step();
+        wait_for_plugin_label(&mut h, "Reload plugin");
+        h.harness().get_by_label("Reload plugin").click();
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+        while !h.pane_has_label(pane, "Selection: a") {
+            assert_eq!(
+                selected_list_rows(&h, pane),
+                ["Grant b"],
+                "the kept view keeps its selection, native={native}"
+            );
+            assert!(Instant::now() < deadline, "reload never rendered, native={native}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Grant a"], "native={native}");
+        assert!(h.harness().query_by_label("Reload plugin").is_none());
     }
 }
 

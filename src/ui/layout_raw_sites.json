@@ -181,6 +181,20 @@
       "rationale": "Keyed plugin rows associate the ListRow rectangle with a stable item and action identity. The keyed list fixtures exercise selection, activation and keyboard traversal among the list and its actions."
     },
     {
+      "source": "src/ui/plugin_failure.rs",
+      "site": "pane | ui.horizontal_wrapped(|ui| {",
+      "count": 1,
+      "surface": "src/ui/plugin_failure.rs",
+      "rationale": "The strip puts kit actions below bounded text and wraps complete controls when pane width is limited."
+    },
+    {
+      "source": "src/ui/plugin_failure.rs",
+      "site": "toast | ui.horizontal_wrapped(|ui| {",
+      "count": 1,
+      "surface": "src/app/plugin_commands.rs::draw_plugin_failure_toasts",
+      "rationale": "The toast puts copy and dismiss in a shared action row that wraps whole controls on narrow widths."
+    },
+    {
       "source": "src/ui/scope_switcher.rs",
       "site": "show | .interact(",
       "count": 1,

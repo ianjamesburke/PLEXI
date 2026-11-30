@@ -1,10 +1,9 @@
 //! The plugin's own exception, as the SDK runtime reports it.
 //!
 //! When plugin code raises, `plexi_sdk._v3_runtime` sends one `fatal_error`
-//! message and exits. Every surface that reports a dead guest (`plugin check`,
-//! `view render`, the live pane) leads with the headline built here, so the
-//! author reads their own file, line and exception first. The host never
-//! parses a traceback: the SDK supplies each field.
+//! message and exits. Authoring diagnostics include the location and exception.
+//! The live pane can show the exception's message on its own. The host never
+//! parses a traceback because the SDK supplies each field.
 
 use std::path::{Component, Path};
 
@@ -48,6 +47,7 @@ pub(super) struct GuestFatalError {
     line: Option<u32>,
     exception: String,
     message: String,
+    pane_message: String,
     traceback: String,
 }
 
@@ -79,6 +79,12 @@ impl GuestFatalError {
             })?;
         let reported_file = wire.file.is_some();
         let file = wire.file.filter(|file| is_plugin_relative(file));
+        let pane_message =
+            crate::host::plugin_failure::guest_message_line(if wire.message.is_empty() {
+                &wire.exception
+            } else {
+                &wire.message
+            });
         Ok(Self {
             phase,
             // A line number means nothing without the file it counts into.
@@ -105,6 +111,7 @@ impl GuestFatalError {
                 &wire.message,
                 MAX_MESSAGE_CHARS,
             ),
+            pane_message,
             traceback: guest_block(plugin_id, "fatal_error traceback", &wire.traceback),
         })
     }
@@ -126,6 +133,10 @@ impl GuestFatalError {
 
     pub(super) fn traceback(&self) -> &str {
         &self.traceback
+    }
+
+    pub(super) fn pane_message(&self) -> &str {
+        &self.pane_message
     }
 
     /// The headline, then the traceback for whoever needs the full stack.

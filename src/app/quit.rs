@@ -595,6 +595,19 @@ impl super::PlexiApp {
         self.flush_palette_usage_now();
         self.bank_final_focus_segment();
         self.flush_admission_summaries();
+        // The pane sinks' destructors will not run when the host calls `_exit`.
+        let panes = self
+            .windows
+            .iter_mut()
+            .flat_map(|window| window.panes.values_mut());
+        for pane in panes {
+            if let Some((failures, _)) = pane
+                .as_view_mut()
+                .and_then(|view| view.runtime.plugin_failures())
+            {
+                failures.flush_repeat_summary();
+            }
+        }
         let reason = self
             .quit_coordinator
             .accepted_reason()
@@ -1512,6 +1525,82 @@ mod tests {
         let last: serde_json::Value =
             serde_json::from_str(lines[events]).expect("the last line is whole JSON");
         assert_eq!(last["title"], "FINAL-MARK", "{last}");
+    }
+
+    #[test]
+    fn normal_quit_flushes_plugin_failure_repeats() {
+        const CHILD_ROOT: &str = "PLEXI_TEST_QUIT_PLUGIN_FAILURE_ROOT";
+        const WARNING: &str = "plugin::quit-repeat-probe: View update refused — detail";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let profile = PathBuf::from(root).join("profile");
+            {
+                let _profile = crate::config::set_test_profile_dir(profile.clone());
+                crate::platform::logging::init(log::LevelFilter::Info, 1, false);
+            }
+            let mut h = crate::testing::HostHarness::from_profile_dir(profile);
+            let pane_id = h.launch_dev_view_without_render("counter");
+            let view = h.app.windows[h.app.active_window]
+                .panes
+                .get_mut(&pane_id)
+                .and_then(crate::host::pane::Pane::as_view_mut)
+                .expect("counter view pane");
+            let (failures, _) = view.runtime.plugin_failures().expect("plugin failure sink");
+            for _ in 0..10 {
+                failures.record("quit-repeat-probe", "View update refused", "detail");
+            }
+
+            h.app.request_quit(ExitReason::WindowClosed);
+            let frame = eframe::Frame::_new_kittest();
+            assert!(h.app.service_quit_with_restart(&frame, || Ok(())));
+            h.app.service_quit_with_restart(&frame, || Ok(()));
+            panic!("the normal quit never reached exit_host");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::quit::tests::normal_quit_flushes_plugin_failure_repeats",
+            ])
+            .env(CHILD_ROOT, dir.path())
+            .env("TMPDIR", dir.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run normal quit in a child");
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the normal quit hung");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let log = std::fs::read_to_string(dir.path().join("profile/plexi.log"))
+            .expect("the child wrote a host log");
+        assert!(
+            output.status.success() && log.contains("phase=exit_call"),
+            "the normal quit did not exit cleanly: {:?}\n{}\n{log}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let failure_lines: Vec<&str> = log
+            .lines()
+            .filter_map(|line| line.split_once("] ").map(|(_, entry)| entry))
+            .filter(|entry| entry.contains(WARNING))
+            .collect();
+        assert_eq!(
+            failure_lines,
+            [
+                format!("[WARN] [plexi::host::plugin_failure] {WARNING}"),
+                format!("[INFO] [plexi::host::plugin_failure] {WARNING} (9 identical repeats)"),
+            ]
+        );
+        for line in failure_lines {
+            println!("{line}");
+        }
     }
 
     /// Stint 1537: a writer that never confirms cannot hold the quit. The
