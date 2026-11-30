@@ -52,6 +52,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
+      - name: Test the SDK and every bundled plugin (pytest)
+        shell: bash
+        run: bash scripts/test-python-suites.sh
       - name: Import the persistent public macOS signing identity
         if: runner.os == 'macOS' && inputs.tag != ''
         timeout-minutes: 2
@@ -61,9 +64,6 @@ jobs:
           PLEXI_RELEASE_SIGNING_CERT_SHA1: ${{ secrets.PLEXI_RELEASE_SIGNING_CERT_SHA1 }}
         shell: bash
         run: bash scripts/setup-release-signing.sh
-      - name: Test the SDK and every bundled plugin (pytest)
-        shell: bash
-        run: bash scripts/test-python-suites.sh
       - name: Fetch the verified package runtime
         shell: bash
         run: uv run --no-project python -c 'from pathlib import Path; from scripts.package import runtime; runtime(Path("target/distribution-runtime"))'
