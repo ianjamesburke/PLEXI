@@ -534,7 +534,7 @@ impl FolderWait<'_> {
             log::info!("{}: folder not approved: {stopped:?}", self.tool);
             Err(TargetError::Held {
                 stopped,
-                message: held.message(),
+                message: held.message(self.monitor),
             })
         };
         // A caller that may not use the tool puts no ask to the person.
@@ -864,7 +864,7 @@ fn stream_reply(path: &Path, body: serde_json::Value) {
 fn unexpected_wait(monitor: &PermissionMonitor) -> FolderGate<'_> {
     FolderGate {
         monitor,
-        wait: &|held| panic!("the fixture folder is not approved: {}", held.message()),
+        wait: &|held| panic!("the fixture folder is not approved: {held:?}"),
     }
 }
 

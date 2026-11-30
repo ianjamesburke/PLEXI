@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const SECRET_FOLDER_QUESTION: &str = "Let this folder use saved secrets?";
 pub const OVERLAY_QUESTION: &str = "What would you do here?";
 pub const NO_ASKS_HINT: &str = "No open asks in queue";
 const OTHER_ANSWER_FIELD: &str = "decision_overlay_other";
@@ -314,6 +315,14 @@ fn plugin_admission_ask_options() -> Vec<QueueOption> {
             recommended: false,
         },
     ]
+}
+
+/// Choices for a folder's use of saved secrets (stint 1878). Deny leads, so a
+/// reflexive Enter hands nothing over.
+fn secret_folder_ask_options() -> Vec<QueueOption> {
+    let mut options = plugin_admission_ask_options();
+    options.reverse();
+    options
 }
 
 /// Choices for a typed CLI operation. The remembered choice is bound to the
@@ -781,6 +790,12 @@ impl PlexiApp {
             let (context_id, pane_id, pane_name, context_path) =
                 self.resolve_queue_item_origin(explicit_pane, explicit_ctx);
             let created_ms = 500_000 + p_idx as u64;
+            // No pane asked: the folder did.
+            let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
+                "Saved secrets".to_string()
+            } else {
+                pane_name
+            };
             let is_cli_operation = pending
                 .tool
                 .starts_with(crate::broker::gate::CLI_OPERATION_TOOL_PREFIX);
@@ -855,7 +870,9 @@ impl PlexiApp {
                         pane_send_ask_options()
                     } else if is_cli_operation {
                         cli_operation_ask_options()
-                    } else if is_plugin_admission || is_secret_folder {
+                    } else if is_secret_folder {
+                        secret_folder_ask_options()
+                    } else if is_plugin_admission {
                         plugin_admission_ask_options()
                     } else {
                         default_ask_options()
@@ -1556,6 +1573,14 @@ impl PlexiApp {
             std::time::Instant::now(),
         );
         let mut overlay = DecisionOverlayState::from_bar(&bar);
+        if let QueueSource::BrokerPending { request_id } = &bar.source {
+            if PermissionMonitor::loaded(&crate::config::config_dir())
+                .and_then(|monitor| monitor.host_records().pending_id(request_id))
+                .is_some_and(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
+            {
+                overlay.question = SECRET_FOLDER_QUESTION.to_string();
+            }
+        }
         if let QueueSource::NeedsYou {
             request_id,
             is_question: true,
@@ -3633,6 +3658,8 @@ mod tests {
         actor: SecretActor,
         scope: SecretScope,
         root: tempfile::TempDir,
+        /// The fixture folder's own approval, not the decision under test.
+        folder_grant: String,
         pending_id: String,
     }
 
@@ -3663,6 +3690,7 @@ mod tests {
                 root: root.path().to_owned(),
             };
             monitor.allow_secret_folder_for_test(root.path(), "ws");
+            let folder_grant = monitor.grant_store().records()[0].grant_id.clone();
             let first = Self::read(&monitor, &store, &actor, &scope, root.path(), false);
             let ReadResult::PermissionRequired { pending_id, .. } = first else {
                 panic!("expected a pending approval, got {first:?}");
@@ -3683,6 +3711,7 @@ mod tests {
                 actor,
                 scope,
                 root,
+                folder_grant,
                 pending_id,
             }
         }
@@ -3756,8 +3785,7 @@ mod tests {
                     .host_records()
                     .entries()
                     .iter()
-                    // The fixture folder's own approval is not the decision under test.
-                    .filter(|e| e.tool != crate::broker::secret_folder::USE_FOLDER_TOOL)
+                    .filter(|e| e.id != self.folder_grant)
                     .any(|e| e.kind == "allow" || e.kind == "deny"),
                 "{origin}: a grant or denial was minted"
             );

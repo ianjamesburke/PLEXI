@@ -2265,6 +2265,15 @@ impl PermissionMonitor {
         id
     }
 
+    /// Whether an ask for `binding` is waiting on the person.
+    pub(super) fn is_waiting(&self, binding: &ExactBinding) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|row| same_pending(row, binding))
+    }
+
     /// Observe a recorded decision without consuming or recreating its grant.
     pub(crate) fn approval_resolution(&self, pending_id: &str) -> Option<ApprovalChoice> {
         self.resolutions

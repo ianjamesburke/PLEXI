@@ -94,6 +94,12 @@ impl PermissionMonitor {
         }
     }
 
+    /// Whether the folder's ask is waiting in Needs you.
+    pub(crate) fn secret_folder_waiting(&self, folder: &Path, id: &str) -> bool {
+        self.folder_binding(folder, id)
+            .is_ok_and(|binding| self.is_waiting(&binding))
+    }
+
     /// Whether the person denied this folder since the host started. Work that
     /// only wants the secrets in passing does not ask again this session.
     pub(crate) fn secret_folder_refused(&self, folder: &Path, id: &str) -> bool {

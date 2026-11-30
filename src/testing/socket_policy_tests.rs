@@ -2080,6 +2080,35 @@ fn a_run_needs_its_folder_approved_until_it_releases() {
     assert!(!reply.to_string().contains("run-canary"));
 }
 
+/// A folder un-approved while a read's own ask waits releases nothing.
+#[test]
+fn a_read_rechecks_its_folder_after_its_own_ask() {
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::secret_folder::USE_FOLDER_TOOL;
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let peer = pane_witness(&h, pane);
+    let root = workspace_secret(&h, "ws-1878-withdrawn", "KEY_1878", "withdrawn-canary");
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
+    let (client, ask) = live_secret(&mut h, get, &peer);
+    assert_eq!(ask.tool, "secret.get");
+    let row = monitor
+        .grant_store()
+        .records()
+        .iter()
+        .find(|row| row.target_id == USE_FOLDER_TOOL)
+        .map(|row| row.grant_id.clone())
+        .unwrap();
+    assert!(monitor.revoke_grant_id(&row).unwrap());
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
+        .unwrap();
+    let reply = read_client(client, "withdrawn");
+    assert_eq!(reply["status"], "denied", "{reply}");
+    assert!(!reply.to_string().contains("canary"), "{reply}");
+}
+
 /// One Allow lets the waiting call continue to its own ask.
 #[test]
 fn an_allowed_folder_lets_the_waiting_read_ask_for_itself() {

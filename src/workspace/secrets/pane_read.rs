@@ -119,19 +119,22 @@ pub fn read_pane_secret_with(
         scope,
         global_root,
     } = target;
+    let mut bound = None;
     let accounts = match scope {
         SecretScope::Workspace { id, root } => {
             let workspace = match super::bind_workspace(monitor, store, id, root, 0)? {
                 super::FolderAccess::Bound(workspace) => workspace,
-                super::FolderAccess::Held(held) => return Err(held.message()),
+                super::FolderAccess::Held(held) => return Err(held.message(monitor)),
                 super::FolderAccess::Empty { .. } => {
-                    return Err(super::HeldFolder::for_save(monitor, id, root).message())
+                    return Err(super::HeldFolder::for_save(monitor, id, root).message(monitor))
                 }
             };
-            vec![
+            let accounts = vec![
                 super::keychain_workspace_name(&workspace, name),
                 super::keychain_user_name(name),
-            ]
+            ];
+            bound = Some(workspace);
+            accounts
         }
         SecretScope::Folder { path } => vec![super::folder::account_name(path, name)],
         // One admitted read resolves the canonical spelling, then any legacy one.
@@ -158,7 +161,16 @@ pub fn read_pane_secret_with(
             if matches!(scope, SecretScope::Folder { .. }) {
                 req.trust_origin = crate::broker::SECRET_SOCKET_ORIGIN;
             }
-            admit(req)
+            let decision = admit(req);
+            // The folder's approval can be withdrawn while the read's own ask
+            // waits.
+            if bound.as_ref().is_some_and(|bound| !bound.is_current(monitor))
+                && matches!(decision, Some(UseDecision::Allowed { .. }))
+            {
+                log::info!("secret.get: folder approval withdrawn scope={label}");
+                return Some(UseDecision::Denied);
+            }
+            decision
         },
         || {
             for account in &accounts {

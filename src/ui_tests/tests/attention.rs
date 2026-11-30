@@ -215,7 +215,7 @@ fn pane_secret_list_discloses_global_inventory_with_a_long_workspace_path() {
 }
 
 /// Stint 1878: the ask for a copied folder names the approved folder and counts
-/// the names, never lists them, and offers Allow and Deny only.
+/// the names, never lists them, says what it is, and starts on Deny.
 #[test]
 fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
     use crate::broker::gate::PermissionMonitor;
@@ -262,23 +262,24 @@ fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
         .collect();
     let root = crate::platform::path::canonical_or_self(&project);
     for shown in [
-        "project copy use saved secrets?".to_string(),
+        "Let this folder use saved secrets?".to_string(),
+        "Saved secrets (workspace)".to_string(),
+        "project copy It has the same workspace id as".to_string(),
         format!("It has the same workspace id as {}.", root.display()),
-        "Saved under that id: 3. Names its own files ask for: 1.".to_string(),
+        "3 saved secrets would be shared with it.".to_string(),
+        "Its own files ask for 1 secret by name".to_string(),
+        "reopen terminals already open in it".to_string(),
     ] {
         assert!(painted.iter().any(|text| text.contains(&shown)), "{shown}: {painted:?}");
     }
-    let options = h.with_app_mut(|app| {
-        app.attention_queue
-            .decision_overlay
-            .as_ref()
-            .unwrap()
-            .options
-            .iter()
-            .map(|option| option.label.clone())
-            .collect::<Vec<_>>()
+    let (options, selected) = h.with_app_mut(|app| {
+        let overlay = app.attention_queue.decision_overlay.as_ref().unwrap();
+        let labels: Vec<_> = overlay.options.iter().map(|option| option.label.clone()).collect();
+        let selected = labels[overlay.selected_idx].clone();
+        (labels, selected)
     });
-    assert_eq!(options, ["Allow", "Deny"]);
+    assert_eq!(options, ["Deny", "Allow"]);
+    assert_eq!(selected, "Deny", "a reflexive Enter hands nothing over");
     for (_, text) in &texts {
         for hidden in ["STRIPE_KEY", "DATABASE_URL", "SENTRY_DSN", "ask-canary"] {
             assert!(!text.contains(hidden), "the ask shows {hidden}: {text}");

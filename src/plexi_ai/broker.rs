@@ -420,7 +420,7 @@ fn resolve_openrouter_api_key_from_store(
                     FolderAccess::Held(held) => {
                         held.ask_in_passing(monitor);
                         log::info!("ai_broker: workspace secrets held back, folder not approved");
-                        return Err(format!("api_key_missing: {api_key_env}: {}", held.message()));
+                        return Err(format!("api_key_missing: {api_key_env}: {}", held.message(monitor)));
                     }
                 };
                 match resolve_with_source(workspace.as_ref(), "host", api_key_env, &router, store) {
@@ -1425,17 +1425,35 @@ mod tests {
         backing.set("plexi:user:OPENROUTER_API_KEY", "sk-global").unwrap();
         let store = CountingStore::new(&backing);
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
-        let error = super::resolve_openrouter_api_key_from_store(
-            &monitor,
-            "OPENROUTER_API_KEY",
-            Some(ws.path()),
-            None,
-            &store,
-        )
-        .expect_err("held");
-        assert!(error.contains("held back"), "{error}");
+        let error = || {
+            super::resolve_openrouter_api_key_from_store(
+                &monitor,
+                "OPENROUTER_API_KEY",
+                Some(ws.path()),
+                None,
+                &store,
+            )
+            .expect_err("held")
+        };
+        let waiting = error();
+        assert!(waiting.contains("held back"), "{waiting}");
+        assert!(waiting.contains("Needs you"), "{waiting}");
         assert!(store.calls.lock().unwrap().is_empty(), "no value was read");
-        assert_eq!(monitor.host_records().pending().len(), 1);
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1);
+
+        // After a Deny nothing is filed, so the error points at what asks again.
+        monitor
+            .approve_pending(
+                &pending[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Deny,
+            )
+            .unwrap();
+        let denied = error();
+        assert!(!denied.contains("Needs you"), "{denied}");
+        assert!(denied.contains("open Secrets in that folder"), "{denied}");
+        assert!(monitor.host_records().pending().is_empty());
+        assert!(store.calls.lock().unwrap().is_empty(), "no value was read");
     }
 
     #[cfg(target_os = "macos")]

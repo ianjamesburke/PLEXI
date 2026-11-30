@@ -165,23 +165,40 @@ impl HeldFolder {
     }
 
     fn disclosure(&self) -> String {
-        let count = |n: Option<usize>| n.map_or("an unknown number of".into(), |n| n.to_string());
+        let shared = match self.saved {
+            Some(0) => "No secrets are saved under that id.".into(),
+            Some(1) => "1 saved secret would be shared with it.".into(),
+            Some(n) => format!("{n} saved secrets would be shared with it."),
+            None => "Plexi could not count the saved secrets it would share.".into(),
+        };
+        let wanted = match self.wanted {
+            Some(0) => String::new(),
+            Some(n) => format!(
+                " Its own files ask for {n} secret{} by name, which can include global ones.",
+                if n == 1 { "" } else { "s" }
+            ),
+            None => " Plexi could not read which secrets its own files ask for.".into(),
+        };
         format!(
-            "Let {} use saved secrets? {} Saved under that id: {}. Names its own files ask for: {}. \
-             Allow only a project you put there yourself. Deny keeps them out of this folder.",
+            "{}\n{} {shared}{wanted} Allow only a project you put there yourself, then reopen \
+             terminals already open in it.",
             self.folder.display(),
             self.other(),
-            count(self.saved),
-            count(self.wanted)
         )
     }
 
-    /// Why nothing was used, and the two ways out.
-    pub(crate) fn message(&self) -> String {
+    /// Why nothing was used, and the ways out that work now.
+    pub(crate) fn message(&self, monitor: &PermissionMonitor) -> String {
         let channel = crate::config::workspace_channel_dir();
+        let answer = if monitor.secret_folder_waiting(&self.folder, &self.id) {
+            "Answer the request in the Plexi window (Needs you)"
+        } else {
+            "To be asked, open Secrets in that folder in the Plexi window"
+        };
+        // The injection list goes too: kept, it would hold the new id as well.
         format!(
-            "Secrets are held back from {}. {} Allow it in the Plexi window (Needs you), or give \
-             this folder its own id: delete {channel}/workspace.toml and run `{} workspace init`.",
+            "Secrets are held back from {}. {} {answer}. Or give the folder its own id: delete \
+             workspace.toml and secrets.toml in its {channel} and run `{} workspace init`.",
             self.folder.display(),
             self.other(),
             crate::cli::setup::cli_name()
@@ -215,4 +232,52 @@ pub(crate) fn approve_workspace_for_test(root: &Path) -> BoundWorkspace {
 #[cfg(test)]
 pub(crate) fn workspace_account_for_test(id: &str, name: &str) -> String {
     super::keychain_workspace_name(&BoundWorkspace::for_test(id, Path::new("/")), name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+
+    /// Matching is by the folder's real path: every spelling of an approved
+    /// folder is that folder, and a link that now leads elsewhere is not.
+    #[test]
+    fn a_folder_is_matched_by_its_real_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let (approved, other) = (parent.path().join("approved"), parent.path().join("other"));
+        std::fs::create_dir_all(approved.join("sub")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&approved, &link).unwrap();
+        let store = InMemoryKeychain::new();
+        store.set("plexi:ws-link:NAME", "canary").unwrap();
+        let monitor = PermissionMonitor::ephemeral();
+        let access = |path: &Path| bind_workspace(&monitor, &store, "ws-link", path, 0);
+
+        monitor.allow_secret_folder_for_test(&link, "ws-link");
+        for spelling in [
+            approved.clone(),
+            link.clone(),
+            approved.join("sub/.."),
+            PathBuf::from(format!("{}/", link.display())),
+        ] {
+            assert!(
+                matches!(access(&spelling), Ok(FolderAccess::Bound(_))),
+                "{spelling:?}"
+            );
+        }
+        for path in [other.clone(), approved.join("sub"), parent.path().into()] {
+            assert!(matches!(access(&path), Ok(FolderAccess::Held(_))), "{path:?}");
+        }
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(matches!(access(&link), Ok(FolderAccess::Held(_))), "retargeted");
+        std::fs::remove_file(&link).unwrap();
+        assert!(access(&link).is_err(), "gone");
+        // The approved folder replaced by a link is the folder it leads to.
+        std::fs::remove_dir_all(&approved).unwrap();
+        std::os::unix::fs::symlink(&other, &approved).unwrap();
+        assert!(matches!(access(&approved), Ok(FolderAccess::Held(_))), "replaced");
+    }
 }

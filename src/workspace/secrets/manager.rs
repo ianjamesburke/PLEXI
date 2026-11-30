@@ -62,9 +62,9 @@ impl SecretTarget {
                     FolderAccess::Bound(workspace) => {
                         Ok(super::keychain_workspace_name(&workspace, name))
                     }
-                    FolderAccess::Held(held) => Err(held.message()),
+                    FolderAccess::Held(held) => Err(held.message(monitor)),
                     FolderAccess::Empty { .. } => {
-                        Err(HeldFolder::for_save(monitor, id, root).message())
+                        Err(HeldFolder::for_save(monitor, id, root).message(monitor))
                     }
                 }
             }
@@ -354,7 +354,7 @@ fn inventory_for_scope(
                             scope: "workspace".into(),
                             path: held.folder().to_path_buf(),
                             count: held.saved(),
-                            message: held.message(),
+                            message: held.message(&monitor),
                         });
                         continue;
                     }
@@ -444,26 +444,25 @@ fn inventory_for_scope(
 }
 
 /// Whether this target's secrets cannot be used or changed because its folder
-/// is not approved. Files the folder's ask.
-pub(crate) fn folder_held(target: &SecretTarget) -> Result<bool, String> {
+/// is not approved. Files the folder's ask: always for `asked`, the person
+/// asking for it, and otherwise unless they denied it this session.
+pub(crate) fn folder_held(target: &SecretTarget, asked: bool) -> Result<bool, String> {
     let SecretTarget::Workspace { id, root } = target else {
         return Ok(false);
     };
     let host = host_process()?;
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir())?;
-    Ok(
-        match super::bind_workspace(&monitor, super::system_store(&host), id, root, 0)? {
-            FolderAccess::Bound(_) | FolderAccess::Empty { new_id: true } => false,
-            FolderAccess::Empty { new_id: false } => {
-                HeldFolder::for_save(&monitor, id, root).ask_in_passing(&monitor);
-                true
-            }
-            FolderAccess::Held(held) => {
-                held.ask_in_passing(&monitor);
-                true
-            }
-        },
-    )
+    let held = match super::bind_workspace(&monitor, super::system_store(&host), id, root, 0)? {
+        FolderAccess::Bound(_) | FolderAccess::Empty { new_id: true } => return Ok(false),
+        FolderAccess::Empty { new_id: false } => HeldFolder::for_save(&monitor, id, root),
+        FolderAccess::Held(held) => held,
+    };
+    if asked {
+        held.ask(&monitor);
+    } else {
+        held.ask_in_passing(&monitor);
+    }
+    Ok(true)
 }
 
 pub enum Mutation<'a> {
@@ -806,6 +805,49 @@ mod tests {
         assert!(set(&target, "FIRST").unwrap_err().contains("held back"));
     }
 
+    /// The printed way to an own id works for a copy with an injection list:
+    /// followed as written, the copy saves its own value with no click.
+    #[test]
+    fn the_printed_way_to_an_own_id_works_for_a_denied_copy() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let store = InMemoryKeychain::new();
+        let channel = crate::config::workspace_channel_dir();
+        let (original, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cfg = crate::workspace::secrets::init_workspace(original.path(), &channel).unwrap();
+        let owner = workspace_target(original.path()).unwrap().unwrap();
+        mutate_secret(&store, &monitor, &owner, "KEY", Mutation::Set("original-canary")).unwrap();
+        crate::workspace::secrets::write_terminal_env_inject(original.path(), "KEY", true).unwrap();
+        std::fs::create_dir(copy.path().join(&channel)).unwrap();
+        for file in ["workspace.toml", "secrets.toml"] {
+            std::fs::copy(
+                original.path().join(&channel).join(file),
+                copy.path().join(&channel).join(file),
+            )
+            .unwrap();
+        }
+        let target = workspace_target(copy.path()).unwrap().unwrap();
+        let printed = mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("copy"))
+            .unwrap_err();
+        assert!(printed.contains("workspace init"), "{printed}");
+        for word in printed.split_whitespace().filter(|word| word.ends_with(".toml")) {
+            std::fs::remove_file(copy.path().join(&channel).join(word)).unwrap();
+        }
+        let own = crate::workspace::secrets::init_workspace(copy.path(), &channel).unwrap();
+        assert_ne!(own.id, cfg.id);
+        let target = workspace_target(copy.path()).unwrap().unwrap();
+        mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("copy-canary")).unwrap();
+        let held = |id: &str| {
+            store
+                .get(&crate::workspace::secrets::workspace_account_for_test(id, "KEY"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(held(&own.id), "copy-canary");
+        assert_eq!(held(&cfg.id), "original-canary");
+    }
+
     /// A held folder's names are not listed; the listing says why.
     #[test]
     fn a_held_folder_lists_no_workspace_names() {
@@ -830,7 +872,8 @@ mod tests {
         assert!(held.skipped.iter().any(|skipped| matches!(
             skipped,
             SkippedSecrets::FolderNotApproved { count: Some(1), message, .. }
-                if message.contains("held back") && !message.contains("HELD_1878")
+                if message.contains("held back") && message.contains("Needs you")
+                    && !message.contains("HELD_1878")
         )));
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
         assert_eq!(monitor.host_records().pending().len(), 1, "one ask");

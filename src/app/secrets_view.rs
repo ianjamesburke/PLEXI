@@ -9,8 +9,11 @@ use std::sync::{
     mpsc, Arc,
 };
 
-const HELD_NOTICE: &str =
+const HELD_WAITING: &str =
     "Workspace secrets are held back from this folder. Allow or deny it in Needs you (Cmd+I).";
+const HELD_UNASKED: &str =
+    "Workspace secrets are held back from this folder. Press r to be asked about it.";
+const HELD_APPROVED: &str = "Allowed. Reopen terminals already open in this folder.";
 
 struct PendingImport {
     target: SecretTarget,
@@ -62,7 +65,7 @@ impl SecretsView {
             held: None,
             status_msg: String::new(),
         };
-        app.refresh();
+        app.refresh_asking();
         app.target = app.default_target();
         log::info!(
             "secrets_manager: opened cwd={} count={}",
@@ -88,6 +91,16 @@ impl SecretsView {
     }
 
     fn refresh(&mut self) {
+        self.refresh_with(false);
+    }
+
+    /// The person opened or refreshed this view: a held folder is put to them
+    /// again even after a Deny.
+    fn refresh_asking(&mut self) {
+        self.refresh_with(true);
+    }
+
+    fn refresh_with(&mut self, asked: bool) {
         self.held = None;
         match manager::secret_inventory(&self.cwd, false) {
             Ok(entries) => self.entries = entries,
@@ -95,7 +108,7 @@ impl SecretsView {
         }
         self.terminal_inject.clear();
         match manager::workspace_target(&self.cwd) {
-            Ok(Some(target)) => match manager::folder_held(&target) {
+            Ok(Some(target)) => match manager::folder_held(&target, asked) {
                 Ok(true) => self.held = Some(target),
                 Ok(false) => self.load_terminal_inject(&target),
                 Err(error) => self.report_error(error),
@@ -111,6 +124,15 @@ impl SecretsView {
             self.target = SecretTarget::Global;
         }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    fn held_notice(&self) -> Option<&'static str> {
+        let Some(SecretTarget::Workspace { id, root }) = &self.held else {
+            return None;
+        };
+        let waiting = crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
+            .is_some_and(|monitor| monitor.secret_folder_waiting(root, id));
+        Some(if waiting { HELD_WAITING } else { HELD_UNASKED })
     }
 
     fn approved_since_held(&self) -> bool {
@@ -497,8 +519,8 @@ impl SecretsView {
 
     fn toggle_terminal_env(&mut self, name: &str, root: &Path) {
         self.refresh();
-        if self.held.is_some() {
-            return self.report_error(HELD_NOTICE.into());
+        if let Some(notice) = self.held_notice() {
+            return self.report_error(notice.into());
         }
         let enabled = !self.terminal_inject.iter().any(|key| key == name);
         match crate::workspace::secrets::write_terminal_env_inject(root, name, enabled) {
@@ -624,7 +646,7 @@ impl View for SecretsView {
         } else if pressed(egui::Key::C, "c") {
             self.copy_pending = true;
         } else if pressed(egui::Key::R, "r") {
-            self.refresh();
+            self.refresh_asking();
             self.pending_delete = false;
         } else {
             return KeyDisposition::Passthrough;
@@ -640,6 +662,7 @@ impl View for SecretsView {
         }
         if self.approved_since_held() {
             self.refresh();
+            self.status_msg = HELD_APPROVED.into();
         }
         if self.copy_pending {
             self.copy_selected(ui.ctx());
@@ -650,15 +673,15 @@ impl View for SecretsView {
                 // One strongest button per view: Save or Delete takes it while open.
                 let add_kind = if self.form_open || self.pending_delete { ButtonKind::Secondary } else { ButtonKind::Primary };
                 if ui.add(button::KitButton::new("Add", colors).kind(add_kind).min_width(64.0)).clicked() { self.begin_add(); }
-                if ui.add(button::KitButton::new("Refresh", colors).kind(ButtonKind::Secondary).min_width(80.0)).clicked() { self.refresh(); }
+                if ui.add(button::KitButton::new("Refresh", colors).kind(ButtonKind::Secondary).min_width(80.0)).clicked() { self.refresh_asking(); }
             });
             if !self.form_open {
                 HintBar::new(&[HintGroup::new(&["j", "k"], "select"), HintGroup::new(&["Enter"], "edit"), HintGroup::new(&["a"], "add"), HintGroup::new(&["d"], "delete"), HintGroup::new(&["c"], "copy")]).show(ui, colors);
             }
             // Fixed status space keeps async import completion from moving rows.
             labels::description_label(ui, if self.status_msg.is_empty() { "Values stay hidden. Permissions apply per caller." } else { &self.status_msg }, colors);
-            if self.held.is_some() {
-                labels::description_label(ui, HELD_NOTICE, colors);
+            if let Some(notice) = self.held_notice() {
+                labels::description_label(ui, notice, colors);
             }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("secrets_body").show(ui, |ui| {
@@ -794,10 +817,7 @@ mod tests {
             );
         });
         h.run_steps(4);
-        assert!(h
-            .harness()
-            .query_by_label_contains("held back from this folder")
-            .is_some());
+        assert!(h.host_has_label(HELD_WAITING));
         h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
         h.harness()
             .get_by_role(egui::accesskit::Role::ComboBox)
@@ -806,10 +826,55 @@ mod tests {
         assert!(h.harness().query_by_label("Workspace").is_none());
         crate::workspace::secrets::approve_workspace_for_test(root.path());
         h.run_steps(4);
-        assert!(h
-            .harness()
-            .query_by_label_contains("held back from this folder")
-            .is_none());
+        assert!(!h.host_has_label(HELD_WAITING));
+        assert!(h.host_has_label(HELD_APPROVED), "open terminals keep their old environment");
+    }
+
+    /// After a Deny the notice never points at a request that is not there:
+    /// refreshing or opening the view asks again, passing work does not.
+    #[test]
+    fn a_denied_folder_is_asked_again_only_when_the_person_asks() {
+        use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(
+                &crate::workspace::secrets::workspace_account_for_test(&cfg.id, "DENIED_1878"),
+                "denied-view-canary",
+            )
+            .unwrap();
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let deny = || {
+            let pending = monitor.host_records().pending();
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            monitor
+                .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Deny)
+                .unwrap();
+        };
+        let mut view = SecretsView::new(root.path().into());
+        assert_eq!(view.held_notice(), Some(HELD_WAITING));
+        deny();
+        assert_eq!(view.held_notice(), Some(HELD_UNASKED));
+        view.refresh();
+        assert_eq!(view.held_notice(), Some(HELD_UNASKED), "passing work does not ask");
+        assert!(monitor.host_records().pending().is_empty());
+
+        let r = crate::app::input_router::PlexiInput::synthetic(
+            vec![egui::Event::Text("r".into())],
+            egui::Modifiers::NONE,
+        );
+        view.handle_key(&r);
+        assert_eq!(view.held_notice(), Some(HELD_WAITING));
+        deny();
+        let reopened = SecretsView::new(root.path().into());
+        assert_eq!(reopened.held_notice(), Some(HELD_WAITING));
+        assert_eq!(view.held_notice(), Some(HELD_WAITING), "the ask is shared");
     }
 
     #[cfg(target_os = "macos")]
