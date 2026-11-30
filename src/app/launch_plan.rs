@@ -3066,6 +3066,35 @@ mod tests {
             .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
     }
 
+    /// A project whose `workspace.toml` is edited to carry another project's id
+    /// is in the same position as a copy.
+    #[test]
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_borrowed_workspace_id() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let (owner, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let secret = "PLEXI_TEST_BORROWED_ID_SECRET_1878";
+        terminal_secret_workspace(owner.path(), secret);
+        h.app.set_context_root(owner.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(launch_observed(&mut h, &launch).env.contains_key(secret));
+
+        terminal_secret_workspace(other.path(), secret);
+        let channel = crate::config::workspace_channel_dir();
+        std::fs::copy(
+            owner.path().join(&channel).join("workspace.toml"),
+            other.path().join(&channel).join("workspace.toml"),
+        )
+        .unwrap();
+        h.app.set_context_root(other.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let borrowed = launch_observed(&mut h, &launch);
+        assert!(
+            !borrowed.env.contains_key(secret),
+            "a borrowed id received the owner's secret"
+        );
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
