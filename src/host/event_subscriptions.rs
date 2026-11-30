@@ -1862,7 +1862,10 @@ mod tests {
         let entries = svc.monitor().records_for(&principal).entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].duration, "pane");
-        crate::broker::save_plugin_disk_control(svc.monitor(), dir.path());
+        svc.monitor().seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            crate::broker::gate::TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
 
         emit(&timeline, "probe.tick");
@@ -2111,7 +2114,10 @@ mod tests {
         subscribe.principal = caller.principal().unwrap();
         subscribe.subscriber_authority = SubscriberAuthority::Pane(admitted);
         assert!(svc.classify_subscribe_request(subscribe).is_some());
-        crate::broker::save_plugin_disk_control(svc.monitor(), dir.path());
+        svc.monitor().seed_grants_for_test(
+            [crate::broker::plugin_disk_control(dir.path())],
+            crate::broker::gate::TestGrantSeed::Seal,
+        );
         crate::broker::assert_plugin_only_on_disk(dir.path());
     }
 

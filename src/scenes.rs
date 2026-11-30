@@ -2946,7 +2946,7 @@ fn preapprove_process_scene_grants(plugin_dir: &Path, grants: &[String]) -> Resu
                 plugin_dir,
                 capability_id,
                 crate::broker::Decision::Allow,
-            ),
+            )?,
         }
     }
     log::info!(
@@ -3002,7 +3002,7 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
             &workspace_root,
             &capability_id,
             crate::broker::Decision::Allow,
-        );
+        )?;
     }
     store.save();
     log::info!(

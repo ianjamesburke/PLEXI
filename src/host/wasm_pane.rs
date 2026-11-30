@@ -835,13 +835,19 @@ impl WasmPane {
                         .as_ref()
                         .and_then(|e| e.admit(&capability_id, choice).ok())
                     {
-                        monitor.grant_capability_id(
+                        if let Err(error) = monitor.grant_capability_id(
                             covered,
                             self.app.plugin_id(),
                             &self.permission_workspace_root,
                             &capability_id,
                             decision,
-                        );
+                        ) {
+                            log::error!(
+                                "wasm capability: {} for {}: {error}",
+                                guest_text::shown(&capability_id),
+                                self.app.plugin_id()
+                            );
+                        }
                     }
                 }
                 Err(error) => {

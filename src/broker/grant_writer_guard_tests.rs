@@ -5,16 +5,15 @@ use syn::visit::Visit;
 
 const RAW_WRITERS: &[&str] = &[
     "claim_once",
+    "commit_grants",
+    "commit_rows",
     "migrate_legacy",
-    "record_decided",
     "records_mut",
     "replace_loaded",
     "reset_grants_for_test",
     "save_decisions",
-    "save_grants",
+    "seal_rows",
     "seed_grants_for_test",
-    "try_record_decided",
-    "upsert_capability",
 ];
 
 #[derive(Default)]
@@ -113,6 +112,67 @@ fn raw_grant_store_methods_are_private() {
             }
         }
     }
+}
+
+fn confined(vis: &syn::Visibility) -> bool {
+    match vis {
+        syn::Visibility::Inherited => true,
+        syn::Visibility::Restricted(vis) => vis.path.is_ident("super"),
+        syn::Visibility::Public(_) => false,
+    }
+}
+
+/// The staged commit and the general sealed writers cannot be named outside
+/// `src/broker`: these modules sit directly in it.
+#[test]
+fn staged_commits_and_sealed_writers_are_confined_to_the_broker() {
+    let staged = syn::parse_file(include_str!("staged.rs")).unwrap();
+    for item in staged.items {
+        let syn::Item::Impl(item) = item else {
+            continue;
+        };
+        for member in item.items {
+            let syn::ImplItem::Fn(method) = member else {
+                continue;
+            };
+            assert!(
+                confined(&method.vis),
+                "staged::{} must be confined to src/broker",
+                method.sig.ident
+            );
+        }
+    }
+    let seal = syn::parse_file(include_str!("seal.rs")).unwrap();
+    let mut seen = Vec::new();
+    for item in seal.items {
+        let syn::Item::Fn(function) = item else {
+            continue;
+        };
+        let name = function.sig.ident.to_string();
+        if ["write_toml", "write_sealed", "write_sealed_with_dir"].contains(&name.as_str()) {
+            assert!(
+                confined(&function.vis),
+                "seal::{name} must be confined to src/broker"
+            );
+            seen.push(name);
+        }
+    }
+    assert_eq!(seen.len(), 3, "a sealed writer was renamed: {seen:?}");
+}
+
+#[test]
+fn host_code_seals_only_the_legacy_permissions_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let grants = dir.path().join("grants.toml");
+    let error = super::seal::write_permissions_toml(
+        &super::custody::HostProcess::for_test(),
+        &grants,
+        "test",
+        &toml::Table::new(),
+    )
+    .unwrap_err();
+    assert!(error.contains("permissions.toml"), "{error}");
+    assert!(!grants.exists());
 }
 
 #[test]
