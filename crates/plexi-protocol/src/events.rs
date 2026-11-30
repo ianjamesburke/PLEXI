@@ -280,10 +280,6 @@ pub enum PlexiEvent {
         pipe_id: String,
         dropped_frames: u64,
     },
-    /// Drop a JSON payload into the plugin's `on_inject` hook.
-    /// Sent at startup with persisted plugin state (workspace if available, else global).
-    /// Also usable from `pgap_test_harness` to seed deterministic state.
-    InjectState { payload: serde_json::Value },
     /// A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately.
     /// A saved result means the temporary file synced and the rename succeeded.
     /// Admitted save results are ordered across scopes for the originating guest.

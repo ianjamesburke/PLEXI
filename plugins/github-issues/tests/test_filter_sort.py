@@ -225,10 +225,18 @@ def test_app_harness_exercises_github_issues_tools_end_to_end():
         assert names == {"issues.list", "issues.open"}
         assert all(t["read_only"] for t in exposed[-1]["tools"])
 
+        h.text_change("issues-repo-change", "plexiapp/plexi")
+        h.text_submit("issues-repo-submit")
+        h.run(1)
+        requests = [c for c in h._events_seen if c.get("type") == "http_request"]
+        assert len(requests) == 1
+        assert "/repos/plexiapp/plexi/issues" in requests[0]["url"]
         h._send(
             {
-                "type": "inject_state",
-                "payload": {"repo": "plexiapp/plexi", "issues": _issues()},
+                "type": "http_response",
+                "request_id": requests[0]["request_id"],
+                "status": 200,
+                "body": json.dumps(_issues()),
             }
         )
         h._send(

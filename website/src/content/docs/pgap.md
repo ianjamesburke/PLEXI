@@ -1915,14 +1915,6 @@ Binary pipe backpressure — host dropped `dropped_frames` frames from the ring.
 | `dropped_frames` | `integer` | yes |
 | `pipe_id` | `string` | yes |
 
-### `inject_state`
-
-Drop a JSON payload into the plugin's `on_inject` hook. Sent at startup with persisted plugin state (workspace if ava...
-
-| Field | Type | Required |
-|-------|------|----------|
-| `payload` | `any` | yes |
-
 ### `state_changed`
 
 A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately. A saved ...
