@@ -261,10 +261,10 @@ mod tests {
             approved.join("sub/.."),
             PathBuf::from(format!("{}/", link.display())),
         ] {
-            assert!(
-                matches!(access(&spelling), Ok(FolderAccess::Bound(_))),
-                "{spelling:?}"
-            );
+            let Ok(FolderAccess::Bound(bound)) = access(&spelling) else {
+                panic!("{spelling:?} is the approved folder");
+            };
+            assert_eq!(bound.root, std::fs::canonicalize(&approved).unwrap());
         }
         for path in [other.clone(), approved.join("sub"), parent.path().into()] {
             assert!(matches!(access(&path), Ok(FolderAccess::Held(_))), "{path:?}");
