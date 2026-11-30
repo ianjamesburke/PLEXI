@@ -91,6 +91,8 @@ pub struct HostModel<C> {
     pane_lifecycle: HashMap<PaneId, PaneLifecycleState>,
     /// Authoritative continuous-strip state per context (`context_id -> Strip`).
     strips: HashMap<u64, crate::strip::Strip>,
+    /// Explicit minimap choices made during this session, keyed by context id.
+    minimap_choices: HashMap<u64, bool>,
     pickers: crate::picker::Pickers<C>,
 }
 
@@ -123,8 +125,26 @@ impl<C> HostModel<C> {
             next_pane_id: 1,
             pane_lifecycle: HashMap::new(),
             strips: HashMap::new(),
+            minimap_choices: HashMap::new(),
             pickers: Default::default(),
         }
+    }
+
+    pub fn minimap_visible(&self, context_id: u64) -> bool {
+        self.minimap_choices
+            .get(&context_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_minimap(&mut self, context_id: u64) -> bool {
+        let visible = !self.minimap_visible(context_id);
+        self.minimap_choices.insert(context_id, visible);
+        visible
+    }
+
+    pub fn forget_minimap_choice(&mut self, context_id: u64) {
+        self.minimap_choices.remove(&context_id);
     }
 }
 

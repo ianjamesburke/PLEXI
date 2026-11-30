@@ -1,4 +1,4 @@
-# Cmd+N has the same core page/window contract when the optional minimap is on.
+# Cmd+N creates a second window. Capture the default and opted-in minimap.
 size = [1280.0, 800.0]
 
 [[steps]]
@@ -15,3 +15,9 @@ assert = { pane_count = 1, window_count = 2 }
 
 [[steps]]
 shot = "new-pane-page-grid.png"
+
+[[steps]]
+key = { target = "host", value = "cmd+shift+m" }
+
+[[steps]]
+shot = "new-pane-page-grid-minimap.png"

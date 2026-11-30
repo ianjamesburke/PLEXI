@@ -7,26 +7,6 @@
 use crate::host::context::Window;
 use crate::ui::theme::Colors;
 
-/// Runtime state for the minimap overlay.
-pub struct MinimapState {
-    /// Whether the minimap is shown at all. `Cmd+Shift+M` toggles this.
-    pub visible: bool,
-}
-
-impl MinimapState {
-    pub fn new() -> Self {
-        Self { visible: false }
-    }
-
-    pub fn with_visible(visible: bool) -> Self {
-        Self { visible }
-    }
-
-    pub fn toggle(&mut self) {
-        self.visible = !self.visible;
-    }
-}
-
 const CELL_W: f32 = 34.0;
 const CELL_H: f32 = 26.0;
 const CELL_GAP: f32 = 4.0;

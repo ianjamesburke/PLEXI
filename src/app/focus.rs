@@ -862,7 +862,7 @@ impl PlexiApp {
                 continue;
             };
             let ctx_id = self.windows[idx].context_id;
-            self.save_minimap_before_context_navigation(ctx_id);
+            self.remember_outgoing_context_window(ctx_id);
 
             // Save current focus to future stack before navigating.
             let current_window_id = self.windows[self.active_window].window_id;
@@ -881,10 +881,9 @@ impl PlexiApp {
                 self.reload_config_for_active_context();
             }
             self.context_active_window.insert(ctx_id, window_id);
-            self.restore_minimap_for_context(ctx_id);
             log::info!(
                 "focus_history: back — to window={window_id} tile={tile_id:?} ctx={ctx_id} minimap_visible={} history_len={}",
-                self.minimap.visible,
+                self.minimap_visible(),
                 self.pane_focus_history.len()
             );
             break;
@@ -912,7 +911,7 @@ impl PlexiApp {
                 continue;
             };
             let ctx_id = self.windows[idx].context_id;
-            self.save_minimap_before_context_navigation(ctx_id);
+            self.remember_outgoing_context_window(ctx_id);
 
             // Save current focus to history stack before navigating.
             let current_window_id = self.windows[self.active_window].window_id;
@@ -931,10 +930,9 @@ impl PlexiApp {
                 self.reload_config_for_active_context();
             }
             self.context_active_window.insert(ctx_id, window_id);
-            self.restore_minimap_for_context(ctx_id);
             log::info!(
                 "focus_history: forward — to window={window_id} tile={tile_id:?} ctx={ctx_id} minimap_visible={} future_len={}",
-                self.minimap.visible,
+                self.minimap_visible(),
                 self.pane_focus_future.len()
             );
             break;
@@ -942,27 +940,12 @@ impl PlexiApp {
         self.navigating_history = false;
     }
 
-    fn save_minimap_before_context_navigation(&mut self, target_ctx_id: u64) {
+    fn remember_outgoing_context_window(&mut self, target_ctx_id: u64) {
         let old_ctx_id = self.windows[self.active_window].context_id;
         if old_ctx_id != target_ctx_id {
             self.context_active_window
                 .insert(old_ctx_id, self.windows[self.active_window].window_id);
         }
-        self.minimap_visible_per_context
-            .insert(old_ctx_id, self.minimap.visible);
-    }
-
-    fn restore_minimap_for_context(&mut self, ctx_id: u64) {
-        let page_count = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == ctx_id)
-            .count();
-        self.minimap.visible = self
-            .minimap_visible_per_context
-            .get(&ctx_id)
-            .copied()
-            .unwrap_or(page_count > 1);
     }
 
     /// Re-read configuration from disk and apply changes that can take
@@ -1497,7 +1480,7 @@ impl PlexiApp {
             self.windows[idx].clear_zoom();
             log::info!("notify:action: pane_navigate cleared stale zoom on window={idx}");
         }
-        self.save_minimap_before_context_navigation(ctx_id);
+        self.remember_outgoing_context_window(ctx_id);
         // navigate_to sets focused_pane and activates the ancestor Tabs container.
         self.windows[idx].navigate_to(tile_id);
         self.push_focus_history(old_window_id, old_focus);
@@ -1510,10 +1493,9 @@ impl PlexiApp {
             self.reload_config_for_active_context();
             self.context_active_window
                 .insert(ctx_id, self.windows[idx].window_id);
-            self.restore_minimap_for_context(ctx_id);
             log::info!(
                 "notify:action: pane_navigate active_window {prev}→{idx} ctx_idx={ctx_idx} pane_id={pane_id} minimap_visible={}",
-                self.minimap.visible
+                self.minimap_visible()
             );
         } else {
             log::warn!(
