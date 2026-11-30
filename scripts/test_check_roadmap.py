@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -108,8 +109,13 @@ class CheckRules(unittest.TestCase):
             self.assertIsNotNone(kw.get("timeout"))
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         err = io.StringIO()
-        with mock.patch.object(cr.shutil, "which", return_value="/x/stint"), mock.patch.object(cr.subprocess, "run", side_effect=hang), \
-                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(cr.shutil, "which", return_value="/x/stint"),
+            mock.patch.object(cr, "main_checkout", return_value=cr.REPO),
+            mock.patch.object(cr.subprocess, "run", side_effect=hang),
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             self.assertEqual(cr.main(["--roadmap", str(REAL_ROADMAP)]), 2)
         self.assertIn("did not finish within", err.getvalue())
 
@@ -185,19 +191,48 @@ class Cli(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.bin = Path(self.tmp.name) / "bin"
         self.bin.mkdir()
-        self.roadmap = Path(self.tmp.name) / "roadmap.json"
+        self.repo = Path(self.tmp.name) / "main checkout"
+        self.repo.mkdir()
+        self.env = {
+            "PATH": f"{self.bin}:{Path(shutil.which('git')).parent}",
+            "HOME": self.tmp.name,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        self.roadmap = self.repo / cr.EDIT_HINT
+        self.roadmap.parent.mkdir(parents=True)
         self.roadmap.write_text(json.dumps(roadmap(rel("now", "shipped", item("A", "shipped", "1001")))))
+        (self.repo / "scripts").mkdir()
+        shutil.copyfile(SCRIPT, self.repo / "scripts" / SCRIPT.name)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "seed (stint 1001)")
+        self.git("commit", "-qm", "second commit", "--allow-empty")
+        (self.repo / ".stint").mkdir()
+
+    def git(self, *args, repo=None):
+        subprocess.run(
+            ["git", "-C", str(repo or self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            check=True, capture_output=True, env=self.env,
+        )
+
+    def add_worktree(self):
+        worktree = Path(self.tmp.name) / "linked worktree"
+        self.git("worktree", "add", "-q", "--detach", str(worktree))
+        (worktree / ".stint").mkdir()
+        return worktree
 
     def fake_stint(self, body):
         exe = self.bin / "stint"
         exe.write_text(f"#!/bin/sh\n{body}\n")
         exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
 
-    def run_cli(self, *args, fixture=True):
-        git = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
-        env = {"PATH": f"{self.bin}:{Path(git).parent}", "HOME": self.tmp.name}
+    def run_cli(self, *args, fixture=True, repo=None):
+        repo = repo or self.repo
         base = ["--roadmap", str(self.roadmap), "--commits-ref", "HEAD"] if fixture else []
-        return subprocess.run([sys.executable, str(SCRIPT), *base, *args], capture_output=True, text=True, env=env)
+        return subprocess.run(
+            [sys.executable, str(repo / "scripts" / SCRIPT.name), *base, *args],
+            cwd=repo, capture_output=True, text=True, env=self.env,
+        )
 
     def test_first_line_names_the_roadmap_source(self):
         self.fake_stint("echo '[]'")
@@ -212,10 +247,48 @@ class Cli(unittest.TestCase):
         self.assertIn("`stint` CLI is not on PATH", proc.stderr)
 
     def test_missing_stint_dir_is_an_error(self):
-        self.fake_stint('echo "error: no .stint/ directory found" >&2; exit 1')
+        worktree = self.add_worktree()
+        (self.repo / ".stint").rmdir()
+        self.fake_stint('echo \'[{"id": "1001", "state": "done", "title": "Do A"}]\'')
+        proc = self.run_cli(fixture=False, repo=worktree)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(f"main checkout {self.repo.resolve()} has no .stint/ directory", proc.stderr)
+
+    def test_linked_worktree_uses_main_stints_and_its_own_roadmap_and_commits(self):
+        worktree = self.add_worktree()
+        (self.repo / ".stint" / "tasks.json").write_text(json.dumps([
+            {"id": "1001", "state": "done", "title": "Do A"},
+            {"id": "1002", "state": "done", "title": "Do B"},
+        ]))
+        self.fake_stint("if [ -f .stint/tasks.json ]; then /bin/cat .stint/tasks.json; else echo '[]'; fi")
+
+        main = self.run_cli(fixture=False)
+        linked = self.run_cli(fixture=False, repo=worktree)
+        self.assertEqual(main.returncode, 0, main.stdout + main.stderr)
+        self.assertEqual(linked.returncode, main.returncode, linked.stdout + linked.stderr)
+        self.assertEqual((linked.stdout, linked.stderr), (main.stdout, main.stderr))
+
+        self.git("commit", "-qm", "feat: B (stint 1002)", "--allow-empty", repo=worktree)
+        (worktree / cr.EDIT_HINT).write_text(json.dumps(
+            roadmap(rel("now", "shipped", item("B", "in progress", "1002"))),
+        ))
+        linked = self.run_cli(fixture=False, repo=worktree)
+        self.assertEqual(linked.returncode, 1, linked.stdout + linked.stderr)
+        self.assertIn('item "B" is \'in progress\' in published release \'now\'', linked.stdout)
+
+    def test_main_checkout_discovery_failure_is_an_error(self):
+        (self.repo / ".git").rename(Path(self.tmp.name) / "git-metadata")
+        self.env["GIT_CEILING_DIRECTORIES"] = self.tmp.name
+        self.fake_stint("echo '[]'")
         proc = self.run_cli()
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("no .stint/ directory found", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("cannot locate the main checkout", proc.stderr)
+
+    def test_stint_call_failure_is_an_error(self):
+        self.fake_stint('echo "error: stint data unreadable" >&2; exit 1')
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("stint data unreadable", proc.stderr)
 
     def test_drift_exits_one_and_clean_exits_zero(self):
         self.fake_stint('echo \'[{"id": "1001", "state": "active", "title": "Do A"}]\'')
