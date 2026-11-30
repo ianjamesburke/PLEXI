@@ -30,6 +30,10 @@ class NonFiniteNumberError(ValueError):
     """A field cannot be represented as a finite JSON number."""
 
 
+class InvalidSelectListError(ValueError):
+    """A keyed selection declaration cannot be admitted."""
+
+
 def call_entry(module: ModuleType, name: str, *args: Any) -> Any:
     """Call a plugin entry function; a wrong arity names the expected signature.
 

@@ -35,6 +35,7 @@ use plexi_protocol::{
 use crate::ui::theme::Colors;
 
 use super::wasm_render::RenderResult;
+use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     AiQueryEffect, AiResponseEvent, AiStreamChunkEvent, DeclareEventStreamsEffect,
     DeclareToolsEffect, EmitEventEffect, EventSubscriptionResultEvent,
@@ -45,8 +46,8 @@ use super::wasm_view::bindings::plexi::platform::types::{
     ToolResultEffect, UiValueChangeEvent, UnsubscribeEventStreamsEffect,
 };
 use super::wasm_view::{
-    admission::legacy_action, Effect, InputEvent, KeyEvent, Modifiers, MouseButton, MouseEvent, Point, StateSnapshot,
-    SurfaceEvent, SystemStats, UiNodeData, UiTree, WasmView,
+    admission::legacy_action, Effect, InputEvent, KeyEvent, ListSelections, Modifiers, MouseButton,
+    MouseEvent, Point, StateSnapshot, SurfaceEvent, SystemStats, UiNodeData, UiTree, WasmView,
 };
 
 /// A GPU surface the host allocated for the guest's `surface-node`.
@@ -721,22 +722,12 @@ impl WasmPane {
         self.drain(now_ms)
     }
 
-    /// Hand one UI action to the guest's `update()` directly, never behind
+    /// Hand one UI event to the guest's `update()` directly, never behind
     /// queued inputs: a node activation (stint 1600) drains the queue,
     /// validates its ref, then calls this with nothing in between. The
     /// action's own follow-up effects run afterwards.
-    pub(crate) fn deliver_ui_action(
-        &mut self,
-        handler_id: String,
-        now_ms: u64,
-    ) -> wasmtime::Result<()> {
-        log::info!(
-            "wasm ui: node activation handler '{handler_id}'",
-            handler_id = guest_text::shown(&handler_id)
-        );
-        let effects = self
-            .app
-            .update(&InputEvent::UiAction(legacy_action(handler_id)))?;
+    fn deliver_ui_input(&mut self, event: InputEvent, now_ms: u64) -> wasmtime::Result<()> {
+        let effects = self.app.update(&event)?;
         for effect in effects {
             self.exec(effect, now_ms);
         }
@@ -1050,6 +1041,7 @@ impl WasmPane {
         &mut self,
         result: RenderResult,
         now_ms: u64,
+        epoch: u128,
     ) -> wasmtime::Result<bool> {
         let mut queued = false;
         for handler_id in result.actions {
@@ -1061,7 +1053,10 @@ impl WasmPane {
                 .push_back(InputEvent::UiAction(legacy_action(handler_id)));
             queued = true;
         }
-        for action in result.root_actions {
+        queued |= !result.selection_changes.is_empty();
+        self.queue
+            .extend(result.selection_changes.into_iter().map(InputEvent::UiValueChange));
+        for action in result.named_actions {
             self.queue.push_back(InputEvent::UiAction(action));
             queued = true;
         }
@@ -1105,7 +1100,29 @@ impl WasmPane {
         if queued {
             self.drain(now_ms)?;
         }
+        for action in result.targeted_actions {
+            queued |= self.deliver_list_action(&action, now_ms, epoch)?;
+        }
         Ok(queued)
+    }
+
+    fn deliver_list_action(
+        &mut self, action: &TargetedAction, now_ms: u64, epoch: u128,
+    ) -> wasmtime::Result<bool> {
+        self.drain(now_ms)?;
+        let event = self.app.admitted_view()?.and_then(|tree| {
+            action.resolve(&tree, epoch).map_err(|error| error.to_string())
+        });
+        match event {
+            Ok(event) => {
+                self.deliver_ui_input(InputEvent::UiAction(event), now_ms)?;
+                Ok(true)
+            }
+            Err(error) => {
+                log::info!("plugin UI action refused: {error}");
+                Ok(false)
+            }
+        }
     }
 
     pub fn wants_close(&self) -> bool {
@@ -2011,6 +2028,7 @@ pub struct LiveWasmPane {
     tree_seq: u64,
     /// Runtime-neutral semantics retained from the last committed guest tree.
     semantic_state: crate::host::pane::SemanticPaneState,
+    list_selections: ListSelections,
     /// Launch epoch every node ref this pane mints is bound to
     /// (`crate::host::node_ref`), so a ref never outlives its pane.
     epoch: u128,
@@ -2072,6 +2090,7 @@ impl LiveWasmPane {
             last_text: String::new(),
             tree_seq: 0,
             semantic_state: crate::host::pane::SemanticPaneState::empty("wasm"),
+            list_selections: ListSelections::default(),
             epoch: uuid::Uuid::new_v4().as_u128(),
             focus_request: None,
             surface_id: None,
@@ -2222,6 +2241,19 @@ impl LiveWasmPane {
 
     pub(crate) fn semantic_state(&self) -> &crate::host::pane::SemanticPaneState {
         &self.semantic_state
+    }
+
+    fn commit_semantics(&mut self, tree: &UiTree) {
+        self.list_selections.retain(tree);
+        #[cfg(test)]
+        {
+            self.last_text = tree.visible_text();
+        }
+        self.semantic_state = crate::host::pane::SemanticPaneState::from_wasm_tree(
+            tree,
+            self.epoch,
+            &self.list_selections,
+        );
     }
 
     pub fn has_pending_capability_prompt(&self) -> bool {
@@ -2498,14 +2530,7 @@ impl LiveWasmPane {
             return;
         }
         match self.inner.view() {
-            Ok(tree) => {
-                #[cfg(test)]
-                {
-                    self.last_text = tree.visible_text();
-                }
-                self.semantic_state =
-                    crate::host::pane::SemanticPaneState::from_wasm_tree(&tree, self.epoch);
-            }
+            Ok(tree) => self.commit_semantics(&tree),
             Err(error) => self.fail("background view", error),
         }
     }
@@ -2532,12 +2557,7 @@ impl LiveWasmPane {
             .inner
             .view()
             .map_err(|e| format!("WASM view after action failed: {e}"))?;
-        #[cfg(test)]
-        {
-            self.last_text = tree.visible_text();
-        }
-        self.semantic_state =
-            crate::host::pane::SemanticPaneState::from_wasm_tree(&tree, self.epoch);
+        self.commit_semantics(&tree);
         Ok(())
     }
 
@@ -2589,31 +2609,45 @@ impl LiveWasmPane {
             .into());
         }
         let tree = self.current_tree()?;
-        let id = crate::host::node_ref::resolve(&tree, self.epoch, reference)?;
-        let activation = crate::host::node_ref::activation(tree.root, &tree.nodes, id)?;
+        let activation = crate::host::node_ref::resolve_activation(
+            &tree, self.epoch, reference, &self.list_selections,
+        )?;
+        let update_failed = |e| {
+            ActivationFailure::DeliveredThenFailed(format!("the guest's update failed: {e}"))
+        };
         match &activation {
             Activation::Action(action) => {
+                log::info!(
+                    "wasm ui: node activation handler '{handler_id}'",
+                    handler_id = guest_text::shown(action)
+                );
                 self.inner
-                    .deliver_ui_action(action.clone(), now)
-                    .map_err(|e| {
-                        ActivationFailure::DeliveredThenFailed(format!(
-                            "the guest's update failed: {e}"
-                        ))
-                    })?;
-                let tree = self.inner.view().map_err(|e| {
-                    ActivationFailure::DeliveredThenFailed(format!(
-                        "the WASM view after the action failed: {e}"
-                    ))
-                })?;
-                #[cfg(test)]
-                {
-                    self.last_text = tree.visible_text();
-                }
-                self.semantic_state =
-                    crate::host::pane::SemanticPaneState::from_wasm_tree(&tree, self.epoch);
+                    .deliver_ui_input(InputEvent::UiAction(legacy_action(action.clone())), now)
+                    .map_err(update_failed)?;
             }
-            Activation::Focus(_) => self.focus_request = Some(*reference),
+            Activation::SelectListItem(click) => {
+                self.list_selections.select_by_ref(click, |event| {
+                    self.inner
+                        .deliver_ui_input(InputEvent::UiValueChange(event), now)
+                        .map_err(update_failed)
+                })?;
+            }
+            Activation::Focus(_) => {
+                self.focus_request = Some(*reference);
+                return Ok(activation);
+            }
+            Activation::TargetedAction(action) => {
+                let event = action.resolve(&tree, self.epoch)?;
+                self.inner.deliver_ui_input(InputEvent::UiAction(event), now)
+                    .map_err(update_failed)?;
+            }
         }
+        let tree = self.inner.view().map_err(|e| {
+            ActivationFailure::DeliveredThenFailed(format!(
+                "the WASM view after the node click failed: {e}"
+            ))
+        })?;
+        self.commit_semantics(&tree);
         Ok(activation)
     }
 
@@ -2760,12 +2794,6 @@ impl LiveWasmPane {
                 return;
             }
         };
-        #[cfg(test)]
-        {
-            self.last_text = tree.visible_text();
-        }
-        self.semantic_state =
-            crate::host::pane::SemanticPaneState::from_wasm_tree(&tree, self.epoch);
         // Composite the guest's GPU render zero-copy: register its surface
         // texture into the host's shared egui renderer once and sample it live.
         // The guest re-renders into the same texture every frame, so the
@@ -2853,17 +2881,14 @@ impl LiveWasmPane {
             focus_node,
             Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
             self.tree_seq,
+            &self.list_selections,
+            self.epoch,
         );
-        match self.inner.apply_render_result(result, now) {
+        match self.inner.apply_render_result(result, now, self.epoch) {
             Ok(true) => {
                 match self.inner.view() {
                     Ok(t) => {
-                        #[cfg(test)]
-                        {
-                            self.last_text = t.visible_text();
-                        }
-                        self.semantic_state =
-                            crate::host::pane::SemanticPaneState::from_wasm_tree(&t, self.epoch);
+                        self.commit_semantics(&t);
                     }
                     Err(e) => {
                         self.fail("view after input", e);
@@ -2872,7 +2897,7 @@ impl LiveWasmPane {
                 }
                 ui.ctx().request_repaint();
             }
-            Ok(false) => {}
+            Ok(false) => self.commit_semantics(&tree),
             Err(e) => {
                 self.fail("input", e);
                 return;
@@ -2994,6 +3019,44 @@ impl LiveWasmPane {
         } else {
             KeyDisposition::Passthrough
         }
+    }
+
+    pub(crate) fn handle_list_keys(
+        &mut self,
+        input: &mut crate::app::input_router::PlexiInput,
+        pane: u64,
+        focused: egui::Id,
+        ctx: &egui::Context,
+    ) -> bool {
+        if input.events().is_empty() {
+            return false;
+        }
+        let Ok(tree) = self.current_tree() else { return false };
+        let Some(routed) = route_keys(&tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
+        else { return false };
+        let now = self.guest_now_ms();
+        for event in routed {
+            let result = match event {
+                ListKeyInput::Guest(events) => {
+                    self.handle_key(&crate::app::input_router::PlexiInput::synthetic(
+                        events, input.modifiers(),
+                    ));
+                    Ok(())
+                }
+                ListKeyInput::Selection(event) => {
+                    self.inner.push_input(InputEvent::UiValueChange(event));
+                    Ok(())
+                }
+                ListKeyInput::Action(action) => {
+                    self.inner.deliver_list_action(&action, now, self.epoch).map(|_| ())
+                }
+            };
+            if let Err(error) = result {
+                self.fail("list input", error);
+                break;
+            }
+        }
+        true
     }
 
     /// Forward the one bare Escape that released a declarative TextInput.
@@ -5190,7 +5253,7 @@ mod tests {
                     let result = crate::host::wasm_render::render_ui_tree_with_surface(
                         ui, &tree, &colors, None, None, tree_seq,
                     );
-                    pane.apply_render_result(result, 0)
+                    pane.apply_render_result(result, 0, 0)
                         .expect("apply interactions");
                 },
                 p,
@@ -5225,7 +5288,11 @@ mod tests {
         let mut p = counter_pane();
         p.init(&StateSnapshot { entries: vec![] }, (400.0, 300.0), 0, &[])?;
 
-        let state = crate::host::pane::SemanticPaneState::from_wasm_tree(&p.view()?, 0);
+        let state = crate::host::pane::SemanticPaneState::from_wasm_tree(
+            &p.view()?,
+            0,
+            &ListSelections::default(),
+        );
 
         assert_eq!(state.runtime_kind, "wasm");
         assert!(state

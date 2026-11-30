@@ -101,6 +101,19 @@ impl HostSnapshot {
     }
 }
 
+/// Queue these press and release edges together in one RawInput frame.
+pub(crate) fn physical_key_taps(keys: &[egui::Key]) -> impl Iterator<Item = egui::Event> + '_ {
+    keys.iter().flat_map(|&key| {
+        [true, false].map(move |pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+    })
+}
+
 /// Install an embedded plugin in the isolated profile and open it by id.
 pub(crate) fn open_bundled_view(
     app: &mut PlexiApp,

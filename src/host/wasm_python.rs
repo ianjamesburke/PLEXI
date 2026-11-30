@@ -36,19 +36,20 @@ use crate::app::registry::RuntimeExecution;
 
 use super::wasm_frame::repaint_delay_until;
 use super::wasm_view::admission;
+use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
-    BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
+    Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
-    ScrollNode, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
-    TextNode, UiActionEvent, UiNodeData, UiTree, ViewRoot,
+    ListItem, ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
+    ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
 use super::wasm_view::bindings::plexi::platform::types::{
     DeclareToolsEffect, FileReadEffect, FileWriteEffect, HttpFetchEffect, InputEvent, KeyEvent,
-    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect, UiValueChangeEvent,
+    StateSnapshot, TimerEffect, ToolDecl, ToolResultEffect,
 };
-use super::wasm_view::{Alignment, Justify};
+use super::wasm_view::{Alignment, Justify, ListSelections};
 #[cfg(test)]
 use super::wasm_view::{Effect, Grants, StateStore, WasmView};
 
@@ -1442,6 +1443,9 @@ pub struct LivePythonPane {
     plugin_id: String,
     title: Option<String>,
     tree: Option<Arc<PythonUiTree>>,
+    list_selections: ListSelections,
+    list_action_serial: u64,
+    list_action_checks: HashMap<u64, ListActionCheck>,
     /// Monotonic generation of `tree`. Bumped on every swap (commit, reset) so
     /// the renderer's host-owned edit buffers can tell a newly committed guest
     /// tree from a repaint of the same stale one (stint 0720).
@@ -1605,6 +1609,29 @@ pub struct LivePythonPane {
     /// In-pane consent for sensitive capabilities (stint 1489).
     consent: consent::PaneConsent,
     capability_guard: crate::broker::consent::ConsentGuard,
+}
+
+struct ListActionCheck {
+    target: TargetedAction,
+    response_file: Option<String>,
+}
+
+impl ListActionCheck {
+    fn reply(&mut self, result: Result<(), String>) {
+        if let Some(file) = self.response_file.take() {
+            let response = match result {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => json!({"error": error, "delivered": false}),
+            };
+            crate::rpc::write_json_response(&file, response);
+        }
+    }
+}
+
+impl Drop for ListActionCheck {
+    fn drop(&mut self) {
+        self.reply(Err("stale list action: the guest ended or relaunched".into()));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3230,6 +3257,9 @@ impl LivePythonPane {
             tree: None,
             tree_seq: 0,
             epoch: uuid::Uuid::new_v4().as_u128(),
+            list_selections: ListSelections::default(),
+            list_action_serial: 0,
+            list_action_checks: HashMap::new(),
             focus_request: None,
             pending_trees: HashMap::new(),
             last_unexpected_tree_at: None,
@@ -3616,6 +3646,8 @@ impl LivePythonPane {
                 focus_node,
                 Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
                 self.tree_seq,
+                &self.list_selections,
+                self.epoch,
             );
             self.perf_ui_render += render_started.elapsed();
             self.perf_canvas_render += result.canvas_time;
@@ -3627,10 +3659,18 @@ impl LivePythonPane {
                 );
                 self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
             }
-            for action in result.root_actions {
+            for event in result.selection_changes {
+                self.send_to_runtime(&ui_value_change_message(event));
+            }
+            for action in result.named_actions {
                 match encode_ui_action(&action, "ui_action") {
                     Ok(event) => self.send_to_runtime(&event),
                     Err(error) => log::info!("plugin UI action refused: {error}"),
+                }
+            }
+            for action in result.targeted_actions {
+                if let Err(error) = self.check_list_action(action, None) {
+                    log::info!("plugin UI action refused: {error}");
                 }
             }
             for (handler_id, value) in result.value_changes {
@@ -4145,6 +4185,9 @@ impl LivePythonPane {
                     self.perf_guest_roundtrip += sent_at.elapsed();
                     if self.tree_seq != previous_tree_seq {
                         self.view_refusal = None;
+                        if let Some(tree) = &self.tree {
+                            self.list_selections.retain(&tree.tree);
+                        }
                     }
                 } else {
                     log::warn!(
@@ -4154,6 +4197,7 @@ impl LivePythonPane {
                     );
                 }
             }
+            Some("list_action_tree") => self.complete_list_action(&message),
             Some("close_self") => self.wants_close = true,
             Some("save_plugin_state") => self.save_state(&message),
             Some("file_read") => self.handle_file_read(&message),
@@ -6387,6 +6431,71 @@ impl LivePythonPane {
         self.send_key_events(python_key_events(input.events()))
     }
 
+    pub(crate) fn handle_list_keys(
+        &mut self,
+        input: &mut crate::app::input_router::PlexiInput,
+        pane: u64,
+        focused: egui::Id,
+        ctx: &egui::Context,
+    ) -> bool {
+        if input.events().is_empty() {
+            return false;
+        }
+        let Ok(tree) = self.committed_tree() else { return false };
+        let Some(routed) = route_keys(&tree.tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
+        else { return false };
+        for event in routed {
+            match event {
+                ListKeyInput::Guest(events) => {
+                    self.send_key_events(python_key_events(&events));
+                }
+                ListKeyInput::Selection(event) => self.send_to_runtime(&ui_value_change_message(event)),
+                ListKeyInput::Action(action) => {
+                    if let Err(error) = self.check_list_action(action, None) {
+                        log::info!("plugin UI action refused: {error}");
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn check_list_action(
+        &mut self, target: TargetedAction, response_file: Option<&str>,
+    ) -> Result<(), String> {
+        self.list_action_serial += 1;
+        let serial = self.list_action_serial;
+        self.runtime.send(&json!({"type": "check_list_action", "serial": serial}))
+            .map_err(|error| format!("requesting the list action view failed: {error}"))?;
+        self.list_action_checks.insert(serial, ListActionCheck {
+            target, response_file: response_file.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    fn complete_list_action(&mut self, message: &Value) {
+        let Some(serial) = message.get("serial").and_then(Value::as_u64) else { return };
+        let Some(mut check) = self.list_action_checks.remove(&serial) else { return };
+        let event = message.get("tree").filter(|tree| !tree.is_null())
+            .ok_or_else(|| "the guest could not provide the list action view".to_owned())
+            .and_then(|tree| decode_python_ui_tree_value(tree).map_err(|error| error.to_string()))
+            .and_then(|tree| check.target.resolve(&tree.tree, self.epoch).map_err(|error| error.to_string()))
+            .and_then(|event| encode_ui_action(&event, "ui_action").map_err(|error| error.to_string()));
+        if let Err(error) = self.runtime.send(&json!({
+            "type": "list_action_resolved", "serial": serial, "action": event.as_ref().ok(),
+        })) {
+            log::error!("plugin::{}: return list action resolution: {error}", self.plugin_id);
+            check.reply(Err(error.to_string()));
+            self.set_error(error.to_string());
+            return;
+        }
+        let result = event.map(|_| ()).map_err(|error| guest_text::shown(&error));
+        if let Err(error) = &result {
+            log::info!("plugin UI action refused: {error}");
+        }
+        check.reply(result);
+    }
+
     /// The sole exception to the normal host-owned Escape rule: the Escape
     /// that caused a declarative TextInput to release focus is delivered back
     /// to its guest so it can leave its local form/search state too.
@@ -6625,7 +6734,11 @@ impl LivePythonPane {
     }
 
     pub(crate) fn semantic_state(&self) -> crate::host::pane::SemanticPaneState {
-        python_semantic_state(self.tree.as_deref(), self.epoch)
+        python_semantic_state(
+            self.tree.as_deref(),
+            self.epoch,
+            &self.list_selections,
+        )
     }
 
     /// Resolve `reference` on the committed tree, after draining what the
@@ -6660,11 +6773,13 @@ impl LivePythonPane {
     pub(crate) fn activate_node(
         &mut self,
         reference: &crate::host::node_ref::NodeRef,
-    ) -> Result<crate::host::node_ref::Activation, crate::host::node_ref::ActivationFailure> {
+        response_file: Option<&str>,
+    ) -> Result<Option<crate::host::node_ref::Activation>, crate::host::node_ref::ActivationFailure> {
         use crate::host::node_ref::Activation;
         let tree = self.committed_tree()?;
-        let id = crate::host::node_ref::resolve(&tree.tree, self.epoch, reference)?;
-        let activation = crate::host::node_ref::activation(tree.tree.root, &tree.tree.nodes, id)?;
+        let activation = crate::host::node_ref::resolve_activation(
+            &tree.tree, self.epoch, reference, &self.list_selections,
+        )?;
         match &activation {
             Activation::Action(action) => {
                 // A failed send wrote nothing to the guest: a refusal.
@@ -6682,9 +6797,25 @@ impl LivePythonPane {
                     action = guest_text::shown(action)
                 );
             }
+            Activation::SelectListItem(click) => {
+                self.list_selections.select_by_ref(click, |event| {
+                    self.runtime
+                        .send(&ui_value_change_message(event))
+                        .map_err(|error| {
+                            format!(
+                                "plugin {}: sending list selection to the guest failed: {error}",
+                                self.plugin_id
+                            )
+                        })
+                })?;
+            }
             Activation::Focus(_) => self.focus_request = Some(*reference),
+            Activation::TargetedAction(action) => {
+                self.check_list_action(action.clone(), response_file)?;
+                return Ok(None);
+            }
         }
-        Ok(activation)
+        Ok(Some(activation))
     }
 
     pub(crate) fn cancel_node_focus_request(&mut self) {
@@ -6942,6 +7073,8 @@ impl LivePythonPane {
         // A new guest gets a new epoch: every ref read from the old tree is
         // stale from here on, and a pending focus request with it.
         self.epoch = uuid::Uuid::new_v4().as_u128();
+        self.list_selections = ListSelections::default();
+        self.list_action_checks.clear();
         self.focus_request = None;
         if let Some(dropped) = self.pending_click_carry.take() {
             // A pointer sample aimed at the old guest's layout: the layout is
@@ -7022,11 +7155,13 @@ fn close_room(pipe_id: &str) -> usize {
 fn python_semantic_state(
     tree: Option<&PythonUiTree>,
     epoch: u128,
+    list_selections: &ListSelections,
 ) -> crate::host::pane::SemanticPaneState {
     let Some(tree) = tree else {
         return crate::host::pane::SemanticPaneState::empty("python-wasm");
     };
-    let mut state = crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch);
+    let mut state =
+        crate::host::pane::SemanticPaneState::from_wasm_tree(&tree.tree, epoch, list_selections);
     state.runtime_kind = "python-wasm".to_string();
     state.expose_canvas_commands(&tree.tree);
     for node in &mut state.nodes {
@@ -8264,6 +8399,10 @@ pub fn encode_state(snapshot: &StateSnapshot) -> Value {
     Value::Object(out)
 }
 
+fn ui_value_change_message(event: UiValueChangeEvent) -> Value {
+    json!({"type": "text_submitted", "id": event.handler_id, "value": event.value})
+}
+
 fn encode_ui_action(event: &UiActionEvent, kind: &str) -> Result<Value, WasmPythonError> {
     let args = admission::action_args(event).map_err(WasmPythonError::BridgeJson)?;
     let mut value = serde_json::to_value(plexi_protocol::PlexiEvent::UiAction {
@@ -8631,31 +8770,62 @@ fn decode_text_color(value: &Value) -> Result<Option<Color>, WasmPythonError> {
     }
 }
 
-fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
-    use super::wasm_view::bindings::plexi::platform::types::Action;
-
-    fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
-        match value.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(_) => required_string(value, key).map(Some),
-        }
+fn optional_ui_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => required_string(value, key).map(Some),
     }
+}
 
+fn decode_ui_actions(value: &Value, owner: &str) -> Result<Vec<Action>, WasmPythonError> {
     let actions = value.get("actions").and_then(Value::as_array).ok_or_else(|| {
-        WasmPythonError::BridgeJson("ViewRoot requires an actions array".into())
+        WasmPythonError::BridgeJson(format!("{owner} requires an actions array"))
     })?;
-    let actions = actions.iter().map(|action| {
+    actions.iter().map(|action| {
         Ok(Action {
             id: required_string(action, "id")?,
             label: required_string(action, "label")?,
-            unavailable_reason: optional_text(action, "unavailable_reason")?,
+            unavailable_reason: optional_ui_text(action, "unavailable_reason")?,
+            selected_list: optional_ui_text(action, "selected_list")?,
+            selected_only: match action.get("selected_only") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => return Err(WasmPythonError::BridgeJson("Action selected_only must be a boolean".into())),
+            },
+        })
+    }).collect()
+}
+
+fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
+    Ok(ViewRoot {
+        title: optional_ui_text(value, "title")?,
+        subtitle: optional_ui_text(value, "subtitle")?,
+        body: u32_list(value, "body")?,
+        actions: decode_ui_actions(value, "ViewRoot")?,
+    })
+}
+
+fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
+    let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
+        WasmPythonError::BridgeJson("SelectList requires an items array".into())
+    })?;
+    let items = items.iter().map(|item| {
+        Ok(ListItem {
+            key: required_string(item, "key")?,
+            label: required_string(item, "label")?,
+            detail: optional_ui_text(item, "detail")?,
+            actions: decode_ui_actions(item, "ListItem")?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
-    Ok(ViewRoot {
-        title: optional_text(value, "title")?,
-        subtitle: optional_text(value, "subtitle")?,
-        body: u32_list(value, "body")?,
-        actions,
+    Ok(SelectList {
+        items,
+        initial_selection: optional_ui_text(value, "initial_selection")?,
+        on_selection_change: optional_ui_text(value, "on_selection_change")?,
+        shortcuts: value.get("shortcuts").map(|shortcuts| {
+            serde_json::from_value(shortcuts.clone()).map_err(|_| {
+                WasmPythonError::BridgeJson("SelectList shortcuts must contain key and action ID pairs".into())
+            })
+        }).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -8686,6 +8856,7 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
     match kind {
         "Empty" => Ok(UiNodeData::Empty),
         "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
+        "select_list" => Ok(UiNodeData::SelectList(decode_select_list(value)?)),
         "Text" | "text" | "label" => Ok(UiNodeData::Text(TextNode {
             text: required_string(value, "text")?,
             tone: decode_text_tone(value),
@@ -16054,7 +16225,7 @@ default = true
         .expect("valid JSON"))
         .expect("tree");
 
-        let state = python_semantic_state(Some(&tree), 0);
+        let state = python_semantic_state(Some(&tree), 0, &ListSelections::default());
         assert_eq!(state.runtime_kind, "python-wasm");
         assert_eq!(state.roots, ["0"]);
         assert_eq!(state.nodes.len(), 3);

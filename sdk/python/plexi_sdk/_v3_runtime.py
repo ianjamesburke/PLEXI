@@ -21,6 +21,7 @@ import sys
 import time
 import threading
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import NoReturn
 
@@ -194,19 +195,26 @@ class PluginRuntime:
         self._dropped_sends: list[events.PipeSendDropped] = []
         self._telling_dropped_sends = False
         self._running = True
+        self._action_checkpoint: int | None = None
 
     def run(self) -> None:
+        deferred: deque[dict] = deque()
         while self._running:
-            raw = sys.stdin.readline()
-            if not raw:
-                break
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                ev = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
+            if deferred and self._action_checkpoint is None:
+                ev = deferred.popleft()
+            else:
+                raw = sys.stdin.readline()
+                if not raw:
+                    break
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if self._action_checkpoint is not None and ev.get("type") not in {
+                    "list_action_resolved", "shutdown",
+                }:
+                    deferred.append(ev)
+                    continue
             _begin_emit_batch()
             try:
                 self._handle(ev)
@@ -360,6 +368,13 @@ class PluginRuntime:
             self._handle_capability_decision(ev)
         elif t == "ui_action":
             self._handle_ui_action(ev)
+        elif t == "check_list_action":
+            self._check_list_action(ev["serial"])
+        elif t == "list_action_resolved":
+            if ev.get("serial") == self._action_checkpoint:
+                self._action_checkpoint = None
+                if (action := ev.get("action")) is not None:
+                    self._handle_ui_action(action)
         elif t == "command_invoked":
             self._handle_command_invoked(ev)
         elif t == "focus_changed":
@@ -658,7 +673,7 @@ class PluginRuntime:
             if root is not None:
                 from ._adapter import _encode_uitree
                 self._emit_tree(frame_id, _encode_uitree(root))
-        except _v3_errors.NonFiniteNumberError as error:
+        except (_v3_errors.NonFiniteNumberError, _v3_errors.InvalidSelectListError) as error:
             _host_log("warn", f"refused UI update: {error}")
 
         _emit({"type": "frame_done", "frame_id": frame_id})
@@ -876,6 +891,23 @@ class PluginRuntime:
                 item_key=ev.get("item_key"),
                 args=args,
             ))
+
+    def _check_list_action(self, serial: int) -> None:
+        """Give the host the view after earlier inputs, preserving that state until delivery."""
+        from ._adapter import _encode_uitree
+
+        self._action_checkpoint = serial
+        self._phase = "view"
+        self._set_state(in_view=True)
+        try:
+            root = _v3_errors.call_entry(self._module, "view")
+            tree = _encode_uitree(root) if root is not None else None
+            _emit({"type": "list_action_tree", "serial": serial, "tree": tree})
+        except (_v3_errors.NonFiniteNumberError, _v3_errors.InvalidSelectListError) as error:
+            _host_log("warn", f"refused list action view: {error}")
+            _emit({"type": "list_action_tree", "serial": serial, "tree": None})
+        finally:
+            self._set_state(in_view=False)
 
     def _handle_command_invoked(self, ev: dict) -> None:
         command_id = ev.get("command_id")

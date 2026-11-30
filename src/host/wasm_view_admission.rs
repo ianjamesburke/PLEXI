@@ -43,6 +43,7 @@ fn validate(tree: &UiTree) -> Result<(), String> {
     if !nodes.contains_key(&tree.root) {
         return Err("ui tree root is not present in its arena".into());
     }
+    let mut list_keys = HashSet::new();
     for node in &tree.nodes {
         validate_numbers(&node.data)?;
         if children(&node.data)
@@ -58,25 +59,86 @@ fn validate(tree: &UiTree) -> Result<(), String> {
             if node.id != tree.root || node.key.trim().is_empty() {
                 return Err("ViewRoot must be the tree root and have a nonblank key".into());
             }
-            let mut ids = HashSet::new();
-            for action in &root.actions {
-                if action.id.trim().is_empty() || !ids.insert(&action.id) {
-                    return Err("ViewRoot action IDs must be nonblank and unique".into());
+            validate_actions(&root.actions, "ViewRoot")?;
+        }
+        if let UiNodeData::SelectList(list) = &node.data {
+            if node.key.trim().is_empty() || !list_keys.insert(node.key.as_str()) {
+                return Err("SelectList list keys must be nonblank and unique".into());
+            }
+            if list.on_selection_change.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err("SelectList on_selection_change must be a nonblank handler ID".into());
+            }
+            if list.initial_selection.as_ref().is_some_and(|key| key.trim().is_empty()) {
+                return Err("SelectList initial_selection must be a nonblank item key".into());
+            }
+            let mut shortcuts = HashSet::new();
+            for (key, action) in &list.shortcuts {
+                let valid = egui::Key::ALL.iter().copied().any(|candidate| {
+                    !super::list_input::navigation_key(candidate)
+                        && !matches!(candidate, egui::Key::Escape | egui::Key::Tab | egui::Key::Enter | egui::Key::Space)
+                        && super::super::wasm_pane::canonical_key_name(candidate) == *key
+                });
+                if !valid || action.trim().is_empty() || !shortcuts.insert(key) {
+                    return Err("SelectList shortcuts require distinct unmodified keys and nonblank action IDs".into());
                 }
-                if action.label.trim().is_empty() || action.label.chars().any(char::is_control) {
-                    return Err("ViewRoot action requires a nonblank, single-line label".into());
+            }
+            let mut item_keys = HashSet::new();
+            for item in &list.items {
+                if item.key.trim().is_empty() {
+                    return Err("ListItem requires a nonblank key".into());
                 }
-                if action
-                    .unavailable_reason
-                    .as_deref()
-                    .is_some_and(|s| s.trim().is_empty())
-                {
-                    return Err("ViewRoot unavailable action requires a nonblank reason".into());
+                if !item_keys.insert(item.key.as_str()) {
+                    return Err(format!("SelectList has duplicate item key {:?}", item.key));
                 }
+                if item.label.trim().is_empty() {
+                    return Err("ListItem requires a nonblank label".into());
+                }
+                validate_actions(&item.actions, "ListItem")?;
             }
         }
     }
-    validate_acyclic(&nodes)
+    validate_acyclic(&nodes)?;
+    let index = super::super::node_ref::TreeIndex::new(tree.root, &tree.nodes);
+    if index.nodes.values().any(|node| {
+        matches!(node.data, UiNodeData::SelectList(_)) && index.ambiguous.contains(&node.id)
+    }) {
+        return Err("SelectList identity is ambiguous".into());
+    }
+    if let UiNodeData::ViewRoot(root) = &nodes[&tree.root].data {
+        for action in &root.actions {
+            if action.selected_list.as_ref().is_some_and(|key| {
+                !index.nodes.values().any(|node| {
+                    node.key == *key && matches!(node.data, UiNodeData::SelectList(_))
+                })
+            })
+            {
+                return Err("ViewRoot action binding requires a reachable SelectList key".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_actions(actions: &[types::Action], owner: &str) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for action in actions {
+        if action.selected_list.is_some() && owner != "ViewRoot" {
+            return Err("Only ViewRoot actions can use selected_list".into());
+        }
+        if action.selected_only && owner != "ListItem" {
+            return Err("Only ListItem actions can use selected_only".into());
+        }
+        if action.id.trim().is_empty() || !ids.insert(&action.id) {
+            return Err(format!("{owner} action IDs must be nonblank and unique"));
+        }
+        if action.label.trim().is_empty() || action.label.chars().any(char::is_control) {
+            return Err(format!("{owner} action requires a nonblank, single-line label"));
+        }
+        if action.unavailable_reason.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(format!("{owner} unavailable action requires a nonblank reason"));
+        }
+    }
+    Ok(())
 }
 
 enum Visit {

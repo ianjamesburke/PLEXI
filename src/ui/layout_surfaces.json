@@ -319,6 +319,10 @@
         "file": "src/ui_tests/tests/kit.rs",
         "test": "screenshot_ui_kit_adoption"
       },
+      "additional_fixtures": [
+        {"file": "tests/scenes/keyed-select-list.toml"},
+        {"file": "src/ui_tests/tests/plugin_views.rs", "test": "screenshot_keyed_select_list_at_normal_and_narrow_width"}
+      ],
       "states": "Dusk/Dawn at 1x/2x; long app title and subtitle, worst-case list metadata and actions, context-close action modal. Focused adoption tests exercise wrapped translated labels and pointer activation.",
       "minimum": "Required actions enforce BUTTON_H_MD; list actions stack when title budget is insufficient; app-bar text elides within its band; modal keys and labels wrap."
     },

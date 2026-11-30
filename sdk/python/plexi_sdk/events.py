@@ -33,8 +33,8 @@ class MouseEvent:
 class UiAction:
     """A widget callback or activation of a named view action.
 
-    A root action provides `node_key` and `action_id`. Root actions have no
-    `item_key` and the Python runtime refuses nonempty `args`.
+    A named action provides `node_key` and `action_id`. An item action also
+    provides `item_key`. The Python runtime refuses nonempty `args`.
     Native WIT encodes named arguments as unique name/value pairs with each
     value encoded as one RFC 8259 JSON value. Entry order has no meaning.
     """
@@ -60,6 +60,8 @@ class CommandInvoked(UiAction):
 
 @dataclass
 class UiValueChange:
+    """An edited value or the selected item key from a keyed SelectList."""
+
     handler_id: str
     value: str
 
