@@ -58,8 +58,8 @@ panes it opens for an agent.
 Terminal workspace secrets come from the pane's own context. A nested context
 with no `workspace.toml` of its own receives nothing from a parent, and starting a
 terminal in a folder outside its context does not change that.
-If a project folder is moved or its link retargeted while Plexi is closed, restored
-terminals get no workspace secrets; open a new terminal.
+If a project folder is moved or its link retargeted while Plexi is closed, its
+restored terminals get no workspace secrets until you approve the new location.
 
 To make a secret available across all projects (not just the current workspace):
 
@@ -170,6 +170,8 @@ through the injection setting described above; agent panes have those values
 withheld and must use permission-controlled reads.
 
 ## Workspace Scoping
+
+A workspace's secrets are used only in folders you approved. Copying, moving or cloning a project asks once in Needs you; until you allow it, that folder gets no Plexi secrets and cannot change them.
 
 Secrets are scoped by workspace. A secret set inside one project is not handed to terminals of another workspace. Use `--global` to share a secret across all workspaces on the machine.
 
