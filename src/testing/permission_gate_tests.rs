@@ -2701,7 +2701,7 @@ fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path, secon
             id,
         );
         grant.created_at = now - 2 + offset as i64;
-        mon.store().record(grant);
+        mon.seed_grants_for_test([grant], TestGrantSeed::Live);
     }
 }
 
