@@ -1,5 +1,5 @@
-//! Consent for a Python plugin's `net.http`, `fs.write` and `ai.query`
-//! (stint 1489, decisions ledger row 103).
+//! Consent for the Python plugin capabilities in [`CONSENT_CAPABILITIES`]
+//! (stints 1489 and 1238, decisions ledger rows 103 and 234).
 //!
 //! Each use is an ordinary broker request: `PermissionMonitor` admits it from
 //! its grant store at the moment of the effect, or files a pending ask that
@@ -8,22 +8,26 @@
 //! click settles exactly that id through `approve_pending`.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use serde_json::Value;
 
 use crate::app::permissions::Capability;
-use crate::broker::gate::{Admission, AdmitRequest, PendingView, PermissionMonitor};
+use crate::broker::gate::{AdmitRequest, PendingView, PermissionMonitor, UseDecision};
+use crate::broker::permit::{mint_unbound, Coverage, Permit, UsePluginCapability};
 use crate::broker::principal::{AdmissionTrace, Principal};
 use crate::broker::{ActorScope, TargetType};
 use crate::host::guest_text;
 
-/// The capabilities a Python plugin is asked about in its pane. Every other
-/// sensitive capability keeps the launch-set rule until stint 1238 moves all
-/// of them to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 3] = [
+/// The capabilities a Python plugin is asked about in its pane, at use. None
+/// of them enters the launch set, and declaring one mints no grant. Every
+/// other capability keeps the launch-set rule until stint 1238 moves all of
+/// them to broker admission.
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 5] = [
     Capability::NetHttp,
+    Capability::FsRead,
     Capability::FsWrite,
+    Capability::FsPick,
     Capability::AiQuery,
 ];
 
@@ -52,6 +56,8 @@ pub(crate) enum Refusal {
     Denied,
     /// The admission could not be recorded (revoked in between, audit failed).
     NotRecorded(String),
+    /// The grant was withdrawn between the admission and the effect.
+    Withdrawn(String),
     /// Too many asks already wait in this pane.
     Backlog,
 }
@@ -65,6 +71,7 @@ impl Refusal {
             Self::Stored { .. } => "grant_store",
             Self::Denied => "python_ask_denied",
             Self::NotRecorded(_) => "python_use_not_recorded",
+            Self::Withdrawn(_) => "python_grant_withdrawn",
             Self::Backlog => "python_consent_backlog",
         }
     }
@@ -95,6 +102,7 @@ pub(crate) fn refusal_text(plugin_id: &str, capability: &str, refusal: &Refusal)
         Refusal::NotRecorded(error) => {
             format!("{capability} was refused: the approval could not be recorded ({error})")
         }
+        Refusal::Withdrawn(error) => format!("{capability} was refused: {error}"),
         Refusal::Backlog => format!(
             "{capability} request dropped: {MAX_PARKED} requests already wait for your answer"
         ),
@@ -125,7 +133,21 @@ pub(crate) fn host_scope(allowed_hosts: &[String]) -> String {
 /// every consent effect body takes one, so no handler can run a consent
 /// effect without an admission.
 pub(crate) struct Admitted {
-    _private: (),
+    permit: Permit<UsePluginCapability>,
+    target: String,
+    capability: String,
+}
+
+impl Admitted {
+    /// Ask the live broker again as the effect is handed over: bytes to the
+    /// guest, a write to disk, a request to the network. The guard holds off
+    /// revoke and reset until it is dropped; never hold it across a blocking
+    /// wait.
+    pub(crate) fn commit(&self) -> Result<MutexGuard<'_, ()>, Refusal> {
+        self.permit
+            .commit(&self.target, &self.capability)
+            .map_err(|error| Refusal::Withdrawn(error.to_string()))
+    }
 }
 
 pub(crate) enum Gate {
@@ -193,10 +215,10 @@ impl Request<'_> {
 
 /// Decide one use of a consent capability. Refuses without asking when the
 /// capability is undeclared, there is no monitor or pane owner, or the pane
-/// already waits on [`MAX_PARKED`] asks. Otherwise the monitor decides; an
-/// admitted use is recorded (`note_use`) and a one-shot grant spent before
-/// the effect runs.
-pub(crate) fn gate(monitor: Option<&PermissionMonitor>, request: &Request<'_>) -> Gate {
+/// already waits on [`MAX_PARKED`] asks. Otherwise the monitor decides, and
+/// claims a one-shot grant in the same step, so two uses never share one. An
+/// admitted use is recorded (`note_use`) before the effect runs.
+pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'_>) -> Gate {
     let refuse = |refusal: Refusal| {
         request.trace("deny", refusal.mechanism(), "");
         Gate::Refused(refusal)
@@ -219,14 +241,17 @@ pub(crate) fn gate(monitor: Option<&PermissionMonitor>, request: &Request<'_>) -
     if request.waiting >= MAX_PARKED {
         return refuse(Refusal::Backlog);
     }
-    let admission = admit_request(monitor, request, pane_id, context_id);
-    match admission {
-        Admission::Proceed {
+    let decision = with_admit_request(request, pane_id, context_id, |req, disclosure| {
+        monitor.admit_plugin_use(req, disclosure)
+    });
+    match decision {
+        UseDecision::Allowed {
+            approved,
             grant_id,
             fingerprint,
             resource_id,
-            ..
         } => {
+            request.trace("allow", "grant_store", &format!("grant={grant_id}"));
             if let Err(error) = monitor.note_use(
                 &crate::broker::principal::RecordOwner::stored(
                     crate::broker::ActorType::Plugin,
@@ -235,30 +260,35 @@ pub(crate) fn gate(monitor: Option<&PermissionMonitor>, request: &Request<'_>) -
                 request.call_id,
                 &grant_id,
                 &fingerprint,
-                resource_id.as_deref().unwrap_or_default(),
+                &resource_id,
                 "",
             ) {
                 return refuse(Refusal::NotRecorded(error));
             }
-            // Spent at admission, so no second request can ride it.
-            monitor.consume_once(&grant_id, None);
-            Gate::Admitted(Admitted { _private: () })
+            let target = format!("{}@pane:{pane_id}", request.plugin_id);
+            let capability = request.capability.to_string();
+            let coverage = Coverage::new(monitor.clone(), vec![(capability.clone(), *approved)]);
+            Gate::Admitted(Admitted {
+                permit: mint_unbound("plugin view", target.clone(), coverage),
+                target,
+                capability,
+            })
         }
-        Admission::Required { pending_request_id } => Gate::Waiting(pending_request_id),
-        Admission::Denied { .. } => Gate::Refused(Refusal::Stored {
+        UseDecision::Required { pending_request_id } => Gate::Waiting(pending_request_id),
+        UseDecision::Denied => Gate::Refused(Refusal::Stored {
             entry_id: deny_entry_id(monitor, request),
         }),
     }
 }
 
-/// The broker admission for `request` from pane `pane_id` in `context_id`:
-/// the exact request `gate` sends, without its pre-checks or use record.
-pub(crate) fn admit_request(
-    monitor: &PermissionMonitor,
+/// The exact broker request and disclosure for `request` from pane `pane_id`
+/// in `context_id`, handed to `admit`.
+fn with_admit_request<T>(
     request: &Request<'_>,
     pane_id: u64,
     context_id: u64,
-) -> Admission {
+    admit: impl FnOnce(AdmitRequest<'_>, &str) -> T,
+) -> T {
     let input = request.input_json();
     let disclosure = describe(
         request.plugin_id,
@@ -266,7 +296,7 @@ pub(crate) fn admit_request(
         request.host_scope().as_deref(),
     )
     .join(" ");
-    monitor.admit_plugin_capability(
+    admit(
         AdmitRequest {
             call_id: request.call_id,
             tool: request.capability,
@@ -282,6 +312,20 @@ pub(crate) fn admit_request(
         },
         &disclosure,
     )
+}
+
+/// The decision on the exact request `gate` sends, without its pre-checks,
+/// claim or use record.
+#[cfg(test)]
+pub(crate) fn admit_request(
+    monitor: &PermissionMonitor,
+    request: &Request<'_>,
+    pane_id: u64,
+    context_id: u64,
+) -> crate::broker::gate::Admission {
+    with_admit_request(request, pane_id, context_id, |req, disclosure| {
+        monitor.admit_plugin_capability(req, disclosure)
+    })
 }
 
 /// The stored denial that refused `request`, for `plexi permissions allow`.
@@ -315,9 +359,20 @@ pub(crate) fn refuse_denied(request: &Request<'_>) -> Refusal {
     Refusal::Denied
 }
 
-/// One ask this pane waits on.
+/// The message kinds whose reply names no request: the guest matches replies
+/// by order, so each kind is answered in request order.
+fn answered_in_order(message: &Value) -> Option<&str> {
+    message
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "file_read" | "file_write"))
+}
+
+/// One request this pane waits on.
 pub(crate) struct Waiting {
-    pub pending_id: String,
+    /// The broker ask. `None` while an earlier request of the same kind
+    /// waits: it is decided when it becomes the first (`behind`).
+    pub pending_id: Option<String>,
     /// Fresh per ask shown; the consent guard arms on it.
     pub prompt_seq: u64,
     pub capability: String,
@@ -346,13 +401,23 @@ impl PaneConsent {
         }
     }
 
+    /// Whether `message` must wait for one of the first `earlier` waiting
+    /// requests, whose reply the guest expects first.
+    pub(crate) fn behind(&self, message: &Value, earlier: usize) -> bool {
+        answered_in_order(message).is_some_and(|kind| {
+            self.waiting[..earlier]
+                .iter()
+                .any(|waiting| answered_in_order(&waiting.message) == Some(kind))
+        })
+    }
+
     /// The first ask whose broker pending row still exists, with that row.
     pub(crate) fn prompt(&self, principal: &Principal) -> Option<(&Waiting, PendingView)> {
         let monitor = self.monitor.as_deref()?;
         self.waiting.iter().find_map(|waiting| {
             monitor
                 .records_for(principal)
-                .pending_id(&waiting.pending_id)
+                .pending_id(waiting.pending_id.as_deref()?)
                 .map(|view| (waiting, view))
         })
     }

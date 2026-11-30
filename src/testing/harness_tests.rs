@@ -12454,11 +12454,12 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
         "spawn.plugin",
         "panes.spawn",
         "panes.control",
+        "fs.read",
         "fs.write",
         "net.http",
     ] {
         // Stint 1489: consent capabilities are exact broker requests.
-        let mechanism = if matches!(effect, "fs.write" | "net.http") {
+        let mechanism = if crate::host::wasm_python::is_consent_capability(effect) {
             "grant_store"
         } else {
             "python_launch_set"

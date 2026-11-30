@@ -277,6 +277,15 @@ impl ToolReplyPermit {
     }
 }
 
+/// Run one effect of a plugin's consent capability (stint 1238).
+pub(crate) enum UsePluginCapability {}
+
+impl Operation for UsePluginCapability {
+    const NAME: &'static str = "plugin.capability.use";
+}
+
+impl UnboundOperation for UsePluginCapability {}
+
 /// Read one workspace's agents dashboard: list, open or follow.
 pub(crate) enum ReadDashboard {}
 
