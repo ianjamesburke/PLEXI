@@ -642,6 +642,50 @@ mod tests {
         );
     }
 
+    /// Stint 1878: a copied folder keeps the original's workspace id. Saving
+    /// or deleting a secret from the copy must not change the original's value.
+    #[test]
+    fn a_copied_folder_cannot_overwrite_or_delete_the_originals_secret() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let (original, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let channel = crate::config::workspace_channel_dir();
+        let cfg = crate::workspace::secrets::init_workspace(original.path(), &channel).unwrap();
+        std::fs::create_dir(copy.path().join(&channel)).unwrap();
+        for file in ["workspace.toml", "secrets.toml"] {
+            std::fs::copy(
+                original.path().join(&channel).join(file),
+                copy.path().join(&channel).join(file),
+            )
+            .unwrap();
+        }
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let store = InMemoryKeychain::new();
+        let owner = workspace_target(original.path()).unwrap().unwrap();
+        mutate_secret(&store, &monitor, &owner, "OWNED", Mutation::Set("original-canary")).unwrap();
+
+        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "OWNED");
+        let held = || store.get(&account).map(|value| value.to_string());
+        let mut changed = Vec::new();
+        for (op, mutation) in [
+            ("set", Mutation::Set("copy-canary")),
+            ("delete", Mutation::Delete),
+        ] {
+            // A refusal at either step is fine; the original's value is what counts.
+            if let Ok(Some(target)) = workspace_target(copy.path()) {
+                let _refused = mutate_secret(&store, &monitor, &target, "OWNED", mutation);
+            }
+            if held().as_deref() != Some("original-canary") {
+                changed.push(op);
+                store.set(&account, "original-canary").unwrap();
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "the copy changed the original's secret with {changed:?}"
+        );
+    }
+
     /// Stint 1635: deletion is one store call whose outcome decides the
     /// audit. The store panics on any read or list, so the old inventory
     /// pre-check fails here; intent and completion are both audited.
