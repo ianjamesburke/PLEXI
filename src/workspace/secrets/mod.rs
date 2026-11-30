@@ -28,12 +28,14 @@
 //! - [`index`] — the `secrets-index.json` cache (compiled out under test).
 //! - [`reconcile`] — index ↔ keychain reconciliation and canonical spellings.
 //! - [`resolver`] — the workspace TOML model and the canonical-name resolver.
+//! - [`binding`] — which folder may resolve as which workspace id.
 //! - [`file`] — `workspace init` scaffolding and `secrets.toml` upserts.
 //! - [`pane_read`] — a pane's `plexi secret get`, admitted by the host gate.
 //!
 //! This file is the module's public surface: the keychain account naming
 //! helpers, [`system_store`], and the re-exports every caller reaches through.
 
+mod binding;
 mod file;
 mod folder;
 mod folder_store;
@@ -85,8 +87,12 @@ pub use pane_read::{read_pane_secret_with, ReadTarget, SecretScope};
 pub(crate) use resolver::resolve_interactive;
 pub use resolver::{
     resolve_terminal_env, resolve_with_source, ResolveOutcome, ResolveWithSourceOutcome,
-    WorkspaceConfig, WorkspaceSecrets,
+    TerminalEnv, WorkspaceConfig, WorkspaceSecrets,
 };
+
+pub use binding::{bind_workspace, BoundWorkspace, FolderAccess, HeldFolder};
+#[cfg(test)]
+pub(crate) use binding::{approve_workspace_for_test, workspace_account_for_test};
 
 pub(crate) use file::ensure_plugin_state_gitignore;
 pub use file::{init_workspace, write_default_route, write_terminal_env_inject};
@@ -96,9 +102,13 @@ pub use file::{init_workspace, write_default_route, write_terminal_env_inject};
 /// Keychain generic-password service every Plexi secret is stored under.
 pub const KEYCHAIN_SERVICE: &str = "plexi";
 
-/// Build the workspace-namespaced Keychain account: `plexi:<workspace-id>:<friendly>`.
-pub fn keychain_workspace_name(workspace_id: &str, friendly: &str) -> String {
+fn workspace_account(workspace_id: &str, friendly: &str) -> String {
     format!("plexi:{workspace_id}:{friendly}")
+}
+
+/// Build the workspace-namespaced Keychain account: `plexi:<workspace-id>:<friendly>`.
+pub fn keychain_workspace_name(workspace: &BoundWorkspace, friendly: &str) -> String {
+    workspace_account(workspace.id(), friendly)
 }
 
 /// Build the user-scope (cross-workspace) Keychain account: `plexi:user:<friendly>`.
@@ -106,20 +116,17 @@ pub fn keychain_user_name(friendly: &str) -> String {
     format!("plexi:user:{friendly}")
 }
 
-/// `host` and `user` are not workspace ids. `plexi:host:*` is the seal-key
+/// `host`, `user` and `folder` are not workspace ids: each is the namespace of
+/// another kind of account. `plexi:host:*` is the seal-key
 /// namespace and is not readable through workspace secret resolution.
 pub fn workspace_id_is_reserved(id: &str) -> bool {
     let id = id.trim();
     id.is_empty()
         || id == "host"
         || id == "user"
+        || id == "folder"
         || id.contains(':')
         || id.chars().any(char::is_whitespace)
-}
-
-/// True when an account names the host seal store.
-pub fn secret_account_is_reserved(account: &str) -> bool {
-    account.starts_with("plexi:host:")
 }
 
 pub fn reserved_secret_error(workspace_id: &str) -> String {
@@ -244,18 +251,17 @@ mod tests {
     fn reserved_ids_cover_the_host_namespace() {
         assert!(workspace_id_is_reserved("host"));
         assert!(workspace_id_is_reserved("user"));
+        assert!(workspace_id_is_reserved("folder"));
         assert!(workspace_id_is_reserved(""));
         assert!(workspace_id_is_reserved("a:b"));
         assert!(workspace_id_is_reserved("has space"));
         assert!(!workspace_id_is_reserved("ws-1"));
-        assert!(secret_account_is_reserved("plexi:host:permission-mac"));
-        assert!(!secret_account_is_reserved("plexi:ws-1:permission-mac"));
     }
 
     #[test]
     fn keychain_naming_uses_workspace_and_user_namespaces() {
         assert_eq!(
-            keychain_workspace_name("abc-123", "openai_prod"),
+            workspace_account_for_test("abc-123", "openai_prod"),
             "plexi:abc-123:openai_prod"
         );
         assert_eq!(

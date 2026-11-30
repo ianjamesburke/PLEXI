@@ -2842,7 +2842,7 @@ mod tests {
     const TERMINAL_SECRET_FIXTURE_VALUE: &str = "fixture-terminal-secret-1834";
 
     fn terminal_secret_workspace(root: &Path, name: &str) {
-        use crate::workspace::secrets::{keychain_workspace_name, system_store};
+        use crate::workspace::secrets::{workspace_account_for_test, system_store};
 
         let id = root.file_name().unwrap().to_str().unwrap();
         let channel = root.join(crate::config::workspace_channel_dir());
@@ -2855,10 +2855,11 @@ mod tests {
         .unwrap();
         system_store(crate::broker::custody::TEST_HOST)
             .set(
-                &keychain_workspace_name(id, name),
+                &workspace_account_for_test(id, name),
                 TERMINAL_SECRET_FIXTURE_VALUE,
             )
             .unwrap();
+        crate::workspace::secrets::approve_workspace_for_test(root);
     }
 
     #[test]
@@ -3002,6 +3003,275 @@ mod tests {
         assert_eq!(observed.get(&agent), Some(&(None, false)));
     }
 
+    fn monitor_of(h: &HostHarness) -> std::sync::Arc<crate::broker::gate::PermissionMonitor> {
+        crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap()
+    }
+
+    fn folder_asks(h: &HostHarness) -> Vec<crate::broker::gate::PendingView> {
+        monitor_of(h)
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
+            .collect()
+    }
+
+    /// What a Finder duplicate does: every file, at a new path.
+    fn copy_folder(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Stint 1878: a duplicated project keeps the original's workspace id and
+    /// injection list; its terminals must not get the original's values.
+    #[test]
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_copied_folder() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join(format!("original-{}", uuid::Uuid::new_v4()));
+        let copy = parent.path().join("original copy");
+        let secret = "PLEXI_TEST_COPIED_FOLDER_SECRET_1878";
+        terminal_secret_workspace(&original, secret);
+        h.app.set_context_root(original.clone(), None);
+
+        let launch = spec(&h, "split_h", None, None);
+        let owned = launch_observed(&mut h, &launch);
+        assert_eq!(
+            owned.env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE),
+            "the original resolves its own secret"
+        );
+
+        copy_folder(&original, &copy);
+        let context = push_context(&mut h, "copy", None);
+        let pos = h.app.router.position(|c| c.context_id == context).unwrap();
+        h.app.router.get_mut(pos).root = copy.clone();
+        let win = push_window(&mut h, context, 0);
+        let panes = views(&mut h, 1);
+        lay_out(&mut h, win, panes);
+
+        let mut launch = spec(&h, "split_h", None, Some("copy"));
+        launch.cwd = Some(copy.clone());
+        let copied = launch_observed(&mut h, &launch);
+        assert_eq!(h.app.windows[window_of(&h, copied.pane)].context_id, context);
+        assert_eq!(copied.cwd, Some(copy.clone()));
+        assert!(
+            copied.reads.iter().any(|(kind, root)| *kind == "terminal"
+                && *root == crate::platform::path::canonical_or_self(&copy)),
+            "the copy's own root was the one consulted: {:?}",
+            copied.reads
+        );
+        assert!(
+            !copied.env.contains_key(secret),
+            "the copy's terminal received the original's secret"
+        );
+        assert!(copied
+            .env
+            .values()
+            .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+    }
+
+    /// A project whose `workspace.toml` is edited to carry another project's id
+    /// is in the same position as a copy.
+    #[test]
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_borrowed_workspace_id() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let (owner, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let secret = "PLEXI_TEST_BORROWED_ID_SECRET_1878";
+        terminal_secret_workspace(owner.path(), secret);
+        h.app.set_context_root(owner.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(launch_observed(&mut h, &launch).env.contains_key(secret));
+
+        terminal_secret_workspace(other.path(), secret);
+        let channel = crate::config::workspace_channel_dir();
+        std::fs::copy(
+            owner.path().join(&channel).join("workspace.toml"),
+            other.path().join(&channel).join("workspace.toml"),
+        )
+        .unwrap();
+        h.app.set_context_root(other.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let borrowed = launch_observed(&mut h, &launch);
+        assert!(
+            !borrowed.env.contains_key(secret),
+            "a borrowed id received the owner's secret"
+        );
+    }
+
+    /// A renamed project is at a path nobody approved: withheld, one ask, and
+    /// one Allow brings the same stored value back.
+    #[test]
+    fn launch_plan_terminal_secrets_follow_a_same_disk_move_after_one_allow() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let before = parent.path().join(format!("before-{}", uuid::Uuid::new_v4()));
+        let after = parent.path().join("after");
+        let secret = "PLEXI_TEST_MOVED_FOLDER_SECRET_1878";
+        terminal_secret_workspace(&before, secret);
+        h.app.set_context_root(before.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(launch_observed(&mut h, &launch).env.contains_key(secret));
+
+        std::fs::rename(&before, &after).unwrap();
+        h.app.set_context_root(after.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1, "one ask per folder and id: {asks:?}");
+        assert!(asks[0].input_summary.contains("no longer there"), "{asks:?}");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Always,
+            )
+            .unwrap();
+        let moved = launch_observed(&mut h, &launch);
+        assert_eq!(
+            moved.env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE)
+        );
+    }
+
+    /// An agent pane gets no workspace secret, in the original or in a copy.
+    #[test]
+    fn launch_plan_terminal_secrets_never_reach_an_agent_pane_in_original_or_copy() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join(format!("original-{}", uuid::Uuid::new_v4()));
+        let copy = parent.path().join("copy");
+        let secret = "PLEXI_TEST_AGENT_COPY_SECRET_1878";
+        terminal_secret_workspace(&original, secret);
+        copy_folder(&original, &copy);
+        for root in [original, copy] {
+            h.app.set_context_root(root, None);
+            let mut launch = spec(&h, "split_h", None, None);
+            launch.agent = Some(crate::app::launch_spec::AgentBootSpec {
+                command: "true".into(),
+                timeout: std::time::Duration::from_secs(1),
+            });
+            let agent = launch_observed(&mut h, &launch);
+            assert!(!agent.env.contains_key(secret));
+            assert!(agent
+                .env
+                .values()
+                .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+            assert!(agent.reads.is_empty(), "no secret value was read");
+        }
+    }
+
+    /// A repository with its own fresh id, `fallback = true` and a list of the
+    /// person's global names gets none of them.
+    #[test]
+    fn launch_plan_terminal_secrets_give_an_unapproved_folder_no_global_values() {
+        use crate::workspace::secrets::{keychain_user_name, system_store};
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let repo = tempfile::tempdir().unwrap();
+        let secret = "PLEXI_TEST_GLOBAL_SECRET_1878";
+        system_store(crate::broker::custody::TEST_HOST)
+            .set(&keychain_user_name(secret), TERMINAL_SECRET_FIXTURE_VALUE)
+            .unwrap();
+        let channel = repo.path().join(crate::config::workspace_channel_dir());
+        std::fs::create_dir_all(&channel).unwrap();
+        std::fs::write(
+            channel.join("workspace.toml"),
+            format!("id = \"{}\"\n", uuid::Uuid::new_v4()),
+        )
+        .unwrap();
+        std::fs::write(
+            channel.join("secrets.toml"),
+            format!("fallback = true\n[terminal.env]\ninject = [\"{secret}\"]\n"),
+        )
+        .unwrap();
+        h.app.set_context_root(repo.path().to_path_buf(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let logs = crate::testing::test_log::capture();
+        let opened = launch_observed(&mut h, &launch);
+        assert!(opened
+            .env
+            .values()
+            .all(|value| !value.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+        assert!(!opened.env.contains_key("PLEXI_TERMINAL_ENV_NAMES"));
+        let context = h.app.windows[0].context_id;
+        assert!(logs.records().contains(&(
+            log::Level::Info,
+            format!("shell::build_env: terminal secrets context_id={context} count=0 status=withheld_unapproved_root"),
+        )));
+        assert!(logs.lines().iter().all(|line| !line.contains(secret)
+            && !line.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1);
+        assert!(!asks[0].input_summary.contains(secret), "counts, not names");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Deny,
+            )
+            .unwrap();
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert!(folder_asks(&h).is_empty(), "a denied folder is not asked again");
+    }
+
+    /// A workspace with saved secrets, open when this host first starts, keeps
+    /// resolving them: restored and new terminals alike, with no click.
+    #[test]
+    fn launch_plan_terminal_secrets_survive_the_upgrade_for_open_folders() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let open = parent.path().join(format!("open-{}", uuid::Uuid::new_v4()));
+        let closed = parent.path().join(format!("closed-{}", uuid::Uuid::new_v4()));
+        let (secret, other) = ("PLEXI_TEST_UPGRADE_SECRET_1878", "PLEXI_TEST_CLOSED_SECRET_1878");
+        let pane = crate::broker::seal::as_older_host(|| {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            terminal_secret_workspace(&open, secret);
+            terminal_secret_workspace(&closed, other);
+            let pane = h.add_focused_terminal();
+            h.app.set_context_root(open.clone(), None);
+            assert!(h.app.save_workspace_now());
+            pane
+        });
+        // An older host kept no list.
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(profile.path()).unwrap();
+        let rows: Vec<_> = monitor
+            .grant_store()
+            .records()
+            .iter()
+            .map(|row| row.grant_id.clone())
+            .collect();
+        crate::broker::seal::as_older_host(|| {
+            for row in rows {
+                monitor.revoke_grant_id(&row).unwrap();
+            }
+        });
+        crate::broker::integrity::mark_clean_shutdown(profile.path());
+        crate::broker::gate::PermissionMonitor::reload_for_test(profile.path());
+
+        let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
+        assert_eq!(seen.get(&pane), Some(&(true, false)));
+        let launch = spec(&restored, "split_h", None, None);
+        assert!(launch_observed(&mut restored, &launch).env.contains_key(secret));
+        assert!(folder_asks(&restored).is_empty(), "no click for an open folder");
+
+        restored.app.set_context_root(closed, None);
+        let launch = spec(&restored, "split_h", None, None);
+        assert!(!launch_observed(&mut restored, &launch).env.contains_key(other));
+        assert_eq!(folder_asks(&restored).len(), 1, "a closed folder is one click");
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
@@ -3108,6 +3378,9 @@ mod tests {
         let profile2 = tempfile::tempdir().unwrap();
         let pane = {
             let mut h = HostHarness::from_profile_dir(profile2.path());
+            for root in [&first, &last] {
+                crate::workspace::secrets::approve_workspace_for_test(root.path());
+            }
             let pane = h.add_focused_terminal();
             h.app.set_context_root(first.path().to_path_buf(), None);
             h.app.set_context_root(last.path().to_path_buf(), None);
@@ -3171,6 +3444,8 @@ mod tests {
         let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
         assert_eq!(seen.get(&pane), Some(&(false, false)));
         restored.app.set_context_root(after.clone(), None);
+        // The new path needs its own approval (stint 1878).
+        crate::workspace::secrets::approve_workspace_for_test(&after);
         let launch = spec(&restored, "split_h", None, None);
         let fresh = launch_observed(&mut restored, &launch);
         assert!(fresh.env.contains_key(secret));
@@ -4061,7 +4336,7 @@ mod tests {
             &crate::config::workspace_channel_dir(),
         )
         .unwrap();
-        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "GRANT_1632");
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "GRANT_1632");
         crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&account, "not-for-output")
             .unwrap();

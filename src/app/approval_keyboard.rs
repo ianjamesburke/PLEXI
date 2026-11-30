@@ -481,6 +481,7 @@ mod tests {
     use crate::testing::HostHarness;
 
     fn pending(monitor: &PermissionMonitor, name: &str, root: &std::path::Path) -> String {
+        monitor.allow_secret_folder_for_test(root, "ws");
         let result = crate::workspace::secrets::read_pane_secret(
             monitor,
             &crate::workspace::secrets::InMemoryKeychain::new(),

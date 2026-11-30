@@ -26,6 +26,8 @@ pub(crate) const KEY_ACCOUNT: &str = "plexi:host:permission-mac";
 const AUDIT_TIP_PREFIX: &str = "plexi:host:permission-audit-tip:";
 const SEAL_MARKER_PREFIX: &str = "plexi:host:permission-seal:";
 const GENESIS: &str = "genesis";
+/// Set on every audit row by a host that keeps the approved-folder list.
+const KEEPS_SECRET_FOLDERS: &str = "keeps_secret_folders";
 const UNAUTHENTICATED_AUDIT: &str = "audit log has no authenticated tip";
 
 const SEAL_STATE_SCHEMA: u32 = 1;
@@ -371,8 +373,17 @@ pub fn append_audit(
     let dir = profile_dir_for_path(path);
     let key = key_bytes(host, &dir).map_err(SealError::Io)?;
     let (seq, prev) = next_link(path).map_err(SealError::Io)?;
+    let mut fact =
+        serde_json::to_value(fact).map_err(|error| SealError::Io(error.to_string()))?;
+    #[cfg(test)]
+    let older_host = OLDER_HOST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let older_host = false;
+    if let Some(fields) = fact.as_object_mut().filter(|_| !older_host) {
+        fields.insert(KEEPS_SECRET_FOLDERS.into(), true.into());
+    }
     let fact_json =
-        serde_json::to_string(fact).map_err(|error| SealError::Io(error.to_string()))?;
+        serde_json::to_string(&fact).map_err(|error| SealError::Io(error.to_string()))?;
     let mac = hex_encode(&hmac_sha256(
         key.as_slice(),
         &payload(seq, &prev, &fact_json),
@@ -399,6 +410,34 @@ pub fn append_audit(
         .map_err(|error| SealError::Io(error.to_string()))?;
     let tip = format!("{seq}:{}", sha256_hex(line.as_bytes()));
     store_tip(host, path, &tip).map_err(SealError::Io)
+}
+
+#[cfg(test)]
+thread_local! {
+    static OLDER_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` as a host from before the approved-folder list.
+#[cfg(test)]
+pub(crate) fn as_older_host<T>(body: impl FnOnce() -> T) -> T {
+    OLDER_HOST.with(|older| older.set(true));
+    let out = body();
+    OLDER_HOST.with(|older| older.set(false));
+    out
+}
+
+/// Whether a verified audit has rows and none was written by a host that keeps
+/// the approved-folder list. Such a host marks every row, resets included, so
+/// this holds only for an upgrade, and only until the first new row.
+pub(super) fn predates_secret_folders(verified: &str) -> bool {
+    let lines = content_lines(verified);
+    !lines.is_empty()
+        && lines.iter().rev().all(|line| {
+            serde_json::from_str::<AuditEnvelope>(line)
+                .ok()
+                .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.fact).ok())
+                .is_some_and(|fact| fact.get(KEEPS_SECRET_FOLDERS).is_none())
+        })
 }
 
 /// Walk the chain and compare the authenticated tip. Does not move the file.

@@ -536,6 +536,10 @@ fn write_secret_inventory(
             } => {
                 writeln!(output, "Skipped workspace secrets for {}: this pane's authority is scoped to {} (context {:?}). Use --context <name|id|root>, --global, or cd into that context.", path.display(), pane_context_root.display(), pane_context_name.as_deref().unwrap_or("unknown")).map_err(|e| e.to_string())?;
             }
+            SkippedSecrets::FolderNotApproved { count, message, .. } => {
+                let names = count.map_or("Workspace".into(), |count| format!("{count} workspace"));
+                writeln!(output, "{names} secret name(s) held back. {message}").map_err(|e| e.to_string())?;
+            }
             SkippedSecrets::ExperimentDisabled {
                 count, experiment, ..
             } => {

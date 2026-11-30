@@ -1981,8 +1981,18 @@ default = "ask"
             .unwrap();
             let store = crate::workspace::secrets::InMemoryKeychain::new();
             store.set("plexi:audit:SERVICE_TOKEN", SENTINEL).unwrap();
-            let injected =
-                crate::workspace::secrets::resolve_terminal_env(workspace.path(), &store).unwrap();
+            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            monitor.allow_secret_folder_for_test(workspace.path(), "audit");
+            let crate::workspace::secrets::TerminalEnv::Resolved(injected) =
+                crate::workspace::secrets::resolve_terminal_env(
+                    &monitor,
+                    workspace.path(),
+                    &store,
+                )
+                .unwrap()
+            else {
+                panic!("approved workspace resolves");
+            };
             assert_eq!(
                 injected.get("SERVICE_TOKEN").map(|v| v.as_str()),
                 Some(SENTINEL)

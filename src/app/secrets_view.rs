@@ -9,6 +9,12 @@ use std::sync::{
     mpsc, Arc,
 };
 
+const HELD_WAITING: &str =
+    "Workspace secrets are held back from this folder. Allow or deny it in Needs you (Cmd+I).";
+const HELD_UNASKED: &str =
+    "Workspace secrets are held back from this folder. Press r to be asked about it.";
+const HELD_APPROVED: &str = "Allowed. Reopen terminals already open in this folder.";
+
 struct PendingImport {
     target: SecretTarget,
     receiver: mpsc::Receiver<crate::host::services::FilePickOutcome>,
@@ -32,6 +38,8 @@ pub struct SecretsView {
     pending_import: Option<PendingImport>,
     picker: Arc<dyn crate::host::services::PickerService>,
     terminal_inject: Vec<String>,
+    /// The workspace whose secrets are held back from this folder.
+    held: Option<SecretTarget>,
     status_msg: String,
 }
 
@@ -54,14 +62,11 @@ impl SecretsView {
             pending_import: None,
             picker: crate::host::services::default_picker_service(),
             terminal_inject: Vec::new(),
+            held: None,
             status_msg: String::new(),
         };
-        match manager::workspace_target(&app.cwd) {
-            Ok(Some(target)) => app.target = target,
-            Ok(None) => {}
-            Err(error) => app.report_error(error),
-        }
-        app.refresh();
+        app.refresh_asking();
+        app.target = app.default_target();
         log::info!(
             "secrets_manager: opened cwd={} count={}",
             app.cwd.display(),
@@ -75,24 +80,78 @@ impl SecretsView {
         self.status_msg = error;
     }
 
+    /// The workspace, when its secrets may be changed here, else global.
+    fn default_target(&mut self) -> SecretTarget {
+        match manager::workspace_target(&self.cwd) {
+            Ok(Some(target)) if self.held.is_none() => return target,
+            Ok(_) => {}
+            Err(error) => self.report_error(error),
+        }
+        SecretTarget::Global
+    }
+
     fn refresh(&mut self) {
+        self.refresh_with(false);
+    }
+
+    /// The person opened or refreshed this view: a held folder is put to them
+    /// again even after a Deny.
+    fn refresh_asking(&mut self) {
+        self.refresh_with(true);
+    }
+
+    fn refresh_with(&mut self, asked: bool) {
+        self.held = None;
         match manager::secret_inventory(&self.cwd, false) {
             Ok(entries) => self.entries = entries,
             Err(error) => self.report_error(error),
         }
         self.terminal_inject.clear();
         match manager::workspace_target(&self.cwd) {
-            Ok(Some(SecretTarget::Workspace { root, .. })) => {
-                match crate::workspace::secrets::WorkspaceSecrets::load(&root) {
-                    Ok(Some(router)) => self.terminal_inject = router.terminal.env.inject,
-                    Ok(None) => {}
-                    Err(error) => self.report_error(error),
-                }
-            }
-            Ok(_) => {}
+            Ok(Some(target)) => match manager::folder_held(&target, asked) {
+                Ok(true) => self.held = Some(target),
+                Ok(false) => self.load_terminal_inject(&target),
+                Err(error) => self.report_error(error),
+            },
+            Ok(None) => {}
             Err(error) => self.report_error(error),
         }
+        // Workspace edits stay off until the folder is approved.
+        if self.held.is_some()
+            && !self.form_open
+            && matches!(self.target, SecretTarget::Workspace { .. })
+        {
+            self.target = SecretTarget::Global;
+        }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    fn held_notice(&self) -> Option<&'static str> {
+        let Some(SecretTarget::Workspace { id, root }) = &self.held else {
+            return None;
+        };
+        let waiting = crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
+            .is_some_and(|monitor| monitor.secret_folder_waiting(root, id));
+        Some(if waiting { HELD_WAITING } else { HELD_UNASKED })
+    }
+
+    fn approved_since_held(&self) -> bool {
+        let Some(SecretTarget::Workspace { id, root }) = &self.held else {
+            return false;
+        };
+        crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
+            .is_some_and(|monitor| monitor.secret_folders(id).contains(root))
+    }
+
+    fn load_terminal_inject(&mut self, target: &SecretTarget) {
+        let SecretTarget::Workspace { root, .. } = target else {
+            return;
+        };
+        match crate::workspace::secrets::WorkspaceSecrets::load(root) {
+            Ok(Some(router)) => self.terminal_inject = router.terminal.env.inject,
+            Ok(None) => {}
+            Err(error) => self.report_error(error),
+        }
     }
 
     fn begin_add(&mut self) {
@@ -231,12 +290,16 @@ impl SecretsView {
         // Preserve the existing explicit clipboard action for user/workspace
         // secrets. Folder reads retain their existing actor/click admission.
         let result = match &entry.target {
-            SecretTarget::Global => Ok(store
-                .get(&secrets::keychain_user_name(&entry.name))
-                .map_or(ReadResult::NotFound, ReadResult::Value)),
-            SecretTarget::Workspace { id, .. } => Ok(store
-                .get(&secrets::keychain_workspace_name(id, &entry.name))
-                .map_or(ReadResult::NotFound, ReadResult::Value)),
+            SecretTarget::Global | SecretTarget::Workspace { .. } => {
+                crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                    .map_err(|error| error.to_string())
+                    .and_then(|monitor| entry.target.account(&monitor, store, &entry.name))
+                    .map(|account| {
+                        store
+                            .get(&account)
+                            .map_or(ReadResult::NotFound, ReadResult::Value)
+                    })
+            }
             SecretTarget::Folder(folder) => {
                 crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
                     .map_err(|error| error.to_string())
@@ -340,6 +403,7 @@ impl SecretsView {
                 SecretTarget::Folder(_) => "Folder",
             };
             let cwd = self.cwd.clone();
+            let held = self.held.is_some();
             crate::ui::dropdown::select_value(
                 ui,
                 "secret_scope",
@@ -347,7 +411,10 @@ impl SecretsView {
                 &mut self.target,
                 || {
                     let mut options = vec![(SecretTarget::Global, "Global")];
-                    if let Ok(Some(target)) = manager::workspace_target(&cwd) {
+                    if let Some(target) = (!held)
+                        .then(|| manager::workspace_target(&cwd).ok().flatten())
+                        .flatten()
+                    {
                         options.push((target, "Workspace"));
                     }
                     if crate::release::feature_enabled(
@@ -451,6 +518,10 @@ impl SecretsView {
     }
 
     fn toggle_terminal_env(&mut self, name: &str, root: &Path) {
+        self.refresh();
+        if let Some(notice) = self.held_notice() {
+            return self.report_error(notice.into());
+        }
         let enabled = !self.terminal_inject.iter().any(|key| key == name);
         match crate::workspace::secrets::write_terminal_env_inject(root, name, enabled) {
             Ok(()) => {
@@ -479,13 +550,10 @@ impl View for SecretsView {
     fn sync_cwd(&mut self, cwd: &Path) {
         if self.cwd != cwd {
             self.cwd = cwd.into();
-            if !self.form_open && self.pending_import.is_none() {
-                match manager::workspace_target(cwd) {
-                    Ok(target) => self.target = target.unwrap_or(SecretTarget::Global),
-                    Err(error) => self.report_error(error),
-                }
-            }
             self.refresh();
+            if !self.form_open && self.pending_import.is_none() {
+                self.target = self.default_target();
+            }
         }
     }
     fn background_tick(&mut self) {
@@ -578,7 +646,7 @@ impl View for SecretsView {
         } else if pressed(egui::Key::C, "c") {
             self.copy_pending = true;
         } else if pressed(egui::Key::R, "r") {
-            self.refresh();
+            self.refresh_asking();
             self.pending_delete = false;
         } else {
             return KeyDisposition::Passthrough;
@@ -592,6 +660,10 @@ impl View for SecretsView {
         if self.pick_requested {
             self.start_picker(ui.ctx());
         }
+        if self.approved_since_held() {
+            self.refresh();
+            self.status_msg = HELD_APPROVED.into();
+        }
         if self.copy_pending {
             self.copy_selected(ui.ctx());
         }
@@ -601,13 +673,16 @@ impl View for SecretsView {
                 // One strongest button per view: Save or Delete takes it while open.
                 let add_kind = if self.form_open || self.pending_delete { ButtonKind::Secondary } else { ButtonKind::Primary };
                 if ui.add(button::KitButton::new("Add", colors).kind(add_kind).min_width(64.0)).clicked() { self.begin_add(); }
-                if ui.add(button::KitButton::new("Refresh", colors).kind(ButtonKind::Secondary).min_width(80.0)).clicked() { self.refresh(); }
+                if ui.add(button::KitButton::new("Refresh", colors).kind(ButtonKind::Secondary).min_width(80.0)).clicked() { self.refresh_asking(); }
             });
             if !self.form_open {
                 HintBar::new(&[HintGroup::new(&["j", "k"], "select"), HintGroup::new(&["Enter"], "edit"), HintGroup::new(&["a"], "add"), HintGroup::new(&["d"], "delete"), HintGroup::new(&["c"], "copy")]).show(ui, colors);
             }
             // Fixed status space keeps async import completion from moving rows.
             labels::description_label(ui, if self.status_msg.is_empty() { "Values stay hidden. Permissions apply per caller." } else { &self.status_msg }, colors);
+            if let Some(notice) = self.held_notice() {
+                labels::description_label(ui, notice, colors);
+            }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("secrets_body").show(ui, |ui| {
                 if self.form_open { self.form(ui, ctx); return; }
@@ -692,6 +767,118 @@ impl View for SecretsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 1878: a held folder shows one notice, offers no workspace edit,
+    /// and recovers when the ask is allowed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn screenshot_held_folder_notice_disables_workspace_edits() {
+        use egui_kittest::kittest::Queryable;
+
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let mut h = crate::ui_tests::PlexiUiHarness::new_sized(1000.0, 700.0);
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        let account =
+            crate::workspace::secrets::workspace_account_for_test(&cfg.id, "HELD_VIEW_1878");
+        crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "held-view-canary")
+            .unwrap();
+        let mut view = SecretsView::new(root.path().into());
+        assert_eq!(view.target, SecretTarget::Global);
+        assert!(view.held.is_some());
+        assert!(view.entries.iter().all(|entry| entry.name != "HELD_VIEW_1878"));
+        view.begin_add();
+        view.target = manager::workspace_target(root.path()).unwrap().unwrap();
+        view.new_key = "NEW_1878".into();
+        *view.new_value = "x".into();
+        view.commit_add();
+        assert!(view.status_msg.contains("held back"), "{}", view.status_msg);
+        view.close_form();
+        view.toggle_terminal_env("HELD_VIEW_1878", root.path());
+        assert!(view.terminal_inject.is_empty());
+        view.status_msg.clear();
+        // Other tests share the process-wide store.
+        view.entries.clear();
+        h.with_app_mut(|app| {
+            app.sidebar_visible = false;
+            app.open_builtin_view_pane(
+                Box::new(view),
+                crate::app::permissions::PluginPermissions::builtin(),
+                root.path().into(),
+                None,
+                None,
+                None,
+            );
+        });
+        h.run_steps(4);
+        assert!(h.host_has_label(HELD_WAITING));
+        h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
+        h.harness()
+            .get_by_role(egui::accesskit::Role::ComboBox)
+            .click();
+        h.run_steps(3);
+        assert!(h.harness().query_by_label("Workspace").is_none());
+        crate::workspace::secrets::approve_workspace_for_test(root.path());
+        h.run_steps(4);
+        assert!(!h.host_has_label(HELD_WAITING));
+        assert!(h.host_has_label(HELD_APPROVED), "open terminals keep their old environment");
+    }
+
+    /// After a Deny the notice never points at a request that is not there:
+    /// refreshing or opening the view asks again, passing work does not.
+    #[test]
+    fn a_denied_folder_is_asked_again_only_when_the_person_asks() {
+        use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(
+                &crate::workspace::secrets::workspace_account_for_test(&cfg.id, "DENIED_1878"),
+                "denied-view-canary",
+            )
+            .unwrap();
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let deny = || {
+            let pending = monitor.host_records().pending();
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            monitor
+                .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Deny)
+                .unwrap();
+        };
+        let mut view = SecretsView::new(root.path().into());
+        assert_eq!(view.held_notice(), Some(HELD_WAITING));
+        deny();
+        assert_eq!(view.held_notice(), Some(HELD_UNASKED));
+        view.refresh();
+        assert_eq!(view.held_notice(), Some(HELD_UNASKED), "passing work does not ask");
+        assert!(monitor.host_records().pending().is_empty());
+
+        let r = crate::app::input_router::PlexiInput::synthetic(
+            vec![egui::Event::Text("r".into())],
+            egui::Modifiers::NONE,
+        );
+        view.handle_key(&r);
+        assert_eq!(view.held_notice(), Some(HELD_WAITING));
+        deny();
+        let reopened = SecretsView::new(root.path().into());
+        assert_eq!(reopened.held_notice(), Some(HELD_WAITING));
+        assert_eq!(view.held_notice(), Some(HELD_WAITING), "the ask is shared");
+        for notice in [HELD_WAITING, HELD_UNASKED] {
+            assert!(!notice.contains("elet"), "the view suggests deleting nothing");
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -836,7 +1023,7 @@ mod tests {
         );
         *app.new_value = "canary-app-second".into();
         app.commit_add();
-        let account = crate::workspace::secrets::keychain_workspace_name(&cfg.id, "APP_TEST_TOKEN");
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "APP_TEST_TOKEN");
         assert_eq!(
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)
@@ -901,7 +1088,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&fixture).unwrap(), bytes);
         let account =
-            crate::workspace::secrets::keychain_workspace_name(&cfg.id, "PICKER_0858_TOKEN");
+            crate::workspace::secrets::workspace_account_for_test(&cfg.id, "PICKER_0858_TOKEN");
         assert_eq!(
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)

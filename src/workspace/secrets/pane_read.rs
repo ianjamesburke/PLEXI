@@ -49,6 +49,10 @@ impl SecretScope {
             (false, _) => ("scope", self.label()),
         };
         let mut input = serde_json::json!({"name": name, (place): label});
+        // A grant for one workspace id never answers for another at the root.
+        if let Self::Workspace { id, .. } = self {
+            input["workspace_id"] = id.as_str().into();
+        }
         if let Some(caller) = outside {
             input["caller"] = caller.into();
         }
@@ -115,13 +119,22 @@ pub fn read_pane_secret_with(
         scope,
         global_root,
     } = target;
+    let mut bound = None;
     let accounts = match scope {
-        SecretScope::Workspace { id, .. } => {
-            let account = super::keychain_workspace_name(id, name);
-            if super::workspace_id_is_reserved(id) || super::secret_account_is_reserved(&account) {
-                return Err(super::reserved_secret_error(id));
-            }
-            vec![account, super::keychain_user_name(name)]
+        SecretScope::Workspace { id, root } => {
+            let workspace = match super::bind_workspace(monitor, store, id, root, 0)? {
+                super::FolderAccess::Bound(workspace) => workspace,
+                super::FolderAccess::Held(held) => return Err(held.message(monitor)),
+                super::FolderAccess::Empty { .. } => {
+                    return Err(super::HeldFolder::for_save(monitor, id, root).message(monitor))
+                }
+            };
+            let accounts = vec![
+                super::keychain_workspace_name(&workspace, name),
+                super::keychain_user_name(name),
+            ];
+            bound = Some(workspace);
+            accounts
         }
         SecretScope::Folder { path } => vec![super::folder::account_name(path, name)],
         // One admitted read resolves the canonical spelling, then any legacy one.
@@ -148,7 +161,16 @@ pub fn read_pane_secret_with(
             if matches!(scope, SecretScope::Folder { .. }) {
                 req.trust_origin = crate::broker::SECRET_SOCKET_ORIGIN;
             }
-            admit(req)
+            let decision = admit(req);
+            // The folder's approval can be withdrawn while the read's own ask
+            // waits.
+            if bound.as_ref().is_some_and(|bound| !bound.is_current(monitor))
+                && matches!(decision, Some(UseDecision::Allowed { .. }))
+            {
+                log::info!("secret.get: folder approval withdrawn scope={label}");
+                return Some(UseDecision::Denied);
+            }
+            decision
         },
         || {
             for account in &accounts {
@@ -183,6 +205,7 @@ mod tests {
             id: "ws-0788".to_string(),
             root: root.path().to_path_buf(),
         };
+        monitor.allow_secret_folder_for_test(root.path(), "ws-0788");
         let read = read_pane_secret_with(
             &monitor,
             &store,

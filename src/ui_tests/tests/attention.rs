@@ -214,6 +214,80 @@ fn pane_secret_list_discloses_global_inventory_with_a_long_workspace_path() {
     h.save_screenshot(&evidence_png!()).unwrap();
 }
 
+/// Stint 1878: the ask for a copied folder names the approved folder and counts
+/// the names, never lists them, says what it is, and starts on Deny.
+#[test]
+fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
+    use crate::broker::gate::PermissionMonitor;
+    use crate::workspace::secrets::{
+        bind_workspace, FolderAccess, InMemoryKeychain, SecretStore,
+    };
+
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    add_focused_pane(&mut h);
+    h.step();
+    let parent = tempfile::tempdir().unwrap();
+    let (project, copy) = (parent.path().join("project"), parent.path().join("project copy"));
+    for root in [&project, &copy] {
+        let channel = root.join(crate::config::workspace_channel_dir());
+        std::fs::create_dir_all(&channel).unwrap();
+        std::fs::write(channel.join("workspace.toml"), "id = \"ws-ask-1878\"\n").unwrap();
+        std::fs::write(
+            channel.join("secrets.toml"),
+            "fallback = true\n[terminal.env]\ninject = [\"STRIPE_KEY\"]\n",
+        )
+        .unwrap();
+    }
+    let store = InMemoryKeychain::new();
+    for name in ["STRIPE_KEY", "DATABASE_URL", "SENTRY_DSN"] {
+        store.set(&format!("plexi:ws-ask-1878:{name}"), "ask-canary").unwrap();
+    }
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    monitor.allow_secret_folder_for_test(&project, "ws-ask-1878");
+    let FolderAccess::Held(held) =
+        bind_workspace(&monitor, &store, "ws-ask-1878", &copy, 0).unwrap()
+    else {
+        panic!("a copy is held");
+    };
+    let crate::broker::secret_folder::FolderAsk::Waiting(pending) = held.ask(&monitor) else {
+        panic!("a held folder asks");
+    };
+    h.with_app_mut(|app| assert!(app.open_decision_overlay_for_ask(&pending)));
+    h.run_steps(4);
+    let texts = painted_texts(&mut h);
+    // The card wraps the sentence, so compare it unwrapped.
+    let painted: Vec<String> = texts
+        .iter()
+        .map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    let root = crate::platform::path::canonical_or_self(&project);
+    for shown in [
+        "Let this folder use saved secrets?".to_string(),
+        "Saved secrets (workspace)".to_string(),
+        "project copy It has the same workspace id as".to_string(),
+        format!("It has the same workspace id as {}.", root.display()),
+        "3 saved secrets would be shared with it.".to_string(),
+        "Its own files ask for 1 secret by name".to_string(),
+        "reopen terminals already open in it".to_string(),
+    ] {
+        assert!(painted.iter().any(|text| text.contains(&shown)), "{shown}: {painted:?}");
+    }
+    let (options, selected) = h.with_app_mut(|app| {
+        let overlay = app.attention_queue.decision_overlay.as_ref().unwrap();
+        let labels: Vec<_> = overlay.options.iter().map(|option| option.label.clone()).collect();
+        let selected = labels[overlay.selected_idx].clone();
+        (labels, selected)
+    });
+    assert_eq!(options, ["Deny", "Allow"]);
+    assert_eq!(selected, "Deny", "a reflexive Enter hands nothing over");
+    for (_, text) in &texts {
+        for hidden in ["STRIPE_KEY", "DATABASE_URL", "SENTRY_DSN", "ask-canary"] {
+            assert!(!text.contains(hidden), "the ask shows {hidden}: {text}");
+        }
+    }
+    h.save_screenshot(&evidence_png!()).unwrap();
+}
+
 #[test]
 fn needs_you_failed_audit_error_is_visible_in_decision_overlay() {
     let mut h = PlexiUiHarness::new_sized(1100.0, 760.0);

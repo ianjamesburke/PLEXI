@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 
 use super::reconcile::canonical_friendly;
 use super::store::{NonDestructiveStore, SecretError};
-use super::{keychain_user_name, keychain_workspace_name};
+use super::{keychain_user_name, keychain_workspace_name, BoundWorkspace, FolderAccess, HeldFolder};
+use crate::broker::gate::PermissionMonitor;
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct WorkspaceConfig {
@@ -149,7 +150,8 @@ fn resolve(
     router: &WorkspaceSecrets,
     store: &dyn NonDestructiveStore,
 ) -> ResolveOutcome {
-    resolve_with_source(workspace_id, plugin_id, canonical_name, router, store).into()
+    let workspace = BoundWorkspace::for_test(workspace_id, Path::new("/"));
+    resolve_with_source(Some(&workspace), plugin_id, canonical_name, router, store).into()
 }
 
 #[derive(Debug)]
@@ -171,15 +173,16 @@ impl From<ResolveWithSourceOutcome> for ResolveOutcome {
 
 /// Canonical-name resolver used by PGAP, `plexi run`, PTY env injection, and
 /// host integrations. An explicit route remains an alias override; without a
-/// route, the canonical env var name is the workspace Keychain suffix.
+/// route, the canonical env var name is the workspace Keychain suffix. With no
+/// workspace, no workspace account exists to read.
 pub fn resolve_with_source(
-    workspace_id: &str,
+    workspace: Option<&BoundWorkspace>,
     plugin_id: &str,
     canonical_name: &str,
     router: &WorkspaceSecrets,
     store: &dyn NonDestructiveStore,
 ) -> ResolveWithSourceOutcome {
-    let Ok(outcome) = resolve_using(workspace_id, plugin_id, canonical_name, router, |account| {
+    let Ok(outcome) = resolve_using(workspace, plugin_id, canonical_name, router, |account| {
         Ok::<_, std::convert::Infallible>(store.get(account))
     });
     outcome
@@ -187,30 +190,32 @@ pub fn resolve_with_source(
 
 /// A failed account read ends an admitted lookup, including alias and global fallback.
 pub(crate) fn resolve_interactive(
-    workspace_id: &str,
+    workspace: &BoundWorkspace,
     plugin_id: &str,
     canonical_name: &str,
     router: &WorkspaceSecrets,
     store: &dyn NonDestructiveStore,
 ) -> Result<ResolveOutcome, SecretError> {
-    resolve_using(workspace_id, plugin_id, canonical_name, router, |account| {
+    resolve_using(Some(workspace), plugin_id, canonical_name, router, |account| {
         store.get_interactive(account)
     })
     .map(ResolveOutcome::from)
 }
 
 fn resolve_using<E>(
-    workspace_id: &str,
+    workspace: Option<&BoundWorkspace>,
     plugin_id: &str,
     canonical_name: &str,
     router: &WorkspaceSecrets,
     read: impl Fn(&str) -> Result<Option<Zeroizing<String>>, E>,
 ) -> Result<ResolveWithSourceOutcome, E> {
-    if crate::workspace::secrets::workspace_id_is_reserved(workspace_id)
-        || crate::workspace::secrets::secret_account_is_reserved(&keychain_workspace_name(
-            workspace_id,
-            canonical_name,
-        ))
+    let read_workspace = |friendly: &str| match workspace {
+        Some(workspace) => read(&keychain_workspace_name(workspace, friendly)),
+        None => Ok(None),
+    };
+    if let Some(workspace_id) = workspace
+        .map(BoundWorkspace::id)
+        .filter(|id| crate::workspace::secrets::workspace_id_is_reserved(id))
     {
         log::info!(
             "workspace_secrets: refused reserved namespace workspace_id={workspace_id} secret={canonical_name}"
@@ -221,8 +226,7 @@ fn resolve_using<E>(
     }
     // Step 1+2: workspace route (plugins.<id> first, then [default]).
     if let Some(friendly) = router.route_for(plugin_id, canonical_name) {
-        let account = keychain_workspace_name(workspace_id, friendly);
-        if let Some(value) = read(&account)? {
+        if let Some(value) = read_workspace(friendly)? {
             return Ok(ResolveWithSourceOutcome::Found(ResolvedSecret {
                 value,
                 source: ResolvedSecretSource::WorkspaceRoute,
@@ -234,11 +238,10 @@ fn resolve_using<E>(
         // was renamed to canonical, honor the route through the same alias
         // table that renamed it — loudly, until the file is fixed.
         if let Some(canonical) = canonical_friendly(friendly) {
-            let renamed = keychain_workspace_name(workspace_id, canonical);
-            if let Some(value) = read(&renamed)? {
+            if let Some(value) = read_workspace(canonical)? {
                 log::warn!(
                     "workspace_secrets: route for '{canonical_name}' (plugin '{plugin_id}') points at \
-                     legacy spelling '{friendly}' but the keychain account is now '{renamed}' — \
+                     legacy spelling '{friendly}' but the keychain account is now '{canonical}' — \
                      resolving anyway; update the route value in .plexi/secrets.toml to '{canonical}'"
                 );
                 return Ok(ResolveWithSourceOutcome::Found(ResolvedSecret {
@@ -253,8 +256,7 @@ fn resolve_using<E>(
     }
 
     // Step 2.5: no alias route means the canonical name is the workspace key.
-    let workspace_account = keychain_workspace_name(workspace_id, canonical_name);
-    if let Some(value) = read(&workspace_account)? {
+    if let Some(value) = read_workspace(canonical_name)? {
         return Ok(ResolveWithSourceOutcome::Found(ResolvedSecret {
             value,
             source: ResolvedSecretSource::WorkspaceCanonical,
@@ -282,22 +284,49 @@ fn resolve_using<E>(
     })
 }
 
+#[derive(Debug)]
+pub enum TerminalEnv {
+    Resolved(HashMap<String, Zeroizing<String>>),
+    /// The folder is not approved, so its allowlist does not count: no
+    /// workspace value, and no global one either.
+    Held(HeldFolder),
+}
+
 /// Resolve the terminal allowlist at this root. An unconfigured root has
-/// no terminal allowlist.
+/// no terminal allowlist. Files no ask.
 pub fn resolve_terminal_env(
+    monitor: &PermissionMonitor,
     workspace_root: &Path,
     store: &dyn NonDestructiveStore,
-) -> Result<HashMap<String, Zeroizing<String>>, String> {
+) -> Result<TerminalEnv, String> {
+    let nothing = || Ok(TerminalEnv::Resolved(HashMap::new()));
     let Some(cfg) = WorkspaceConfig::load(workspace_root)? else {
-        return Ok(HashMap::new());
+        return nothing();
     };
     let Some(router) = WorkspaceSecrets::load(workspace_root)? else {
-        return Ok(HashMap::new());
+        return nothing();
     };
+    if router.terminal.env.inject.is_empty() {
+        return nothing();
+    }
+    match super::bind_workspace(monitor, store, &cfg.id, workspace_root, 0)? {
+        FolderAccess::Bound(workspace) => {
+            Ok(TerminalEnv::Resolved(terminal_env(&workspace, &router, store)))
+        }
+        FolderAccess::Held(held) => Ok(TerminalEnv::Held(held)),
+        // The allowlist was emptied between the two reads of it.
+        FolderAccess::Empty { .. } => nothing(),
+    }
+}
 
+fn terminal_env(
+    workspace: &BoundWorkspace,
+    router: &WorkspaceSecrets,
+    store: &dyn NonDestructiveStore,
+) -> HashMap<String, Zeroizing<String>> {
     let mut env = HashMap::new();
     for canonical_name in &router.terminal.env.inject {
-        match resolve_with_source(&cfg.id, "terminal", canonical_name, &router, store) {
+        match resolve_with_source(Some(workspace), "terminal", canonical_name, router, store) {
             ResolveWithSourceOutcome::Found(found) => {
                 log::info!(
                     "workspace_secrets: terminal env injecting {canonical_name} source={:?}",
@@ -315,7 +344,7 @@ pub fn resolve_terminal_env(
             }
         }
     }
-    Ok(env)
+    env
 }
 
 #[cfg(test)]
@@ -323,6 +352,31 @@ mod tests {
     use super::*;
     use crate::workspace::secrets::reconcile::reconcile;
     use crate::workspace::secrets::{accounts, InMemoryKeychain, SecretStore};
+
+    /// The terminal environment of a folder the person approved.
+    fn resolve_terminal_env(
+        root: &Path,
+        store: &dyn NonDestructiveStore,
+    ) -> Result<HashMap<String, Zeroizing<String>>, String> {
+        let monitor = PermissionMonitor::ephemeral();
+        let cfg = WorkspaceConfig::load(root)?.expect("workspace.toml");
+        monitor.allow_secret_folder_for_test(root, &cfg.id);
+        match super::resolve_terminal_env(&monitor, root, store)? {
+            TerminalEnv::Resolved(env) => Ok(env),
+            TerminalEnv::Held(held) => panic!("approved folder held: {held:?}"),
+        }
+    }
+
+    fn resolve_with_source(
+        workspace_id: &str,
+        plugin_id: &str,
+        canonical_name: &str,
+        router: &WorkspaceSecrets,
+        store: &dyn NonDestructiveStore,
+    ) -> ResolveWithSourceOutcome {
+        let workspace = BoundWorkspace::for_test(workspace_id, Path::new("/"));
+        super::resolve_with_source(Some(&workspace), plugin_id, canonical_name, router, store)
+    }
 
     fn router(toml_src: &str) -> WorkspaceSecrets {
         WorkspaceSecrets::parse(toml_src).expect("router parses")

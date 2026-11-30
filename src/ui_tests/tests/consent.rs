@@ -375,6 +375,7 @@ fn screenshot_secret_get_banner_names_the_secret() {
         id: "ws-banner".to_string(),
         root: root.path().to_path_buf(),
     };
+    monitor.allow_secret_folder_for_test(root.path(), "ws-banner");
     let actor = crate::workspace::secrets::SecretActor {
         kind: crate::broker::ActorType::Pane,
         id: crate::broker::principal::PanePrincipal::for_test(4)

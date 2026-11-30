@@ -5288,6 +5288,7 @@ fn spawn_secrets_linked_terminal_and_routine_resolve_no_secret() {
     crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
         .set(&format!("plexi:ws-1666-fresh:{injected}"), "workspace-1666")
         .expect("in-memory system store");
+    crate::workspace::secrets::approve_workspace_for_test(&dir);
     let (view, received) = add_pipe_test_pane(&mut h, 0);
     h.focus_pane(view);
     h.app.set_context_root(dir.clone(), None);
