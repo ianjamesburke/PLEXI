@@ -169,7 +169,9 @@ class McpConnect:
     ``server_id`` names a ``[servers.<id>]`` entry in the user's
     ``mcp_servers.toml``. The host resolves it to a command and owns the
     resulting process; the app never supplies argv. Requires the
-    ``mcp.client`` capability. Answered by :class:`events.McpConnected`.
+    ``mcp.client`` capability. Answered by :class:`events.McpConnected`, once
+    the person has allowed it. Their answer covers this connection; a revoke
+    closes it with :class:`events.McpClosed`.
     """
     request_id: str
     server_id: str

@@ -1511,7 +1511,7 @@ pub struct LivePythonPane {
     http_rx: std::sync::mpsc::Receiver<(String, crate::host::services::HttpResponse)>,
     /// Live MCP server processes this pane opened (stint 0382), keyed by the
     /// configured server id. Dropped with the pane, which kills every child.
-    mcp_connections: HashMap<String, crate::host::mcp_client::McpConnection>,
+    mcp_connections: connections::McpLinks,
     /// User-owned `mcp_servers.toml`, loaded on first connect. `None` until
     /// then so a pane that never touches MCP never reads the file.
     mcp_registry: Option<crate::host::mcp_client::McpServerRegistry>,
@@ -1563,12 +1563,10 @@ pub struct LivePythonPane {
     /// per-pane, live for the pane's lifetime (deliberately kept across
     /// hot-reload `relaunch`), and are never persisted.
     granted_fs_roots: Vec<PathBuf>,
-    /// Commands the host has not drained. A protected one carries the
-    /// admission its drain commits.
-    pending_commands: Vec<(
-        crate::app::view_trait::ViewCommand,
-        Option<consent::Admitted>,
-    )>,
+    /// Commands the host has not drained, with what the drain commits.
+    pending_commands: Vec<(crate::app::view_trait::ViewCommand, CommandProof)>,
+    /// The admissions this guest's directed pipe connections hold.
+    pipe_permits: connections::PipePermits,
     /// Stint 0426: `ui()`'s caller (`tiling.rs`/`render.rs`) removes a queued
     /// `PendingPaneClick` from `PlexiApp::pending_pane_clicks` *before*
     /// calling `ui()`, so this is the pane's only chance to consume it. `ui()`
@@ -2560,11 +2558,22 @@ struct McpHeldLine {
     arm_token: Option<LowWaterToken>,
 }
 
+/// What [`LivePythonPane::take_pending_commands`] commits before a command is
+/// handed to the dispatcher.
+enum CommandProof {
+    /// The command is not protected.
+    None,
+    /// This use's own admission.
+    Use(consent::Admitted),
+    /// The admission its directed pipe connection holds.
+    Pipe(u64),
+}
+
 fn pump_mcp_inbound(
     plugin_id: &str,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
     stdin: &AppendableStdin,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     held: &mut Option<McpHeldLine>,
     wake: &StdinWake,
     closed_logged: &mut bool,
@@ -2607,7 +2616,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2617,7 +2626,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2632,7 +2641,7 @@ fn pump_mcp_inbound(
                     drop_undeliverable_mcp_backlog(
                         plugin_id,
                         rx,
-                        connections,
+                        links,
                         Some((pending.server_id, pending.line)),
                         closed_logged,
                     );
@@ -2646,7 +2655,7 @@ fn pump_mcp_inbound(
             pending.line,
             rx,
             stdin,
-            connections,
+            links,
             closed_logged,
         ) {
             McpDelivery::Delivered => {}
@@ -2677,25 +2686,38 @@ fn deliver_mcp_line(
     line: crate::host::mcp_client::McpLine,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
     stdin: &AppendableStdin,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     closed_logged: &mut bool,
 ) -> McpDelivery {
-    let event = match &line {
-        crate::host::mcp_client::McpLine::Message(message_json) => json!({
-            "type": "mcp_message",
-            "server_id": server_id,
-            "message": message_json,
-        }),
-        crate::host::mcp_client::McpLine::Closed(reason) => json!({
-            "type": "mcp_closed",
-            "server_id": server_id,
-            "reason": reason,
-        }),
+    let mut line = line;
+    let pushed = links
+        .commit(&server_id)
+        .map(|_live| stdin.push_json_line(&mcp_event(&server_id, &line)));
+    let pushed = match pushed {
+        Ok(pushed) => pushed,
+        Err(connections::NotLive::Gone) => {
+            log::debug!(
+                "plugin::{plugin_id}: dropped a late line of closed MCP server {}",
+                guest_text::shown(&server_id)
+            );
+            return McpDelivery::Delivered;
+        }
+        // Nothing more of this server's reaches the guest: close it, and say
+        // why where its line would have been.
+        Err(connections::NotLive::Withdrawn(refusal)) => {
+            links.remove(&server_id);
+            line = crate::host::mcp_client::McpLine::Closed(consent::refusal_text(
+                plugin_id,
+                crate::app::permissions::Capability::McpClient.as_str(),
+                &refusal,
+            ));
+            stdin.push_json_line(&mcp_event(&server_id, &line))
+        }
     };
-    match stdin.push_json_line(&event) {
+    match pushed {
         Ok(()) => {
             if let crate::host::mcp_client::McpLine::Closed(reason) = &line {
-                connections.remove(&server_id);
+                links.remove(&server_id);
                 log::info!(
                     "plugin::{plugin_id}: mcp server {server_id} closed: {reason}",
                     server_id = guest_text::shown(&server_id)
@@ -2707,7 +2729,7 @@ fn deliver_mcp_line(
             drop_undeliverable_mcp_backlog(
                 plugin_id,
                 rx,
-                connections,
+                links,
                 Some((server_id, line)),
                 closed_logged,
             );
@@ -2717,6 +2739,21 @@ fn deliver_mcp_line(
             log::error!("plugin::{plugin_id}: deliver MCP line to guest failed — dropped: {error}");
             McpDelivery::Delivered
         }
+    }
+}
+
+fn mcp_event(server_id: &str, line: &crate::host::mcp_client::McpLine) -> Value {
+    match line {
+        crate::host::mcp_client::McpLine::Message(message_json) => json!({
+            "type": "mcp_message",
+            "server_id": server_id,
+            "message": message_json,
+        }),
+        crate::host::mcp_client::McpLine::Closed(reason) => json!({
+            "type": "mcp_closed",
+            "server_id": server_id,
+            "reason": reason,
+        }),
     }
 }
 
@@ -2730,7 +2767,7 @@ fn deliver_mcp_line(
 fn drop_undeliverable_mcp_backlog(
     plugin_id: &str,
     rx: &std::sync::mpsc::Receiver<(String, crate::host::mcp_client::McpLine)>,
-    connections: &mut HashMap<String, crate::host::mcp_client::McpConnection>,
+    links: &mut connections::McpLinks,
     in_hand: Option<(String, crate::host::mcp_client::McpLine)>,
     closed_logged: &mut bool,
 ) {
@@ -2739,7 +2776,7 @@ fn drop_undeliverable_mcp_backlog(
     while let Some((sid, l)) = next {
         dropped += 1;
         if let crate::host::mcp_client::McpLine::Closed(reason) = &l {
-            connections.remove(&sid);
+            links.remove(&sid);
             log::info!(
                 "plugin::{plugin_id}: mcp server {sid} closed: {reason}",
                 sid = guest_text::shown(&sid)
@@ -2747,7 +2784,7 @@ fn drop_undeliverable_mcp_backlog(
         }
         next = rx.try_recv().ok();
     }
-    connections.clear();
+    links.clear();
     if !*closed_logged {
         *closed_logged = true;
         log::error!(
@@ -3232,7 +3269,7 @@ impl LivePythonPane {
             context_root,
             http_tx,
             http_rx,
-            mcp_connections: HashMap::new(),
+            mcp_connections: connections::McpLinks::default(),
             mcp_registry: None,
             mcp_tx,
             mcp_rx,
@@ -3245,6 +3282,7 @@ impl LivePythonPane {
             picker_rx,
             granted_fs_roots: Vec::new(),
             pending_commands: Vec::new(),
+            pipe_permits: connections::PipePermits::default(),
             pending_click_carry: None,
             stderr_classifier: GuestStderrClassifier::new(),
             unhandled_warned_at: HashMap::new(),
@@ -3355,27 +3393,31 @@ impl LivePythonPane {
 
     /// Enqueue a control event into the room `slot` holds for it.
     pub(crate) fn deliver_control(
-        &self,
+        &mut self,
         slot: control_room::StdinSlot,
         event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
-        let line = control_line(event)?;
+        let line = control_line(event.clone())?;
         self.runtime
             .stdin
             .push_reserved(slot, &line)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.pipe_permits.told(&event);
+        Ok(())
     }
 
     /// Enqueue a control event into free room, failing when there is none.
     pub(crate) fn deliver_unreserved_control(
-        &self,
+        &mut self,
         event: plexi_protocol::PlexiEvent,
     ) -> Result<(), String> {
-        let line = control_line(event)?;
+        let line = control_line(event.clone())?;
         self.runtime
             .stdin
             .push(&line)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.pipe_permits.told(&event);
+        Ok(())
     }
 
     /// Record directed pipe `pipe_id` in this instance's registry, a cache of
@@ -3409,8 +3451,9 @@ impl LivePythonPane {
     }
 
     /// Close a host-retired directed pipe on this Python instance's registry.
-    pub fn close_directed_pipe(&mut self, pipe_id: &str) {
+    pub fn close_directed_pipe(&mut self, pipe_id: &str, generation: u64) {
         self.pipes.close_json(pipe_id);
+        self.pipe_permits.closed(generation);
     }
 
     /// Refresh the live context root this pane resolves state paths against.
@@ -4212,49 +4255,10 @@ impl LivePythonPane {
                     if let Some(capability) =
                         required_capability_for_python_plugin_command(&command)
                     {
-                        if consent::is_consent_capability(capability) {
-                            if let Some(admitted) = self.consent_gate(capability, &message) {
-                                self.run_consented(capability, &message, admitted);
-                            }
-                            return;
-                        }
-                        if !self.has_capability(capability) {
-                            log::info!(
-                                "plugin::{}: {} denied: missing capability {capability}",
-                                self.plugin_id,
-                                guest_text::shown(message_type.unwrap_or("<missing>"))
-                            );
-                            // An open is a request; the guest is answered in
-                            // the room it holds.
-                            if let crate::app::view_trait::ViewCommand::OpenDirectedPipe {
-                                request_id,
-                                pipe_id,
-                                admission: Some(admission),
-                                ..
-                            } = command
-                            {
-                                if let crate::host::pane::ControlSlot::Stdin(answer) =
-                                    admission.answer
-                                {
-                                    if let Err(error) = self.deliver_control(
-                                        answer,
-                                        plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
-                                            request_id,
-                                            pipe_id,
-                                            reason: plexi_protocol::PipeOpenRefusal::Denied,
-                                        },
-                                    ) {
-                                        log::warn!(
-                                            "plugin::{}: refusal of a denied open undelivered: {error}",
-                                            self.plugin_id
-                                        );
-                                    }
-                                }
-                            }
-                            return;
-                        }
+                        self.consent_command(capability, &message, command);
+                        return;
                     }
-                    self.pending_commands.push((command, None));
+                    self.pending_commands.push((command, CommandProof::None));
                 }
                 Ok(None) => self.warn_unhandled_cpython_message(&message),
                 Err(error) => log::warn!(
@@ -4316,7 +4320,7 @@ impl LivePythonPane {
         match self.implicit_decide(capability) {
             Ok(()) => true,
             Err(refusal) => {
-                self.refuse_consent(capability, message, &refusal);
+                self.refuse_consent(capability, message, None, &refusal);
                 false
             }
         }
@@ -4332,7 +4336,13 @@ impl LivePythonPane {
     /// Gate one guest request for a consent capability through the broker.
     /// `Some` runs the effect now. `None` means the request waits on an ask
     /// (polled by `poll_consent`) or was refused and already answered.
-    fn consent_gate(&mut self, capability: &str, message: &Value) -> Option<consent::Admitted> {
+    /// `command` is the parsed command it waits with.
+    fn consent_gate(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: &mut Option<crate::app::view_trait::ViewCommand>,
+    ) -> Option<consent::Admitted> {
         let call_id = format!("pycap_{}", uuid::Uuid::new_v4().simple());
         let pending_id = if self.consent.behind(message, self.consent.waiting.len()) {
             if self.consent.asks() >= consent::MAX_PARKED {
@@ -4349,7 +4359,7 @@ impl LivePythonPane {
                 consent::Gate::Admitted(admitted) => return Some(admitted),
                 consent::Gate::Waiting(pending_id) => Some(pending_id),
                 consent::Gate::Refused(refusal) => {
-                    self.refuse_consent(capability, message, &refusal);
+                    self.refuse_consent(capability, message, command.take(), &refusal);
                     return None;
                 }
             }
@@ -4364,6 +4374,7 @@ impl LivePythonPane {
             prompt_seq: crate::broker::consent::next_consent_request_id(),
             capability: capability.to_string(),
             message: message.clone(),
+            command: command.take(),
             call_id,
             refused: 0,
         });
@@ -4397,6 +4408,25 @@ impl LivePythonPane {
         }
     }
 
+    /// Store what "Always allow" stores for each consent capability this pane
+    /// declares, so a test about something else starts with them allowed.
+    #[cfg(test)]
+    pub(crate) fn remember_declared_for_test(&self) {
+        let monitor = self.consent.monitor.as_deref().expect("monitor");
+        for capability in &self.config.declared_capabilities {
+            if let Some(resource) = consent_grant_resource(capability, &self.config.allowed_hosts) {
+                monitor
+                    .remember_plugin_capability(
+                        &self.plugin_id,
+                        &self.config.workspace_root,
+                        capability,
+                        resource,
+                    )
+                    .expect("remember");
+            }
+        }
+    }
+
     /// The broker's decision on this pane's exact request, claiming nothing.
     #[cfg(test)]
     pub(crate) fn admit_for_test(
@@ -4414,9 +4444,40 @@ impl LivePythonPane {
     }
 
     /// Answer a refused consent request in the shape its message expects.
-    fn refuse_consent(&mut self, capability: &str, message: &Value, refusal: &consent::Refusal) {
+    fn refuse_consent(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        refusal: &consent::Refusal,
+    ) {
         let text = consent::refusal_text(&self.plugin_id, capability, refusal);
         log::info!("plugin::{}: {capability} refused: {text}", self.plugin_id);
+        // An open is a request; the guest is answered in the room it holds.
+        if let Some(crate::app::view_trait::ViewCommand::OpenDirectedPipe {
+            request_id,
+            pipe_id,
+            admission: Some(admission),
+            ..
+        }) = command
+        {
+            if let crate::host::pane::ControlSlot::Stdin(answer) = admission.answer {
+                if let Err(error) = self.deliver_control(
+                    answer,
+                    plexi_protocol::PlexiEvent::DirectedPipeOpenRefused {
+                        request_id,
+                        pipe_id,
+                        reason: plexi_protocol::PipeOpenRefusal::Denied,
+                    },
+                ) {
+                    log::warn!(
+                        "plugin::{}: refusal of a denied open undelivered: {error}",
+                        self.plugin_id
+                    );
+                }
+            }
+            return;
+        }
         let reply = match message.get("type").and_then(Value::as_str) {
             Some("http_request") => json!({
                 "type": "http_response",
@@ -4426,6 +4487,12 @@ impl LivePythonPane {
             }),
             Some("file_read") => json!({"type": "file_read_result", "error": text}),
             Some("file_write") => json!({"type": "file_write_result", "error": text}),
+            Some("mcp_connect") => json!({
+                "type": "mcp_connected",
+                "request_id": message.get("request_id").cloned().unwrap_or(Value::Null),
+                "server_id": message.get("server_id").cloned().unwrap_or(Value::Null),
+                "error": text,
+            }),
             Some("read_host_log") => json!({
                 "type": "host_log_result",
                 "error": text,
@@ -4453,14 +4520,58 @@ impl LivePythonPane {
         capability: crate::app::permissions::Capability,
         message: &Value,
     ) {
-        if let Some(admitted) = self.consent_gate(capability.as_str(), message) {
-            self.run_consented(capability.as_str(), message, admitted);
+        if let Some(admitted) = self.consent_gate(capability.as_str(), message, &mut None) {
+            self.run_consented(capability.as_str(), message, None, admitted);
+        }
+    }
+
+    /// Gate one protected command and queue it for the dispatcher if it is
+    /// admitted now. A send is admitted with its connection, so its payload is
+    /// no part of what is asked.
+    fn consent_command(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: crate::app::view_trait::ViewCommand,
+    ) {
+        use crate::app::view_trait::ViewCommand;
+        let send;
+        let message = match &command {
+            ViewCommand::DeliverPipeMessage { generation, .. } => {
+                if !self.pipe_permits.holds(*generation) {
+                    log::warn!(
+                        "plugin::{}: send on connection {generation} dropped: this guest does not hold it",
+                        self.plugin_id
+                    );
+                    return;
+                }
+                send = json!({"type": "pipe_send", "generation": generation});
+                if self.pipe_permits.is_admitted(*generation)
+                    && !self.consent.behind(&send, self.consent.waiting.len())
+                {
+                    let proof = CommandProof::Pipe(*generation);
+                    self.pending_commands.push((command, proof));
+                    return;
+                }
+                &send
+            }
+            _ => message,
+        };
+        let mut command = Some(command);
+        if let Some(admitted) = self.consent_gate(capability, message, &mut command) {
+            self.run_consented(capability, message, command, admitted);
         }
     }
 
     /// Run an admitted consent request's effect. A grant withdrawn since the
     /// admission refuses it.
-    fn run_consented(&mut self, capability: &str, message: &Value, admitted: consent::Admitted) {
+    fn run_consented(
+        &mut self,
+        capability: &str,
+        message: &Value,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        admitted: consent::Admitted,
+    ) {
         let ran = match message.get("type").and_then(Value::as_str) {
             Some("http_request") => self.run_http_request(message, &admitted),
             Some("file_read") => self.run_file_read(message, &admitted),
@@ -4472,40 +4583,51 @@ impl LivePythonPane {
                     admitted,
                 ));
             }),
+            Some("mcp_connect") => self.run_mcp_connect(message, admitted),
             Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
                 );
             }),
             _ => {
-                self.queue_admitted_command(message, admitted);
+                self.queue_admitted_command(command, admitted);
                 Ok(())
             }
         };
         if let Err(refusal) = ran {
-            self.refuse_consent(capability, message, &refusal);
+            self.refuse_consent(capability, message, None, &refusal);
         }
     }
 
     /// Queue an admitted pane command for the dispatcher, which takes it only
     /// while its grant stands ([`Self::take_pending_commands`]).
-    fn queue_admitted_command(&mut self, message: &Value, admitted: consent::Admitted) {
-        match plugin_command_from_python_message(&self.plugin_id, message) {
-            Ok(Some(mut command)) => {
-                sanitize_guest_notification(&self.plugin_id, &mut command);
-                log::info!(
-                    "plugin::{}: queued admitted command {}",
-                    self.plugin_id,
-                    command.verb()
-                );
-                self.pending_commands.push((command, Some(admitted)));
-            }
-            // Parsed once already, before it was gated.
-            Ok(None) | Err(_) => log::error!(
-                "plugin::{}: admitted message no longer parses as a command",
+    fn queue_admitted_command(
+        &mut self,
+        command: Option<crate::app::view_trait::ViewCommand>,
+        admitted: consent::Admitted,
+    ) {
+        use crate::app::view_trait::ViewCommand;
+        let Some(mut command) = command else {
+            log::error!(
+                "plugin::{}: an admitted command waited with no command",
                 self.plugin_id
-            ),
-        }
+            );
+            return;
+        };
+        sanitize_guest_notification(&self.plugin_id, &mut command);
+        log::info!(
+            "plugin::{}: queued admitted command {}",
+            self.plugin_id,
+            command.verb()
+        );
+        let proof = match &command {
+            ViewCommand::DeliverPipeMessage { generation, .. } => {
+                self.pipe_permits.admit(*generation, admitted);
+                CommandProof::Pipe(*generation)
+            }
+            _ => CommandProof::Use(admitted),
+        };
+        self.pending_commands.push((command, proof));
     }
 
     /// Settle waiting asks the broker has decided. A denial refuses that
@@ -4533,16 +4655,29 @@ impl LivePythonPane {
                 index += 1;
                 continue;
             }
-            let entry = self.consent.waiting.remove(index);
+            let mut entry = self.consent.waiting.remove(index);
             if entry.refused > 0 {
                 for _ in 0..entry.refused {
                     self.refuse_consent(
                         &entry.capability,
                         &entry.message,
+                        None,
                         &consent::Refusal::Backlog,
                     );
                 }
                 continue;
+            }
+            // The send before it was admitted, and the connection with it.
+            if let Some(crate::app::view_trait::ViewCommand::DeliverPipeMessage {
+                generation, ..
+            }) = &entry.command
+            {
+                let generation = *generation;
+                if pending_id.is_none() && self.pipe_permits.is_admitted(generation) {
+                    self.pending_commands
+                        .extend(entry.command.take().map(|c| (c, CommandProof::Pipe(generation))));
+                    continue;
+                }
             }
             if self
                 .consent
@@ -4576,7 +4711,12 @@ impl LivePythonPane {
                     &entry.message,
                     &entry.call_id,
                 ));
-                self.refuse_consent(&entry.capability, &entry.message, &refusal);
+                self.refuse_consent(
+                    &entry.capability,
+                    &entry.message,
+                    entry.command.take(),
+                    &refusal,
+                );
                 continue;
             }
             match self.consent_decide(&entry.capability, &entry.message, &entry.call_id) {
@@ -4587,7 +4727,12 @@ impl LivePythonPane {
                         entry.capability,
                         pending_id.as_deref().unwrap_or("none")
                     );
-                    self.run_consented(&entry.capability, &entry.message, admitted);
+                    self.run_consented(
+                        &entry.capability,
+                        &entry.message,
+                        entry.command.take(),
+                        admitted,
+                    );
                 }
                 consent::Gate::Waiting(next) => {
                     self.consent.waiting.insert(
@@ -4601,7 +4746,12 @@ impl LivePythonPane {
                     index += 1;
                 }
                 consent::Gate::Refused(refusal) => {
-                    self.refuse_consent(&entry.capability, &entry.message, &refusal);
+                    self.refuse_consent(
+                        &entry.capability,
+                        &entry.message,
+                        entry.command.take(),
+                        &refusal,
+                    );
                 }
             }
         }
@@ -5197,7 +5347,93 @@ impl LivePythonPane {
     /// Open a connection to a server the *user* configured. `server_id` is
     /// resolved against `mcp_servers.toml`; the plugin never supplies argv, so
     /// `mcp.client` cannot become arbitrary process execution (stint 0382).
+    /// The person is asked before the registry is read.
     fn handle_mcp_connect(&mut self, message: &Value) {
+        let capability = crate::app::permissions::Capability::McpClient;
+        let server_id = message
+            .get("server_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        log::info!(
+            "plugin::{}: mcp_connect request_id={} server_id={}",
+            self.plugin_id,
+            guest_text::shown(
+                message
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+            guest_text::shown(server_id)
+        );
+        let declared = manifest_declares(&self.config.declared_capabilities, capability.as_str());
+        match self.mcp_connect_blocked(server_id) {
+            // An undeclared plugin is told that, and nothing else.
+            Some(error) if declared => self.fail_mcp_connect(message, &error),
+            _ => self.consent_then_run(capability, message),
+        }
+    }
+
+    /// Why a connect could not run whatever the person answers.
+    fn mcp_connect_blocked(&self, server_id: &str) -> Option<String> {
+        // Stint 0751: unsandboxed MCP server spawning is not part of stable
+        // v1's security surface (0577 tracks the sandbox that will lift this
+        // gate). Block before any registry lookup so a stable-tier host never
+        // touches `mcp_servers.toml` or spawns a process for this request.
+        if !crate::release::feature_enabled(crate::release::ReleaseFeature::McpClient) {
+            log::info!(
+                "plugin::{}: mcp_connect blocked server_id={} gate=McpClient",
+                self.plugin_id,
+                guest_text::shown(server_id)
+            );
+            return Some(crate::release::feature_unavailable_message(
+                crate::release::ReleaseFeature::McpClient,
+            ));
+        }
+        if server_id.is_empty() {
+            return Some("mcp_connect requires a server_id".to_string());
+        }
+        if self.mcp_connections.get(server_id).is_some() {
+            return Some(format!("already connected to MCP server '{server_id}'"));
+        }
+        self.consent
+            .waiting
+            .iter()
+            .any(|waiting| {
+                waiting.message.get("type").and_then(Value::as_str) == Some("mcp_connect")
+                    && waiting.message.get("server_id").and_then(Value::as_str) == Some(server_id)
+            })
+            .then(|| {
+                format!("a connection to MCP server '{server_id}' already waits to be allowed")
+            })
+    }
+
+    fn fail_mcp_connect(&mut self, message: &Value, error: &str) {
+        let server_id = message
+            .get("server_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        log::warn!(
+            "plugin::{}: mcp_connect failed server_id={}: {}",
+            self.plugin_id,
+            guest_text::shown(server_id),
+            // Resolve errors quote the requested server id.
+            guest_text::bound_line(error, guest_text::MAX_LINE_CHARS).0
+        );
+        self.send_to_runtime(&json!({
+            "type": "mcp_connected",
+            "request_id": message.get("request_id").and_then(Value::as_str).unwrap_or_default(),
+            "server_id": server_id,
+            "error": error,
+        }));
+    }
+
+    /// Spawn the server an admitted connect names. The connection holds the
+    /// admission for its life (`McpLinks`).
+    fn run_mcp_connect(
+        &mut self,
+        message: &Value,
+        admitted: consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -5208,68 +5444,16 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        log::info!(
-            "plugin::{}: mcp_connect request_id={request_id} server_id={server_id}",
-            self.plugin_id,
-            server_id = guest_text::shown(&server_id),
-            request_id = guest_text::shown(&request_id)
-        );
-
-        let fail = |pane: &mut Self, error: String| {
-            log::warn!(
-                "plugin::{}: mcp_connect failed server_id={server_id}: {error}",
-                pane.plugin_id,
-                server_id = guest_text::shown(&server_id),
-                // Resolve errors quote the requested server id.
-                error = guest_text::bound_line(&error, guest_text::MAX_LINE_CHARS).0
-            );
-            pane.send_to_runtime(&json!({
-                "type": "mcp_connected",
-                "request_id": request_id,
-                "server_id": server_id,
-                "error": error,
-            }));
-        };
-
-        if !self.has_capability(crate::app::permissions::Capability::McpClient.as_str()) {
-            fail(self, "missing capability mcp.client".to_string());
-            return;
-        }
-        // Stint 0751: unsandboxed MCP server spawning is not part of stable
-        // v1's security surface (0577 tracks the sandbox that will lift this
-        // gate). Block before any registry lookup so a stable-tier host never
-        // touches `mcp_servers.toml` or spawns a process for this request.
-        if !crate::release::feature_enabled(crate::release::ReleaseFeature::McpClient) {
-            log::info!(
-                "plugin::{}: mcp_connect blocked server_id={server_id} gate=McpClient",
-                self.plugin_id,
-                server_id = guest_text::shown(&server_id)
-            );
-            fail(
-                self,
-                crate::release::feature_unavailable_message(
-                    crate::release::ReleaseFeature::McpClient,
-                ),
-            );
-            return;
-        }
-        if server_id.is_empty() {
-            fail(self, "mcp_connect requires a server_id".to_string());
-            return;
-        }
-        if self.mcp_connections.contains_key(&server_id) {
-            fail(
-                self,
-                format!("already connected to MCP server '{server_id}'"),
-            );
-            return;
+        if let Some(error) = self.mcp_connect_blocked(&server_id) {
+            self.fail_mcp_connect(message, &error);
+            return Ok(());
         }
         if self.mcp_registry.is_none() {
             match crate::host::mcp_client::McpServerRegistry::load(&crate::config::config_dir()) {
                 Ok(registry) => self.mcp_registry = Some(registry),
                 Err(e) => {
-                    fail(self, e.to_string());
-                    return;
+                    self.fail_mcp_connect(message, &e.to_string());
+                    return Ok(());
                 }
             }
         }
@@ -5281,8 +5465,8 @@ impl LivePythonPane {
         {
             Ok(config) => config.clone(),
             Err(e) => {
-                fail(self, e.to_string());
-                return;
+                self.fail_mcp_connect(message, &e.to_string());
+                return Ok(());
             }
         };
         let cwd = self.config.workspace_root.clone();
@@ -5298,31 +5482,36 @@ impl LivePythonPane {
                 context.request_repaint_after_for(std::time::Duration::from_nanos(1), *viewport);
             }
         });
-        match crate::host::mcp_client::McpConnection::spawn(
-            &server_id,
-            &config,
-            &cwd,
-            self.mcp_tx.clone(),
-            wake,
-        ) {
+        let spawned = {
+            let _live = admitted.commit()?;
+            crate::host::mcp_client::McpConnection::spawn(
+                &server_id,
+                &config,
+                &cwd,
+                self.mcp_tx.clone(),
+                wake,
+            )
+        };
+        match spawned {
             Ok(connection) => {
                 log::info!(
                     "plugin::{}: mcp connected server_id={server_id}",
                     self.plugin_id,
                     server_id = guest_text::shown(&server_id)
                 );
-                self.mcp_connections.insert(server_id.clone(), connection);
+                self.mcp_connections.insert(&server_id, connection, admitted);
                 self.send_to_runtime(&json!({
                     "type": "mcp_connected",
                     "request_id": request_id,
                     "server_id": server_id,
                 }));
             }
-            Err(e) => fail(
-                self,
-                format!("spawn MCP server '{server_id}' ({}): {e}", config.command),
+            Err(e) => self.fail_mcp_connect(
+                message,
+                &format!("spawn MCP server '{server_id}' ({}): {e}", config.command),
             ),
         }
+        Ok(())
     }
 
     /// Forward one already-serialized JSON-RPC message to a live server. A send
@@ -5348,7 +5537,7 @@ impl LivePythonPane {
                 return;
             }
         };
-        let Some(connection) = self.mcp_connections.get_mut(&server_id) else {
+        let Some(connection) = self.mcp_connections.get(&server_id) else {
             log::warn!(
                 "plugin::{}: mcp_send to unopened server {server_id}",
                 self.plugin_id,
@@ -5361,7 +5550,26 @@ impl LivePythonPane {
             }));
             return;
         };
-        if let Err(e) = connection.send(&payload) {
+        let sent = match self.mcp_connections.commit(&server_id) {
+            Ok(_live) => {
+                trace_admission(
+                    &self.principal(),
+                    crate::app::permissions::Capability::McpClient.as_str(),
+                    true,
+                    "python_connection",
+                    &self.launch_admissions,
+                    std::time::Instant::now(),
+                );
+                connection.send(&payload)
+            }
+            Err(connections::NotLive::Gone) => Err("not connected".to_string()),
+            Err(connections::NotLive::Withdrawn(refusal)) => Err(consent::refusal_text(
+                &self.plugin_id,
+                crate::app::permissions::Capability::McpClient.as_str(),
+                &refusal,
+            )),
+        };
+        if let Err(e) = sent {
             log::warn!(
                 "plugin::{}: mcp_send failed server={server_id}: {e}",
                 self.plugin_id,
@@ -5507,8 +5715,8 @@ impl LivePythonPane {
             .unwrap_or_default();
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
-            if let Some(admitted) = self.consent_gate(&capability, message) {
-                self.run_consented(&capability, message, admitted);
+            if let Some(admitted) = self.consent_gate(&capability, message, &mut None) {
+                self.run_consented(&capability, message, None, admitted);
             }
             return;
         }
@@ -6264,13 +6472,49 @@ impl LivePythonPane {
         self.runtime.stdin.clone()
     }
     pub fn take_pending_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
+        use crate::app::view_trait::ViewCommand;
         let mut commands = Vec::new();
-        for (command, admitted) in std::mem::take(&mut self.pending_commands) {
-            if let Some(admitted) = admitted {
-                if let Err(refusal) = admitted.commit() {
-                    let capability = admitted.capability().to_string();
-                    self.refuse_consent(&capability, &Value::Null, &refusal);
-                    continue;
+        for (command, proof) in std::mem::take(&mut self.pending_commands) {
+            match proof {
+                CommandProof::None => {}
+                CommandProof::Use(admitted) => {
+                    if let Err(refusal) = admitted.commit().map(drop) {
+                        let capability = admitted.capability().to_string();
+                        self.refuse_consent(&capability, &Value::Null, Some(command), &refusal);
+                        continue;
+                    }
+                    if let ViewCommand::OpenDirectedPipe {
+                        request_id,
+                        pipe_id,
+                        ..
+                    } = &command
+                    {
+                        self.pipe_permits.opening(request_id, pipe_id, admitted);
+                    }
+                }
+                CommandProof::Pipe(generation) => {
+                    match self.pipe_permits.commit(generation) {
+                        Ok(()) => trace_admission(
+                            &self.principal(),
+                            crate::app::permissions::Capability::PipeOpen.as_str(),
+                            true,
+                            "python_connection",
+                            &self.launch_admissions,
+                            std::time::Instant::now(),
+                        ),
+                        Err(connections::NotLive::Gone) => {
+                            log::info!(
+                                "plugin::{}: send on connection {generation} dropped: the connection has closed",
+                                self.plugin_id
+                            );
+                            continue;
+                        }
+                        Err(connections::NotLive::Withdrawn(refusal)) => {
+                            let capability = crate::app::permissions::Capability::PipeOpen;
+                            self.refuse_consent(capability.as_str(), &Value::Null, None, &refusal);
+                            continue;
+                        }
+                    }
                 }
             }
             commands.push(command);
@@ -6532,7 +6776,7 @@ impl LivePythonPane {
     /// admission, without draining it.
     #[cfg(test)]
     pub fn queue_guest_command_for_test(&mut self, command: crate::app::view_trait::ViewCommand) {
-        self.pending_commands.push((command, None));
+        self.pending_commands.push((command, CommandProof::None));
     }
     #[cfg(test)]
     pub fn record_runtime_stderr_for_test(&mut self, stderr: &str) {
@@ -6630,6 +6874,7 @@ impl LivePythonPane {
         // The old guest's pipe registrations end with it; the host retires
         // the pipes themselves and tells their peers (stint 1681).
         self.pipes.close_all();
+        self.pipe_permits.clear();
         // Commands the old guest queued but the host has not drained would be
         // stamped as the new guest's at drain time; they have no requester
         // left, so they are dropped here, where the guest is replaced.
@@ -6648,13 +6893,18 @@ impl LivePythonPane {
                 dropped.len()
             );
         }
-        if let Some(held) = &mut self.mcp_held {
-            // The held line survives hot reload, but its arming identity was
-            // owned by the stdin just closed by `old_runtime`'s drop. The old
-            // callback is resolved before this reset; the next pump pass must
-            // freshly arm or deliver the same line against the new stdin.
-            held.arm_token = None;
+        // An MCP connection's admission ends with the guest that got it, so
+        // the connection does too: the new guest connects for itself. A fresh
+        // channel drops what the old servers had sent.
+        for server_id in self.mcp_connections.close_all() {
+            log::info!(
+                "plugin::{}: relaunch closed the old guest's MCP connection {}",
+                self.plugin_id,
+                guest_text::shown(&server_id)
+            );
         }
+        self.mcp_held = None;
+        (self.mcp_tx, self.mcp_rx) = crate::host::mcp_client::inbound_channel();
         self.tree = None;
         self.tree_seq += 1;
         self.pending_trees.clear();
@@ -9124,6 +9374,9 @@ mod fatal_error;
 mod consent;
 pub(crate) use consent::{decided_at_use, is_consent_capability};
 
+#[path = "wasm_python/connections.rs"]
+mod connections;
+
 #[path = "wasm_python/control_room.rs"]
 pub(crate) mod control_room;
 
@@ -10111,8 +10364,7 @@ mod tests {
         };
         let conn = McpConnection::spawn("flood", &config, dir.path(), tx, Arc::new(|| {}))
             .expect("spawn flood server");
-        let mut connections = HashMap::new();
-        connections.insert("flood".to_string(), conn);
+        let mut connections = connections::McpLinks::unchecked([("flood".to_string(), conn)]);
 
         // A guest that never consumes stdin — the worst case the old code
         // turned into unbounded heap growth.
@@ -10140,7 +10392,7 @@ mod tests {
                         &rx,
                         &stdin,
                         &mut connections,
-                        &mut held,
+                                &mut held,
                         &wake,
                         &mut closed_logged,
                     );
@@ -10180,7 +10432,7 @@ mod tests {
         stdin
             .push(&vec![b'x'; MCP_STDIN_HIGH_WATER_BYTES + 1])
             .expect("fill past the watermark with non-MCP traffic");
-        let mut connections = HashMap::new();
+        let mut connections = connections::McpLinks::unchecked([]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10239,7 +10491,7 @@ mod tests {
             crate::host::mcp_client::McpLine::Message(r#"{"jsonrpc":"2.0"}"#.to_string()),
         ))
         .expect("queue one MCP line");
-        let mut connections = HashMap::new();
+        let mut connections = connections::McpLinks::unchecked([]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10314,7 +10566,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_held_line_rearms_against_relaunched_runtime_stdin() {
+    fn mcp_held_line_is_dropped_by_a_relaunch() {
         let app = tempdir().expect("plugin dir");
         std::fs::write(
             app.path().join("main.py"),
@@ -10372,13 +10624,11 @@ mod tests {
             1,
             "dropping the old runtime must resolve its accepted waiter"
         );
-        assert!(pane.mcp_held.is_some(), "relaunch must preserve held work");
-        assert_eq!(
-            pane.mcp_held.as_ref().and_then(|held| held.arm_token),
-            None,
-            "held work must not carry the old stdin's token into the new runtime"
+        assert!(
+            pane.mcp_held.is_none(),
+            "the old guest's line must not reach the new one"
         );
-
+        pane.mcp_connections = connections::McpLinks::unchecked([]);
         let backlogged = pump_mcp_inbound(
             &pane.plugin_id,
             &pane.mcp_rx,
@@ -10388,8 +10638,16 @@ mod tests {
             &pane.mcp_stdin_wake,
             &mut pane.mcp_stdin_closed_logged,
         );
-        assert!(!backlogged, "new stdin can accept the preserved held line");
-        assert!(pane.mcp_held.is_none(), "held line was delivered");
+        assert!(!backlogged, "nothing is left to deliver");
+        assert!(
+            !pane
+                .runtime
+                .stdin
+                .queued_for_test()
+                .windows(b"mcp_message".len())
+                .any(|bytes| bytes == b"mcp_message"),
+            "no line of the old guest's server was delivered"
+        );
         assert!(
             !pane.mcp_stdin_closed_logged,
             "controlled replacement must not look like a wrong-input violation"
@@ -10429,7 +10687,7 @@ mod tests {
             crate::host::mcp_client::McpLine::Message(r#"{"jsonrpc":"2.0"}"#.to_string()),
         ))
         .expect("queue one MCP line");
-        let mut connections = HashMap::from([("srv".to_string(), connection)]);
+        let mut connections = connections::McpLinks::unchecked([("srv".to_string(), connection)]);
         let mut held = None;
         let mut closed_logged = false;
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10519,7 +10777,7 @@ mod tests {
             Arc::new(|| {}),
         )
         .expect("spawn quiet server");
-        let mut connections = HashMap::from([("srv".to_string(), connection)]);
+        let mut connections = connections::McpLinks::unchecked([("srv".to_string(), connection)]);
         let mut closed_logged = false;
         let stdin = AppendableStdin::default();
 
@@ -14314,35 +14572,7 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
-            matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
-            let permissions = monitor.materialize_plugin_permissions(
-                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
-                ws,
-                &declared,
-                Vec::new(),
-            );
-            let launch_set: Vec<String> = permissions
-                .capabilities
-                .iter()
-                .map(|capability| capability.as_str().to_string())
-                .collect();
-            let in_launch_set = manifest_declares(&launch_set, id);
-            if in_launch_set {
-                let mech = if matrix::manifest_minted(&monitor, PLUGIN, id) {
-                    Mech::ManifestAsGrant
-                } else {
-                    Mech::LaunchRow
-                };
-                (Outcome::Admit, mech)
-            } else if permissions
-                .blocked
-                .iter()
-                .any(|capability| capability.as_str() == id)
-            {
-                (Outcome::Deny, Mech::LaunchRow)
-            } else {
-                (Outcome::Deny, Mech::PythonLaunchSet)
-            }
+            panic!("{family:?} {id} is neither asked for nor implicit");
         });
         assert_eq!(checked, 15 * matrix::STATES.len());
     }
@@ -14407,16 +14637,16 @@ default = true
         )
         .expect("write plugin");
         let mut config = state_test_config(app.path(), &plugin_id);
-        config.capabilities = vec!["pipe.open".to_string(), "fs.read".to_string()];
+        config.capabilities = vec!["gpu.render".to_string(), "fs.read".to_string()];
         let pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        assert!(pane.has_capability("pipe.open"));
+        assert!(pane.has_capability("gpu.render"));
         assert!(
             !pane.has_capability("fs.read"),
             "a consent capability is never admitted from the launch set"
         );
         assert!(!pane.has_capability("net.http"));
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=pipe.open resource_class=capability decision=allow mechanism=python_launch_set"
+            "admission: principal=plugin/{plugin_id} effect=gpu.render resource_class=capability decision=allow mechanism=python_launch_set"
         )));
         // A consent capability is decided by the gate, which refuses an
         // undeclared one before asking the broker (stint 1489).

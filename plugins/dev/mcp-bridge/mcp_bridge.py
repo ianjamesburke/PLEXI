@@ -68,8 +68,10 @@ _FIRST_CALL_ID = 100
 HANDSHAKE_TIMEOUT_MS = 90_000
 _HANDSHAKE_TIMER_ID = 1
 
-# Server statuses that mean the handshake has not completed yet.
-_HANDSHAKE_STATUSES = ("connecting", "initializing", "listing")
+# Server statuses that mean the handshake has not completed yet. "connecting"
+# is not one: the connect can wait for the person to allow it, and the host
+# always answers it.
+_HANDSHAKE_STATUSES = ("initializing", "listing")
 
 
 def init(size, args) -> list:
@@ -152,6 +154,7 @@ def _on_connected(event: McpConnected) -> list:
     server["status"] = "initializing"
     return [
         SetState({"servers": servers}),
+        SetTimer(id=_HANDSHAKE_TIMER_ID, delay_ms=HANDSHAKE_TIMEOUT_MS),
         McpSend(
             server_id=event.server_id,
             message={

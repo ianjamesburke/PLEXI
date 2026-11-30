@@ -6192,6 +6192,7 @@ fn a_refused_python_open_drops_its_waiting_sends() {
         )
         .expect("launch opener plugin")
         .expect("opener pane id");
+    python_runtime_mut(&mut h, opener).remember_declared_for_test();
     let refused = format!("opener:refused:{PIPE}:in_use");
     let start = std::time::Instant::now();
     while python_pane_title(&h, opener).as_deref() != Some(refused.as_str()) {
@@ -6247,12 +6248,16 @@ fn write_pipe_probe_app(dir: &std::path::Path, id: &str, capabilities: &[&str], 
     std::fs::write(dir.join("main.py"), main_py).expect("write probe main.py");
 }
 
+/// Launch the probe with every capability it declares already allowed.
 fn launch_pipe_probe(h: &mut HostHarness, dir: &std::path::Path, args: &[String]) -> u64 {
     h.app.trust_plugin_path_for_test(&dir.to_string_lossy());
-    h.app
+    let pane = h
+        .app
         .launch_view_by_path_with_layout_no_review_modal(&dir.to_string_lossy(), None, None, args)
         .expect("launch probe plugin")
-        .expect("probe pane id")
+        .expect("probe pane id");
+    python_runtime_mut(h, pane).remember_declared_for_test();
+    pane
 }
 
 fn python_runtime_mut(
@@ -7271,6 +7276,7 @@ fn python_relaunch_retires_the_old_guests_directed_pipes() {
         )
         .expect("launch sender plugin")
         .expect("sender pane id");
+    python_runtime_mut(&mut h, sender).remember_declared_for_test();
     let (receiver_pane, receiver_inbox) = pipe_test_view(receiver);
     h.app.windows[win]
         .panes
@@ -11993,6 +11999,7 @@ fn mcp_reply_reaches_guest_while_window_hidden() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
 
     // `display_name` surfaces the guest's `set_title` (falling back to the
     // plugin id before the first one lands) — host-side state updated on
@@ -12820,6 +12827,7 @@ fn experiment_off_blocks_mcp_client_and_spawns_no_server_process() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
     let python_title = |h: &HostHarness| -> Option<String> {
         h.app.windows[h.app.active_window]
             .panes
@@ -12898,6 +12906,7 @@ fn experiment_on_allows_mcp_client_and_spawns_the_server_process() {
     .expect("write mcp_servers.toml");
 
     let pane_id = h.launch_dev_view_without_render("mcp-hidden-probe");
+    python_runtime_mut(&mut h, pane_id).remember_declared_for_test();
     let python_title = |h: &HostHarness| -> Option<String> {
         h.app.windows[h.app.active_window]
             .panes
@@ -19748,6 +19757,7 @@ fn real_python_apps_open_and_exchange_directed_pipe_end_to_end() {
         )
         .expect("launch receiver plugin")
         .expect("receiver pane id");
+    python_runtime_mut(&mut h, receiver_pane_id).remember_declared_for_test();
 
     let start = std::time::Instant::now();
     while python_pane_title(&h, receiver_pane_id).as_deref() != Some("receiver:ready") {
@@ -19775,6 +19785,7 @@ fn real_python_apps_open_and_exchange_directed_pipe_end_to_end() {
         )
         .expect("launch sender plugin")
         .expect("sender pane id");
+    python_runtime_mut(&mut h, sender_pane_id).remember_declared_for_test();
 
     let start = std::time::Instant::now();
     loop {
@@ -20144,6 +20155,7 @@ fn python_and_wasm_views_open_exchange_refuse_and_close_directed_pipes() {
         )
         .expect("launch python peer")
         .expect("python pane id");
+    python_runtime_mut(&mut h, python).remember_declared_for_test();
     // Installed after the launch rebuilt the layout; hidden frames only, so
     // no render pass prunes these tiles.
     insert_wasm_fixture_pane(&mut h, win, wasm, "pipe-peer");
