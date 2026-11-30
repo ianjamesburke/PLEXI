@@ -155,12 +155,9 @@ def update(event) -> list:
 
     if isinstance(event, TimerFired) and event.id == TIMER_ID:
         # Live tail only while following. Frozen (follow off) means the poll
-        # stops entirely — no fresh read, so the visible tail cannot move. A
-        # read still out, or a refusal, also stops it: another one would queue
-        # behind the person's answer, or ask again.
-        if data["follow"] and not data["reading"] and not data["refused"]:
-            return [_read(data), SetState(data)]
-        return []
+        # stops entirely — no fresh read, so the visible tail cannot move.
+        poll = _poll(data) if data["follow"] else []
+        return [*poll, SetState(data)] if poll else []
 
     if isinstance(event, UiAction) and event.handler_id.startswith(LEVEL_TAB + ":"):
         index = _tab_index(event.handler_id)
@@ -183,7 +180,7 @@ def update(event) -> list:
             data["searching"] = False
             data["query"] = ""
             data["follow"] = True
-            return [_read(data), SetState(data), SetStatus(_status(data))]
+            return [*_poll(data), SetState(data), SetStatus(_status(data))]
         return []
 
     if key in LEVEL_KEY:
@@ -199,7 +196,7 @@ def update(event) -> list:
         if data["follow"]:
             # Resuming follow: catch up immediately instead of waiting for the
             # next poll tick.
-            return [_read(data), SetState(data), SetStatus(_status(data))]
+            return [*_poll(data), SetState(data), SetStatus(_status(data))]
     elif key == "r":
         # Force one fresh read now, even while frozen. `pending_force` lets the
         # incoming result bypass the follow-off freeze exactly once.
@@ -252,6 +249,14 @@ def _read(data: dict) -> ReadHostLog:
     data["reading"] = True
     data["refused"] = False
     return ReadHostLog(TAIL_BYTES)
+
+
+def _poll(data: dict) -> list:
+    """One more read, unless one is out or the last was refused: another would
+    queue behind the person's answer, or ask them again."""
+    if data["reading"] or data["refused"]:
+        return []
+    return [_read(data)]
 
 
 def _state() -> dict:
@@ -404,7 +409,10 @@ def _row(line: dict) -> Component:
 def _placeholder_text(data: dict) -> str:
     if data["error"]:
         if data["refused"]:
-            return f"{data['error']}\nPress r to ask again."
+            return (
+                "Host log access was not allowed. Press r to ask again.\n"
+                f"{data['error']}"
+            )
         location = f" ({data['path']})" if data["path"] else ""
         return f"Cannot read host log{location}:\n{data['error']}"
     if not data["loaded"]:

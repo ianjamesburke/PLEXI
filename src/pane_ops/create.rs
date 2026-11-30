@@ -4743,9 +4743,9 @@ fn wasm_manifest_permissions(
 }
 
 /// A Python plugin's launch set, with the rows it would mint planned, to
-/// commit once the guest starts (stint 1733). A consent capability is admitted
-/// at each use (stint 1238), so its declaration mints nothing and no stored
-/// row puts it in the set.
+/// commit once the guest starts (stint 1733). A capability decided at each use
+/// (stint 1238) is left out: its declaration mints nothing and no stored row
+/// puts it in the set.
 fn plan_plugin_permissions_in_profile(
     profile_dir: &std::path::Path,
     plugin_id: &str,
@@ -4755,7 +4755,7 @@ fn plan_plugin_permissions_in_profile(
 ) -> (crate::app::permissions::PluginPermissions, PendingMints) {
     let declared = capability_strings
         .iter()
-        .filter(|capability| !crate::host::wasm_python::is_consent_capability(capability))
+        .filter(|capability| !crate::host::wasm_python::decided_at_use(capability))
         .filter_map(|capability| {
             crate::app::permissions::Capability::try_from(capability.as_str()).ok()
         })
@@ -4779,7 +4779,7 @@ fn plan_plugin_permissions_in_profile(
         }
     };
     permissions.capabilities.retain(|capability| {
-        !crate::host::wasm_python::is_consent_capability(capability.as_str())
+        !crate::host::wasm_python::decided_at_use(capability.as_str())
     });
     apply_media_release_gate(plugin_id, &mut permissions);
     (permissions, mints)

@@ -20,9 +20,9 @@ use crate::broker::{ActorScope, TargetType};
 use crate::host::guest_text;
 
 /// The capabilities a Python plugin is asked about in its pane, at use. None
-/// of them enters the launch set, and declaring one mints no grant. Every
-/// other capability keeps the launch-set rule until stint 1238 moves all of
-/// them to broker admission.
+/// of them enters the launch set, and declaring one mints no grant. A
+/// capability neither here nor implicit keeps the launch-set rule until stint
+/// 1238 moves it to broker admission.
 pub(crate) const CONSENT_CAPABILITIES: [Capability; 12] = [
     Capability::NetHttp,
     Capability::FsRead,
@@ -45,6 +45,26 @@ pub(crate) const NOTIFY: &str = "notify";
 /// Asks one pane may wait on at once. A plugin that keeps asking (a poll
 /// timer) cannot grow the list without bound.
 pub(crate) const MAX_PARKED: usize = 32;
+
+/// The capabilities implicit when declared: the explicitly specified implicit
+/// effects of decisions ledger row 234, decision 2. Neither protects anything
+/// by itself. `timer` wakes the plugin, which the ungated render scheduling
+/// already does; `cli.operations` only lets it ask for one exact operation.
+/// No row is stored for them; a standing denial is read live at each use
+/// ([`implicit`]).
+const IMPLICIT_CAPABILITIES: [Capability; 2] = [Capability::Timer, Capability::CliOperations];
+
+pub(crate) fn is_implicit_capability(capability: &str) -> bool {
+    IMPLICIT_CAPABILITIES
+        .iter()
+        .any(|candidate| candidate.as_str() == capability)
+}
+
+/// Whether a Python plugin's `capability` is decided at each use. No such
+/// capability enters the launch set, and declaring one stores no row.
+pub(crate) fn decided_at_use(capability: &str) -> bool {
+    is_consent_capability(capability) || is_implicit_capability(capability)
+}
 
 pub(crate) fn is_consent_capability(capability: &str) -> bool {
     capability == NOTIFY
@@ -148,9 +168,17 @@ pub(crate) struct Admitted {
     permit: Permit<UsePluginCapability>,
     target: String,
     capability: String,
+    grant_id: String,
 }
 
 impl Admitted {
+    /// This admission kept for later uses of the same question, or `None`
+    /// when it is a one-shot.
+    fn held(self) -> Option<Self> {
+        let permit = self.permit.held_to(&self.grant_id)?;
+        Some(Self { permit, ..self })
+    }
+
     pub(crate) fn capability(&self) -> &str {
         &self.capability
     }
@@ -293,6 +321,7 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
                 permit: mint_unbound("plugin view", target.clone(), coverage),
                 target,
                 capability,
+                grant_id,
             })
         }
         UseDecision::Required { pending_request_id } => Gate::Waiting(pending_request_id),
@@ -300,6 +329,31 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
             entry_id: deny_entry_id(monitor, request),
         }),
     }
+}
+
+/// Decide one use of a capability that is implicit when declared.
+pub(crate) fn implicit(
+    monitor: Option<&Arc<PermissionMonitor>>,
+    request: &Request<'_>,
+) -> Result<(), Refusal> {
+    if !request
+        .declared
+        .iter()
+        .any(|item| item == request.capability)
+    {
+        return Err(Refusal::Undeclared);
+    }
+    let monitor = monitor.ok_or(Refusal::NotHost)?;
+    if monitor.withholds_capability(
+        request.plugin_id,
+        request.workspace_root,
+        request.capability,
+    ) {
+        return Err(Refusal::Stored {
+            entry_id: deny_entry_id(monitor, request),
+        });
+    }
+    Ok(())
 }
 
 /// The exact broker request and disclosure for `request` from pane `pane_id`
@@ -413,6 +467,33 @@ pub(crate) struct Waiting {
     pub refused: usize,
 }
 
+/// A host log follow: one admission under a standing grant that answers every
+/// poll asking the same question from the same place (stint 1238). Each poll
+/// commits it against the live broker.
+pub(crate) struct LogFollow {
+    owner: Option<(u64, u64)>,
+    workspace_root: std::path::PathBuf,
+    message: Value,
+    pub(crate) admitted: Admitted,
+}
+
+impl LogFollow {
+    pub(crate) fn start(request: &Request<'_>, admitted: Admitted) -> Option<Self> {
+        Some(Self {
+            owner: request.owner,
+            workspace_root: request.workspace_root.to_path_buf(),
+            message: request.message.clone(),
+            admitted: admitted.held()?,
+        })
+    }
+
+    pub(crate) fn answers(&self, request: &Request<'_>) -> bool {
+        self.owner == request.owner
+            && self.workspace_root == request.workspace_root
+            && self.message == *request.message
+    }
+}
+
 /// One pane's consent state: the asks it waits on, and the last decision that
 /// could not be saved. Lives exactly as long as the pane.
 #[derive(Default)]
@@ -424,6 +505,8 @@ pub(crate) struct PaneConsent {
     /// `(pending_id, error)` of a click whose decision was not saved. The
     /// prompt stays open and shows it.
     pub(crate) last_error: Option<(String, String)>,
+    /// The host log follow this guest holds. Ends with the guest.
+    pub(crate) log_follow: Option<LogFollow>,
 }
 
 impl PaneConsent {

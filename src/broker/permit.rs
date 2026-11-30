@@ -286,6 +286,18 @@ impl Operation for UsePluginCapability {
 
 impl UnboundOperation for UsePluginCapability {}
 
+impl Permit<UsePluginCapability> {
+    /// This permit, kept for later uses of the same question while `grant_id`
+    /// itself stands. `None` when it rests on a once grant: that is one use.
+    pub(crate) fn held_to(mut self, grant_id: &str) -> Option<Self> {
+        self.coverage
+            .members
+            .iter_mut()
+            .all(|(_, approved)| approved.hold_to(grant_id))
+            .then_some(self)
+    }
+}
+
 /// Read one workspace's agents dashboard: list, open or follow.
 pub(crate) enum ReadDashboard {}
 

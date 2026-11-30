@@ -1592,6 +1592,157 @@ fn log_reads_are_answered_in_request_order() {
     assert_ne!(wait_for_prompt(&mut h, pane, "logs.read"), first);
 }
 
+/// The audit rows that record a use of `logs.read`.
+fn log_read_uses() -> usize {
+    monitor()
+        .host_records()
+        .audit()
+        .iter()
+        .filter(|row| row.kind == "use" && row.actor.label() == PLUGIN)
+        .count()
+}
+
+/// Read the host log once and wait for its text, with no prompt.
+fn poll_log(h: &mut HostHarness, pane: PaneId, replies: usize) {
+    guest_log_read(h, pane);
+    assert!(!python(h, pane).has_pending_capability_prompt());
+    wait_for_title(h, pane, &vec!["log:ok"; replies].join(" "));
+}
+
+/// Following the host log is one admission while a standing grant holds: each
+/// poll asks the live broker and records nothing new. A poll that had to be
+/// admitted again (its grant revoked and given back) is recorded again, and a
+/// replaced guest starts over.
+#[test]
+fn following_the_log_is_one_recorded_admission() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let remember = || {
+        monitor()
+            .remember_plugin_capability(PLUGIN, &root, "logs.read", None)
+            .expect("remember")
+    };
+    let grant = remember();
+    for replies in 1..=4 {
+        poll_log(&mut h, pane, replies);
+    }
+    assert_eq!(log_read_uses(), 1, "four polls, one admission");
+
+    // Another grant is another admission, even with no poll in between.
+    assert!(monitor().revoke_grant_id(&grant).expect("revoke saved"));
+    remember();
+    poll_log(&mut h, pane, 5);
+    poll_log(&mut h, pane, 6);
+    assert_eq!(log_read_uses(), 2);
+
+    // The same question only: another read is admitted for itself.
+    python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
+    wait_for_title(&mut h, pane, &["log:ok"; 7].join(" "));
+    assert_eq!(log_read_uses(), 3);
+
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    assert!(
+        python(&mut h, pane).consent.log_follow.is_none(),
+        "the old guest's admission ends with it"
+    );
+}
+
+/// "Grant once" is one poll: nothing is held for the next.
+#[test]
+fn a_once_grant_is_one_log_poll() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    wait_for_title(&mut h, pane, "log:ok");
+    assert!(python(&mut h, pane).consent.log_follow.is_none());
+    guest_log_read(&mut h, pane);
+    wait_for_prompt(&mut h, pane, "logs.read");
+    h.run_frames(5);
+    assert_eq!(title(&mut h, pane), "log:ok");
+}
+
+/// A pane that moved to another context does not carry its admission along: a
+/// session grant names the context it was given in.
+#[test]
+fn a_held_log_admission_is_for_the_pane_that_was_admitted() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_log_reader(&mut h, dir.path());
+    guest_log_read(&mut h, pane);
+    let pending = wait_for_prompt(&mut h, pane, "logs.read");
+    monitor()
+        .approve_pending(&pending, ApprovalChoice::Session)
+        .expect("allow for the session");
+    python(&mut h, pane).poll_consent();
+    assert!(python(&mut h, pane).consent.log_follow.is_some());
+
+    let (pane_id, context_id) = python(&mut h, pane).pane_owner.expect("owner");
+    python(&mut h, pane).set_pipe_owner(crate::host::scope::Scope::Pane {
+        pane_id,
+        context_id: context_id + 1,
+    });
+    guest_log_read(&mut h, pane);
+    assert_eq!(
+        prompt(&mut h, pane).map(|(_, tool)| tool).as_deref(),
+        Some("logs.read"),
+        "the moved pane asks"
+    );
+}
+
+/// `timer` is implicit when declared (ledger 234 decision 2): nothing is
+/// asked and no row is stored, but each `set_timer` meets a standing denial
+/// live, and `cancel_timer` always runs.
+#[test]
+fn a_declared_timer_is_implicit_until_it_is_denied() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "timer");
+    let set = |h: &mut HostHarness, id: &str| {
+        python(h, pane).handle_message(
+            json!({"type": "set_timer", "timer_id": id, "after_ms": 600_000, "repeat": true}),
+        );
+    };
+    set(&mut h, "first");
+    assert!(python(&mut h, pane).timers.contains_key("first"));
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    assert!(python(&mut h, pane).config.capabilities.is_empty());
+    assert!(!monitor()
+        .grant_store()
+        .records()
+        .iter()
+        .any(|row| row.actor.id() == PLUGIN));
+
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::Timer,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    set(&mut h, "second");
+    assert!(!python(&mut h, pane).timers.contains_key("second"));
+    assert_eq!(wait_for_title(&mut h, pane, "denied:"), "denied:timer");
+    python(&mut h, pane).handle_message(json!({"type": "cancel_timer", "timer_id": "first"}));
+    assert!(python(&mut h, pane).timers.is_empty());
+
+    let other_dir = tempfile::tempdir().expect("plugin dir");
+    let other = open_idle(&mut h, other_dir.path(), "fs.read");
+    python(&mut h, other)
+        .handle_message(json!({"type": "set_timer", "timer_id": "t", "after_ms": 1}));
+    assert!(
+        python(&mut h, other).timers.is_empty(),
+        "undeclared is refused"
+    );
+}
+
 /// Launching stores no row for any consent capability, and neither the
 /// declaration nor a coarse allow row (the kind the launch mint wrote) puts
 /// one in the launch set or answers a use.

@@ -248,10 +248,14 @@ def test_a_refused_read_stops_the_poll_until_r_is_pressed():
             refused="logs.read",
         ),
     )
-    assert "denied" in app._placeholder_text(data)
-    assert "Press r to ask again" in app._placeholder_text(data)
+    text = app._placeholder_text(data)
+    assert text.startswith("Host log access was not allowed. Press r to ask again.")
+    assert "denied" in text  # the host names the way to allow it
     _v3_state._state = StateSnapshot(data, {})
     assert app.update(TimerFired(id=app.TIMER_ID)) == []
+    for _ in range(2):  # follow off and on again
+        effects = app.update(KeyEvent(key="f"))
+        assert not any(isinstance(e, ReadHostLog) for e in effects)
     effects = app.update(KeyEvent(key="r"))
     assert any(isinstance(e, ReadHostLog) for e in effects)
 

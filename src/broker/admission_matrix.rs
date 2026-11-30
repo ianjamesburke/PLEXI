@@ -70,11 +70,13 @@ pub(crate) enum Family {
     Pipes,
     Notify,
     HostRead,
+    /// A client connection to an MCP server the person configured.
+    Mcp,
     PluginTools,
 }
 
 impl Family {
-    pub(crate) const ALL: [Family; 13] = [
+    pub(crate) const ALL: [Family; 14] = [
         Family::FsRead,
         Family::FsWrite,
         Family::Network,
@@ -87,6 +89,7 @@ impl Family {
         Family::Pipes,
         Family::Notify,
         Family::HostRead,
+        Family::Mcp,
         Family::PluginTools,
     ];
 }
@@ -156,8 +159,9 @@ pub(crate) enum Mech {
     PythonLaunchSet,
     /// `WasmPane`'s own `pending_capability_prompts` queue.
     WasmQueue,
-    /// `consent::gate`'s pre-checks (stint 1489): a Python consent capability
-    /// the manifest does not declare is refused before the broker is asked.
+    /// The checks in `consent.rs` that no exact grant answers: an undeclared
+    /// capability is refused before the broker is asked (stint 1489), and a
+    /// capability implicit when declared meets only a standing denial.
     PythonConsent,
     /// `PermissionMonitor::admit*` exact evaluation.
     MonitorAdmit,
@@ -272,13 +276,13 @@ const PY_NOTIFY: [Cell; 10] = [
     deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON),
 ];
 
-// Python typed CLI operation: `cli.operations` must be in the launch set
-// (stage 1, auto-minted when declared because it only lets the plugin ask),
-// then each invocation is admitted by the monitor against the exact operation
-// binding (stage 2). Grant states apply to the stage-2 operation grant.
+// Python typed CLI operation: `cli.operations` is implicit when declared
+// (stage 1, because it only lets the plugin ask), then each invocation is
+// admitted by the monitor against the exact operation binding (stage 2). Grant
+// states apply to the stage-2 operation grant.
 #[rustfmt::skip]
 const PY_CLI_OPERATION: [Cell; 10] = [
-    deny(PYSET), admit(ADMIT), ask(ADMIT), admit(ADMIT), ask(ADMIT),
+    deny(PYCON), admit(ADMIT), ask(ADMIT), admit(ADMIT), ask(ADMIT),
     admit(ADMIT), deny(ADMIT), ask(ADMIT), ask(ADMIT), ask(ADMIT),
 ];
 
@@ -353,7 +357,7 @@ const fn na(runtime: Runtime, family: Family, reason: &'static str) -> Line {
 use Family as F;
 use Runtime as R;
 
-/// The matrix. 3 runtimes x 13 families x 10 grant states.
+/// The matrix. 3 runtimes x 14 families x 10 grant states.
 pub(crate) const TABLE: &[Line] = &[
     // ── Python plugin (LivePythonPane) ───────────────────────────────────────
     line(R::Python, F::FsRead, &["fs.read", "fs.pick"], PY_CONSENT),
@@ -372,7 +376,8 @@ pub(crate) const TABLE: &[Line] = &[
     ),
     line(R::Python, F::Pipes, &["pipe.open"], PY_NON_SENSITIVE),
     line(R::Python, F::Notify, &["notify"], PY_NOTIFY),
-    line(R::Python, F::HostRead, &["logs.read", "mcp.client"], PY_NON_SENSITIVE),
+    line(R::Python, F::HostRead, &["logs.read"], PY_CONSENT),
+    line(R::Python, F::Mcp, &["mcp.client"], PY_NON_SENSITIVE),
     na(R::Python, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── Native WASM plugin (WasmPane) ────────────────────────────────────────
     line(R::Wasm, F::FsRead, &["fs:read:<ws>"], WASM_CONSENT),
@@ -386,7 +391,8 @@ pub(crate) const TABLE: &[Line] = &[
     line(R::Wasm, F::Panes, &["open-pane", "spawn.plugin"], WASM_CONSENT),
     na(R::Wasm, F::Pipes, "pipe.open is granted at load through Grants (manifest pipe.open), not request-capability"),
     line(R::Wasm, F::Notify, &["notify"], WASM_CONSENT),
-    na(R::Wasm, F::HostRead, "the WIT surface has no host log or MCP effect"),
+    na(R::Wasm, F::HostRead, "the WIT surface has no host log effect"),
+    na(R::Wasm, F::Mcp, "the WIT surface has no MCP effect"),
     na(R::Wasm, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── CLI/agent adapter (ActorType::Agent) ─────────────────────────────────
     na(R::Agent, F::FsRead, "the harness reads files natively; no brokered read tool exists"),
@@ -401,6 +407,7 @@ pub(crate) const TABLE: &[Line] = &[
     na(R::Agent, F::Pipes, "agents have no directed-pipe effect; pipes are plugin-to-plugin"),
     na(R::Agent, F::Notify, "plexi notify has no admission call site"),
     na(R::Agent, F::HostRead, "plexi log reads have no admission call site"),
+    na(R::Agent, F::Mcp, "agents hold their own MCP connections; no brokered connection exists"),
     line(R::Agent, F::PluginTools, &["probe.add"], EXACT),
 ];
 
@@ -445,7 +452,7 @@ pub(crate) const PYTHON_UNPROBED: &[(&str, &str)] = &[
     ),
     (
         "timer",
-        "not consulted through LivePythonPane::has_capability",
+        "implicit when declared (consent::IMPLICIT_CAPABILITIES); pinned by consent_tests",
     ),
     (
         "audio.record",
@@ -508,6 +515,7 @@ pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
     (R::Python, F::Pipes, "python_runtime_admission_matrix"),
     (R::Python, F::Notify, "python_runtime_admission_matrix"),
     (R::Python, F::HostRead, "python_runtime_admission_matrix"),
+    (R::Python, F::Mcp, "python_runtime_admission_matrix"),
     (R::Wasm, F::FsRead, "wasm_runtime_admission_matrix"),
     // The live FileWrite driver covers remembered and revoked grants.
     // The request driver covers the other grant states.
@@ -759,7 +767,7 @@ fn matrix_has_one_line_per_runtime_and_family_and_every_line_is_driven() {
             }
         }
     }
-    assert_eq!(TABLE.len(), 39);
+    assert_eq!(TABLE.len(), 42);
 }
 
 #[test]
@@ -1663,7 +1671,7 @@ fn cutover_cells_are_enumerated() {
     ];
     let expected = [
         ("Python/Pipes/pipe.open", PYTHON_STATES),
-        ("Python/HostRead/logs.read, mcp.client", PYTHON_STATES),
+        ("Python/Mcp/mcp.client", PYTHON_STATES),
         ("Wasm/FsRead/fs:read:<ws>", WASM_STATES),
         ("Wasm/FsWrite/fs:write:<ws>", WASM_STATES),
         ("Wasm/Network/net:fetch:api.test", WASM_STATES),

@@ -957,6 +957,17 @@ pub(crate) struct Approved {
 }
 
 impl Approved {
+    /// Keep this approval for later uses of the same question: it stands only
+    /// while `grant_id` itself does. False when it rests on a claimed once
+    /// grant, which is one use.
+    pub(super) fn hold_to(&mut self, grant_id: &str) -> bool {
+        if grant_id.is_empty() || !self.request.operation_id.is_empty() {
+            return false;
+        }
+        self.required_grant = Some(grant_id.to_string());
+        true
+    }
+
     /// An outside process's one-use claim of `tool`: a standing or session
     /// row never reaches here, since another process sharing the external
     /// principal could reuse it.
@@ -5666,6 +5677,23 @@ impl PermissionMonitor {
             granted.into_iter().collect(),
             blocked.into_iter().collect(),
             mint,
+        )
+    }
+
+    /// Whether a standing denial (or an explicit ask) withholds `capability_id`
+    /// from a plugin that declares it: the launch rule, read live. For the
+    /// capabilities that are implicit when declared (stint 1238).
+    pub(crate) fn withholds_capability(
+        &self,
+        plugin_id: &str,
+        workspace_root: &Path,
+        capability_id: &str,
+    ) -> bool {
+        let ws = crate::platform::path::canonical_or_self(workspace_root);
+        let now = self.now_secs();
+        matches!(
+            stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now),
+            Some(Decision::Deny | Decision::Ask)
         )
     }
 
