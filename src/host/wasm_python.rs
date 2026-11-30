@@ -1563,7 +1563,12 @@ pub struct LivePythonPane {
     /// per-pane, live for the pane's lifetime (deliberately kept across
     /// hot-reload `relaunch`), and are never persisted.
     granted_fs_roots: Vec<PathBuf>,
-    pending_commands: Vec<crate::app::view_trait::ViewCommand>,
+    /// Commands the host has not drained. A protected one carries the
+    /// admission its drain commits.
+    pending_commands: Vec<(
+        crate::app::view_trait::ViewCommand,
+        Option<consent::Admitted>,
+    )>,
     /// Stint 0426: `ui()`'s caller (`tiling.rs`/`render.rs`) removes a queued
     /// `PendingPaneClick` from `PlexiApp::pending_pane_clicks` *before*
     /// calling `ui()`, so this is the pane's only chance to consume it. `ui()`
@@ -4212,6 +4217,12 @@ impl LivePythonPane {
                     if let Some(capability) =
                         required_capability_for_python_plugin_command(&command)
                     {
+                        if consent::is_consent_capability(capability) {
+                            if let Some(admitted) = self.consent_gate(capability, &message) {
+                                self.run_consented(capability, &message, admitted);
+                            }
+                            return;
+                        }
                         if !self.has_capability(capability) {
                             log::info!(
                                 "plugin::{}: {} denied: missing capability {capability}",
@@ -4248,11 +4259,7 @@ impl LivePythonPane {
                             return;
                         }
                     }
-                    // Python notifications are denied for every plugin today
-                    // (admission matrix row Python/Notify); should that change,
-                    // the text is already made safe here.
-                    sanitize_guest_notification(&self.plugin_id, &mut command);
-                    self.pending_commands.push(command);
+                    self.pending_commands.push((command, None));
                 }
                 Ok(None) => self.warn_unhandled_cpython_message(&message),
                 Err(error) => log::warn!(
@@ -4412,26 +4419,51 @@ impl LivePythonPane {
         message: &Value,
     ) {
         if let Some(admitted) = self.consent_gate(capability.as_str(), message) {
-            self.run_consented(capability.as_str(), message, &admitted);
+            self.run_consented(capability.as_str(), message, admitted);
         }
     }
 
     /// Run an admitted consent request's effect. A grant withdrawn since the
     /// admission refuses it.
-    fn run_consented(&mut self, capability: &str, message: &Value, admitted: &consent::Admitted) {
+    fn run_consented(&mut self, capability: &str, message: &Value, admitted: consent::Admitted) {
         let ran = match message.get("type").and_then(Value::as_str) {
-            Some("http_request") => self.run_http_request(message, admitted),
-            Some("file_read") => self.run_file_read(message, admitted),
-            Some("file_write") => self.run_file_write(message, admitted),
-            Some("open_file_picker") => self.run_open_file_picker(message, admitted),
-            _ => admitted.commit().map(|_live| {
+            Some("http_request") => self.run_http_request(message, &admitted),
+            Some("file_read") => self.run_file_read(message, &admitted),
+            Some("file_write") => self.run_file_write(message, &admitted),
+            Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
+            Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
                 );
             }),
+            _ => {
+                self.queue_admitted_command(message, admitted);
+                Ok(())
+            }
         };
         if let Err(refusal) = ran {
             self.refuse_consent(capability, message, &refusal);
+        }
+    }
+
+    /// Queue an admitted pane command for the dispatcher, which takes it only
+    /// while its grant stands ([`Self::take_pending_commands`]).
+    fn queue_admitted_command(&mut self, message: &Value, admitted: consent::Admitted) {
+        match plugin_command_from_python_message(&self.plugin_id, message) {
+            Ok(Some(mut command)) => {
+                sanitize_guest_notification(&self.plugin_id, &mut command);
+                log::info!(
+                    "plugin::{}: queued admitted command {}",
+                    self.plugin_id,
+                    command.verb()
+                );
+                self.pending_commands.push((command, Some(admitted)));
+            }
+            // Parsed once already, before it was gated.
+            Ok(None) | Err(_) => log::error!(
+                "plugin::{}: admitted message no longer parses as a command",
+                self.plugin_id
+            ),
         }
     }
 
@@ -4503,7 +4535,7 @@ impl LivePythonPane {
                         entry.capability,
                         pending_id.as_deref().unwrap_or("none")
                     );
-                    self.run_consented(&entry.capability, &entry.message, &admitted);
+                    self.run_consented(&entry.capability, &entry.message, admitted);
                 }
                 consent::Gate::Waiting(next) => {
                     self.consent.waiting.insert(
@@ -5381,7 +5413,7 @@ impl LivePythonPane {
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
             if let Some(admitted) = self.consent_gate(&capability, message) {
-                self.run_consented(&capability, message, &admitted);
+                self.run_consented(&capability, message, admitted);
             }
             return;
         }
@@ -6137,7 +6169,18 @@ impl LivePythonPane {
         self.runtime.stdin.clone()
     }
     pub fn take_pending_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
-        std::mem::take(&mut self.pending_commands)
+        let mut commands = Vec::new();
+        for (command, admitted) in std::mem::take(&mut self.pending_commands) {
+            if let Some(admitted) = admitted {
+                if let Err(refusal) = admitted.commit() {
+                    let capability = admitted.capability().to_string();
+                    self.refuse_consent(&capability, &Value::Null, &refusal);
+                    continue;
+                }
+            }
+            commands.push(command);
+        }
+        commands
     }
 
     /// Service the guest while the pane is not rendering (stint 0688).
@@ -6394,7 +6437,7 @@ impl LivePythonPane {
     /// admission, without draining it.
     #[cfg(test)]
     pub fn queue_guest_command_for_test(&mut self, command: crate::app::view_trait::ViewCommand) {
-        self.pending_commands.push(command);
+        self.pending_commands.push((command, None));
     }
     #[cfg(test)]
     pub fn record_runtime_stderr_for_test(&mut self, stderr: &str) {
@@ -6503,7 +6546,7 @@ impl LivePythonPane {
         }
         let dropped = std::mem::take(&mut self.pending_commands);
         if !dropped.is_empty() {
-            let verbs: Vec<&str> = dropped.iter().map(|c| c.verb()).collect();
+            let verbs: Vec<&str> = dropped.iter().map(|(c, _)| c.verb()).collect();
             log::info!(
                 "plugin::{}: relaunch dropped {} command(s) the old guest queued: {verbs:?}",
                 self.plugin_id,
@@ -7131,8 +7174,11 @@ fn required_capability_for_python_plugin_command(
             request: plexi_protocol::HostRequest::FocusPane { .. },
             ..
         } => Some(Capability::PanesControl.as_str()),
-        // Raw WASM capability string, not a `Capability` variant (same literal as WIT).
-        ViewCommand::ShowNotification { .. } => Some("notify"),
+        ViewCommand::ShowNotification { .. } => Some(consent::NOTIFY),
+        // Dispatch refuses both anyway: the bridge names no sending pane (stint 1277).
+        ViewCommand::InsertPathToken { .. } | ViewCommand::RequestCommandPreview { .. } => {
+            Some(Capability::TerminalBindings.as_str())
+        }
         // Pipes reach other panes: both directed-pipe effects need `pipe.open`.
         ViewCommand::OpenDirectedPipe { .. } | ViewCommand::DeliverPipeMessage { .. } => {
             Some(Capability::PipeOpen.as_str())
@@ -14093,7 +14139,8 @@ default = true
                     call_id: "pycap_matrix",
                     waiting: 0,
                 };
-                if !matrix::plugin_declares(state) {
+                if declared.is_empty() {
+                    matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
                     let outcome = match consent::gate(Some(&monitor), &request) {
                         consent::Gate::Refused(_) => Outcome::Deny,
                         consent::Gate::Waiting(_) => Outcome::Ask,
@@ -14169,13 +14216,12 @@ default = true
         assert_eq!(checked, 15 * matrix::STATES.len());
     }
 
-    /// Characterisation pin (stint 1238 step 1 review): `insert_path_token` and
-    /// `command_preview` have no capability gate. They stay refused only because
-    /// the Python bridge emits `sender_pane_id: 0`, which the dispatch link check
-    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects. Tracing
-    /// the principal from `pane_owner` must not change either.
+    /// `insert_path_token` and `command_preview` need `terminal.bindings`
+    /// (stint 1238), and stay refused after it is allowed because the Python
+    /// bridge emits `sender_pane_id: 0`, which the dispatch link check
+    /// (`dispatch_insert_path_token`, `dispatch_command_preview`) rejects.
     #[test]
-    fn python_path_token_and_command_preview_keep_sender_zero_and_no_gate() {
+    fn python_path_token_and_command_preview_keep_sender_zero_behind_the_gate() {
         use crate::app::view_trait::ViewCommand;
 
         let insert = plugin_command_from_python_message("test-plugin", &json!({
@@ -14183,7 +14229,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&insert).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&insert),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             insert,
             ViewCommand::InsertPathToken {
@@ -14197,7 +14246,10 @@ default = true
         }))
         .unwrap()
         .unwrap();
-        assert!(required_capability_for_python_plugin_command(&preview).is_none());
+        assert_eq!(
+            required_capability_for_python_plugin_command(&preview),
+            Some("terminal.bindings")
+        );
         assert!(matches!(
             preview,
             ViewCommand::RequestCommandPreview {

@@ -1338,7 +1338,7 @@ fn every_effect_body_refuses_a_use_revoked_after_its_admission() {
     let mut expected = Vec::new();
     for (capability, resource, message, reply) in cases {
         let admitted = admit_then_revoke(&mut h, pane, capability, resource, &message);
-        python(&mut h, pane).run_consented(capability, &message, &admitted);
+        python(&mut h, pane).run_consented(capability, &message, admitted);
         expected.push(reply);
         assert_eq!(
             wait_for_title(&mut h, pane, &expected.join(" ")),
@@ -1524,5 +1524,142 @@ fn a_full_pane_still_runs_an_allowed_effect() {
     assert_eq!(
         python(&mut h, pane).consent.waiting.len(),
         consent::MAX_PARKED
+    );
+}
+
+/// The protected pane commands: capability, guest message, and the command
+/// the dispatcher is handed.
+fn pane_commands() -> [(&'static str, serde_json::Value, &'static str); 5] {
+    [
+        (
+            "spawn.plugin",
+            json!({"type": "spawn_view", "plugin_id": "calc"}),
+            "SpawnView",
+        ),
+        (
+            "panes.spawn",
+            json!({"type": "spawn_pane", "plugin_id": "calc", "layout": "split_h"}),
+            "SpawnPane",
+        ),
+        (
+            "panes.control",
+            json!({"type": "focus_pane", "pane_id": 1}),
+            "ForwardPaneRequest",
+        ),
+        (
+            "terminal.bindings",
+            json!({"type": "insert_path_token", "terminal_pane_id": 1, "path": "x"}),
+            "InsertPathToken",
+        ),
+        (
+            "terminal.bindings",
+            json!({"type": "command_preview", "terminal_pane_id": 1, "command": "ls"}),
+            "RequestCommandPreview",
+        ),
+    ]
+}
+
+const PANE_CAPABILITIES: &str =
+    "spawn.plugin\", \"panes.spawn\", \"panes.control\", \"terminal.bindings";
+
+/// The commands the dispatcher would take from `pane` now. Runs no frame, so
+/// nothing dispatches them.
+fn taken(h: &mut HostHarness, pane: PaneId) -> Vec<&'static str> {
+    python(h, pane)
+        .take_pending_commands()
+        .iter()
+        .map(|command| command.verb())
+        .collect()
+}
+
+/// Stint 1238 slice 4b. A declared pane command asks at its first use and is
+/// handed to the dispatcher only once allowed; after a revoke the next one, in
+/// the same pane, asks again.
+#[test]
+fn a_pane_command_asks_at_use_and_again_after_a_revoke() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    for (capability, message, verb) in pane_commands() {
+        python(&mut h, pane).handle_message(message.clone());
+        assert!(taken(&mut h, pane).is_empty(), "{verb} before the answer");
+        let (pending, tool) = prompt(&mut h, pane).expect("the command asks");
+        assert_eq!(tool, capability, "{verb}");
+
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .expect("always allow");
+        python(&mut h, pane).poll_consent();
+        assert_eq!(taken(&mut h, pane), [verb]);
+        python(&mut h, pane).handle_message(message.clone());
+        assert_eq!(taken(&mut h, pane), [verb], "a standing grant asks nothing");
+
+        revoke_allow(capability);
+        python(&mut h, pane).handle_message(message);
+        assert!(taken(&mut h, pane).is_empty(), "{verb} after the revoke");
+        let (pending, tool) = prompt(&mut h, pane).expect("the command asks again");
+        assert_eq!(tool, capability, "{verb}");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Deny)
+            .expect("deny");
+        python(&mut h, pane).poll_consent();
+        assert!(taken(&mut h, pane).is_empty(), "{verb} after the denial");
+    }
+}
+
+/// "Grant once" hands over exactly one command, and a revoke that lands after
+/// the admission and before the dispatcher takes it stops it.
+#[test]
+fn a_pane_command_is_handed_over_once_and_only_while_allowed() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    for (capability, message, verb) in pane_commands() {
+        python(&mut h, pane).handle_message(message.clone());
+        python(&mut h, pane).handle_message(message.clone());
+        let (pending, _) = prompt(&mut h, pane).expect("the command asks");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Once)
+            .expect("grant once");
+        python(&mut h, pane).poll_consent();
+        assert_eq!(taken(&mut h, pane), [verb], "one command, not two");
+        let (pending, _) = prompt(&mut h, pane).expect("the second asks");
+        monitor()
+            .approve_pending(&pending, ApprovalChoice::Deny)
+            .expect("deny");
+        python(&mut h, pane).poll_consent();
+
+        let root = python(&mut h, pane).config.workspace_root.clone();
+        monitor()
+            .remember_plugin_capability(PLUGIN, &root, capability, None)
+            .expect("remember");
+        python(&mut h, pane).handle_message(message);
+        assert!(!python(&mut h, pane).has_pending_capability_prompt());
+        revoke_allow(capability);
+        assert!(taken(&mut h, pane).is_empty(), "{verb} was revoked");
+    }
+    // The denied second command, then the withdrawn one.
+    wait_for_title(&mut h, pane, "denied:spawn.plugin denied:spawn.plugin");
+}
+
+/// `notify` cannot be declared, so a notification is refused before anyone is
+/// asked, whatever is stored, and the plugin hears the refusal.
+#[test]
+fn a_notification_is_refused_as_undeclared() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "notify", None)
+        .expect("remember");
+    python(&mut h, pane).handle_message(
+        json!({"type": "show_notification", "notify_id": "n", "title": "t", "body": "b"}),
+    );
+    assert!(taken(&mut h, pane).is_empty());
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    assert_eq!(
+        wait_for_title(&mut h, pane, "denied:notify"),
+        "denied:notify"
     );
 }

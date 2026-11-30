@@ -23,22 +23,33 @@ use crate::host::guest_text;
 /// of them enters the launch set, and declaring one mints no grant. Every
 /// other capability keeps the launch-set rule until stint 1238 moves all of
 /// them to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 5] = [
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 11] = [
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
     Capability::FsPick,
     Capability::AiQuery,
+    Capability::SpawnView,
+    Capability::PanesSpawn,
+    Capability::PanesRead,
+    Capability::PanesControl,
+    Capability::TerminalBindings,
+    Capability::PermissionsManage,
 ];
+
+/// The raw id `show_notification` needs. It is not a [`Capability`], so no
+/// manifest can declare it and the gate refuses it as undeclared.
+pub(crate) const NOTIFY: &str = "notify";
 
 /// Asks one pane may wait on at once. A plugin that keeps asking (a poll
 /// timer) cannot grow the list without bound.
 pub(crate) const MAX_PARKED: usize = 32;
 
 pub(crate) fn is_consent_capability(capability: &str) -> bool {
-    CONSENT_CAPABILITIES
-        .iter()
-        .any(|candidate| candidate.as_str() == capability)
+    capability == NOTIFY
+        || CONSENT_CAPABILITIES
+            .iter()
+            .any(|candidate| candidate.as_str() == capability)
 }
 
 /// Why a consent capability was refused. Each reason has its own way back.
@@ -139,6 +150,10 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
+    pub(crate) fn capability(&self) -> &str {
+        &self.capability
+    }
+
     /// Ask the live broker again as the effect is handed over: bytes to the
     /// guest, a write to disk, a request to the network. The guard holds off
     /// revoke and reset until it is dropped; never hold it across a blocking

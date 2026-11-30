@@ -239,7 +239,6 @@ const ONCE_REPLAY: &str = "ask: a consumed one-shot must not authorize again";
 const STALE_SESSION: &str = "ask: a grant from an earlier host session must not authorize";
 const REMINT: &str = "ask: the manifest must not re-mint an allow after revoke or expiry";
 const MANIFEST_MINT: &str = "ask: a manifest declaration must not mint an allow";
-const PY_NO_ASK: &str = "ask (waiting_for_approval): Python has no consent path and hard-denies";
 const RUNTIME_QUEUE: &str = "ask through a broker pending request, not the WasmPane queue";
 
 // Column order for every row below (see STATES):
@@ -253,14 +252,6 @@ const PY_NON_SENSITIVE: [Cell; 10] = [
     admit(ROW), deny(ROW), admit(MINT).cut(REMINT), admit(MINT).cut(REMINT), admit(MINT).cut(MANIFEST_MINT),
 ];
 
-// Declared sensitive manifest capability, Python.
-// CUTOVER: once-used and stale session admit; revoked, expired and manifest-only hard-deny.
-#[rustfmt::skip]
-const PY_SENSITIVE: [Cell; 10] = [
-    deny(PYSET), admit(ROW), admit(ROW).cut(ONCE_REPLAY), admit(ROW), admit(ROW).cut(STALE_SESSION),
-    admit(ROW), deny(ROW), deny(PYSET).cut(PY_NO_ASK), deny(PYSET).cut(PY_NO_ASK), deny(PYSET).cut(PY_NO_ASK),
-];
-
 // Python consent capability (`consent::CONSENT_CAPABILITIES`; stints 1489 and
 // 1238). Undeclared is refused by the pane's gate; every declared use is an
 // exact broker request (`admit_plugin_use`), so a once grant is spent, a stale
@@ -272,13 +263,13 @@ const PY_CONSENT: [Cell; 10] = [
     admit(ADMIT), deny(ADMIT), ask(ADMIT), ask(ADMIT), ask(ADMIT),
 ];
 
-// `notify` is a raw WASM id, not a `Capability`, so it can never enter the
-// Python launch set: `ShowNotification` is denied in every state, even with a
-// stored allow. Not a widening, so not marked; reported as a finding.
+// `notify` is a raw WASM id, not a `Capability`, so no Python manifest can
+// declare it: `ShowNotification` is refused as undeclared in every state, even
+// with a stored allow.
 #[rustfmt::skip]
 const PY_NOTIFY: [Cell; 10] = [
-    deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET),
-    deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET), deny(PYSET),
+    deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON),
+    deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON), deny(PYCON),
 ];
 
 // Python typed CLI operation: `cli.operations` must be in the launch set
@@ -377,7 +368,7 @@ pub(crate) const TABLE: &[Line] = &[
         R::Python,
         F::Panes,
         &["panes.read", "panes.control", "panes.spawn", "spawn.plugin", "terminal.bindings", "permissions.manage"],
-        PY_SENSITIVE,
+        PY_CONSENT,
     ),
     line(R::Python, F::Pipes, &["pipe.open"], PY_NON_SENSITIVE),
     line(R::Python, F::Notify, &["notify"], PY_NOTIFY),
@@ -427,7 +418,7 @@ pub(crate) const INSTALL_YES: &[(Runtime, Family, &[&str], Cell)] = &[
         R::Python,
         F::Panes,
         &["spawn.plugin"],
-        deny(PYSET).cut(PY_NO_ASK),
+        ask(ADMIT),
     ),
     (
         R::Wasm,
@@ -1671,7 +1662,6 @@ fn cutover_cells_are_enumerated() {
         "ManifestOnly",
     ];
     let expected = [
-        ("Python/Panes/panes.read, panes.control, panes.spawn, spawn.plugin, terminal.bindings, permissions.manage", PYTHON_STATES),
         ("Python/Pipes/pipe.open", PYTHON_STATES),
         ("Python/HostRead/logs.read, mcp.client", PYTHON_STATES),
         ("Wasm/FsRead/fs:read:<ws>", WASM_STATES),
@@ -1681,7 +1671,6 @@ fn cutover_cells_are_enumerated() {
         ("Wasm/Clipboard/clipboard.read, clipboard.write", WASM_STATES),
         ("Wasm/Panes/open-pane, spawn.plugin", WASM_STATES),
         ("Wasm/Notify/notify", WASM_STATES),
-        ("Python/Panes/spawn.plugin", &["InstallYes"]),
         ("Wasm/Panes/open-pane, spawn.plugin", &["InstallYes"]),
         ("Wasm/FsWrite/fs:write:<ws>", &["OpenPaneAfterRevoke"]),
     ]
@@ -1763,23 +1752,25 @@ fn install_yes_probe() {
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
         for probe in *ids {
             let outcome = match runtime {
+                // A declared consent capability is decided at each use.
                 Runtime::Python => {
-                    let cap = crate::app::permissions::Capability::try_from(*probe).unwrap();
-                    let declared = std::iter::once(cap).collect();
-                    let granted = monitor
-                        .materialize_plugin_permissions(
-                            &super::principal::PluginInstance::new(id.as_str(), None),
-                            &cwd,
-                            &declared,
-                            Vec::new(),
-                        )
-                        .capabilities
-                        .contains(&cap);
-                    if granted {
-                        Outcome::Admit
-                    } else {
-                        Outcome::Deny
-                    }
+                    assert!(crate::host::wasm_python::is_consent_capability(probe));
+                    outcome_of(&monitor.admit_plugin_capability(
+                        AdmitRequest {
+                            call_id: "install-yes",
+                            tool: probe,
+                            input_json: "{}",
+                            principal: &Principal::plugin_in_pane(id.as_str(), 4),
+                            actor_scope: ActorScope::User,
+                            trust_origin: "host",
+                            workspace_root: &cwd,
+                            context_id: 9,
+                            package_id: "",
+                            instance_id: 4,
+                            target_type: TargetType::Capability,
+                        },
+                        "install --yes probe",
+                    ))
                 }
                 _ => {
                     let declared = std::iter::once(probe.to_string()).collect();

@@ -2602,7 +2602,7 @@ mod plugin_install_workspace_tests {
             version: "0.1.0".to_string(),
             runtime: PackageRuntime::Python,
             entry: "main.py".to_string(),
-            capabilities: vec![Capability::Timer, Capability::FsRead, Capability::SpawnView],
+            capabilities: vec![Capability::Timer, Capability::SpawnView, Capability::SecretsGet],
             wasm_required_capabilities: Vec::new(),
             wasm_optional_capabilities: Vec::new(),
             file_count: 1,
@@ -2612,7 +2612,7 @@ mod plugin_install_workspace_tests {
         };
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs it gets timer automatically; fs.read wait for your approval at each use you have not allowed; spawn.plugin stay withheld: Python plugins cannot ask for them yet."
+            "Installing grants no permissions. When 'p' first runs it gets timer automatically; spawn.plugin wait for your approval at each use you have not allowed; secrets.get stay withheld: Python plugins cannot ask for them yet."
         );
         report.runtime = PackageRuntime::Wasm;
         report.capabilities = Vec::new();
