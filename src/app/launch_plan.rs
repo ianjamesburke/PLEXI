@@ -3095,6 +3095,32 @@ mod tests {
         );
     }
 
+    /// Renaming a project on the same disk keeps its terminals' secrets.
+    #[test]
+    fn launch_plan_terminal_secrets_follow_a_same_disk_move() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let before = parent.path().join(format!("before-{}", uuid::Uuid::new_v4()));
+        let after = parent.path().join("after");
+        let secret = "PLEXI_TEST_MOVED_FOLDER_SECRET_1878";
+        terminal_secret_workspace(&before, secret);
+        h.app.set_context_root(before.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(launch_observed(&mut h, &launch).env.contains_key(secret));
+
+        std::fs::rename(&before, &after).unwrap();
+        h.app.set_context_root(after.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let moved = launch_observed(&mut h, &launch);
+        assert!(moved.reads.iter().any(|(kind, root)| *kind == "terminal"
+            && *root == crate::platform::path::canonical_or_self(&after)));
+        assert_eq!(
+            moved.env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE)
+        );
+    }
+
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
