@@ -443,25 +443,24 @@ fn inventory_for_scope(
     })
 }
 
-/// Why this target's secrets cannot be used or changed, when its folder is not
-/// approved. Files the folder's ask.
-pub(crate) fn held_notice(target: &SecretTarget) -> Result<Option<String>, String> {
+/// Whether this target's secrets cannot be used or changed because its folder
+/// is not approved. Files the folder's ask.
+pub(crate) fn folder_held(target: &SecretTarget) -> Result<bool, String> {
     let SecretTarget::Workspace { id, root } = target else {
-        return Ok(None);
+        return Ok(false);
     };
     let host = host_process()?;
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir())?;
     Ok(
         match super::bind_workspace(&monitor, super::system_store(&host), id, root, 0)? {
-            FolderAccess::Bound(_) | FolderAccess::Empty { new_id: true } => None,
+            FolderAccess::Bound(_) | FolderAccess::Empty { new_id: true } => false,
             FolderAccess::Empty { new_id: false } => {
-                let held = HeldFolder::for_save(&monitor, id, root);
-                held.ask_in_passing(&monitor);
-                Some(held.message())
+                HeldFolder::for_save(&monitor, id, root).ask_in_passing(&monitor);
+                true
             }
             FolderAccess::Held(held) => {
                 held.ask_in_passing(&monitor);
-                Some(held.message())
+                true
             }
         },
     )

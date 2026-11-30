@@ -9,6 +9,9 @@ use std::sync::{
     mpsc, Arc,
 };
 
+const HELD_NOTICE: &str =
+    "Workspace secrets are held back from this folder. Allow or deny it in Needs you (Cmd+I).";
+
 struct PendingImport {
     target: SecretTarget,
     receiver: mpsc::Receiver<crate::host::services::FilePickOutcome>,
@@ -32,8 +35,8 @@ pub struct SecretsView {
     pending_import: Option<PendingImport>,
     picker: Arc<dyn crate::host::services::PickerService>,
     terminal_inject: Vec<String>,
-    /// Why this folder's workspace secrets are held back.
-    held: Option<(SecretTarget, String)>,
+    /// The workspace whose secrets are held back from this folder.
+    held: Option<SecretTarget>,
     status_msg: String,
 }
 
@@ -92,9 +95,9 @@ impl SecretsView {
         }
         self.terminal_inject.clear();
         match manager::workspace_target(&self.cwd) {
-            Ok(Some(target)) => match manager::held_notice(&target) {
-                Ok(Some(held)) => self.held = Some((target, held)),
-                Ok(None) => self.load_terminal_inject(&target),
+            Ok(Some(target)) => match manager::folder_held(&target) {
+                Ok(true) => self.held = Some(target),
+                Ok(false) => self.load_terminal_inject(&target),
                 Err(error) => self.report_error(error),
             },
             Ok(None) => {}
@@ -111,7 +114,7 @@ impl SecretsView {
     }
 
     fn approved_since_held(&self) -> bool {
-        let Some((SecretTarget::Workspace { id, root }, _)) = &self.held else {
+        let Some(SecretTarget::Workspace { id, root }) = &self.held else {
             return false;
         };
         crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
@@ -494,8 +497,8 @@ impl SecretsView {
 
     fn toggle_terminal_env(&mut self, name: &str, root: &Path) {
         self.refresh();
-        if let Some((_, held)) = self.held.clone() {
-            return self.report_error(held);
+        if self.held.is_some() {
+            return self.report_error(HELD_NOTICE.into());
         }
         let enabled = !self.terminal_inject.iter().any(|key| key == name);
         match crate::workspace::secrets::write_terminal_env_inject(root, name, enabled) {
@@ -654,8 +657,8 @@ impl View for SecretsView {
             }
             // Fixed status space keeps async import completion from moving rows.
             labels::description_label(ui, if self.status_msg.is_empty() { "Values stay hidden. Permissions apply per caller." } else { &self.status_msg }, colors);
-            if let Some((_, held)) = &self.held {
-                labels::description_label(ui, held, colors);
+            if self.held.is_some() {
+                labels::description_label(ui, HELD_NOTICE, colors);
             }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("secrets_body").show(ui, |ui| {
@@ -793,7 +796,7 @@ mod tests {
         h.run_steps(4);
         assert!(h
             .harness()
-            .query_by_label_contains("Secrets are held back from")
+            .query_by_label_contains("held back from this folder")
             .is_some());
         h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
         h.harness()
@@ -805,7 +808,7 @@ mod tests {
         h.run_steps(4);
         assert!(h
             .harness()
-            .query_by_label_contains("Secrets are held back from")
+            .query_by_label_contains("held back from this folder")
             .is_none());
     }
 

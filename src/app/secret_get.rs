@@ -197,9 +197,11 @@ impl PlexiApp {
                     name,
                     discovery_root.as_deref(),
                     &subject.principal(),
-                    &monitor,
+                    &FolderGate {
+                        monitor: &monitor,
+                        wait: &|held| wait.approved(held),
+                    },
                     &host,
-                    &|held| wait.approved(held),
                 ) {
                     Ok(target) => work(
                         SecretRequest {
@@ -262,8 +264,12 @@ impl From<String> for TargetError {
     }
 }
 
-/// Waits for a held folder's ask to be answered.
-type AwaitFolder<'a> = &'a dyn Fn(HeldFolder) -> Result<(), TargetError>;
+/// The approved-folder list, and how this caller waits for a held folder's
+/// ask to be answered.
+struct FolderGate<'a> {
+    monitor: &'a PermissionMonitor,
+    wait: &'a dyn Fn(HeldFolder) -> Result<(), TargetError>,
+}
 
 /// Scope requested on the wire. Folder discovery runs on the secret worker.
 #[derive(Debug)]
@@ -333,11 +339,11 @@ impl SecretAsk {
         name: String,
         discovery_root: Option<&Path>,
         principal: &Principal,
-        monitor: &PermissionMonitor,
+        gate: &FolderGate<'_>,
         host: &HostProcess,
-        await_folder: AwaitFolder<'_>,
     ) -> Result<SecretTarget, serde_json::Value> {
-        self.target_for(tool, name, discovery_root, monitor, host, await_folder).map_err(|error| {
+        let monitor = gate.monitor;
+        self.target_for(tool, name, discovery_root, gate, host).map_err(|error| {
             log::info!("{tool}: scope unavailable: {error}");
             if let TargetError::OutsidePane { pane, .. } = &error {
                 monitor.note_denial(
@@ -363,13 +369,13 @@ impl SecretAsk {
         tool: &str,
         name: String,
         discovery_root: Option<&Path>,
-        monitor: &PermissionMonitor,
+        gate: &FolderGate<'_>,
         host: &HostProcess,
-        await_folder: AwaitFolder<'_>,
     ) -> Result<SecretTarget, TargetError> {
+        let monitor = gate.monitor;
         let scope: Result<SecretScope, String> = match self {
             Self::Bundle { cwd, command } => {
-                return Bundle::discover(cwd, command, discovery_root, monitor, host, await_folder).map(|bundle| SecretTarget::Bundle(Box::new(bundle)));
+                return Bundle::discover(cwd, command, discovery_root, gate, host).map(|bundle| SecretTarget::Bundle(Box::new(bundle)));
             }
             Self::Global => Ok(SecretScope::Global),
             Self::Inventory(inventory) => return Ok(SecretTarget::Inventory(inventory)),
@@ -379,7 +385,7 @@ impl SecretAsk {
                         let store = crate::workspace::secrets::system_store(host);
                         match bind_workspace(monitor, store, &cfg.id, &root, 0)? {
                             FolderAccess::Bound(_) => {}
-                            FolderAccess::Held(held) => await_folder(held)?,
+                            FolderAccess::Held(held) => (gate.wait)(held)?,
                             // Nothing of this folder's to read: the global value only.
                             FolderAccess::Empty { .. } if tool == "secret.get" => {
                                 return Ok(SecretTarget::One {
@@ -392,7 +398,7 @@ impl SecretAsk {
                             }
                             FolderAccess::Empty { new_id: true } => {}
                             FolderAccess::Empty { new_id: false } => {
-                                await_folder(HeldFolder::for_save(monitor, &cfg.id, &root))?
+                                (gate.wait)(HeldFolder::for_save(monitor, &cfg.id, &root))?
                             }
                         }
                         return Ok(SecretTarget::One {
@@ -855,8 +861,11 @@ fn stream_reply(path: &Path, body: serde_json::Value) {
 }
 
 #[cfg(test)]
-fn unexpected_wait(held: HeldFolder) -> Result<(), TargetError> {
-    panic!("the fixture folder is not approved: {}", held.message())
+fn unexpected_wait(monitor: &PermissionMonitor) -> FolderGate<'_> {
+    FolderGate {
+        monitor,
+        wait: &|held| panic!("the fixture folder is not approved: {}", held.message()),
+    }
 }
 
 #[cfg(test)]
@@ -1381,12 +1390,12 @@ mod list_tests {
         let monitor = PermissionMonitor::ephemeral();
         let discover = || {
             super::SecretAsk::DiscoverFolder(root.clone())
-                .target_for("secret.read", name.clone(), None, &monitor, host, &super::unexpected_wait)
+                .target_for("secret.read", name.clone(), None, &super::unexpected_wait(&monitor), host)
                 .map(drop)
                 .map_err(|error| error.to_string())
         };
         let exec = || {
-            super::Bundle::discover(root.clone(), None, None, &monitor, host, &super::unexpected_wait)
+            super::Bundle::discover(root.clone(), None, None, &super::unexpected_wait(&monitor), host)
                 .map(|bundle| bundle.names.contains_key(&name))
                 .map_err(|error| error.to_string())
         };
@@ -1803,9 +1812,8 @@ mod list_tests {
                     "secret.read",
                     name.clone(),
                     authority,
-                    &PermissionMonitor::ephemeral(),
+                    &super::unexpected_wait(&PermissionMonitor::ephemeral()),
                     crate::broker::custody::TEST_HOST,
-                    &super::unexpected_wait,
                 )
                 .map_err(|error| error.to_string())
                 .map(|target| match target {

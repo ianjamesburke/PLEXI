@@ -27,9 +27,8 @@ impl Bundle {
         cwd: PathBuf,
         command: Option<(String, Option<PathBuf>)>,
         pane_root: Option<&Path>,
-        monitor: &PermissionMonitor,
+        gate: &FolderGate<'_>,
         host: &HostProcess,
-        await_folder: AwaitFolder<'_>,
     ) -> Result<Self, TargetError> {
         let root = crate::cli::resolve_commands_workspace_root(&cwd);
         if let (Some(pane), Some(workspace)) = (pane_root, root.as_deref()) {
@@ -107,10 +106,10 @@ impl Bundle {
         let workspace = match (config.zip(router), root.as_deref()) {
             (Some((config, router)), Some(root)) if routed > 0 => {
                 let store = secrets::system_store(host);
-                let bind = || secrets::bind_workspace(monitor, store, &config.id, root, routed);
+                let bind = || secrets::bind_workspace(gate.monitor, store, &config.id, root, routed);
                 let mut access = bind()?;
                 if let FolderAccess::Held(held) = access {
-                    await_folder(held)?;
+                    (gate.wait)(held)?;
                     access = bind()?;
                 }
                 let FolderAccess::Bound(workspace) = access else {
@@ -358,9 +357,8 @@ mod tests {
             cwd,
             command,
             pane_root,
-            &monitor,
+            &unexpected_wait(&monitor),
             crate::broker::custody::TEST_HOST,
-            &unexpected_wait,
         )
     }
 
@@ -402,9 +400,8 @@ mod tests {
             "environment".into(),
             Some(&pane),
             &principal,
-            &monitor,
+            &unexpected_wait(&monitor),
             crate::broker::custody::TEST_HOST,
-            &unexpected_wait,
         ) else {
             panic!("nested pane reached bundle admission");
         };

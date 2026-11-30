@@ -1972,6 +1972,112 @@ fn a_rewritten_workspace_id_reads_and_writes_nothing_before_allow() {
             "{op}"
         );
     }
+
+    // Approving the new id too does not stretch the old read's decision to it.
+    crate::workspace::secrets::approve_workspace_for_test(&root);
+    let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
+    let (client, ask) = live_secret(&mut h, get, &peer);
+    assert_eq!(ask.tool, "secret.get");
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
+        .unwrap();
+    assert_eq!(read_client(client, "victim")["status"], "denied");
+}
+
+/// A caller that may not read secrets puts no folder ask to the person.
+#[test]
+fn a_denied_worker_files_no_folder_ask() {
+    let mut h = HostHarness::new();
+    let (_worker, peer) = covered_worker(&mut h, "'secret.get'");
+    let root = h.workspace_root();
+    let cfg = crate::workspace::secrets::init_workspace(
+        &root,
+        &crate::config::workspace_channel_dir(),
+    )
+    .unwrap();
+    crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+        .set(&format!("plexi:{}:KEY_1878", cfg.id), "denied-canary")
+        .unwrap();
+    let monitor =
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
+    let reply = send(&mut h, get, Some(peer));
+    assert_eq!(reply["status"], "denied", "{reply}");
+    assert!(monitor.host_records().pending().is_empty());
+}
+
+/// A workspace with nothing saved and nothing asked for needs no folder
+/// approval: its read is the global one.
+#[test]
+fn an_empty_workspace_reads_only_the_global_value() {
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let peer = pane_witness(&h, pane);
+    let root = h.workspace_root();
+    crate::workspace::secrets::init_workspace(&root, &crate::config::workspace_channel_dir())
+        .unwrap();
+    crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+        .set("plexi:user:EMPTY_1878", "global-canary")
+        .unwrap();
+    let get = serde_json::json!({"type":"secret_get","name":"EMPTY_1878","workspace_root":root});
+    let (client, ask) = live_secret(&mut h, get, &peer);
+    assert_eq!(ask.tool, "secret.get");
+    assert_eq!(ask.resource_id.as_deref(), Some("EMPTY_1878@global"));
+    PermissionMonitor::for_profile(&crate::config::config_dir())
+        .unwrap()
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
+        .unwrap();
+    assert_eq!(read_client(client, "empty")["value"], "global-canary");
+}
+
+/// `plexi run` in an unapproved folder asks for the folder first, and a folder
+/// revoked while the run's own ask waits releases nothing.
+#[test]
+fn a_run_needs_its_folder_approved_until_it_releases() {
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::secret_folder::USE_FOLDER_TOOL;
+    let mut h = HostHarness::new();
+    let root = h.workspace_root().canonicalize().unwrap();
+    crate::workspace::secrets::init_workspace(&root, &crate::config::workspace_channel_dir())
+        .unwrap();
+    crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
+        .set("plexi:user:RUN_1878", "run-canary")
+        .unwrap();
+    std::fs::write(
+        crate::cli::ensure_commands_file(Some(&root)),
+        "[commands]\nbuild = { run = 'true', secrets = ['RUN_1878'] }",
+    )
+    .unwrap();
+    let peer = witness(std::process::id(), AncestryEnd::ReachedRoot);
+    let run = serde_json::json!({"type":"run_secrets","command":"build",
+        "workspace_root":root,"cwd":root});
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let (client, ask) = live_secret(&mut h, run.clone(), &peer);
+    assert_eq!(ask.tool, USE_FOLDER_TOOL);
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
+        .unwrap();
+    let denied = read_client(client, "run");
+    assert_eq!(denied["status"], "denied", "{denied}");
+
+    crate::workspace::secrets::approve_workspace_for_test(&root);
+    let (client, ask) = live_secret(&mut h, run, &peer);
+    assert_eq!(ask.tool, "secret.exec");
+    let row = monitor
+        .grant_store()
+        .records()
+        .iter()
+        .find(|row| row.target_id == USE_FOLDER_TOOL)
+        .map(|row| row.grant_id.clone())
+        .unwrap();
+    assert!(monitor.revoke_grant_id(&row).unwrap());
+    monitor
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
+        .unwrap();
+    let reply = read_client(client, "revoked run");
+    assert_eq!(reply["status"], "denied", "{reply}");
+    assert!(!reply.to_string().contains("run-canary"));
 }
 
 /// One Allow lets the waiting call continue to its own ask.
