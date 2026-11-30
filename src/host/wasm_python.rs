@@ -6,7 +6,7 @@
 //! subprocess path when the CPython WASM bundle is unavailable.
 
 use crate::host::guest_text;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(test)]
@@ -1497,6 +1497,8 @@ pub struct LivePythonPane {
     state_save_rx: crate::app::ui_mailbox::MailboxReceiver<StateSaveCompletion>,
     state_saves: VecDeque<PendingStateSave>,
     state_save_history: HashMap<u64, StateSaveReceipt>,
+    /// Evictable receipts keyed by submission sequence, with guest IDs as values.
+    resolved_state_save_receipts: BTreeMap<u64, u64>,
     next_state_save: u64,
     deferred_state_notices: HashSet<StateScope>,
     /// The root of this pane's context, refreshed by the host on every `ui`
@@ -2246,12 +2248,20 @@ struct PendingStateSave {
     sequence: u64,
     scope: String,
     save_id: Option<u64>,
+    predecessor_save_id: Option<u64>,
     base: ScopeState,
     outcome: Option<StateSaveOutcome>,
 }
 
-/// Bookkeeping retained for the life of the guest, including after delivery.
+/// Keep up to 256 settled receipts without pending dependents per guest.
+/// This gives late children and duplicate IDs a window of several bursts of
+/// the directory save queue. Pending saves and their predecessors stay pinned
+/// through ordered result delivery.
+const MAX_RESOLVED_STATE_SAVE_RECEIPTS: usize = 256;
+
 struct StateSaveReceipt {
+    sequence: u64,
+    pending_dependents: usize,
     scope: String,
     binding: String,
     observed: Option<Revision>,
@@ -3185,6 +3195,7 @@ impl LivePythonPane {
             state_save_rx,
             state_saves: VecDeque::new(),
             state_save_history: HashMap::new(),
+            resolved_state_save_receipts: BTreeMap::new(),
             next_state_save: 0,
             deferred_state_notices: HashSet::new(),
             context_root,
@@ -5589,6 +5600,8 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .and_then(|value| value.parse::<Revision>().ok());
         let receipt = StateSaveReceipt {
+            sequence: self.next_state_save,
+            pending_dependents: 0,
             scope: scope.to_owned(),
             binding: binding.to_owned(),
             observed,
@@ -5601,6 +5614,7 @@ impl LivePythonPane {
             sequence: self.next_state_save,
             scope: scope.to_owned(),
             save_id,
+            predecessor_save_id: None,
             base: base.cloned().unwrap_or_default(),
             outcome: None,
         };
@@ -5608,6 +5622,14 @@ impl LivePythonPane {
         if let Err(outcome) = self.queue_state_save(message, base, &pending, &receipt) {
             let _ = receipt.committed.set(None);
             pending.outcome = Some(outcome);
+        }
+        if let Some(id) = message.get("predecessor_save_id").and_then(Value::as_u64) {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                pending.predecessor_save_id = Some(id);
+                predecessor.pending_dependents += 1;
+                self.resolved_state_save_receipts
+                    .remove(&predecessor.sequence);
+            }
         }
         if let Some(id) = save_id {
             self.state_save_history.insert(id, receipt);
@@ -5725,11 +5747,35 @@ impl LivePythonPane {
             let Some(outcome) = save.outcome.take() else {
                 break;
             };
+            self.settle_state_save_receipt(&save);
             self.deliver_state_save_result(save, outcome);
         }
         if delivered {
             for scope in std::mem::take(&mut self.deferred_state_notices) {
                 self.apply_external_state(scope);
+            }
+        }
+    }
+
+    fn settle_state_save_receipt(&mut self, save: &PendingStateSave) {
+        if let Some(id) = save.predecessor_save_id {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                predecessor.pending_dependents -= 1;
+                // Ordered delivery already settled the predecessor's own save.
+                if predecessor.pending_dependents == 0 {
+                    self.resolved_state_save_receipts
+                        .insert(predecessor.sequence, id);
+                }
+            }
+        }
+        if let Some(id) = save.save_id {
+            if self.state_save_history[&id].pending_dependents == 0 {
+                self.resolved_state_save_receipts.insert(save.sequence, id);
+            }
+        }
+        while self.resolved_state_save_receipts.len() > MAX_RESOLVED_STATE_SAVE_RECEIPTS {
+            if let Some((_, id)) = self.resolved_state_save_receipts.pop_first() {
+                self.state_save_history.remove(&id);
             }
         }
     }
@@ -6340,6 +6386,7 @@ impl LivePythonPane {
         self.initialized = false;
         self.state_saves.clear();
         self.state_save_history.clear();
+        self.resolved_state_save_receipts.clear();
         (self.state_save_tx, self.state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
             Arc::new(StateSaveWake(Arc::clone(&self.repaint))),
             "plugin_state_save",
@@ -12778,6 +12825,176 @@ def view():
                 .contains("Recovered view")
         });
         assert!(pane.view_refusal.is_none());
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_successful_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.successful-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for value in 1..=10_000 {
+            pane.save_synced_state(Some(&json!("context")), Some(&json!({"value": value})));
+        }
+
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].generation,
+            10_000
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": 10_000})
+        );
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "successful receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&0));
+        assert!(pane.state_save_history.contains_key(&9_999));
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_immediately_rejected_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.rejected-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for id in (1..=10_000).rev() {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+
+        assert!(pane.state_saves.is_empty());
+        assert!(!file.exists());
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "rejected receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&257));
+        assert!(pane.state_save_history.contains_key(&256));
+    }
+
+    #[test]
+    fn plugin_state_receipts_preserve_predecessors_and_ignore_late_duplicates() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.receipt-chain",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        let binding = pane.persisted_states[&StateScope::Context].binding.clone();
+        let request = |id, predecessor, value| {
+            json!({"scope": "context", "binding": binding, "save_id": id,
+                "expected_revision": "missing", "predecessor_save_id": predecessor,
+                "payload": {"value": value}})
+        };
+        let take_completion = |pane: &LivePythonPane| {
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            loop {
+                if let Ok(completion) = pane.state_save_rx.try_recv() {
+                    break completion;
+                }
+                assert!(Instant::now() < deadline, "state save did not complete");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(1, None, "first"));
+
+        // Hold the completions at the mailbox boundary so the rejected
+        // results settle in order between the first and second saves.
+        for id in 10..=265 {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+        pane.save_state(&request(2, Some(1), "second"));
+        held.release();
+        let first = take_completion(&pane);
+        let second = take_completion(&pane);
+        assert_eq!(first.sequence, 0);
+        assert!(first.outcome.saved_revision().is_some());
+        assert!(second.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(first);
+        pane.drain_state_save_results();
+
+        assert_eq!(pane.state_saves.len(), 1);
+        assert!(
+            pane.state_save_history.contains_key(&1),
+            "pending child pins its predecessor"
+        );
+        assert_eq!(pane.state_save_history.len(), 258);
+
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(3, Some(2), "third"));
+        held.release();
+        let third = take_completion(&pane);
+        assert!(third.outcome.saved_revision().is_some());
+        let third_sequence = third.sequence;
+        pane.record_state_save_completion(second);
+        pane.record_state_save_completion(third);
+        pane.drain_state_save_results();
+
+        assert!(pane.state_saves.is_empty());
+        assert_eq!(pane.state_save_history.len(), 256);
+        assert!(
+            !pane.state_save_history.contains_key(&1),
+            "settled child releases its predecessor"
+        );
+        assert!(pane.state_save_history.contains_key(&2));
+        let next_sequence = pane.next_state_save;
+        pane.save_state(&request(2, Some(1), "duplicate"));
+        assert_eq!(
+            pane.next_state_save, next_sequence,
+            "duplicate was admitted"
+        );
+        pane.record_state_save_completion(StateSaveCompletion {
+            epoch: pane.epoch,
+            sequence: third_sequence,
+            outcome: StateSaveOutcome::Saved(Revision::Missing, Default::default(), 0),
+        });
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 3);
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].values["value"],
+            "third"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(),
+            json!({"value": "third"})
+        );
+
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(4, Some(3), "late child"));
+        held.release();
+        let late_child = take_completion(&pane);
+        assert!(late_child.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(late_child);
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 4);
+        assert_eq!(pane.state_save_history.len(), 256);
     }
 
     #[test]
