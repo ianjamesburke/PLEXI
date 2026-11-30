@@ -2663,6 +2663,8 @@ pub enum PaneResultCmd {
 #[derive(Subcommand)]
 pub enum PluginStateCmd {
     /// Print a plugin's current state document to stdout.
+    ///
+    /// Use --json to return the document as a string alongside its revision.
     Get {
         /// Plugin id (from `plexi plugin list`)
         plugin: String,
@@ -2681,6 +2683,10 @@ pub enum PluginStateCmd {
         /// scope; a scope the plugin did not declare is an error.
         #[arg(long, value_parser = ["global", "context"])]
         scope: Option<String>,
+        /// Require the revision from `plexi plugin state get --json` for this scope.
+        /// If omitted, set checks against the revision when set starts.
+        #[arg(long)]
+        expected_revision: Option<String>,
     },
 }
 

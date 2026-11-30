@@ -395,8 +395,21 @@ pub enum HostRequest {
         #[serde(default)]
         extensions: Vec<String>,
     },
-    /// Save plugin state. Host writes to workspace or global JSON file.
-    SavePluginState { payload: serde_json::Value },
+    /// Save the plugin's durable snapshot in its declared format.
+    SavePluginState {
+        payload: serde_json::Value,
+        scope: String,
+        /// Opaque state binding from Init or StateChanged.
+        binding: String,
+        /// Strictly increasing ID for this guest, echoed by its terminal result.
+        save_id: u64,
+        /// Revision against which the plugin prepared the replacement.
+        expected_revision: Option<String>,
+        /// Earlier save in this guest for the same scope, binding, and observed revision.
+        /// The host checks that save's committed revision before writing this snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        predecessor_save_id: Option<u64>,
+    },
     /// Request to start a run. Host surfaces in Run palette (Cmd+R).
     RunGet {
         intent: String,

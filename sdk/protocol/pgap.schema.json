@@ -908,9 +908,38 @@
         },
         {
           "additionalProperties": false,
-          "description": "Save plugin state. Host writes to workspace or global JSON file.",
+          "description": "Save the plugin's durable snapshot in its declared format.",
           "properties": {
+            "binding": {
+              "description": "Opaque state binding from Init or StateChanged.",
+              "type": "string"
+            },
+            "expected_revision": {
+              "description": "Revision against which the plugin prepared the replacement.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "payload": true,
+            "predecessor_save_id": {
+              "description": "Earlier save in this guest for the same scope, binding, and observed revision.\nThe host checks that save's committed revision before writing this snapshot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "save_id": {
+              "description": "Strictly increasing ID for this guest, echoed by its terminal result.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scope": {
+              "type": "string"
+            },
             "type": {
               "const": "save_plugin_state",
               "type": "string"
@@ -918,7 +947,10 @@
           },
           "required": [
             "type",
-            "payload"
+            "payload",
+            "scope",
+            "binding",
+            "save_id"
           ],
           "type": "object"
         },
@@ -5325,6 +5357,15 @@
           ],
           "type": "object"
         },
+        "StateChangeCode": {
+          "oneOf": [
+            {
+              "const": "busy",
+              "description": "The pane's save window is full. Retry after an admitted save resolves.",
+              "type": "string"
+            }
+          ]
+        },
         "StreamChannel": {
           "description": "Output channel selector for `DrawCommand::StreamProcess`.\nv1: `structured` emits the same bytes as `stdout`.",
           "oneOf": [
@@ -5429,6 +5470,44 @@
             },
             "state": {
               "description": "Pre-seeded plugin state for headless rendering (--state flag).\nWhen present, the SDK populates self.state before calling on_init.\nOmitted in live (non-headless) Init events."
+            },
+            "state_bindings": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Opaque identities of the live state bindings by scope.",
+              "type": "object"
+            },
+            "state_generations": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "Observation generations by scope.",
+              "type": "object"
+            },
+            "state_revisions": {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": "Observed file revisions by scope. Null when the file could not be read.",
+              "type": "object"
+            },
+            "state_scopes": {
+              "description": "Declared state scopes in manifest order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "states": {
+              "additionalProperties": true,
+              "description": "Confirmed values by declared state scope.",
+              "type": "object"
             },
             "theme": {
               "additionalProperties": {
@@ -6271,21 +6350,69 @@
           "type": "object"
         },
         {
-          "description": "A state scope's backing file changed outside the plugin's own persist\nflow — an external edit, or a persist the plugin lost to a concurrent\nexternal write (disk wins; the dropped persist is answered with this\nevent). `payload` is the scope's full on-disk value set; the SDK\nreplaces the scope wholesale (deleted keys vanish — never a merge).\n`error` is set when the file exists but could not be decoded; the\nprevious values are kept in that case and persists to the scope are\nblocked until a successful re-read.",
+          "description": "A state snapshot or save result. A full pane save window returns `write_error` with code `busy` immediately.\nA saved result means the temporary file synced and the rename succeeded.\nAdmitted save results are ordered across scopes for the originating guest.",
           "properties": {
-            "error": {
-              "default": null,
+            "binding": {
+              "description": "Opaque identity of the state binding.",
               "type": [
                 "string",
                 "null"
               ]
             },
-            "payload": true,
+            "code": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StateChangeCode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Typed reason for a save refusal when available."
+            },
+            "error": {
+              "default": null,
+              "description": "Reason for a conflict, write failure, or invalid backing file.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "payload": {
+              "description": "Full confirmed values for the scope. Null for a busy refusal."
+            },
+            "revision": {
+              "default": null,
+              "description": "Observed revision, if readable.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "save_id": {
+              "description": "Save ID echoed on terminal results. External and retarget omit it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "scope": {
               "type": "string"
             },
             "source": {
+              "description": "One of saved, conflict, write_error, external, or retarget.",
               "type": "string"
+            },
+            "state_generation": {
+              "description": "Observation generation for this scope.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "type": {
               "const": "state_changed",

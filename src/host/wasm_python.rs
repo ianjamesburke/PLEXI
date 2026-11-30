@@ -6,7 +6,7 @@
 //! subprocess path when the CPython WASM bundle is unavailable.
 
 use crate::host::guest_text;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(test)]
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use super::plugin_state::{self, CommitError, PluginState, Revision};
+use super::state_scope::{StateFormat, StateScope};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::{Engine as WasmtimeEngine, Linker, Module, Store, UpdateDeadline};
@@ -631,21 +634,6 @@ pub enum WasmPythonError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("read persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ReadState {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("parse persisted plugin state at {path}: {source}")]
-    #[cfg(test)]
-    ParseState {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    #[error("persisted plugin state at {path} must be a JSON object, got {found}")]
-    #[cfg(test)]
-    StateNotObject { path: PathBuf, found: &'static str },
     #[error("invalid seed state: {0}")]
     HeadlessSeed(String),
     #[error("bridge JSON error: {0}")]
@@ -1504,10 +1492,16 @@ pub struct LivePythonPane {
     perf_ui_render: std::time::Duration,
     perf_canvas_render: std::time::Duration,
     /// Per-scope in-memory copy of persisted state, keyed by declared scope.
-    /// Each entry also caches a content digest of the backing file from the last
-    /// successful read/write so a persist can detect an external write that
-    /// landed since (disk wins — see `save_state`).
-    persisted_states: HashMap<crate::host::state_scope::StateScope, ScopeState>,
+    persisted_states: HashMap<StateScope, ScopeState>,
+    state_save_tx: crate::app::ui_mailbox::UiMailbox<StateSaveCompletion>,
+    state_save_rx: crate::app::ui_mailbox::MailboxReceiver<StateSaveCompletion>,
+    state_saves: VecDeque<PendingStateSave>,
+    state_save_history: HashMap<u64, StateSaveReceipt>,
+    /// Evictable receipts keyed by submission sequence, with guest IDs as values.
+    resolved_state_save_receipts: BTreeMap<u64, u64>,
+    highest_state_save_id: Option<u64>,
+    next_state_save: u64,
+    deferred_state_notices: HashSet<StateScope>,
     /// The root of this pane's context, refreshed by the host on every `ui`
     /// pass. State paths resolve against this at persist time, so
     /// `plexi context set-root` redirects where context-scoped state lands
@@ -1641,6 +1635,24 @@ enum DecodedOutput {
 /// lazily on the first `ui()` call (egui's `Context` only exists then) and
 /// shared across `relaunch` so a fresh decoder inherits it immediately.
 type RepaintHook = Arc<Mutex<Option<(egui::Context, egui::ViewportId)>>>;
+
+struct StateSaveWake(RepaintHook);
+
+impl crate::app::ui_mailbox::UiWake for StateSaveWake {
+    fn wake(&self, _source: &'static str) {
+        let target = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some((ctx, viewport)) = target {
+            let frame = ctx.input_for(viewport, |input| input.predicted_dt);
+            let delay = Duration::try_from_secs_f32(frame).unwrap_or_default()
+                + crate::app::ui_mailbox::IPC_WAKE_DELAY;
+            ctx.request_repaint_after_for(delay, viewport);
+        }
+    }
+}
 
 /// The repaint the paint thread has already scheduled, published for the
 /// decoder thread so a frame arrival does not request a second wake for a paint
@@ -2221,162 +2233,220 @@ impl PythonFrameScheduler {
     }
 }
 
-/// SHA-256 of a state file's bytes: the identity foreign-write detection compares.
-type StateDigest = [u8; 32];
-
-/// One scope's in-memory state plus the file identity it was last synced
-/// against. `digest` (SHA-256 of the file bytes) is `None` until the backing
-/// file has been seen on disk — content, not `(mtime, len)`, so a same-length
-/// write inside the filesystem's mtime granularity is still detected; `error` is set when the file exists but could not be decoded — the
-/// scope then refuses to persist until an external read clears it, so a
-/// corrupt file is never silently reset to `{}`.
+/// One scope's last valid snapshot and the revision read from disk. A scope
+/// with a file error retains its valid values and refuses saves until reloaded.
 #[derive(Debug, Clone, Default)]
 struct ScopeState {
     values: serde_json::Map<String, Value>,
-    digest: Option<StateDigest>,
+    revision: Option<Revision>,
     error: Option<String>,
+    generation: u64,
+    binding: String,
+    resource: Option<PluginState>,
 }
 
-/// Name a JSON value's kind for a user-facing "expected an object, got X"
-/// message. Article-prefixed so it reads inside a sentence.
-fn json_value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a bool",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-#[cfg(test)]
-fn ensure_python_state_gitignore(config: &PythonLaunchConfig) {
-    if let Err(error) =
-        crate::workspace::secrets::ensure_plugin_state_gitignore(&config.workspace_root)
-    {
-        log::warn!(
-            "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-            config.plugin_id,
-            config.workspace_root.display()
-        );
-    }
+struct PendingStateSave {
+    sequence: u64,
+    scope: String,
+    save_id: u64,
+    predecessor_save_id: Option<u64>,
+    base: ScopeState,
+    outcome: Option<StateSaveOutcome>,
 }
 
-/// Encode a scope's values for disk in the plugin's declared format.
-///
-/// JSON is pretty-printed. Markdown keeps the host format-blind: the plugin's
-/// `document` value (which must be a string) is written verbatim — no JSON
-/// envelope, no escaping.
-fn encode_state_file(
-    values: &serde_json::Map<String, Value>,
-    format: crate::host::state_scope::StateFormat,
-) -> Result<Vec<u8>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            serde_json::to_vec_pretty(&Value::Object(values.clone()))
-                .map_err(|error| format!("serialize state JSON: {error}"))
+/// A pane has at most 16 unsettled receipts and at most 16 pinned predecessors
+/// because each admitted save can pin one predecessor through ordered delivery.
+const MAX_PENDING_STATE_SAVES: usize = 16;
+/// Keep up to 256 settled, unpinned receipts for late children.
+const MAX_RESOLVED_STATE_SAVE_RECEIPTS: usize = 256;
+
+struct StateSaveReceipt {
+    sequence: u64,
+    pending_dependents: usize,
+    scope: String,
+    binding: String,
+    observed: Option<Revision>,
+    committed: Arc<OnceLock<Option<Revision>>>,
+}
+
+struct StateSaveCompletion {
+    epoch: u128,
+    sequence: u64,
+    outcome: StateSaveOutcome,
+}
+
+enum StateSaveOutcome {
+    Saved(Revision, serde_json::Map<String, Value>, usize),
+    Conflict(String, Option<Box<ScopeState>>),
+    WriteError(String),
+}
+
+impl StateSaveOutcome {
+    fn saved_revision(&self) -> Option<Revision> {
+        match self {
+            Self::Saved(revision, ..) => Some(*revision),
+            _ => None,
         }
-        crate::host::state_scope::StateFormat::Markdown => match values.get("document") {
-            Some(Value::String(document)) => Ok(document.as_bytes().to_vec()),
-            Some(other) => Err(format!(
-                "markdown state requires a string 'document' value, got {}",
-                json_value_kind(other)
-            )),
-            None => {
-                Err("markdown state requires a 'document' key carrying the file text".to_string())
+    }
+
+    fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Conflict(reason, _) | Self::WriteError(reason) => Some(reason),
+            Self::Saved(..) => None,
+        }
+    }
+
+    fn commit_after(
+        resource: PluginState,
+        observed: Revision,
+        predecessor: Option<Arc<OnceLock<Option<Revision>>>>,
+        payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let expected = match predecessor {
+            None => observed,
+            Some(predecessor) => match predecessor.get() {
+                Some(Some(revision)) => *revision,
+                // Matching predecessors share this directory's FIFO. A missing
+                // result can only occur while a panicked worker is retiring.
+                _ => {
+                    let confirmed = resource
+                        .read()
+                        .map(|snapshot| Box::new(decode_python_state(&resource, snapshot)))
+                        .map_err(|error| {
+                            log::error!("plugin_state: read after failed predecessor: {error}")
+                        })
+                        .ok();
+                    return Self::Conflict(
+                        "An earlier state save failed. Review and retry.".into(),
+                        confirmed,
+                    );
+                }
+            },
+        };
+        Self::commit(resource, expected, payload)
+    }
+
+    fn commit(
+        resource: PluginState,
+        expected: Revision,
+        mut payload: serde_json::Map<String, Value>,
+    ) -> Self {
+        let bytes = match plugin_state::encode(&payload, resource.format) {
+            Ok(bytes) => bytes,
+            Err(error) => return Self::WriteError(error),
+        };
+        if resource.format == StateFormat::Markdown {
+            payload.retain(|key, _| key == "document");
+        }
+        match resource.commit(expected, &bytes) {
+            Ok(revision) => Self::Saved(revision, payload, bytes.len()),
+            Err(CommitError::Failed(error)) => {
+                Self::WriteError(state_file_error(
+                    "Could not save state.",
+                    &error,
+                    &resource.display_path(),
+                ))
             }
-        },
+            Err(CommitError::Conflict(snapshot)) => Self::Conflict(
+                plugin_state::CONFLICT_REASON.into(),
+                Some(Box::new(decode_python_state(&resource, snapshot))),
+            ),
+        }
     }
 }
 
-/// Decode a state file's bytes in the plugin's declared format. The inverse of
-/// [`encode_state_file`]: markdown text arrives as `{"document": "<file text>"}`.
-pub(crate) fn decode_state_file(
-    bytes: &[u8],
-    format: crate::host::state_scope::StateFormat,
-) -> Result<serde_json::Map<String, Value>, String> {
-    match format {
-        crate::host::state_scope::StateFormat::Json => {
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(Value::Object(state)) => Ok(state),
-                Ok(other) => Err(format!(
-                    "state file is not a JSON object (got {})",
-                    json_value_kind(&other)
-                )),
-                Err(error) => Err(format!("parse state JSON: {error}")),
+fn decode_python_state(resource: &PluginState, snapshot: plugin_state::Snapshot) -> ScopeState {
+    let mut state = ScopeState {
+        revision: Some(snapshot.revision),
+        ..ScopeState::default()
+    };
+    if let Some(bytes) = snapshot.bytes {
+        match plugin_state::decode(&bytes, resource.format) {
+            Ok(values) => state.values = values,
+            Err(error) => {
+                log::error!("plugin_state: decode {}: {error}", resource.path.display());
+                state.error = Some(format!("{error} ({})", resource.display_path()));
             }
         }
-        crate::host::state_scope::StateFormat::Markdown => {
-            let text = String::from_utf8(bytes.to_vec())
-                .map_err(|error| format!("markdown state is not valid UTF-8: {error}"))?;
-            let mut map = serde_json::Map::new();
-            map.insert("document".to_string(), Value::String(text));
-            Ok(map)
-        }
     }
+    state
 }
 
-/// Read one scope's state file into a [`ScopeState`]. A missing file is an
-/// empty map — indistinguishable from first launch by design. A file that
-/// exists but fails to decode sets `error` and leaves `values` empty; the
-/// caller decides whether to keep previously-known values.
-fn read_python_state_file(
+/// The state file as shown to the plugin and the user: relative to the
+/// context root when inside it, else the bare file name. The host log keeps the
+/// absolute address through the service's own diagnostic.
+fn state_file_label(path: &Path, context_root: &Path) -> String {
+    path.strip_prefix(context_root)
+        .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
+        .display()
+        .to_string()
+}
+
+fn state_file_error(action: &str, error: &str, file: &str) -> String {
+    log::error!("plugin_state: {file}: {error}");
+    let os_error = error
+        .rsplit_once(" (os error ")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse().ok());
+    if let Some(code) = os_error {
+        return format!("{action} {} ({file})", std::io::Error::from_raw_os_error(code));
+    }
+    if error.ends_with("is not a regular file") {
+        return format!("{action} The state file is not a regular file ({file}).");
+    }
+    if error.contains("escapes its ") {
+        return format!("{action} The state directory resolves outside its scope ({file}).");
+    }
+    format!("{action} ({file})")
+}
+
+fn read_python_state(
     plugin_id: &str,
-    scope: crate::host::state_scope::StateScope,
-    path: &Path,
-    format: crate::host::state_scope::StateFormat,
+    scope: StateScope,
+    format: StateFormat,
+    root: &Path,
 ) -> ScopeState {
-    let read = std::fs::read(path);
-    let digest = read.as_ref().ok().map(|bytes| Sha256::digest(bytes).into());
-    match read {
-        Ok(bytes) => match decode_state_file(&bytes, format) {
-            Ok(values) => {
+    let resource = match PluginState::resolve(scope, plugin_id, format, root) {
+        Ok(resource) => resource,
+        Err(error) => {
+            return ScopeState {
+                error: Some(state_file_error(
+                    "Could not read state.",
+                    &error,
+                    &state_file_label(
+                        &crate::host::state_scope::state_file(scope, plugin_id, format, root)
+                            .unwrap_or_default(),
+                        root,
+                    ),
+                )),
+                ..ScopeState::default()
+            }
+        }
+    };
+    let mut state = match resource.read() {
+        Ok(snapshot) => {
+            let byte_count = snapshot.bytes.as_ref().map(Vec::len);
+            let state = decode_python_state(&resource, snapshot);
+            if state.error.is_none() {
+                let hit = byte_count.map(|count| (count, state.values.len()));
                 log::info!(
                     "{}",
-                    format_python_state_load_trace(
-                        plugin_id,
-                        scope,
-                        format,
-                        path,
-                        Some((bytes.len(), values.len())),
-                    )
+                    format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
                 );
-                ScopeState {
-                    values,
-                    digest,
-                    error: None,
-                }
             }
-            Err(error) => {
-                log::error!(
-                    "plugin::{plugin_id}: state {} is unreadable ({error}) — state is NOT reset; \
-                     persists are blocked until the file is fixed",
-                    path.display()
-                );
-                ScopeState {
-                    values: serde_json::Map::new(),
-                    digest,
-                    error: Some(error),
-                }
-            }
+            state
+        }
+        Err(error) => ScopeState {
+            error: Some(state_file_error(
+                "Could not read state.",
+                &error,
+                &state_file_label(&resource.path, root),
+            )),
+            ..ScopeState::default()
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(plugin_id, scope, format, path, None)
-            );
-            ScopeState::default()
-        }
-        Err(error) => {
-            let message = format!("read state {}: {error}", path.display());
-            log::error!("plugin::{plugin_id}: {message} — state is NOT reset");
-            ScopeState {
-                values: serde_json::Map::new(),
-                digest,
-                error: Some(message),
-            }
-        }
-    }
+    };
+    state.resource = Some(resource);
+    state
 }
 
 fn format_python_state_load_trace(
@@ -2418,143 +2488,41 @@ fn format_python_state_persist_trace(
     )
 }
 
-/// Content digest of a state file's current bytes. `None` when the file does
-/// not exist (or cannot be read).
-fn state_file_digest(path: &Path) -> Option<StateDigest> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| Sha256::digest(bytes).into())
-}
-
-/// Test-only convenience wrapping `load_python_states` down to "the one
-/// scope this config declares" — production code always goes through
-/// `load_python_states`/`read_python_state_file`, which is scope-aware by
-/// construction; this exists only so pre-scope-resolver tests didn't all
-/// need rewriting to enumerate `config.state_scopes` themselves. See
-/// `state_test_config`, which always declares exactly one scope.
 #[cfg(test)]
-fn load_python_state(
-    config: &PythonLaunchConfig,
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    ensure_python_state_gitignore(config);
-    let scope = config
-        .state_scopes
-        .first()
-        .copied()
-        .unwrap_or(crate::host::state_scope::StateScope::Global);
-    let path = crate::host::state_scope::state_file(
-        scope,
+fn load_python_state(config: &PythonLaunchConfig) -> Result<serde_json::Map<String, Value>, String> {
+    let scope = config.state_scopes[0];
+    let state = read_python_state(
         &config.plugin_id,
+        scope,
         config.state_format,
         &config.context_root,
-    )
-    .expect("resolve state path");
-    match read_python_state_bytes(&path)? {
-        Some(bytes) => {
-            let state = parse_python_state(&path, &bytes)?;
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    Some((bytes.len(), state.len())),
-                )
-            );
-            Ok(state)
-        }
-        None => {
-            log::info!(
-                "{}",
-                format_python_state_load_trace(
-                    &config.plugin_id,
-                    scope,
-                    config.state_format,
-                    &path,
-                    None,
-                )
-            );
-            Ok(serde_json::Map::new())
-        }
-    }
-}
-
-#[cfg(test)]
-fn read_python_state_bytes(path: &Path) -> Result<Option<Vec<u8>>, WasmPythonError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(None)
-                }
-                Err(source) => Err(WasmPythonError::ReadState {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            }
-        }
-        Err(source) => Err(WasmPythonError::ReadState {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-#[cfg(test)]
-fn parse_python_state(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<serde_json::Map<String, Value>, WasmPythonError> {
-    let value =
-        serde_json::from_slice::<Value>(bytes).map_err(|source| WasmPythonError::ParseState {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    match value {
-        Value::Object(state) => Ok(state),
-        other => Err(WasmPythonError::StateNotObject {
-            path: path.to_path_buf(),
-            found: json_value_kind(&other),
-        }),
+    );
+    match state.error {
+        Some(error) => Err(error),
+        None => Ok(state.values),
     }
 }
 
 /// Load every declared scope's state file. A missing file is an empty map —
 /// indistinguishable from first launch by design.
-fn load_python_states(
-    config: &PythonLaunchConfig,
-) -> HashMap<crate::host::state_scope::StateScope, ScopeState> {
+fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeState> {
     config
         .state_scopes
         .iter()
         .map(|&scope| {
-            let state = match crate::host::state_scope::state_file(
-                scope,
+            let mut state = read_python_state(
                 &config.plugin_id,
+                scope,
                 config.state_format,
                 &config.context_root,
-            ) {
-                Ok(path) => {
-                    read_python_state_file(&config.plugin_id, scope, &path, config.state_format)
-                }
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: cannot resolve state path for scope {}: {error}",
-                        config.plugin_id,
-                        scope.as_str()
-                    );
-                    ScopeState {
-                        error: Some(error),
-                        ..ScopeState::default()
-                    }
-                }
-            };
+            );
+            if let Some(error) = &state.error {
+                log::error!(
+                    "plugin::{}: {error}; persists blocked until the file is fixed",
+                    config.plugin_id
+                );
+            }
+            state.binding = uuid::Uuid::new_v4().to_string();
             (scope, state)
         })
         .collect()
@@ -3167,6 +3135,10 @@ impl LivePythonPane {
         let runtime = WasmPythonRuntime::launch(&config)?;
         drop(start);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
+        let (state_save_tx, state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&repaint))),
+            "plugin_state_save",
+        );
         let wake_schedule: WakeSchedule = Arc::new(Mutex::new(WakeScheduleState::default()));
         let decoder = PythonOutputDecoder::spawn(
             &runtime,
@@ -3244,6 +3216,14 @@ impl LivePythonPane {
             perf_ui_render: std::time::Duration::ZERO,
             perf_canvas_render: std::time::Duration::ZERO,
             persisted_states,
+            state_save_tx,
+            state_save_rx,
+            state_saves: VecDeque::new(),
+            state_save_history: HashMap::new(),
+            resolved_state_save_receipts: BTreeMap::new(),
+            highest_state_save_id: None,
+            next_state_save: 0,
+            deferred_state_notices: HashSet::new(),
             context_root,
             http_tx,
             http_rx,
@@ -3439,6 +3419,10 @@ impl LivePythonPane {
                 root.display()
             );
             self.context_root = root.to_path_buf();
+            if self.config.state_scopes.contains(&StateScope::Context) {
+                self.deferred_state_notices.remove(&StateScope::Context);
+                self.refresh_state(StateScope::Context, "retarget");
+            }
         }
     }
 
@@ -3793,6 +3777,7 @@ impl LivePythonPane {
     }
 
     fn drain_runtime(&mut self) {
+        self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
         while let Ok((request_id, response)) = self.http_rx.try_recv() {
@@ -4127,9 +4112,7 @@ impl LivePythonPane {
                 }
             }
             Some("close_self") => self.wants_close = true,
-            Some("save_plugin_state") => {
-                self.save_state(message.get("scope"), message.get("payload"))
-            }
+            Some("save_plugin_state") => self.save_state(&message),
             Some("file_read") => self.handle_file_read(&message),
             Some("file_write") => self.handle_file_write(&message),
             Some("open_file_picker") => self.handle_open_file_picker(&message),
@@ -5390,8 +5373,33 @@ impl LivePythonPane {
         if self.initialized {
             return;
         }
+        // Open and restore arm the watcher before the guest receives Init.
+        // Read again to cover a commit between launch's read and registration.
+        for scope in self.config.state_scopes.clone() {
+            self.apply_external_state(scope);
+        }
         self.initialized = true;
         self.viewport_size = Some(size);
+        let state_generations: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), state.generation))
+            .collect();
+        let state_bindings: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| (scope.as_str(), &state.binding))
+            .collect();
+        let state_revisions: HashMap<_, _> = self
+            .persisted_states
+            .iter()
+            .map(|(scope, state)| {
+                (
+                    scope.as_str(),
+                    state.revision.map(|revision| revision.to_string()),
+                )
+            })
+            .collect();
         log::info!(
             "plugin::{}: sending Python init size={}x{}",
             self.plugin_id,
@@ -5407,6 +5415,9 @@ impl LivePythonPane {
             "feature_flags": ["keyed_tree_delta"],
             "states": self.states_json(),
             "state_scopes": self.scope_names(),
+            "state_generations": state_generations,
+            "state_bindings": state_bindings,
+            "state_revisions": state_revisions,
             "theme": {},
             "args": self.config.launch_args,
             "command_handlers": self.origin.command_handlers(),
@@ -5504,250 +5515,417 @@ impl LivePythonPane {
         }
     }
 
-    /// Tell the runtime a scope's state changed outside its own persist flow
-    /// (an external edit, or a persist that lost to one). The SDK replaces
-    /// the scope's values wholesale and dispatches `events.StateChanged`.
     fn send_state_changed(
         &self,
-        scope: crate::host::state_scope::StateScope,
-        values: &serde_json::Map<String, Value>,
-        error: Option<&str>,
+        scope: &str,
+        source: &str,
+        state: &ScopeState,
+        save_id: Option<u64>,
+        reason: Option<&str>,
     ) {
-        self.send_to_runtime(&json!({
+        if !self.initialized {
+            return;
+        }
+        let mut event = json!({
             "type": "state_changed",
-            "scope": scope.as_str(),
-            "payload": Value::Object(values.clone()),
-            "error": error,
-            "source": "external",
-        }));
+            "scope": scope,
+            "binding": state.binding,
+            "payload": state.values,
+            "revision": state.revision.map(|revision| revision.to_string()),
+            "error": reason.or(state.error.as_deref()),
+            "source": source,
+            "state_generation": state.generation,
+        });
+        if let Some(id) = save_id {
+            event["save_id"] = json!(id);
+        }
+        if let Err(error) = self.runtime.send(&event) {
+            log::error!(
+                "plugin::{}: state_changed source={source} scope={scope} save_id={save_id:?} delivery failed: {error}",
+                self.plugin_id
+            );
+        }
     }
 
-    /// Re-read one scope's state file after an external change notification.
-    ///
-    /// No-ops when the file's content digest matches the cached digest
-    /// — this is what suppresses watcher echoes of our own atomic writes. On
-    /// a real change the on-disk values replace the scope's values wholesale
-    /// (disk wins; deleted keys vanish) and the plugin is notified via
-    /// `state_changed`. On a decode failure the previous values are kept, the
-    /// scope's `error` is set (blocking persists), and the plugin is notified
-    /// with the error attached.
-    pub fn apply_external_state(&mut self, scope: crate::host::state_scope::StateScope) {
-        if !self.config.state_scopes.contains(&scope) {
+    /// Re-read after a watcher notification or a context address change.
+    fn refresh_state(&mut self, scope: StateScope, source: &str) {
+        let mut fresh = read_python_state(
+            &self.plugin_id,
+            scope,
+            self.config.state_format,
+            &self.context_root,
+        );
+        let cached = self.persisted_states.entry(scope).or_default();
+        if source == "external" && fresh.revision == cached.revision && fresh.error == cached.error
+        {
+            return;
+        }
+        if let Some(error) = &fresh.error {
+            log::error!(
+                "plugin::{}: {error}; persists blocked until the file is fixed",
+                self.plugin_id
+            );
+            if source != "retarget" {
+                fresh.values = std::mem::take(&mut cached.values);
+            }
+        }
+        fresh.generation = cached.generation + u64::from(self.initialized);
+        fresh.binding = if source == "retarget" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            cached.binding.clone()
+        };
+        *cached = fresh;
+        self.send_state_changed(
+            scope.as_str(),
+            source,
+            &self.persisted_states[&scope],
+            None,
+            None,
+        );
+    }
+
+    /// While a save is pending, a filesystem notice may be its own rename.
+    /// Observe it after the ordered result so it cannot invalidate that save's
+    /// dependent edit or replace a newer snapshot with an older completion.
+    pub fn apply_external_state(&mut self, scope: StateScope) {
+        let Some(state) = self.persisted_states.get(&scope) else {
             log::warn!(
                 "plugin::{}: external state change for undeclared scope '{}' ignored",
                 self.plugin_id,
                 scope.as_str()
             );
             return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: cannot resolve state path for scope {}: {error}",
-                    self.plugin_id,
-                    scope.as_str()
-                );
-                return;
-            }
         };
-        let digest = state_file_digest(&path);
-        let cached = self.persisted_states.entry(scope).or_default();
-        let unchanged_existing = digest.is_some() && digest == cached.digest;
-        let still_absent = digest.is_none() && cached.digest.is_none() && cached.error.is_none();
-        if unchanged_existing || still_absent {
-            log::debug!(
-                "plugin::{}: external state notification for scope {} matches cached identity — \
-                 self-write echo, ignoring",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        }
-        let fresh = read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-        match &fresh.error {
-            None => {
-                log::info!(
-                    "plugin::{}: state scope={} changed on disk ({}) — replacing in-memory state \
-                     and notifying plugin",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                *cached = fresh;
-                let values = cached.values.clone();
-                self.send_state_changed(scope, &values, None);
-            }
-            Some(error) => {
-                log::error!(
-                    "plugin::{}: external change to state scope={} ({}) is unreadable: {error} — \
-                     keeping previous values; persists blocked until the file is fixed",
-                    self.plugin_id,
-                    scope.as_str(),
-                    path.display()
-                );
-                cached.error = Some(error.clone());
-                cached.digest = fresh.digest;
-                let values = cached.values.clone();
-                let message = error.clone();
-                self.send_state_changed(scope, &values, Some(&message));
-            }
+        if self
+            .state_saves
+            .iter()
+            .any(|save| save.base.binding == state.binding)
+        {
+            self.deferred_state_notices.insert(scope);
+        } else {
+            self.refresh_state(scope, "external");
         }
     }
 
-    fn save_state(&mut self, scope_raw: Option<&Value>, payload: Option<&Value>) {
-        let Some(payload) = payload.and_then(Value::as_object) else {
-            return;
-        };
-        // Missing scope on the wire means the plugin's default scope. A scope
-        // the plugin did not declare is an error — never a silent fallback to
-        // another scope's file.
-        let scope = match scope_raw.and_then(Value::as_str) {
-            None => self.default_scope(),
-            Some(raw) => match crate::host::state_scope::StateScope::parse(raw) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    log::error!(
-                        "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                        self.plugin_id
-                    );
-                    return;
-                }
-            },
-        };
-        if !self.config.state_scopes.contains(&scope) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — scope '{}' is not declared in \
-                 [state] scopes {:?}; state NOT persisted",
-                self.plugin_id,
-                scope.as_str(),
-                self.scope_names()
+    fn save_state(&mut self, message: &Value) {
+        let scope = message.get("scope").and_then(Value::as_str).unwrap_or("");
+        let Some(save_id) = message.get("save_id").and_then(Value::as_u64) else {
+            log::warn!(
+                "plugin::{}: missing or invalid state save ID",
+                self.plugin_id
             );
             return;
-        }
-        if let Some(error) = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.error.as_ref())
-        {
-            log::error!(
-                "plugin::{}: save_plugin_state refused — scope '{}' has an unresolved file error \
-                 ({error}); fix the file on disk, a successful re-read clears this",
-                self.plugin_id,
-                scope.as_str()
-            );
-            return;
-        }
-        let path = match crate::host::state_scope::state_file(
-            scope,
-            &self.plugin_id,
-            self.config.state_format,
-            &self.context_root,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
         };
-        // Read-back-before-write (disk wins): if the file changed since we
-        // last synced with it, an external writer got there first — drop
-        // this persist, reload from disk, and tell the plugin so it can
-        // re-apply its change on top of the fresh state.
-        let disk_digest = state_file_digest(&path);
-        let cached_digest = self
-            .persisted_states
-            .get(&scope)
-            .and_then(|state| state.digest);
-        if disk_digest.is_some() && disk_digest != cached_digest {
-            log::info!(
-                "plugin::{}: state scope={} ({}) changed on disk since this instance last synced \
-                 — reloading instead of overwriting; persist dropped, plugin notified",
-                self.plugin_id,
-                scope.as_str(),
-                path.display()
-            );
-            let fresh =
-                read_python_state_file(&self.plugin_id, scope, &path, self.config.state_format);
-            let error = fresh.error.clone();
-            let values = fresh.values.clone();
-            self.persisted_states.insert(scope, fresh);
-            self.send_state_changed(scope, &values, error.as_deref());
-            return;
-        }
-        let replaced = disk_digest.is_some();
-        let bytes = match encode_state_file(payload, self.config.state_format) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::error!(
-                    "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
-                    self.plugin_id
-                );
-                return;
-            }
-        };
-        if let Err(error) = crate::host::state_scope::assert_within_scope(
-            &path,
-            scope,
-            crate::host::state_scope::UserDataKind::PluginStates,
-            &self.context_root,
-        ) {
-            log::error!(
-                "plugin::{}: save_plugin_state rejected — {error}; state NOT persisted",
+        if self.highest_state_save_id.is_some_and(|id| save_id <= id) {
+            log::warn!(
+                "plugin::{}: non-increasing state save ID {save_id} ignored",
                 self.plugin_id
             );
             return;
         }
-        if scope == crate::host::state_scope::StateScope::Context {
-            // A user must never be able to accidentally commit their plugin
-            // state with a project (standing ruling; personal local data).
-            if let Err(error) =
-                crate::workspace::secrets::ensure_plugin_state_gitignore(&self.context_root)
-            {
-                log::warn!(
-                    "plugin::{}: could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
-                    self.plugin_id,
-                    self.context_root.display()
-                );
+        // Remember refusals too, so an ID cannot reopen a save after room frees up.
+        self.highest_state_save_id = Some(save_id);
+        if self.state_saves.len() == MAX_PENDING_STATE_SAVES {
+            if self.initialized {
+                self.send_to_runtime(&json!({
+                    "type": "state_changed",
+                    "scope": scope,
+                    "source": "write_error",
+                    "code": plexi_protocol::StateChangeCode::Busy,
+                    "save_id": save_id,
+                    "error": "The state save window is full. Retry the save.",
+                    "payload": null,
+                }));
+            }
+            return;
+        }
+        let binding = message.get("binding").and_then(Value::as_str).unwrap_or("");
+        let observed = message
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Revision>().ok());
+        let receipt = StateSaveReceipt {
+            sequence: self.next_state_save,
+            pending_dependents: 0,
+            scope: scope.to_owned(),
+            binding: binding.to_owned(),
+            observed,
+            committed: Arc::new(OnceLock::new()),
+        };
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope));
+        let mut pending = PendingStateSave {
+            sequence: self.next_state_save,
+            scope: scope.to_owned(),
+            save_id,
+            predecessor_save_id: None,
+            base: base.cloned().unwrap_or_default(),
+            outcome: None,
+        };
+        self.next_state_save += 1;
+        if let Err(outcome) = self.queue_state_save(message, base, &pending, &receipt) {
+            let _ = receipt.committed.set(None);
+            pending.outcome = Some(outcome);
+        }
+        if let Some(id) = message.get("predecessor_save_id").and_then(Value::as_u64) {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                pending.predecessor_save_id = Some(id);
+                predecessor.pending_dependents += 1;
+                self.resolved_state_save_receipts
+                    .remove(&predecessor.sequence);
             }
         }
-        match crate::platform::fs::atomic_write(&path, &bytes) {
-            Ok(()) => {
-                // Cache the digest of the bytes we just wrote so our own
-                // watcher echo reads as unchanged rather than external.
-                self.persisted_states.insert(
-                    scope,
-                    ScopeState {
-                        values: payload.clone(),
-                        digest: Some(Sha256::digest(&bytes).into()),
-                        error: None,
-                    },
-                );
-                log::info!(
-                    "{}",
-                    format_python_state_persist_trace(
-                        &self.plugin_id,
-                        scope,
-                        self.config.state_format,
-                        &path,
-                        bytes.len(),
-                        replaced,
-                    )
-                );
+        self.state_save_history.insert(save_id, receipt);
+        self.state_saves.push_back(pending);
+        if self.state_saves.len() == MAX_PENDING_STATE_SAVES {
+            log::info!("plugin::{}: state save window is full", self.plugin_id);
+        }
+        self.drain_state_save_results();
+    }
+
+    fn queue_state_save(
+        &self,
+        message: &Value,
+        base: Option<&ScopeState>,
+        pending: &PendingStateSave,
+        receipt: &StateSaveReceipt,
+    ) -> Result<(), StateSaveOutcome> {
+        use StateSaveOutcome::{Conflict, WriteError};
+        let base = base.ok_or_else(|| WriteError("The state scope is not declared.".into()))?;
+        if receipt.binding != base.binding {
+            return Err(Conflict(
+                "The state binding changed. Review and retry.".into(),
+                None,
+            ));
+        }
+        let observed = receipt
+            .observed
+            .ok_or_else(|| WriteError("Missing or invalid expected state revision.".into()))?;
+        let predecessor = match message.get("predecessor_save_id") {
+            None | Some(Value::Null) => None,
+            Some(id) => {
+                let previous = id.as_u64()
+                    .and_then(|id| self.state_save_history.get(&id))
+                    .filter(|previous| previous.binding == receipt.binding
+                        && previous.scope == receipt.scope && previous.observed == Some(observed))
+                    .ok_or_else(|| Conflict(
+                        "The preceding state save did not observe this binding and revision. Review and retry.".into(),
+                        None,
+                    ))?;
+                Some(Arc::clone(&previous.committed))
             }
-            Err(error) => log::error!(
-                "plugin::{}: write state {}: {error}",
-                self.plugin_id,
-                path.display()
+        };
+        if predecessor.is_none() {
+            if let Some(error) = &base.error {
+                return Err(WriteError(error.clone()));
+            }
+        }
+        let payload = message
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| WriteError("State values must be a JSON object.".into()))?;
+        let resource = base
+            .resource
+            .clone()
+            .ok_or_else(|| WriteError("The state file is unavailable.".into()))?;
+        let mailbox = self.state_save_tx.clone();
+        let plugin = self.plugin_id.clone();
+        let scope = pending.scope.clone();
+        let sequence = pending.sequence;
+        let save_id = pending.save_id;
+        // This is the host's connection identity. It is never read from a
+        // guest-supplied message, and numeric IDs may restart on reload.
+        let epoch = self.epoch;
+        let committed = Arc::clone(&receipt.committed);
+        plugin_state::enqueue_save(
+            resource.directory().to_path_buf(),
+            plugin_state::SaveJob::new(
+                plugin.clone(),
+                scope.clone(),
+                move || StateSaveOutcome::commit_after(resource, observed, predecessor, payload),
+                move |result| {
+                    let outcome = result.unwrap_or_else(|reason| WriteError(reason.into()));
+                    let _ = committed.set(outcome.saved_revision());
+                    let completion = StateSaveCompletion { epoch, sequence, outcome };
+                    if let Err(error) = mailbox.send(completion) {
+                        if let Some(reason) = error.0.outcome.failure_reason() {
+                            log::warn!("plugin::{plugin}: detached state save scope={scope} id={save_id}: {reason}");
+                        }
+                    }
+                },
             ),
+        )
+        .map_err(WriteError)
+    }
+
+    fn record_state_save_completion(&mut self, completion: StateSaveCompletion) {
+        if completion.epoch != self.epoch {
+            return;
+        }
+        if let Some(save) = self
+            .state_saves
+            .iter_mut()
+            .find(|save| save.sequence == completion.sequence)
+        {
+            save.outcome = Some(completion.outcome);
+        }
+    }
+
+    fn drain_state_save_results(&mut self) {
+        while let Ok(completion) = self.state_save_rx.try_recv() {
+            self.record_state_save_completion(completion);
+        }
+        let mut delivered = false;
+        while self
+            .state_saves
+            .front()
+            .is_some_and(|save| save.outcome.is_some())
+        {
+            delivered = true;
+            let Some(mut save) = self.state_saves.pop_front() else {
+                break;
+            };
+            let Some(outcome) = save.outcome.take() else {
+                break;
+            };
+            self.settle_state_save_receipt(&save);
+            self.deliver_state_save_result(save, outcome);
+        }
+        if delivered {
+            for scope in std::mem::take(&mut self.deferred_state_notices) {
+                self.apply_external_state(scope);
+            }
+        }
+    }
+
+    fn settle_state_save_receipt(&mut self, save: &PendingStateSave) {
+        if let Some(id) = save.predecessor_save_id {
+            if let Some(predecessor) = self.state_save_history.get_mut(&id) {
+                predecessor.pending_dependents -= 1;
+                // Ordered delivery already settled the predecessor's own save.
+                if predecessor.pending_dependents == 0 {
+                    self.resolved_state_save_receipts
+                        .insert(predecessor.sequence, id);
+                }
+            }
+        }
+        if self.state_save_history[&save.save_id].pending_dependents == 0 {
+            self.resolved_state_save_receipts
+                .insert(save.sequence, save.save_id);
+        }
+        while self.resolved_state_save_receipts.len() > MAX_RESOLVED_STATE_SAVE_RECEIPTS {
+            if let Some((_, id)) = self.resolved_state_save_receipts.pop_first() {
+                self.state_save_history.remove(&id);
+            }
+        }
+    }
+
+    fn deliver_state_save_result(&mut self, save: PendingStateSave, outcome: StateSaveOutcome) {
+        let mut state = save.base;
+        let cached = StateScope::parse(&save.scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get_mut(&scope))
+            .filter(|cached| cached.binding == state.binding);
+        if let Some(cached) = cached.as_ref() {
+            state = (*cached).clone();
+        }
+        let (source, reason) = match outcome {
+            StateSaveOutcome::Saved(revision, values, byte_count) => {
+                if let Some(resource) = &state.resource {
+                    log::info!(
+                        "{}",
+                        format_python_state_persist_trace(
+                            &self.plugin_id,
+                            resource.scope,
+                            resource.format,
+                            &resource.path,
+                            byte_count,
+                            state.revision != Some(Revision::Missing),
+                        )
+                    );
+                }
+                state.revision = Some(revision);
+                state.values = values;
+                state.error = None;
+                state.generation += 1;
+                ("saved", None)
+            }
+            StateSaveOutcome::Conflict(reason, observed) => {
+                if let Some(observed) = observed {
+                    if state.revision != observed.revision || state.error != observed.error {
+                        state.generation += 1;
+                        state.revision = observed.revision;
+                        state.error = observed.error;
+                        if state.error.is_none() {
+                            state.values = observed.values;
+                        }
+                    }
+                }
+                ("conflict", Some(reason))
+            }
+            StateSaveOutcome::WriteError(reason) => ("write_error", Some(reason)),
+        };
+        if let Some(cached) = cached {
+            *cached = state.clone();
+        }
+        log::info!(
+            "plugin::{}: state save scope={} id={} result={source} reason={reason:?}",
+            self.plugin_id,
+            save.scope,
+            save.save_id
+        );
+        self.send_state_changed(
+            &save.scope,
+            source,
+            &state,
+            Some(save.save_id),
+            reason.as_deref(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_state_save_for_test(&mut self) -> Value {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        loop {
+            if let Ok(DecodedOutput::Message { value, .. }) = self.decoder.try_recv() {
+                if value["type"] == "save_plugin_state" {
+                    return value;
+                }
+                self.handle_message(value);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Python guest did not emit a state save"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_state_save_for_test(&mut self, save: Value) {
+        self.handle_message(save);
+    }
+
+    #[cfg(test)]
+    fn save_synced_state(&mut self, scope: Option<&Value>, payload: Option<&Value>) {
+        let scope = scope
+            .and_then(Value::as_str)
+            .unwrap_or(self.default_scope().as_str());
+        let base = StateScope::parse(scope)
+            .ok()
+            .and_then(|scope| self.persisted_states.get(&scope));
+        self.save_state(&json!({
+            "scope": scope, "binding": base.map(|base| &base.binding),
+            "expected_revision": base.and_then(|base| base.revision).map(|rev| rev.to_string()),
+            "save_id": self.next_state_save, "payload": payload,
+        }));
+        while !self.state_saves.is_empty() {
+            let completion = self.state_save_rx.recv().unwrap();
+            self.record_state_save_completion(completion);
+            self.drain_state_save_results();
         }
     }
 
@@ -6255,6 +6433,15 @@ impl LivePythonPane {
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
         self.initialized = false;
+        self.state_saves.clear();
+        self.state_save_history.clear();
+        self.resolved_state_save_receipts.clear();
+        self.highest_state_save_id = None;
+        (self.state_save_tx, self.state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
+            Arc::new(StateSaveWake(Arc::clone(&self.repaint))),
+            "plugin_state_save",
+        );
+        self.deferred_state_notices.clear();
         self.presence = PanePresence::default();
         self.ready = false;
         self.frame_scheduler.reset(std::time::Instant::now());
@@ -9554,50 +9741,38 @@ mod tests {
     }
 
     #[test]
-    fn python_state_load_failures_are_typed() {
+    fn python_state_load_failures_identify_the_file_and_reason() {
         let workspace = tempdir().expect("workspace");
         let config = state_test_config(workspace.path(), "todo");
         let canonical = python_state_path_for_config(&config);
         std::fs::create_dir_all(canonical.parent().expect("canonical parent")).expect("mkdir");
+        let assert_load_error = |reason: &str| {
+            let error = load_python_state(&config).unwrap_err();
+            // Guest-visible text names the state file relative to the context
+            // root, never the host absolute path; the host log carries that.
+            let relative = canonical.strip_prefix(workspace.path()).expect("inside root");
+            assert!(error.contains(&*relative.to_string_lossy()), "{error}");
+            assert!(!error.contains(&*workspace.path().to_string_lossy()), "{error}");
+            assert!(error.contains(reason), "{error}");
+        };
 
         std::fs::create_dir(&canonical).expect("unreadable state path");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ReadState { .. })
-        ));
+        assert_load_error("not a regular file");
         std::fs::remove_dir(&canonical).expect("remove state dir");
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("missing-target", &canonical)
                 .expect("dangling canonical symlink");
-            assert!(matches!(
-                load_python_state(&config),
-                Err(WasmPythonError::ReadState { .. })
-            ));
+            assert_load_error("not a regular file");
             std::fs::remove_file(&canonical).expect("remove dangling symlink");
         }
 
         std::fs::write(&canonical, b"{not-json").expect("invalid json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::ParseState { .. })
-        ));
-        // `LivePythonPane::launch` no longer round-trips this error: stints
-        // 0651/0652 replaced the single-scope `load_python_state` on the
-        // launch path with `load_python_states`, which loads every declared
-        // scope independently and treats a corrupt or unreadable scope file
-        // the same as a missing one — log a warning, seed that scope empty —
-        // rather than failing the whole launch over one bad file. See
-        // `load_python_states`'s doc comment. The typed-error path above
-        // (`load_python_state`) still exists and is still exercised for
-        // direct callers; only the launch-time behavior changed.
+        assert_load_error("parse state JSON");
 
         std::fs::write(&canonical, b"[1,2,3]").expect("non-object json");
-        assert!(matches!(
-            load_python_state(&config),
-            Err(WasmPythonError::StateNotObject { .. })
-        ));
+        assert_load_error("not a JSON object");
     }
 
     #[test]
@@ -11710,7 +11885,7 @@ mod tests {
 
         // Context-scoped persist lands inside the launching context root and
         // ensures the plugin_states gitignore so the state cannot be committed.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         let file_a = root_a
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11728,7 +11903,7 @@ mod tests {
         // Resolution follows a context root change at runtime — the next
         // persist lands under the NEW root, not the launch-captured one.
         pane.set_context_root(root_b.path());
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let file_b = root_b
             .path()
             .join(".plexi/app_states/test.state-scope.json");
@@ -11766,7 +11941,7 @@ mod tests {
         };
         let mut global_pane =
             LivePythonPane::launch_for_test(global_only).expect("launch global-only");
-        global_pane.save_state(Some(&json!("context")), Some(&json!({"k": 3})));
+        global_pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 3})));
         assert!(
             !undeclared_root
                 .path()
@@ -11836,7 +12011,7 @@ mod tests {
         )
         .expect("external write");
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"app": "would-clobber"})),
         );
@@ -11859,10 +12034,85 @@ mod tests {
         );
 
         // A follow-up persist now syncs cleanly (identity was re-cached).
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "retry"})));
         let retried: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(retried, json!({"app": "retry"}));
+    }
+
+    #[test]
+    fn persist_does_not_recreate_state_deleted_since_load() {
+        let app = tempdir().expect("plugin dir");
+        let root = tempdir().expect("context root");
+        let file = context_state_file(root.path(), "test.deleted-state", "json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, br#"{"before":1}"#).unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.deleted-state",
+            root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
+
+        std::fs::remove_file(&file).unwrap();
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"stale": true})));
+
+        assert!(
+            !file.exists(),
+            "a stale save must not recreate a deleted file"
+        );
+        assert_eq!(pane.states_json(), json!({"context": {}}));
+    }
+
+    #[test]
+    fn background_state_retarget_rejects_a_save_from_the_old_root() {
+        let app = tempdir().unwrap();
+        let old_root = tempdir().unwrap();
+        let new_root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.state-retarget",
+            old_root.path(),
+            crate::host::state_scope::StateFormat::Json,
+        );
+        let original = br#"{"value":"same in both roots"}"#;
+        let old_file = context_state_file(old_root.path(), &config.plugin_id, "json");
+        let new_file = context_state_file(new_root.path(), &config.plugin_id, "json");
+        for file in [&old_file, &new_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, original).unwrap();
+        }
+        std::fs::write(
+            &config.entry,
+            "from plexi_sdk.effects import PersistState, SetTitle\n\
+             from plexi_sdk.events import StateChanged\n\
+             from plexi_sdk.ui import Text\n\
+             def init(size, args): return [PersistState({'value': 'stale'})]\n\
+             def update(event):\n\
+             \x20   if isinstance(event, StateChanged):\n\
+             \x20       return [SetTitle(event.source + ':' + event.values['value'])]\n\
+             def view(): return Text('state')\n",
+        )
+        .unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        let save = pane.take_state_save_for_test();
+        pane.set_context_root(new_root.path());
+        pane.submit_state_save_for_test(save);
+
+        assert_eq!(std::fs::read(&old_file).unwrap(), original);
+        assert_eq!(std::fs::read(&new_file).unwrap(), original);
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+        while pane.title.as_deref() != Some("conflict:same in both roots")
+            && std::time::Instant::now() < deadline
+        {
+            assert!(pane.error.is_none(), "{:?}", pane.error);
+            pane.background_tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict:same in both roots"));
     }
 
     /// Stint 0681: two live panes of one plugin share one state file. The pane
@@ -11884,12 +12134,12 @@ mod tests {
         let mut first = LivePythonPane::launch_for_test(config()).expect("launch first");
         let mut second = LivePythonPane::launch_for_test(config()).expect("launch second");
 
-        first.save_state(
+        first.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk"]})),
         );
         // The second pane still holds its empty launch-time map and persists.
-        second.save_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
+        second.save_synced_state(Some(&json!("context")), Some(&json!({"draft": "typing"})));
 
         let file = context_state_file(root.path(), "test.two-panes", "json");
         let on_disk: Value =
@@ -11907,7 +12157,7 @@ mod tests {
         );
 
         // Reloaded, the second pane can now persist on top of what it saw.
-        second.save_state(
+        second.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["buy milk", "eggs"]})),
         );
@@ -11944,7 +12194,7 @@ mod tests {
             .and_then(|f| f.set_modified(mtime))
             .expect("restore mtime");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"app": "clobber"})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             br#"{"a":"2222"}"#,
@@ -11963,7 +12213,7 @@ mod tests {
             crate::host::state_scope::StateFormat::Json,
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
 
         let file = context_state_file(root.path(), "test.atomic", "json");
         let on_disk: Value =
@@ -12004,7 +12254,7 @@ mod tests {
 
         // Persists are refused while the error stands — the corrupt file is
         // never silently replaced with `{}` or the plugin's payload.
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 1})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         assert_eq!(
             std::fs::read(&file).expect("read state"),
             b"{not json at all",
@@ -12027,7 +12277,7 @@ mod tests {
             Value::Object(scope_state.values.clone()),
             json!({"fixed": true})
         );
-        pane.save_state(Some(&json!("context")), Some(&json!({"k": 2})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let on_disk: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read state")).expect("json");
         assert_eq!(
@@ -12088,7 +12338,7 @@ mod tests {
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         let document = "# Checklist\n\n- [ ] first\n- [x] second\n";
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"document": document})),
         );
@@ -12127,8 +12377,8 @@ mod tests {
         );
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"document": 42})));
-        pane.save_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"document": 42})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
 
         let file = context_state_file(root.path(), "test.markdown-bad", "md");
         assert!(
@@ -12163,11 +12413,11 @@ mod tests {
         assert!(
             pane.persisted_states
                 .get(&scope)
-                .is_some_and(|s| s.values.is_empty() && s.digest.is_none()),
+                .is_some_and(|s| s.values.is_empty() && s.revision == Some(Revision::Missing)),
             "miss load starts with empty state and no digest"
         );
 
-        pane.save_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
+        pane.save_synced_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
         let first_bytes = std::fs::read(&file).expect("first persist bytes");
         assert_eq!(
             format_python_state_persist_trace(
@@ -12185,7 +12435,7 @@ mod tests {
             )
         );
 
-        pane.save_state(
+        pane.save_synced_state(
             Some(&json!("context")),
             Some(&json!({"items": ["a", "b"], "count": 2})),
         );
@@ -12631,6 +12881,462 @@ def view():
         assert!(pane.view_refusal.is_none());
     }
 
+    #[test]
+    fn plugin_state_save_window_refuses_flood_while_head_is_locked() {
+        use crate::host::plugin_state::tests::{hold_directory_lock, pending_jobs_for};
+
+        const WINDOW: u64 = 16;
+        const ATTEMPTS: u64 = 10_001;
+        const FIRST_ID: u64 = 256;
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
+        let mut config = file_state_config(
+            app.path(),
+            "test.save-window",
+            root.path(),
+            StateFormat::Json,
+        );
+        config.state_scopes.push(StateScope::Global);
+        let context_file = context_state_file(root.path(), &config.plugin_id, "json");
+        let global_file = PluginState::resolve(
+            StateScope::Global,
+            &config.plugin_id,
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap()
+        .path;
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        for id in 0..FIRST_ID {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+        let stdin = pane.runtime.stdin.clone();
+        stdin.hold_reads_for_test(true);
+        pane.initialized = true;
+        let replies = || {
+            stdin
+                .queued_for_test()
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let context_dir = context_file.parent().unwrap();
+        let global_dir = global_file.parent().unwrap();
+        std::fs::create_dir_all(context_dir).unwrap();
+        std::fs::create_dir_all(global_dir).unwrap();
+        let context_lock = hold_directory_lock(context_dir);
+        let global_lock = hold_directory_lock(global_dir);
+        let context_binding = pane.persisted_states[&StateScope::Context].binding.clone();
+        let global_binding = pane.persisted_states[&StateScope::Global].binding.clone();
+        let request = |offset| {
+            let id = FIRST_ID + offset;
+            let predecessor = (offset >= 2).then(|| id - 2);
+            let (scope, binding) = if offset % 2 == 0 {
+                ("context", &context_binding)
+            } else {
+                ("global", &global_binding)
+            };
+            json!({"scope": scope, "binding": binding, "save_id": id,
+                "expected_revision": "missing", "predecessor_save_id": predecessor,
+                "payload": {"value": offset}})
+        };
+        let mut immediate_replies = 0;
+        for offset in 0..ATTEMPTS {
+            let queued = stdin.buffered_bytes();
+            pane.save_state(&request(offset));
+            immediate_replies += u64::from(stdin.buffered_bytes() > queued);
+        }
+
+        assert_eq!(pane.state_saves.len() as u64, WINDOW, "locked save records");
+        assert_eq!(immediate_replies, ATTEMPTS - WINDOW);
+        assert_eq!(pending_jobs_for(&pane.plugin_id) as u64, WINDOW);
+        assert_eq!(pane.resolved_state_save_receipts.len() as u64, FIRST_ID);
+        assert_eq!(pane.state_save_history.len() as u64, FIRST_ID + WINDOW);
+        let pinned = pane
+            .state_save_history
+            .values()
+            .filter(|receipt| receipt.pending_dependents > 0)
+            .count();
+        assert_eq!(pinned as u64, WINDOW - 2);
+        let completion_cells: HashSet<_> = pane
+            .state_save_history
+            .values()
+            .map(|receipt| Arc::as_ptr(&receipt.committed))
+            .collect();
+        assert_eq!(completion_cells.len() as u64, FIRST_ID + WINDOW);
+        assert!(pane.state_save_rx.try_recv().is_err());
+        let refused = replies();
+        assert_eq!(refused.len() as u64, ATTEMPTS - WINDOW);
+        for (offset, event) in (WINDOW..ATTEMPTS).zip(&refused) {
+            assert_eq!(event["type"], "state_changed");
+            assert_eq!(event["source"], "write_error");
+            assert_eq!(event["code"], "busy");
+            assert_eq!(event["save_id"], FIRST_ID + offset);
+            assert_eq!(event["scope"], request(offset)["scope"]);
+            assert!(event["payload"].is_null());
+        }
+        assert!(!context_file.exists() && !global_file.exists());
+
+        context_lock.release();
+        global_lock.release();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !pane.state_saves.is_empty() {
+            pane.drain_state_save_results();
+            assert!(Instant::now() < deadline, "admitted saves failed to drain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let results = replies();
+        assert_eq!(results.len() as u64, ATTEMPTS);
+        assert_eq!(&results[..refused.len()], &refused);
+        for (offset, event) in (0..WINDOW).zip(&results[refused.len()..]) {
+            assert_eq!(event["source"], "saved");
+            assert_eq!(event["save_id"], FIRST_ID + offset);
+            assert_eq!(event["payload"]["value"], offset);
+        }
+        assert_eq!(
+            std::fs::read(context_file).unwrap(),
+            b"{\n  \"value\": 14\n}"
+        );
+        assert_eq!(
+            std::fs::read(global_file).unwrap(),
+            b"{\n  \"value\": 15\n}"
+        );
+        assert_eq!(pane.state_save_history.len() as u64, FIRST_ID);
+
+        // After the window clears, a replay of even the highest refused ID
+        // must produce no record, worker job, or additional terminal result.
+        pane.save_state(&request(ATTEMPTS - 1));
+        assert!(pane.state_saves.is_empty());
+        assert_eq!(pane.next_state_save, FIRST_ID + WINDOW);
+        assert_eq!(replies(), results);
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_successful_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.successful-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for value in 1..=10_000 {
+            pane.save_synced_state(Some(&json!("context")), Some(&json!({"value": value})));
+        }
+
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].generation,
+            10_000
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": 10_000})
+        );
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "successful receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&0));
+        assert!(pane.state_save_history.contains_key(&9_999));
+    }
+
+    #[test]
+    fn plugin_state_receipts_bound_immediately_rejected_saves() {
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.rejected-receipts",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+
+        for id in 1..=10_000 {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+
+        assert!(pane.state_saves.is_empty());
+        assert!(!file.exists());
+        assert_eq!(
+            pane.state_save_history.len(),
+            256,
+            "rejected receipt history"
+        );
+        assert!(!pane.state_save_history.contains_key(&9_744));
+        assert!(pane.state_save_history.contains_key(&9_745));
+    }
+
+    #[test]
+    fn plugin_state_receipts_preserve_predecessors_and_ignore_late_duplicates() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.receipt-chain",
+            root.path(),
+            StateFormat::Json,
+        );
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        let binding = pane.persisted_states[&StateScope::Context].binding.clone();
+        let request = |id, predecessor, value| {
+            json!({"scope": "context", "binding": binding, "save_id": id,
+                "expected_revision": "missing", "predecessor_save_id": predecessor,
+                "payload": {"value": value}})
+        };
+        let take_completion = |pane: &LivePythonPane| {
+            let deadline =
+                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            loop {
+                if let Ok(completion) = pane.state_save_rx.try_recv() {
+                    break completion;
+                }
+                assert!(Instant::now() < deadline, "state save did not complete");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(1, None, "first"));
+        held.release();
+        let first = take_completion(&pane);
+        assert!(first.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(first);
+        pane.drain_state_save_results();
+
+        for id in 2..=256 {
+            pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
+        }
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(257, Some(1), "second"));
+        pane.save_state(&json!({"scope": "undeclared", "save_id": 258}));
+        pane.save_state(&request(259, Some(257), "third"));
+        assert_eq!(pane.state_save_history[&1].pending_dependents, 1);
+        assert_eq!(pane.state_save_history.len(), 259);
+        held.release();
+        let second = take_completion(&pane);
+        assert!(second.outcome.saved_revision().is_some());
+        // Withhold the third completion so its predecessor stays pinned
+        // while the rejected save needs a settled receipt slot.
+        let third = take_completion(&pane);
+        assert!(third.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(second);
+        pane.drain_state_save_results();
+
+        assert_eq!(pane.state_saves.len(), 1);
+        assert!(
+            pane.state_save_history.contains_key(&257),
+            "pending child pins its predecessor"
+        );
+        assert_eq!(pane.state_save_history.len(), 258);
+        assert!(
+            !pane.state_save_history.contains_key(&1),
+            "settled child releases its predecessor"
+        );
+        let third_sequence = third.sequence;
+        pane.record_state_save_completion(third);
+        pane.drain_state_save_results();
+        assert!(pane.state_saves.is_empty());
+        assert_eq!(pane.state_save_history.len(), 256);
+        assert!(pane.state_save_history.contains_key(&257));
+        let next_sequence = pane.next_state_save;
+        pane.save_state(&request(1, None, "evicted duplicate"));
+        pane.save_state(&request(257, Some(1), "duplicate"));
+        assert_eq!(
+            pane.next_state_save, next_sequence,
+            "duplicate was admitted"
+        );
+        pane.record_state_save_completion(StateSaveCompletion {
+            epoch: pane.epoch,
+            sequence: third_sequence,
+            outcome: StateSaveOutcome::Saved(Revision::Missing, Default::default(), 0),
+        });
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 3);
+        assert_eq!(
+            pane.persisted_states[&StateScope::Context].values["value"],
+            "third"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(),
+            json!({"value": "third"})
+        );
+
+        let held = hold_directory_lock(directory);
+        pane.save_state(&request(260, Some(259), "late child"));
+        held.release();
+        let late_child = take_completion(&pane);
+        assert!(late_child.outcome.saved_revision().is_some());
+        pane.record_state_save_completion(late_child);
+        pane.drain_state_save_results();
+        assert_eq!(pane.persisted_states[&StateScope::Context].generation, 4);
+        assert_eq!(pane.state_save_history.len(), 256);
+    }
+
+    #[test]
+    fn plugin_state_dependency_failure_keeps_independent_save_and_result_order() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
+        let mut config = file_state_config(
+            app.path(),
+            "test.ordered-saves",
+            root.path(),
+            StateFormat::Json,
+        );
+        config.state_scopes.push(StateScope::Global);
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+results = []
+
+def init(size, args):
+    return [
+        PersistState({"item": "A"}, scope="context"),
+        PersistState({"item": "B"}, scope="context"),
+        PersistState({"item": "C"}, scope="global"),
+    ]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        results.append(f'{event.source}:{event.attempted["item"]}:{event.values["item"]}')
+        return [SetTitle(",".join(results))]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let context_file = context_state_file(root.path(), &config.plugin_id, "json");
+        let global_resource = PluginState::resolve(
+            StateScope::Global,
+            &config.plugin_id,
+            StateFormat::Json,
+            root.path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(context_file.parent().unwrap()).unwrap();
+        std::fs::write(&context_file, br#"{"item":"initial"}"#).unwrap();
+        let held = hold_directory_lock(context_file.parent().unwrap());
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        for item in ["A", "B", "C"] {
+            let save = pane.take_state_save_for_test();
+            assert_eq!(save["payload"]["item"], item);
+            pane.submit_state_save_for_test(save);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !global_resource.path.exists() {
+            pane.background_tick();
+            assert!(Instant::now() < deadline, "independent C did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.title.is_none(), "C's callback passed earlier saves");
+        std::fs::write(&context_file, br#"{"item":"winner"}"#).unwrap();
+        held.release();
+        let expected = "conflict:A:winner,conflict:B:winner,saved:C:C";
+        while pane.title.as_deref() != Some(expected) {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "unexpected callbacks: {:?}",
+                pane.title
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read(&context_file).unwrap(),
+            br#"{"item":"winner"}"#
+        );
+    }
+
+    #[test]
+    fn plugin_state_reload_does_not_deliver_old_result_for_reused_save_id() {
+        use crate::host::plugin_state::tests::hold_directory_lock;
+
+        let app = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = file_state_config(
+            app.path(),
+            "test.reload-save",
+            root.path(),
+            StateFormat::Json,
+        );
+        std::fs::write(
+            &config.entry,
+            r#"
+from plexi_sdk.effects import PersistState, SetTitle
+from plexi_sdk.events import StateChanged
+
+def init(size, args):
+    return [PersistState({"value": "attempt"})]
+
+def update(event):
+    if isinstance(event, StateChanged) and event.save_id is not None:
+        return [SetTitle(event.source)]
+    return []
+
+def view():
+    from plexi_sdk.ui import Text
+    return Text("state")
+"#,
+        )
+        .unwrap();
+        let file = context_state_file(root.path(), &config.plugin_id, "json");
+        let directory = file.parent().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let held = hold_directory_lock(directory);
+        let mut pane = LivePythonPane::launch_for_test(config).unwrap();
+        pane.background_tick();
+        let old = pane.take_state_save_for_test();
+        let old_id = old["save_id"].clone();
+        pane.submit_state_save_for_test(old);
+        pane.relaunch_for_test().unwrap();
+        pane.background_tick();
+        let mut new = pane.take_state_save_for_test();
+        assert_eq!(new["save_id"], old_id);
+        // The old job will commit. The new request names the pre-reload
+        // revision, so only the new guest's own conflict should reach it.
+        new["payload"]["value"] = json!("new");
+        pane.submit_state_save_for_test(new);
+        held.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.title.is_none() {
+            pane.background_tick();
+            assert!(
+                Instant::now() < deadline,
+                "the new guest did not receive its result"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pane.title.as_deref(), Some("conflict"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            json!({"value": "attempt"}),
+        );
+    }
+
     /// The seam the other state tests skip: they call `save_state` directly,
     /// so a message-name mismatch between the SDK's `PersistState` emission and
     /// `handle_message` (the `save_app_state` / `save_plugin_state` rename
@@ -12642,11 +13348,11 @@ def view():
         let root = tempdir().expect("context root");
         std::fs::write(
             app.path().join("main.py"),
-            "from plexi_sdk.effects import PersistState\n\
+            "from plexi_sdk.effects import PersistState, SetState\n\
              from plexi_sdk.ui import Column, Text\n\
              \n\
              def init(size, args):\n\
-             \x20   return [PersistState({'items': ['persisted-by-sdk']})]\n\
+             \x20   return [SetState({'draft': 'pane-only'}), PersistState({'items': ['persisted-by-sdk']})]\n\
              \n\
              def update(event):\n\
              \x20   return []\n\

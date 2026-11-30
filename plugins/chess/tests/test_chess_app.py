@@ -19,7 +19,7 @@ from plexi_sdk.effects import (
     SetState,
     ToolResult,
 )
-from plexi_sdk.events import KeyEvent, ToolCall
+from plexi_sdk.events import KeyEvent, StateChanged, ToolCall
 
 import chess
 import chess_domain as domain
@@ -40,12 +40,20 @@ class Host:
 
     def apply(self, effects: list, upto: int | None = None) -> list:
         """Apply effects in order; `upto` simulates a crash after N effects."""
+        saves = []
         for effect in effects[:upto]:
             if isinstance(effect, (PersistState, SetState)):
                 self.values.update(json.loads(json.dumps(effect.data)))
+                if isinstance(effect, PersistState):
+                    saves.append(effect.data)
             elif isinstance(effect, EmitEvent):
                 self.emitted.append(effect)
         self._install()
+        if upto is None:
+            for values in saves:
+                self.apply(chess.update(StateChanged(
+                    scope="context", values=values, source="saved", attempted=values,
+                )))
         return effects
 
     def init(self, args=()) -> list:
@@ -183,6 +191,7 @@ def test_crash_between_commit_and_publication_republishes_once_on_restart():
     assert host.emitted == []
     assert host.game()["revision"] == 1 and len(host.game()["outbox"]) == 1
 
+    host = Host({"game": host.game()})
     host.init()  # relaunch
     assert [json.loads(e.payload_json)["operation_id"] for e in host.emitted] == ["op-1"]
     assert host.game()["revision"] == 1, "restart must not re-apply the move"

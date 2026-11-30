@@ -193,9 +193,9 @@ granted at launch, as `CapabilityGranted` or `CapabilityDenied`.
 is not available, and the runtime refuses it.
 The host accepts `SetStatus` and discards it, so the text shows nowhere.
 
-`SetState` is process-local runtime state — view/update data, caches, game
-state. `PersistState` writes the same snapshot **and** saves durable plugin state;
-use it only when a key must survive a plugin restart. Both take an optional
+`SetState` keeps changes in the pane. `PersistState` makes its values available
+in the pane and merges them into the durable snapshot. Values supplied only to
+`SetState` stay out of that snapshot. Both take an optional
 `scope=` naming one of the plugin's declared state scopes (see `[state] scopes`
 in the Manifest section); omitted means the plugin's default scope, and an
 undeclared scope raises — never a silent fallback. `state.get`/`state.all`/`state.load`/`state.patch`
@@ -608,17 +608,28 @@ the blessed codec in `plexi_sdk.state_format` (`ChecklistItem`,
 `parse_checklist`, `render_checklist`): tolerant reader, canonical writer.
 An unknown format fails install loudly.
 
-State files are shared with the outside world — the CLI, agents, and editors
-write them too. The contract is **disk wins**: every write (host and CLI) is
-atomic temp+rename, and the host read-backs before writing — a `PersistState`
-that loses to a concurrent external write is dropped, the on-disk state is
-reloaded, and your plugin is told via the `events.StateChanged` event
-(re-apply your change from there; never assume a persist landed). External
-edits also arrive as `StateChanged`: the scope's values are replaced
-wholesale before `update()` runs — deleted keys vanish, never a merge — and
-`event.error` is set when the file exists but cannot be decoded (previous
-values are kept and persists to that scope are blocked until the file is
-fixed).
+The host and CLI share a directory lock and check the base revision before
+atomically replacing a state file. Older Plexi builds and ordinary editors
+can write without taking that lock, including between the revision check
+and rename.
+
+The SDK sends each `PersistState` immediately. The host orders dependent saves
+against the revision committed by their predecessor and delivers one terminal
+`events.StateChanged` per save in submission order across scopes. Effects
+listed before a persist are sent before that save. To publish an event after
+the file is durable, emit it from the matching `StateChanged` handler. Use
+`source="saved"` to clear the matching draft after the temporary file sync
+and rename. On `conflict` or `write_error`, keep the draft, show
+`event.error`, and recompute a retry from `event.values`. The event also
+carries `event.attempted` so the plugin can recover the rejected edit.
+A dependent edit whose predecessor failed also receives a conflict.
+Pending values may appear in `state.get` before saving.
+
+External edits and context-root changes also arrive as `StateChanged`,
+with `source="external"` or `source="retarget"` and no save ID. Each event
+carries the full confirmed snapshot for the scope. A file read or decode
+error surfaces through `event.error`; the last valid values for that
+binding remain available until the file can be read again.
 
 ## Approved CLI Operations
 

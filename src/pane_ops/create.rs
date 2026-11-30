@@ -1784,27 +1784,24 @@ impl PlexiApp {
         }
 
         // Registration re-sync: covers context-root moves.
-        let mut stale: Vec<(
-            PaneId,
-            Vec<(crate::host::state_scope::StateScope, std::path::PathBuf)>,
-        )> = Vec::new();
-        for window in &self.windows {
-            for pane in window.panes.values() {
-                let Some(view_pane) = pane.as_view() else {
+        for window in &mut self.windows {
+            for pane in window.panes.values_mut() {
+                let Some(view_pane) = pane.as_view_mut() else {
                     continue;
                 };
                 let current = view_pane.runtime.state_paths();
-                if current.is_empty() {
+                let pane_id = view_pane.id;
+                if self.state_watch.watched_entries(pane_id) == current.as_slice() {
                     continue;
                 }
-                if self.state_watch.watched_entries(view_pane.id) != current.as_slice() {
-                    stale.push((view_pane.id, current));
+                log::info!("state_watch: re-registering pane {pane_id} — resolved state paths changed");
+                self.state_watch.watch(pane_id, &current);
+                // An edit between retarget and watcher registration has no
+                // notice, so read once with the new watch already armed.
+                for (scope, _) in current {
+                    view_pane.runtime.apply_external_state(scope);
                 }
             }
-        }
-        for (pane_id, entries) in stale {
-            log::info!("state_watch: re-registering pane {pane_id} — resolved state paths changed");
-            self.state_watch.watch(pane_id, &entries);
         }
     }
 
