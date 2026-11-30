@@ -4298,33 +4298,38 @@ impl LivePythonPane {
     /// (polled by `poll_consent`) or was refused and already answered.
     fn consent_gate(&mut self, capability: &str, message: &Value) -> Option<consent::Admitted> {
         let call_id = format!("pycap_{}", uuid::Uuid::new_v4().simple());
-        match self.consent_decide(capability, message, &call_id) {
-            consent::Gate::Admitted(admitted) => Some(admitted),
-            consent::Gate::Waiting(pending_id) => {
-                log::info!(
-                    "plugin::{}: {capability} waits for consent pending={pending_id}",
-                    self.plugin_id
-                );
-                self.consent.waiting.push(consent::Waiting {
-                    pending_id,
-                    prompt_seq: crate::broker::consent::next_consent_request_id(),
-                    capability: capability.to_string(),
-                    message: message.clone(),
-                    call_id,
-                });
-                self.request_repaint();
-                None
+        let waiting = self.consent.waiting.len();
+        let pending_id = if waiting < consent::MAX_PARKED && self.consent.behind(message, waiting) {
+            None
+        } else {
+            match self.consent_decide(capability, message, &call_id) {
+                consent::Gate::Admitted(admitted) => return Some(admitted),
+                consent::Gate::Waiting(pending_id) => Some(pending_id),
+                consent::Gate::Refused(refusal) => {
+                    self.refuse_consent(capability, message, &refusal);
+                    return None;
+                }
             }
-            consent::Gate::Refused(refusal) => {
-                self.refuse_consent(capability, message, &refusal);
-                None
-            }
-        }
+        };
+        log::info!(
+            "plugin::{}: {capability} waits for consent pending={}",
+            self.plugin_id,
+            pending_id.as_deref().unwrap_or("behind an earlier request")
+        );
+        self.consent.waiting.push(consent::Waiting {
+            pending_id,
+            prompt_seq: crate::broker::consent::next_consent_request_id(),
+            capability: capability.to_string(),
+            message: message.clone(),
+            call_id,
+        });
+        self.request_repaint();
+        None
     }
 
     fn consent_decide(&self, capability: &str, message: &Value, call_id: &str) -> consent::Gate {
         consent::gate(
-            self.consent.monitor.as_deref(),
+            self.consent.monitor.as_ref(),
             &consent::Request {
                 plugin_id: &self.plugin_id,
                 owner: self.pane_owner,
@@ -4339,6 +4344,32 @@ impl LivePythonPane {
         )
     }
 
+    /// The broker's decision on this pane's exact request, claiming nothing.
+    #[cfg(test)]
+    pub(crate) fn admit_for_test(
+        &self,
+        capability: &str,
+        message: &Value,
+    ) -> crate::broker::gate::Admission {
+        let (pane_id, context_id) = self.pane_owner.expect("pane owner");
+        consent::admit_request(
+            self.consent.monitor.as_deref().expect("monitor"),
+            &consent::Request {
+                plugin_id: &self.plugin_id,
+                owner: self.pane_owner,
+                workspace_root: &self.config.workspace_root,
+                declared: &self.config.declared_capabilities,
+                allowed_hosts: &self.config.allowed_hosts,
+                capability,
+                message,
+                call_id: "pycap_matrix",
+                waiting: 0,
+            },
+            pane_id,
+            context_id,
+        )
+    }
+
     /// Answer a refused consent request in the shape its message expects.
     fn refuse_consent(&mut self, capability: &str, message: &Value, refusal: &consent::Refusal) {
         let text = consent::refusal_text(&self.plugin_id, capability, refusal);
@@ -4350,26 +4381,50 @@ impl LivePythonPane {
                 "error": text,
                 "refused": capability,
             }),
+            Some("file_read") => json!({"type": "file_read_result", "error": text}),
             Some("file_write") => json!({"type": "file_write_result", "error": text}),
+            Some("open_file_picker") => {
+                self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
+                    request_id: message
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+                return;
+            }
             _ => json!({"type": "capability_decision", "capability": capability, "granted": false}),
         };
         self.send_to_runtime(&reply);
     }
 
-    /// Run an admitted consent request's effect.
-    fn run_consented(&mut self, message: &Value, admitted: &consent::Admitted) {
-        match message.get("type").and_then(Value::as_str) {
+    /// Gate one guest request and run its effect if it is admitted now.
+    fn consent_then_run(
+        &mut self,
+        capability: crate::app::permissions::Capability,
+        message: &Value,
+    ) {
+        if let Some(admitted) = self.consent_gate(capability.as_str(), message) {
+            self.run_consented(capability.as_str(), message, &admitted);
+        }
+    }
+
+    /// Run an admitted consent request's effect. A grant withdrawn since the
+    /// admission refuses it.
+    fn run_consented(&mut self, capability: &str, message: &Value, admitted: &consent::Admitted) {
+        let ran = match message.get("type").and_then(Value::as_str) {
             Some("http_request") => self.run_http_request(message, admitted),
+            Some("file_read") => self.run_file_read(message, admitted),
             Some("file_write") => self.run_file_write(message, admitted),
-            _ => {
-                let capability = message
-                    .get("capability")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+            Some("open_file_picker") => self.run_open_file_picker(message, admitted),
+            _ => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
                 );
-            }
+            }),
+        };
+        if let Err(refusal) = ran {
+            self.refuse_consent(capability, message, &refusal);
         }
     }
 
@@ -4384,10 +4439,17 @@ impl LivePythonPane {
         let mut index = 0;
         while index < self.consent.waiting.len() {
             let pending_id = self.consent.waiting[index].pending_id.clone();
-            let records = monitor.records_for(&self.principal());
-            let resolution = records.decision(&pending_id);
-            let still_pending = resolution.is_none() && records.pending_id(&pending_id).is_some();
-            if still_pending {
+            let waits = match &pending_id {
+                // Filed behind an earlier request: decided once it is first.
+                None => self
+                    .consent
+                    .behind(&self.consent.waiting[index].message, index),
+                Some(id) => {
+                    let records = monitor.records_for(&self.principal());
+                    records.decision(id).is_none() && records.pending_id(id).is_some()
+                }
+            };
+            if waits {
                 index += 1;
                 continue;
             }
@@ -4396,19 +4458,21 @@ impl LivePythonPane {
                 .consent
                 .last_error
                 .as_ref()
-                .is_some_and(|(id, _)| *id == pending_id)
+                .is_some_and(|(id, _)| Some(id) == pending_id.as_ref())
             {
                 self.consent.last_error = None;
             }
-            let refused = match resolution {
-                Some(
-                    crate::broker::gate::ApprovalChoice::Deny
-                    | crate::broker::gate::ApprovalChoice::DenyAlways,
-                )
-                // Gone with no decision: fail closed.
-                | None => true,
-                Some(_) => false,
-            };
+            let refused = pending_id.as_ref().is_some_and(|id| {
+                match monitor.records_for(&self.principal()).decision(id) {
+                    Some(
+                        crate::broker::gate::ApprovalChoice::Deny
+                        | crate::broker::gate::ApprovalChoice::DenyAlways,
+                    )
+                    // Gone with no decision: fail closed.
+                    | None => true,
+                    Some(_) => false,
+                }
+            });
             if refused {
                 let refusal = consent::refuse_denied(&consent::Request {
                     plugin_id: &self.plugin_id,
@@ -4427,17 +4491,18 @@ impl LivePythonPane {
             match self.consent_decide(&entry.capability, &entry.message, &entry.call_id) {
                 consent::Gate::Admitted(admitted) => {
                     log::info!(
-                        "plugin::{}: {} admitted after consent pending={pending_id}",
+                        "plugin::{}: {} admitted after consent pending={}",
                         self.plugin_id,
-                        entry.capability
+                        entry.capability,
+                        pending_id.as_deref().unwrap_or("none")
                     );
-                    self.run_consented(&entry.message, &admitted);
+                    self.run_consented(&entry.capability, &entry.message, &admitted);
                 }
                 consent::Gate::Waiting(next) => {
                     self.consent.waiting.insert(
                         index,
                         consent::Waiting {
-                            pending_id: next,
+                            pending_id: Some(next),
                             prompt_seq: crate::broker::consent::next_consent_request_id(),
                             ..entry
                         },
@@ -4462,7 +4527,10 @@ impl LivePythonPane {
         if waiting.is_empty() {
             return;
         }
-        let ids: Vec<String> = waiting.into_iter().map(|entry| entry.pending_id).collect();
+        let ids: Vec<String> = waiting
+            .into_iter()
+            .filter_map(|entry| entry.pending_id)
+            .collect();
         log::info!(
             "plugin::{}: retired {} consent ask(s) with the replaced runtime",
             self.plugin_id,
@@ -4621,7 +4689,6 @@ impl LivePythonPane {
     /// pane through `picker_rx` in `drain_runtime`, where grants are
     /// registered before `FilePicked` reaches the plugin.
     fn handle_open_file_picker(&mut self, message: &Value) {
-        use crate::host::services::FilePickRequest;
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -4637,17 +4704,20 @@ impl LivePythonPane {
             });
             return;
         }
-        if !self.has_capability("fs.pick") {
-            log::info!(
-                "plugin::{}: open_file_picker {request_id} denied: missing capability fs.pick",
-                self.plugin_id,
-                request_id = guest_text::shown(&request_id)
-            );
-            self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
-                request_id,
-            });
-            return;
-        }
+        self.consent_then_run(crate::app::permissions::Capability::FsPick, message);
+    }
+
+    fn run_open_file_picker(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        use crate::host::services::FilePickRequest;
+        let request_id = message
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let filter: Vec<String> = message
             .get("filter")
             .and_then(Value::as_array)
@@ -4675,10 +4745,11 @@ impl LivePythonPane {
                     self.queue_outbound_event(plexi_protocol::PlexiEvent::FilePickCancelled {
                         request_id,
                     });
-                    return;
+                    return Ok(());
                 }
             },
         };
+        let _live = admitted.commit()?;
         log::info!(
             "plugin::{}: open_file_picker {request_id} mode={mode:?} multiple={multiple} filter={}",
             self.plugin_id,
@@ -4697,6 +4768,7 @@ impl LivePythonPane {
                 log::debug!("CPython WASM picker outcome dropped after pane closed");
             }
         });
+        Ok(())
     }
 
     /// Register picked paths as per-pane fs grants and return the canonical
@@ -4728,31 +4800,37 @@ impl LivePythonPane {
     }
 
     fn handle_file_read(&mut self, message: &Value) {
-        let result = if !self.has_capability("fs.read") {
-            Err("missing capability fs.read".to_string())
-        } else {
-            message
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing path".to_string())
-                .and_then(|path| self.workspace_path(path, false))
-                .and_then(|path| {
-                    std::fs::read(&path)
-                        .map_err(|error| format!("read {}: {error}", path.display()))
-                        .and_then(|bytes| {
-                            if bytes.len() > crate::host::MAX_FILE_IO_BYTES {
-                                Err(format!(
-                                    "read {}: file is {} bytes, over the {}-byte per-call file I/O limit",
-                                    path.display(),
-                                    bytes.len(),
-                                    crate::host::MAX_FILE_IO_BYTES
-                                ))
-                            } else {
-                                Ok(bytes)
-                            }
-                        })
-                })
-        };
+        self.consent_then_run(crate::app::permissions::Capability::FsRead, message);
+    }
+
+    fn run_file_read(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        let result = message
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing path".to_string())
+            .and_then(|path| self.workspace_path(path, false))
+            .and_then(|path| {
+                std::fs::read(&path)
+                    .map_err(|error| format!("read {}: {error}", path.display()))
+                    .and_then(|bytes| {
+                        if bytes.len() > crate::host::MAX_FILE_IO_BYTES {
+                            Err(format!(
+                                "read {}: file is {} bytes, over the {}-byte per-call file I/O limit",
+                                path.display(),
+                                bytes.len(),
+                                crate::host::MAX_FILE_IO_BYTES
+                            ))
+                        } else {
+                            Ok(bytes)
+                        }
+                    })
+            });
+        // Bytes are released only while the grant stands.
+        let _live = admitted.commit()?;
         // Bytes cross the JSON bridge base64-encoded so the round trip is
         // binary-exact; the SDK runtime decodes `content_b64` back to bytes.
         let response = match result {
@@ -4768,18 +4846,19 @@ impl LivePythonPane {
             Err(error) => json!({"type": "file_read_result", "error": error}),
         };
         self.send_to_runtime(&response);
+        Ok(())
     }
 
     fn handle_file_write(&mut self, message: &Value) {
-        if let Some(admitted) = self.consent_gate(
-            crate::app::permissions::Capability::FsWrite.as_str(),
-            message,
-        ) {
-            self.run_file_write(message, &admitted);
-        }
+        self.consent_then_run(crate::app::permissions::Capability::FsWrite, message);
     }
 
-    fn run_file_write(&mut self, message: &Value, _admitted: &consent::Admitted) {
+    fn run_file_write(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        drop(admitted.commit()?);
         let result: Result<(), String> = message
             .get("path")
             .and_then(Value::as_str)
@@ -4803,6 +4882,7 @@ impl LivePythonPane {
             Err(error) => json!({"type": "file_write_result", "error": error}),
         };
         self.send_to_runtime(&response);
+        Ok(())
     }
 
     /// Serve a capability-gated `read_host_log` request (stint 0444). The host
@@ -4919,15 +4999,14 @@ impl LivePythonPane {
     }
 
     fn handle_http_request(&mut self, message: &Value) {
-        if let Some(admitted) = self.consent_gate(
-            crate::app::permissions::Capability::NetHttp.as_str(),
-            message,
-        ) {
-            self.run_http_request(message, &admitted);
-        }
+        self.consent_then_run(crate::app::permissions::Capability::NetHttp, message);
     }
 
-    fn run_http_request(&mut self, message: &Value, _admitted: &consent::Admitted) {
+    fn run_http_request(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
         let request_id = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -4945,7 +5024,7 @@ impl LivePythonPane {
             .to_string();
         if !crate::host::services::http_host_allowed(&url, &self.config.allowed_hosts) {
             self.send_to_runtime(&json!({"type": "http_response", "request_id": request_id, "error": "host is not in manifest allowed_hosts"}));
-            return;
+            return Ok(());
         }
         let headers = message
             .get("headers")
@@ -4964,6 +5043,7 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .map(str::to_string);
         let tx = self.http_tx.clone();
+        let _live = admitted.commit()?;
         super::wasm_pane::spawn_http_fetch_worker(
             std::sync::Arc::new(crate::host::services::UreqNetService::new()),
             method,
@@ -4976,6 +5056,7 @@ impl LivePythonPane {
                 }
             },
         );
+        Ok(())
     }
 
     /// Open a connection to a server the *user* configured. `server_id` is
@@ -5292,7 +5373,7 @@ impl LivePythonPane {
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
             if let Some(admitted) = self.consent_gate(&capability, message) {
-                self.run_consented(message, &admitted);
+                self.run_consented(&capability, message, &admitted);
             }
             return;
         }
@@ -8879,6 +8960,7 @@ mod fatal_error;
 
 #[path = "wasm_python/consent.rs"]
 mod consent;
+pub(crate) use consent::is_consent_capability;
 
 #[path = "wasm_python/control_room.rs"]
 pub(crate) mod control_room;
@@ -13983,15 +14065,6 @@ default = true
             } else {
                 std::collections::HashSet::new()
             };
-            if family != Family::CliExec && !consent::is_consent_capability(id) {
-                matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
-            }
-            let permissions = monitor.materialize_plugin_permissions(
-                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
-                ws,
-                &declared,
-                Vec::new(),
-            );
             if consent::is_consent_capability(id) {
                 // What `LivePythonPane::consent_gate` decides at use: the
                 // pre-checks, then the broker's exact admission (stint 1489).
@@ -14025,6 +14098,15 @@ default = true
                 });
                 return (outcome, Mech::MonitorAdmit);
             }
+            if family != Family::CliExec {
+                matrix::seed_plugin_capability(&monitor, PLUGIN, ws, id, state);
+            }
+            let permissions = monitor.materialize_plugin_permissions(
+                &crate::broker::principal::PluginInstance::new(PLUGIN, None),
+                ws,
+                &declared,
+                Vec::new(),
+            );
             let launch_set: Vec<String> = permissions
                 .capabilities
                 .iter()
@@ -14134,12 +14216,16 @@ default = true
         )
         .expect("write plugin");
         let mut config = state_test_config(app.path(), &plugin_id);
-        config.capabilities = vec!["fs.read".to_string()];
+        config.capabilities = vec!["logs.read".to_string(), "fs.read".to_string()];
         let pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-        assert!(pane.has_capability("fs.read"));
+        assert!(pane.has_capability("logs.read"));
+        assert!(
+            !pane.has_capability("fs.read"),
+            "a consent capability is never admitted from the launch set"
+        );
         assert!(!pane.has_capability("net.http"));
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=fs.read resource_class=capability decision=allow mechanism=python_launch_set"
+            "admission: principal=plugin/{plugin_id} effect=logs.read resource_class=capability decision=allow mechanism=python_launch_set"
         )));
         // A consent capability is decided by the gate, which refuses an
         // undeclared one before asking the broker (stint 1489).
@@ -14162,7 +14248,7 @@ default = true
 
         let monitor = PermissionMonitor::ephemeral();
         let declared =
-            std::collections::HashSet::from([crate::app::permissions::Capability::FsRead]);
+            std::collections::HashSet::from([crate::app::permissions::Capability::LogsRead]);
         monitor.materialize_plugin_permissions(
             &PluginInstance::new(plugin_id.as_str(), None),
             app.path(),
@@ -14170,7 +14256,7 @@ default = true
             Vec::new(),
         );
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id} effect=fs.read resource_class=capability decision=allow mechanism=manifest_mint"
+            "admission: principal=plugin/{plugin_id} effect=logs.read resource_class=capability decision=allow mechanism=manifest_mint"
         )));
     }
 

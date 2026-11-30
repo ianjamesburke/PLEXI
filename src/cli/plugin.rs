@@ -1263,39 +1263,50 @@ fn announce_capabilities_ask_at_launch(report: &crate::app::package::PackageRepo
 
 fn install_permission_line(report: &crate::app::package::PackageReport) -> Option<String> {
     use crate::app::package::PackageRuntime;
-    // The same rule the host applies at first launch.
-    let (needs_person, automatic): (Vec<String>, Vec<String>) = report
+    // The same rules the host applies at first launch and at use.
+    let (asks_at_use, declared): (Vec<String>, Vec<String>) = report
         .capabilities
         .iter()
         .map(|cap| cap.as_str().to_string())
         .chain(report.wasm_required_capabilities.iter().cloned())
         .chain(report.wasm_optional_capabilities.iter().cloned())
+        .partition(|id| {
+            report.runtime == PackageRuntime::Python
+                && crate::host::wasm_python::is_consent_capability(id)
+        });
+    let (needs_person, automatic): (Vec<String>, Vec<String>) = declared
+        .into_iter()
         .partition(|id| crate::broker::gate::declared_capability_needs_click(id));
-    if automatic.is_empty() && needs_person.is_empty() {
+    if automatic.is_empty() && needs_person.is_empty() && asks_at_use.is_empty() {
         return None;
     }
     let mut line = format!(
         "Installing grants no permissions. When '{}' first runs",
         report.id
     );
+    let mut parts = Vec::new();
     if !automatic.is_empty() {
-        line.push_str(&format!(" it gets {} automatically", automatic.join(", ")));
+        parts.push(format!(" it gets {} automatically", automatic.join(", ")));
+    }
+    if !asks_at_use.is_empty() {
+        parts.push(format!(
+            " {} wait for your approval at each use you have not allowed",
+            asks_at_use.join(", ")
+        ));
     }
     if !needs_person.is_empty() {
-        if !automatic.is_empty() {
-            line.push(';');
-        }
-        match report.runtime {
-            PackageRuntime::Wasm => line.push_str(&format!(
+        parts.push(match report.runtime {
+            PackageRuntime::Wasm => format!(
                 " {} wait for your approval in the Plexi window",
                 needs_person.join(", ")
-            )),
-            PackageRuntime::Python => line.push_str(&format!(
+            ),
+            PackageRuntime::Python => format!(
                 " {} stay withheld: Python plugins cannot ask for them yet",
                 needs_person.join(", ")
-            )),
-        }
+            ),
+        });
     }
+    line.push_str(&parts.join(";"));
     line.push('.');
     Some(line)
 }
@@ -2591,7 +2602,7 @@ mod plugin_install_workspace_tests {
             version: "0.1.0".to_string(),
             runtime: PackageRuntime::Python,
             entry: "main.py".to_string(),
-            capabilities: vec![Capability::FsRead, Capability::SpawnView],
+            capabilities: vec![Capability::Timer, Capability::FsRead, Capability::SpawnView],
             wasm_required_capabilities: Vec::new(),
             wasm_optional_capabilities: Vec::new(),
             file_count: 1,
@@ -2601,7 +2612,7 @@ mod plugin_install_workspace_tests {
         };
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs it gets fs.read automatically; spawn.plugin stay withheld: Python plugins cannot ask for them yet."
+            "Installing grants no permissions. When 'p' first runs it gets timer automatically; fs.read wait for your approval at each use you have not allowed; spawn.plugin stay withheld: Python plugins cannot ask for them yet."
         );
         report.runtime = PackageRuntime::Wasm;
         report.capabilities = Vec::new();

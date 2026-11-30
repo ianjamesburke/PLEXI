@@ -3,8 +3,8 @@
 # through picker-granted absolute paths outside the workspace jail.
 # In scene_suite since stint 1455. It was `suite = false` when apps ran as a
 # separate CPython process; they now run as CPython-in-WASM inside the host.
-# Since sensitive capabilities need a human grant, the scene grants `fs.write`
-# (headless only).
+# The picker, the read and the write each need a human grant, so the scene
+# grants them (headless only).
 
 picker_script = [
   { paths = ["{out}/roundtrip.txt"] }, # save-1
@@ -13,7 +13,7 @@ picker_script = [
 ]
 
 [[steps]]
-open = { kind = "process", path = "plugins/dev/file-picker-poc", as = "picker", args = ["--auto"], grants = ["fs.write"] }
+open = { kind = "process", path = "plugins/dev/file-picker-poc", as = "picker", args = ["--auto"], grants = ["fs.pick", "fs.read", "fs.write"] }
 
 [[steps]]
 

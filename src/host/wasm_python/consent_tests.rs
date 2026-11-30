@@ -1,5 +1,5 @@
-//! Stint 1489: a Python plugin's `net.http`, `fs.write` and `ai.query` are
-//! ordinary broker requests. Each use is admitted by `PermissionMonitor` from
+//! Stints 1489 and 1238: a Python plugin's consent capabilities
+//! (`consent::CONSENT_CAPABILITIES`) are ordinary broker requests. Each use is admitted by `PermissionMonitor` from
 //! its grant store; an ask is a broker pending row the pane's prompt renders,
 //! and a key press on that prompt settles exactly that row. One test per
 //! finding of the Codex review (`.stint/runs/codex-3228/REPORT.md`).
@@ -20,8 +20,9 @@ use crate::testing::HostHarness;
 
 const PLUGIN: &str = "consent-probe";
 
-const PROBE: &str = r#"from plexi_sdk.effects import FileWrite, HttpFetch, RequestCapability, SetTitle
-from plexi_sdk.events import CapabilityDenied, CapabilityGranted, FileWriteResult, HttpResponse
+const PROBE: &str = r#"from plexi_sdk.effects import FileRead, FileWrite, HttpFetch, OpenFilePicker, RequestCapability, SetTitle
+from plexi_sdk.events import CapabilityDenied, CapabilityGranted, FilePickCancelled, FilePicked
+from plexi_sdk.events import FileReadResult, FileWriteResult, HttpResponse
 from plexi_sdk.ui import Column
 
 seen = []
@@ -42,6 +43,12 @@ def update(event):
         return note(f"http:{event.status}")
     if isinstance(event, FileWriteResult):
         return note("write:" + ("error" if event.error else "ok"))
+    if isinstance(event, FileReadResult):
+        return note("read:" + ("error" if event.content is None else event.content.decode()))
+    if isinstance(event, FilePicked):
+        return note(f"picked:{len(event.paths)}")
+    if isinstance(event, FilePickCancelled):
+        return note("cancelled")
     if isinstance(event, CapabilityGranted):
         return note(f"granted:{event.name}")
     if isinstance(event, CapabilityDenied):
@@ -820,4 +827,438 @@ fn relaunch_retires_the_old_guests_asks() {
         hits(&server).is_empty(),
         "the old guest's request never ran"
     );
+}
+
+/// Open the idle probe declaring `capability`, with its pane owner stamped.
+/// Its workspace is the plugin folder, holding `a.txt` and `b.txt`; they are
+/// written before the launch because a later write there hot-reloads the guest.
+fn open_idle(h: &mut HostHarness, dir: &std::path::Path, capability: &str) -> PaneId {
+    write_probe(dir, capability, &[], "SetTitle(\"idle\")");
+    std::fs::write(dir.join("a.txt"), "alpha").expect("write a.txt");
+    std::fs::write(dir.join("b.txt"), "beta").expect("write b.txt");
+    let pane = launch(h, dir);
+    wait_until(h, "the idle probe", |h| {
+        python(h, pane).pane_owner.is_some() && title(h, pane) == "idle"
+    });
+    pane
+}
+
+/// A guest `file_read` handled as if the plugin had just sent it.
+fn guest_read(h: &mut HostHarness, pane: PaneId, path: &str) {
+    python(h, pane).handle_message(json!({"type": "file_read", "path": path}));
+}
+
+/// Revoke the plugin's one stored allow through the monitor.
+fn revoke_allow(capability: &str) {
+    let grant = monitor()
+        .host_records()
+        .entries()
+        .into_iter()
+        .find(|entry| entry.kind == "allow" && entry.actor_id == PLUGIN && entry.tool == capability)
+        .expect("a stored allow");
+    assert!(matches!(
+        monitor().mutate_entry(&grant.id, "revoke", &human()),
+        PermissionMutation::Applied { .. }
+    ));
+}
+
+/// The read asks and no bytes reach the guest while it waits.
+fn assert_read_parks(h: &mut HostHarness, pane: PaneId, unchanged: &str) {
+    h.run_frames(10);
+    assert_eq!(title(h, pane), unchanged, "no reply reaches the guest");
+    assert_eq!(
+        prompt(h, pane).map(|(_, tool)| tool).as_deref(),
+        Some("fs.read"),
+        "the read asks"
+    );
+}
+
+/// Stint 1238 slice 4. Grant a read, read once, revoke, read again in the
+/// same pane: the second read parks and returns no bytes.
+#[test]
+fn a_revoked_read_parks_in_the_open_pane() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+
+    guest_read(&mut h, pane, "a.txt");
+    assert_read_parks(&mut h, pane, "idle");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:alpha");
+    guest_read(&mut h, pane, "a.txt");
+    assert_eq!(
+        wait_for_title(&mut h, pane, "alpha read:"),
+        "read:alpha read:alpha"
+    );
+
+    revoke_allow("fs.read");
+    guest_read(&mut h, pane, "a.txt");
+    assert_read_parks(&mut h, pane, "read:alpha read:alpha");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "read:error"),
+        "read:alpha read:alpha read:error"
+    );
+}
+
+/// The manifest declaration and a coarse launch row (a row the launch mint
+/// used to write) authorise no read, and launching stores nothing.
+#[test]
+fn neither_a_declaration_nor_a_coarse_row_authorises_a_read() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    let rows = || {
+        monitor()
+            .grant_store()
+            .records()
+            .iter()
+            .filter(|row| row.actor.id() == PLUGIN && row.target_id == "fs.read")
+            .count()
+    };
+    assert_eq!(rows(), 0, "launching mints no fs.read row");
+
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::FsRead,
+            crate::broker::Decision::Allow,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    let second = launch(&mut h, dir.path());
+    wait_until(&mut h, "the second pane", |h| title(h, second) == "idle");
+    assert!(
+        !python(&mut h, second)
+            .config
+            .capabilities
+            .iter()
+            .any(|capability| capability == "fs.read"),
+        "the launch set carries no consent capability"
+    );
+    guest_read(&mut h, second, "a.txt");
+    assert_read_parks(&mut h, second, "idle");
+}
+
+/// A stored denial, coarse or exact, still refuses the read without asking.
+#[test]
+fn a_stored_denial_refuses_the_read() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor().seed_grants_for_test(
+        [crate::broker::GrantRecord::plugin_capability(
+            PLUGIN,
+            &root,
+            crate::app::permissions::Capability::FsRead,
+            crate::broker::Decision::Deny,
+        )],
+        crate::broker::gate::TestGrantSeed::Seal,
+    );
+    guest_read(&mut h, pane, "a.txt");
+    assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:error");
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+}
+
+/// Two uses race for one Once row: the broker admits exactly one, and the
+/// other asks. Many rounds, so a check-then-spend gap would show.
+#[test]
+fn two_racing_uses_of_one_once_row_admit_exactly_one() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let declared = vec!["fs.read".to_string()];
+    for round in 0..100 {
+        let monitor = PermissionMonitor::ephemeral();
+        let message = json!({"type": "file_read", "path": "a.txt"});
+        let request = |call_id| consent::Request {
+            plugin_id: PLUGIN,
+            owner: Some((4, 9)),
+            workspace_root: ws.path(),
+            declared: &declared,
+            allowed_hosts: &[],
+            capability: "fs.read",
+            message: &message,
+            call_id,
+            waiting: 0,
+        };
+        let consent::Gate::Waiting(pending) = consent::gate(Some(&monitor), &request("pycap_ask"))
+        else {
+            panic!("the first use asks");
+        };
+        monitor
+            .approve_pending(&pending, ApprovalChoice::Once)
+            .expect("allow once");
+        let barrier = std::sync::Barrier::new(2);
+        let admitted: usize = std::thread::scope(|scope| {
+            ["pycap_a", "pycap_b"]
+                .map(|call_id| {
+                    let (monitor, barrier, request) = (&monitor, &barrier, request(call_id));
+                    scope.spawn(move || {
+                        barrier.wait();
+                        matches!(
+                            consent::gate(Some(monitor), &request),
+                            consent::Gate::Admitted(_)
+                        )
+                    })
+                })
+                .map(|thread| thread.join().expect("gate thread") as usize)
+                .into_iter()
+                .sum()
+        });
+        assert_eq!(admitted, 1, "round {round}");
+    }
+}
+
+/// A revoke that lands after the admission and before the effect stops it:
+/// the admitted use no longer commits, for a standing and a claimed one-shot
+/// grant alike.
+#[test]
+fn a_revoke_between_admission_and_effect_stops_the_effect() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let declared = vec!["fs.read".to_string()];
+    let message = json!({"type": "file_read", "path": "a.txt"});
+    for choice in [ApprovalChoice::Once, ApprovalChoice::Always] {
+        let monitor = PermissionMonitor::ephemeral();
+        let request = |call_id| consent::Request {
+            plugin_id: PLUGIN,
+            owner: Some((4, 9)),
+            workspace_root: ws.path(),
+            declared: &declared,
+            allowed_hosts: &[],
+            capability: "fs.read",
+            message: &message,
+            call_id,
+            waiting: 0,
+        };
+        let consent::Gate::Waiting(pending) = consent::gate(Some(&monitor), &request("pycap_ask"))
+        else {
+            panic!("the first use asks");
+        };
+        monitor.approve_pending(&pending, choice).expect("allow");
+        let consent::Gate::Admitted(admitted) =
+            consent::gate(Some(&monitor), &request("pycap_use"))
+        else {
+            panic!("{choice:?} admits the use");
+        };
+        assert!(admitted.commit().is_ok(), "{choice:?}");
+        let grant_id = monitor.grant_store().records()[0].grant_id.clone();
+        assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
+        assert!(
+            matches!(admitted.commit(), Err(consent::Refusal::Withdrawn(_))),
+            "{choice:?}"
+        );
+    }
+}
+
+/// A row bound to another package identity never answers a read.
+#[test]
+fn a_grant_for_another_package_does_not_answer_a_read() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    let root = python(&mut h, pane).config.workspace_root.clone();
+    monitor()
+        .remember_plugin_capability(PLUGIN, &root, "fs.read", None)
+        .expect("remember");
+    guest_read(&mut h, pane, "a.txt");
+    assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:alpha");
+
+    let mut rows = monitor().grant_store().records().to_vec();
+    for row in rows.iter_mut().filter(|row| row.target_id == "fs.read") {
+        row.package_id = "another-package".to_string();
+    }
+    monitor().seed_grants_for_test(rows, crate::broker::gate::TestGrantSeed::ReplaceLive);
+    guest_read(&mut h, pane, "a.txt");
+    assert_read_parks(&mut h, pane, "read:alpha");
+}
+
+/// Hot reload of changed bytes retires the old guest's parked read: no later
+/// decision runs it, and the new guest's read asks for itself.
+#[test]
+fn a_changed_package_does_not_inherit_the_old_guests_parked_read() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    guest_read(&mut h, pane, "a.txt");
+    guest_read(&mut h, pane, "a.txt");
+    let old = wait_for_prompt(&mut h, pane, "fs.read");
+
+    write_probe(dir.path(), "fs.read", &[], "SetTitle(\"changed\")");
+    python(&mut h, pane).relaunch_for_test().expect("relaunch");
+    wait_for_title(&mut h, pane, "changed");
+    assert!(python(&mut h, pane).consent.waiting.is_empty());
+    assert!(monitor()
+        .approve_pending(&old, ApprovalChoice::Always)
+        .is_err());
+    h.run_frames(10);
+    assert_eq!(title(&mut h, pane), "changed", "the old read never ran");
+
+    guest_read(&mut h, pane, "a.txt");
+    assert_read_parks(&mut h, pane, "changed");
+    assert_ne!(prompt(&mut h, pane).expect("prompt").0, old);
+}
+
+/// Picking a file is not permission to read it. The pane keeps the picked
+/// target, but each read of it needs a live `fs.read`: it asks first, "Grant
+/// once" covers that target only, and after a revoke it returns no bytes.
+#[test]
+fn a_picked_target_is_read_only_under_a_live_grant() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let outside = tempfile::tempdir().expect("outside the workspace");
+    let (a, b) = (outside.path().join("a.txt"), outside.path().join("b.txt"));
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    let picked: Vec<String> = python(&mut h, pane)
+        .register_picked_grants(&[a, b])
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+
+    guest_read(&mut h, pane, &picked[0]);
+    assert_read_parks(&mut h, pane, "idle");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:alpha");
+
+    guest_read(&mut h, pane, &picked[1]);
+    assert_read_parks(&mut h, pane, "read:alpha");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(wait_for_title(&mut h, pane, "beta"), "read:alpha read:beta");
+
+    revoke_allow("fs.read");
+    guest_read(&mut h, pane, &picked[1]);
+    assert_read_parks(&mut h, pane, "read:alpha read:beta");
+}
+
+/// `file_read_result` names no request, so replies keep request order: a read
+/// behind a parked one waits for it, files no ask of its own until it is
+/// first, and then decides for itself.
+#[test]
+fn file_reads_are_answered_in_request_order() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.read");
+    let asks = || {
+        monitor()
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|view| view.actor_id == PLUGIN)
+            .count()
+    };
+    guest_read(&mut h, pane, "a.txt");
+    guest_read(&mut h, pane, "b.txt");
+    assert_eq!(python(&mut h, pane).consent.waiting.len(), 2);
+    assert_eq!(asks(), 1, "only the first read asks");
+
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:alpha");
+    assert_read_parks(&mut h, pane, "read:alpha");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(wait_for_title(&mut h, pane, "beta"), "read:alpha read:beta");
+
+    // A standing allow that lands while the first waits answers both, in order.
+    revoke_allow("fs.read");
+    guest_read(&mut h, pane, "b.txt");
+    guest_read(&mut h, pane, "a.txt");
+    wait_for_prompt(&mut h, pane, "fs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "beta read:alpha"),
+        "read:alpha read:beta read:beta read:alpha"
+    );
+}
+
+/// A picker that always chooses one file and counts how often it opened.
+struct CountingPicker(std::sync::atomic::AtomicUsize, std::path::PathBuf);
+
+impl crate::host::services::PickerService for CountingPicker {
+    fn pick(
+        &self,
+        _request: &crate::host::services::FilePickRequest,
+    ) -> crate::host::services::FilePickOutcome {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::host::services::FilePickOutcome::Picked(vec![self.1.clone()])
+    }
+}
+
+/// `fs.pick` asks before the picker opens; a denial answers the plugin with a
+/// cancelled pick, and an allow opens the picker.
+#[test]
+fn the_file_picker_opens_only_after_the_person_allows_it() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let chosen = dir.path().join("chosen.txt");
+    std::fs::write(&chosen, "chosen").unwrap();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.pick");
+    let picker = Arc::new(CountingPicker(Default::default(), chosen));
+    python(&mut h, pane).picker = picker.clone();
+    let opened = || picker.0.load(std::sync::atomic::Ordering::SeqCst);
+    let pick = |h: &mut HostHarness, id: &str| {
+        python(h, pane).handle_message(json!({"type": "open_file_picker", "request_id": id}));
+    };
+
+    pick(&mut h, "one");
+    wait_for_prompt(&mut h, pane, "fs.pick");
+    h.run_frames(5);
+    assert_eq!(opened(), 0, "no dialog before the answer");
+    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    assert_eq!(wait_for_title(&mut h, pane, "cancelled"), "cancelled");
+    assert_eq!(opened(), 0);
+
+    pick(&mut h, "two");
+    wait_for_prompt(&mut h, pane, "fs.pick");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_eq!(wait_for_title(&mut h, pane, "picked"), "cancelled picked:1");
+    assert_eq!(opened(), 1);
+}
+
+/// The first time a plugin opens the picker and reads the chosen file the
+/// person answers two prompts, one per capability. With "Always allow" on
+/// both, the next pick and read ask nothing.
+#[test]
+fn a_first_pick_and_read_asks_twice_then_not_at_all() {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    let outside = tempfile::tempdir().expect("outside the workspace");
+    let chosen = outside.path().join("chosen.txt");
+    std::fs::write(&chosen, "chosen").unwrap();
+    let mut h = HostHarness::new();
+    let pane = open_idle(&mut h, dir.path(), "fs.pick\", \"fs.read");
+    python(&mut h, pane).picker = Arc::new(CountingPicker(Default::default(), chosen.clone()));
+    let path = chosen.canonicalize().unwrap().display().to_string();
+    let pick = |h: &mut HostHarness| {
+        python(h, pane).handle_message(json!({"type": "open_file_picker", "request_id": "pick"}));
+    };
+
+    pick(&mut h);
+    wait_for_prompt(&mut h, pane, "fs.pick");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    wait_for_title(&mut h, pane, "picked:1");
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    guest_read(&mut h, pane, &path);
+    wait_for_prompt(&mut h, pane, "fs.read");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "read:"),
+        "picked:1 read:chosen"
+    );
+
+    pick(&mut h);
+    wait_for_title(&mut h, pane, "chosen picked:1");
+    guest_read(&mut h, pane, &path);
+    assert_eq!(
+        wait_for_title(&mut h, pane, "picked:1 read:chosen picked:1 read:chosen"),
+        "picked:1 read:chosen picked:1 read:chosen"
+    );
+    assert!(!python(&mut h, pane).has_pending_capability_prompt());
+    let asked = monitor()
+        .host_records()
+        .questions(false)
+        .into_iter()
+        .filter(|record| record.actor.label() == PLUGIN)
+        .count();
+    assert_eq!(asked, 2, "two prompts in all");
 }

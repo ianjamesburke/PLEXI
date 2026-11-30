@@ -211,7 +211,9 @@ content)` round-trip arbitrary bytes (WAV, PNG, NULs) through the workspace jail
 under the `fs.read` / `fs.write` capabilities. The reply to a read is
 `events.FileReadResult` with `content: bytes` — decode yourself for text. Both
 directions are capped at `effects.MAX_FILE_IO_BYTES` per call; oversize payloads
-fail with a named error, never a truncated write.
+fail with a named error, never a truncated write. The person is asked at each
+use they have not allowed, also after they revoke it, so a reply can wait for
+their answer. Reads are answered in the order you sent them, and so are writes.
 
 ## Open and Save-As
 
@@ -224,7 +226,9 @@ existing files (`multiple=True` for several), `"folder"` picks a directory,
 pane, so pass them verbatim to `FileRead`/`FileWrite` (a folder grant covers
 the subtree) — or `FilePickCancelled` (dismissed or capability denied; no
 grant is created). Grants last for the pane's lifetime and are never
-persisted. `plugins/dev/file-picker-poc` is the working example.
+persisted. The person is asked before the picker opens, and a picked path is
+read or written only while `fs.read` / `fs.write` is allowed.
+`plugins/dev/file-picker-poc` is the working example.
 
 Production shows a native dialog, which no test can click. Headless drivers
 script the picker instead: launch the host with `PLEXI_PICKER_SCRIPT`

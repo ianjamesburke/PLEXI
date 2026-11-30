@@ -105,7 +105,7 @@ pub enum Capability {
     /// SDK and plugin dir. Non-sensitive by necessity: the CPython-in-WASM runtime
     /// has no interactive-consent seam yet (`capability_request` only reflects
     /// the launch-granted set), so a withheld sensitive cap could never be
-    /// granted at runtime. Auto-granted when declared, exactly like `fs.read`.
+    /// granted at runtime. Auto-granted when declared.
     LogsRead,
     /// Connect to an MCP server the *user* configured in
     /// `<config_dir>/mcp_servers.toml` (stint 0382). Gates

@@ -1573,13 +1573,23 @@ impl PermissionMonitor {
         self.admit_inner(req, None, Some(disclosure), None)
     }
 
-    /// Admit one use of a plugin consent capability (`net.http`, `fs.write`,
-    /// `ai.query`; stint 1489). `disclosure` is the prompt text, so the
+    /// Decide a plugin consent capability (stint 1489) as [`Self::admit`]
+    /// does: nothing is claimed. `disclosure` is the prompt text, so the
     /// Permissions plugin shows the words the pane shows. Display only.
+    #[cfg(test)]
     pub fn admit_plugin_capability(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
         debug_assert!(req.principal.actor_type() == ActorType::Plugin);
         debug_assert!(req.target_type == TargetType::Capability);
         self.admit_inner(req, None, Some(disclosure), None)
+    }
+
+    /// [`Self::admit_for_use`] for one use of a plugin consent capability
+    /// (stint 1238). `disclosure` is the prompt text, as in
+    /// [`Self::admit_plugin_capability`].
+    pub(crate) fn admit_plugin_use(&self, req: AdmitRequest<'_>, disclosure: &str) -> UseDecision {
+        debug_assert!(req.principal.actor_type() == ActorType::Plugin);
+        debug_assert!(req.target_type == TargetType::Capability);
+        self.admit_use(req, None, Some(disclosure), None)
     }
 
     /// Decide one use and, on allow, claim a once grant it rests on for one
@@ -1599,6 +1609,16 @@ impl PermissionMonitor {
         &self,
         req: AdmitRequest<'_>,
         posture: Option<&crate::broker::PermissionPosture>,
+        before_claim: Option<&dyn Fn() -> bool>,
+    ) -> UseDecision {
+        self.admit_use(req, posture, None, before_claim)
+    }
+
+    fn admit_use(
+        &self,
+        req: AdmitRequest<'_>,
+        posture: Option<&crate::broker::PermissionPosture>,
+        disclosure: Option<&str>,
         before_claim: Option<&dyn Fn() -> bool>,
     ) -> UseDecision {
         let Ok(fingerprint) = fingerprint_args(req.input_json) else {
@@ -1627,7 +1647,7 @@ impl PermissionMonitor {
             if before_claim.is_some() {
                 return UseDecision::Denied;
             }
-            match self.admit_with_posture(req, posture) {
+            match self.admit_inner(req, posture, disclosure, None) {
                 Admission::Required { pending_request_id } => {
                     return UseDecision::Required { pending_request_id }
                 }
