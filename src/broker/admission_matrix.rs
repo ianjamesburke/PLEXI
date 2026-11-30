@@ -1,6 +1,5 @@
-//! Characterisation matrix of today's admission results (stint 1238, first
-//! deliverable). Tests only: it pins what each runtime admits today so the
-//! one-broker cutover diff shows exactly which cells change.
+//! Characterisation matrix of current admission results (stint 1238).
+//! The original matrix is preserved in commit 0e82ee62a.
 //!
 //! Read [`TABLE`] as the matrix: one line per runtime x effect family, one
 //! cell per grant state in [`STATES`] order. Each cell names the outcome and
@@ -10,10 +9,9 @@
 //! string is the expected post-cutover result. Nothing here fixes anything.
 //!
 //! Drivers that observe the cells:
-//! - Python plugin: `python_runtime_admission_matrix` in `src/host/wasm_python.rs`
-//!   (needs the private `manifest_declares`).
-//! - Native WASM plugin: `wasm_runtime_admission_matrix` in `src/host/wasm_pane.rs`
-//!   (needs the private `WasmPane::exec` and its queue).
+//! - CPython file read and native WASM file write effects: this file.
+//! - Launch materialization and capability requests: the original
+//!   `python_runtime_admission_matrix` and `wasm_runtime_admission_matrix`.
 //! - CLI/agent adapter and the shared event-subscription path: this file.
 //!
 //! Standalone pins outside the drivers:
@@ -25,17 +23,26 @@
 //!   ancestry reaches no pane is not human; its `allow`/`reset` file Needs you
 //!   and only a desktop click applies them.
 //!
-//! Every driver uses `PermissionMonitor::ephemeral()` or an in-memory
-//! `GrantStore` unless a cell is about persistence; those use a temp profile
-//! with the test host-key backend. No network, no login keychain, no consent
-//! committed through a synthetic UI route.
+//! Drivers use in-memory grants or a temporary profile with the test host-key
+//! backend. No network, no login keychain, no consent committed through a
+//! synthetic UI route.
 
 use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
+
+use plexi_protocol::{EventStreamDecl, PayloadMode, TriggerMode};
+
+use crate::host::event_subscriptions::{
+    HostSubscribeReply, HostSubscribeRequest, HostSubscriptionService, SubscriberAuthority,
+};
+use crate::host::plugin_timeline::{AdmittedScope, PluginTimeline};
 
 use super::gate::{Admission, AdmitRequest, ApprovalChoice, PermissionMonitor};
+use super::pane_authority::{Ceiling, LivePaneAuthority, PaneAuthority};
+use super::principal::Principal;
 use super::{
-    ActorScope, ActorType, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource,
-    GrantStore, PermissionPosture, TargetType,
+    ActorScope, Decision, ExactBinding, GrantDuration, GrantRecord, GrantSource, GrantStore,
+    PermissionPosture, TargetType,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +138,8 @@ pub(crate) enum Outcome {
     /// A human decision is required before the effect runs.
     Ask,
     Deny,
+    /// Agent attachment registers no subscription and raises no prompt.
+    Skip,
 }
 
 /// Which mechanism decided a cell.
@@ -152,9 +161,13 @@ pub(crate) enum Mech {
     PythonConsent,
     /// `PermissionMonitor::admit*` exact evaluation.
     MonitorAdmit,
-    /// `HostSubscriptionService`'s private `GrantStore` copy through
-    /// `event_subscriptions::evaluate_subscription`, outside `PermissionMonitor`.
-    SubscriptionStore,
+    /// `HostSubscriptionService::classify_subscribe_request`, using the live
+    /// monitor to admit stream members and claim any once grants.
+    SubscriptionAdmission,
+    /// `AgentHost::attach` admits stream members without a session id or posture.
+    AgentAttachment,
+    /// `WasmPane` enforces file paths against the scope retained by the pane.
+    WasmAccessPolicy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,7 +232,8 @@ const PYSET: Mech = Mech::PythonLaunchSet;
 const PYCON: Mech = Mech::PythonConsent;
 const QUEUE: Mech = Mech::WasmQueue;
 const ADMIT: Mech = Mech::MonitorAdmit;
-const SUBS: Mech = Mech::SubscriptionStore;
+const SUBS: Mech = Mech::SubscriptionAdmission;
+const ATTACH: Mech = Mech::AgentAttachment;
 
 const ONCE_REPLAY: &str = "ask: a consumed one-shot must not authorize again";
 const STALE_SESSION: &str = "ask: a grant from an earlier host session must not authorize";
@@ -227,8 +241,6 @@ const REMINT: &str = "ask: the manifest must not re-mint an allow after revoke o
 const MANIFEST_MINT: &str = "ask: a manifest declaration must not mint an allow";
 const PY_NO_ASK: &str = "ask (waiting_for_approval): Python has no consent path and hard-denies";
 const RUNTIME_QUEUE: &str = "ask through a broker pending request, not the WasmPane queue";
-const SUBS_STORE: &str =
-    "same result decided by PermissionMonitor, not the subscription store copy";
 
 // Column order for every row below (see STATES):
 //   none, once, once used, session, stale session, remembered, denied, revoked, expired, manifest-only
@@ -297,18 +309,32 @@ const EXACT: [Cell; 10] = [
     admit(ADMIT), deny(ADMIT), ask(ADMIT), ask(ADMIT), ask(ADMIT),
 ];
 
-// Event-stream subscription, shared by all three runtimes. Production calls
-// `evaluate_subscription` with `session_id: None`, so a session-duration stream
-// grant (the shape `allow_parent_child_lifecycle` writes) never matches.
-// Manifest-only: no manifest field declares subscriptions; the posture `allow`
-// list is the only declaration input and it does not authorize.
-// CUTOVER: the deciding store is a copy outside PermissionMonitor (see
-// `subscription_store_copy_misses_a_monitor_revocation`).
+// Plugin stream subscription through the live monitor. A matching host session
+// admits. Manifest-only uses a posture allow list.
 #[rustfmt::skip]
 const EVENTS: [Cell; 10] = [
-    ask(SUBS), admit(SUBS).cut(SUBS_STORE), ask(SUBS), ask(SUBS), ask(SUBS),
-    admit(SUBS).cut(SUBS_STORE), deny(SUBS).cut(SUBS_STORE), ask(SUBS), ask(SUBS), ask(SUBS),
+    ask(SUBS), admit(SUBS), ask(SUBS), admit(SUBS), ask(SUBS),
+    admit(SUBS), deny(SUBS), ask(SUBS), ask(SUBS), ask(SUBS),
 ];
+
+// Named-agent attachment supplies no session id, so even a current session
+// grant is skipped. The agent's own posture cannot authorize a subscription.
+#[rustfmt::skip]
+const AGENT_EVENTS: [Cell; 10] = [
+    SKIP_EVENT, admit(ATTACH), SKIP_EVENT, SKIP_EVENT, SKIP_EVENT,
+    admit(ATTACH), SKIP_EVENT, SKIP_EVENT, SKIP_EVENT, SKIP_EVENT,
+];
+const SKIP_EVENT: Cell = Cell {
+    outcome: Outcome::Skip,
+    mech: ATTACH,
+    cutover: None,
+};
+
+// CUTOVER: the open pane keeps using its launch-time authority today.
+const PYTHON_OPEN_AFTER_REVOKE: Cell =
+    admit(PYSET).cut("ask through live broker admission (slice 4)");
+const WASM_OPEN_AFTER_REVOKE: Cell =
+    admit(Mech::WasmAccessPolicy).cut("ask through live broker admission (slice 5)");
 
 const fn line(
     runtime: Runtime,
@@ -379,7 +405,7 @@ pub(crate) const TABLE: &[Line] = &[
     na(R::Agent, F::CliExec, "the harness executes in its own PTY; typed CLI operations are plugin-only (TargetType::CliOperation)"),
     na(R::Agent, F::Ai, "agents use their own provider; no brokered ai tool for agents"),
     na(R::Agent, F::Clipboard, "no brokered clipboard tool for agents"),
-    line(R::Agent, F::Events, &["publisher.plugin::changed"], EVENTS),
+    line(R::Agent, F::Events, &["publisher.plugin::changed"], AGENT_EVENTS),
     line(R::Agent, F::Panes, &["pane.send"], EXACT),
     na(R::Agent, F::Pipes, "agents have no directed-pipe effect; pipes are plugin-to-plugin"),
     na(R::Agent, F::Notify, "plexi notify has no admission call site"),
@@ -482,7 +508,8 @@ pub(crate) const WASM_UNPROBED: &[(&str, &str)] = &[
 /// (runtime, family) pairs each driver observes. The coverage test checks
 /// this against the table, so a line no driver checks fails loudly.
 pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
-    (R::Python, F::FsRead, "python_runtime_admission_matrix"),
+    // The live FileRead driver covers fs.read. fs.pick uses the launch-set driver.
+    (R::Python, F::FsRead, "python_file_read_admission_matrix"),
     (R::Python, F::FsWrite, "python_runtime_admission_matrix"),
     (R::Python, F::Network, "python_runtime_admission_matrix"),
     (R::Python, F::CliExec, "python_runtime_admission_matrix"),
@@ -491,7 +518,9 @@ pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
     (R::Python, F::Notify, "python_runtime_admission_matrix"),
     (R::Python, F::HostRead, "python_runtime_admission_matrix"),
     (R::Wasm, F::FsRead, "wasm_runtime_admission_matrix"),
-    (R::Wasm, F::FsWrite, "wasm_runtime_admission_matrix"),
+    // The live FileWrite driver covers remembered and revoked grants.
+    // The request driver covers the other grant states.
+    (R::Wasm, F::FsWrite, "wasm_file_write_admission_matrix"),
     (R::Wasm, F::Network, "wasm_runtime_admission_matrix"),
     (R::Wasm, F::Ai, "wasm_runtime_admission_matrix"),
     (R::Wasm, F::Clipboard, "wasm_runtime_admission_matrix"),
@@ -987,29 +1016,133 @@ fn secret_socket_admission_matrix() {
 
 const PUBLISHER: &str = "publisher.plugin";
 const EVENT: &str = "changed";
+const SUBSCRIBER_CONTEXT: u64 = 9;
 
-fn subscriber(runtime: Runtime) -> (ActorType, &'static str) {
-    match runtime {
-        Runtime::Python => (ActorType::Plugin, "python.subscriber"),
-        Runtime::Wasm => (ActorType::Plugin, "wasm.subscriber"),
-        Runtime::Agent => {
-            static SUBSCRIBER: std::sync::LazyLock<super::principal::PanePrincipal> =
-                std::sync::LazyLock::new(|| super::principal::PanePrincipal::for_test(4));
-            (ActorType::Pane, SUBSCRIBER.actor_id())
+fn subscription_timeline() -> Arc<Mutex<PluginTimeline>> {
+    let mut timeline = PluginTimeline::default();
+    timeline
+        .declare_streams(
+            SUBSCRIBER_CONTEXT,
+            PUBLISHER,
+            vec![EventStreamDecl {
+                name: EVENT.into(),
+                schema: serde_json::json!({"type": "object"}),
+                description: None,
+            }],
+        )
+        .unwrap();
+    Arc::new(Mutex::new(timeline))
+}
+
+fn subscription_service() -> HostSubscriptionService {
+    HostSubscriptionService::new_for_test(GrantStore::default(), subscription_timeline())
+}
+
+fn classify_subscription(
+    service: &HostSubscriptionService,
+    ws: &Path,
+    principal: &Principal,
+    authority: &SubscriberAuthority,
+) -> Outcome {
+    let (reply, response) = mpsc::sync_channel(1);
+    let consent = service.classify_subscribe_request(HostSubscribeRequest {
+        publisher_plugin_id: PUBLISHER.into(),
+        event_names: vec![EVENT.into()],
+        payload_mode: PayloadMode::Full,
+        trigger_mode: TriggerMode::Conversation,
+        resource_id: None,
+        from_pane_id: Some(4),
+        subscriber_override: Some(format!("matrix:{}", principal.actor_id())),
+        principal: principal.clone(),
+        workspace_root_override: Some(ws.to_path_buf()),
+        subscriber_authority: authority.clone(),
+        context_id_override: Some(SUBSCRIBER_CONTEXT),
+        socket_caller: None,
+        cancelled: None,
+        reply,
+    });
+    if consent.is_some() {
+        assert!(matches!(
+            response.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        return Outcome::Ask;
+    }
+    match response.try_recv().expect("immediate subscription reply") {
+        HostSubscribeReply::Ok { .. } => Outcome::Admit,
+        HostSubscribeReply::Err { message } => {
+            assert_eq!(message, "blocked by broker: deny");
+            Outcome::Deny
         }
     }
 }
 
+#[test]
+fn session_subscription_matrix_matches_live_classification_and_revocation() {
+    let profile = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let timeline = subscription_timeline();
+    let service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+    let monitor = PermissionMonitor::for_profile(profile.path()).expect("open profile monitor");
+    let principal = plugin_subscriber(Runtime::Python);
+    let classify = || {
+        classify_subscription(
+            &service,
+            ws.path(),
+            &principal,
+            &SubscriberAuthority::Plugin,
+        )
+    };
+    assert_eq!(
+        classify(),
+        Outcome::Ask,
+        "before the profile monitor grants"
+    );
+    let record = stream_grant(
+        &principal,
+        ws.path(),
+        &format!("{PUBLISHER}::{EVENT}"),
+        GrantDuration::Session,
+        Some(monitor.session_id().to_string()),
+    );
+    let grant_id = record.grant_id.clone();
+    monitor.store().record(record);
+    let session = STATES
+        .iter()
+        .position(|state| *state == GrantState::SessionCurrent)
+        .unwrap();
+    assert_eq!(
+        classify(),
+        EVENTS[session].outcome,
+        "session-current matrix cell after granting through the profile monitor"
+    );
+    assert_eq!(timeline.lock().unwrap().subscriptions().len(), 1);
+    assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
+    assert_eq!(
+        classify(),
+        Outcome::Ask,
+        "after the profile monitor revokes"
+    );
+    assert_eq!(timeline.lock().unwrap().subscriptions().len(), 1);
+}
+
+fn plugin_subscriber(runtime: Runtime) -> Principal {
+    match runtime {
+        Runtime::Python => Principal::plugin_in_pane("python.subscriber", 4),
+        Runtime::Wasm => Principal::plugin_in_pane("wasm.subscriber", 4),
+        Runtime::Agent => panic!("named agents attach through AgentHost"),
+    }
+}
+
 fn stream_grant(
-    runtime: Runtime,
+    principal: &Principal,
     ws: &Path,
     target: &str,
     duration: GrantDuration,
     session_id: Option<String>,
 ) -> GrantRecord {
-    let (actor_type, actor_id) = subscriber(runtime);
     GrantRecord::event_stream_allow(
-        &crate::broker::principal::Principal::from_actor(actor_type, actor_id, None).unwrap(),
+        principal,
         ActorScope::User,
         target,
         ws,
@@ -1019,211 +1152,514 @@ fn stream_grant(
     )
 }
 
-/// Evaluate a subscription the way `HostSubscriptionService::classify_subscribe_request`
-/// does: its own store, `ActorScope::User`, and no session id.
-fn evaluate_stream(
-    store: &GrantStore,
-    posture: Option<&PermissionPosture>,
-    runtime: Runtime,
+fn observe_stream(
+    monitor: &PermissionMonitor,
+    principal: &Principal,
     ws: &Path,
-) -> Decision {
-    let (actor_type, actor_id) = subscriber(runtime);
-    crate::host::event_subscriptions::evaluate_subscription(
-        store,
-        posture,
-        Some(ws),
-        PUBLISHER,
-        &super::principal::Principal::from_actor(actor_type, actor_id, None)
-            .expect("matrix subscriber is a requesting principal"),
-        ActorScope::User,
-        None,
-        &[EVENT.to_string()],
-    )
-}
-
-fn observe_stream(runtime: Runtime, ws: &Path, target: &str, state: GrantState) -> Outcome {
-    let mut store = GrantStore::default();
-    let now = crate::platform::clock::now_secs() as i64;
-    let mut posture = None;
-    match state {
-        GrantState::None => {}
-        GrantState::OnceFresh => {
-            store.record(stream_grant(runtime, ws, target, GrantDuration::Once, None));
-        }
-        GrantState::OnceUsed => {
-            let mut record = stream_grant(runtime, ws, target, GrantDuration::Once, None);
-            record.consumed = true;
-            store.record(record);
-        }
-        // The shape `allow_parent_child_lifecycle` writes: session, no session id.
-        GrantState::SessionCurrent => {
-            store.record(stream_grant(
-                runtime,
-                ws,
-                target,
-                GrantDuration::Session,
-                None,
-            ));
-        }
-        GrantState::SessionStale => store.record(stream_grant(
-            runtime,
-            ws,
-            target,
-            GrantDuration::Session,
-            Some(PREVIOUS_SESSION.to_string()),
-        )),
-        GrantState::Remembered => {
-            store.record(stream_grant(
-                runtime,
-                ws,
-                target,
-                GrantDuration::Always,
-                None,
-            ));
-        }
+    target: &str,
+    state: GrantState,
+    mut classify: impl FnMut() -> Outcome,
+) -> Outcome {
+    let (duration, session) = match state {
+        GrantState::None | GrantState::ManifestOnly => return classify(),
+        GrantState::OnceFresh | GrantState::OnceUsed => (GrantDuration::Once, None),
+        GrantState::SessionCurrent => (GrantDuration::Session, Some(monitor.session_id())),
+        GrantState::SessionStale => (GrantDuration::Session, Some(PREVIOUS_SESSION)),
         GrantState::Denied => {
-            let (actor_type, actor_id) = subscriber(runtime);
-            let binding = ExactBinding::event_stream(
-                &crate::broker::principal::Principal::from_actor(actor_type, actor_id, None)
-                    .unwrap(),
-                ActorScope::User,
-                target,
-                ws,
-                None,
-            );
-            store.record(GrantRecord::from_binding(
+            let binding = ExactBinding::event_stream(principal, ActorScope::User, target, ws, None);
+            monitor.store().record(GrantRecord::from_binding(
                 &binding,
                 Decision::Deny,
                 GrantDuration::Always,
                 GrantSource::User,
                 "deny-stream",
             ));
+            return classify();
         }
-        GrantState::Revoked => {
-            let record = stream_grant(runtime, ws, target, GrantDuration::Always, None);
-            let grant_id = record.grant_id.clone();
-            store.record(record);
-            store
-                .records_mut()
-                .retain(|record| record.grant_id != grant_id);
+        GrantState::Remembered | GrantState::Revoked | GrantState::Expired => {
+            (GrantDuration::Always, None)
         }
-        GrantState::Expired => {
-            let mut record = stream_grant(runtime, ws, target, GrantDuration::Always, None);
-            record.expires_at = Some(now - 60);
-            store.record(record);
-        }
-        GrantState::ManifestOnly => {
-            posture = Some(PermissionPosture {
-                default_posture: Decision::Ask,
-                allow: vec![target.to_string()],
-                ask: Vec::new(),
-                deny: Vec::new(),
-            });
-        }
+    };
+    let mut record = stream_grant(principal, ws, target, duration, session.map(str::to_owned));
+    if state == GrantState::Expired {
+        record.expires_at = Some(monitor.now_secs() - 60);
     }
-    match evaluate_stream(&store, posture.as_ref(), runtime, ws) {
-        Decision::Allow => Outcome::Admit,
-        Decision::Ask => Outcome::Ask,
-        Decision::Deny => Outcome::Deny,
+    let grant_id = record.grant_id.clone();
+    monitor.store().record(record);
+    if matches!(state, GrantState::OnceUsed | GrantState::Revoked) {
+        assert_eq!(classify(), Outcome::Admit, "{principal:?} {state:?} setup");
     }
+    if state == GrantState::Revoked {
+        assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
+    }
+    classify()
 }
 
 #[test]
 fn event_subscription_admission_matrix() {
+    use crate::agent::{AgentDefinition, AgentHost};
+
     let ws = tempfile::tempdir().unwrap();
     let ws = ws.path();
-    for runtime in [Runtime::Python, Runtime::Wasm, Runtime::Agent] {
+    for runtime in [Runtime::Python, Runtime::Wasm] {
+        let principal = plugin_subscriber(runtime);
         let checked = verify(runtime, &[Family::Events], ws, |_, target, state| {
-            (
-                observe_stream(runtime, ws, target, state),
-                Mech::SubscriptionStore,
-            )
+            let mut service = subscription_service();
+            if state == GrantState::ManifestOnly {
+                std::fs::write(
+                    ws.join("config.toml"),
+                    format!("[permissions]\ndefault_posture = \"ask\"\nallow = [{target:?}]\n"),
+                )
+                .unwrap();
+                service.reload(ws);
+            }
+            let result = observe_stream(service.monitor(), &principal, ws, target, state, || {
+                classify_subscription(&service, ws, &principal, &SubscriberAuthority::Plugin)
+            });
+            (result, SUBS)
         });
         assert_eq!(checked, 10, "{runtime:?}");
     }
+
+    let definition = AgentDefinition::parse(
+        "Observe the matrix stream.",
+        &format!(
+            r#"
+[agent]
+id = "matrix-agent"
+display_name = "Matrix Agent"
+default_tier = "low"
+
+[permissions]
+default_posture = "ask"
+
+[[subscriptions]]
+app = "{PUBLISHER}"
+events = ["{EVENT}"]
+payload = "full"
+trigger = "conversation"
+default = "ask"
+"#
+        ),
+    )
+    .expect("named agent definition");
+    let principal = Principal::agent(&definition.id).expect("named agent principal");
+    let checked = verify(Runtime::Agent, &[Family::Events], ws, |_, target, state| {
+        let mut host = AgentHost::inert();
+        host.reload_workspace(Some(ws.to_path_buf()), SUBSCRIBER_CONTEXT);
+        let mut definition = definition.clone();
+        if state == GrantState::ManifestOnly {
+            definition.posture.allow.push(target.to_owned());
+        }
+        let monitor = Arc::clone(&host.monitor);
+        let result = observe_stream(&monitor, &principal, ws, target, state, || {
+            host.attach(definition.clone());
+            match host
+                .agents
+                .last()
+                .expect("agent attached")
+                .subscription_ids
+                .len()
+            {
+                0 => Outcome::Skip,
+                1 => Outcome::Admit,
+                count => panic!("expected at most one subscription, got {count}"),
+            }
+        });
+        (result, ATTACH)
+    });
+    assert_eq!(checked, 10, "named agent");
+
+    let live = LivePaneAuthority::admitted(PaneAuthority::for_test(
+        4,
+        Ceiling::Baseline,
+        SUBSCRIBER_CONTEXT,
+        ws.to_path_buf(),
+    ));
+    live.mark_live();
+    let principal = Principal::Pane(live.principal());
+    let authority = SubscriberAuthority::Pane(AdmittedScope::of(&live));
+    let service = subscription_service();
+    let classify = || classify_subscription(&service, ws, &principal, &authority);
+    assert_eq!(classify(), Outcome::Ask, "pane without a grant");
+    // Pane owners can take a pane-bound session grant, but cannot take AllowAlways.
+    let target = format!("{PUBLISHER}::{EVENT}");
+    for (session, expected) in [
+        (PREVIOUS_SESSION, Outcome::Ask),
+        (service.monitor().session_id(), Outcome::Admit),
+    ] {
+        service.monitor().store().record(stream_grant(
+            &principal,
+            ws,
+            &target,
+            GrantDuration::Session,
+            Some(session.to_owned()),
+        ));
+        assert_eq!(classify(), expected, "pane session grant");
+    }
 }
 
-/// CUTOVER: expected to change to ask. `HostSubscriptionService` decides from
-/// its own `GrantStore` loaded from disk, so a revocation made through
-/// `PermissionMonitor` is not seen until that copy is reloaded.
+/// Historical detached-store fixture from before the subscription service
+/// switched to the live monitor.
 #[test]
 fn subscription_store_copy_misses_a_monitor_revocation() {
     let profile = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let target = format!("{PUBLISHER}::{EVENT}");
     let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
-    let record = stream_grant(
-        Runtime::Python,
-        ws.path(),
-        &target,
-        GrantDuration::Always,
-        None,
-    );
+    let principal = plugin_subscriber(Runtime::Python);
+    let record = stream_grant(&principal, ws.path(), &target, GrantDuration::Always, None);
     let grant_id = record.grant_id.clone();
     monitor.store().record(record);
     monitor.store().try_save().expect("save grants");
 
+    let evaluate = |store: &GrantStore| {
+        crate::host::event_subscriptions::evaluate_subscription(
+            store,
+            None,
+            Some(ws.path()),
+            PUBLISHER,
+            &principal,
+            ActorScope::User,
+            None,
+            &[EVENT.to_owned()],
+        )
+    };
     let service_copy = GrantStore::load_or_default(profile.path()).unwrap();
+    assert_eq!(evaluate(&service_copy), Decision::Allow);
+    assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
+    assert_eq!(evaluate(&service_copy), Decision::Allow);
+    let reloaded = GrantStore::load_or_default(profile.path()).unwrap();
+    assert_eq!(evaluate(&reloaded), Decision::Ask);
+}
+
+#[test]
+fn python_file_read_admission_matrix() {
+    use crate::app::input_router::PlexiInput;
+    use crate::app::permissions::Capability;
+    use crate::host::wasm_python::{LivePythonPane, PythonLaunchConfig};
+    use std::time::{Duration, Instant};
+
+    const PLUGIN: &str = "matrix.python-read";
+    let fixture = tempfile::tempdir().unwrap();
+    let ws = fixture.path();
+    let _shared = crate::config::set_test_shared_dir(ws.join("shared"));
+    std::fs::write(ws.join("probe.bin"), [0, 255, 42]).unwrap();
+    let entry = ws.join("main.py");
+    std::fs::write(
+        &entry,
+        r#"
+from plexi_sdk.effects import FileRead, SetTitle
+from plexi_sdk.events import FileReadResult, KeyEvent
+
+read_number = 0
+
+def init(size, args):
+    return [SetTitle("ready")]
+
+def update(event):
+    global read_number
+    if isinstance(event, KeyEvent) and event.pressed:
+        read_number += 1
+        return [FileRead("probe.bin")]
+    if isinstance(event, FileReadResult):
+        result = event.error if event.content is None else event.content.hex()
+        return [SetTitle(f"read {read_number}: {result}")]
+    return []
+
+def view():
+    return None
+"#,
+    )
+    .unwrap();
+
+    let wait_for_title = |pane: &mut LivePythonPane, prefix: &str| {
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
+        loop {
+            pane.background_tick();
+            let title = pane.display_name();
+            if title.starts_with(prefix) {
+                return title;
+            }
+            assert!(
+                pane.error().is_none(),
+                "CPython pane error: {:?}",
+                pane.error()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "expected {prefix:?}, got {title:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let read = |pane: &mut LivePythonPane, number: usize| {
+        let input = PlexiInput::synthetic(
+            vec![egui::Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        pane.handle_key(&input);
+        let prefix = format!("read {number}: ");
+        let title = wait_for_title(pane, &prefix);
+        match &title[prefix.len()..] {
+            "00ff2a" => Outcome::Admit,
+            "missing capability fs.read" => Outcome::Deny,
+            result => panic!("unexpected Python file-read result: {result}"),
+        }
+    };
+
+    let instance = super::principal::PluginInstance::new(PLUGIN, Some(4));
+    for (state, cell) in STATES.into_iter().zip(PY_NON_SENSITIVE) {
+        let profile = ws.join(format!("profile-{state:?}"));
+        let _profile = crate::config::set_test_profile_dir(profile.clone());
+        let monitor = PermissionMonitor::for_profile(&profile).unwrap();
+        let declared = if plugin_declares(state) {
+            std::collections::HashSet::from([Capability::FsRead])
+        } else {
+            std::collections::HashSet::new()
+        };
+        seed_plugin_capability(&monitor, PLUGIN, ws, "fs.read", state);
+        let (permissions, mint) = monitor.plan_plugin_permissions(&instance, ws, &declared, vec![]);
+        let ids = |set: &std::collections::HashSet<Capability>| {
+            set.iter().map(|cap| cap.as_str().to_string()).collect()
+        };
+        let mut pane = LivePythonPane::launch_for_test(PythonLaunchConfig {
+            plugin_id: PLUGIN.into(),
+            plugin_dir: ws.to_path_buf(),
+            entry: entry.clone(),
+            module_name: "main".into(),
+            launch_args: vec![],
+            workspace_root: ws.to_path_buf(),
+            capabilities: ids(&permissions.capabilities),
+            declared_capabilities: ids(&declared),
+            allowed_hosts: vec![],
+            theme: Default::default(),
+            state_scopes: vec![crate::host::state_scope::StateScope::Context],
+            state_format: crate::host::state_scope::StateFormat::Json,
+            context_root: ws.to_path_buf(),
+        })
+        .expect("launch CPython guest");
+        pane.set_pipe_owner(crate::host::scope::Scope::Pane {
+            pane_id: 4,
+            context_id: 9,
+        });
+        monitor.commit_capability_mint(mint);
+        wait_for_title(&mut pane, "ready");
+        assert_eq!(read(&mut pane, 1), cell.outcome, "fs.read {state:?}");
+        if state == GrantState::Remembered {
+            let grant_id = monitor.store().records()[0].grant_id.clone();
+            assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
+            // CUTOVER (slice 4): the open pane should ask on the next read.
+            assert_eq!(
+                read(&mut pane, 2),
+                PYTHON_OPEN_AFTER_REVOKE.outcome,
+                "open pane retains fs.read"
+            );
+        }
+    }
+}
+
+#[test]
+fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
+    use crate::app::permissions::PermissionStore;
+    use crate::host::wasm_pane::{SysinfoStats, WasmHostEffect, WasmPane};
+    use crate::host::wasm_view::bindings::plexi::platform::types::ToolCallEvent;
+    use crate::host::wasm_view::{InputEvent, StateStore, WasmView};
+    use serde_json::json;
+
+    const PLUGIN: &str = "matrix.wasm-write";
+    let fixture = tempfile::tempdir()?;
+    let ws = fixture.path().canonicalize()?;
+    let _profile = crate::config::set_test_profile_dir(ws.join("profile"));
+    let _shared = crate::config::set_test_shared_dir(ws.join("shared"));
+    let component =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm-fixtures/daw-engine.wasm");
+    let capability = format!("fs:write:{}", ws.display());
+    let monitor = PermissionMonitor::ephemeral();
+    let launch = || -> wasmtime::Result<WasmPane> {
+        let (mut granted, blocked) = monitor.materialize_wasm_sets(
+            &super::principal::PluginInstance::new(PLUGIN, None),
+            &ws,
+            &std::collections::HashSet::from([capability.clone()]),
+        );
+        // The DAW requests its unrelated picker capability during init.
+        granted.insert("fs.pick".into());
+        let state = StateStore::ephemeral();
+        let app = WasmView::load_ephemeral_run(PLUGIN, &component, StateStore::ephemeral())?;
+        let mut pane = WasmPane::new(app, Box::new(SysinfoStats::new()))
+            .with_remembered_capabilities(ws.clone(), PermissionStore::default(), granted, blocked);
+        pane.init(&state.snapshot(), (480.0, 360.0), 0, &[])?;
+        pane.take_host_effects();
+        Ok(pane)
+    };
+    let mixdown =
+        |pane: &mut WasmPane, id: &str, time: u64| -> wasmtime::Result<Outcome> {
+            let path = ws.join(format!("{id}.wav"));
+            pane.push_input(InputEvent::ToolCall(ToolCallEvent {
+                call_id: id.into(),
+                name: "daw_mixdown".into(),
+                input_json: json!({"out_path": path}).to_string(),
+                caller_id: "matrix".into(),
+            }));
+            pane.tick(time)?;
+            assert!(pane.take_host_effects().into_iter().any(|effect| matches!(
+            effect,
+            WasmHostEffect::ToolResult { call_id, output_json: Some(output), error: None, .. }
+                if call_id == id && serde_json::from_str::<serde_json::Value>(&output)
+                    .expect("mixdown JSON")["write_queued"] == json!(path)
+        )), "WASM guest must queue the mixdown write");
+            if let Some(prompt) = pane.pending_capability_prompt() {
+                assert_eq!(prompt.capability_id(), capability);
+                assert!(
+                    !path.try_exists()?,
+                    "pending write created {}",
+                    path.display()
+                );
+                return Ok(Outcome::Ask);
+            }
+            let bytes = std::fs::read(path)?;
+            assert_eq!(&bytes[..4], b"RIFF");
+            assert_eq!(&bytes[8..12], b"WAVE");
+            Ok(Outcome::Admit)
+        };
+
+    seed_plugin_capability(&monitor, PLUGIN, &ws, &capability, GrantState::Remembered);
+    let grant_id = monitor.store().records()[0].grant_id.clone();
+    let mut pane = launch()?;
+    let remembered = STATES
+        .iter()
+        .position(|state| *state == GrantState::Remembered)
+        .unwrap();
     assert_eq!(
-        evaluate_stream(&service_copy, None, Runtime::Python, ws.path()),
-        Decision::Allow
+        mixdown(&mut pane, "before-revoke", 1)?,
+        WASM_CONSENT[remembered].outcome
     );
     assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
-    // CUTOVER: expected to change to ask.
+    // CUTOVER (slice 5): the open pane should ask on the next write.
     assert_eq!(
-        evaluate_stream(&service_copy, None, Runtime::Python, ws.path()),
-        Decision::Allow,
-        "today the copy still admits after the monitor revoked the grant"
+        mixdown(&mut pane, "after-revoke", 2)?,
+        WASM_OPEN_AFTER_REVOKE.outcome
     );
-    let reloaded = GrantStore::load_or_default(profile.path()).unwrap();
+    let mut reopened = launch()?;
+    let revoked = STATES
+        .iter()
+        .position(|state| *state == GrantState::Revoked)
+        .unwrap();
     assert_eq!(
-        evaluate_stream(&reloaded, None, Runtime::Python, ws.path()),
-        Decision::Ask
+        mixdown(&mut reopened, "reopened", 1)?,
+        WASM_CONSENT[revoked].outcome
     );
+    // Release the DAW's queued FileWrite at the guest boundary. The host prompt
+    // stays pending and the pane's filesystem policy still has no write grant.
+    reopened.push_input(InputEvent::CapabilityGranted(capability.clone()));
+    reopened.tick(2)?;
+    assert!(reopened.has_pending_capability_prompt());
+    let path = ws.join("reopened.wav");
+    let status = reopened.view()?.visible_text();
+    let file_exists = path.try_exists()?;
+    assert!(
+        status.contains(&format!(
+            "file write failed: path outside granted scope: {}",
+            path.display()
+        )),
+        "expected host write denial in the DAW status (file exists: {file_exists}), got {status:?}"
+    );
+    assert!(!file_exists, "denied FileWrite created {}", path.display());
+    Ok(())
 }
 
 /// Every cell the design says must change, one markdown row each. Run with
-/// `--nocapture` to print the PR-body table. The count is pinned so a cutover
-/// that changes a marked cell must also update this test.
+/// `--nocapture` to print the PR-body table. Compare the marked cell identities
+/// with the cutover inventory so replacements and omissions both fail.
 #[test]
 fn cutover_cells_are_enumerated() {
-    let mut rows = Vec::new();
+    let mut names = Vec::new();
+    println!("| Runtime | Family | Ids | State | Today | Expected after cutover |");
+    println!("|---|---|---|---|---|---|");
+    let mut record = |runtime: Runtime, family: Family, ids: &[&str], state: &str, cell: &Cell| {
+        if let Some(expected) = cell.cutover {
+            let ids = ids.join(", ");
+            names.push(format!("{runtime:?}/{family:?}/{ids}/{state}"));
+            println!(
+                "| {runtime:?} | {family:?} | {ids} | {state} | {:?} by {:?} | {expected} |",
+                cell.outcome, cell.mech
+            );
+        }
+    };
     for line in TABLE {
         let Row::Cells(cells) = &line.row else {
             continue;
         };
         for (state, cell) in STATES.iter().zip(cells.iter()) {
-            if let Some(expected) = cell.cutover {
-                rows.push(format!(
-                    "| {:?} | {:?} | {} | {state:?} | {:?} by {:?} | {expected} |",
-                    line.runtime,
-                    line.family,
-                    line.ids.join(", "),
-                    cell.outcome,
-                    cell.mech
-                ));
-            }
+            record(
+                line.runtime,
+                line.family,
+                line.ids,
+                &format!("{state:?}"),
+                cell,
+            );
         }
     }
     for (runtime, family, ids, cell) in INSTALL_YES {
-        if let Some(expected) = cell.cutover {
-            rows.push(format!(
-                "| {runtime:?} | {family:?} | {} | InstallYes | {:?} by {:?} | {expected} |",
-                ids.join(", "),
-                cell.outcome,
-                cell.mech
-            ));
-        }
+        record(*runtime, *family, ids, "InstallYes", cell);
     }
-    println!("| Runtime | Family | Ids | State | Today | Expected after cutover |");
-    println!("|---|---|---|---|---|---|");
-    for row in &rows {
-        println!("{row}");
-    }
-    // 71 matrix cells plus the two `InstallYes` probes (stint 1291). Stint
-    // 1489 moved the Python FsWrite and Network lines to broker admission,
-    // which removed their 10 cutover cells.
-    assert_eq!(rows.len(), 73);
+    record(
+        R::Python,
+        F::FsRead,
+        &["fs.read"],
+        "OpenPaneAfterRevoke",
+        &PYTHON_OPEN_AFTER_REVOKE,
+    );
+    record(
+        R::Wasm,
+        F::FsWrite,
+        &["fs:write:<ws>"],
+        "OpenPaneAfterRevoke",
+        &WASM_OPEN_AFTER_REVOKE,
+    );
+
+    const PYTHON_STATES: &[&str] = &[
+        "OnceUsed",
+        "SessionStale",
+        "Revoked",
+        "Expired",
+        "ManifestOnly",
+    ];
+    const WASM_STATES: &[&str] = &[
+        "None",
+        "OnceUsed",
+        "SessionStale",
+        "Revoked",
+        "Expired",
+        "ManifestOnly",
+    ];
+    let expected = [
+        ("Python/FsRead/fs.read, fs.pick", PYTHON_STATES),
+        ("Python/Panes/panes.read, panes.control, panes.spawn, spawn.plugin, terminal.bindings, permissions.manage", PYTHON_STATES),
+        ("Python/Pipes/pipe.open", PYTHON_STATES),
+        ("Python/HostRead/logs.read, mcp.client", PYTHON_STATES),
+        ("Wasm/FsRead/fs:read:<ws>", WASM_STATES),
+        ("Wasm/FsWrite/fs:write:<ws>", WASM_STATES),
+        ("Wasm/Network/net:fetch:api.test", WASM_STATES),
+        ("Wasm/Ai/ai.query", WASM_STATES),
+        ("Wasm/Clipboard/clipboard.read, clipboard.write", WASM_STATES),
+        ("Wasm/Panes/open-pane, spawn.plugin", WASM_STATES),
+        ("Wasm/Notify/notify", WASM_STATES),
+        ("Python/Panes/spawn.plugin", &["InstallYes"]),
+        ("Wasm/Panes/open-pane, spawn.plugin", &["InstallYes"]),
+        ("Python/FsRead/fs.read", &["OpenPaneAfterRevoke"]),
+        ("Wasm/FsWrite/fs:write:<ws>", &["OpenPaneAfterRevoke"]),
+    ]
+    .into_iter()
+    .flat_map(|(row, states)| states.iter().map(move |state| format!("{row}/{state}")))
+    .collect::<Vec<_>>();
+    assert_eq!(names, expected);
 }
 
 /// Stint 1291 `InstallYes` probe: install each package with `--yes` through
