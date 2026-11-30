@@ -2365,9 +2365,12 @@ fn admit_probe(mon: &PermissionMonitor, workspace: &Path, call: &str, tool: &str
     }
 }
 
-fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path) {
+fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path, second: Decision) {
     let now = mon.now_secs();
-    for (offset, id) in ["grant-a", "grant-b"].into_iter().enumerate() {
+    for (offset, (id, decision)) in [("grant-a", Decision::Allow), ("grant-b", second)]
+        .into_iter()
+        .enumerate()
+    {
         let binding = ExactBinding {
             agent_run: None,
             actor: crate::broker::principal::Principal::agent(&format!("agent:{id}"))
@@ -2390,7 +2393,7 @@ fn seed_keyed_permission_grants(mon: &PermissionMonitor, workspace: &Path) {
         };
         let mut grant = GrantRecord::from_binding(
             &binding,
-            Decision::Allow,
+            decision,
             GrantDuration::Always,
             GrantSource::User,
             id,
@@ -2411,7 +2414,7 @@ fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
         let mut h = HostHarness::new();
         let mon = monitor();
         let workspace = h.workspace_root();
-        seed_keyed_permission_grants(&mon, &workspace);
+        seed_keyed_permission_grants(&mon, &workspace, Decision::Allow);
         let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace)
             .expect("launch bundled Permissions");
         h.wait_for_first_render(pane);
@@ -2421,16 +2424,7 @@ fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
             )),
-            events: keys
-                .into_iter()
-                .map(|key| egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                })
-                .collect(),
+            events: super::physical_key_taps(&keys).collect(),
             ..Default::default()
         });
         let revocations = || {
@@ -2443,9 +2437,171 @@ fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
         };
         pump_until(&mut h, |_| !revocations().is_empty());
         assert_eq!(revocations(), [revoked], "broker effects for {keys:?}");
+        let outcome = format!("revoke applied for {revoked}");
+        pump_until(&mut h, |h| {
+            h.app.windows[h.app.active_window].panes[&pane].as_view().unwrap()
+                .semantic_state().nodes.iter().any(|node| node.label.as_deref() == Some(&outcome))
+        });
+        assert_eq!(revocations(), [revoked], "broker effects for {keys:?}");
         let remaining = entry_kinds(&mon);
         assert!(remaining.iter().any(|(id, _)| id == survivor));
         assert!(!remaining.iter().any(|(id, _)| id == revoked));
+    }
+}
+
+fn keyed_permissions_ui(second: Decision) -> (crate::ui_tests::PlexiUiHarness, u64) {
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = crate::ui_tests::PlexiUiHarness::new_sized(800.0, 600.0);
+    let workspace = h.workspace_root().to_path_buf();
+    let pane = h.with_app_mut(|app| {
+        seed_keyed_permission_grants(&monitor(), &workspace, second);
+        super::open_bundled_view(app, "permissions", &[], workspace)
+            .expect("launch bundled Permissions")
+    });
+    h.wait_for_view_frame(pane, std::time::Duration::from_secs(15))
+        .expect("first Permissions frame");
+    h.focus_pane(pane).expect("Permissions owns input");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.harness().query_all_by_label("Open").count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "permission inventory did not arrive");
+        h.step();
+    }
+    h.run_steps(3);
+    (h, pane)
+}
+
+#[test]
+fn keyed_list_fix_round_permission_open_is_selected_only() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    assert_eq!(h.harness().query_all_by_label("Open").count(), 1);
+    let state = h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+    });
+    let open = state.nodes.iter().filter(|node| node.label.as_deref() == Some("Open"))
+        .collect::<Vec<_>>();
+    assert_eq!(open.len(), 1);
+    assert!(state.nodes.iter().any(|node| node.selected && node.children.contains(&open[0].id)));
+    h.harness().input_mut().events.extend(
+        super::physical_key_taps(&[egui::Key::ArrowDown, egui::Key::Enter]),
+    );
+    h.step();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.pane_has_label(pane, "Id: grant-b") {
+        assert!(std::time::Instant::now() < deadline, "Down then Open must open B");
+        h.step();
+    }
+}
+
+#[test]
+fn keyed_list_fix_round_permissions_accesskit_exposes_distinct_grants() {
+    use egui::accesskit::Role::{Button, ListBoxOption};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, pane) = keyed_permissions_ui(Decision::Allow);
+    let mon = monitor();
+    let grants_before = entry_kinds(&mon);
+    let state = h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+    });
+    let grant = |id: &str| state.nodes.iter().find(|node| {
+        node.role == "list_item"
+            && node.label.as_deref().is_some_and(|label| label.starts_with("probe.same-tool  allow")
+                && label.contains(&format!("agent:{id}")) && label.ends_with(id))
+    }).expect("pane state names the grant by tool, kind, actor and ID");
+    let a = grant("grant-a");
+    let b = grant("grant-b");
+    assert_ne!(a.value, b.value, "pane state exposes each grant's time");
+    assert!(a.selected && !b.selected);
+    let a_option = h.harness().get_by_role_and_label(ListBoxOption, a.label.as_deref().unwrap());
+    assert_eq!(a_option.accesskit_node().is_selected(), Some(true));
+    assert_eq!(a_option.accesskit_node().description().as_deref(), a.value.as_deref());
+    let b_label = b.label.as_deref().unwrap();
+    let b_option = h.harness().get_by_role_and_label(ListBoxOption, b_label);
+    assert_eq!(b_option.accesskit_node().is_selected(), Some(false));
+    assert_eq!(b_option.accesskit_node().description().as_deref(), b.value.as_deref());
+    b_option.click_accesskit();
+    h.step();
+    assert_eq!(h.harness().get_by_role_and_label(ListBoxOption, b_label)
+        .accesskit_node().is_selected(), Some(true));
+    assert!(!h.pane_has_label(pane, "Id: grant-b"));
+    assert_eq!(entry_kinds(&mon), grants_before);
+    h.harness().get_by_role_and_label(Button, "Open").click_accesskit();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.pane_has_label(pane, "Id: grant-b") {
+        assert!(Instant::now() < deadline, "separate Open button opens selected grant");
+        h.step();
+    }
+    assert_eq!(entry_kinds(&mon), grants_before);
+}
+
+#[test]
+fn keyed_list_permission_pointer_requires_select_open_and_decide() {
+    use egui::accesskit::Role::Button;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    for (label, decision) in [
+        ("Revoke", Decision::Allow),
+        ("Allow", Decision::Deny),
+        ("Ask again", Decision::Deny),
+    ] {
+        let (mut h, pane) = keyed_permissions_ui(decision);
+        let mon = monitor();
+        let original = entry_kinds(&mon);
+        let row_b = h.with_app(|app| {
+            app.windows[app.active_window].panes[&pane].as_view().unwrap().semantic_state()
+                .nodes.into_iter().find(|node| node.role == "list_item"
+                    && node.label.as_deref().is_some_and(|name| name.ends_with("grant-b")))
+                .expect("second grant")
+        });
+        assert!(!row_b.selected && row_b.children.is_empty(), "B starts without an action");
+
+        h.harness().get_by_label(row_b.label.as_deref().unwrap()).click();
+        h.step();
+        assert!(!h.pane_has_label(pane, "Id: grant-b"), "the first click selects");
+        assert_eq!(entry_kinds(&mon), original);
+        assert!(permission_changes(&mon).is_empty());
+
+        h.harness().get_by_label("Open").click();
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !h.pane_has_label(pane, "Id: grant-b") {
+            assert!(Instant::now() < deadline, "the second click opens B");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(entry_kinds(&mon), original);
+        assert!(permission_changes(&mon).is_empty());
+
+        {
+            let mut buttons = h.harness().get_all_by_role_and_label(Button, label)
+                .filter(|node| !node.accesskit_node().is_disabled());
+            let button = buttons.next().expect("enabled permission decision");
+            assert!(buttons.next().is_none(), "exactly one enabled {label}");
+            button.click();
+        }
+        h.step();
+        let revoked = label == "Revoke";
+        let accepted = || {
+            if revoked {
+                entry_kinds(&mon).iter().all(|(id, _)| id != "grant-b")
+            } else {
+                permission_changes(&mon).len() == 1
+            }
+        };
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !accepted() {
+            assert!(Instant::now() < deadline, "the third click submits {label}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut expected = original;
+        if revoked {
+            expected.retain(|(id, _)| id != "grant-b");
+        }
+        assert_eq!(entry_kinds(&mon), expected);
     }
 }
 
@@ -2564,7 +2720,8 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 view.semantic_state()
                     .nodes
                     .iter()
-                    .any(|node| node.label.as_deref() == Some("probe.denied  deny"))
+                    .any(|node| node.role == "list_item"
+                        && node.label.as_deref().is_some_and(|label| label.starts_with("probe.denied  deny")))
             })
     });
     // The removed selection stays cleared across polls. Choose the denial

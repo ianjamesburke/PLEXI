@@ -61,19 +61,22 @@ def test_button_without_target_never_falls_back_to_selection(action) -> None:
     assert _state_effect(effects)["notice"]
 
 
-def test_keyboard_revoke_uses_current_selection() -> None:
+def _entry_action(handler: str, key: str) -> UiAction:
+    return UiAction(handler, node_key=permissions.ENTRY_LIST, action_id=handler, item_key=key)
+
+
+def test_keyboard_revoke_uses_host_target() -> None:
     _set_state(_sample_state())
-    effects = permissions.update(KeyEvent("x"))
+    assert permissions.update(KeyEvent("x")) == []
+    effects = permissions.update(_entry_action(permissions.REVOKE_SELECTED, "grant-deny"))
     decision = next(effect for effect in effects if isinstance(effect, PermissionDecision))
-    assert (decision.id, decision.action) == ("grant-allow", "revoke")
+    assert (decision.id, decision.action) == ("grant-deny", "revoke")
 
 
-def test_footer_open_uses_host_selection_before_guest_tree_refresh() -> None:
+def test_inline_open_uses_host_selection_before_guest_tree_refresh() -> None:
     _set_state(_sample_state())
-    footer = _rendered_action("Open")
-    # Keep the previous tree's footer while the host highlight has moved to B.
-    event = UiAction(footer, node_key="permission-entries",
-                     action_id=footer, item_key="grant-deny")
+    # Host selection moved to B while the guest still has its original seed.
+    event = _entry_action(permissions.OPEN_ENTRY, "grant-deny")
     _set_state(_state_effect(permissions.update(event)))
     assert "Id: grant-deny" in _texts(permissions.view())
 
@@ -100,6 +103,7 @@ def test_back_node_survives_inventory_rebuild_after_revoke() -> None:
     current = next(node for node in after["nodes"] if node["data"].get("label") == "Back")
     assert back["id"] == current["id"]
     assert permissions._state()["selected_id"] is None
+    assert permissions._state()["opened_id"] is None
     old_actions = {node["id"] for node in before["nodes"]
                    if node["data"].get("on_click", "").startswith(("permissions:allow:", "permissions:revoke:"))}
     assert old_actions
@@ -190,12 +194,7 @@ def test_inventory_replaces_entries() -> None:
 def test_revoke_reset_and_allow_ask_the_host() -> None:
     _set_state(_sample_state())
 
-    effects = permissions.update(UiValueChange("permissions:selection", "grant-deny"))
-    data = _state_effect(effects)
-    assert data["selected"] == 1
-    assert data["mode"] == "list"
-
-    _set_state(data)
+    assert permissions.update(UiValueChange("permissions:selection", "grant-deny")) == []
     effects = permissions.update(UiAction("permissions:reset:grant-deny"))
     decision = next(effect for effect in effects if isinstance(effect, PermissionDecision))
     assert decision.action == "reset"
@@ -207,7 +206,6 @@ def test_revoke_reset_and_allow_ask_the_host() -> None:
     assert decision.action == "revoke"
     assert decision.id == "grant-allow"
 
-    _set_state(data)
     effects = permissions.update(UiAction("permissions:allow:grant-deny"))
     decision = next(effect for effect in effects if isinstance(effect, PermissionDecision))
     assert decision.action == "allow"
@@ -296,11 +294,11 @@ def test_selection_follows_id_after_reorder(mode) -> None:
     data = {**_sample_state(), "mode": mode}
     _set_state(data)
     _set_state(_state_effect(permissions.update(PermissionInventory(entries=data["entries"][::-1]))))
-    decision = next(e for e in permissions.update(KeyEvent("x")) if isinstance(e, PermissionDecision))
+    revoke = KeyEvent("x") if mode == "detail" else _entry_action(permissions.REVOKE_SELECTED, "grant-allow")
+    decision = next(e for e in permissions.update(revoke) if isinstance(e, PermissionDecision))
     assert decision.id == "grant-allow"
     if mode == "list":
-        handler = _rendered_action("Open")
-        _set_state(_state_effect(permissions.update(UiAction(handler))))
+        _set_state(_state_effect(permissions.update(_entry_action(permissions.OPEN_ENTRY, "grant-allow"))))
     assert "Id: grant-allow" in _texts(permissions.view())
 
 
@@ -340,22 +338,25 @@ def test_rendered_open_and_row_selection_bind_entry_across_poll(removed) -> None
 
     data = _sample_state()
     _set_state(data)
-    open_handler = _rendered_action("Open")
     tree = _encode_uitree(permissions.view())
-    item = next(n["data"]["items"][0] for n in tree["nodes"] if n["data"]["type"] == "select_list")
+    assert not any(n["data"].get("label") == "Open" for n in tree["nodes"])
+    select_list = next(n["data"] for n in tree["nodes"] if n["data"]["type"] == "select_list")
+    item = select_list["items"][0]
     assert item["key"] == "grant-allow"
-    assert item["actions"] == [{"id": "permissions:detail", "label": "Open", "unavailable_reason": None}]
+    assert [(a["id"], a["label"], a["selected_only"]) for a in item["actions"]] == [
+        (permissions.OPEN_ENTRY, "Open", True),
+    ]
+    assert select_list["shortcuts"] == [("x", permissions.REVOKE_SELECTED)]
     entries = data["entries"][1:] if removed else data["entries"][::-1]
     polled = _state_effect(permissions.update(PermissionInventory(entries=entries)))
-    for event in [UiAction(open_handler), UiAction("permissions:detail", item_key=item["key"])]:
-        _set_state(polled)
-        result = _state_effect(permissions.update(event))
-        if removed:
-            assert result["selected_id"] is None
-            assert result["notice"]
-        else:
-            assert result["selected_id"] == "grant-allow"
-            assert result["mode"] == "detail"
+    _set_state(polled)
+    result = _state_effect(permissions.update(_entry_action(permissions.OPEN_ENTRY, item["key"])))
+    if removed:
+        assert result["opened_id"] is None
+        assert result["notice"]
+    else:
+        assert result["opened_id"] == "grant-allow"
+        assert result["mode"] == "detail"
 
 
 @pytest.mark.parametrize("kind", ["deny", "pending"])
