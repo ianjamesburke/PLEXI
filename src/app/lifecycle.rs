@@ -739,7 +739,6 @@ impl PlexiApp {
         let definition_source = crate::agent::source::DefinitionSource::recorded(
             record.definition_source.as_ref(),
             record.claude_memory.as_ref(),
-            record.spawned_by.as_deref(),
         );
         let session_id = record
             .session_id
@@ -797,9 +796,8 @@ impl PlexiApp {
                 )?;
                 let launch_command = crate::cli::agent::with_resume_hooks(
                     crate::cli::AgentHarness::parse(&record.harness),
-                    &resume_cmd.run,
+                    &resume_cmd,
                     session_id,
-                    record.config_name.is_some(),
                     record.claude_memory.is_some(),
                 );
                 self.launch_agent_worker(
@@ -812,6 +810,7 @@ impl PlexiApp {
                         pane_id: None,
                         spawned_by: Some(caller.spawned_by),
                         role: &role,
+                        agent_role: record.config_name.as_deref(),
                         harness: &record.harness,
                         command: &launch_command,
                         claude_memory: record.claude_memory.clone(),

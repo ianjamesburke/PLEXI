@@ -1575,9 +1575,8 @@ impl TerminalPane {
             cmd.map(|cmd| {
                 let launch_command = crate::cli::agent::with_resume_hooks(
                     harness,
-                    &cmd.run,
+                    &cmd,
                     standby.session_id.as_deref(),
-                    standby.config_name.is_some(),
                     standby.claude_memory.is_some(),
                 );
                 typed_command(&launch_command, &profile_dir, self.id).map(|typed| (cmd, typed))
@@ -2081,7 +2080,6 @@ impl TerminalPane {
                 crate::agent::source::DefinitionSource::recorded(
                     session.definition_source.as_ref(),
                     session.claude_memory.as_ref(),
-                    session.spawned_by.as_deref(),
                 ),
                 session.ephemeral,
             ),
@@ -2090,7 +2088,6 @@ impl TerminalPane {
                 crate::agent::source::DefinitionSource::recorded(
                     self.definition_source.as_ref(),
                     self.claude_memory.as_ref(),
-                    self.spawned_by.as_deref(),
                 ),
                 self.ephemeral,
             ),

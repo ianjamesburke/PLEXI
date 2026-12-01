@@ -6350,7 +6350,6 @@ pub(crate) fn restore_workspace(
                             crate::agent::source::DefinitionSource::recorded(
                                 session.definition_source.as_ref(),
                                 session.claude_memory.as_ref(),
-                                session.spawned_by.as_deref(),
                             );
                         worker_env.push(("PLEXI_SPAWNED_BY".to_string(), resolved_spawned_by));
                         if session.ephemeral {
@@ -6377,9 +6376,8 @@ pub(crate) fn restore_workspace(
                                         let resume_launch_cmd =
                                             crate::cli::agent::with_resume_hooks(
                                                 Some(harness),
-                                                &resume_cmd.run,
+                                                &resume_cmd,
                                                 session.session_id.as_deref(),
-                                                session.config_name.is_some(),
                                                 session.claude_memory.is_some(),
                                             );
                                         if session

@@ -1322,6 +1322,7 @@ impl PlexiApp {
                 pane_id: plan.successor,
                 spawned_by: None,
                 role: &authority.launch.role.id,
+                agent_role: Some(&authority.launch.role.id),
                 harness: authority.launch.harness.as_str(),
                 command: &authority.launch.command,
                 claude_memory: authority.launch.claude_memory.clone(),

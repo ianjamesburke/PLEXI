@@ -110,7 +110,10 @@ pub(crate) struct AgentWorkerLaunch<'a> {
     /// Provenance decided at admission (`team:...`); `None` derives it from
     /// the verified parent.
     pub(crate) spawned_by: Option<String>,
+    /// What the pane is called.
     pub(crate) role: &'a str,
+    /// The agent it runs as; `None` for a reopened chat that had no role.
+    pub(crate) agent_role: Option<&'a str>,
     pub(crate) harness: &'a str,
     pub(crate) command: &'a str,
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
@@ -2821,7 +2824,7 @@ impl PlexiApp {
                         ephemeral,
                         result_schema,
                         None,
-                        None,
+                        Some(crate::agent::source::DefinitionSource::Raw),
                         role_grant,
                     )
                 }
@@ -2863,6 +2866,7 @@ impl PlexiApp {
                 pane_id: None,
                 spawned_by,
                 role,
+                agent_role: Some(role),
                 harness,
                 command,
                 claude_memory,
@@ -2942,6 +2946,7 @@ impl PlexiApp {
             pane_id,
             spawned_by,
             role,
+            agent_role,
             harness,
             command,
             claude_memory,
@@ -2963,7 +2968,9 @@ impl PlexiApp {
             env.push(("PLEXI_EPHEMERAL".to_string(), "1".to_string()));
         }
         env.push(("PLEXI_AGENT_HARNESS".to_string(), harness.to_string()));
-        env.push(("PLEXI_AGENT_ROLE".to_string(), role.to_string()));
+        if let Some(agent_role) = agent_role {
+            env.push(("PLEXI_AGENT_ROLE".to_string(), agent_role.to_string()));
+        }
         if let Some(id) = self.agent_tree_id(parent_pane_id, role) {
             env.push(("PLEXI_AGENT_ID".to_string(), id));
         }
@@ -3033,7 +3040,7 @@ impl PlexiApp {
         pane.parent_owner = parent_pane_id.and_then(|id| self.pane_principal(id));
         pane.parent_pane_id = parent_pane_id;
         pane.agent_harness = Some(harness.to_string());
-        pane.agent_role = Some(role.to_string());
+        pane.agent_role = agent_role.map(str::to_string);
         pane.claude_memory = claude_memory;
         pane.definition_source = definition_source;
         pane.begin_agent_launch(crate::host::pane::AgentLaunchKind::Command);

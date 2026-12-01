@@ -1365,13 +1365,23 @@ fn a_relaunch_reads_the_definition_only_from_its_recorded_source() {
     assert_codex_base_only(&reopened_argv(&mut h, &fx, &sourceless), "unreadable workspace entry");
     std::fs::remove_file(&shadow).unwrap();
 
-    // A team ballot was not composed from the definition, old record or new.
+    // An old team row follows the sourceless rule; a member that started on
+    // base flags alone resumes on them.
     let mut team = sourceless.clone();
     team.spawned_by = Some("team:jury/run-1".into());
-    assert_codex_base_only(&reopened_argv(&mut h, &fx, &team), "old team record");
-    team.spawned_by = None;
+    assert_eq!(reopened_argv(&mut h, &fx, &team), resumed, "old team record");
     team.definition_source = Some(crate::agent::source::DefinitionSource::Unbound);
-    assert_codex_base_only(&reopened_argv(&mut h, &fx, &team), "team record");
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &team), "unbound");
+
+    // A bad memory folder costs the memory line only.
+    let memory = memory_dir("walker");
+    std::fs::remove_dir_all(&memory).unwrap();
+    std::fs::write(&memory, "not a folder").unwrap();
+    let argv = reopened_argv(&mut h, &fx, &record);
+    assert_eq!(&argv[..4], CODEX_BASE);
+    let persona = argv.iter().find(|arg| arg.contains("You are walker.")).unwrap();
+    assert!(!persona.contains("memory folder"), "{persona}");
+    std::fs::remove_file(&memory).unwrap();
 
     // No definition at all keeps the sandbox.
     std::fs::remove_dir_all(fx.profile_dir.join("agents/walker")).unwrap();
@@ -1382,6 +1392,131 @@ fn a_relaunch_reads_the_definition_only_from_its_recorded_source() {
     assert_eq!(reopened_argv(&mut h, &fx, &by_hand), ["resume", "sess-1891"]);
 }
 
+/// A hand-launched chat named like an agent, and a caller-composed command run
+/// under an agent's name, resume with nothing added, however often.
+#[cfg(unix)]
+#[test]
+fn a_chat_not_composed_from_a_role_gains_nothing_on_any_resume() {
+    for harness in ["codex", "pi"] {
+        let fx = AgentFocusFixture::new();
+        let _shell = capture_agent_argv(fx.home.path());
+        let _sessions = seed_session(&fx, "sess-1891");
+        let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+        let caller = h.add_focused_terminal();
+        write_agent(&fx, "walker", harness);
+        let raw = cli_launch(
+            &mut h,
+            &fx,
+            caller,
+            serde_json::json!({
+                "type": "agent_spawn", "role": "walker", "harness": harness,
+                "command": format!("{harness} --sandbox read-only"), "cwd": fx.proj_dir,
+            }),
+        );
+        captured_argv(fx.home.path(), raw);
+        terminal_mut(&mut h, raw).agent_session_id = Some("sess-1891".into());
+        let raw_record = terminal(&h, raw)
+            .build_history_record(1, "test", fx.proj_dir.clone())
+            .unwrap();
+        h.app.close_pane_by_id(raw);
+        let mut by_hand = researcher_history_record(&fx.proj_dir, "sess-1891", harness);
+        by_hand.config_name = None;
+        by_hand.pane_name = Some("walker".into());
+
+        let flag = if harness == "pi" { "--session" } else { "resume" };
+        for (record, role) in [(raw_record, Some("walker")), (by_hand, None)] {
+            let reply = h.app.reopen_agent_record(
+                &record,
+                None,
+                crate::app::launch_plan::LaunchCaller::outside_for_test(),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            let pane = reply["pane_id"].as_u64().unwrap();
+            assert_eq!(captured_argv(fx.home.path(), pane), [flag, "sess-1891"]);
+            assert_eq!(terminal(&h, pane).name.as_deref(), Some("walker"));
+            assert_eq!(terminal_role(&h, pane).as_deref(), role);
+            assert_eq!(
+                terminal(&h, pane).resume_command().unwrap(),
+                format!("{harness} {flag} sess-1891")
+            );
+            // The second hop: reopen what the reopened pane recorded.
+            let again = terminal(&h, pane)
+                .build_history_record(1, "test", fx.proj_dir.clone())
+                .unwrap();
+            assert_eq!(reopened_argv(&mut h, &fx, &again), [flag, "sess-1891"]);
+            // And a restart of it.
+            assert!(h.app.save_workspace_now());
+            drop(h);
+            h = HostHarness::from_profile_dir(&fx.profile_dir);
+            assert_eq!(captured_argv(fx.home.path(), pane), [flag, "sess-1891"]);
+            h.app.close_pane_by_id(pane);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_team_member_resumes_with_its_definition_flags() {
+    let fx = AgentFocusFixture::new();
+    let _shell = capture_agent_argv(fx.home.path());
+    let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+    h.add_focused_terminal();
+    write_agent(&fx, "walker", "pi");
+    let settings = fx.profile_dir.join("agents/walker/settings.toml");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(&settings, text + "flags = [\"--tools\", \"read\"]\n").unwrap();
+    let dir = fx
+        .proj_dir
+        .join(crate::config::workspace_channel_dir())
+        .join("teams");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut team = crate::agent::team::builtin();
+    for member in &mut team.members {
+        member.harness = "script".into();
+        member.command = Some("true".into());
+    }
+    team.members[0].role = "walker".into();
+    team.members[0].harness = "pi".into();
+    team.members[0].command = None;
+    std::fs::write(dir.join("jury.toml"), toml::to_string(&team).unwrap()).unwrap();
+    h.app
+        .start_team(
+            &serde_json::json!({
+                "workspace": fx.proj_dir, "state_dir": fx.profile_dir, "name": "jury",
+                "question": "Choose", "out": fx.proj_dir.join("out"),
+            }),
+            &crate::agent::runs::AgentsCaller::Host {
+                ceiling: ["agents.review", "agents.ping", "agents.admin"]
+                    .iter()
+                    .map(|tool| crate::agent::runs::CeilingRow {
+                        tool: tool.to_string(),
+                        decision: crate::broker::Decision::Allow,
+                        duration: crate::broker::GrantDuration::Always,
+                        expires_at: None,
+                        bound_run: None,
+                    })
+                    .collect(),
+            },
+            fx.home.path().join("team-reply.json").to_str().unwrap(),
+        )
+        .unwrap();
+    let member = h.app.team_runs[0].members[0].0;
+    let tools = ["--tools".to_owned(), "read".to_owned()];
+    let started = captured_argv(fx.home.path(), member);
+    assert!(started.windows(2).any(|pair| pair == tools), "{started:?}");
+    terminal_mut(&mut h, member).agent_session_id = Some("sess-1891".into());
+    let record = terminal(&h, member)
+        .build_history_record(1, "test", fx.proj_dir.clone())
+        .unwrap();
+    let resumed = reopened_argv(&mut h, &fx, &record);
+    assert!(resumed.windows(2).any(|pair| pair == tools), "{resumed:?}");
+    assert!(
+        resumed.iter().any(|arg| arg.starts_with("You are walker.")),
+        "{resumed:?}"
+    );
+    assert_eq!(&resumed[resumed.len() - 2..], ["--session", "sess-1891"]);
+}
+
 #[test]
 fn definition_source_is_an_additive_record_field() {
     use crate::agent::source::DefinitionSource;
@@ -1390,6 +1525,7 @@ fn definition_source_is_an_additive_record_field() {
         DefinitionSource::Global,
         DefinitionSource::WorkspaceRoot("/work".into()),
         DefinitionSource::Unbound,
+        DefinitionSource::Raw,
     ] {
         record.definition_source = Some(source);
         let json = serde_json::to_value(&record).unwrap();

@@ -1455,6 +1455,8 @@ pub fn build_agent_start_command(
 pub(crate) struct ResumeCommand {
     pub(crate) run: String,
     pub(crate) shown: String,
+    /// Its start was composed from a role, with the role's state hooks.
+    from_role: bool,
 }
 
 impl ResumeCommand {
@@ -1464,6 +1466,7 @@ impl ResumeCommand {
         Self {
             shown: run.clone(),
             run,
+            from_role: false,
         }
     }
 }
@@ -1476,8 +1479,8 @@ pub(crate) const SHOWN_INSTRUCTIONS: &str = "<AGENT.md>";
 ///
 /// The definition is today's, read only from the recorded source. Without it
 /// the harness's base flags still apply, so a relaunch never drops the
-/// sandbox its start had. A session with no role was launched by hand and
-/// gets no flags.
+/// sandbox its start had. A session with no role, or whose caller composed
+/// its command, gets nothing it did not start with.
 pub(crate) struct RecordedAgent<'a> {
     pub(crate) role: Option<&'a str>,
     pub(crate) harness: AgentHarness,
@@ -1497,7 +1500,6 @@ impl<'a> RecordedAgent<'a> {
             source: crate::agent::source::DefinitionSource::recorded(
                 session.definition_source.as_ref(),
                 session.claude_memory.as_ref(),
-                session.spawned_by.as_deref(),
             ),
             ephemeral: session.ephemeral,
             cwd,
@@ -1513,6 +1515,7 @@ impl<'a> RecordedAgent<'a> {
         ResumeCommand {
             shown: self.command(resumed, &shown),
             run,
+            from_role: self.composed_role().is_some(),
         }
     }
 
@@ -1523,15 +1526,23 @@ impl<'a> RecordedAgent<'a> {
         ResumeCommand {
             run: self.command(session_id, &run),
             shown: self.command(session_id, &shown),
+            from_role: self.composed_role().is_some(),
         }
     }
 
     /// The resume command as host surfaces show it.
     pub(crate) fn shown_resume(&self, session_id: &str, profile_dir: &Path) -> String {
         let definition = self
-            .role
+            .composed_role()
             .and_then(|role| self.definition(role, profile_dir).ok());
         self.command(Some(session_id), &self.shown_args(definition.as_ref()))
+    }
+
+    /// The role its start command was composed for.
+    fn composed_role(&self) -> Option<&'a str> {
+        use crate::agent::source::DefinitionSource;
+        self.role
+            .filter(|_| self.source != Some(DefinitionSource::Raw))
     }
 
     fn command(&self, session_id: Option<&str>, args: &[String]) -> String {
@@ -1543,23 +1554,21 @@ impl<'a> RecordedAgent<'a> {
 
     /// The argv to run and the argv to show.
     fn launch_args(&self, profile_dir: &Path) -> (Vec<String>, Vec<String>) {
-        let Some(role) = self.role else {
+        let Some(role) = self.composed_role() else {
             return (Vec::new(), Vec::new());
         };
-        let resolved = self.definition(role, profile_dir).and_then(|definition| {
-            let memory = if self.ephemeral
-                || matches!(self.harness, AgentHarness::Claude | AgentHarness::Script)
-            {
-                None
-            } else {
-                Some(crate::agent::memory::ensure_memory_dir(&definition)?)
-            };
-            let instructions =
-                native_instructions(&definition, self.harness, memory.as_deref());
-            Ok((definition, instructions))
-        });
-        match resolved {
-            Ok((definition, instructions)) => {
+        match self.definition(role, profile_dir) {
+            Ok(definition) => {
+                let memory = (!self.ephemeral
+                    && !matches!(self.harness, AgentHarness::Claude | AgentHarness::Script))
+                .then(|| crate::agent::memory::ensure_memory_dir(&definition))
+                .transpose()
+                .unwrap_or_else(|error| {
+                    log::warn!("agent_restore: agent '{role}' relaunches without its memory folder: {error}");
+                    None
+                });
+                let instructions =
+                    native_instructions(&definition, self.harness, memory.as_deref());
                 log::info!(
                     "agent_restore: role={role} harness={} relaunches from its {} definition",
                     self.harness.as_str(),
@@ -1589,7 +1598,7 @@ impl<'a> RecordedAgent<'a> {
         definition: Option<&crate::agent::AgentDefinition>,
         instructions: Option<&str>,
     ) -> Vec<String> {
-        if self.role.is_none() {
+        if self.composed_role().is_none() {
             return Vec::new();
         }
         let adapter = self.harness.adapter();
@@ -1612,7 +1621,7 @@ impl<'a> RecordedAgent<'a> {
     ) -> Result<crate::agent::AgentDefinition, String> {
         use crate::agent::source::DefinitionSource;
         let definition = match &self.source {
-            Some(DefinitionSource::Unbound) => {
+            Some(DefinitionSource::Unbound | DefinitionSource::Raw) => {
                 return Err("its launch was not composed from a definition".to_string())
             }
             Some(DefinitionSource::WorkspaceRoot(root)) => {
@@ -3718,6 +3727,7 @@ pub(crate) fn bind_saved_claude_memory(
     Ok(ResumeCommand {
         run: with_claude_auto_memory(&command.run, &dir)?,
         shown: with_claude_auto_memory(&command.shown, &dir)?,
+        ..command
     })
 }
 
@@ -3757,27 +3767,27 @@ pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> Strin
     }
 }
 
-/// Add a fresh launch's state hooks to a relaunch: to every agent with a role,
+/// Add a fresh launch's state hooks to a relaunch: to one composed from a role,
 /// as its start had, and to a Claude resume. A validated memory binding
 /// already supplies these hooks in its inline settings.
 pub(crate) fn with_resume_hooks(
     harness: Option<AgentHarness>,
-    command: &str,
+    command: &ResumeCommand,
     session_id: Option<&str>,
-    has_role: bool,
     memory_is_bound: bool,
 ) -> String {
+    let run = command.run.as_str();
     let Some(adapter) = harness.map(AgentHarness::adapter).filter(|_| !memory_is_bound) else {
-        return command.into();
+        return run.into();
     };
     // A hand-launched Claude that fell back to a bare launch stays bare.
     let resumes_claude = adapter.harness == AgentHarness::Claude
-        && session_id.is_some_and(|sid| adapter.command_resumes(command, sid));
-    if !has_role && !resumes_claude {
-        return command.into();
+        && session_id.is_some_and(|sid| adapter.command_resumes(run, sid));
+    if !command.from_role && !resumes_claude {
+        return run.into();
     }
-    let launch_command = with_auto_state_hooks(adapter, command.into());
-    if launch_command != command {
+    let launch_command = with_auto_state_hooks(adapter, run.into());
+    if launch_command != run {
         log::info!(
             "agent_hook: attached {} resume hooks",
             adapter.harness.as_str()

@@ -17294,10 +17294,7 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
         let info = read_json_response(&info_reply);
-        assert_eq!(
-            info["resume_command"],
-            "codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' resume sess-77"
-        );
+        assert_eq!(info["resume_command"], "codex resume sess-77");
         assert_eq!(info["parent_pane_id"], master_pane);
 
         // Tier 1 (`plexi agent ask`): worker transitions to Blocked, writes `question` slot,
@@ -19291,7 +19288,9 @@ mod agent_state_restoration_tests {
         assert_eq!(reopened["ok"], true);
         assert_eq!(reopened["session_id"], "pi-sess-900");
         assert_eq!(reopened["harness"], "pi");
-        let expected = "pi --no-extensions --no-mcp --models '*' --verbose --append-system-prompt '<AGENT.md>' --session pi-sess-900";
+        // The caller composed this worker's command (`sleep 30`), so its
+        // definition's flags and persona were never part of it.
+        let expected = "pi --session pi-sess-900";
         assert_eq!(reopened["command"], expected);
         let new_pane_id = reopened["pane_id"].as_u64().unwrap();
         let reopened_term = h.app.windows[0].panes[&new_pane_id]
