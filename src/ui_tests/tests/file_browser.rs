@@ -483,6 +483,41 @@ fn explorer_rename_button_commits_and_esc_cancels() {
     assert!(dir.path().join("renamed.txt").exists());
 }
 
+/// Stint 1894: New file with a taken name shows the refusal on the Explorer's
+/// error line and opens no editor.
+#[test]
+fn screenshot_explorer_new_file_name_taken() {
+    for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
+        let (mut h, _dir, file, _pane) = explorer_with_one_file(width, 560.0);
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let panes = |h: &mut PlexiUiHarness| {
+            h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())
+        };
+        let before = panes(&mut h);
+        h.harness().key_press(egui::Key::Slash);
+        h.run_steps(2);
+        h.harness()
+            .event(egui::Event::Text(format!("new file {name}")));
+        h.run_steps(2);
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(3);
+        h.with_app_mut(|app| app.wait_for_file_opens_for_test());
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(format!("_{tag}")))
+            .expect("refusal screenshot");
+        assert!(
+            h.harness().output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text().contains(&name)
+                        && text.galley.text().contains("already exists"))
+            }),
+            "{tag}: the refusal must be visible"
+        );
+        assert_eq!(panes(&mut h), before, "{tag}: no editor may open");
+        assert_eq!(std::fs::read(&file).unwrap(), b"contents");
+    }
+}
+
 /// Visual review (stint 1557): Move to Trash and Rename are `ActionModal`s
 /// ("Cancel Esc" with "Move to Trash ↵" / "Rename ↵"), at a roomy and a
 /// narrow window. Reviewed against "Unsaved changes".

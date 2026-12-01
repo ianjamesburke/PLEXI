@@ -284,10 +284,7 @@ pub fn plugin_check_cli(path: &str, sizes: &[String], png_dir: Option<&str>) -> 
         manifest.plugin.id, manifest.plugin.name
     );
     for command in &manifest.contributes.commands {
-        println!(
-            "✓ command — {} → {} (reserved declaration; dispatch not yet available)",
-            command.id, command.handler
-        );
+        println!("{}", command_line(command));
     }
     // #0336: reject an invalid `[launch] on_launch` here, the same way
     // `PluginRegistry::load_plugin` does at install time. Without this, an author gets
@@ -1261,6 +1258,15 @@ fn parse_size(raw: &str) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// The line printed for a declared command. The palette offers it only while
+/// the plugin has a view open (`context_plugin_commands`).
+fn command_line(command: &crate::app::registry::CommandDeclaration) -> String {
+    format!(
+        "✓ command — {} → {} (in the command palette while this plugin has a view open)",
+        command.id, command.handler
+    )
+}
+
 /// Validate a manifest's `[launch] on_launch` policy against the single source
 /// of valid strings in the registry (#0336). Returns the error message when the
 /// value is unknown, `None` when it is valid or unset. Reuses
@@ -1790,6 +1796,20 @@ mod plugin_check_tests {
                 );
             }
         }
+    }
+
+    /// Stint 1895: a declared command runs from the palette, so the check must
+    /// not call dispatch unavailable.
+    #[test]
+    fn command_line_says_where_a_declared_command_runs() {
+        let manifest = crate::app::registry::PluginManifest::parse(include_str!(
+            "../../tests/fixtures/schema2/good.toml"
+        ))
+        .unwrap();
+        assert_eq!(
+            super::command_line(&manifest.contributes.commands[0]),
+            "✓ command — sample.open → open_picker (in the command palette while this plugin has a view open)"
+        );
     }
 
     fn manifest_with_on_launch(on_launch: &str) -> crate::app::registry::PluginManifest {
