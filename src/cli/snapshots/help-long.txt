@@ -49,3 +49,4 @@ System:
   uninstall     Remove this channel's recorded package and launchers
 
 Get started: plexi host start | Docs: https://plexiapp.com/docs
+Build a plugin: plexi plugin guide

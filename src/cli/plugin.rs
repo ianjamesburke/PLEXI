@@ -88,8 +88,9 @@ fn plugin_init_name_error(name: &str) -> Option<String> {
 /// (`~/.plexi-<channel>/plugins/<name>/`).
 ///
 /// Scaffolds without opening by default. `--open` opens the plugin in a
-/// split-right pane after creating it.
+/// split-right pane after creating it. `bin` is the invoked binary name.
 pub fn plugin_init(
+    bin: &str,
     name: &str,
     lang: &str,
     global: bool,
@@ -97,7 +98,7 @@ pub fn plugin_init(
     from_pane_id: Option<u64>,
 ) -> i32 {
     if name.is_empty() {
-        eprintln!("Usage: plexi plugin init [--lang python|rust] [--global] <name> [--open]");
+        eprintln!("Usage: {bin} plugin init [--lang python|rust] [--global] <name> [--open]");
         return 1;
     }
     if let Some(error) = plugin_init_name_error(name) {
@@ -120,6 +121,7 @@ pub fn plugin_init(
         return 1;
     }
 
+    let command = super::help::invoked_command(bin);
     let channel_dir = plugin_init_config_dir();
     let plugin_dir = if global {
         crate::app::registry::plugins_dir().join(name)
@@ -153,7 +155,13 @@ pub fn plugin_init(
             "plugin_init: name collision at {} — refusing to overwrite existing directory",
             plugin_dir.display()
         );
-        eprintln!("{}", describe_plugin_init_collision(&plugin_dir, name));
+        eprintln!(
+            "{}",
+            super::help::name_commands(
+                &describe_plugin_init_collision(&plugin_dir, name),
+                &command
+            )
+        );
         return 1;
     }
 
@@ -167,7 +175,7 @@ pub fn plugin_init(
     // total so a newly added language can't silently fall back to Python.
     let result = match lang {
         "wasm" => scaffold_wasm_view(&plugin_dir, name),
-        "python" => scaffold_python_plugin(&plugin_dir, name),
+        "python" => scaffold_python_plugin(&plugin_dir, name, &command),
         other => {
             log::error!("plugin_init: no scaffold implemented for --lang '{other}'");
             eprintln!("error: no scaffold implemented for --lang '{other}'");
@@ -222,11 +230,9 @@ pub fn plugin_init(
                 }
             }
             println!("Created plugin '{name}' at {}", plugin_dir.display());
-            let (channel, _) = current_scaffold_channel();
-            let explicit_plexi = explicit_plexi_command(&channel);
             let endpoint = plexi_distribution::host_presence::endpoint_in(&crate::config::config_dir());
             let socket = crate::host::shell::shell_quote(&endpoint.to_string_lossy());
-            let explicit_host_plexi = format!("{explicit_plexi} --socket {socket}");
+            let explicit_host_plexi = format!("{command} --socket {socket}");
             if lang == "wasm" {
                 println!("\nNext steps:");
                 println!("  cd {}", plugin_dir.display());
@@ -259,7 +265,7 @@ pub fn plugin_init(
                     );
                 }
                 for line in
-                    python_init_next_steps(&plugin_dir, name, &explicit_plexi, &explicit_host_plexi)
+                    python_init_next_steps(&plugin_dir, name, &command, &explicit_host_plexi)
                 {
                     println!("{line}");
                 }
@@ -277,26 +283,22 @@ pub fn plugin_init(
 fn python_init_next_steps(
     plugin_dir: &std::path::Path,
     name: &str,
-    explicit_plexi: &str,
+    command: &str,
     explicit_host_plexi: &str,
 ) -> Vec<String> {
     let dir = plugin_dir.display();
     vec![
         format!("  Agent loop: read {dir}/AGENTS.md"),
-        format!("  Test with: {explicit_plexi} plugin test {dir}"),
-        format!("  Check gate: {explicit_plexi} plugin check {dir} --png-dir /tmp/{name}-shots"),
-        format!(
-            "  Render state: {explicit_plexi} view render {dir} --state {dir}/fixtures/state.json"
-        ),
+        format!("  Guide: {command} plugin guide"),
+        format!("  Test with: {command} plugin test {dir}"),
+        format!("  Check gate: {command} plugin check {dir} --png-dir /tmp/{name}-shots"),
+        format!("  Render state: {command} view render {dir} --state {dir}/fixtures/state.json"),
         "  Hot reload: after open, edit source and verify the same pane id updates with pane state"
             .to_string(),
         "  Host probes:".to_string(),
         format!("    {explicit_host_plexi} pane state <pane-id>"),
         format!("    {explicit_host_plexi} pane action <pane-id> <handler-id>"),
         format!("    {explicit_host_plexi} pane key <pane-id> <key>"),
-        "  Guide: sdk/python/AUTHORING.md in the Plexi repo (https://github.com/ianjamesburke/PLEXI/blob/alpha/sdk/python/AUTHORING.md)"
-            .to_string(),
-        "  API reference: https://plexiapp.com/docs/sdk".to_string(),
     ]
 }
 
@@ -464,15 +466,11 @@ pub(super) fn current_scaffold_channel() -> (String, String) {
     (channel, profile_dir)
 }
 
-fn explicit_plexi_command(channel: &str) -> String {
-    if channel == "main" {
-        "plexi".to_string()
-    } else {
-        format!("PLEXI_CHANNEL={channel} plexi")
-    }
-}
-
-fn write_python_scaffold_support_files(plugin_dir: &std::path::Path, name: &str) -> io::Result<()> {
+fn write_python_scaffold_support_files(
+    plugin_dir: &std::path::Path,
+    name: &str,
+    command: &str,
+) -> io::Result<()> {
     let sdk_version = python_sdk_version();
     let (channel, profile_dir) = current_scaffold_channel();
     let cli_version = env!("CARGO_PKG_VERSION");
@@ -492,7 +490,10 @@ fn write_python_scaffold_support_files(plugin_dir: &std::path::Path, name: &str)
         .replace("__TEMPLATE_VERSION__", &template_version.to_string())
         .replace("__CHANNEL__", &channel)
         .replace("__PROFILE_DIR__", &profile_dir);
-    std::fs::write(plugin_dir.join("AGENTS.md"), agents)?;
+    std::fs::write(
+        plugin_dir.join("AGENTS.md"),
+        super::help::name_commands(&agents, command),
+    )?;
 
     let gitignore = include_str!("../../sdk/python/plexi_sdk/templates/gitignore");
     std::fs::write(plugin_dir.join(".gitignore"), gitignore)?;
@@ -597,7 +598,12 @@ fn mark_executable(_path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn scaffold_python_plugin(plugin_dir: &std::path::Path, name: &str) -> io::Result<()> {
+/// `command` is how the scaffold's files say to run this build.
+pub(super) fn scaffold_python_plugin(
+    plugin_dir: &std::path::Path,
+    name: &str,
+    command: &str,
+) -> io::Result<()> {
     // manifest.toml — shape lives in the template file beside the other scaffold
     // artifacts so it can't silently diverge from the documented manifest. The
     // feature-gated marketplace placeholder is appended in Rust.
@@ -619,7 +625,10 @@ pub(super) fn scaffold_python_plugin(plugin_dir: &std::path::Path, name: &str) -
     let main_path = plugin_dir.join("main.py");
     std::fs::write(
         &main_path,
-        main_template.replace("__DISPLAY_NAME__", &display_name),
+        super::help::name_commands(
+            &main_template.replace("__DISPLAY_NAME__", &display_name),
+            command,
+        ),
     )?;
 
     mark_executable(&main_path)?;
@@ -630,7 +639,10 @@ pub(super) fn scaffold_python_plugin(plugin_dir: &std::path::Path, name: &str) -
     std::fs::create_dir_all(&tests_dir)?;
     let test_template = include_str!("../../sdk/python/plexi_sdk/templates/test_plugin_init.py");
     let test_py = test_template.replace("__DISPLAY_NAME__", &to_title_case(name));
-    std::fs::write(tests_dir.join("test_plugin.py"), test_py)?;
+    std::fs::write(
+        tests_dir.join("test_plugin.py"),
+        super::help::name_commands(&test_py, command),
+    )?;
 
     let fixtures_dir = plugin_dir.join("fixtures");
     std::fs::create_dir_all(&fixtures_dir)?;
@@ -641,7 +653,7 @@ pub(super) fn scaffold_python_plugin(plugin_dir: &std::path::Path, name: &str) -
         plugin_dir.display()
     );
 
-    write_python_scaffold_support_files(plugin_dir, name)?;
+    write_python_scaffold_support_files(plugin_dir, name, command)?;
 
     Ok(())
 }
@@ -1956,7 +1968,7 @@ pub fn view_render(
         };
         match output {
             Some(path) => {
-                if let Err(e) = std::fs::write(path, &png_bytes) {
+                if let Err(e) = write_render_output(path, &png_bytes) {
                     eprintln!("error: could not write output to '{path}': {e}");
                     return 1;
                 }
@@ -1991,7 +2003,7 @@ pub fn view_render(
         };
         match output {
             Some(path) => {
-                if let Err(e) = std::fs::write(path, &json) {
+                if let Err(e) = write_render_output(path, json.as_bytes()) {
                     eprintln!("error: could not write output to '{path}': {e}");
                     return 1;
                 }
@@ -2006,6 +2018,15 @@ pub fn view_render(
     }
 
     0
+}
+
+/// Write a rendered frame, creating the directory it goes in.
+fn write_render_output(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = std::path::Path::new(path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
 }
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
@@ -3098,7 +3119,9 @@ mod scaffold_marketplace_tests {
 
     #[test]
     fn stable_python_scaffold_omits_marketplace_placeholder() {
-        assert_no_placeholder(&manifest_for(scaffold_python_plugin));
+        assert_no_placeholder(&manifest_for(|dir, name| {
+            scaffold_python_plugin(dir, name, "plexi")
+        }));
     }
 
     #[test]
@@ -3106,7 +3129,7 @@ mod scaffold_marketplace_tests {
         let dir = TempDir::new().unwrap();
         let plugin_dir = dir.path().join("myapp");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        scaffold_python_plugin(&plugin_dir, "myapp").unwrap();
+        scaffold_python_plugin(&plugin_dir, "myapp", "plexi").unwrap();
 
         let test_path = plugin_dir.join("tests").join("test_plugin.py");
         assert!(
@@ -3133,7 +3156,7 @@ mod scaffold_marketplace_tests {
         let dir = TempDir::new().unwrap();
         let plugin_dir = dir.path().join("myapp");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        scaffold_python_plugin(&plugin_dir, "myapp").unwrap();
+        scaffold_python_plugin(&plugin_dir, "myapp", "plexi").unwrap();
 
         let agents = std::fs::read_to_string(plugin_dir.join("AGENTS.md")).unwrap();
         assert!(
@@ -3145,12 +3168,8 @@ mod scaffold_marketplace_tests {
             "AGENTS.md must teach regular plugin tests"
         );
         assert!(
-            agents.contains("PLEXI_CHANNEL=alpha plexi plugin check . --png-dir"),
-            "AGENTS.md must teach explicit-channel check gate"
-        );
-        assert!(
-            agents.contains("plexi-pr-123 plugin check . --png-dir"),
-            "AGENTS.md must teach direct PR-channel check syntax"
+            agents.contains("plexi plugin check . --png-dir"),
+            "AGENTS.md must teach the check gate"
         );
         assert!(
             agents.contains("plexi pane action <pane-id>"),
@@ -3264,7 +3283,7 @@ mod scaffold_marketplace_tests {
         let dir = TempDir::new().unwrap();
         let plugin_dir = dir.path().join("myapp");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        scaffold_python_plugin(&plugin_dir, "myapp").unwrap();
+        scaffold_python_plugin(&plugin_dir, "myapp", "plexi").unwrap();
 
         let files = scaffold_files(&plugin_dir);
         assert_eq!(
@@ -3336,26 +3355,22 @@ mod scaffold_marketplace_tests {
 
     /// Stint 1330: the init output names the guide and only real commands.
     #[test]
-    fn python_init_next_steps_point_at_the_authoring_guide() {
+    fn python_init_next_steps_point_at_the_installed_guide() {
         let lines = python_init_next_steps(
-            std::path::Path::new("/ws/.plexi-alpha/plugins/myapp"),
+            std::path::Path::new("/ws/.plexi-pr-7/plugins/myapp"),
             "myapp",
-            "PLEXI_CHANNEL=alpha plexi",
-            "plexi-alpha --socket /tmp/example/notify.sock",
+            "plexi-pr-7",
+            "plexi-pr-7 --socket /tmp/example/notify.sock",
         )
         .join("\n");
 
         assert!(
-            lines.contains("sdk/python/AUTHORING.md"),
-            "init must point at the canonical guide: {lines}"
+            lines.contains("Guide: plexi-pr-7 plugin guide\n"),
+            "init must point at the guide this build carries: {lines}"
         );
         assert!(
-            lines.contains("https://plexiapp.com/docs/sdk"),
-            "init must point at the docs site API reference: {lines}"
-        );
-        assert!(
-            !lines.contains("SDK_V3.md"),
-            "the design spec is partly historical and is not the guide: {lines}"
+            !lines.contains("AUTHORING.md") && !lines.contains("https://"),
+            "an author with only the installed build has no checkout and may be offline: {lines}"
         );
         assert!(
             !lines.contains("help(plexi_sdk"),
@@ -3363,10 +3378,50 @@ mod scaffold_marketplace_tests {
         );
         assert!(
             lines.contains(
-                "view render /ws/.plexi-alpha/plugins/myapp --state /ws/.plexi-alpha/plugins/myapp/fixtures/state.json"
+                "view render /ws/.plexi-pr-7/plugins/myapp --state /ws/.plexi-pr-7/plugins/myapp/fixtures/state.json"
             ),
             "--state is read relative to the cwd, so the printed path must be complete: {lines}"
         );
+        crate::cli::plugin_guide::assert_only_commands_of("plexi-pr-7", &lines);
+    }
+
+    /// Stint 1816: `view render --output render-output/shot.png` is the first
+    /// render a new plugin makes, before anything created the directory.
+    #[test]
+    fn a_render_is_written_into_a_directory_that_does_not_exist_yet() {
+        let dir = TempDir::new().unwrap();
+        let shot = dir.path().join("render-output/shot.png");
+        for bytes in [b"one".as_slice(), b"two"] {
+            write_render_output(shot.to_str().unwrap(), bytes).unwrap();
+            assert_eq!(std::fs::read(&shot).unwrap(), bytes);
+        }
+        let blocked = shot.join("below-a-file.png");
+        assert!(write_render_output(blocked.to_str().unwrap(), b"x").is_err());
+    }
+
+    /// Stint 1816: a scaffold tells its author to run the build that wrote it.
+    #[test]
+    fn scaffold_files_name_the_command_that_wrote_them() {
+        for (command, channel) in [
+            ("plexi-pr-7", "pr-7"),
+            ("plexi-beta", "beta"),
+            ("plexi-nightly --profile lab", "lab"),
+        ] {
+            let _channel = crate::config::set_test_channel(channel);
+            let dir = TempDir::new().unwrap();
+            let plugin_dir = dir.path().join("myapp");
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            scaffold_python_plugin(&plugin_dir, "myapp", command).unwrap();
+            for file in ["AGENTS.md", "main.py", "tests/test_plugin.py"] {
+                let text = std::fs::read_to_string(plugin_dir.join(file)).unwrap();
+                assert!(
+                    text.contains(&format!("{command} plugin ")),
+                    "{file}: {text}"
+                );
+                assert!(!text.contains("AUTHORING.md"), "{file} needs a checkout");
+                crate::cli::plugin_guide::assert_only_commands_of(command, &text);
+            }
+        }
     }
 
     #[test]
@@ -3405,7 +3460,9 @@ mod scaffold_marketplace_tests {
     fn scaffolds_keep_marketplace_placeholder_when_the_experiment_is_on() {
         let _on =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Marketplace]);
-        assert_placeholder(&manifest_for(scaffold_python_plugin));
+        assert_placeholder(&manifest_for(|dir, name| {
+            scaffold_python_plugin(dir, name, "plexi")
+        }));
     }
 }
 
@@ -3531,7 +3588,7 @@ mod plugin_init_workspace_walk_tests {
             );
             let _failed = crate::app::registry::fail_test_home_lookups();
             assert_eq!(
-                super::plugin_init("must-not-write", "wasm", false, false, None),
+                super::plugin_init("plexi", "must-not-write", "wasm", false, false, None),
                 1
             );
             assert_eq!(crate::cli::install::install_workspace_pack_cli(), 1);

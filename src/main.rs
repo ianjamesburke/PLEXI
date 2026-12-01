@@ -106,6 +106,18 @@ fn main() -> eframe::Result {
             shell.as_deref().unwrap_or("zsh"),
             &bin,
         )),
+        cli::front::Outcome::Guide {
+            topic,
+            symbol,
+            selection,
+        } => {
+            crate::config::set_profile(selection);
+            cli::trace::exit(cli::plugin_guide::run(
+                &bin,
+                topic.as_deref(),
+                symbol.as_deref(),
+            ))
+        }
         cli::front::Outcome::Run(run) => Startup::Run(run),
         cli::front::Outcome::Launch(launch) => Startup::Launch(launch),
     };
@@ -1197,12 +1209,16 @@ fn main() -> eframe::Result {
                             }
                             let from_pane_id = resolve_opt_pane(from_pane_id.as_ref());
                             cli::trace::exit(cli::plugin_init(
+                                &bin,
                                 wasm.as_deref().or(name.as_deref()).unwrap_or_default(),
                                 if wasm.is_some() { "wasm" } else { &lang },
                                 global,
                                 open && !no_open,
                                 from_pane_id,
                             ));
+                        }
+                        PluginCmd::Guide { .. } => {
+                            unreachable!("the guide is a front-end outcome")
                         }
                         PluginCmd::Uninstall { id, yes } => {
                             cli::trace::exit(cli::plugin_uninstall(&id, yes))

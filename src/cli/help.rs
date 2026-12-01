@@ -53,21 +53,51 @@ pub fn public_command(bin: &str) -> clap::Command {
     name_binary(gate_command(Cli::command(), |_| false, bin), bin)
 }
 
+/// Write each `plexi <command>` in `text` as `command <command>`.
+pub fn name_commands(text: &str, command: &str) -> String {
+    static COMMAND: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    COMMAND
+        .get_or_init(|| {
+            regex::Regex::new(r#"(^|[\s`'"(\[])plexi(\s)"#).expect("static binary-name regex")
+        })
+        .replace_all(text, |found: &regex::Captures| {
+            format!("{}{command}{}", &found[1], &found[2])
+        })
+        .into_owned()
+}
+
+/// How to run this build again from any shell: the invoked binary with the
+/// profile it addressed. Printed commands use it.
+pub fn invoked_command(bin: &str) -> String {
+    let profile_dir = crate::config::workspace_channel_dir();
+    command_for(
+        bin,
+        crate::config::explicit_profile(),
+        profile_dir.strip_prefix(".plexi-"),
+    )
+}
+
+fn command_for(bin: &str, profile: Option<&str>, channel: Option<&str>) -> String {
+    if let Some(profile) = profile {
+        return format!("{bin} --profile {profile}");
+    }
+    match channel {
+        // The bare binary adopted the channel around it.
+        Some(channel) if crate::config::channel_from_basename(bin).is_none() => {
+            format!("PLEXI_CHANNEL={channel} {bin}")
+        }
+        _ => bin.to_string(),
+    }
+}
+
 /// Help text writes commands as `plexi <command>`; a channel-named binary
 /// shows its own name in every example and instruction instead.
 fn name_binary(cmd: clap::Command, bin: &str) -> clap::Command {
     if bin == "plexi" {
         return cmd;
     }
-    let rename = |text: &clap::builder::StyledStr| -> String {
-        static COMMAND: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        COMMAND
-            .get_or_init(|| {
-                regex::Regex::new(r#"(^|[\s`'"(\[])plexi(\s)"#).expect("static binary-name regex")
-            })
-            .replace_all(&text.to_string(), format!("${{1}}{bin}${{2}}"))
-            .into_owned()
-    };
+    let rename =
+        |text: &clap::builder::StyledStr| -> String { name_commands(&text.to_string(), bin) };
     let mut cmd = cmd;
     if let Some(text) = cmd.get_about().map(&rename) {
         cmd = cmd.about(text);
@@ -404,6 +434,32 @@ pub fn grouped_help(cmd: &clap::Command, bin: &str, no_color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_commands_address_the_build_that_prints_them() {
+        for (bin, profile, channel, want) in [
+            ("plexi", None, None, "plexi"),
+            ("plexi-beta", None, Some("beta"), "plexi-beta"),
+            ("plexi-pr-7", None, Some("pr-7"), "plexi-pr-7"),
+            ("plexi", None, Some("alpha"), "PLEXI_CHANNEL=alpha plexi"),
+            ("plexi", Some("lab"), Some("lab"), "plexi --profile lab"),
+            (
+                "plexi-beta",
+                Some("lab"),
+                Some("lab"),
+                "plexi-beta --profile lab",
+            ),
+        ] {
+            assert_eq!(command_for(bin, profile, channel), want);
+        }
+        assert_eq!(
+            name_commands(
+                "Run `plexi view open .`; plexi_sdk and Plexi stay.",
+                "plexi-pr-7"
+            ),
+            "Run `plexi-pr-7 view open .`; plexi_sdk and Plexi stay."
+        );
+    }
 
     fn all_off() -> clap::Command {
         gate_command(Cli::command(), |_| false, "plexi")

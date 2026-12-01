@@ -19,6 +19,7 @@ plugin
 pane action
 plugin check
 plugin freeze
+plugin guide
 plugin info
 plugin init
 plugin inspect
