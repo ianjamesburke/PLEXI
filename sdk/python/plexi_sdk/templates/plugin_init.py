@@ -3,8 +3,8 @@
 Plexi calls init(size, args) once, update(event) for every event, and view()
 to draw. update() returns effects and view() only reads state.
 
-Guide: sdk/python/AUTHORING.md in the Plexi repo.
-API reference: https://plexiapp.com/docs/sdk
+Guide: `plexi plugin guide`
+API reference: `plexi plugin guide sdk`
 """
 
 from plexi_sdk import log, state

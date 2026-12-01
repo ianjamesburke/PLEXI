@@ -235,7 +235,7 @@ pub fn resolve_target_from_candidates(
     name = "plexi",
     about = "Plexi — the last app you'll ever need",
     version = env!("PLEXI_VERSION_TEXT"),
-    after_help = "Get started: plexi host start | Docs: https://plexiapp.com/docs",
+    after_help = "Get started: plexi host start | Docs: https://plexiapp.com/docs\nBuild a plugin: plexi plugin guide",
     styles = plexi_styles(),
 )]
 pub struct Cli {
@@ -486,7 +486,10 @@ pub enum Commands {
     /// Open, install, list, scaffold and inspect plugins
     ///
     /// Manage your Plexi plugins — open, install, list, scaffold, and inspect.
-    #[command(next_help_heading = "Plugins")]
+    #[command(
+        next_help_heading = "Plugins",
+        after_help = "Build a plugin: plexi plugin guide"
+    )]
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
@@ -805,7 +808,8 @@ impl Commands {
                 PluginCmd::Init { adopt, name, .. } => {
                     !adopt || adopt_target_in(name.as_deref().unwrap_or("."), profile_dir)
                 }
-                PluginCmd::Validate { .. }
+                PluginCmd::Guide { .. }
+                | PluginCmd::Validate { .. }
                 | PluginCmd::Inspect { .. }
                 | PluginCmd::Package { .. }
                 | PluginCmd::Publish { .. }
@@ -1592,27 +1596,27 @@ pub enum PluginCmd {
     /// manifest capability IDs and command declarations, rejects unavailable
     /// contributions, warns on missing or stale `plexi.scaffold.toml`, inspects
     /// Python SDK usage without importing plugin code, and renders the plugin at
-    /// small and normal pane sizes. Run it with an explicit alpha or PR
-    /// channel so the SDK/profile under test is not ambient.
+    /// small and normal pane sizes.
     #[command(after_long_help = r#"PLUGIN CHECK LOOP:
 
   Use `plexi plugin check` as the verification gate; there is no `plexi plugin build`.
 
-    Typical gates:
-    PLEXI_CHANNEL=alpha plexi plugin test .
-    PLEXI_CHANNEL=alpha plexi plugin check . --png-dir render-output/check
-    PLEXI_CHANNEL=pr-123 plexi plugin check . --png-dir render-output/check
+  Typical gates:
+    plexi plugin test .
+    plexi plugin check . --png-dir render-output/check
 
   State and behavior probes:
-    PLEXI_CHANNEL=alpha plexi view render . --state fixtures/state.json
-    PLEXI_CHANNEL=alpha plexi view render . --png --output render-output/shot.png
-    plexi-alpha pane action <pane-id> <handler-id>
-    plexi-alpha pane key <pane-id> <key>
-    plexi-alpha pane state <pane-id>
+    plexi view render . --state fixtures/state.json
+    plexi view render . --png --output render-output/shot.png
+    plexi pane action <pane-id> <handler-id>
+    plexi pane key <pane-id> <key>
+    plexi pane state <pane-id>
 
   Logs:
-    Inspect ~/.plexi-alpha/plexi.log or the matching ~/.plexi-pr-N/plexi.log.
-    App code should use log.debug/info/warn/error intentionally.
+    Plugin logs are in plexi.log in this build's profile directory.
+    Plugin code should use log.debug/info/warn/error intentionally.
+
+  Guide: plexi plugin guide
 "#)]
     Check {
         /// Local plugin directory to check (default: current directory)
@@ -1657,6 +1661,22 @@ pub enum PluginCmd {
         #[command(subcommand)]
         cmd: PluginStateCmd,
     },
+    /// Read the plugin authoring guide this build carries.
+    ///
+    /// With no topic it shows how to start a new plugin, work on an existing
+    /// one, test it, preview it and open it, then lists the topics. The text is
+    /// part of this binary, so it needs no network, source checkout or running
+    /// host. An example topic prints a whole `main.py`.
+    ///
+    /// Example: plexi plugin guide
+    /// Example: plexi plugin guide http
+    /// Example: plexi plugin guide sdk Button
+    Guide {
+        /// Topic to read (omit for the first screen and the topic list)
+        topic: Option<String>,
+        /// With the `sdk` topic: one effect, event or UI component to look up
+        symbol: Option<String>,
+    },
     /// Create a new plugin from a template, or adopt an existing plugin directory.
     ///
     /// Scaffolds the folder structure and files you need to build a Plexi view:
@@ -1672,7 +1692,7 @@ pub enum PluginCmd {
     /// the global registry.
     ///
     /// Use --open to launch it in a split-right pane after scaffolding.
-    /// See `sdk/python/AUTHORING.md` for the canonical authoring guide.
+    /// Run `plexi plugin guide` for the authoring guide.
     Init {
         #[arg(required_unless_present_any = ["wasm", "adopt"])]
         name: Option<String>,

@@ -1104,8 +1104,8 @@ class PluginRuntime:
                     "call_id": event.call_id,
                     "error": f"{type(exc).__name__}: {_v3_errors.message_text(exc)}",
                 })
-        for exc in refused:
-            self._report_error(exc)
+        for error in refused:
+            self._report_error(error)
         self._phase = None
         self._tell_dropped_sends()
         if schedule_render:

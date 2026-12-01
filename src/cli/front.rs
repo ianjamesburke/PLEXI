@@ -40,6 +40,14 @@ pub enum Outcome {
     Completions {
         shell: Option<String>,
     },
+    /// `plugin guide`: text this binary carries. A display outcome too.
+    Guide {
+        topic: Option<String>,
+        symbol: Option<String>,
+        /// Installed before printing so the commands it shows address the
+        /// selected profile.
+        selection: ProfileSelection,
+    },
     Run(Box<Run>),
     Launch(Box<Launch>),
 }
@@ -155,6 +163,7 @@ pub fn parse(argv: &[std::ffi::OsString]) -> Invocation {
             Outcome::Version => "version",
             Outcome::UsageError(_) => "usage_error",
             Outcome::Completions { .. } => "completions",
+            Outcome::Guide { .. } => "guide",
             Outcome::Run(_) => "run",
             Outcome::Launch(_) => "launch",
         }
@@ -239,6 +248,13 @@ fn outcome(bin: &str, argv: &[String]) -> Outcome {
     };
     match cli.command {
         Some(crate::cli::args::Commands::Completions { shell }) => Outcome::Completions { shell },
+        Some(crate::cli::args::Commands::Plugin {
+            cmd: crate::cli::args::PluginCmd::Guide { topic, symbol },
+        }) => Outcome::Guide {
+            topic,
+            symbol,
+            selection,
+        },
         Some(_) => Outcome::Run(Box::new(Run {
             cli,
             surface,

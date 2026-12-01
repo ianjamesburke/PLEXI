@@ -2736,7 +2736,7 @@ impl PlexiConfig {
     /// Load `path` as a `PlexiConfig`. Returns `None` if the file is absent or
     /// unreadable. A retired, unknown, or invalid key is logged as an error
     /// and skipped; every other setting still loads.
-    fn load_from_path(path: &Path) -> Option<Self> {
+    pub(crate) fn load_from_path(path: &Path) -> Option<Self> {
         Self::load_from_path_with_diagnostics(path).map(|(cfg, _)| cfg)
     }
 
