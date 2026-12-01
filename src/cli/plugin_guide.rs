@@ -11,7 +11,8 @@ use std::sync::LazyLock;
 
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
-const AUTHORING: &str = include_str!("../../sdk/python/AUTHORING.md");
+/// AUTHORING.md as `build.rs` writes it, without the test-host paragraph.
+const AUTHORING: &str = include_str!(concat!(env!("OUT_DIR"), "/plugin_guide.md"));
 
 /// Printed verbatim, so `plugin guide http > main.py` is a working plugin.
 /// `sdk/python/tests/test_guide_examples.py` runs each one.

@@ -442,3 +442,69 @@ fn adopting_an_existing_plugin_changes_none_of_its_source() {
     assert_eq!(read(&plugin), before);
     assert!(plugin.join("plexi.scaffold.toml").is_file());
 }
+
+/// The names `scripts/require_test_hook_binary.py` refuses in a release binary.
+fn test_hook_names() -> Vec<String> {
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let out = std::process::Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg("import require_test_hook_binary as guard; print(*[n.decode() for n in guard.HOOK_NAMES], sep='\\n')")
+        .env("PYTHONPATH", scripts)
+        .output()
+        .expect("python3 reads the guard script");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A release install refuses a binary that holds a test hook's name, and a
+/// person on a release build cannot use one, so no embedded text may name one.
+#[test]
+fn no_embedded_guide_text_names_a_test_hook() {
+    let names = test_hook_names();
+    assert!(
+        names.contains(&"PLEXI_PICKER_SCRIPT".to_string()),
+        "{names:?}"
+    );
+    let texts = [
+        ("AUTHORING.md", AUTHORING),
+        ("start", START),
+        ("work", WORK),
+    ]
+    .into_iter()
+    .chain(EXAMPLES.iter().copied())
+    .chain(REFERENCES.iter().map(|(name, _, text)| (*name, *text)));
+    let mut found = Vec::new();
+    for (text_name, text) in texts {
+        for name in &names {
+            if text.contains(name.as_str()) {
+                found.push(format!("{text_name} names {name}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The embedded guide is AUTHORING.md minus exactly this passage.
+#[test]
+fn the_embedded_guide_drops_only_the_test_host_passage() {
+    let source = include_str!("../../sdk/python/AUTHORING.md");
+    let dropped = "\
+Production shows a native dialog, which no test can click. Headless drivers
+script the picker instead: launch the host with `PLEXI_PICKER_SCRIPT`
+pointing at a JSON array of `{\"paths\": [...]}` / `{\"cancel\": true}` outcomes
+(consumed in order, per pane), or use a scene's `picker_script` key
+(`tests/scenes/file-picker.toml`).
+
+";
+    assert_eq!(source.matches(dropped).count(), 1);
+    assert_eq!(AUTHORING, source.replacen(dropped, "", 1));
+}
