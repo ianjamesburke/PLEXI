@@ -314,6 +314,8 @@ pub struct PlexiApp {
     /// Retained across pane close so spawners can read results after an ephemeral worker exits.
     pub(crate) closed_pane_slots: HashMap<PaneId, HashMap<String, std::path::PathBuf>>,
     pub(crate) agent_attention: crate::app::fleet::AttentionState,
+    /// Panes already traced as having no current requester (stint 1892).
+    requester_gone: std::cell::RefCell<HashSet<PaneId>>,
     pub(crate) fleet_history: std::cell::RefCell<Vec<crate::workspace::AgentHistoryRecord>>,
     pub(crate) pane_results: HashMap<PaneId, crate::host::pane_result::PaneResultState>,
     /// `plexi pane result --wait` requests parked until a valid result is committed
@@ -1968,6 +1970,7 @@ impl PlexiApp {
                     next_pane_message_id: 1,
                     closed_pane_slots: HashMap::new(),
                     agent_attention: Default::default(),
+                    requester_gone: Default::default(),
                     fleet_history: std::cell::RefCell::new(crate::workspace::load_agent_history()),
                     pane_results: HashMap::new(),
                     pending_result_waits: Vec::new(),
@@ -2257,6 +2260,7 @@ impl PlexiApp {
             next_pane_message_id: 1,
             closed_pane_slots: HashMap::new(),
             agent_attention: Default::default(),
+            requester_gone: Default::default(),
             fleet_history: std::cell::RefCell::new(crate::workspace::load_agent_history()),
             pane_results: HashMap::new(),
             pending_result_waits: Vec::new(),
@@ -2504,7 +2508,11 @@ impl PlexiApp {
         let principal = self.pane_authority(pane_id)
             .filter(|live| !live.is_revoked())
             .map(|live| live.principal());
-        if principal.is_none() {
+        // Pollers ask this every frame: trace the change, not each miss.
+        let mut gone = self.requester_gone.borrow_mut();
+        if principal.is_some() {
+            gone.remove(&pane_id);
+        } else if gone.insert(pane_id) {
             log::info!("pane_authority: pane {pane_id} has no current requester");
         }
         principal
@@ -3225,6 +3233,7 @@ impl PlexiApp {
             next_pane_message_id: 1,
             closed_pane_slots: HashMap::new(),
             agent_attention: Default::default(),
+            requester_gone: Default::default(),
             fleet_history: std::cell::RefCell::new(Vec::new()),
             pane_results: HashMap::new(),
             pending_result_waits: Vec::new(),

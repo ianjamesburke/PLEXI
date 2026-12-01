@@ -7,6 +7,7 @@ impl PlexiApp {
         let row = ui.max_rect();
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("titlebar_row_rect"), row));
+        // Once, after input: the path bar and sidebar paint from this rebuild.
         self.sync_attention_queue();
         let (mail_icon, mail_count, _) = crate::app::attention_queue::format_attention_mailbox(
             self.attention_queue.ask_count(),
@@ -130,7 +131,6 @@ impl PlexiApp {
                 }
                 }
 
-                self.sync_attention_queue();
                 let asks = self.attention_queue.ask_count();
                 let failed = self.attention_queue.failed_count();
                 let total = self.attention_queue.total_count();
