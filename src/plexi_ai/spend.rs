@@ -346,4 +346,51 @@ mod tests {
         drop(held);
         let _held = reserve("one-more", Caller::Plugin, &config).unwrap();
     }
+
+    /// An unpriced row keeps the hold until its cost lands. A cost the ledger
+    /// refuses blocks every caller until it is written.
+    #[cfg(unix)]
+    #[test]
+    fn an_unpriced_call_holds_its_budget_until_its_cost_is_in_the_ledger() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _guard) = isolated();
+        let mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let config = caps(1.0, 10.0);
+        let unpriced = || {
+            LedgerRow::with_attribution(
+                "openrouter",
+                crate::plexi_ai::backend::BillingModel::Metered,
+                Some("app1".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        // The cost cannot be written: a read-only profile refuses the rewrite.
+        let call = reserve("app1", Caller::Plugin, &config).unwrap();
+        let row = unpriced();
+        let ts = row.ts.clone();
+        call.record(row).unwrap();
+        assert_eq!(plugin_denial("app1", &config).code(), "ai_busy");
+        mode(dir.path(), 0o555);
+        call.settle(&ts, 0.3).expect_err("the cost is not recorded");
+        assert_eq!(plugin_denial("app2", &config).code(), "accounting_failed");
+        mode(dir.path(), 0o755);
+        let call = reserve("app1", Caller::Plugin, &config).unwrap();
+        assert_eq!(ledger::today_spend().unwrap().per_plugin["app1"], 0.3);
+
+        // The row itself is still queued when its cost arrives.
+        let row = unpriced();
+        let ts = row.ts.clone();
+        mode(&ledger::ledger_path(), 0o444);
+        call.record(row).expect_err("the row is not recorded");
+        call.settle(&ts, 0.2).expect_err("nothing is recorded yet");
+        mode(&ledger::ledger_path(), 0o644);
+        let _next = reserve("app1", Caller::Plugin, &config).unwrap();
+        assert_eq!(ledger::today_spend().unwrap().per_plugin["app1"], 0.5);
+    }
 }

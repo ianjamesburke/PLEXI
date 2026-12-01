@@ -1176,25 +1176,39 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let (close, closing) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let _ = socket.read(&mut [0u8; 65536]);
+            socket.read(&mut [0u8; 65536]).unwrap();
             let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
-            let _ = socket.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: gen-cut\r\nContent-Length: 9999\r\n\r\n{chunk}"
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: gen-cut\r\nContent-Length: 9999\r\n\r\n{chunk}"
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            );
+                .unwrap();
+            // Cut the body only after the client has read the first chunk.
+            let _ = closing.recv();
         });
         let (tx, rx) = mpsc::channel();
         let request = AiBackendRequest {
             messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
             ..Default::default()
         };
-        stream_openai_compatible(&endpoint, "k".into(), "m".into(), request, tx);
+        let client = std::thread::spawn(move || {
+            stream_openai_compatible(&endpoint, "k".into(), "m".into(), request, tx)
+        });
+        let mut events = Vec::new();
+        for event in rx {
+            if matches!(event, StreamEvent::Text(_)) {
+                close.send(()).unwrap();
+            }
+            events.push(event);
+        }
+        client.join().unwrap();
         server.join().unwrap();
-        let events: Vec<_> = rx.into_iter().collect();
         assert!(
             matches!(events.first(), Some(StreamEvent::Started { generation_id: Some(id) }) if id == "gen-cut"),
             "{events:?}"
