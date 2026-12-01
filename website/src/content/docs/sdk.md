@@ -33,11 +33,13 @@ is no ambient process access to escape to. See `docs/wasm-runtime.md`
 SetState(data: dict, scope: str | None = None)
 ```
 
-Merge ``data`` into pane-local state. Later persists exclude these
-values unless they are explicitly passed to ``PersistState``. ``scope``
-selects which declared state scope receives the keys. ``None`` means the app's default scope
-(the first entry of the manifest's ``[state] scopes``). Using a scope the
-app did not declare raises at apply time — never a silent fallback.
+Merge ``data`` into pane-local state, which later persists exclude. A
+key the plugin passes to ``PersistState`` in the same scope raises an error
+naming the key and scope, whichever effect comes first. ``scope`` selects
+which declared state scope receives the keys. ``None`` means the app's
+default scope (the first entry of the manifest's ``[state] scopes``). Using
+a scope the app did not declare raises at apply time — never a silent
+fallback.
 
 ### `PersistState`
 
