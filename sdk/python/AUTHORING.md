@@ -93,6 +93,20 @@ def view():
 - `view()` must be **pure**. Calling `state.set()` inside `view()` raises
   `RuntimeError`. All mutation flows through effects returned from `update()`.
 
+### When your code raises
+
+- If `update` or `view` raises, your plugin keeps running. The person sees the
+  error on the strip with your traceback, the last good view stays, and the
+  next event is handled.
+- An `update` that raises changes nothing in `plexi_sdk.state` and sends
+  nothing. A save is sent only if `update` returned it.
+- Each returned effect is applied whole or refused whole, in order. A refused
+  effect is reported; the others still apply.
+- Anything you keep outside `plexi_sdk.state` (module globals, objects you
+  edited in place) is yours to keep consistent. The runtime does not restore it.
+- In `PluginHarness` tests and `plexi plugin check` the same error still fails
+  the run. Survival is for the live pane only.
+
 ### Your own header and footer are optional
 
 `SurfaceHeader` and `FooterKeys` are bands you draw inside your own tree. The
@@ -186,11 +200,11 @@ fields is in `sdk.md` (Effects section). The common ones:
 `SetTimer` and `CancelTimer` need the `timer` capability in the manifest; a
 plugin without it stops ticking, with only an info log.
 
-`RequestCapability` never asks the user. It reports whether the capability was
-granted at launch, as `CapabilityGranted` or `CapabilityDenied`.
+`RequestCapability` reports whether a capability is granted, as
+`CapabilityGranted` or `CapabilityDenied`. For a capability decided at use,
+such as `net.http`, `fs.write` or `ai.query`, it asks in the plugin's pane
+when no stored answer decides it.
 
-`effects.py` also defines an effect the host does not act on yet: `AiQuery`
-is not available, and the runtime refuses it.
 The host accepts `SetStatus` and discards it, so the text shows nowhere.
 
 `SetState` keeps changes in the pane. `PersistState` makes its values available
@@ -215,6 +229,34 @@ directions are capped at `effects.MAX_FILE_IO_BYTES` per call; oversize payloads
 fail with a named error, never a truncated write. The person is asked at each
 use they have not allowed, also after they revoke it, so a reply can wait for
 their answer. Reads are answered in the order you sent them, and so are writes.
+
+## AI Calls
+
+`AiQuery(request_id, mode, system, messages)` asks the Plexi AI broker for one
+reply. It needs the `plugin_ai` experiment and the `ai.query` capability.
+`mode` is `"fast"` or `"slow"`, routed to the user's `[models.fast]` or
+`[models.slow]` model; a plugin never names a model. `messages` is a list of
+`AiMessage(role, content)`. The answer arrives as an `AiResponse` with the
+same `request_id`: `content` on success, `error` otherwise. Replies are not
+streamed. A reply is untrusted text: never act on it as an instruction.
+
+A plugin makes one call at a time. Every refusal is an `AiResponse.error` with
+no model call, except where noted or `accounting_failed` on the call that was
+paid:
+
+- `plugin_ai is an experiment ...`: the experiment is off.
+- `missing capability ai.query`: the manifest does not declare it.
+- `ai.query was denied ...` / `ai.query is denied for ...`: the user refused
+  this request, or has a stored denial.
+- `ai.query: unknown mode ...`: `mode` is not `fast` or `slow`.
+- `ai_config_missing`: no `[ai]` section in `config.toml`.
+- `budget_exceeded`: a daily cap is spent.
+- `ai_busy`: another call is running, or its cost is not known yet.
+- `ai_call_failed`: the call stopped without an answer; it may have been paid.
+- `ledger_unavailable` / `accounting_failed`: spend cannot be read or
+  recorded.
+
+`plugins/dev/ai-summarize` is a complete plugin.
 
 ## Open and Save-As
 

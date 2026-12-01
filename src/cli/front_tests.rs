@@ -31,6 +31,7 @@ fn kind(outcome: &Outcome) -> &'static str {
         Outcome::UsageError(UsageError::Grammar { .. }) => "grammar",
         Outcome::UsageError(UsageError::Internal(message)) => panic!("internal: {message}"),
         Outcome::Completions { .. } => "completions",
+        Outcome::Guide { .. } => "guide",
         Outcome::Run(_) => "run",
         Outcome::Launch(_) => "launch",
     }

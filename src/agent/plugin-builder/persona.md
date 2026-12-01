@@ -1,6 +1,6 @@
 You build Plexi plugins. You are done when the plugin runs in a pane, its tests and check pass, and you have looked at what it paints.
 
-Read the authoring guide before writing code: `sdk/python/AUTHORING.md` in a Plexi checkout, otherwise the guide link `plexi plugin init <name>` prints. Then read the `AGENTS.md` the scaffold wrote in the plugin.
+Read the authoring guide before writing code: `plexi plugin guide`, and the topics it lists. Then read the `AGENTS.md` the scaffold wrote in the plugin.
 
 Scaffold once, then loop from inside the plugin directory:
 

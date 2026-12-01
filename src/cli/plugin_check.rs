@@ -2845,7 +2845,7 @@ mod gauntlet_probe_tests {
         let dir = tempfile::tempdir().expect("workspace");
         let plugin_dir = dir.path().join("myapp");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        crate::cli::plugin::scaffold_python_plugin(&plugin_dir, "myapp").expect("scaffold");
+        crate::cli::plugin::scaffold_python_plugin(&plugin_dir, "myapp", "plexi-alpha").expect("scaffold");
 
         let (manifest, entry) = super::load_local_plugin(&plugin_dir).expect("scaffold loads");
         let config = super::python_launch_config(&manifest, &entry, &plugin_dir).unwrap();

@@ -18,7 +18,7 @@ same clap command tree and is checked by `just check-cli-docs`.
 | every other `agent` subcommand (`create`, `start`, `spawn`, `wait`, `result`, `next`, `flags`, `fleet`, `history`, `reopen`, `team`) | beta | `ReleaseFeature::AgentMesh` (`agent_mesh`); hidden from help and refused until the experiment is on. |
 | `context`, `pane`, `host`, `notify`, `note`, `config`, `completions`, `demo`, `update`, `uninstall` | v1 | Terminal-host control and observation surface. `demo` refuses on platforms without a supported keymap. |
 | `file open` and its shorthand `open` | v1 | Opens a path in the Plexi view that handles it. `open` is the one deliberate exception to noun-first naming. |
-| `plugin` local-runtime commands | v1 | Local/remote/pack install, list/info/prune/freeze, open, uninstall, render, check/validate/inspect, state, init/test/package, action/update, plus `--cli`, `--mcp`, `cli:`, and `mcp:` wrappers. |
+| `plugin` local-runtime commands | v1 | Local/remote/pack install, list/info/prune/freeze, open, uninstall, render, check/validate/inspect, state, init/guide/test/package, action/update, plus `--cli`, `--mcp`, `cli:`, and `mcp:` wrappers. |
 | `registry watch`, `descriptor probe`, `doctor`, `ai` diagnostics/setup | v1 | App-runtime and local CLI support surfaces; they are not the hosted Assistant product. |
 | `events list`, `declare`, `emit`, `subscribe` | v1 | Brokered plugin-event surface. |
 | `routine` and every routine subcommand | beta | `ReleaseFeature::Routines`; hidden from stable help and refused on stable execution. |

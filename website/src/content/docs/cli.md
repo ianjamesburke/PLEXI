@@ -1233,6 +1233,7 @@ Manage your Plexi plugins — open, install, list, scaffold, and inspect.
 | `test` | Run a plugin's PluginHarness tests with `uv run --with pytest pytest tests/` |
 | `info` | Show details about an installed plugin: manifest fields and tool status |
 | `state` | Read or replace a file-backed plugin's state document |
+| `guide` | Read the plugin authoring guide this build carries |
 | `init` | Create a new plugin from a template, or adopt an existing plugin directory |
 | `validate` | Check a Plexi plugin directory or .plexipkg package for errors before publishing or installing |
 | `inspect` | Show the trust sheet for a local plugin directory or .plexipkg package |
@@ -1285,7 +1286,7 @@ Report obsolete first-party pre-v3 plugins that launch-time reseeding quarantine
 
 Check a local plugin with manifest, scaffold metadata, SDK, and render-size checks.
 
-This is the compiler-like gate for generated Plexi plugins. It checks the manifest capability IDs and command declarations, rejects unavailable contributions, warns on missing or stale `plexi.scaffold.toml`, inspects Python SDK usage without importing plugin code, and renders the plugin at small and normal pane sizes. Run it with an explicit alpha or PR channel so the SDK/profile under test is not ambient.
+This is the compiler-like gate for generated Plexi plugins. It checks the manifest capability IDs and command declarations, rejects unavailable contributions, warns on missing or stale `plexi.scaffold.toml`, inspects Python SDK usage without importing plugin code, and renders the plugin at small and normal pane sizes.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -1347,6 +1348,19 @@ Replace a plugin's state document, reading from a file or stdin
 | `--scope` | string | no | Which declared scope to write. Defaults to the plugin's first declared scope; a scope the plugin did not declare is an error |
 | `--expected-revision` | string | no | Require the revision from `plexi plugin state get --json` for this scope. If omitted, set checks against the revision when set starts |
 
+### `plexi plugin guide`
+
+Read the plugin authoring guide this build carries.
+
+With no topic it shows how to start a new plugin, work on an existing one, test it, preview it and open it, then lists the topics. The text is part of this binary, so it needs no network, source checkout or running host. An example topic prints a whole `main.py`.
+
+Example: plexi plugin guide Example: plexi plugin guide http Example: plexi plugin guide sdk Button
+
+| Flag / Arg | Type | Required | Description |
+|---|---|---|---|
+| `<topic>` | string | no | Topic to read (omit for the first screen and the topic list) |
+| `<symbol>` | string | no | With the `sdk` topic: one effect, event or UI component to look up |
+
 ### `plexi plugin init`
 
 Create a new plugin from a template, or adopt an existing plugin directory.
@@ -1357,7 +1371,7 @@ Pass `--adopt <dir>` (or `--adopt` inside a plugin directory) to write or refres
 
 By default, a newly scaffolded plugin is placed in your workspace's plugin directory. If no workspace is detected, pass --global to scaffold into the global registry.
 
-Use --open to launch it in a split-right pane after scaffolding. See `sdk/python/AUTHORING.md` for the canonical authoring guide.
+Use --open to launch it in a split-right pane after scaffolding. Run `plexi plugin guide` for the authoring guide.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
