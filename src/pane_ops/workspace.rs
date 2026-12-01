@@ -2,6 +2,7 @@
 //! and on-disk workspace save.
 
 use crate::app::PlexiApp;
+use crate::broker::pane_authority::GrantSource;
 use crate::broker::permit::{ContextRootProof, SetContextRoot};
 use crate::host::context::{ContextName, Window};
 use crate::host::pane::TerminalPane;
@@ -331,6 +332,7 @@ impl ChildContextSpec {
         portal_vertical: bool,
         portal_first: bool,
         anchor_pane: Option<u64>,
+        source: GrantSource,
     ) -> Self {
         Self {
             parent_id,
@@ -342,7 +344,7 @@ impl ChildContextSpec {
             anchor_pane,
             panes: vec![None],
             layout: plexi_protocol::SubContextLayout::default(),
-            source: crate::broker::pane_authority::GrantSource::DesktopInput,
+            source,
         }
     }
 }
@@ -581,7 +583,7 @@ impl PlexiApp {
     /// Create a new empty child context under the current context and auto-zoom
     /// into it. Bound to Cmd+Shift+Option+N. Uses the current context's path as
     /// the child's working directory and names the child "Sub-context N".
-    pub(crate) fn new_child_context_from_keyboard(&mut self) {
+    pub(crate) fn new_child_context_from_keyboard(&mut self, source: GrantSource) {
         let parent_ctx_id = self.router.active().context_id;
         let parent_name = self.router.active().name.to_string();
         let parent_path = self.router.active().root.clone();
@@ -600,6 +602,7 @@ impl PlexiApp {
             true,
             false,
             None,
+            source,
         )) {
             Ok(_) => {
                 let new_ctx_idx = self.router.len() - 1;
@@ -984,7 +987,7 @@ impl PlexiApp {
     /// on the same grid row, then switch to it.
     ///
     /// This is the established Cmd+N contract.
-    pub(crate) fn new_page_right(&mut self) {
+    pub(crate) fn new_page_right(&mut self, source: GrantSource) {
         let ws_id = self.router.active().context_id;
         let active_y = self.windows[self.active_window].grid_y;
         let max_x = self
@@ -999,7 +1002,7 @@ impl PlexiApp {
         };
         let context = self.pane_context_env_for_context(ws_id);
         let cwd = self.default_page_cwd();
-        let launch = self.desktop_terminal_launch(context, Some(cwd), None);
+        let launch = self.terminal_launch(source, context, Some(cwd), None);
         self.create_page_at(new_x, active_y, ws_id, launch);
     }
 
@@ -1138,7 +1141,7 @@ impl PlexiApp {
         root_tile
     }
 
-    pub(crate) fn reset_active_context(&mut self) {
+    pub(crate) fn reset_active_context(&mut self, source: GrantSource) {
         let cwd = self.cwd_for_welcome_tab();
         log::info!(
             "reset_active_context: cwd={} context_root={:?}",
@@ -1146,7 +1149,7 @@ impl PlexiApp {
             self.router.active().root
         );
         let context = self.pane_context_env_for_window(self.active_window);
-        let launch = self.desktop_terminal_launch(context, Some(cwd), None);
+        let launch = self.terminal_launch(source, context, Some(cwd), None);
         let Some((tree, panes, root_tile)) = self.create_single_pane_tree(launch) else {
             log::error!("Failed to create terminal for reset context");
             return;

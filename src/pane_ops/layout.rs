@@ -2,6 +2,7 @@
 //! zoom-free tree manipulation, font size, scroll.
 
 use crate::app::PlexiApp;
+use crate::broker::pane_authority::GrantSource;
 use crate::host::command::Placement;
 use crate::host::context::{replace_child, Window};
 use crate::host::keys::Direction;
@@ -346,7 +347,7 @@ impl PlexiApp {
     /// - App      → fresh instance of the same plugin (`open_view_by_id`)
     ///
     /// If no pane is focused, falls back to creating a full-size terminal.
-    pub(crate) fn split_focused_mirror(&mut self, placement: Placement) {
+    pub(crate) fn split_focused_mirror(&mut self, placement: Placement, source: GrantSource) {
         let active = self.active_window;
         let Some(focused_tile) = self.windows[active].focused_pane else {
             // No focused pane → create a full-size terminal in the active context.
@@ -356,7 +357,7 @@ impl PlexiApp {
             if self.windows[active].panes.is_empty() {
                 let context = self.pane_context_env_for_window(active);
                 let cwd = context.root.clone();
-                let launch = self.desktop_terminal_launch(context, cwd, None);
+                let launch = self.terminal_launch(source, context, cwd, None);
                 if let Some((tree, panes, root_tile)) = self.create_single_pane_tree(launch) {
                     self.windows[active].tree = tree;
                     self.windows[active].panes = panes.into();
@@ -396,7 +397,7 @@ impl PlexiApp {
                 // `split_focused` uses inverted `vertical` semantics:
                 //   false → Horizontal container (column right)
                 //   true  → Vertical container (stacked below)
-                self.split_focused(!vertical, None, false, false, None);
+                self.split_focused_from(source, !vertical, None, false, false, None);
             }
             Kind::View(manifest_id) => {
                 // Fresh instance of the same plugin at the requested placement.
@@ -419,11 +420,32 @@ impl PlexiApp {
         }
     }
 
+    /// [`Self::split_focused_from`] for a person at the desktop.
+    #[cfg(test)]
+    pub(crate) fn split_focused(
+        &mut self,
+        vertical: bool,
+        initial_cmd: Option<&str>,
+        close_on_exit: bool,
+        new_pane_first: bool,
+        cwd_override: Option<std::path::PathBuf>,
+    ) -> Option<PaneId> {
+        self.split_focused_from(
+            GrantSource::DesktopInput,
+            vertical,
+            initial_cmd,
+            close_on_exit,
+            new_pane_first,
+            cwd_override,
+        )
+    }
+
     /// Split the focused pane and spawn a terminal in the new slot. Returns
     /// the new pane's id, or `None` when nothing was spawned (no focused pane,
     /// or terminal creation failed).
-    pub(crate) fn split_focused(
+    pub(crate) fn split_focused_from(
         &mut self,
+        source: GrantSource,
         vertical: bool,
         initial_cmd: Option<&str>,
         close_on_exit: bool,
@@ -456,7 +478,8 @@ impl PlexiApp {
             .map(|w| w.context_id)
             .unwrap_or(0);
         let context_env = self.pane_context_env_for_context(ctx_id);
-        let launch = self.desktop_terminal_launch(
+        let launch = self.terminal_launch(
+            source,
             context_env,
             cwd,
             initial_cmd.map(|command| super::construct::LaunchCommand {

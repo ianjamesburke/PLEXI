@@ -341,7 +341,7 @@ fn wrap_selection_stays_window_local_and_does_not_cross_boundaries() {
     let [a, b, c, d] = grid(&mut h);
     let first_window = h.app.windows[0].window_id;
     h.press_key(egui::Key::J, command() | egui::Modifiers::SHIFT);
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     h.run_frames(2);
     let second_window = h.app.windows[h.app.active_window].window_id;
     assert!(h.app.host.pane_selection(second_window).is_none());

@@ -1473,7 +1473,7 @@ fn split_mirror_bypasses_on_launch_dedup() {
     // Mirror-split must still produce a second instance despite the singleton
     // policy — the mirror uses the forced (dedup-bypassing) launch path.
     h.app
-        .split_focused_mirror(crate::host::command::Placement::Right);
+        .split_focused_mirror(crate::host::command::Placement::Right, crate::broker::pane_authority::GrantSource::DesktopInput);
     assert_eq!(
         h.pane_count(),
         2,

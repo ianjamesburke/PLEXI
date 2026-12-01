@@ -3271,6 +3271,21 @@ impl PlexiApp {
                 // pane as itself, attributed and not brokered, like
                 // `pane new` (ruling 192). Host input (the palette) is not
                 // brokered. The entry refused every unidentified caller.
+                // Injected input is not the person's, and the views that
+                // receive it hold no grant to send under (stint 1896).
+                if matches!(origin, crate::broker::caller::RequestOrigin::InjectedInput(_)) {
+                    log::info!(
+                        "pane_ipc: send_to_pane: refused origin={} target pane_id={pane_id}",
+                        origin.class()
+                    );
+                    if let Some(rf) = response_file {
+                        write_json_response(
+                            rf,
+                            serde_json::json!({"error": "injected input cannot send to a pane", "error_code": "permission_denied"}),
+                        );
+                    }
+                    return;
+                }
                 let peer = origin
                     .socket_caller()
                     .and_then(crate::broker::caller::SocketCaller::pane)
@@ -5408,15 +5423,15 @@ impl PlexiApp {
                     let current_ctx_id = self.router.active().context_id;
                     let current_win_id = self.windows[self.active_window].window_id;
                     let current_focused = self.windows[self.active_window].focused_pane;
-                    let mut spec = crate::pane_ops::ChildContextSpec::single_terminal(
+                    let spec = crate::pane_ops::ChildContextSpec::single_terminal(
                         *parent_context_id,
                         pname.clone(),
                         path,
                         portal_vertical,
                         portal_first,
                         *anchor_pane,
+                        caller.source.clone(),
                     );
-                    spec.source = caller.source.clone();
                     if let Err(e) = self.new_child_context(spec) {
                         log::warn!("pane_ipc: create_context with parent failed: {e}");
                         ctx_ok = false;

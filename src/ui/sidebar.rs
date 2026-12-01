@@ -857,7 +857,7 @@ impl PlexiApp {
         }
 
         if add_clicked {
-            self.new_context(crate::broker::pane_authority::GrantSource::DesktopInput);
+            self.new_context_from_input();
         }
     }
 

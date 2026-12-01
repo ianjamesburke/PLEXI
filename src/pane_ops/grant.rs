@@ -160,7 +160,33 @@ impl PlexiApp {
         }
     }
 
+    /// The grant source for what `input` opens through the host's own UI: the
+    /// person's, or for injected input at most the pane that received it
+    /// (stint 1896). Nothing is opened when no live pane did, and the window
+    /// says so.
+    pub(crate) fn input_launch_source(
+        &mut self,
+        input: plexi_host_model::picker::InputOrigin,
+    ) -> Option<GrantSource> {
+        let origin = crate::broker::caller::RequestOrigin::from_input(input);
+        match self.resolve_launch_source(&origin, None) {
+            Ok(caller) => Some(caller.source),
+            Err(reason) => {
+                self.attention_queue.transient_hint = Some((reason, std::time::Instant::now()));
+                None
+            }
+        }
+    }
+
+    /// A new context opened by this pass's input.
+    pub(crate) fn new_context_from_input(&mut self) {
+        if let Some(source) = self.input_launch_source(self.input_origin()) {
+            self.new_context(source);
+        }
+    }
+
     /// A terminal the person opened through the host's own input.
+    #[cfg(test)]
     pub(crate) fn desktop_terminal_launch(
         &mut self,
         context: PaneContextEnv,
@@ -195,7 +221,8 @@ impl PlexiApp {
         let (win_idx, tile) = self.find_pane_in_any_window(sealed)?;
         let cwd = self.windows[win_idx].get_focused_pane_cwd(tile);
         let context = self.pane_context_env_for_window(win_idx);
-        let launch = self.desktop_terminal_launch(context, cwd, None);
+        // Physical input only: the notice refuses a synthetic click.
+        let launch = self.terminal_launch(GrantSource::DesktopInput, context, cwd, None);
         let opened = self.spawn_terminal_pane_at(
             super::create::SplitPlacement {
                 win_idx,
