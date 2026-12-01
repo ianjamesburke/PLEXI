@@ -22,6 +22,27 @@
   },
   {
     "capabilities": {},
+    "cli": "pi",
+    "defaultInputModes": [
+      "text/plain"
+    ],
+    "defaultOutputModes": [
+      "text/plain"
+    ],
+    "description": "Builds Plexi plugins: scaffolds, tests, checks and opens them, launched on the Pi harness",
+    "display_name": "Plugin builder",
+    "harness": "pi",
+    "model": null,
+    "name": "plugin-builder",
+    "path": null,
+    "shadows_global": false,
+    "skills": [],
+    "supportedInterfaces": [],
+    "tier": "built-in",
+    "version": "<VERSION>"
+  },
+  {
+    "capabilities": {},
     "cli": "script",
     "defaultInputModes": [
       "text/plain"

@@ -2245,7 +2245,7 @@ impl AssistantView {
             .is_some_and(|skill| skill.name == skills::APP_BUILD_SKILL_NAME);
         // The registry's built-in `default` is the workspace's launchable Pi
         // agent; the Assistant keeps its own persona for that slot.
-        let mut system = if agent.source == AgentSource::BuiltIn {
+        let mut system = if agent.source == AgentSource::BuiltIn && agent.id == "default" {
             ASSISTANT_AGENT_PROMPT.to_string()
         } else {
             agent.prompt
@@ -5763,6 +5763,27 @@ enabled = ["allowed.tool"]
         assert!(inspect.contains("Workspace Writer"), "{inspect}");
         assert!(inspect.contains("User Writer [user]"), "{inspect}");
         assert!(inspect.contains("description=user copy"), "{inspect}");
+    }
+
+    /// Only the built-in `default` slot is the Assistant's own persona.
+    #[test]
+    fn a_builtin_agent_other_than_default_answers_in_its_own_persona() {
+        let ws = tempfile::tempdir().unwrap();
+        let broker = Arc::new(CapturingBroker::default());
+        let mut app = AssistantView::new(ws.path().to_path_buf(), broker.clone(), ws.path(), 9198);
+        for prompt in ["hello", "/agent plugin-builder", "hello again"] {
+            app.model.composer = prompt.to_string();
+            let effects = app.model.submit();
+            app.execute_effects(effects);
+            wait_for_turn(&mut app);
+        }
+
+        let seen = broker.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].system.starts_with(ASSISTANT_AGENT_PROMPT));
+        assert!(seen[1]
+            .system
+            .starts_with(crate::agent::PLUGIN_BUILDER_AGENT_PERSONA));
     }
 
     #[test]

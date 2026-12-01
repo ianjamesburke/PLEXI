@@ -360,6 +360,39 @@ fn every_single_experiment_skill_matches_its_help() {
     }
 }
 
+/// Every command the built-in `plugin-builder` persona names must exist in the
+/// help a default install shows.
+#[test]
+fn plugin_builder_persona_names_commands_the_default_help_shows() {
+    let lines: Vec<String> = crate::agent::PLUGIN_BUILDER_AGENT_PERSONA
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|span| span.strip_prefix("plexi "))
+        .map(str::to_string)
+        .collect();
+    for command in [
+        "plugin init",
+        "plugin test",
+        "plugin check",
+        "plugin install",
+        "view open .",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(command)),
+            "the persona does not name `plexi {command}`: {lines:?}"
+        );
+    }
+    let mut report = Report::default();
+    let block = Block {
+        lang: String::new(),
+        lines,
+    };
+    check_reference_block(&built_cli(|_| false), &block, &mut report);
+    assert!(report.errors.is_empty(), "{}", report.errors.join("\n"));
+    assert_eq!(report.commands_resolved, block.lines.len());
+}
+
 #[test]
 fn skill_version_matches_binary() {
     let text = skill_text();
