@@ -5,11 +5,11 @@
 //! `workspace.toml` names the stored values and opens nothing by itself, so a
 //! copied folder, or one whose id was edited, has no row.
 //!
-//! A person's Allow writes a `user` row. The writes no click stands behind (the
-//! one-time upgrade seed, the first save under a new id, and a git worktree of
-//! an approved checkout) write `workspace` rows through the methods here.
+//! A person's Allow writes a `user` row. The two writes no click stands behind,
+//! the one-time upgrade seed and the first save under a new id, write
+//! `workspace` rows through the methods here.
 //!
-//! Removing a row leaves a [`FOLLOW_FOLDER_TOOL`] block behind, so the folder
+//! Removing a row leaves a [`REMOVED_FOLDER_TOOL`] block behind, so the folder
 //! comes back only by a click.
 
 use std::path::{Path, PathBuf};
@@ -26,14 +26,13 @@ use super::{
 /// Broker tool for letting one folder use one workspace id's secrets.
 pub(crate) const USE_FOLDER_TOOL: &str = "secret.use_folder";
 
-/// A Deny row for this says the folder was removed: it is not followed as a
-/// git worktree again, and its id is not new.
-const FOLLOW_FOLDER_TOOL: &str = "secret.follow_folder";
+/// A Deny row for this says the folder was removed, so its id is not new.
+const REMOVED_FOLDER_TOOL: &str = "secret.removed_folder";
 
 /// The block that removing an approved-folder row leaves behind.
 pub(super) fn removed_block(row: &GrantRecord) -> Option<GrantRecord> {
     (row.target_id == USE_FOLDER_TOOL && row.decision == Decision::Allow).then(|| GrantRecord {
-        target_id: FOLLOW_FOLDER_TOOL.into(),
+        target_id: REMOVED_FOLDER_TOOL.into(),
         decision: Decision::Deny,
         source: GrantSource::Workspace,
         grant_id: format!("grant_{}", uuid::Uuid::new_v4()),
@@ -49,7 +48,7 @@ pub(crate) struct ApprovedFolder {
 }
 
 fn names_folder_rule(row: &GrantRecord, id: &str) -> bool {
-    matches!(row.target_id.as_str(), USE_FOLDER_TOOL | FOLLOW_FOLDER_TOOL)
+    matches!(row.target_id.as_str(), USE_FOLDER_TOOL | REMOVED_FOLDER_TOOL)
         && row.resource_id.as_deref() == Some(id)
 }
 
@@ -163,70 +162,6 @@ impl PermissionMonitor {
             .records()
             .iter()
             .any(|row| names_folder_rule(row, id))
-    }
-
-    /// Whether nothing was decided, removed or asked about `folder`, so a
-    /// proven git worktree may be approved without a click.
-    pub(crate) fn secret_folder_may_follow(&self, folder: &Path, id: &str) -> bool {
-        !self.secret_folder_refused(folder, id)
-            && !self.secret_folder_waiting(folder, id)
-            && !self
-                .store()
-                .records()
-                .iter()
-                .any(|row| names_folder_rule(row, id) && row.workspace_root.as_deref() == Some(folder))
-    }
-
-    /// Approve `folder`, a proven git worktree of `approved`, for `id`.
-    pub(crate) fn follow_secret_folder(
-        &self,
-        approved: &Path,
-        folder: &Path,
-        id: &str,
-    ) -> Result<(), String> {
-        let row = self.folder_row(folder, id)?;
-        // The fact first: a follow nobody can look up does not happen.
-        self.audit(&AuditFact {
-            kind: "secret_folder_follow".into(),
-            actor: RecordOwner::Host("host".into()),
-            call_id: String::new(),
-            grant_id: row.grant_id.clone(),
-            resource_id: format!("{id}@{}", folder.display()),
-            args_fingerprint: String::new(),
-            operation_id: String::new(),
-            decision: format!("worktree_of={}", approved.display()),
-            revision_before: String::new(),
-            revision_after: String::new(),
-        })?;
-        // Git answered without the lock held, so look again.
-        let store = self.store();
-        let rules = |path: &Path| -> Vec<(&str, Decision)> {
-            store
-                .records()
-                .iter()
-                .filter(|row| names_folder_rule(row, id))
-                .filter(|row| row.workspace_root.as_deref() == Some(path))
-                .map(|row| (row.target_id.as_str(), row.decision))
-                .collect()
-        };
-        if !rules(folder).is_empty() {
-            return Err("it was decided meanwhile".into());
-        }
-        let mut vouching = rules(approved);
-        vouching.retain(|(tool, _)| *tool == USE_FOLDER_TOOL);
-        if vouching.is_empty() || vouching.iter().any(|rule| rule.1 != Decision::Allow) {
-            return Err("its checkout is no longer approved".into());
-        }
-        let ((), saved) = self.commit_held(store, "secret_folder_follow", Persist::Always, |rows| {
-            insert_row(rows, row);
-        });
-        saved.map_err(|unsaved| unsaved.message("Approved"))?;
-        log::info!(
-            "secret_folder: followed worktree folder={} of={} id={id}",
-            folder.display(),
-            approved.display()
-        );
-        Ok(())
     }
 
     /// File (or reuse) the one ask for `folder` and `id`.

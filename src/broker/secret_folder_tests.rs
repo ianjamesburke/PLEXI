@@ -280,8 +280,8 @@ grant_id = "grant_older"
     );
 }
 
-/// Stint 1887: a removed folder is withheld until a click, and neither a
-/// first save nor a worktree follow brings it back.
+/// Stint 1887: a removed folder is withheld until a click; a first save
+/// does not bring it back.
 #[test]
 fn a_removed_folder_comes_back_only_by_a_click() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,7 +294,6 @@ fn a_removed_folder_comes_back_only_by_a_click() {
     assert_eq!(monitor.secret_folder_decision(&a, "ws"), Decision::Ask);
     assert_eq!(monitor.secret_folder_decision(&b, "ws"), Decision::Allow, "only that one");
     assert!(monitor.remove_secret_folder(&a, "ws").is_err(), "not listed");
-    assert!(monitor.follow_secret_folder(&b, &a, "ws").is_err());
     monitor.remove_secret_folder(&b, "ws").unwrap();
     assert!(monitor.approved_secret_folders().is_empty());
     let revokes = monitor.host_records().audit();
@@ -308,9 +307,8 @@ fn a_removed_folder_comes_back_only_by_a_click() {
     for path in [&a, &b] {
         assert_eq!(again.secret_folder_decision(path, "ws"), Decision::Ask, "kept");
         assert!(again.approve_first_save(path, "ws").is_err(), "the id is not new");
-        assert!(!again.secret_folder_may_follow(path, "ws"));
     }
-    assert!(again.secret_folder_may_follow(&a, "fresh"), "one id only");
+    assert!(!again.secret_folder_id_known("fresh"), "one id only");
     again.allow_secret_folder_for_test(&a, "ws");
     assert_eq!(again.approved_secret_folders(), [ApprovedFolder { folder: a, id: "ws".into() }]);
 }
@@ -323,21 +321,5 @@ fn a_revoke_in_permissions_removes_the_folder_for_good() {
     monitor.approve_first_save(&a, "ws").unwrap();
     let id = monitor.grant_store().records()[0].grant_id.clone();
     assert_eq!(monitor.revoke_grant_id(&id), Ok(true));
-    assert!(!monitor.secret_folder_may_follow(&a, "ws"));
     assert!(monitor.approve_first_save(&a, "ws").is_err());
-}
-
-/// A follow needs a checkout that is approved at that moment.
-#[test]
-fn a_follow_needs_a_standing_approval() {
-    let monitor = PermissionMonitor::ephemeral();
-    let (a, b) = (folder("a"), folder("b"));
-    assert!(monitor.follow_secret_folder(&a, &b, "ws").is_err());
-    monitor.allow_secret_folder_for_test(&a, "ws");
-    assert!(monitor.follow_secret_folder(&a, &b, "other").is_err());
-    assert_eq!(monitor.follow_secret_folder(&a, &b, "ws"), Ok(()));
-    assert!(monitor.follow_secret_folder(&a, &b, "ws").is_err(), "already decided");
-    monitor.remove_secret_folder(&a, "ws").unwrap();
-    assert_eq!(monitor.secret_folder_decision(&b, "ws"), Decision::Allow, "its own row");
-    assert!(monitor.follow_secret_folder(&a, &folder("c"), "ws").is_err());
 }

@@ -3179,51 +3179,50 @@ mod tests {
         );
     }
 
-    /// Stint 1887: a git worktree of an approved checkout needs no click; a
-    /// fresh clone of it, or a folder pretending to be the worktree, does.
+    /// Stint 1887: a git worktree of an approved checkout is a folder like any
+    /// other. It gets nothing until one Allow.
     #[test]
-    fn launch_plan_terminal_secrets_follow_a_git_worktree_but_not_a_clone() {
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_git_worktree_without_a_click() {
         let mut h = HostHarness::new();
         h.add_test_pane();
         let parent = tempfile::tempdir().unwrap();
         let main = parent.path().join(format!("main-{}", uuid::Uuid::new_v4()));
-        let (worktree, clone) = (parent.path().join("worktree"), parent.path().join("clone"));
+        let worktree = parent.path().join("worktree");
         let secret = "PLEXI_TEST_WORKTREE_SECRET_1887";
         terminal_secret_workspace(&main, secret);
-        crate::workspace::secrets::git_for_test(&main, &["init", "-q"]);
-        // The router is ignored by default; a project may commit it.
-        crate::workspace::secrets::git_for_test(&main, &["add", "-f", "."]);
-        crate::workspace::secrets::git_for_test(&main, &["commit", "-qm", "x"]);
-        let path = worktree.to_str().unwrap();
-        crate::workspace::secrets::git_for_test(&main, &["worktree", "add", "-q", path]);
-        crate::workspace::secrets::git_for_test(
-            parent.path(),
-            &["clone", "-q", main.to_str().unwrap(), clone.to_str().unwrap()],
-        );
+        init_repo(&main);
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["worktree", "add", "-q", "-b", "worktree"])
+            .arg(&worktree)
+            .status();
+        assert!(status.is_ok_and(|status| status.success()));
+        assert!(worktree.join(".git").is_file(), "a linked worktree");
+        // As a project that commits its workspace files would have.
+        let channel = crate::config::workspace_channel_dir();
+        copy_folder(&main.join(&channel), &worktree.join(&channel));
 
         h.app.set_context_root(worktree.clone(), None);
         let launch = spec(&h, "split_h", None, None);
-        let env = launch_observed(&mut h, &launch).env;
+        for _ in 0..2 {
+            assert!(
+                !launch_observed(&mut h, &launch).env.contains_key(secret),
+                "a worktree received the checkout's secret with no click"
+            );
+        }
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1, "asked once: {asks:?}");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Always,
+            )
+            .unwrap();
         assert_eq!(
-            env.get(secret).map(String::as_str),
-            Some(TERMINAL_SECRET_FIXTURE_VALUE),
-            "a worktree of the approved checkout needs no click"
+            launch_observed(&mut h, &launch).env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE)
         );
-        assert!(folder_asks(&h).is_empty());
-
-        h.app.set_context_root(clone.clone(), None);
-        let launch = spec(&h, "split_h", None, None);
-        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
-        assert_eq!(folder_asks(&h).len(), 1);
-
-        // A folder carrying the worktree's own `.git` file and id.
-        let pretender = parent.path().join("pretender");
-        copy_folder(&worktree, &pretender);
-        assert!(pretender.join(".git").is_file());
-        h.app.set_context_root(pretender, None);
-        let launch = spec(&h, "split_h", None, None);
-        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
-        assert_eq!(folder_asks(&h).len(), 2);
     }
 
     /// An agent pane gets no workspace secret, in the original or in a copy.

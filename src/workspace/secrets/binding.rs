@@ -68,8 +68,7 @@ pub enum FolderAccess {
 /// Decide whether `root` may resolve the secrets saved under `id`. `uses` is
 /// how many names the caller takes from the folder's files beyond its terminal
 /// injection list. Reads account names only, and only for a folder that is not
-/// approved. Approves a proven git worktree of an approved checkout. Files no
-/// ask.
+/// approved. Files no ask.
 pub fn bind_workspace(
     monitor: &PermissionMonitor,
     store: &dyn NonDestructiveStore,
@@ -83,9 +82,7 @@ pub fn bind_workspace(
     }
     let folder = std::fs::canonicalize(root)
         .map_err(|error| format!("workspace folder {}: {error}", root.display()))?;
-    if monitor.secret_folder_decision(&folder, id) == Decision::Allow
-        || follows_worktree(monitor, &folder, id)
-    {
+    if monitor.secret_folder_decision(&folder, id) == Decision::Allow {
         return Ok(FolderAccess::Bound(BoundWorkspace {
             id: id.to_string(),
             root: folder,
@@ -126,32 +123,6 @@ pub fn bind_workspace(
         held.wanted
     );
     Ok(FolderAccess::Held(held))
-}
-
-/// Approve `folder` when it is a git worktree of a checkout approved for `id`
-/// and no person has decided about it. Anything unproven asks instead.
-fn follows_worktree(monitor: &PermissionMonitor, folder: &Path, id: &str) -> bool {
-    if !monitor.secret_folder_may_follow(folder, id) {
-        return false;
-    }
-    let Some(approved) = monitor
-        .secret_folders(id)
-        .into_iter()
-        .filter(|approved| monitor.secret_folder_decision(approved, id) == Decision::Allow)
-        .find(|approved| super::worktree::is_worktree_of(approved, folder))
-    else {
-        return false;
-    };
-    match monitor.follow_secret_folder(&approved, folder, id) {
-        Ok(()) => true,
-        Err(error) => {
-            log::warn!(
-                "secret_folder: worktree {} not followed: {error}",
-                folder.display()
-            );
-            false
-        }
-    }
 }
 
 impl HeldFolder {
@@ -270,22 +241,6 @@ pub(crate) fn approve_workspace_for_test(root: &Path) -> BoundWorkspace {
         .expect("tests run as the host");
     monitor.allow_secret_folder_for_test(root, &cfg.id);
     BoundWorkspace::for_test(&cfg.id, &crate::platform::path::canonical_or_self(root))
-}
-
-/// Run git in a fixture, with no configuration but the fixture's own.
-#[cfg(test)]
-pub(crate) fn git_for_test(dir: &Path, args: &[&str]) {
-    let output = plexi_distribution::bounded::git()
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(args)
-        .run(
-            "fixture git",
-            crate::testing::load_aware_timeout(std::time::Duration::from_secs(20)),
-        );
-    assert!(output.is_ok(), "git {args:?}: {output:?}");
 }
 
 /// The account a fixture stores a value under.
