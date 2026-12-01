@@ -38,8 +38,32 @@ fn generate_suite_scene_tests() {
     let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("suite_scenes.rs");
     std::fs::write(&target, out).unwrap_or_else(|e| panic!("write {}: {e}", target.display()));
 }
+/// How the one AUTHORING.md paragraph about driving a test host opens. It names
+/// a hook that no release build reads, so a release binary must not carry it.
+const TEST_HOST_PASSAGE: &str = "Production shows a native dialog, which no test can click.";
+
+/// The authoring guide `plexi plugin guide` embeds: AUTHORING.md without the
+/// test-host paragraph. Fails the build when that paragraph is not there once.
+fn generate_plugin_guide() {
+    const SOURCE: &str = "sdk/python/AUTHORING.md";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let source = std::path::Path::new(&manifest).join(SOURCE);
+    let text = std::fs::read_to_string(&source)
+        .unwrap_or_else(|e| panic!("read {}: {e}", source.display()));
+    let (kept, dropped): (Vec<&str>, Vec<&str>) =
+        text.split("\n\n").partition(|paragraph| !paragraph.starts_with(TEST_HOST_PASSAGE));
+    assert_eq!(
+        dropped.len(),
+        1,
+        "{SOURCE} must have one paragraph that opens with {TEST_HOST_PASSAGE:?}; update build.rs to match it"
+    );
+    let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("plugin_guide.md");
+    std::fs::write(&target, kept.join("\n\n")).unwrap_or_else(|e| panic!("write {}: {e}", target.display()));
+}
 fn main() {
     generate_suite_scene_tests();
+    generate_plugin_guide();
     println!("cargo:rustc-check-cfg=cfg(plexi_test_channel)");
     println!("cargo:rerun-if-env-changed=PLEXI_BUILD_TEST_CHANNEL");
     if std::env::var("PLEXI_BUILD_TEST_CHANNEL")
