@@ -6306,7 +6306,7 @@ pub(crate) fn restore_workspace(
                         root: ctx_root.cloned(),
                         depth: ctx_depth,
                     };
-                    let mut auto_resume_launched = false;
+                    let mut resumed_command = None;
                     let mut memory_restore_error = None;
                     let mut worker_env: Vec<(String, String)> = Vec::new();
                     let mut launch_command = None;
@@ -6346,22 +6346,24 @@ pub(crate) fn restore_workspace(
                             })
                             .unwrap_or_else(|| "human".to_string());
                         session.spawned_by = Some(resolved_spawned_by.clone());
+                        session.definition_source =
+                            crate::agent::source::DefinitionSource::recorded(
+                                session.definition_source.as_ref(),
+                                session.claude_memory.as_ref(),
+                            );
                         worker_env.push(("PLEXI_SPAWNED_BY".to_string(), resolved_spawned_by));
                         if session.ephemeral {
                             worker_env.push(("PLEXI_EPHEMERAL".to_string(), "1".to_string()));
                         }
                         if should_auto_resume {
-                            if let Some(harness) = crate::cli::AgentHarness::parse(&session.harness)
-                            {
-                                let flags = crate::cli::agent::resolved_session_harness_flags_in(
-                                    session.config_name.as_deref(),
-                                    harness,
-                                    collaborators.profile_dir,
-                                    cwd.as_deref(),
-                                );
-                                let resume_cmd = harness.restore_command_with_flags(
+                            if let Some(agent) = crate::cli::agent::RecordedAgent::of_session(
+                                session,
+                                cwd.as_deref(),
+                            ) {
+                                let harness = agent.harness;
+                                let resume_cmd = agent.restore(
                                     session.session_id.as_deref(),
-                                    &flags,
+                                    collaborators.profile_dir,
                                 );
                                 match crate::cli::agent::bind_saved_claude_memory(
                                     resume_cmd,
@@ -6372,7 +6374,7 @@ pub(crate) fn restore_workspace(
                                 ) {
                                     Ok(resume_cmd) => {
                                         let resume_launch_cmd =
-                                            crate::cli::agent::with_claude_resume_hooks(
+                                            crate::cli::agent::with_resume_hooks(
                                                 Some(harness),
                                                 &resume_cmd,
                                                 session.session_id.as_deref(),
@@ -6392,13 +6394,11 @@ pub(crate) fn restore_workspace(
                                             session.session_id,
                                             session.last_state.as_str()
                                         );
-                                        worker_env
-                                            .push(("PLEXI_RESUME_COMMAND".to_string(), resume_cmd.clone()));
+                                        resumed_command = Some(resume_cmd.shown);
                                         launch_command = Some(crate::pane_ops::construct::LaunchCommand {
                                             command: resume_launch_cmd,
                                             close_on_exit: session.ephemeral,
                                         });
-                                        auto_resume_launched = true;
                                     }
                                     Err(error) => memory_restore_error = Some(error),
                                 }
@@ -6412,17 +6412,14 @@ pub(crate) fn restore_workspace(
                     let standby_resume_command = (!should_auto_resume && !finished_script)
                         .then(|| {
                             effective_session.as_ref().and_then(|session| {
-                                crate::cli::AgentHarness::parse(&session.harness).map(|harness| {
-                                    let flags =
-                                        crate::cli::agent::resolved_session_harness_flags_in(
-                                            session.config_name.as_deref(),
-                                            harness,
-                                            collaborators.profile_dir,
-                                            cwd.as_deref(),
-                                        );
-                                    harness.restore_command_with_flags(
+                                crate::cli::agent::RecordedAgent::of_session(
+                                    session,
+                                    cwd.as_deref(),
+                                )
+                                .map(|agent| {
+                                    agent.restore(
                                         session.session_id.as_deref(),
-                                        &flags,
+                                        collaborators.profile_dir,
                                     )
                                 })
                             })
@@ -6483,11 +6480,12 @@ pub(crate) fn restore_workspace(
                         launch,
                     ) {
                         Ok(mut pane) => {
-                            if auto_resume_launched {
+                            if resumed_command.is_some() {
                                 pane.begin_agent_launch(
                                     crate::host::pane::AgentLaunchKind::Command,
                                 );
                             }
+                            pane.last_resumed_command = resumed_command;
                             pane.name = saved_pane.name.clone().or_else(|| {
                                 effective_session
                                     .as_ref()
@@ -6514,6 +6512,7 @@ pub(crate) fn restore_workspace(
                                 pane.agent_session_id = session.session_id.clone();
                                 pane.agent_role = session.config_name.clone();
                                 pane.claude_memory = session.claude_memory.clone();
+                                pane.definition_source = session.definition_source.clone();
                                 pane.last_blocked_reason = session.last_blocked_reason;
                                 pane.tail_preview = session.tail_preview.clone();
                                 pane.agent_completed = session.last_state
@@ -6531,7 +6530,7 @@ pub(crate) fn restore_workspace(
                                     pane.standby_resume_command = standby_resume_command;
                                     pane.standby_cwd = cwd.clone();
                                     if let Some(error) = memory_restore_error {
-                                        pane.report_memory_restore_error(&error);
+                                        pane.report_restore_error(&error);
                                     }
                                     log::info!(
                                         "workspace_restore: restored agent pane {} into standby ({})",

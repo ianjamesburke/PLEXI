@@ -110,10 +110,14 @@ pub(crate) struct AgentWorkerLaunch<'a> {
     /// Provenance decided at admission (`team:...`); `None` derives it from
     /// the verified parent.
     pub(crate) spawned_by: Option<String>,
+    /// What the pane is called.
     pub(crate) role: &'a str,
+    /// The agent it runs as; `None` for a reopened chat that had no role.
+    pub(crate) agent_role: Option<&'a str>,
     pub(crate) harness: &'a str,
     pub(crate) command: &'a str,
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
+    pub(crate) definition_source: Option<crate::agent::source::DefinitionSource>,
     pub(crate) task: &'a str,
     pub(crate) ephemeral: bool,
     pub(crate) result_schema: Option<serde_json::Value>,
@@ -127,6 +131,7 @@ pub(crate) struct ConfiguredAgentLaunch {
     pub(crate) harness: crate::cli::AgentHarness,
     pub(crate) command: String,
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
+    pub(crate) definition_source: crate::agent::source::DefinitionSource,
     pub(crate) ephemeral: bool,
     pub(crate) result_schema: Option<serde_json::Value>,
 }
@@ -178,6 +183,8 @@ impl ConfiguredAgentLaunch {
         let adapter = resolve_harness_adapter(config)?;
         let ephemeral = ephemeral.unwrap_or(config.ephemeral);
         let result_schema = config.result_schema.clone();
+        let definition_source =
+            crate::agent::source::DefinitionSource::of(&definition, workspace.clone())?;
         let mut claude_memory = None;
         let mut prompt_memory = None;
         if !ephemeral {
@@ -201,6 +208,7 @@ impl ConfiguredAgentLaunch {
             harness: adapter.harness,
             command,
             claude_memory,
+            definition_source,
             ephemeral,
             result_schema,
         })
@@ -2791,8 +2799,16 @@ impl PlexiApp {
             (None, None) => crate::broker::pane_authority::GrantSource::OutsideProcess,
         });
         let resolved;
-        let (role, harness, command, ephemeral, result_schema, claude_memory, role_grant) =
-            match command {
+        let (
+            role,
+            harness,
+            command,
+            ephemeral,
+            result_schema,
+            claude_memory,
+            definition_source,
+            role_grant,
+        ) = match command {
                 WorkerCommand::Raw {
                     harness,
                     command,
@@ -2808,6 +2824,7 @@ impl PlexiApp {
                         ephemeral,
                         result_schema,
                         None,
+                        Some(crate::agent::source::DefinitionSource::Raw),
                         role_grant,
                     )
                 }
@@ -2834,6 +2851,7 @@ impl PlexiApp {
                         launch.ephemeral,
                         launch.result_schema.clone(),
                         launch.claude_memory.clone(),
+                        Some(launch.definition_source.clone()),
                         Some(launch.role.clone()),
                     )
                 }
@@ -2848,9 +2866,11 @@ impl PlexiApp {
                 pane_id: None,
                 spawned_by,
                 role,
+                agent_role: Some(role),
                 harness,
                 command,
                 claude_memory,
+                definition_source,
                 task,
                 ephemeral,
                 result_schema,
@@ -2926,9 +2946,11 @@ impl PlexiApp {
             pane_id,
             spawned_by,
             role,
+            agent_role,
             harness,
             command,
             claude_memory,
+            definition_source,
             task,
             ephemeral,
             result_schema,
@@ -2946,7 +2968,9 @@ impl PlexiApp {
             env.push(("PLEXI_EPHEMERAL".to_string(), "1".to_string()));
         }
         env.push(("PLEXI_AGENT_HARNESS".to_string(), harness.to_string()));
-        env.push(("PLEXI_AGENT_ROLE".to_string(), role.to_string()));
+        if let Some(agent_role) = agent_role {
+            env.push(("PLEXI_AGENT_ROLE".to_string(), agent_role.to_string()));
+        }
         if let Some(id) = self.agent_tree_id(parent_pane_id, role) {
             env.push(("PLEXI_AGENT_ID".to_string(), id));
         }
@@ -3016,8 +3040,9 @@ impl PlexiApp {
         pane.parent_owner = parent_pane_id.and_then(|id| self.pane_principal(id));
         pane.parent_pane_id = parent_pane_id;
         pane.agent_harness = Some(harness.to_string());
-        pane.agent_role = Some(role.to_string());
+        pane.agent_role = agent_role.map(str::to_string);
         pane.claude_memory = claude_memory;
+        pane.definition_source = definition_source;
         pane.begin_agent_launch(crate::host::pane::AgentLaunchKind::Command);
         if let Ok(Some(posture)) = pane.permission_ceiling() {
             log::info!(

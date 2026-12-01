@@ -18,9 +18,39 @@ fn short_session_id(id: &str) -> &str {
     &id[..end]
 }
 
+/// `command` as it can be typed into pane `pane_id`'s shell. A persona spans
+/// lines, and a line editor acts on each one, so such a command is typed as a
+/// private one-shot script for the shell to source instead.
+fn typed_command(
+    command: &str,
+    profile_dir: &std::path::Path,
+    pane_id: PaneId,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    if !command.chars().any(char::is_control) {
+        return Ok(command.to_string());
+    }
+    let dir = profile_dir.join("agent_resume");
+    let failed = |step: &str, error: &dyn std::fmt::Display| {
+        format!("{step} resume script in {}: {error}", dir.display())
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| failed("create folder for", &e))?;
+    // Created owner-only, under a name nothing can place first.
+    let mut script = tempfile::Builder::new()
+        .prefix(&format!("pane-{pane_id}-"))
+        .suffix(".sh")
+        .tempfile_in(&dir)
+        .map_err(|e| failed("create", &e))?;
+    let path = crate::host::shell::shell_quote(&script.path().to_string_lossy());
+    writeln!(script, "/bin/rm -f {path}\n{command}").map_err(|e| failed("write", &e))?;
+    script.keep().map_err(|e| failed("keep", &e))?;
+    log::info!("standby: pane {pane_id} resumes through a one-shot script");
+    Ok(format!(". {path}"))
+}
+
 fn standby_session_line(
     session: &crate::workspace::SavedAgentSession,
-    cached_resume_command: Option<&str>,
+    cached_resume_command: Option<&crate::cli::agent::ResumeCommand>,
 ) -> String {
     match (
         crate::cli::AgentHarness::parse(&session.harness),
@@ -30,7 +60,8 @@ fn standby_session_line(
             .filter(|id| !id.trim().is_empty()),
     ) {
         (Some(harness), Some(id))
-            if cached_resume_command.is_some_and(|command| command != harness.adapter().binary) =>
+            if cached_resume_command
+                .is_some_and(|command| harness.adapter().command_resumes(&command.run, id)) =>
         {
             format!(
                 "{} · resumes session {} ({})",
@@ -955,6 +986,8 @@ pub struct TerminalPane {
     pub agent_role: Option<String>,
     /// The named Claude memory identity selected at launch.
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
+    /// Where the launched definition came from.
+    pub(crate) definition_source: Option<crate::agent::source::DefinitionSource>,
     /// The pane's credentials and the authority binding they were issued
     /// from (posture, provenance), fixed at construction (stint 1632).
     /// `None` only for a credential-free fixture.
@@ -981,7 +1014,7 @@ pub struct TerminalPane {
     /// `[Plexi Standby]` and has not yet launched its agent CLI process.
     pub standby_session: Option<crate::workspace::SavedAgentSession>,
     /// Resume command captured when entering Standby, so rendering never probes session files.
-    pub standby_resume_command: Option<String>,
+    pub(crate) standby_resume_command: Option<crate::cli::agent::ResumeCommand>,
     /// Working directory captured when entering `[Plexi Standby]`.
     pub standby_cwd: Option<PathBuf>,
     /// Working directory configured when spawning the PTY backend.
@@ -1165,7 +1198,6 @@ impl TerminalPane {
         let agent_harness = settings.env.get("PLEXI_AGENT_HARNESS").cloned();
         let agent_role = settings.env.get("PLEXI_AGENT_ROLE").cloned();
 
-        let last_resumed_command = settings.env.get("PLEXI_RESUME_COMMAND").cloned();
         let initial_cwd = settings.working_directory.clone();
         let placeholder_title = if settings.env.contains_key("PLEXI_CONTEXT_NAME") {
             let context_name = settings
@@ -1253,6 +1285,7 @@ impl TerminalPane {
             agent_session_id: None,
             agent_role,
             claude_memory: None,
+            definition_source: None,
             credentials,
             last_blocked_reason: None,
             tail_preview: None,
@@ -1262,7 +1295,7 @@ impl TerminalPane {
             standby_resume_command: None,
             standby_cwd: None,
             initial_cwd,
-            last_resumed_command,
+            last_resumed_command: None,
             pty_title: None,
             outside_workspace_cached: false,
             reopen_requested: false,
@@ -1492,7 +1525,7 @@ impl TerminalPane {
                 s.last_state
             ));
         }
-        let session_line = standby_session_line(s, self.standby_resume_command.as_deref());
+        let session_line = standby_session_line(s, self.standby_resume_command.as_ref());
         let session_line = match (&s.last_state, &s.last_detail) {
             (plexi_protocol::AgentState::Failed, Some(error)) => {
                 format!("{session_line}\n{error}")
@@ -1520,19 +1553,8 @@ impl TerminalPane {
             .or(self.initial_cwd.as_deref());
         let profile_dir = crate::config::config_dir();
         let cmd = self.standby_resume_command.clone().or_else(|| {
-            harness.map(|harness| {
-                let flags = if cwd.is_some() {
-                    crate::cli::agent::resolved_session_harness_flags_in(
-                        standby.config_name.as_deref(),
-                        harness,
-                        &profile_dir,
-                        cwd,
-                    )
-                } else {
-                    Vec::new()
-                };
-                harness.restore_command_with_flags(standby.session_id.as_deref(), &flags)
-            })
+            crate::cli::agent::RecordedAgent::of_session(standby, cwd)
+                .map(|agent| agent.restore(standby.session_id.as_deref(), &profile_dir))
         });
         let cmd = match (cmd, standby.claude_memory.as_ref()) {
             (Some(command), memory) => crate::cli::agent::bind_saved_claude_memory(
@@ -1549,12 +1571,24 @@ impl TerminalPane {
             )),
             (None, None) => Ok(None),
         };
-        let cmd = cmd.inspect_err(|error| self.report_memory_restore_error(error))?;
+        let cmd = cmd.and_then(|cmd| {
+            cmd.map(|cmd| {
+                let launch_command = crate::cli::agent::with_resume_hooks(
+                    harness,
+                    &cmd,
+                    standby.session_id.as_deref(),
+                    standby.claude_memory.is_some(),
+                );
+                typed_command(&launch_command, &profile_dir, self.id).map(|typed| (cmd, typed))
+            })
+            .transpose()
+        });
+        let cmd = cmd.inspect_err(|error| self.report_restore_error(error))?;
         let Some(standby) = self.standby_session.take() else {
             return Ok(None);
         };
         self.standby_resume_command = None;
-        if let Some(ref resume_cmd) = cmd {
+        if let Some((resume_cmd, typed)) = &cmd {
             if harness.is_some_and(|h| {
                 standby
                     .session_id
@@ -1566,20 +1600,14 @@ impl TerminalPane {
                     a.session_id = None;
                 }
             }
-            let launch_command = crate::cli::agent::with_claude_resume_hooks(
-                harness,
-                resume_cmd,
-                standby.session_id.as_deref(),
-                standby.claude_memory.is_some(),
-            );
             let line = if standby.ephemeral {
-                format!("{launch_command}; exit $?\n")
+                format!("{typed}; exit $?\n")
             } else {
-                format!("{launch_command}\n")
+                format!("{typed}\n")
             };
             self.backend
                 .process_command(egui_term::BackendCommand::Write(line.into_bytes()));
-            self.last_resumed_command = Some(resume_cmd.clone());
+            self.last_resumed_command = Some(resume_cmd.shown.clone());
             self.begin_agent_launch(AgentLaunchKind::TypedResume {
                 harness: standby.harness.clone(),
             });
@@ -1590,11 +1618,11 @@ impl TerminalPane {
             standby.harness,
             standby.session_id
         );
-        Ok(Some(cmd.unwrap_or(standby.harness)))
+        Ok(Some(cmd.map_or(standby.harness, |(cmd, _)| cmd.shown)))
     }
 
-    pub(crate) fn report_memory_restore_error(&mut self, error: &str) {
-        log::error!("agent_memory: cannot resume pane {}: {error}", self.id);
+    pub(crate) fn report_restore_error(&mut self, error: &str) {
+        log::error!("agent_restore: cannot resume pane {}: {error}", self.id);
         if let Some(session) = &mut self.standby_session {
             session.last_state = plexi_protocol::AgentState::Failed;
             session.last_detail = Some(error.to_owned());
@@ -1954,6 +1982,7 @@ impl TerminalPane {
             harness,
             config_name: self.agent_role.clone(),
             claude_memory: self.claude_memory.clone(),
+            definition_source: self.definition_source.clone(),
             permission_posture: self.permission_ceiling().ok().flatten().cloned(),
             session_id,
             last_state,
@@ -2006,6 +2035,7 @@ impl TerminalPane {
             harness: session.harness,
             config_name: session.config_name,
             claude_memory: session.claude_memory,
+            definition_source: session.definition_source,
             permission_posture: session.permission_posture,
             authority: self
                 .authority()
@@ -2044,23 +2074,34 @@ impl TerminalPane {
                     .and_then(|s| s.session_id.as_deref())
             })
             .or_else(|| self.agent.as_ref().and_then(|a| a.session_id.as_deref()))?;
-        let flags = self
-            .standby_session
-            .as_ref()
-            .map(|session| session.config_name.as_deref())
-            .unwrap_or(self.agent_role.as_deref())
-            .and_then(|role| {
-                self.initial_cwd.as_deref().map(|cwd| {
-                    crate::cli::agent::resolved_session_harness_flags_in(
-                        Some(role),
-                        harness,
-                        &crate::config::config_dir(),
-                        Some(cwd),
-                    )
-                })
-            })
-            .unwrap_or_default();
-        Some(harness.resume_command_with_flags(session_id, &flags))
+        let (role, source, ephemeral) = match &self.standby_session {
+            Some(session) => (
+                session.config_name.as_deref(),
+                crate::agent::source::DefinitionSource::recorded(
+                    session.definition_source.as_ref(),
+                    session.claude_memory.as_ref(),
+                ),
+                session.ephemeral,
+            ),
+            None => (
+                self.agent_role.as_deref(),
+                crate::agent::source::DefinitionSource::recorded(
+                    self.definition_source.as_ref(),
+                    self.claude_memory.as_ref(),
+                ),
+                self.ephemeral,
+            ),
+        };
+        Some(
+            crate::cli::agent::RecordedAgent {
+                role,
+                harness,
+                source,
+                ephemeral,
+                cwd: self.initial_cwd.as_deref(),
+            }
+            .shown_resume(session_id, &crate::config::config_dir()),
+        )
     }
 }
 
@@ -2199,6 +2240,7 @@ mod agent_source_tests {
             harness: harness.to_string(),
             config_name: None,
             claude_memory: None,
+            definition_source: None,
             permission_posture: None,
             session_id: session_id.map(str::to_string),
             last_state: AgentState::Blocked,
@@ -2215,20 +2257,28 @@ mod agent_source_tests {
 
     #[test]
     fn standby_banner_describes_resume_and_new_session_cases() {
+        use crate::cli::agent::ResumeCommand;
         assert_eq!(
             standby_session_line(
                 &saved_session("codex", Some("thread-0123456789")),
-                Some("codex resume thread-0123456789"),
+                Some(&ResumeCommand::plain("codex resume thread-0123456789")),
             ),
             "codex · resumes session thread-01234 (blocked)"
         );
         assert_eq!(
-            standby_session_line(&saved_session("claude", None), Some("claude")),
+            standby_session_line(
+                &saved_session("claude", None),
+                Some(&ResumeCommand::plain("claude"))
+            ),
             "claude · no saved session, Enter starts a new one"
         );
 
         assert_eq!(
-            standby_session_line(&saved_session("pi", Some("missing-session")), Some("pi")),
+            standby_session_line(
+                &saved_session("pi", Some("missing-session")),
+                // Stint 1891: a fresh launch that carries flags still resumes nothing.
+                Some(&ResumeCommand::plain("pi --no-extensions --no-mcp"))
+            ),
             "pi · session missing-sess not found, Enter starts a new one"
         );
     }

@@ -806,6 +806,7 @@ impl PlexiApp {
             let child_run = field(&child["run"], "id")?;
             run.run_ids.push(child_run.clone());
             let task = format!("Role: {}. Independently answer this question: {}\nRank these options, best first, exactly once each: {}\nReturn JSON {{\"ranking\":[...],\"rationale\":\"your reasoning\"}} using `{completion} --result '<JSON>'`. Do not consult other members. Your Plexi broker run id is {}. Stored grants: {}. Use the host MCP endpoint with PLEXI_HOST_MCP_PORT and PLEXI_HOST_MCP_TOKEN for brokered tools. The stored policy grants no OS sandbox privileges.", member.role, run.question, serde_json::to_string(&run.team.options).map_err(|e| e.to_string())?, child_run, member.grants.join(", "));
+            let mut definition_source = crate::agent::source::DefinitionSource::Raw;
             let body = if let Some(script) = &member.command {
                 format!("plexi_team_result=$(/bin/sh -c {}) && {} --result \"$plexi_team_result\" --summary {}", quote(script), completion, quote(&member.role))
             } else {
@@ -823,17 +824,18 @@ impl PlexiApp {
                     }
                     // A member casts one ballot for this run: a task, not one
                     // of the agent's chats, so it is given no memory folder.
-                    crate::cli::agent::build_agent_start_command(&def, harness.adapter(), Some(&task), None)
-                        .unwrap_or_else(|_| {
-                            harness
-                                .adapter()
-                                .spawn_command(&task, member.model.as_deref(), None)
-                        })
+                    let root = run.execution_cwd.canonicalize().ok();
+                    definition_source = crate::agent::source::DefinitionSource::of(&def, root)?;
+                    crate::cli::agent::build_agent_start_command(&def, harness.adapter(), Some(&task), None).ok()
                 } else {
+                    None
+                };
+                let member_cmd = member_cmd.unwrap_or_else(|| {
+                    definition_source = crate::agent::source::DefinitionSource::Unbound;
                     harness
                         .adapter()
                         .spawn_command(&task, member.model.as_deref(), None)
-                };
+                });
                 crate::cli::agent::with_auto_state_hooks(harness.adapter(), member_cmd)
             };
             let command = format!(
@@ -865,9 +867,11 @@ impl PlexiApp {
                     pane_id: None,
                     spawned_by: Some(format!("team:{}/{}", run.team_name, run.run_ids[0])),
                     role: &member.role,
+                    agent_role: Some(&member.role),
                     harness: &member.harness,
                     command: &command,
                     claude_memory: None,
+                    definition_source: Some(definition_source),
                     task: &task,
                     ephemeral: false,
                     result_schema: Some(run.team.schema()),

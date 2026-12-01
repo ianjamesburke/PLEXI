@@ -86,13 +86,13 @@ fn decode_agent_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Strin
     Ok(id)
 }
 
-fn decode_workspace_root<'de, D: serde::Deserializer<'de>>(
+pub(super) fn decode_workspace_root<'de, D: serde::Deserializer<'de>>(
     decoder: D,
 ) -> Result<PathBuf, D::Error> {
     let root = PathBuf::deserialize(decoder)?;
     if !root.is_absolute() {
         return Err(serde::de::Error::custom(
-            "Claude memory workspace root must be absolute",
+            "recorded workspace root must be absolute",
         ));
     }
     Ok(root)
@@ -120,6 +120,17 @@ impl ClaudeMemoryIdentity {
             scope,
             agent_id: definition.id.clone(),
         })
+    }
+
+    /// The definition source this binding was made for.
+    pub(crate) fn source(&self) -> super::source::DefinitionSource {
+        use super::source::DefinitionSource;
+        match &self.scope {
+            ClaudeMemoryScope::Global => DefinitionSource::Global,
+            ClaudeMemoryScope::WorkspaceRoot(root) => {
+                DefinitionSource::WorkspaceRoot(root.clone())
+            }
+        }
     }
 
     pub(crate) fn matches_role(&self, role: Option<&str>) -> bool {

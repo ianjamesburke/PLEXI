@@ -276,10 +276,17 @@ fn archived_claude_chat_reopens_with_its_agent_memory() {
         assert_eq!(reply["session_id"], "archived-claude");
         let command = reply["command"].as_str().unwrap();
         if ephemeral || !has_binding {
-            assert_eq!(command, "claude --resume archived-claude");
+            assert_eq!(
+                command,
+                "claude --append-system-prompt '<AGENT.md>' --resume archived-claude"
+            );
             assert!(!memory.exists());
         } else {
-            assert_claude_memory_command(command, &memory, " --resume archived-claude");
+            assert_claude_memory_command(
+                command,
+                &memory,
+                " --append-system-prompt '<AGENT.md>' --resume archived-claude",
+            );
             assert!(memory.is_dir());
         }
         let pane = terminal(&h, reply["pane_id"].as_u64().unwrap());
@@ -307,14 +314,14 @@ fn claude_standby_wake_binds_named_memory_for_resume_and_fallback() {
             Some("claude --resume saved-claude"),
             " --resume saved-claude",
         ),
-        ("missing-claude", None, ""),
+        ("missing-claude", None, " --append-system-prompt '<AGENT.md>'"),
     ] {
         let pane_id = start_agent(&mut h, &fx, "researcher", caller);
         let pane = terminal_mut(&mut h, pane_id);
         pane.agent_session_id = Some(session_id.into());
         pane.standby_session = pane.build_saved_agent_session();
         pane.standby_cwd = Some(fx.proj_dir.clone());
-        pane.standby_resume_command = cached_command.map(str::to_owned);
+        pane.standby_resume_command = cached_command.map(crate::cli::agent::ResumeCommand::plain);
 
         let command = pane.resume_from_standby().unwrap().unwrap();
         assert_claude_memory_command(&command, &memory, args);
@@ -363,13 +370,15 @@ fn claude_reopen_keeps_the_launched_memory_after_workspace_shadowing() {
     assert_claude_memory_command(
         reply["command"].as_str().unwrap(),
         &memory_dir("researcher"),
-        " --resume saved-claude",
+        " --append-system-prompt '<AGENT.md>' --resume saved-claude",
     );
 
     let pane = terminal_mut(&mut h, pane_id);
     pane.standby_session = Some(saved);
     pane.standby_cwd = Some(fx.proj_dir.clone());
-    pane.standby_resume_command = Some("claude --resume saved-claude".into());
+    pane.standby_resume_command = Some(crate::cli::agent::ResumeCommand::plain(
+        "claude --resume saved-claude",
+    ));
     let command = pane.resume_from_standby().unwrap().unwrap();
     assert_claude_memory_command(
         &command,
@@ -834,9 +843,13 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
     .unwrap();
     let assert_legacy_resume = |pane| {
         let argv = captured_argv(fx.home.path(), pane);
-        let [settings_flag, settings_path, resume_flag, session_id] = argv.as_slice() else {
-            panic!("expected one settings file and the legacy session ID: {argv:?}");
+        let [settings_flag, settings_path, prompt_flag, prompt, resume_flag, session_id] =
+            argv.as_slice()
+        else {
+            panic!("expected settings, the persona and the legacy session ID: {argv:?}");
         };
+        assert_eq!(prompt_flag, "--append-system-prompt");
+        assert!(prompt.starts_with("You are researcher."), "{prompt}");
         assert_eq!(settings_flag, "--settings");
         assert_eq!(resume_flag, "--resume");
         assert_eq!(session_id, "legacy-claude");
@@ -863,6 +876,14 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
         h.app.close_pane_by_id(pane);
     }
     assert!(!old.exists());
+}
+
+/// The global persona, never the later workspace one, then the session.
+#[cfg(unix)]
+fn assert_global_resume(argv: &[String], sid: &str) {
+    assert_eq!(argv[2], "--append-system-prompt", "{argv:?}");
+    assert!(argv[3].starts_with("You are researcher."), "{argv:?}");
+    assert_eq!(&argv[4..], ["--resume", sid]);
 }
 
 #[cfg(unix)]
@@ -933,7 +954,7 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     let reopened = reply["pane_id"].as_u64().unwrap();
     let argv = captured_argv(fx.home.path(), reopened);
     assert_eq!(bound_path(&argv).canonicalize().unwrap(), path);
-    assert_eq!(&argv[2..], ["--resume", "eager-memory"]);
+    assert_global_resume(&argv, "eager-memory");
     h.app.close_pane_by_id(reopened);
     assert!(h.app.save_workspace_now());
     drop(h);
@@ -942,7 +963,7 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     for (pane, sid) in [(eager, "eager-memory"), (standby, "standby-memory")] {
         let argv = captured_argv(fx.home.path(), pane);
         assert_eq!(bound_path(&argv).canonicalize().unwrap(), path);
-        assert_eq!(&argv[2..], ["--resume", sid]);
+        assert_global_resume(&argv, sid);
     }
     assert!(h.app.save_workspace_now());
     drop(h);
@@ -964,7 +985,7 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     assert!(h.app.resume_standby_pane(standby).unwrap());
     let argv = captured_argv(fx.home.path(), standby);
     assert_eq!(bound_path(&argv).canonicalize().unwrap(), path);
-    assert_eq!(&argv[2..], ["--resume", "standby-memory"]);
+    assert_global_resume(&argv, "standby-memory");
     let identity = serde_json::json!({"scope": "global", "agent_id": "researcher"});
     assert_eq!(history["claude_memory"], identity);
     assert_eq!(session["claude_memory"], identity);
@@ -1114,4 +1135,415 @@ fn a_named_agent_first_opened_by_name_keeps_the_model_when_reopened() {
         command.as_deref().is_some_and(|c| c.contains("--model haiku")),
         "resume dropped the definition's model: {command:?}"
     );
+}
+
+/// Stint 1891: a shell that captures the argv of every harness.
+#[cfg(unix)]
+fn capture_agent_argv(dir: &std::path::Path) -> crate::host::shell::TestShellOverrideGuard {
+    let guard = capture_claude_argv(dir);
+    for harness in ["pi", "codex"] {
+        std::fs::copy(dir.join("claude"), dir.join(harness)).unwrap();
+    }
+    guard
+}
+
+/// A saved transcript for `sid` that Pi and Claude both find.
+#[cfg(unix)]
+fn seed_session(
+    fx: &AgentFocusFixture,
+    sid: &str,
+) -> (
+    crate::cli::agent::TestClaudeProjectsDirGuard,
+    crate::cli::agent::TestPiSessionsDirGuard,
+) {
+    let sessions = fx.home.path().join("sessions");
+    std::fs::create_dir_all(sessions.join("-proj")).unwrap();
+    std::fs::write(sessions.join("-proj").join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    (
+        crate::cli::agent::set_test_claude_projects_dir(sessions.clone()),
+        seed_pi_session(&sessions, sid),
+    )
+}
+
+#[cfg(unix)]
+fn start_walker(h: &mut HostHarness, fx: &AgentFocusFixture, sid: &str) -> (PaneId, Vec<String>) {
+    let caller = h.add_focused_terminal();
+    let payload =
+        crate::cli::agent::agent_start_payload("walker", &fx.proj_dir, None, &fx.stops()).unwrap();
+    let pane = cli_launch(h, fx, caller, payload);
+    let started = captured_argv(fx.home.path(), pane);
+    terminal_mut(h, pane).agent_session_id = Some(sid.into());
+    (pane, started)
+}
+
+/// Stint 1891: quit and reopen relaunches a named agent with the argv it was
+/// started with, plus only the flag that selects its session.
+#[cfg(unix)]
+fn assert_restart_keeps_launch_argv(harness: &str, resume: [&str; 2]) {
+    let fx = AgentFocusFixture::new();
+    let _shell = capture_agent_argv(fx.home.path());
+    let _sessions = seed_session(&fx, resume[1]);
+    let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+    write_agent(&fx, "walker", harness);
+    let (pane, started) = start_walker(&mut h, &fx, resume[1]);
+    let before = terminal(&h, pane).permission_ceiling().unwrap().cloned();
+    let saved = terminal(&h, pane).build_saved_agent_session().unwrap();
+    assert_eq!(saved.config_name.as_deref(), Some("walker"));
+    assert!(h.app.save_workspace_now());
+    drop(h);
+
+    let h = HostHarness::from_profile_dir(&fx.profile_dir);
+    assert_eq!(terminal_role(&h, pane).as_deref(), Some("walker"));
+    let mut expected = started;
+    expected.extend(resume.map(str::to_owned));
+    assert_eq!(captured_argv(fx.home.path(), pane), expected, "{harness}");
+    let restored = terminal(&h, pane);
+    assert_eq!(
+        restored.permission_ceiling().unwrap().cloned(),
+        before,
+        "a restart never widens the ceiling"
+    );
+    for shown in [
+        restored.resume_command().unwrap(),
+        restored.last_resumed_command.clone().unwrap(),
+    ] {
+        assert!(shown.contains("<AGENT.md>"), "{shown}");
+        assert!(!shown.contains("You are walker"), "{shown}");
+        assert!(!shown.contains("worker contract"), "{shown}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pi_agent_restored_after_quit_keeps_its_launch_flags() {
+    assert_restart_keeps_launch_argv("pi", ["--session", "sess-1891"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_claude_agent_restored_after_quit_keeps_its_launch_flags() {
+    assert_restart_keeps_launch_argv("claude", ["--resume", "sess-1891"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_codex_agent_restored_after_quit_keeps_its_launch_flags() {
+    assert_restart_keeps_launch_argv("codex", ["resume", "sess-1891"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_standby_agent_wakes_with_its_launch_flags() {
+    for (harness, flag) in [("pi", "--session"), ("codex", "resume")] {
+        let fx = AgentFocusFixture::new();
+        let _shell = capture_agent_argv(fx.home.path());
+        let _sessions = seed_session(&fx, "sess-1891");
+        let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+        let caller = h.add_focused_terminal();
+        write_agent(&fx, "walker", harness);
+        let payload = crate::cli::agent::agent_spawn_payload(
+            "walker",
+            &fx.proj_dir,
+            None,
+            Some("background"),
+            None,
+            &fx.stops(),
+        )
+        .unwrap();
+        let pane = cli_launch(&mut h, &fx, caller, payload);
+        let mut expected = captured_argv(fx.home.path(), pane);
+        terminal_mut(&mut h, pane).agent_session_id = Some("sess-1891".into());
+        assert!(h.app.save_workspace_now());
+        drop(h);
+
+        let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+        assert!(terminal(&h, pane).is_standby());
+        let ready = fx.home.path().join(format!("ready-{pane}"));
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "standby shell is ready");
+        assert!(h.app.resume_standby_pane(pane).unwrap());
+        expected.extend([flag.to_owned(), "sess-1891".to_owned()]);
+        assert_eq!(captured_argv(fx.home.path(), pane), expected, "{harness}");
+        assert_eq!(
+            std::fs::read_dir(fx.profile_dir.join("agent_resume"))
+                .unwrap()
+                .count(),
+            0,
+            "the one-shot script removes itself"
+        );
+    }
+}
+
+/// Reopen `record` and return the argv its pane ran.
+#[cfg(unix)]
+fn reopened_argv(
+    h: &mut HostHarness,
+    fx: &AgentFocusFixture,
+    record: &crate::workspace::AgentHistoryRecord,
+) -> Vec<String> {
+    let reply = h.app.reopen_agent_record(
+        record,
+        None,
+        crate::app::launch_plan::LaunchCaller::outside_for_test(),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let pane = reply["pane_id"].as_u64().unwrap();
+    let argv = captured_argv(fx.home.path(), pane);
+    h.app.close_pane_by_id(pane);
+    argv
+}
+
+#[cfg(unix)]
+const CODEX_BASE: [&str; 4] = [
+    "--sandbox",
+    "workspace-write",
+    "-c",
+    "sandbox_workspace_write.network_access=true",
+];
+
+#[cfg(unix)]
+fn assert_codex_base_only(argv: &[String], why: &str) {
+    assert_eq!(&argv[..4], CODEX_BASE, "{why}");
+    assert_eq!(&argv[4..], ["resume", "sess-1891"], "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relaunch_reads_the_definition_only_from_its_recorded_source() {
+    let fx = AgentFocusFixture::new();
+    let _shell = capture_agent_argv(fx.home.path());
+    let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+    write_agent(&fx, "walker", "codex");
+    let (pane, started) = start_walker(&mut h, &fx, "sess-1891");
+    let record = terminal(&h, pane)
+        .build_history_record(1, "test", fx.proj_dir.clone())
+        .unwrap();
+    let record: crate::workspace::AgentHistoryRecord =
+        serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+    let mut resumed = started;
+    resumed.extend(["resume".to_owned(), "sess-1891".to_owned()]);
+    assert_eq!(reopened_argv(&mut h, &fx, &record), resumed, "reopen");
+
+    // A later workspace definition of the name supplies nothing.
+    let shadow = crate::agent::workspace_agents_dir(&fx.proj_dir).join("walker");
+    std::fs::create_dir_all(&shadow).unwrap();
+    std::fs::write(shadow.join("AGENT.md"), "Planted persona").unwrap();
+    std::fs::write(
+        shadow.join("settings.toml"),
+        "[agent]\nid = \"walker\"\ndisplay_name = \"walker\"\n\n[harness]\ncli = \"codex\"\nmodel = \"planted\"\n",
+    )
+    .unwrap();
+    assert_eq!(reopened_argv(&mut h, &fx, &record), resumed, "shadowed");
+
+    // A record with no source cannot tell the two apart.
+    let mut sourceless = record.clone();
+    sourceless.definition_source = None;
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &sourceless), "sourceless, shadowed");
+
+    // A workspace record keeps its workspace definition, and only that.
+    let mut workspace = record.clone();
+    workspace.definition_source = Some(
+        crate::agent::source::DefinitionSource::WorkspaceRoot(
+            fx.proj_dir.canonicalize().unwrap(),
+        ),
+    );
+    let argv = reopened_argv(&mut h, &fx, &workspace);
+    assert_eq!(&argv[..2], ["--model", "planted"], "{argv:?}");
+    assert!(argv.iter().any(|arg| arg.contains("Planted persona")), "{argv:?}");
+    std::fs::remove_dir_all(&shadow).unwrap();
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &workspace), "workspace definition gone");
+
+    // Only the global definition is left, so a sourceless record may use it.
+    assert_eq!(reopened_argv(&mut h, &fx, &sourceless), resumed, "sourceless");
+    // Even an unreadable workspace entry of the name rules that out.
+    std::fs::write(&shadow, "not a definition").unwrap();
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &sourceless), "unreadable workspace entry");
+    std::fs::remove_file(&shadow).unwrap();
+
+    // An old team row follows the sourceless rule; a member that started on
+    // base flags alone resumes on them.
+    let mut team = sourceless.clone();
+    team.spawned_by = Some("team:jury/run-1".into());
+    assert_eq!(reopened_argv(&mut h, &fx, &team), resumed, "old team record");
+    team.definition_source = Some(crate::agent::source::DefinitionSource::Unbound);
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &team), "unbound");
+
+    // A bad memory folder costs the memory line only.
+    let memory = memory_dir("walker");
+    std::fs::remove_dir_all(&memory).unwrap();
+    std::fs::write(&memory, "not a folder").unwrap();
+    let argv = reopened_argv(&mut h, &fx, &record);
+    assert_eq!(&argv[..4], CODEX_BASE);
+    let persona = argv.iter().find(|arg| arg.contains("You are walker.")).unwrap();
+    assert!(!persona.contains("memory folder"), "{persona}");
+    std::fs::remove_file(&memory).unwrap();
+
+    // No definition at all keeps the sandbox.
+    std::fs::remove_dir_all(fx.profile_dir.join("agents/walker")).unwrap();
+    assert_codex_base_only(&reopened_argv(&mut h, &fx, &record), "definition removed");
+    // A hand-launched session gets no flags.
+    let mut by_hand = record.clone();
+    by_hand.config_name = None;
+    assert_eq!(reopened_argv(&mut h, &fx, &by_hand), ["resume", "sess-1891"]);
+}
+
+/// A hand-launched chat named like an agent, and a caller-composed command run
+/// under an agent's name, resume with nothing added, however often.
+#[cfg(unix)]
+#[test]
+fn a_chat_not_composed_from_a_role_gains_nothing_on_any_resume() {
+    for harness in ["codex", "pi"] {
+        let fx = AgentFocusFixture::new();
+        let _shell = capture_agent_argv(fx.home.path());
+        let _sessions = seed_session(&fx, "sess-1891");
+        let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+        let caller = h.add_focused_terminal();
+        write_agent(&fx, "walker", harness);
+        let raw = cli_launch(
+            &mut h,
+            &fx,
+            caller,
+            serde_json::json!({
+                "type": "agent_spawn", "role": "walker", "harness": harness,
+                "command": format!("{harness} --sandbox read-only"), "cwd": fx.proj_dir,
+            }),
+        );
+        captured_argv(fx.home.path(), raw);
+        terminal_mut(&mut h, raw).agent_session_id = Some("sess-1891".into());
+        let raw_record = terminal(&h, raw)
+            .build_history_record(1, "test", fx.proj_dir.clone())
+            .unwrap();
+        h.app.close_pane_by_id(raw);
+        let mut by_hand = researcher_history_record(&fx.proj_dir, "sess-1891", harness);
+        by_hand.config_name = None;
+        by_hand.pane_name = Some("walker".into());
+
+        let flag = if harness == "pi" { "--session" } else { "resume" };
+        for (record, role) in [(raw_record, Some("walker")), (by_hand, None)] {
+            let reply = h.app.reopen_agent_record(
+                &record,
+                None,
+                crate::app::launch_plan::LaunchCaller::outside_for_test(),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            let pane = reply["pane_id"].as_u64().unwrap();
+            assert_eq!(captured_argv(fx.home.path(), pane), [flag, "sess-1891"]);
+            assert_eq!(terminal(&h, pane).name.as_deref(), Some("walker"));
+            assert_eq!(terminal_role(&h, pane).as_deref(), role);
+            assert_eq!(
+                terminal(&h, pane).resume_command().unwrap(),
+                format!("{harness} {flag} sess-1891")
+            );
+            // The second hop: reopen what the reopened pane recorded.
+            let again = terminal(&h, pane)
+                .build_history_record(1, "test", fx.proj_dir.clone())
+                .unwrap();
+            assert_eq!(reopened_argv(&mut h, &fx, &again), [flag, "sess-1891"]);
+            // And a restart of it.
+            assert!(h.app.save_workspace_now());
+            drop(h);
+            h = HostHarness::from_profile_dir(&fx.profile_dir);
+            assert_eq!(captured_argv(fx.home.path(), pane), [flag, "sess-1891"]);
+            h.app.close_pane_by_id(pane);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_team_member_resumes_with_its_definition_flags() {
+    let fx = AgentFocusFixture::new();
+    let _shell = capture_agent_argv(fx.home.path());
+    let mut h = HostHarness::from_profile_dir(&fx.profile_dir);
+    h.add_focused_terminal();
+    write_agent(&fx, "walker", "pi");
+    let settings = fx.profile_dir.join("agents/walker/settings.toml");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(&settings, text + "flags = [\"--tools\", \"read\"]\n").unwrap();
+    let dir = fx
+        .proj_dir
+        .join(crate::config::workspace_channel_dir())
+        .join("teams");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut team = crate::agent::team::builtin();
+    for member in &mut team.members {
+        member.harness = "script".into();
+        member.command = Some("true".into());
+    }
+    team.members[0].role = "walker".into();
+    team.members[0].harness = "pi".into();
+    team.members[0].command = None;
+    std::fs::write(dir.join("jury.toml"), toml::to_string(&team).unwrap()).unwrap();
+    h.app
+        .start_team(
+            &serde_json::json!({
+                "workspace": fx.proj_dir, "state_dir": fx.profile_dir, "name": "jury",
+                "question": "Choose", "out": fx.proj_dir.join("out"),
+            }),
+            &crate::agent::runs::AgentsCaller::Host {
+                ceiling: ["agents.review", "agents.ping", "agents.admin"]
+                    .iter()
+                    .map(|tool| crate::agent::runs::CeilingRow {
+                        tool: tool.to_string(),
+                        decision: crate::broker::Decision::Allow,
+                        duration: crate::broker::GrantDuration::Always,
+                        expires_at: None,
+                        bound_run: None,
+                    })
+                    .collect(),
+            },
+            fx.home.path().join("team-reply.json").to_str().unwrap(),
+        )
+        .unwrap();
+    let member = h.app.team_runs[0].members[0].0;
+    let tools = ["--tools".to_owned(), "read".to_owned()];
+    let started = captured_argv(fx.home.path(), member);
+    assert!(started.windows(2).any(|pair| pair == tools), "{started:?}");
+    terminal_mut(&mut h, member).agent_session_id = Some("sess-1891".into());
+    let record = terminal(&h, member)
+        .build_history_record(1, "test", fx.proj_dir.clone())
+        .unwrap();
+    let resumed = reopened_argv(&mut h, &fx, &record);
+    assert!(resumed.windows(2).any(|pair| pair == tools), "{resumed:?}");
+    assert!(
+        resumed.iter().any(|arg| arg.starts_with("You are walker.")),
+        "{resumed:?}"
+    );
+    assert_eq!(&resumed[resumed.len() - 2..], ["--session", "sess-1891"]);
+}
+
+#[test]
+fn definition_source_is_an_additive_record_field() {
+    use crate::agent::source::DefinitionSource;
+    let mut record = researcher_history_record(std::path::Path::new("/tmp"), "s", "pi");
+    for source in [
+        DefinitionSource::Global,
+        DefinitionSource::WorkspaceRoot("/work".into()),
+        DefinitionSource::Unbound,
+        DefinitionSource::Raw,
+    ] {
+        record.definition_source = Some(source);
+        let json = serde_json::to_value(&record).unwrap();
+        let back: crate::workspace::AgentHistoryRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+    }
+    // An old row has no source; a row from a newer build has fields this one
+    // does not know. Both load.
+    let old = serde_json::json!({"harness": "pi", "last_state": "idle"});
+    let old: crate::workspace::SavedAgentSession = serde_json::from_value(old).unwrap();
+    assert_eq!(old.definition_source, None);
+    let newer = serde_json::json!({"harness": "pi", "last_state": "idle", "unknown_field": {"a": 1}});
+    assert!(serde_json::from_value::<crate::workspace::SavedAgentSession>(newer).is_ok());
+    record.definition_source = None;
+    let mut json = serde_json::to_value(&record).unwrap();
+    assert!(json.get("definition_source").is_none());
+    json["unknown_field"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<crate::workspace::AgentHistoryRecord>(json.clone()).is_ok());
+    json["definition_source"] = serde_json::json!({"workspace_root": "../elsewhere"});
+    assert!(serde_json::from_value::<crate::workspace::AgentHistoryRecord>(json).is_err());
 }
