@@ -902,11 +902,11 @@ impl PlexiApp {
                         log::warn!("assistant_host_tool: worker dropped reply for '{name}'");
                     }
                 }
+                ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
                 // Capability-gated pane read/control request from a PGAP plugin
                 // (stint 0013/0014). routing.rs already checked panes.read /
                 // panes.control; execute it through the same handler CLI
                 // requests take over PLEXI_SOCKET.
-                ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
                 ViewCommand::Fleet(action) => match action {
                     crate::app::agents_view::FleetAction::Seen(id) => self.mark_agent_seen(id),
                     crate::app::agents_view::FleetAction::Dismiss(id) => {
