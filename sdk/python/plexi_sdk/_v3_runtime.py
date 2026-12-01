@@ -138,7 +138,7 @@ def _ai_message_wire(index: int, message) -> dict:
     """One ``AiQuery`` message on the wire. Accepts an ``AiMessage`` or a
     ``{"role", "content"}`` dict; anything else is a plugin bug, raised here.
     The error names only the index and type: message text is prompt content,
-    and the fatal report carrying this error is logged by the host."""
+    and the error report carrying this error is logged by the host."""
     if isinstance(message, effects.AiMessage):
         return {"role": message.role, "content": message.content}
     if isinstance(message, dict) and isinstance(message.get("role"), str) \
@@ -169,8 +169,8 @@ class PluginRuntime:
     def __init__(self, plugin_path: Path, launch_args: list[str] | None = None) -> None:
         self._plugin_root = plugin_path.parent
         self._module = _load_module(plugin_path)
-        # Which entry function the runtime is serving, for the fatal-error
-        # report. None while it runs its own code between plugin calls.
+        # Which entry function the runtime is serving, for an error report.
+        # None while it runs its own code between plugin calls.
         self._phase: str | None = None
         self._launch_args = launch_args or []
         # Per-scope state, keyed by declared scope name. The first entry of
@@ -238,6 +238,9 @@ class PluginRuntime:
             try:
                 self._handle(ev)
             except Exception as exc:
+                # What `update` and `view` raise is survived where they are
+                # called. Anything that reaches here ends the plugin: a failed
+                # `init`, exhausted memory, or a fault in the runtime itself.
                 # Queued behind whatever this event already emitted; the
                 # `finally` below flushes both before the process exits.
                 _exit_with_fatal_error(
@@ -495,7 +498,8 @@ class PluginRuntime:
             raise TypeError(f"PipeSend pipe must be a pipe name or handle, not {pipe!r}")
         # The value as it is now: the app may change the object it passed
         # before a waiting send goes out.
-        payload = json.loads(json.dumps(payload))
+        # A payload the wire refuses is refused here, not when it stops waiting.
+        payload = json.loads(_dump_line({"type": "pipe_send", "payload": payload}))["payload"]
         if isinstance(pipe, int):
             if pipe not in self._pipe_live:
                 self._drop_send(pipe, f"pipe handle {pipe} is not open (its connection closed or never existed)")
@@ -672,7 +676,10 @@ class PluginRuntime:
         init_effects = _v3_errors.call_entry(
             self._module, "init", tuple(size), self._launch_args
         )
-        self._apply_effects(init_effects)
+        refused = self._apply_effects(init_effects)
+        if refused:
+            raise refused[0]
+        self._tell_dropped_sends()
 
     def _handle_render(self, ev: dict) -> None:
         now = time.monotonic()
@@ -718,6 +725,12 @@ class PluginRuntime:
                 except _v3_errors.NonFiniteNumberError as field_error:
                     reason = str(field_error)
             _emit({"type": "render_refusal", "reason": reason})
+        except MemoryError:
+            raise
+        except Exception as error:
+            # The host keeps the last tree it was sent.
+            self._report_error(error)
+        self._phase = None
 
         _emit({"type": "frame_done", "frame_id": frame_id})
 
@@ -949,6 +962,11 @@ class PluginRuntime:
         except (_v3_errors.NonFiniteNumberError, _v3_errors.InvalidSelectListError) as error:
             _host_log("warn", f"refused list action view: {error}")
             _emit({"type": "list_action_tree", "serial": serial, "tree": None})
+        except MemoryError:
+            raise
+        except Exception as error:
+            self._report_error(error)
+            _emit({"type": "list_action_tree", "serial": serial, "tree": None})
         finally:
             self._set_state(in_view=False)
 
@@ -1071,10 +1089,39 @@ class PluginRuntime:
     def _dispatch(self, event, *, schedule_render: bool = True) -> None:
         self._set_state(in_view=False)
         self._phase = "update"
-        app_effects = _v3_errors.call_entry(self._module, "update", event)
-        self._apply_effects(app_effects)
+        try:
+            refused = self._apply_effects(
+                _v3_errors.call_entry(self._module, "update", event)
+            )
+        except MemoryError:
+            raise
+        except Exception as exc:
+            refused = [exc]
+            if isinstance(event, events.ToolCall):
+                # Nothing else will answer this call.
+                _emit({
+                    "type": "tool_result",
+                    "call_id": event.call_id,
+                    "error": f"{type(exc).__name__}: {_v3_errors.message_text(exc)}",
+                })
+        for exc in refused:
+            self._report_error(exc)
+        self._phase = None
+        self._tell_dropped_sends()
         if schedule_render:
             _emit({"type": "schedule_render", "after_ms": 16})
+
+    def _report_error(self, exc: Exception) -> None:
+        """Tell the host about an exception the plugin outlives."""
+        _emit({
+            "type": "plugin_error",
+            **_v3_errors.fatal_error_fields(
+                exc,
+                phase=self._phase or "runtime",
+                plugin_root=self._plugin_root,
+                module=self._module,
+            ),
+        })
 
     def _visible_save(self, scope: str) -> _PendingSave | None:
         base = self._state_save_base(scope)
@@ -1128,275 +1175,286 @@ class PluginRuntime:
             "this key only with PersistState."
         )
 
-    def _apply_effects(self, app_effects) -> None:
+    def _apply_effects(self, app_effects) -> list[Exception]:
+        """Apply each effect or refuse it, in order, and return the refusals."""
+        # An `update` that yields its effects must finish before any applies.
+        app_effects = list(app_effects or [])
+        refused: list[Exception] = []
         state_changed = False
-        # Raised once the list is applied, so it never costs the plugin a save.
-        conflict: _v3_errors.StateKeyConflictError | None = None
-        for effect in app_effects or []:
-            if isinstance(effect, effects.SetState):
-                scope = self._resolve_scope(effect.scope)
-                paths = _v3_state._state_paths(effect.data)
-                if refused := self._state_key_conflict(scope, paths, self._persisted_paths[scope]):
-                    conflict = conflict or refused
-                    continue
-                self._merge_state_effect(self._pane_values[scope], effect.data)
-                state_changed = True
-            elif isinstance(effect, effects.PersistState):
-                scope = self._resolve_scope(effect.scope)
-                paths = _v3_state._state_paths(effect.data)
-                conflict = conflict or self._state_key_conflict(
-                    scope, paths, _v3_state._state_paths(self._pane_values[scope])
-                )
-                self._persisted_paths[scope] |= paths
-                base = self._state_save_base(scope)
-                predecessor = self._visible_save(scope)
-                observed = predecessor.observed_revision if predecessor else base[2]
-                attempted = deepcopy(effect.data)
-                snapshot = deepcopy(predecessor.payload if predecessor else self._confirmed_values[scope])
-                self._merge_state_effect(snapshot, attempted)
-                save = _PendingSave(self._next_save_id, base, observed, snapshot, attempted)
-                self._pending_saves[scope].append(save)
-                self._next_save_id += 1
-                request = {
-                    "type": "save_plugin_state",
-                    "scope": scope,
-                    "binding": base[0],
-                    "save_id": save.save_id,
-                    "expected_revision": observed,
-                    "payload": snapshot,
-                }
-                if predecessor is not None:
-                    request["predecessor_save_id"] = predecessor.save_id
-                _emit(request)
-                _flush_emit_batch()
-                state_changed = True
-            elif isinstance(effect, effects.SetStatus):
-                _emit({"type": "status_summary", "text": effect.text})
-            elif isinstance(effect, effects.SetTitle):
-                _emit({"type": "set_title", "title": effect.title})
-            elif isinstance(effect, effects.SetTimer):
-                _emit({
-                    "type": "set_timer",
-                    "timer_id": str(effect.id),
-                    "after_ms": int(effect.delay_ms),
-                    "repeat": bool(effect.repeat),
-                })
-            elif isinstance(effect, effects.CancelTimer):
-                _emit({"type": "cancel_timer", "timer_id": str(effect.id)})
-            elif isinstance(effect, effects.SetSchedulerMode):
-                payload: dict = {"type": "set_scheduler_mode", "mode": effect.mode}
-                if effect.fps is not None:
-                    payload["fps"] = int(effect.fps)
-                _emit(payload)
-            elif isinstance(effect, effects.HttpFetch):
-                req_id = effect.request_id or effect.tag or str(uuid.uuid4())
-                if effect.tag:
-                    self._http_tags[req_id] = effect.tag
-                payload = {
-                    "type": "http_request",
-                    "request_id": req_id,
-                    "method": effect.method,
-                    "url": effect.resolved_url(),
-                }
-                if effect.headers:
-                    payload["headers"] = effect.headers
-                if effect.body is not None:
-                    payload["body"] = (
-                        effect.body.decode("utf-8", errors="replace")
-                        if isinstance(effect.body, (bytes, bytearray))
-                        else str(effect.body)
-                    )
-                _emit(payload)
-            elif isinstance(effect, effects.McpConnect):
-                _emit({
-                    "type": "mcp_connect",
-                    "request_id": effect.request_id,
-                    "server_id": effect.server_id,
-                })
-            elif isinstance(effect, effects.McpSend):
-                # Serialized here, not host-side: the app owns the MCP
-                # protocol, and the transport only moves lines.
-                line = json.dumps(effect.message, separators=(",", ":"))
-                if "\n" in line:
-                    raise ValueError(
-                        "McpSend.message serializes to a string containing a newline; "
-                        "JSON-RPC framing is line-delimited and the message would split"
-                    )
-                _emit({
-                    "type": "mcp_send",
-                    "server_id": effect.server_id,
-                    "message": line,
-                })
-            elif isinstance(effect, effects.McpDisconnect):
-                _emit({"type": "mcp_disconnect", "server_id": effect.server_id})
-            elif isinstance(effect, effects.CliOperation):
-                if not isinstance(effect.values, dict):
-                    raise TypeError(
-                        "CliOperation.values must be a dict of typed slot values, got "
-                        f"{type(effect.values).__name__}"
-                    )
-                _emit({
-                    "type": "cli_operation",
-                    "request_id": effect.request_id,
-                    "operation_id": effect.operation_id,
-                    "values": effect.values,
-                })
-            elif isinstance(effect, effects.CliOperationCancel):
-                _emit({"type": "cli_operation_cancel", "request_id": effect.request_id})
-            elif isinstance(effect, effects.FileRead):
-                _emit({"type": "file_read", "path": effect.path})
-            elif isinstance(effect, effects.OpenFilePicker):
-                _emit({
-                    "type": "open_file_picker",
-                    "request_id": effect.request_id,
-                    "filter": list(effect.filter),
-                    "multiple": bool(effect.multiple),
-                    "mode": effect.mode,
-                })
-            elif isinstance(effect, effects.FileWrite):
-                content = effect.content
-                if not isinstance(content, (bytes, bytearray)):
-                    raise TypeError(
-                        "FileWrite.content must be bytes, got "
-                        f"{type(content).__name__}; encode text with .encode()"
-                    )
-                if len(content) > effects.MAX_FILE_IO_BYTES:
-                    raise ValueError(
-                        f"FileWrite payload is {len(content)} bytes, over the "
-                        f"{effects.MAX_FILE_IO_BYTES}-byte per-call file I/O limit"
-                    )
-                # Base64 keeps arbitrary bytes intact across the JSON bridge;
-                # the host decodes `content_b64` and writes binary-exact.
-                _emit({
-                    "type": "file_write",
-                    "path": effect.path,
-                    "content_b64": base64.b64encode(bytes(content)).decode("ascii"),
-                })
-            elif isinstance(effect, effects.ReadPermissionDecisions):
-                _emit({"type": "read_permission_decisions"})
-            elif isinstance(effect, effects.PermissionDecision):
-                _emit({
-                    "type": "permission_decision",
-                    "id": effect.id,
-                    "action": effect.action,
-                })
-            elif isinstance(effect, effects.ReadHostLog):
-                _emit({"type": "read_host_log", "max_bytes": int(effect.max_bytes)})
-            elif isinstance(effect, effects.RequestCapability):
-                _emit({
-                    "type": "capability_request",
-                    "request_id": str(uuid.uuid4()),
-                    "capability": effect.name,
-                })
-            elif isinstance(effect, effects.CloseSelf):
-                _emit({"type": "close_self"})
-            elif isinstance(effect, effects.ExposeTools):
-                _emit({
-                    "type": "expose_tools",
-                    "tools": [
-                        {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "input_schema": tool.input_schema,
-                            "output_schema": tool.output_schema,
-                            "timeout_ms": tool.timeout_ms,
-                            "read_only": tool.read_only,
-                        }
-                        for tool in effect.tools
-                    ],
-                })
-            elif isinstance(effect, effects.ToolResult):
-                payload = {"type": "tool_result", "call_id": effect.call_id}
-                if effect.output_json is not None:
-                    payload["output_json"] = effect.output_json
-                if effect.error is not None:
-                    payload["error"] = effect.error
-                if effect.error_code is not None:
-                    payload["error_code"] = effect.error_code
-                _emit(payload)
-            elif isinstance(effect, effects.DeclareEventStreams):
-                _emit({
-                    "type": "declare_event_streams",
-                    "streams": [
-                        {
-                            "name": stream.name,
-                            "schema_json": stream.schema_json,
-                            "description": stream.description,
-                        }
-                        for stream in effect.streams
-                    ],
-                })
-            elif isinstance(effect, effects.EmitEvent):
-                _emit({
-                    "type": "emit_event",
-                    "event": effect.event,
-                    "actor": effect.actor,
-                    "actor_id": effect.actor_id,
-                    "caused_by": effect.caused_by,
-                    "summary": effect.summary,
-                    "resource_id": effect.resource_id,
-                    "resource_scope": effect.resource_scope,
-                    "revision_after": effect.revision_after,
-                    "payload_json": effect.payload_json,
-                    "state_ref": effect.state_ref,
-                    "revision_before": effect.revision_before,
-                    "rollback_token": effect.rollback_token,
-                    "changed_resources": effect.changed_resources,
-                    "suggested_trigger": effect.suggested_trigger,
-                })
-            elif isinstance(effect, effects.SubscribeEventStreams):
-                _emit({
-                    "type": "subscribe_event_streams",
-                    "request_id": effect.request_id,
-                    "plugin_id": effect.plugin_id,
-                    "event_names": effect.event_names,
-                    "payload_mode": effect.payload_mode,
-                    "trigger_mode": effect.trigger_mode,
-                    "resource_id": effect.resource_id,
-                })
-            elif isinstance(effect, effects.UnsubscribeEventStreams):
-                _emit({
-                    "type": "unsubscribe_event_streams",
-                    "request_id": effect.request_id,
-                    "subscription_id": effect.subscription_id,
-                })
-            elif isinstance(effect, effects.PipeOpenDirected):
-                pipe_id = str(effect.pipe_id)
-                # Checked again here: the effect may have been changed after
-                # it was made. A request is never recorded for a name the
-                # host would refuse.
-                effects.PipeOpenDirected(pipe_id, effect.target_pane_id)
-                self._next_pipe_request += 1
-                request_id = f"pipe-{self._next_pipe_request}"
-                # Sends by this name from here on belong to this request.
-                self._pipe_requests[request_id] = (pipe_id, [])
-                self._pipe_names[pipe_id] = request_id
-                _emit({
-                    "type": "pipe_open_directed",
-                    "request_id": request_id,
-                    "pipe_id": pipe_id,
-                    "target_pane_id": int(effect.target_pane_id),
-                })
-            elif isinstance(effect, effects.PipeSend):
-                self._pipe_send(effect.pipe, effect.payload)
-            elif isinstance(effect, effects.AiQuery):
-                _emit({
-                    "type": "ai_query",
-                    "request_id": str(effect.request_id),
-                    "mode": effect.mode,
-                    "system": effect.system,
-                    "messages": [_ai_message_wire(i, m) for i, m in enumerate(effect.messages)],
-                })
-            else:
-                raise TypeError(
-                    f"plugin {self._plugin_id!r}: update() returned "
-                    f"{type(effect).__name__}, which is not a supported effect"
-                )
+        for effect in app_effects:
+            state_changed |= isinstance(effect, (effects.SetState, effects.PersistState))
+            try:
+                self._apply_effect(effect)
+            except MemoryError:
+                raise
+            except Exception as exc:
+                refused.append(exc)
         if state_changed:
             self._set_state(in_view=False)
-        if conflict is not None:
-            raise conflict
-        self._tell_dropped_sends()
+        return refused
+
+    def _apply_effect(self, effect) -> None:
+        """Apply one effect. Emit before recording: a message that cannot be
+        sent then leaves nothing recorded for it."""
+        if isinstance(effect, effects.SetState):
+            scope = self._resolve_scope(effect.scope)
+            paths = _v3_state._state_paths(effect.data)
+            if conflict := self._state_key_conflict(scope, paths, self._persisted_paths[scope]):
+                raise conflict
+            self._merge_state_effect(self._pane_values[scope], effect.data)
+        elif isinstance(effect, effects.PersistState):
+            scope = self._resolve_scope(effect.scope)
+            paths = _v3_state._state_paths(effect.data)
+            base = self._state_save_base(scope)
+            predecessor = self._visible_save(scope)
+            observed = predecessor.observed_revision if predecessor else base[2]
+            attempted = deepcopy(effect.data)
+            snapshot = deepcopy(predecessor.payload if predecessor else self._confirmed_values[scope])
+            self._merge_state_effect(snapshot, attempted)
+            save = _PendingSave(self._next_save_id, base, observed, snapshot, attempted)
+            request = {
+                "type": "save_plugin_state",
+                "scope": scope,
+                "binding": base[0],
+                "save_id": save.save_id,
+                "expected_revision": observed,
+                "payload": snapshot,
+            }
+            if predecessor is not None:
+                request["predecessor_save_id"] = predecessor.save_id
+            _emit(request)
+            conflict = self._state_key_conflict(
+                scope, paths, _v3_state._state_paths(self._pane_values[scope])
+            )
+            self._persisted_paths[scope] |= paths
+            self._pending_saves[scope].append(save)
+            self._next_save_id += 1
+            _flush_emit_batch()
+            if conflict is not None:
+                # A conflict never costs the plugin a save.
+                raise conflict
+        elif isinstance(effect, effects.SetStatus):
+            _emit({"type": "status_summary", "text": effect.text})
+        elif isinstance(effect, effects.SetTitle):
+            _emit({"type": "set_title", "title": effect.title})
+        elif isinstance(effect, effects.SetTimer):
+            _emit({
+                "type": "set_timer",
+                "timer_id": str(effect.id),
+                "after_ms": int(effect.delay_ms),
+                "repeat": bool(effect.repeat),
+            })
+        elif isinstance(effect, effects.CancelTimer):
+            _emit({"type": "cancel_timer", "timer_id": str(effect.id)})
+        elif isinstance(effect, effects.SetSchedulerMode):
+            payload: dict = {"type": "set_scheduler_mode", "mode": effect.mode}
+            if effect.fps is not None:
+                payload["fps"] = int(effect.fps)
+            _emit(payload)
+        elif isinstance(effect, effects.HttpFetch):
+            req_id = effect.request_id or effect.tag or str(uuid.uuid4())
+            payload = {
+                "type": "http_request",
+                "request_id": req_id,
+                "method": effect.method,
+                "url": effect.resolved_url(),
+            }
+            if effect.headers:
+                payload["headers"] = effect.headers
+            if effect.body is not None:
+                payload["body"] = (
+                    effect.body.decode("utf-8", errors="replace")
+                    if isinstance(effect.body, (bytes, bytearray))
+                    else str(effect.body)
+                )
+            _emit(payload)
+            if effect.tag:
+                self._http_tags[req_id] = effect.tag
+        elif isinstance(effect, effects.McpConnect):
+            _emit({
+                "type": "mcp_connect",
+                "request_id": effect.request_id,
+                "server_id": effect.server_id,
+            })
+        elif isinstance(effect, effects.McpSend):
+            # Serialized here, not host-side: the app owns the MCP
+            # protocol, and the transport only moves lines.
+            line = json.dumps(effect.message, separators=(",", ":"))
+            if "\n" in line:
+                raise ValueError(
+                    "McpSend.message serializes to a string containing a newline; "
+                    "JSON-RPC framing is line-delimited and the message would split"
+                )
+            _emit({
+                "type": "mcp_send",
+                "server_id": effect.server_id,
+                "message": line,
+            })
+        elif isinstance(effect, effects.McpDisconnect):
+            _emit({"type": "mcp_disconnect", "server_id": effect.server_id})
+        elif isinstance(effect, effects.CliOperation):
+            if not isinstance(effect.values, dict):
+                raise TypeError(
+                    "CliOperation.values must be a dict of typed slot values, got "
+                    f"{type(effect.values).__name__}"
+                )
+            _emit({
+                "type": "cli_operation",
+                "request_id": effect.request_id,
+                "operation_id": effect.operation_id,
+                "values": effect.values,
+            })
+        elif isinstance(effect, effects.CliOperationCancel):
+            _emit({"type": "cli_operation_cancel", "request_id": effect.request_id})
+        elif isinstance(effect, effects.FileRead):
+            _emit({"type": "file_read", "path": effect.path})
+        elif isinstance(effect, effects.OpenFilePicker):
+            _emit({
+                "type": "open_file_picker",
+                "request_id": effect.request_id,
+                "filter": list(effect.filter),
+                "multiple": bool(effect.multiple),
+                "mode": effect.mode,
+            })
+        elif isinstance(effect, effects.FileWrite):
+            content = effect.content
+            if not isinstance(content, (bytes, bytearray)):
+                raise TypeError(
+                    "FileWrite.content must be bytes, got "
+                    f"{type(content).__name__}; encode text with .encode()"
+                )
+            if len(content) > effects.MAX_FILE_IO_BYTES:
+                raise ValueError(
+                    f"FileWrite payload is {len(content)} bytes, over the "
+                    f"{effects.MAX_FILE_IO_BYTES}-byte per-call file I/O limit"
+                )
+            # Base64 keeps arbitrary bytes intact across the JSON bridge;
+            # the host decodes `content_b64` and writes binary-exact.
+            _emit({
+                "type": "file_write",
+                "path": effect.path,
+                "content_b64": base64.b64encode(bytes(content)).decode("ascii"),
+            })
+        elif isinstance(effect, effects.ReadPermissionDecisions):
+            _emit({"type": "read_permission_decisions"})
+        elif isinstance(effect, effects.PermissionDecision):
+            _emit({
+                "type": "permission_decision",
+                "id": effect.id,
+                "action": effect.action,
+            })
+        elif isinstance(effect, effects.ReadHostLog):
+            _emit({"type": "read_host_log", "max_bytes": int(effect.max_bytes)})
+        elif isinstance(effect, effects.RequestCapability):
+            _emit({
+                "type": "capability_request",
+                "request_id": str(uuid.uuid4()),
+                "capability": effect.name,
+            })
+        elif isinstance(effect, effects.CloseSelf):
+            _emit({"type": "close_self"})
+        elif isinstance(effect, effects.ExposeTools):
+            _emit({
+                "type": "expose_tools",
+                "tools": [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                        "output_schema": tool.output_schema,
+                        "timeout_ms": tool.timeout_ms,
+                        "read_only": tool.read_only,
+                    }
+                    for tool in effect.tools
+                ],
+            })
+        elif isinstance(effect, effects.ToolResult):
+            payload = {"type": "tool_result", "call_id": effect.call_id}
+            if effect.output_json is not None:
+                payload["output_json"] = effect.output_json
+            if effect.error is not None:
+                payload["error"] = effect.error
+            if effect.error_code is not None:
+                payload["error_code"] = effect.error_code
+            _emit(payload)
+        elif isinstance(effect, effects.DeclareEventStreams):
+            _emit({
+                "type": "declare_event_streams",
+                "streams": [
+                    {
+                        "name": stream.name,
+                        "schema_json": stream.schema_json,
+                        "description": stream.description,
+                    }
+                    for stream in effect.streams
+                ],
+            })
+        elif isinstance(effect, effects.EmitEvent):
+            _emit({
+                "type": "emit_event",
+                "event": effect.event,
+                "actor": effect.actor,
+                "actor_id": effect.actor_id,
+                "caused_by": effect.caused_by,
+                "summary": effect.summary,
+                "resource_id": effect.resource_id,
+                "resource_scope": effect.resource_scope,
+                "revision_after": effect.revision_after,
+                "payload_json": effect.payload_json,
+                "state_ref": effect.state_ref,
+                "revision_before": effect.revision_before,
+                "rollback_token": effect.rollback_token,
+                "changed_resources": effect.changed_resources,
+                "suggested_trigger": effect.suggested_trigger,
+            })
+        elif isinstance(effect, effects.SubscribeEventStreams):
+            _emit({
+                "type": "subscribe_event_streams",
+                "request_id": effect.request_id,
+                "plugin_id": effect.plugin_id,
+                "event_names": effect.event_names,
+                "payload_mode": effect.payload_mode,
+                "trigger_mode": effect.trigger_mode,
+                "resource_id": effect.resource_id,
+            })
+        elif isinstance(effect, effects.UnsubscribeEventStreams):
+            _emit({
+                "type": "unsubscribe_event_streams",
+                "request_id": effect.request_id,
+                "subscription_id": effect.subscription_id,
+            })
+        elif isinstance(effect, effects.PipeOpenDirected):
+            pipe_id = str(effect.pipe_id)
+            # Checked again here: the effect may have been changed after
+            # it was made. A request is never recorded for a name the
+            # host would refuse.
+            effects.PipeOpenDirected(pipe_id, effect.target_pane_id)
+            request_id = f"pipe-{self._next_pipe_request + 1}"
+            _emit({
+                "type": "pipe_open_directed",
+                "request_id": request_id,
+                "pipe_id": pipe_id,
+                "target_pane_id": int(effect.target_pane_id),
+            })
+            self._next_pipe_request += 1
+            # Sends by this name from here on belong to this request.
+            self._pipe_requests[request_id] = (pipe_id, [])
+            self._pipe_names[pipe_id] = request_id
+        elif isinstance(effect, effects.PipeSend):
+            self._pipe_send(effect.pipe, effect.payload)
+        elif isinstance(effect, effects.AiQuery):
+            _emit({
+                "type": "ai_query",
+                "request_id": str(effect.request_id),
+                "mode": effect.mode,
+                "system": effect.system,
+                "messages": [_ai_message_wire(i, m) for i, m in enumerate(effect.messages)],
+            })
+        else:
+            raise TypeError(
+                f"plugin {self._plugin_id!r}: update() returned "
+                f"{type(effect).__name__}, which is not a supported effect"
+            )
 
     @staticmethod
     def _merge_state_effect(scoped: dict, updates: dict) -> None:

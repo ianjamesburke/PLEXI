@@ -10,7 +10,7 @@ handles every constant compared against `t` in PluginRuntime._handle: a
         host-to-guest message the runtime dispatches on.
 effect_classes every class defined in plexi_sdk/effects.py.
 effect_arms    every `effects.X` named in a non-raising isinstance() arm of
-        PluginRuntime._apply_effects: the effects the live runtime executes.
+        PluginRuntime._apply_effect: the effects the live runtime executes.
 effect_refused same, for arms whose body raises: effects refused loudly.
         Also fails if the chain lacks a raising final `else`.
 
@@ -30,16 +30,14 @@ EFFECTS = SDK / "effects.py"
 
 def _ends_in_raising_else(fn: ast.FunctionDef) -> bool:
     """True when the effect if/elif chain ends in an `else` that raises."""
-    for node in ast.walk(fn):
-        if isinstance(node, ast.For):
-            chain = next((n for n in node.body if isinstance(n, ast.If)), None)
-            while chain is not None:
-                if not chain.orelse:
-                    return False
-                if len(chain.orelse) == 1 and isinstance(chain.orelse[0], ast.If):
-                    chain = chain.orelse[0]
-                    continue
-                return any(isinstance(stmt, ast.Raise) for stmt in chain.orelse)
+    chain = next((n for n in fn.body if isinstance(n, ast.If)), None)
+    while chain is not None:
+        if not chain.orelse:
+            return False
+        if len(chain.orelse) == 1 and isinstance(chain.orelse[0], ast.If):
+            chain = chain.orelse[0]
+            continue
+        return any(isinstance(stmt, ast.Raise) for stmt in chain.orelse)
     return False
 
 
@@ -93,12 +91,12 @@ def main() -> int:
             for cls in tree.body
             if isinstance(cls, ast.ClassDef) and cls.name == "PluginRuntime"
             for fn in cls.body
-            if isinstance(fn, ast.FunctionDef) and fn.name == "_apply_effects"
+            if isinstance(fn, ast.FunctionDef) and fn.name == "_apply_effect"
         ),
         None,
     )
     if apply is None:
-        sys.exit(f"{RUNTIME}: PluginRuntime._apply_effects not found")
+        sys.exit(f"{RUNTIME}: PluginRuntime._apply_effect not found")
     arms, refused = set(), set()
     for node in ast.walk(apply):
         if not (
@@ -119,7 +117,7 @@ def main() -> int:
         raises = any(isinstance(stmt, ast.Raise) for stmt in node.body)
         (refused if raises else arms).update(names)
     if not _ends_in_raising_else(apply):
-        sys.exit(f"{RUNTIME}: _apply_effects has no raising final else for unknown effects")
+        sys.exit(f"{RUNTIME}: _apply_effect has no raising final else for unknown effects")
     print(
         json.dumps(
             {

@@ -617,7 +617,7 @@ fn run_without_time_limit<T>(store: &mut Store<T>) {
 #[derive(Debug, Error)]
 pub enum WasmPythonError {
     /// The plugin's own code raised; the text is the SDK runtime's structured
-    /// report, headline first (`fatal_error::GuestFatalError::report`).
+    /// report, headline first (`fatal_error::GuestError::report`).
     #[error("{0}")]
     PluginRaised(String),
     #[error("runtime.python_compat requires a .py or .pyc entry, got '{entry}'")]
@@ -1399,22 +1399,26 @@ impl HeadlessPythonSession {
 
     /// Drain the guest and feed its messages to `matches` in order, stopping at
     /// the first match; later messages stay queued for the next wait. A
-    /// `fatal_error` ends the wait with the plugin's own exception, so the
-    /// caller leads with it instead of a bare death notice.
+    /// `fatal_error` or `plugin_error` ends the wait with the plugin's own
+    /// exception, so the caller leads with it instead of a bare death notice:
+    /// a live pane outlives a `plugin_error`, a headless run must fail on it.
     fn take_until(
         &mut self,
         matches: &mut impl FnMut(&Value) -> bool,
     ) -> Result<bool, WasmPythonError> {
         self.inbox.extend(self.runtime.drain_messages()?);
         while let Some(message) = self.inbox.pop_front() {
-            if message.get("type").and_then(Value::as_str) == Some("fatal_error") {
-                let fatal = fatal_error::GuestFatalError::decode(&self.plugin_id, &message)
+            if matches!(
+                message.get("type").and_then(Value::as_str),
+                Some("fatal_error" | "plugin_error")
+            ) {
+                let error = fatal_error::GuestError::decode(&self.plugin_id, &message)
                     .map_err(WasmPythonError::BridgeJson)?;
                 log::info!(
-                    "python_compat: headless guest reported a fatal error: {}",
-                    fatal.headline()
+                    "python_compat: headless guest reported an error: {}",
+                    error.headline()
                 );
-                return Err(WasmPythonError::PluginRaised(fatal.report()));
+                return Err(WasmPythonError::PluginRaised(error.report()));
             }
             if matches(&message) {
                 return Ok(true);
@@ -4370,7 +4374,6 @@ impl LivePythonPane {
                             self.awaiting_reload_frame = false;
                             self.list_selections = ListSelections::default();
                             self.failures.reloading = false;
-                            self.failures.latest = None;
                         } else if let Some(tree) = &self.tree {
                             self.list_selections.retain(&tree.tree);
                         }
@@ -4414,7 +4417,7 @@ impl LivePythonPane {
             }
             Some("status_summary") => {}
             Some("fatal_error") => {
-                match fatal_error::GuestFatalError::decode(&self.plugin_id, &message) {
+                match fatal_error::GuestError::decode(&self.plugin_id, &message) {
                     Ok(fatal) => {
                         let headline = fatal.headline();
                         self.failures.record_with_message(
@@ -4428,6 +4431,29 @@ impl LivePythonPane {
                     Err(error) => self.set_error(error, "The Python SDK reported a fatal error."),
                 }
                 self.dropped_after_fatal = Some(0);
+            }
+            Some("plugin_error") => {
+                if self.failures.latest.is_none() {
+                    log::info!(
+                        "plugin::{}: keeps running after its own error",
+                        self.plugin_id
+                    );
+                }
+                self.failures.reloading = false;
+                match fatal_error::GuestError::decode(&self.plugin_id, &message) {
+                    Ok(error) => self.failures.record_with_message(
+                        &self.plugin_id,
+                        &error.headline(),
+                        error.traceback(),
+                        Some(error.pane_message()),
+                    ),
+                    Err(error) => self.failures.record(
+                        &self.plugin_id,
+                        &error,
+                        "The Python SDK reported an error.",
+                    ),
+                }
+                self.request_repaint();
             }
             _ => match plugin_command_from_python_message(&self.plugin_id, &message) {
                 Ok(Some(mut command)) => {

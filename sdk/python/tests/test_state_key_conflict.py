@@ -2,7 +2,7 @@
 
 A pane value hides the saved value under the same key, so `state.get` would
 keep showing it after an outside edit or the plugin's own save. The runtime
-ends the plugin with an error naming the key and the scope instead.
+reports an error naming the key and the scope instead.
 """
 
 import json
@@ -64,19 +64,21 @@ def _run(plugin: Path, *, scopes=SCOPES, states=None) -> list[dict]:
     return [json.loads(line) for line in proc.stdout.splitlines()]
 
 
-def _of_type(messages, kind):
-    return [message for message in messages if message["type"] == kind]
+def _of_type(messages, *kinds):
+    return [message for message in messages if message["type"] in kinds]
 
 
 def _assert_refused(messages, *, key, scope, phase):
-    fatal, = _of_type(messages, "fatal_error")
-    assert fatal["exception"] == "StateKeyConflictError"
-    assert fatal["phase"] == phase
-    assert fatal["file"] == "main.py" and fatal["line"]
-    assert key in fatal["message"] and f"scope '{scope}'" in fatal["message"]
+    error, = _of_type(messages, "fatal_error", "plugin_error")
+    # Only a failed start ends the plugin.
+    assert error["type"] == ("fatal_error" if phase == "init" else "plugin_error")
+    assert error["exception"] == "StateKeyConflictError"
+    assert error["phase"] == phase
+    assert error["file"] == "main.py" and error["line"]
+    assert key in error["message"] and f"scope '{scope}'" in error["message"]
     refusal, = [m for m in _of_type(messages, "log") if m["level"] == "info"]
     assert key in refusal["message"] and f"scope '{scope}'" in refusal["message"]
-    assert not _of_type(messages, "frame_done"), "the conflict must end the run, not a later frame"
+    assert bool(_of_type(messages, "frame_done")) == (phase == "update")
 
 
 @pytest.mark.parametrize("declared", [None, *SCOPES])
@@ -143,13 +145,13 @@ def test_the_other_effects_in_the_list_keep_their_order(tmp_path):
         'SetTitle("before"), SetState({"k": 2}), SetTitle("after"), PersistState({"other": 3})',
     ))
     title, save = "set_title", "save_plugin_state"
-    sent = [m for m in messages if m["type"] in (title, save, "fatal_error")]
-    assert [m["type"] for m in sent] == [save, title, title, save, "fatal_error"]
+    sent = _of_type(messages, title, save, "plugin_error")
+    assert [m["type"] for m in sent] == [save, title, title, save, "plugin_error"]
     assert [m["title"] for m in _of_type(sent, title)] == ["before", "after"]
     assert sent[3]["payload"] == {"k": 1, "other": 3}
 
 
-def test_a_conflict_ends_the_run_exactly_like_any_exception_in_update(tmp_path):
+def test_a_conflict_is_reported_exactly_like_any_exception_in_update(tmp_path):
     conflict = _run(_write_plugin(tmp_path, 'PersistState({"k": 1})', 'SetState({"k": 2})'))
     ordinary = _run(_write_plugin(tmp_path, 'PersistState({"k": 1})', "1 / 0"))
 
@@ -172,7 +174,7 @@ def test_a_conflict_ends_the_run_exactly_like_any_exception_in_update(tmp_path):
 ])
 def test_separate_keys_stay_allowed(tmp_path, effects):
     messages = _run(_write_plugin(tmp_path, effects))
-    assert not _of_type(messages, "fatal_error")
+    assert not _of_type(messages, "fatal_error", "plugin_error")
     assert _of_type(messages, "frame_done")
 
 
@@ -190,7 +192,7 @@ def test_set_state_over_a_loaded_key_the_plugin_never_persists_is_allowed(tmp_pa
         _write_plugin(tmp_path, 'SetState({"k": 1}), PersistState({"other": 2})'),
         states={"global": {"k": "in the file"}},
     )
-    assert not _of_type(messages, "fatal_error")
+    assert not _of_type(messages, "fatal_error", "plugin_error")
     save, = _of_type(messages, "save_plugin_state")
     assert save["payload"] == {"k": "in the file", "other": 2}
 
@@ -207,8 +209,8 @@ def _runtime(tmp_path, monkeypatch, scope):
         "scope": scope, "source": "saved", "save_id": 1,
         "state_generation": 0, "payload": {"k": "mine"},
     })
-    with pytest.raises(ValueError, match=f"'k'.*scope '{scope}'"):
-        runtime._apply_effects([SetState({"k": "temporary"}, scope=scope)])
+    refused, = runtime._apply_effects([SetState({"k": "temporary"}, scope=scope)])
+    assert "'k'" in str(refused) and f"scope '{scope}'" in str(refused)
     return runtime
 
 

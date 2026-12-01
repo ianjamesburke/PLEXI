@@ -57,7 +57,7 @@ fn write_ai_plugin(dir: &std::path::Path, declares_ai_query: bool) {
          \x20       _, mode, text = event.handler_id.split(\":\", 2)\n\
          \x20       return [AiQuery(\"q1\", mode, \"be brief\", [AiMessage(\"user\", text)])]\n\
          \x20   if isinstance(event, UiAction) and event.handler_id == \"crash\":\n\
-         \x20       raise RuntimeError(\"crash\")\n\
+         \x20       raise MemoryError(\"crash\")\n\
          \x20   if isinstance(event, UiAction) and event.handler_id == \"request\":\n\
          \x20       return [RequestCapability(\"ai.query\")]\n\
          \x20   if isinstance(event, (CapabilityGranted, CapabilityDenied)):\n\

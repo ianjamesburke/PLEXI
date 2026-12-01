@@ -1,4 +1,6 @@
-"""A plugin exception reaches the host as one structured `fatal_error` message.
+"""A plugin exception reaches the host as one structured error report:
+`fatal_error` when it ends the plugin, `plugin_error` when the plugin outlives
+it (test_plugin_survives_error.py owns which is which).
 
 Stint 1328: the runtime used to die with a raw CPython traceback on stderr, so
 every surface that reported it led with "plugin exited before responding" and
@@ -65,10 +67,18 @@ def _run_plugin(tmp_path: Path, source: str, extra_files: dict[str, str] | None 
     return messages, proc.stderr, proc.returncode
 
 
+def _only(messages: list[dict], kind: str) -> dict:
+    reports = [m for m in messages if m.get("type") in ("fatal_error", "plugin_error")]
+    assert [m["type"] for m in reports] == [kind], f"expected one {kind}, got {messages!r}"
+    return reports[0]
+
+
 def _fatal(messages: list[dict]) -> dict:
-    fatals = [m for m in messages if m.get("type") == "fatal_error"]
-    assert len(fatals) == 1, f"expected exactly one fatal_error, got {messages!r}"
-    return fatals[0]
+    return _only(messages, "fatal_error")
+
+
+def _survived(messages: list[dict]) -> dict:
+    return _only(messages, "plugin_error")
 
 
 def _line_of(source: str, needle: str) -> int:
@@ -87,15 +97,15 @@ def test_state_set_inside_view_names_the_plugin_line(tmp_path):
         """
     )
     messages, stderr, returncode = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["phase"] == "view"
-    assert fatal["file"] == "main.py"
-    assert fatal["line"] == _line_of(source, 'state.set("last", "x")')
-    assert fatal["exception"] == "RuntimeError"
-    assert fatal["message"] == (
+    error = _survived(messages)
+    assert error["phase"] == "view"
+    assert error["file"] == "main.py"
+    assert error["line"] == _line_of(source, 'state.set("last", "x")')
+    assert error["exception"] == "RuntimeError"
+    assert error["message"] == (
         "state.set() called inside view() - return SetState from update() instead"
     )
-    assert returncode != 0
+    assert returncode == 0
     assert "Traceback" not in stderr, "the traceback rides the structured message, not stderr"
 
 
@@ -121,13 +131,13 @@ def test_bad_badge_color_names_the_innermost_plugin_frame(tmp_path):
     messages, _stderr, _rc = _run_plugin(
         tmp_path, source, {"plugin/__init__.py": "", "plugin/ui.py": helper}
     )
-    fatal = _fatal(messages)
-    assert fatal["phase"] == "view"
-    assert fatal["file"] == "plugin/ui.py"
-    assert fatal["line"] == _line_of(helper, 'Badge("hi", color="blue")')
-    assert fatal["exception"] == "ValueError"
-    assert fatal["message"].startswith("Badge color must be one of")
-    assert "got 'blue'" in fatal["message"]
+    error = _survived(messages)
+    assert error["phase"] == "view"
+    assert error["file"] == "plugin/ui.py"
+    assert error["line"] == _line_of(helper, 'Badge("hi", color="blue")')
+    assert error["exception"] == "ValueError"
+    assert error["message"].startswith("Badge color must be one of")
+    assert "got 'blue'" in error["message"]
 
 
 def test_view_returning_a_str_names_the_type_and_the_fix(tmp_path):
@@ -138,14 +148,14 @@ def test_view_returning_a_str_names_the_type_and_the_fix(tmp_path):
         """
     )
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["phase"] == "view"
-    assert fatal["file"] == "main.py"
-    assert fatal["line"] == _line_of(source, "def view():")
-    assert fatal["exception"] == "TypeError"
-    assert "view() returned str" in fatal["message"]
-    assert "plexi_sdk.ui component" in fatal["message"]
-    assert "Unknown UINode type" not in fatal["message"]
+    error = _survived(messages)
+    assert error["phase"] == "view"
+    assert error["file"] == "main.py"
+    assert error["line"] == _line_of(source, "def view():")
+    assert error["exception"] == "TypeError"
+    assert "view() returned str" in error["message"]
+    assert "plexi_sdk.ui component" in error["message"]
+    assert "Unknown UINode type" not in error["message"]
 
 
 def test_init_with_no_parameters_names_the_expected_signature(tmp_path):
@@ -174,11 +184,11 @@ def test_wrong_update_or_view_arity_names_the_expected_signature(
     parts[name] = bad_def
     source = _IMPORTS + _GOOD_INIT + parts["update"] + parts["view"]
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["phase"] == name
-    assert fatal["file"] == "main.py"
-    assert fatal["exception"] == "TypeError"
-    assert expected in fatal["message"]
+    error = _survived(messages)
+    assert error["phase"] == name
+    assert error["file"] == "main.py"
+    assert error["exception"] == "TypeError"
+    assert expected in error["message"]
 
 
 def test_a_type_error_raised_inside_the_plugin_is_not_rewritten_as_arity(tmp_path):
@@ -189,9 +199,9 @@ def test_a_type_error_raised_inside_the_plugin_is_not_rewritten_as_arity(tmp_pat
         """
     )
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["line"] == _line_of(source, "return len(5)")
-    assert "has no len()" in fatal["message"]
+    error = _survived(messages)
+    assert error["line"] == _line_of(source, "return len(5)")
+    assert "has no len()" in error["message"]
 
 
 def test_effect_returned_from_view_names_the_view(tmp_path):
@@ -202,12 +212,12 @@ def test_effect_returned_from_view_names_the_view(tmp_path):
         """
     )
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["phase"] == "view"
-    assert fatal["file"] == "main.py"
-    assert fatal["line"] == _line_of(source, "def view():")
-    assert fatal["exception"] == "TypeError"
-    assert fatal["message"].startswith("view() returned the effect SetTitle")
+    error = _survived(messages)
+    assert error["phase"] == "view"
+    assert error["file"] == "main.py"
+    assert error["line"] == _line_of(source, "def view():")
+    assert error["exception"] == "TypeError"
+    assert error["message"].startswith("view() returned the effect SetTitle")
 
 
 def test_import_failure_is_structured(tmp_path):
@@ -238,8 +248,8 @@ def test_traceback_uses_plugin_relative_paths(tmp_path):
         """
     )
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    traceback_text = fatal["traceback"]
+    error = _survived(messages)
+    traceback_text = error["traceback"]
     assert 'File "main.py", line' in traceback_text
     assert str(tmp_path) not in traceback_text
     assert SDK_PATH not in traceback_text
@@ -259,7 +269,7 @@ def test_an_exception_whose_str_raises_still_produces_a_report(tmp_path):
         """
     )
     messages, _stderr, _rc = _run_plugin(tmp_path, source)
-    fatal = _fatal(messages)
-    assert fatal["exception"] == "Unprintable"
-    assert fatal["message"] == "<unprintable Unprintable object>"
-    assert fatal["line"] == _line_of(source, "raise Unprintable()")
+    error = _survived(messages)
+    assert error["exception"] == "Unprintable"
+    assert error["message"] == "<unprintable Unprintable object>"
+    assert error["line"] == _line_of(source, "raise Unprintable()")

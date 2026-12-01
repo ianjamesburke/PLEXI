@@ -316,6 +316,11 @@ def save_snapshot(png_bytes: bytes, path: Union[str, Path]) -> None:
 # ---------------------------------------------------------------------------
 
 
+#: Either report fails a harness run. A live pane outlives a ``plugin_error``;
+#: a test must not pass over one.
+_ERROR_EVENTS = ("fatal_error", "plugin_error")
+
+
 class PluginHarness:
     """Headless runner for Plexi Python apps.
 
@@ -384,7 +389,7 @@ class PluginHarness:
         ev = self._wait_for(lambda e: e.get("type") == "ready")
         if ev is None:
             stderr = self._proc.stderr.read() if self._proc.stderr else ""
-            fatal = next((e for e in reversed(self._events_seen) if e.get("type") == "fatal_error"), None)
+            fatal = next((e for e in reversed(self._events_seen) if e.get("type") in _ERROR_EVENTS), None)
             fatal_msg = ""
             if fatal is not None:
                 fatal_msg = (
@@ -430,13 +435,13 @@ class PluginHarness:
             except json.JSONDecodeError:
                 continue
             self._events_seen.append(ev)
-            if ev.get("type") == "fatal_error":
+            if ev.get("type") in _ERROR_EVENTS:
                 return ev
-        return next((e for e in reversed(self._events_seen) if e.get("type") == "fatal_error"), None)
+        return next((e for e in reversed(self._events_seen) if e.get("type") in _ERROR_EVENTS), None)
 
     def _raise_fatal(self, ev: dict) -> None:
         raise RuntimeError(
-            f"PluginHarness: fatal_error: {ev.get('message', '')}\n"
+            f"PluginHarness: {ev['type']}: {ev.get('message', '')}\n"
             f"{ev.get('traceback', '')}"
         )
 
@@ -448,7 +453,7 @@ class PluginHarness:
             if ev is not None:
                 self._events_seen.append(ev)
                 self._answer_host_effects(ev)
-                if ev.get("type") == "fatal_error":
+                if ev.get("type") in _ERROR_EVENTS:
                     return ev if predicate(ev) else None
                 if predicate(ev):
                     return ev
@@ -527,7 +532,7 @@ class PluginHarness:
                     continue
                 self._events_seen.append(ev)
                 self._answer_host_effects(ev)
-                if ev.get("type") == "fatal_error":
+                if ev.get("type") in _ERROR_EVENTS:
                     self._raise_fatal(ev)
                 if ev.get("type") == "frame_done":
                     saw_frame_done = True
