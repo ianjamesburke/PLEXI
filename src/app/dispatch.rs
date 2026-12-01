@@ -153,6 +153,35 @@ impl PlexiApp {
                     );
                 }
             }
+            // A Cmd chord types nothing, so a view may claim one while its
+            // field keeps focus (the Explorer's hidden-files chord while
+            // filtering, stint 1904).
+            let chords: Vec<(egui::Key, egui::Modifiers, egui::Event)> = input
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command => Some((*key, *modifiers, event.clone())),
+                    _ => None,
+                })
+                .collect();
+            for (key, modifiers, event) in chords {
+                let chord =
+                    crate::app::input_router::PlexiInput::synthetic(vec![event], modifiers);
+                if view_pane.runtime.runs_chord_while_typing(&chord)
+                    && view_pane.runtime.handle_key(&chord)
+                        == crate::app::view_trait::KeyDisposition::Consumed
+                {
+                    input.consume_key_exact(modifiers, key);
+                    log::info!(
+                        "app_keys: pane {pane_id} {key:?} chord run past the focused TextInput"
+                    );
+                }
+            }
             return;
         }
         // Egui releases a TextInput's focus before this dispatch. On the
@@ -873,6 +902,7 @@ impl PlexiApp {
                         log::warn!("assistant_host_tool: worker dropped reply for '{name}'");
                     }
                 }
+                ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
                 // Capability-gated pane read/control request from a PGAP plugin
                 // (stint 0013/0014). routing.rs already checked panes.read /
                 // panes.control; execute it through the same handler CLI
@@ -1440,7 +1470,9 @@ impl PlexiApp {
                             pane_id: Some(pane_id),
                         });
                     }
-                    ViewCommand::Fleet(_) | ViewCommand::ToolResult { .. } => deferred.push(cmd),
+                    ViewCommand::Fleet(_)
+                    | ViewCommand::SetExplorerPrefs(_)
+                    | ViewCommand::ToolResult { .. } => deferred.push(cmd),
                     ViewCommand::PluginEventRequest { request, .. } => {
                         deferred.push(ViewCommand::PluginEventRequest {
                             request,

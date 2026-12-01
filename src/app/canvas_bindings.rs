@@ -351,12 +351,14 @@ impl PlexiApp {
     /// Mirror of `open_file_browser` but driven by an explicit path
     /// instead of the focused-pane cwd, since OpenArtifact specifies the
     /// directory it wants browsed.
-    pub(super) fn open_file_browser_at(&mut self, cwd: std::path::PathBuf) {
+    pub(crate) fn open_file_browser_at(&mut self, cwd: std::path::PathBuf) {
         if self.plugin_blocked("file_browser") {
             return;
         }
         use crate::app::view_trait::View;
-        let app: Box<dyn View> = Box::new(crate::file_browser::FileBrowserView::new(cwd.clone()));
+        let app: Box<dyn View> = Box::new(
+            crate::file_browser::FileBrowserView::with_prefs(cwd.clone(), &self.explorer_prefs),
+        );
         let perms = crate::app::permissions::PluginPermissions::builtin();
         self.open_builtin_view_pane(
             app,

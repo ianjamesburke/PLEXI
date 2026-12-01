@@ -1092,6 +1092,7 @@ impl PlexiApp {
         }
 
         self.adopt_config_ui_scale(fresh.ui_scale);
+        self.adopt_config_explorer_prefs(fresh.explorer_prefs());
 
         // Notifications
         self.notifications_enabled = fresh

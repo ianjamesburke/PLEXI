@@ -146,6 +146,7 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "focus_history_depth",
     "agents",
     "cli",
+    "explorer",
     "marketplace",
     "cloud",
     "permissions",
@@ -167,6 +168,7 @@ const KNOWN_AGENTS: &[&str] = &[
     "os_notifications",
 ];
 const KNOWN_CLI: &[&str] = &["tips"];
+const KNOWN_EXPLORER: &[&str] = &["show_hidden", "folders_first", "sort", "columns"];
 const KNOWN_PERMISSIONS: &[&str] = &["soft_grant_days", "default_posture", "allow", "ask", "deny"];
 const KNOWN_THEME: &[&str] = &[
     "pip_working",
@@ -231,6 +233,11 @@ const KNOWN_MARKETPLACE: &[&str] = &[
 ];
 /// Diagnostics for config text about to be written to `path`. Lets `config set`
 /// refuse a value the loader would reject.
+/// The settings `data` gives, as a host load would read them.
+pub(crate) fn parse_text(data: &str) -> PlexiConfig {
+    parse_config_lenient(data, Path::new("config.toml")).0
+}
+
 pub(crate) fn validate_text(data: &str, path: &Path) -> Vec<ConfigDiagnostic> {
     parse_config_lenient(data, path).1
 }
@@ -652,6 +659,9 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
     if let Some(toml::Value::Table(t)) = table.get("cli") {
         check_unknown_keys(t, "cli", KNOWN_CLI, &path_str, &mut diags);
     }
+    if let Some(toml::Value::Table(t)) = table.get("explorer") {
+        check_unknown_keys(t, "explorer", KNOWN_EXPLORER, &path_str, &mut diags);
+    }
     if let Some(toml::Value::Table(t)) = table.get("marketplace") {
         check_unknown_keys(t, "marketplace", KNOWN_MARKETPLACE, &path_str, &mut diags);
     }
@@ -898,6 +908,8 @@ pub struct PlexiConfig {
     pub focus_history_depth: Option<usize>,
     pub agents: Option<AgentsConfig>,
     pub cli: Option<CliConfig>,
+    /// Explorer view preferences (`[explorer]`). Global config only.
+    pub explorer: Option<ExplorerConfig>,
     pub marketplace: Option<MarketplaceConfig>,
     /// Optional cloud link (`[cloud]`). Local use never reads this. See
     /// [`CloudConfig`].
@@ -1019,6 +1031,21 @@ impl ModelModesConfig {
 pub struct CliConfig {
     /// Print contextual tips after CLI commands. Default: `true`. Set to `false` to suppress.
     pub tips: Option<bool>,
+}
+
+/// What every Explorer shows (`[explorer]`). The Explorer writes these when
+/// you change them there; a workspace config cannot override them.
+#[cfg_attr(test, derive(Serialize))]
+#[derive(Deserialize, Default, Clone)]
+pub struct ExplorerConfig {
+    /// Show names that start with a dot. Default: `false`.
+    pub show_hidden: Option<bool>,
+    /// List folders above files. Default: `false`.
+    pub folders_first: Option<bool>,
+    /// Sort column and direction (`asc` or `desc`). Columns: `name`, `kind`, `size`, `modified`, `created`, `extension`, `permissions`. Default: `"modified desc"`.
+    pub sort: Option<crate::file_browser::helpers::SortDescriptor>,
+    /// Columns shown beside the name. Default: `["size", "modified"]`.
+    pub columns: Option<std::collections::BTreeSet<crate::file_browser::ColumnId>>,
 }
 
 /// Hosted marketplace configuration (`[marketplace]`). All fields optional —
@@ -2463,6 +2490,7 @@ pub(crate) fn workspace_config_shadows(root: &Path, saved_key: Option<&str>) -> 
     for key in [
         "focus_history_depth",
         "cli",
+        "explorer",
         "file_handlers",
         "config_version",
         "experiments",
@@ -2781,6 +2809,7 @@ impl PlexiConfig {
     /// (theme, effects, log, notifications) are overlaid recursively.
     fn overlay(&mut self, other: Self) {
         // core_only is host-wide startup policy from the profile, never a workspace override.
+        // explorer is one choice for every Explorer, written to the profile only.
         if let Some(attention) = other.attention {
             self.attention
                 .get_or_insert_with(Default::default)
@@ -2881,6 +2910,10 @@ impl PlexiConfig {
             (None, Some(incoming)) => self.permissions = Some(incoming),
             _ => {}
         }
+    }
+
+    pub(crate) fn explorer_prefs(&self) -> crate::file_browser::ExplorerPrefs {
+        crate::file_browser::ExplorerPrefs::from_config(self.explorer.as_ref())
     }
 
     pub(crate) fn overlay_for_cli(&mut self, other: Self) {

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
@@ -114,7 +115,10 @@ pub struct Entry {
     pub permissions: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum ColumnId {
     Name,
     Kind,
@@ -226,10 +230,39 @@ impl SortDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SortDescriptor {
+/// How the list is sorted, written `<column> <asc|desc>` in the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SortDescriptor {
     pub column: ColumnId,
     pub direction: SortDirection,
+}
+
+impl From<SortDescriptor> for String {
+    fn from(sort: SortDescriptor) -> Self {
+        format!("{} {}", sort.column.key(), sort.direction.key())
+    }
+}
+
+impl TryFrom<String> for SortDescriptor {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value
+            .split_once(' ')
+            .and_then(|(column, direction)| {
+                Some(Self {
+                    column: ColumnId::from_key(column)?,
+                    direction: SortDirection::from_key(direction)?,
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "explorer.sort {value:?} must be a column and a direction, such as \"name asc\"; columns: {}",
+                    ColumnId::ALL.map(ColumnId::key).join(", ")
+                )
+            })
+    }
 }
 
 impl Default for SortDescriptor {
@@ -241,75 +274,108 @@ impl Default for SortDescriptor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ColumnConfig {
-    pub id: ColumnId,
-    pub width: f32,
-    pub visible: bool,
-}
-
-impl ColumnConfig {
-    pub(crate) fn new(id: ColumnId, visible: bool) -> Self {
-        Self {
-            id,
-            width: id.default_width(),
-            visible,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ColumnModel {
-    pub columns: Vec<ColumnConfig>,
-    pub sort: SortDescriptor,
-    pub folders_on_top: bool,
+/// The view choices every Explorer shares. The host owns the value and keeps
+/// it in `[explorer]` of the global config (`app::explorer_prefs`); each view
+/// holds a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerPrefs {
     pub show_hidden: bool,
+    pub folders_first: bool,
+    pub sort: SortDescriptor,
+    /// Columns shown beside Name, which always shows.
+    pub columns: BTreeSet<ColumnId>,
 }
 
-impl Default for ColumnModel {
+impl Default for ExplorerPrefs {
     fn default() -> Self {
         Self {
-            columns: vec![
-                ColumnConfig::new(ColumnId::Name, true),
-                ColumnConfig::new(ColumnId::Kind, false),
-                ColumnConfig::new(ColumnId::Size, true),
-                ColumnConfig::new(ColumnId::Modified, true),
-                ColumnConfig::new(ColumnId::Created, false),
-                ColumnConfig::new(ColumnId::Extension, false),
-                ColumnConfig::new(ColumnId::Permissions, false),
-            ],
-            sort: SortDescriptor::default(),
-            folders_on_top: false,
             show_hidden: false,
+            folders_first: false,
+            sort: SortDescriptor::default(),
+            columns: BTreeSet::from([ColumnId::Size, ColumnId::Modified]),
         }
     }
 }
 
-impl ColumnModel {
-    pub(crate) fn visible_columns(&self) -> impl Iterator<Item = &ColumnConfig> {
-        self.columns.iter().filter(|column| column.visible)
+impl ExplorerPrefs {
+    pub(crate) fn from_config(config: Option<&crate::config::ExplorerConfig>) -> Self {
+        let default = Self::default();
+        let Some(config) = config else {
+            return default;
+        };
+        let mut columns = config.columns.clone().unwrap_or(default.columns);
+        columns.remove(&ColumnId::Name);
+        Self {
+            show_hidden: config.show_hidden.unwrap_or(default.show_hidden),
+            folders_first: config.folders_first.unwrap_or(default.folders_first),
+            sort: config.sort.unwrap_or(default.sort),
+            columns,
+        }
     }
 
-    pub(crate) fn visible_column_count(&self) -> usize {
-        self.columns.iter().filter(|column| column.visible).count()
+    pub(crate) fn toggle_sort(&mut self, column: ColumnId) {
+        self.sort = if self.sort.column == column {
+            SortDescriptor {
+                column,
+                direction: self.sort.direction.toggled(),
+            }
+        } else {
+            SortDescriptor {
+                column,
+                direction: default_direction_for(column),
+            }
+        };
     }
 
     pub(crate) fn set_column_visible(&mut self, id: ColumnId, visible: bool) {
         if id == ColumnId::Name {
             return;
         }
-        if let Some(column) = self.columns.iter_mut().find(|column| column.id == id) {
-            column.visible = visible;
+        if visible {
+            self.columns.insert(id);
+        } else {
+            self.columns.remove(&id);
         }
-        if self.visible_column_count() == 0 {
-            if let Some(name) = self
-                .columns
-                .iter_mut()
-                .find(|column| column.id == ColumnId::Name)
-            {
-                name.visible = true;
-            }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ColumnConfig {
+    pub id: ColumnId,
+    pub width: f32,
+}
+
+impl ColumnConfig {
+    pub(crate) fn new(id: ColumnId) -> Self {
+        Self {
+            id,
+            width: id.default_width(),
         }
+    }
+}
+
+/// One Explorer's table: its own column order and widths, plus its copy of
+/// the shared preferences.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ColumnModel {
+    pub columns: Vec<ColumnConfig>,
+    pub prefs: ExplorerPrefs,
+}
+
+impl Default for ColumnModel {
+    fn default() -> Self {
+        Self {
+            columns: ColumnId::ALL.map(ColumnConfig::new).to_vec(),
+            prefs: ExplorerPrefs::default(),
+        }
+    }
+}
+
+impl ColumnModel {
+    pub(crate) fn visible_columns(&self) -> impl Iterator<Item = &ColumnConfig> {
+        self.columns.iter().filter(|column| {
+            column.id == ColumnId::Name || self.prefs.columns.contains(&column.id)
+        })
     }
 
     pub(crate) fn resize_column(&mut self, id: ColumnId, width: f32) {
@@ -332,100 +398,45 @@ impl ColumnModel {
         }
     }
 
-    pub(crate) fn toggle_sort(&mut self, column: ColumnId) {
-        if self.sort.column == column {
-            self.sort.direction = self.sort.direction.toggled();
-        } else {
-            self.sort = SortDescriptor {
-                column,
-                direction: default_direction_for(column),
-            };
-        }
-    }
-
-    pub(crate) fn toggle_legacy_sort(&mut self) {
-        self.sort = match (self.sort.column, self.sort.direction) {
-            (ColumnId::Name, SortDirection::Asc) => SortDescriptor::default(),
-            _ => SortDescriptor {
-                column: ColumnId::Name,
-                direction: SortDirection::Asc,
-            },
-        };
-    }
-
-    pub(crate) fn to_json(&self) -> serde_json::Value {
+    /// The per-pane half for saved pane state. The shared preferences live in
+    /// the config only.
+    pub(crate) fn layout_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "sort": {
-                "column": self.sort.column.key(),
-                "direction": self.sort.direction.key(),
-            },
-            "folders_on_top": self.folders_on_top,
-            "show_hidden": self.show_hidden,
             "columns": self.columns.iter().map(|column| {
-                serde_json::json!({
-                    "id": column.id.key(),
-                    "width": column.width,
-                    "visible": column.visible,
-                })
+                serde_json::json!({ "id": column.id.key(), "width": column.width })
             }).collect::<Vec<_>>(),
         })
     }
 
-    pub(crate) fn from_json(value: &serde_json::Value) -> Self {
-        let mut model = Self::default();
-        if let Some(column) = value["sort"]["column"]
-            .as_str()
-            .and_then(ColumnId::from_key)
-        {
-            model.sort.column = column;
-        }
-        if let Some(direction) = value["sort"]["direction"]
-            .as_str()
-            .and_then(SortDirection::from_key)
-        {
-            model.sort.direction = direction;
-        }
-        if let Some(folders_on_top) = value["folders_on_top"].as_bool() {
-            model.folders_on_top = folders_on_top;
-        }
-        if let Some(show_hidden) = value["show_hidden"].as_bool() {
-            model.show_hidden = show_hidden;
-        }
-        if let Some(columns) = value["columns"].as_array() {
-            let mut restored = Vec::new();
-            for item in columns {
-                let Some(id) = item["id"].as_str().and_then(ColumnId::from_key) else {
-                    continue;
-                };
-                if restored.iter().any(|column: &ColumnConfig| column.id == id) {
-                    continue;
-                }
-                restored.push(ColumnConfig {
-                    id,
-                    width: item["width"]
-                        .as_f64()
-                        .map(|width| width as f32)
-                        .unwrap_or_else(|| id.default_width())
-                        .max(id.min_width()),
-                    visible: item["visible"].as_bool().unwrap_or(true),
-                });
+    /// Restore [`Self::layout_json`]. Preference fields an older saved state
+    /// carries are ignored.
+    pub(crate) fn restore_layout(&mut self, value: &serde_json::Value) {
+        let Some(columns) = value["columns"].as_array() else {
+            return;
+        };
+        let mut restored: Vec<ColumnConfig> = Vec::new();
+        for item in columns {
+            let Some(id) = item["id"].as_str().and_then(ColumnId::from_key) else {
+                continue;
+            };
+            if restored.iter().any(|column| column.id == id) {
+                continue;
             }
-            for id in ColumnId::ALL {
-                if !restored.iter().any(|column| column.id == id) {
-                    restored.push(ColumnConfig::new(id, id == ColumnId::Name));
-                }
-            }
-            if !restored.iter().any(|column| column.visible) {
-                if let Some(name) = restored
-                    .iter_mut()
-                    .find(|column| column.id == ColumnId::Name)
-                {
-                    name.visible = true;
-                }
-            }
-            model.columns = restored;
+            restored.push(ColumnConfig {
+                id,
+                width: item["width"]
+                    .as_f64()
+                    .map(|width| width as f32)
+                    .unwrap_or_else(|| id.default_width())
+                    .max(id.min_width()),
+            });
         }
-        model
+        for id in ColumnId::ALL {
+            if !restored.iter().any(|column| column.id == id) {
+                restored.push(ColumnConfig::new(id));
+            }
+        }
+        self.columns = restored;
     }
 }
 
@@ -700,10 +711,10 @@ mod column_model_tests {
     #[test]
     fn column_model_defaults_sort_by_modified_desc_without_folders_on_top() {
         let model = ColumnModel::default();
-        assert!(!model.folders_on_top);
-        assert!(!model.show_hidden);
+        assert!(!model.prefs.folders_first);
+        assert!(!model.prefs.show_hidden);
         assert_eq!(
-            model.sort,
+            model.prefs.sort,
             SortDescriptor {
                 column: ColumnId::Modified,
                 direction: SortDirection::Desc,
@@ -784,19 +795,19 @@ mod column_model_tests {
     }
 
     #[test]
-    fn column_model_round_trips_preferences() {
+    fn pane_layout_round_trips_order_and_widths_only() {
         let mut model = ColumnModel::default();
-        model.toggle_sort(ColumnId::Extension);
+        model.prefs.toggle_sort(ColumnId::Extension);
+        model.prefs.set_column_visible(ColumnId::Created, true);
+        model.prefs.folders_first = true;
+        model.prefs.show_hidden = true;
         model.resize_column(ColumnId::Name, 333.0);
-        model.set_column_visible(ColumnId::Created, true);
         model.move_column(ColumnId::Created, -1);
-        model.folders_on_top = false;
 
-        let restored = ColumnModel::from_json(&model.to_json());
+        let mut restored = ColumnModel::default();
+        restored.restore_layout(&model.layout_json());
 
-        assert_eq!(restored.sort.column, ColumnId::Extension);
-        assert_eq!(restored.sort.direction, SortDirection::Asc);
-        assert!(!restored.folders_on_top);
+        assert_eq!(restored.prefs, ExplorerPrefs::default());
         assert_eq!(
             restored
                 .columns
@@ -804,14 +815,6 @@ mod column_model_tests {
                 .find(|column| column.id == ColumnId::Name)
                 .map(|column| column.width),
             Some(333.0)
-        );
-        assert_eq!(
-            restored
-                .columns
-                .iter()
-                .find(|column| column.id == ColumnId::Created)
-                .map(|column| column.visible),
-            Some(true)
         );
         let created_index = restored
             .columns

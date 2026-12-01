@@ -197,6 +197,8 @@ fn simplify_type(ty: &Type) -> String {
                 "f32" | "f64" => "float".to_string(),
                 "u32" | "u64" | "usize" => "integer".to_string(),
                 "HashMap" => "table".to_string(),
+                "BTreeSet" => "list".to_string(),
+                "SortDescriptor" => "string".to_string(),
                 _ => name,
             }
         }
@@ -321,6 +323,7 @@ A key with a wrong value type, a retired key, or an unknown key never discards t
         "keys",
         "agents",
         "cli",
+        "explorer",
         "permissions",
         "marketplace",
         "file_handlers",
@@ -459,6 +462,18 @@ Bind chords to user commands defined in `~/.plexi-<channel>/commands.toml` or `<
     // ── CLI ──────────────────────────────────────────────────────────────────
     println!("### CLI (`[cli]`)\n");
     if let Some(s) = structs.get("CliConfig") {
+        emit_table(&s.fields);
+    }
+
+    // ── Explorer ─────────────────────────────────────────────────────────────
+    print!(
+        r#"### Explorer (`[explorer]`)
+
+What every Explorer shows. Changing one of these in an Explorer writes it to the global config; a workspace config cannot override them. Applies live on config reload.
+
+"#
+    );
+    if let Some(s) = structs.get("ExplorerConfig") {
         emit_table(&s.fields);
     }
 

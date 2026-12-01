@@ -35,6 +35,8 @@ pub struct ViewEmitter {
 /// Commands a plugin can issue back to the system.
 pub enum ViewCommand {
     Fleet(crate::app::agents_view::FleetAction),
+    /// The person changed the shared Explorer preferences in one Explorer.
+    SetExplorerPrefs(crate::file_browser::ExplorerPrefs),
     /// A capability-gated effect returned by a WASM component. The plugin model
     /// executes it through the same host services that native plugins use.
     WasmHostEffect {
@@ -269,6 +271,7 @@ impl ViewCommand {
     pub(crate) fn verb(&self) -> &'static str {
         match self {
             Self::Fleet(_) => "Fleet",
+            Self::SetExplorerPrefs(_) => "SetExplorerPrefs",
             Self::WasmHostEffect { .. } => "WasmHostEffect",
             Self::ExposeTools { .. } => "ExposeTools",
             Self::ToolResult { .. } => "ToolResult",
@@ -378,6 +381,12 @@ pub trait View: Send {
         false
     }
 
+    /// Whether the view runs this Cmd chord while one of its text inputs owns
+    /// egui focus. Every chord it does not claim stays with the field.
+    fn runs_chord_while_typing(&self, _chord: &crate::app::input_router::PlexiInput) -> bool {
+        false
+    }
+
     /// Returns true if the plugin wants to close itself (e.g. after saving).
     fn wants_close(&self) -> bool {
         false
@@ -447,6 +456,9 @@ pub trait View: Send {
 
     /// Restore plugin state from a previously serialised value.
     fn restore_state(&mut self, _state: &serde_json::Value) {}
+
+    /// Show the host's current Explorer preferences. Only the Explorer does.
+    fn apply_explorer_prefs(&mut self, _prefs: &crate::file_browser::ExplorerPrefs) {}
 
     /// The plugin's current internal font size in points, if supported.
     #[cfg(test)]

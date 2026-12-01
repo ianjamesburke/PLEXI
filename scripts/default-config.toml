@@ -119,6 +119,13 @@ high   = "claude --dangerously-skip-permissions '{cmd}'"
 [cli]
 tips = true
 
+[explorer]
+# What every Explorer shows. Changing it in an Explorer writes it here.
+# show_hidden = false
+# folders_first = false
+# sort = "modified desc"       # a column, then asc or desc
+# columns = ["size", "modified"] # shown beside the name; also kind, created, extension, permissions
+
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`
 

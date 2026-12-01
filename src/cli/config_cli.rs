@@ -207,6 +207,26 @@ pub const CONFIG_KEYS: &[(&str, &str, &str)] = &[
     ),
     // marketplace.*
     (
+        "explorer.show_hidden",
+        "bool",
+        "Show names that start with a dot in the Explorer (default false)",
+    ),
+    (
+        "explorer.folders_first",
+        "bool",
+        "List folders above files in the Explorer (default false)",
+    ),
+    (
+        "explorer.sort",
+        "string",
+        "Explorer sort: a column and asc or desc (default \"modified desc\")",
+    ),
+    (
+        "explorer.columns",
+        "list",
+        "Columns shown beside the name in the Explorer, comma-separated (default size,modified)",
+    ),
+    (
         "marketplace.registry_url",
         "string",
         "Override catalog index URL",
@@ -331,6 +351,7 @@ pub fn config_check_report(
                     for key in [
                         "focus_history_depth",
                         "cli",
+                        "explorer",
                         "file_handlers",
                         "config_version",
                     ] {
@@ -900,6 +921,12 @@ fn parse_value_for_type(raw: &str, type_name: Option<&str>) -> Result<toml_edit:
             .parse::<f64>()
             .map(toml_edit::Value::from)
             .map_err(|_| format!("expected float, got {raw:?}")),
+        Some("list") => Ok(toml_edit::Value::Array(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect(),
+        )),
         // string or unknown key: store as string
         _ => Ok(toml_edit::Value::from(raw)),
     }
@@ -960,6 +987,29 @@ mod tests {
         assert!(text.contains("[marketplace]"));
         assert!(text.contains("registry_url = \"http://127.0.0.1:8765/registry/v1/index.json\""));
         assert!(text.contains("cdn_url = \"http://127.0.0.1:8765/registry/v1/packages\""));
+    }
+
+    #[test]
+    fn config_set_writes_explorer_preferences_and_refuses_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let set = |pair: &str| config_set_at_path(&[pair.to_string()], &path);
+        for pair in [
+            "explorer.show_hidden=true",
+            "explorer.sort=name asc",
+            "explorer.columns=kind, size",
+        ] {
+            assert_eq!(set(pair), 0, "{pair}");
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let prefs = crate::config::parse_text(&text).explorer_prefs();
+        assert!(prefs.show_hidden);
+        assert_eq!(String::from(prefs.sort), "name asc");
+        assert!(text.contains(r#"columns = ["kind", "size"]"#), "{text}");
+        for pair in ["explorer.sort=sideways", "explorer.columns=kind,tags"] {
+            assert_eq!(set(pair), 1, "{pair}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

@@ -484,7 +484,7 @@ fn explorer_rename_button_commits_and_esc_cancels() {
 }
 
 /// Stint 1894: New file with a taken name shows the refusal on the Explorer's
-/// error line and opens no editor.
+/// error line, above the file list, and opens no editor.
 #[test]
 fn screenshot_explorer_new_file_name_taken() {
     for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
@@ -513,8 +513,73 @@ fn screenshot_explorer_new_file_name_taken() {
             }),
             "{tag}: the refusal must be visible"
         );
+        assert!(
+            h.harness().output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with("plexi-1557-"))
+            }),
+            "{tag}: the file list must stay visible under the refusal"
+        );
         assert_eq!(panes(&mut h), before, "{tag}: no editor may open");
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
+    }
+}
+
+/// Walkthrough step 3 (stint 1904): the browsing footer names no letter keys,
+/// typing `rea` filters with no dialog, and Cmd+Shift+. shows hidden files
+/// with the filter kept.
+#[test]
+fn screenshot_explorer_typed_filter_and_hidden_files() {
+    for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [".realm", "README.md", "other.txt", "area.md"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+        }
+        let mut h = PlexiUiHarness::new_sized(width, 560.0);
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        let paints = |h: &mut PlexiUiHarness, label: &str| {
+            h.harness().output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+        for gone in ["sort", "inspector", "cd terminal"] {
+            assert!(!paints(&mut h, gone), "{tag}: footer hint {gone:?}");
+        }
+        assert!(paints(&mut h, "close"), "{tag}: the footer keeps Esc close");
+        h.save_screenshot(&evidence_png!(format!("_{tag}_browsing")))
+            .expect("browsing screenshot");
+
+        for (key, text) in [
+            (egui::Key::R, "r"),
+            (egui::Key::E, "e"),
+            (egui::Key::A, "a"),
+        ] {
+            h.harness().key_press(key);
+            h.harness().event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+        }
+        h.run_steps(3);
+        assert!(paints(&mut h, "rea"), "{tag}: the field reads rea");
+        assert!(paints(&mut h, "README.md"), "{tag}");
+        assert!(!paints(&mut h, "other.txt"), "{tag}");
+        assert!(!paints(&mut h, ".realm"), "{tag}");
+        assert!(
+            h.harness().query_by_label("Cancel").is_none(),
+            "{tag}: typing opens no dialog"
+        );
+        h.save_screenshot(&evidence_png!(format!("_{tag}_rea")))
+            .expect("filter screenshot");
+
+        h.harness().key_press_modifiers(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::Period,
+        );
+        h.run_steps(3);
+        assert!(paints(&mut h, "rea"), "{tag}: the filter stays");
+        assert!(paints(&mut h, ".realm"), "{tag}: hidden files show");
+        h.save_screenshot(&evidence_png!(format!("_{tag}_hidden")))
+            .expect("hidden-files screenshot");
     }
 }
 
@@ -1054,8 +1119,8 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .expect("wide status bar layout");
         assert_eq!(
             layout.label_rects.len(),
-            7,
-            "wide 1100x720 pane must fit all 7 status bar hint groups"
+            4,
+            "wide 1100x720 pane must fit every status bar hint group"
         );
         for label_rect in &layout.label_rects {
             assert!(
@@ -1109,7 +1174,7 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
     h.save_screenshot(&evidence_png!("_medium_760x520"))
         .expect("render medium 760x520 status bar");
 
-    h.harness().set_size(egui::vec2(640.0, 520.0));
+    h.harness().set_size(egui::vec2(400.0, 520.0));
     h.run_steps(3);
     h.with_app_mut(|app| {
         let fb = app.windows[app.active_window]
@@ -1128,8 +1193,8 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .as_ref()
             .expect("narrow status bar layout");
         assert!(
-            !layout.label_rects.is_empty() && layout.label_rects.len() < 7,
-            "narrow 640x520 pane must drop leading low-priority hints to fit cleanly"
+            !layout.label_rects.is_empty() && layout.label_rects.len() < 4,
+            "narrow 400x520 pane must drop leading low-priority hints to fit cleanly"
         );
         for label_rect in &layout.label_rects {
             assert!(
@@ -1154,8 +1219,8 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             "narrow rightmost hint label must sit flush with status bar right edge"
         );
     });
-    h.save_screenshot(&evidence_png!("_narrow_640x520"))
-        .expect("render narrow 640x520 status bar");
+    h.save_screenshot(&evidence_png!("_narrow_400x520"))
+        .expect("render narrow 400x520 status bar");
 }
 
 #[test]

@@ -69,6 +69,7 @@ mod system_quit_tests;
 mod team;
 pub mod text_editor_view;
 pub(crate) mod ui_mailbox;
+pub(crate) mod explorer_prefs;
 pub(crate) mod ui_scale;
 pub(crate) mod update_check;
 pub mod video_player_view;
@@ -249,6 +250,10 @@ pub struct PlexiApp {
     pub(crate) ui_scale: f32,
     /// Deadline for the debounced `ui_scale` write to config.toml.
     pub(crate) ui_scale_persist_at: Option<std::time::Instant>,
+    /// The view choices every Explorer shares.
+    pub(crate) explorer_prefs: crate::file_browser::ExplorerPrefs,
+    /// Deadline for the debounced `[explorer]` write to config.toml.
+    pub(crate) explorer_prefs_persist_at: Option<std::time::Instant>,
     pub(crate) ctx: egui::Context,
     pub(crate) router: crate::workspace::router::WorkspaceRouter,
     pub(crate) windows: Vec<Window>,
@@ -1932,6 +1937,8 @@ impl PlexiApp {
                         .ui_scale
                         .map_or(ui_scale::UI_SCALE_DEFAULT, ui_scale::clamp_scale),
                     ui_scale_persist_at: None,
+                    explorer_prefs: config.explorer_prefs(),
+                    explorer_prefs_persist_at: None,
                     ctx: cc.egui_ctx.clone(),
                     router: restored.router,
                     windows: restored.windows,
@@ -2199,6 +2206,8 @@ impl PlexiApp {
                 .ui_scale
                 .map_or(ui_scale::UI_SCALE_DEFAULT, ui_scale::clamp_scale),
             ui_scale_persist_at: None,
+            explorer_prefs: config.explorer_prefs(),
+            explorer_prefs_persist_at: None,
             ctx: cc.egui_ctx.clone(),
             router: crate::workspace::router::WorkspaceRouter::new(
                 vec![crate::host::context::Context {
@@ -3170,6 +3179,8 @@ impl PlexiApp {
                 .ui_scale
                 .map_or(ui_scale::UI_SCALE_DEFAULT, ui_scale::clamp_scale),
             ui_scale_persist_at: None,
+            explorer_prefs: config.explorer_prefs(),
+            explorer_prefs_persist_at: None,
             ctx,
             router: crate::workspace::router::WorkspaceRouter::new(
                 vec![crate::host::context::Context {
@@ -3795,6 +3806,7 @@ impl eframe::App for PlexiApp {
         self.apply_ui_scale(ctx);
         crate::platform::titlebar::update_metrics(ctx, frame);
         self.flush_ui_scale_persist();
+        self.flush_explorer_prefs_persist();
         self.service_editor_positions();
 
         // File watching/reload is core plugin servicing, including for an
@@ -6237,6 +6249,7 @@ pub(crate) fn restore_workspace(
                         saved_pane.id,
                         plugin_cwd.clone(),
                         saved_pane.plugin_state.as_ref(),
+                        &config.explorer_prefs(),
                     );
                     // The Assistant is a builtin needing a broker + profile
                     // dir, so the broker-free factory can't build it. Build
