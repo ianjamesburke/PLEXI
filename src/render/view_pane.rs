@@ -8,10 +8,10 @@
 
 use crate::app::view_trait::ViewRenderContext;
 use crate::host::pane::ViewPane;
-use plexi_protocol::PlexiEvent;
 use crate::ui::theme::Colors;
 use crate::ui::{button, style};
 use egui::RichText;
+use plexi_protocol::PlexiEvent;
 
 /// Height of the nav bar shown when the plugin has pushed at least one view.
 const NAV_BAR_HEIGHT: f32 = 32.0;
@@ -150,10 +150,47 @@ pub fn render(
         pane_id: view_pane.id,
         synthetic_input,
     };
+    let drawn_failure = view_pane
+        .runtime
+        .plugin_failures()
+        .and_then(|(failures, has_view)| {
+            let revision = failures.notice_revision();
+            if !failures.reloading && failures.latest.is_none() {
+                return None;
+            }
+            let action = ui
+                .push_id(("plugin_failure", view_pane.id), |ui| {
+                    crate::ui::plugin_failure::pane(
+                        ui,
+                        colors,
+                        failures,
+                        &view_pane.manifest_id,
+                        has_view,
+                    )
+                })
+                .inner;
+            failures.reload_requested |= action.reload;
+            if action.dismiss {
+                failures.latest = None;
+                ui.ctx().request_repaint();
+            }
+            if action.reload {
+                ui.ctx().request_repaint();
+            }
+            Some(revision)
+        });
     let content_rect = ui.available_rect_before_wrap();
     let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
     content_ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
     view_pane.runtime.ui(&mut content_ui, &ctx, pending_click);
+    let current_failure = view_pane
+        .runtime
+        .plugin_failures()
+        .filter(|(failures, _)| failures.reloading || failures.latest.is_some())
+        .map(|(failures, _)| failures.notice_revision());
+    if drawn_failure != current_failure {
+        ui.ctx().request_repaint();
+    }
     if matches!(
         view_pane.runtime,
         crate::host::pane::ViewRuntime::Builtin(_)

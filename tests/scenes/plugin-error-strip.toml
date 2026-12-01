@@ -1,0 +1,28 @@
+suite = false
+experiments = ["wasm_apps"]
+sizes = [[480.0, 420.0], [800.0, 600.0]]
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "counter", args = ["view-root"] }
+
+[[steps]]
+wait_view_frame = { target = "counter", timeout_s = 15.0 }
+
+[[steps]]
+# A chord sends the key edge the native fixture listens for.
+key = { target = "counter", value = "shift+m" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+assert = { target = "counter", tree_contains = "Restored: 0" }
+
+[[steps]]
+assert_label = { target = "host", label = "Copy plugin error" }
+
+[[steps]]
+assert_label = { target = "host", label = "Reload plugin" }
+
+[[steps]]
+shot = "plugin-error-strip.png"

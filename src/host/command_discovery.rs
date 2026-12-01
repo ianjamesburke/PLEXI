@@ -68,6 +68,7 @@ pub struct PluginCommandTarget {
     pub(crate) command: String,
     pub(crate) handler: String,
     pub(crate) plugin: String,
+    pub(crate) plugin_name: String,
     pub(crate) pane_id: u64,
     pub(crate) incarnation: ViewIncarnation,
 }
@@ -89,6 +90,7 @@ pub(crate) fn plugin_view_commands(
                 command: command.id.clone(),
                 handler: command.handler.clone(),
                 plugin: owner.id.clone(),
+                plugin_name: owner.name.clone(),
                 pane_id,
                 incarnation,
             }),

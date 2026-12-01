@@ -440,6 +440,7 @@ impl AsyncRead for AppendableStdin {
 struct OutputState {
     bytes: Vec<u8>,
     closed: bool,
+    writer: Option<Waker>,
 }
 
 /// Cloneable WASI output drainable without closing the guest stream. A
@@ -450,9 +451,17 @@ struct OutputState {
 pub struct DrainableOutput {
     state: Arc<Mutex<OutputState>>,
     signal: Arc<std::sync::Condvar>,
+    cap: Option<usize>,
 }
 
 impl DrainableOutput {
+    fn live_stdout() -> Self {
+        Self {
+            cap: Some(256 * 1024),
+            ..Self::default()
+        }
+    }
+
     /// Non-blocking drain, used by the headless one-shot path and stderr.
     pub fn drain(&self) -> Vec<u8> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,7 +474,13 @@ impl DrainableOutput {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if !state.bytes.is_empty() {
-                return Some(std::mem::take(&mut state.bytes));
+                let bytes = std::mem::take(&mut state.bytes);
+                let writer = state.writer.take();
+                drop(state);
+                if let Some(writer) = writer {
+                    writer.wake();
+                }
+                return Some(bytes);
             }
             if state.closed {
                 return None;
@@ -474,6 +489,7 @@ impl DrainableOutput {
         }
     }
 
+    #[cfg(test)]
     fn push_bytes(&self, buf: &[u8]) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,9 +500,13 @@ impl DrainableOutput {
 
     /// Signal end-of-stream so a blocked decoder thread can exit.
     fn close(&self) {
-        {
+        let writer = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
+            state.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
         }
         self.signal.notify_all();
     }
@@ -507,11 +527,24 @@ impl StdoutStream for DrainableOutput {
 impl AsyncWrite for DrainableOutput {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.push_bytes(buf);
-        Poll::Ready(Ok(buf.len()))
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let len = self.cap.map_or(buf.len(), |cap| {
+            buf.len().min(cap.saturating_sub(state.bytes.len()))
+        });
+        if len == 0 && !buf.is_empty() {
+            state.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        state.bytes.extend_from_slice(&buf[..len]);
+        drop(state);
+        self.signal.notify_all();
+        Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -859,6 +892,13 @@ pub struct WasmPythonRuntime {
 
 impl WasmPythonRuntime {
     pub fn launch(config: &PythonLaunchConfig) -> Result<Self, WasmPythonError> {
+        Self::launch_with_stdout(config, DrainableOutput::default())
+    }
+
+    fn launch_with_stdout(
+        config: &PythonLaunchConfig,
+        stdout: DrainableOutput,
+    ) -> Result<Self, WasmPythonError> {
         let bundle = resolve_default_cpython_bundle()?;
         let stdlib = bundle
             .parent()
@@ -881,7 +921,6 @@ impl WasmPythonRuntime {
         }
         log::info!("python_compat: using SDK at {}", sdk.display());
         let stdin = AppendableStdin::default();
-        let stdout = DrainableOutput::default();
         let stderr = DrainableOutput::default();
         let thread_stdin = stdin.clone();
         let thread_stdout = stdout.clone();
@@ -915,13 +954,14 @@ impl WasmPythonRuntime {
                 // However the guest thread ends (a clean exit, a startup
                 // failure, a trap, an unwind), its stdin closes with it, so
                 // nothing is admitted to a guest that can no longer read.
-                struct CloseStdinOnExit(AppendableStdin);
-                impl Drop for CloseStdinOnExit {
+                struct CloseBridgeOnExit(AppendableStdin, DrainableOutput);
+                impl Drop for CloseBridgeOnExit {
                     fn drop(&mut self) {
                         self.0.close();
+                        self.1.close();
                     }
                 }
-                let _close_on_exit = CloseStdinOnExit(thread_stdin.clone());
+                let _close_on_exit = CloseBridgeOnExit(thread_stdin.clone(), thread_stdout.clone());
                 let compile_begin = std::time::Instant::now();
                 let (engine, module) = cached_cpython_module(&bundle)?;
                 thread_abort.engine.get_or_init(|| engine.clone());
@@ -1268,7 +1308,10 @@ impl HeadlessPythonSession {
         let mut tree_message = None;
         self.wait_for(|message| {
             let message_type = message.get("type").and_then(Value::as_str);
-            if matches!(message_type, Some("component_tree" | "tree_delta")) {
+            if matches!(
+                message_type,
+                Some("component_tree" | "tree_delta" | "render_refusal")
+            ) {
                 tree_message = Some(message.clone());
             }
             message_type == Some("frame_done")
@@ -1280,6 +1323,11 @@ impl HeadlessPythonSession {
             )
         })?;
         let tree = match message.get("type").and_then(Value::as_str) {
+            Some("render_refusal") => {
+                return Err(self.guest_decode_error(WasmPythonError::BridgeJson(
+                    render_refusal_reason(&message).to_owned(),
+                )));
+            }
             Some("tree_delta") => {
                 let base = self.last_tree.as_ref().ok_or_else(|| {
                     WasmPythonError::BridgeJson(
@@ -1439,10 +1487,14 @@ pub(crate) enum PythonFramePhase {
 pub struct LivePythonPane {
     presence: PanePresence,
     config: PythonLaunchConfig,
+    /// Drop the decoder first so backpressured stdout cannot stall teardown.
+    decoder: PythonOutputDecoder,
+    decoder_drain: Option<DecoderDrainPass>,
     runtime: WasmPythonRuntime,
     plugin_id: String,
     title: Option<String>,
     tree: Option<Arc<PythonUiTree>>,
+    awaiting_reload_frame: bool,
     list_selections: ListSelections,
     list_action_serial: u64,
     list_action_checks: HashMap<u64, ListActionCheck>,
@@ -1454,8 +1506,8 @@ pub struct LivePythonPane {
     pending_trees: HashMap<u64, Arc<PythonUiTree>>,
     last_unexpected_tree_at: Option<std::time::Instant>,
     /// Launch epoch every node ref this pane mints is bound to
-    /// (`crate::host::node_ref`). Renewed on relaunch, which clears `tree`,
-    /// so no ref read before a hot reload resolves after it.
+    /// (`crate::host::node_ref`). Renewed on relaunch so no ref read before
+    /// a hot reload resolves after it.
     epoch: u128,
     /// A text input a node activation asked to focus; claimed on the next
     /// paint if the ref still resolves on the tree being painted.
@@ -1463,9 +1515,6 @@ pub struct LivePythonPane {
     initialized: bool,
     ready: bool,
     frame_scheduler: PythonFrameScheduler,
-    /// Off-paint-thread JSON + tree decode (stint 0438). Recreated on
-    /// `relaunch` since it is bound to the runtime's stdout.
-    decoder: PythonOutputDecoder,
     /// Egui repaint target for the decoder, installed by logic servicing and
     /// shared with the decoder so a ready frame wakes the paint loop.
     repaint: RepaintHook,
@@ -1474,7 +1523,8 @@ pub struct LivePythonPane {
     wake_schedule: WakeSchedule,
     wants_close: bool,
     error: Option<String>,
-    view_refusal: Option<String>,
+    pub(crate) failures: super::plugin_failure::PluginFailures,
+    exit_reported: bool,
     /// `Some` once the guest has sent `fatal_error`: the count of its messages
     /// dropped since. That report is final, so nothing after it is serviced.
     dropped_after_fatal: Option<u64>,
@@ -1659,6 +1709,8 @@ enum DecodedOutput {
     },
     /// An invalid update leaves the committed tree and scheduler intact.
     ViewRefused(String),
+    MalformedOutput(String),
+    RenderRefusal(String),
 }
 
 /// Where a decoder thread wakes the paint loop once a frame is ready. Installed
@@ -1736,14 +1788,25 @@ fn decoder_wake_needed(scheduled: Option<ScheduledWake>, now: std::time::Instant
 /// Owns the off-paint-thread decoder: the thread handle, the ready-frame queue,
 /// and the `stdout` handle it drains (kept so `Drop` can wake and join it).
 struct PythonOutputDecoder {
-    rx: std::sync::mpsc::Receiver<DecodedOutput>,
+    rx: Option<std::sync::mpsc::Receiver<DecodedOutput>>,
     thread: Option<JoinHandle<()>>,
     stdout: DrainableOutput,
-    /// Decoded outputs sent but not yet taken. `std::sync::mpsc::Receiver` has
+    /// Decoded outputs not yet taken, plus a sender that may be waiting for
+    /// room. `std::sync::mpsc::Receiver` has
     /// no length, and `needs_background_tick` must answer "is there work here"
     /// without consuming anything — an off-screen pane is asked every frame and
     /// a peek that took a message would drop it on the floor.
     queued: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const DECODE_QUEUE_CAPACITY: usize = 64;
+const DECODE_DRAIN_BUDGET: usize = 32;
+
+struct DecoderDrainPass {
+    ctx: egui::Context,
+    viewport: egui::ViewportId,
+    number: u64,
+    remaining: usize,
 }
 
 impl PythonOutputDecoder {
@@ -1753,7 +1816,7 @@ impl PythonOutputDecoder {
         repaint: RepaintHook,
         wake_schedule: WakeSchedule,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
         let stdout = runtime.stdout.clone();
         let stdin = runtime.stdin.clone();
         let thread_stdout = stdout.clone();
@@ -1774,7 +1837,7 @@ impl PythonOutputDecoder {
             })
             .ok();
         Self {
-            rx,
+            rx: Some(rx),
             thread,
             stdout,
             queued,
@@ -1784,7 +1847,11 @@ impl PythonOutputDecoder {
     /// Take one decoded output, keeping [`Self::queued`] in step with the
     /// channel. Every read of `rx` must go through here.
     fn try_recv(&self) -> Result<DecodedOutput, std::sync::mpsc::TryRecvError> {
-        let output = self.rx.try_recv();
+        let output = self
+            .rx
+            .as_ref()
+            .expect("decoder receiver is live")
+            .try_recv();
         if output.is_ok() {
             self.queued
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -1800,10 +1867,18 @@ impl PythonOutputDecoder {
 
 impl Drop for PythonOutputDecoder {
     fn drop(&mut self) {
+        drop(self.rx.take());
         self.stdout.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+fn wake_decoder_consumer(repaint: &RepaintHook) {
+    if let Some((context, viewport)) = repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        // A 1ns request wakes immediately without a second settling paint.
+        context.request_repaint_after_for(Duration::from_nanos(1), *viewport);
     }
 }
 
@@ -1815,7 +1890,7 @@ fn decode_loop(
     stdout: DrainableOutput,
     stdin: AppendableStdin,
     plugin_id: String,
-    tx: std::sync::mpsc::Sender<DecodedOutput>,
+    tx: std::sync::mpsc::SyncSender<DecodedOutput>,
     repaint: RepaintHook,
     queued: Arc<std::sync::atomic::AtomicUsize>,
     wake_schedule: WakeSchedule,
@@ -1823,6 +1898,7 @@ fn decode_loop(
     let mut partial: Vec<u8> = Vec::new();
     let mut last_tree: Option<Arc<PythonUiTree>> = None;
     let mut awaiting_full = false;
+    let mut base_refused = false;
     while let Some(bytes) = stdout.wait_and_drain() {
         partial.extend(bytes);
         let mut produced = false;
@@ -1830,9 +1906,12 @@ fn decode_loop(
         // paint. Anything else (a host command, a decode error) has no
         // cadence behind it and must wake the paint loop to be serviced.
         let mut cadence_only = true;
-        while let Some(newline) = partial.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = partial.drain(..=newline).collect();
-            let line = &line[..line.len().saturating_sub(1)];
+        let mut consumed = 0;
+        for line in partial.split_inclusive(|byte| *byte == b'\n') {
+            let Some(line) = line.strip_suffix(b"\n") else {
+                break;
+            };
+            consumed += line.len() + 1;
             if line.is_empty() {
                 continue;
             }
@@ -1842,65 +1921,80 @@ fn decode_loop(
                 .map_err(|error| format!("malformed JSON in UI bridge output ({error})"));
             let json_time = json_started.elapsed();
             let output = match decoded {
-                Err(reason) => {
+                Err(detail) => {
                     // The guest may have advanced its delta base even though
                     // we could not read this update. Keep the painted tree and
                     // require a full base before accepting any further delta.
                     last_tree = None;
                     awaiting_full = false;
-                    Some(DecodedOutput::ViewRefused(reason))
+                    base_refused = true;
+                    Some(DecodedOutput::MalformedOutput(detail))
                 }
-                Ok(value) => match value.get("type").and_then(Value::as_str) {
-                    Some("component_tree") => {
-                        let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
-                        if matches!(output, Some(DecodedOutput::ViewRefused(_))) {
-                            last_tree = None;
-                            awaiting_full = false;
+                Ok(value) => {
+                    let message_type = value.get("type").and_then(Value::as_str);
+                    match message_type {
+                        Some("render_refusal") => Some(DecodedOutput::RenderRefusal(
+                            render_refusal_reason(&value).to_owned(),
+                        )),
+                        Some("component_tree") => {
+                            let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
+                            if matches!(output, Some(DecodedOutput::ViewRefused(_))) {
+                                last_tree = None;
+                                awaiting_full = false;
+                                base_refused = true;
+                            }
+                            output
                         }
-                        output
-                    }
-                    Some("tree_delta") if awaiting_full => None,
-                    Some("tree_delta") => {
-                        match decode_tree_delta(&value, json_time, bytes, &last_tree) {
-                            Ok(output) => {
-                                if let DecodedOutput::Tree { tree, .. } = &output {
-                                    last_tree = Some(tree.clone());
+                        Some("tree_delta") if awaiting_full => None,
+                        Some("tree_delta") => {
+                            match decode_tree_delta(&value, json_time, bytes, &last_tree) {
+                                Ok(output) => {
+                                    if let DecodedOutput::Tree { tree, .. } = &output {
+                                        last_tree = Some(tree.clone());
+                                    }
+                                    Some(output)
                                 }
-                                Some(output)
-                            }
-                            Err(reason) => {
-                                awaiting_full = true;
-                                log::info!(
-                                    "plugin::{plugin_id}: refused UI tree delta: {}; requesting full-tree resync",
-                                    guest_text::shown(&reason)
-                                );
-                                request_full_tree(&stdin, &plugin_id);
-                                None
+                                Err(reason) => {
+                                    awaiting_full = true;
+                                    request_full_tree(&stdin, &plugin_id);
+                                    (!base_refused).then_some(DecodedOutput::ViewRefused(reason))
+                                }
                             }
                         }
+                        _ => Some(DecodedOutput::Message {
+                            value,
+                            json_time,
+                            bytes,
+                        }),
                     }
-                    _ => Some(DecodedOutput::Message {
-                        value,
-                        json_time,
-                        bytes,
-                    }),
-                },
+                }
             };
             if let Some(output) = output {
                 if matches!(output, DecodedOutput::Tree { .. }) {
                     awaiting_full = false;
+                    base_refused = false;
                 }
                 if !is_frame_cadence_output(&output) {
                     cadence_only = false;
                 }
                 queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if tx.send(output).is_err() {
+                let sent = match tx.try_send(output) {
+                    Ok(()) => true,
+                    Err(std::sync::mpsc::TrySendError::Full(output)) => {
+                        // The paint/logic loop must run before this batch can finish.
+                        wake_decoder_consumer(&repaint);
+                        tx.send(output).is_ok()
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+                };
+                if !sent {
                     queued.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     return; // paint side dropped the pane
                 }
                 produced = true;
             }
         }
+        partial.drain(..consumed);
         if produced {
             let wake_needed = {
                 let mut state = wake_schedule.lock().unwrap_or_else(|e| e.into_inner());
@@ -1912,17 +2006,21 @@ fn decode_loop(
                 needed
             };
             if wake_needed {
-                if let Some((context, viewport)) =
-                    repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                {
-                    // A zero-delay egui request deliberately schedules an extra
-                    // settling paint; a 1ns request wakes immediately without it.
-                    context
-                        .request_repaint_after_for(std::time::Duration::from_nanos(1), *viewport);
-                }
+                wake_decoder_consumer(&repaint);
             }
         }
     }
+    // Wake for an exit with no final message as well as a reported exception.
+    drop(tx);
+    wake_decoder_consumer(&repaint);
+}
+
+fn render_refusal_reason(message: &Value) -> &str {
+    message
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or("The SDK sent a render refusal without a reason.")
 }
 
 fn request_full_tree(stdin: &AppendableStdin, plugin_id: &str) {
@@ -1940,7 +2038,9 @@ fn is_frame_cadence_output(output: &DecodedOutput) -> bool {
         DecodedOutput::Message { value, .. } => {
             value.get("type").and_then(Value::as_str) == Some("frame_done")
         }
-        DecodedOutput::ViewRefused(_) => false,
+        DecodedOutput::ViewRefused(_)
+        | DecodedOutput::MalformedOutput(_)
+        | DecodedOutput::RenderRefusal(_) => false,
     }
 }
 
@@ -3201,7 +3301,8 @@ impl LivePythonPane {
         let (http_tx, http_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = crate::host::mcp_client::inbound_channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
-        let runtime = WasmPythonRuntime::launch(&config)?;
+        let runtime =
+            WasmPythonRuntime::launch_with_stdout(&config, DrainableOutput::live_stdout())?;
         drop(start);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
         let (state_save_tx, state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
@@ -3255,6 +3356,7 @@ impl LivePythonPane {
             plugin_id,
             title: None,
             tree: None,
+            awaiting_reload_frame: false,
             tree_seq: 0,
             epoch: uuid::Uuid::new_v4().as_u128(),
             list_selections: ListSelections::default(),
@@ -3267,11 +3369,13 @@ impl LivePythonPane {
             ready: false,
             frame_scheduler: PythonFrameScheduler::new(std::time::Instant::now()),
             decoder,
+            decoder_drain: None,
             repaint,
             wake_schedule,
             wants_close: false,
             error: None,
-            view_refusal: None,
+            failures: Default::default(),
+            exit_reported: false,
             dropped_after_fatal: None,
             pending_traceback_stderr: String::new(),
             timers: std::collections::HashMap::new(),
@@ -3352,7 +3456,7 @@ impl LivePythonPane {
     /// Test hook: report this guest failed, as a fatal error would.
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, error: &str) {
-        self.set_error(error.to_string());
+        self.set_error(error.to_string(), "The Python runtime stopped.");
     }
 
     /// Test hook: whether the held intake's capacity wake has fired.
@@ -3518,7 +3622,9 @@ impl LivePythonPane {
         // one from a prior frame that couldn't be delivered yet (a plugin is
         // never sent two independent clicks close enough together for both
         // to still be meaningful); the carried one is dropped in that case.
-        let pending_click = pending_click.or_else(|| self.pending_click_carry.take());
+        let pending_click = pending_click
+            .or_else(|| self.pending_click_carry.take())
+            .filter(|_| !self.awaiting_reload_frame);
         if pending_click.is_some() {
             log::info!(
                 "plugin::{}: pending pane click entering render (carried={})",
@@ -3527,22 +3633,11 @@ impl LivePythonPane {
             );
         }
         self.bind_repaint(ui.ctx());
-        if let Some(error) = &self.error {
-            if pending_click.is_some() {
-                // Fatal and does not self-heal without a relaunch (which
-                // resets pending_click_carry) — fail loud instead of
-                // silently swallowing the click forever.
-                log::error!(
-                    "plugin::{}: dropping pending pane click — pane is in a fatal error state: {error}",
-                    self.plugin_id
-                );
-            }
-            ui.colored_label(colors.danger, error);
-            return;
-        }
-        if !self.initialized {
+        if self.error.is_none() && !self.initialized {
             let size = ui.available_size();
-            if !valid_python_viewport(size.x, size.y) {
+            if valid_python_viewport(size.x, size.y) {
+                self.ensure_initialized((size.x, size.y));
+            } else if self.tree.is_none() {
                 if pending_click.is_some() {
                     log::info!(
                         "plugin::{}: deferring pending pane click — viewport not yet valid",
@@ -3558,50 +3653,36 @@ impl LivePythonPane {
                     .request_repaint_after(std::time::Duration::from_millis(5));
                 return;
             }
-            self.ensure_initialized((size.x, size.y));
-            if self.error.is_some() {
-                if pending_click.is_some() {
-                    log::error!(
-                        "plugin::{}: dropping pending pane click — init send failed",
-                        self.plugin_id
-                    );
-                }
-                return;
-            }
         }
         let size = ui.available_size();
         let viewport_changed = self.viewport_size.is_some_and(|(width, height)| {
             (width - size.x).abs() > 0.5 || (height - size.y).abs() > 0.5
         });
-        if viewport_changed && valid_python_viewport(size.x, size.y) {
+        if self.error.is_none()
+            && self.runtime.stdin.is_open()
+            && viewport_changed
+            && valid_python_viewport(size.x, size.y)
+        {
             self.viewport_size = Some((size.x, size.y));
             if let Err(error) = self
                 .runtime
                 .send(&json!({"type": "resize", "width": size.x, "height": size.y}))
             {
-                self.set_error(error.to_string());
-                return;
+                self.set_error(error.to_string(), "Could not resize the Python view.");
             }
             self.frame_scheduler
                 .request_render_at(std::time::Instant::now());
         }
-        self.drain_runtime();
-        if let Some(error) = &self.error {
-            ui.colored_label(colors.danger, error);
-            return;
-        }
-        if self.runtime.is_finished() {
+        self.drain_runtime_in_pass(ui.ctx());
+        let running = self.error.is_none() && self.runtime.stdin.is_open();
+        if !running {
             self.stop_frame_scheduler();
             // No guest is left to service timers; firing them would send to a
             // dead runtime and misreport a clean exit as a failure.
             self.timers.clear();
             self.pending_timer_events.clear();
-            if self.tree.is_none() && self.view_refusal.is_none() {
-                ui.colored_label(colors.danger, "plugin exited before rendering a frame");
-                return;
-            }
         }
-        if !self.ready {
+        if running && !self.ready && self.tree.is_none() {
             if pending_click.is_some() {
                 log::info!(
                     "plugin::{}: deferring pending pane click — pane not yet ready (subprocess startup or hot-reload relaunch)",
@@ -3617,25 +3698,35 @@ impl LivePythonPane {
                 .request_repaint_after(std::time::Duration::from_millis(5));
             return;
         }
-        self.fire_due_timers();
+        if running {
+            self.fire_due_timers();
+        }
         let now = std::time::Instant::now();
         if let Some(frame_id) = self.frame_scheduler.poll_render(now) {
             let timer_ids = std::mem::take(&mut self.pending_timer_events);
             if let Err(error) = self.runtime.send(&python_render_event(frame_id, timer_ids)) {
-                self.set_error(error.to_string());
+                self.set_error(error.to_string(), "Could not request a Python render.");
                 if pending_click.is_some() {
                     log::error!(
                         "plugin::{}: dropping pending pane click — render request send failed: {error}",
                         self.plugin_id
                     );
                 }
-                return;
+            } else {
+                self.drain_runtime_in_pass(ui.ctx());
             }
-            self.drain_runtime();
         }
+        let interactive =
+            self.error.is_none() && self.runtime.stdin.is_open() && !self.awaiting_reload_frame;
+        let pending_click = pending_click.filter(|_| interactive);
         if let Some(tree) = self.tree.clone() {
             let render_started = std::time::Instant::now();
-            let focus_node = self.take_focus_request(&tree.tree);
+            let focus_node = interactive
+                .then(|| self.take_focus_request(&tree.tree))
+                .flatten();
+            if self.awaiting_reload_frame {
+                ui.disable();
+            }
             let result = super::wasm_render::render_ui_tree_with_canvas_fits(
                 ui,
                 &tree.tree,
@@ -3651,41 +3742,45 @@ impl LivePythonPane {
             );
             self.perf_ui_render += render_started.elapsed();
             self.perf_canvas_render += result.canvas_time;
-            for action in result.actions {
-                log::info!(
-                    "plugin::{}: emitted UI action at Python host boundary handler={action}",
-                    self.plugin_id,
-                    action = guest_text::shown(&action)
-                );
-                self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
-            }
-            for event in result.selection_changes {
-                self.send_to_runtime(&ui_value_change_message(event));
-            }
-            for action in result.named_actions {
-                match encode_ui_action(&action, "ui_action") {
-                    Ok(event) => self.send_to_runtime(&event),
-                    Err(error) => log::info!("plugin UI action refused: {error}"),
+            if interactive {
+                for action in result.actions {
+                    log::info!(
+                        "plugin::{}: emitted UI action at Python host boundary handler={action}",
+                        self.plugin_id,
+                        action = guest_text::shown(&action)
+                    );
+                    self.send_to_runtime(&json!({"type": "ui_action", "handler_id": action}));
                 }
-            }
-            for action in result.targeted_actions {
-                if let Err(error) = self.check_list_action(action, None) {
-                    log::info!("plugin UI action refused: {error}");
+                for event in result.selection_changes {
+                    self.send_to_runtime(&ui_value_change_message(event));
                 }
-            }
-            for (handler_id, value) in result.value_changes {
-                self.send_to_runtime(&json!({
-                    "type": "text_submitted", "id": handler_id, "value": value
-                }));
-            }
-            for click in result.canvas_clicks {
-                self.send_to_runtime(&json!({
-                    "type": "mouse",
-                    "x": click.x,
-                    "y": click.y,
-                    "button": click.button,
-                    "pressed": click.pressed,
-                }));
+                for action in result.named_actions {
+                    match encode_ui_action(&action, "ui_action") {
+                        Ok(event) => self.send_to_runtime(&event),
+                        Err(error) => self.failures.record(
+                            &self.plugin_id,
+                            "UI action refused",
+                            &error.to_string(),
+                        ),
+                    }
+                }
+                for action in result.targeted_actions {
+                    self.request_list_action(action);
+                }
+                for (handler_id, value) in result.value_changes {
+                    self.send_to_runtime(&json!({
+                        "type": "text_submitted", "id": handler_id, "value": value
+                    }));
+                }
+                for click in result.canvas_clicks {
+                    self.send_to_runtime(&json!({
+                        "type": "mouse",
+                        "x": click.x,
+                        "y": click.y,
+                        "button": click.button,
+                        "pressed": click.pressed,
+                    }));
+                }
             }
         } else {
             if pending_click.is_some() {
@@ -3695,9 +3790,7 @@ impl LivePythonPane {
                 );
                 self.pending_click_carry = pending_click;
             }
-            if let Some(reason) = &self.view_refusal {
-                ui.colored_label(colors.danger, format!("UI view refused: {reason}"));
-            } else {
+            if self.failures.latest.is_none() {
                 ui.centered_and_justified(|ui| {
                     ui.add(egui::Spinner::new());
                 });
@@ -3808,7 +3901,7 @@ impl LivePythonPane {
             self.schedule_admission_summary();
             return;
         }
-        self.drain_runtime();
+        self.drain_runtime_in_pass(ctx);
     }
 
     fn schedule_admission_summary(&self) {
@@ -3865,6 +3958,31 @@ impl LivePythonPane {
     }
 
     fn drain_runtime(&mut self) {
+        self.drain_runtime_with_budget(DECODE_DRAIN_BUDGET);
+    }
+
+    fn drain_runtime_in_pass(&mut self, ctx: &egui::Context) {
+        // The repaint hook is only a wake route. An off-screen tick does not
+        // advance the last egui pass and needs its own budget.
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let budget = self
+            .decoder_drain
+            .as_ref()
+            .filter(|previous| {
+                previous.ctx == *ctx && previous.viewport == viewport && previous.number == pass
+            })
+            .map_or(DECODE_DRAIN_BUDGET, |previous| previous.remaining);
+        let remaining = self.drain_runtime_with_budget(budget);
+        self.decoder_drain = Some(DecoderDrainPass {
+            ctx: ctx.clone(),
+            viewport,
+            number: pass,
+            remaining,
+        });
+    }
+
+    fn drain_runtime_with_budget(&mut self, mut budget: usize) -> usize {
         self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
@@ -3925,7 +4043,9 @@ impl LivePythonPane {
                 .store(false, std::sync::atomic::Ordering::Release);
             self.handle_message(held);
         }
-        while self.held_intake.is_none() {
+        let mut stdout_closed = false;
+        while self.held_intake.is_none() && budget > 0 {
+            budget -= 1;
             match self.decoder.try_recv() {
                 Ok(DecodedOutput::Tree {
                     frame_id,
@@ -3952,27 +4072,44 @@ impl LivePythonPane {
                     if self.drop_after_fatal("UI update") {
                         continue;
                     }
-                    // A refusal can quote the guest value that failed.
-                    let reason = guest_text::guest_line(
-                        &self.plugin_id,
-                        "UI view refusal",
-                        &reason,
-                        guest_text::MAX_LINE_CHARS,
-                    );
-                    if self.view_refusal.as_deref() != Some(reason.as_str()) {
-                        log::info!("plugin::{}: refused UI update: {reason}", self.plugin_id);
-                        self.view_refusal = Some(reason);
+                    self.failures.reloading = false;
+                    self.failures
+                        .record(&self.plugin_id, &reason, "The host refused a UI update.");
+                }
+                Ok(DecodedOutput::MalformedOutput(detail)) => {
+                    if self.drop_after_fatal("UI update") {
+                        continue;
                     }
+                    self.failures.reloading = false;
+                    self.failures.record(
+                        &self.plugin_id,
+                        "The plugin sent an unreadable update.",
+                        &detail,
+                    );
+                }
+                Ok(DecodedOutput::RenderRefusal(message)) => {
+                    if self.drop_after_fatal("render_refusal") {
+                        continue;
+                    }
+                    self.failures.reloading = false;
+                    self.failures.record_with_message(
+                        &self.plugin_id,
+                        &message,
+                        "The Python SDK refused a UI update.",
+                        Some(&message),
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    log::error!(
-                        "plugin::{}: CPython WASM decoder thread ended",
-                        self.plugin_id
-                    );
+                    stdout_closed = true;
                     break;
                 }
             }
+        }
+        if budget == 0 && self.held_intake.is_none() {
+            // Even a disconnected sender may still have queued output, or
+            // EOF to deliver to the pane, on the next pass.
+            wake_decoder_consumer(&self.repaint);
         }
         let stderr = self.runtime.drain_stderr();
         let mut records = self.stderr_classifier.push(&stderr);
@@ -3993,9 +4130,24 @@ impl LivePythonPane {
             // finalizes a trailing partial line.
             self.refresh_guest_error();
         }
+        if stdout_closed && self.error.is_none() && !self.exit_reported && !self.wants_close {
+            self.exit_reported = true;
+            self.failures.reloading = false;
+            let reason = if self.tree.is_some() && !self.awaiting_reload_frame {
+                "Plugin exited"
+            } else {
+                "Plugin exited before rendering a frame"
+            };
+            self.failures.record(
+                &self.plugin_id,
+                reason,
+                "The Python runtime closed its output.",
+            );
+        }
         // Paint and background drains can admit requests after the logic
         // pass. Arm the deadline where the requests were consumed.
         self.schedule_admission_summary();
+        budget
     }
 
     /// One host record per guest stderr line, each carrying the `plugin::<id>`
@@ -4044,9 +4196,16 @@ impl LivePythonPane {
         self.pending_trees.clear();
     }
 
-    fn set_error(&mut self, error: String) {
+    fn set_error(&mut self, error: String, detail: &str) {
+        self.failures.record(&self.plugin_id, &error, detail);
+        self.stop_with_error(error);
+    }
+
+    fn stop_with_error(&mut self, error: String) {
         self.error = Some(error);
+        self.failures.reloading = false;
         self.stop_frame_scheduler();
+        self.request_repaint();
     }
 
     fn handle_decoded_tree(&mut self, frame_id: Option<u64>, tree: Arc<PythonUiTree>) {
@@ -4184,8 +4343,12 @@ impl LivePythonPane {
                 if let Some(sent_at) = completed {
                     self.perf_guest_roundtrip += sent_at.elapsed();
                     if self.tree_seq != previous_tree_seq {
-                        self.view_refusal = None;
-                        if let Some(tree) = &self.tree {
+                        if self.awaiting_reload_frame {
+                            self.awaiting_reload_frame = false;
+                            self.list_selections = ListSelections::default();
+                            self.failures.reloading = false;
+                            self.failures.latest = None;
+                        } else if let Some(tree) = &self.tree {
                             self.list_selections.retain(&tree.tree);
                         }
                     }
@@ -4227,23 +4390,19 @@ impl LivePythonPane {
             }
             Some("status_summary") => {}
             Some("fatal_error") => {
-                let error = match fatal_error::GuestFatalError::decode(&self.plugin_id, &message) {
+                match fatal_error::GuestFatalError::decode(&self.plugin_id, &message) {
                     Ok(fatal) => {
-                        for line in fatal.traceback().lines() {
-                            log::error!("plugin::{} traceback: {line}", self.plugin_id);
-                        }
-                        fatal.headline()
+                        let headline = fatal.headline();
+                        self.failures.record_with_message(
+                            &self.plugin_id,
+                            &headline,
+                            fatal.traceback(),
+                            Some(fatal.pane_message()),
+                        );
+                        self.stop_with_error(headline);
                     }
-                    Err(error) => {
-                        log::error!("plugin::{}: {error}", self.plugin_id);
-                        error
-                    }
-                };
-                log::info!(
-                    "plugin::{}: guest entered failed state: {error}",
-                    self.plugin_id
-                );
-                self.set_error(error);
+                    Err(error) => self.set_error(error, "The Python SDK reported a fatal error."),
+                }
                 self.dropped_after_fatal = Some(0);
             }
             _ => match plugin_command_from_python_message(&self.plugin_id, &message) {
@@ -5891,11 +6050,7 @@ impl LivePythonPane {
             "command_handlers": self.origin.command_handlers(),
             "size": [size.0, size.1]
         })) {
-            log::error!(
-                "plugin::{}: Python init send failed: {error}",
-                self.plugin_id
-            );
-            self.set_error(error.to_string());
+            self.set_error(error.to_string(), "Could not initialize the Python runtime.");
         }
     }
 
@@ -5929,11 +6084,7 @@ impl LivePythonPane {
         }
         for kind in wire {
             if let Err(error) = self.runtime.send(&json!({ "type": kind })) {
-                log::error!(
-                    "plugin::{}: pane {pane_id} {kind} send failed: {error}",
-                    self.plugin_id
-                );
-                self.set_error(error.to_string());
+                self.set_error(error.to_string(), &format!("Could not send {kind} to pane {pane_id}."));
                 return;
             }
             log::info!(
@@ -6442,6 +6593,9 @@ impl LivePythonPane {
             return false;
         }
         let Ok(tree) = self.committed_tree() else { return false };
+        if !self.runtime.stdin.is_open() {
+            return false;
+        }
         let Some(routed) = route_keys(&tree.tree, &self.list_selections, focused, pane, self.epoch, input, ctx)
         else { return false };
         for event in routed {
@@ -6451,13 +6605,18 @@ impl LivePythonPane {
                 }
                 ListKeyInput::Selection(event) => self.send_to_runtime(&ui_value_change_message(event)),
                 ListKeyInput::Action(action) => {
-                    if let Err(error) = self.check_list_action(action, None) {
-                        log::info!("plugin UI action refused: {error}");
-                    }
+                    self.request_list_action(action);
                 }
             }
         }
         true
+    }
+
+    fn request_list_action(&mut self, target: TargetedAction) {
+        if let Err(error) = self.check_list_action(target, None) {
+            self.failures
+                .record(&self.plugin_id, "UI action refused", &error);
+        }
     }
 
     fn check_list_action(
@@ -6484,9 +6643,8 @@ impl LivePythonPane {
         if let Err(error) = self.runtime.send(&json!({
             "type": "list_action_resolved", "serial": serial, "action": event.as_ref().ok(),
         })) {
-            log::error!("plugin::{}: return list action resolution: {error}", self.plugin_id);
             check.reply(Err(error.to_string()));
-            self.set_error(error.to_string());
+            self.set_error(error.to_string(), "Could not return the list action result.");
             return;
         }
         let result = event.map(|_| ()).map_err(|error| guest_text::shown(&error));
@@ -6507,7 +6665,11 @@ impl LivePythonPane {
     }
 
     fn send_key_events(&mut self, events: Vec<Value>) -> crate::app::view_trait::KeyDisposition {
-        if events.is_empty() {
+        if events.is_empty()
+            || self.error.is_some()
+            || self.runtime.is_finished()
+            || self.awaiting_reload_frame
+        {
             crate::app::view_trait::KeyDisposition::Passthrough
         } else {
             for event in &events {
@@ -6522,11 +6684,7 @@ impl LivePythonPane {
                 "type": "key_events",
                 "events": events,
             })) {
-                log::error!(
-                    "plugin::{}: send key events to CPython WASM: {error}",
-                    self.plugin_id
-                );
-                self.set_error(error.to_string());
+                self.set_error(error.to_string(), "Could not send keys to the Python runtime.");
             }
             crate::app::view_trait::KeyDisposition::Consumed
         }
@@ -6556,21 +6714,13 @@ impl LivePythonPane {
                             self.plugin_id
                         );
                     } else {
-                        log::error!(
-                            "plugin::{}: queue host event to Python runtime: {error}",
-                            self.plugin_id
-                        );
-                        self.set_error(error.to_string());
+                        self.set_error(error.to_string(), "Could not send a host event to the Python runtime.");
                     }
                     return Err(OutboundEventError::Send(error.to_string()));
                 }
             }
             Err(error) => {
-                log::error!(
-                    "plugin::{}: serialize host event for Python runtime: {error}",
-                    self.plugin_id
-                );
-                self.set_error(error.to_string());
+                self.set_error(error.to_string(), "Could not encode a host event for the Python runtime.");
                 return Err(OutboundEventError::Encode(error.to_string()));
             }
         }
@@ -6667,7 +6817,7 @@ impl LivePythonPane {
         }
         self.drain_runtime();
         if self.error.is_none() {
-            if self.runtime.is_finished() {
+            if !self.runtime.stdin.is_open() {
                 self.stop_frame_scheduler();
                 // No guest is left to service timers; firing them would
                 // send to a dead runtime and misreport a clean exit.
@@ -6681,11 +6831,7 @@ impl LivePythonPane {
                     match self.runtime.send(&python_render_event(frame_id, timer_ids)) {
                         Ok(()) => self.drain_runtime(),
                         Err(error) => {
-                            log::error!(
-                                "plugin::{}: background render send failed: {error}",
-                                self.plugin_id
-                            );
-                            self.set_error(error.to_string());
+                            self.set_error(error.to_string(), "Could not request a background Python render.");
                         }
                     }
                 }
@@ -6718,10 +6864,15 @@ impl LivePythonPane {
             || self.cli_ops.has_work()
             || !self.pending_commands.is_empty()
             || (self.error.is_none()
+                && !self.exit_reported
+                && !self.wants_close
+                && !self.runtime.stdin.is_open())
+            || (self.error.is_none()
                 && !self.runtime.is_finished()
                 && (!self.initialized
                     || !self.ready
                     || self.tree.is_none()
+                    || self.awaiting_reload_frame
                     || !self.timers.is_empty()
                     || !self.pending_timer_events.is_empty()
                     || self
@@ -6756,6 +6907,12 @@ impl LivePythonPane {
         if let Some(error) = &self.error {
             return Err(format!(
                 "plugin {} is in an error state: {error}",
+                self.plugin_id
+            ));
+        }
+        if self.awaiting_reload_frame {
+            return Err(format!(
+                "plugin {} is waiting for its first reloaded view",
                 self.plugin_id
             ));
         }
@@ -6841,7 +6998,7 @@ impl LivePythonPane {
         python_lifecycle(
             self.error.as_deref(),
             self.runtime.is_finished(),
-            self.tree.is_some(),
+            self.tree.is_some() && !self.awaiting_reload_frame,
         )
     }
 
@@ -6856,14 +7013,15 @@ impl LivePythonPane {
     }
 
     fn refresh_guest_error(&mut self) {
-        let Some(exception) =
+        let Some(raw_exception) =
             pending_traceback_exception(&self.pending_traceback_stderr, self.runtime.is_finished())
         else {
             return;
         };
         // Every stderr chunk re-reads the same exception, so the cut is traced
         // once, when the failed state is entered, not per chunk.
-        let (exception, cut_from) = guest_text::bound_line(exception, guest_text::MAX_LINE_CHARS);
+        let (exception, cut_from) =
+            guest_text::bound_line(raw_exception, guest_text::MAX_LINE_CHARS);
         if self.error.as_deref() != Some(exception.as_str()) {
             if let Some(from) = cut_from {
                 guest_text::trace_truncation(
@@ -6873,15 +7031,16 @@ impl LivePythonPane {
                     guest_text::MAX_LINE_CHARS,
                 );
             }
-            log::info!(
-                "plugin::{}: guest entered failed state: {exception}",
-                self.plugin_id
+            self.failures.record_with_message(
+                &self.plugin_id,
+                &exception,
+                "The Python runtime wrote an exception to stderr.",
+                Some(raw_exception),
             );
-            self.set_error(exception);
+            self.stop_with_error(exception);
         }
     }
 
-    #[cfg(test)]
     pub fn has_rendered_tree(&self) -> bool {
         self.tree.is_some()
     }
@@ -6901,7 +7060,7 @@ impl LivePythonPane {
     }
     #[cfg(test)]
     pub(crate) fn view_refusal(&self) -> Option<&str> {
-        self.view_refusal.as_deref()
+        self.failures.latest.as_ref().map(|failure| failure.text.as_str())
     }
     /// Queue `command` as if the current guest had sent it and it passed
     /// admission, without draining it.
@@ -6979,7 +7138,8 @@ impl LivePythonPane {
         // decoder can wake the paint loop immediately; the published wake
         // schedule is cleared with the frame scheduler it describes, so the
         // fresh decoder wakes for the relaunched plugin's first frames.
-        let mut runtime = WasmPythonRuntime::launch(&self.config)?;
+        let mut runtime =
+            WasmPythonRuntime::launch_with_stdout(&self.config, DrainableOutput::live_stdout())?;
         if let Some((pane_id, _)) = self.pane_owner {
             runtime.set_pane_id(pane_id);
         }
@@ -7036,8 +7196,7 @@ impl LivePythonPane {
         }
         self.mcp_held = None;
         (self.mcp_tx, self.mcp_rx) = crate::host::mcp_client::inbound_channel();
-        self.tree = None;
-        self.tree_seq += 1;
+        self.awaiting_reload_frame = true;
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
         self.initialized = false;
@@ -7054,7 +7213,8 @@ impl LivePythonPane {
         self.ready = false;
         self.frame_scheduler.reset(std::time::Instant::now());
         self.error = None;
-        self.view_refusal = None;
+        self.failures.begin_reload();
+        self.exit_reported = false;
         self.dropped_after_fatal = None;
         self.pending_traceback_stderr.clear();
         self.wants_close = false;
@@ -7073,7 +7233,7 @@ impl LivePythonPane {
         // A new guest gets a new epoch: every ref read from the old tree is
         // stale from here on, and a pending focus request with it.
         self.epoch = uuid::Uuid::new_v4().as_u128();
-        self.list_selections = ListSelections::default();
+        // The kept view paints with its own selections until the first new frame.
         self.list_action_checks.clear();
         self.focus_request = None;
         if let Some(dropped) = self.pending_click_carry.take() {
@@ -13540,13 +13700,13 @@ def view():
         let logs = crate::testing::test_log::capture();
         pane.send_to_runtime(&json!({"type": "ui_action", "handler_id": "malformed"}));
         wait_for(&mut pane, &|pane| {
-            pane.perf_guest_frames > frames && pane.view_refusal.is_some()
+            pane.perf_guest_frames > frames && pane.failures.latest.is_some()
         });
         assert!(Arc::ptr_eq(pane.tree.as_ref().unwrap(), &before));
         assert!(
             logs.lines()
                 .iter()
-                .any(|line| line.contains("refused UI update: malformed JSON"))
+                .any(|line| line.contains("malformed JSON in UI bridge output"))
         );
         pane.send_to_runtime(&json!({"type": "ui_action", "handler_id": "recover"}));
         wait_for(&mut pane, &|pane| {
@@ -13557,7 +13717,7 @@ def view():
                 .visible_text()
                 .contains("Recovered view")
         });
-        assert!(pane.view_refusal.is_none());
+        assert_eq!(pane.failures.latest.as_ref().unwrap().count, 1);
     }
 
     #[test]
@@ -15997,10 +16157,57 @@ default = true
     }
 
     #[test]
+    fn identical_refusal_flood_bounds_queue_and_logs_without_losing_count() {
+        const REFUSALS: u32 = 10_000;
+        let app = tempdir().expect("plugin dir");
+        std::fs::write(app.path().join("main.py"), "").expect("write fixture");
+        let _profile = crate::config::set_test_profile_dir(app.path().to_path_buf());
+        let logs = crate::testing::test_log::capture();
+        let mut pane =
+            LivePythonPane::launch_for_test(state_test_config(app.path(), "test.refusal-flood"))
+                .expect("launch pane");
+        // Feed the same runtime stdout the live decoder reads. Without init,
+        // the fixture does not produce any views of its own.
+        pane.runtime
+            .stdout
+            .push_bytes(&b"{\"type\":\"component_tree\",\"tree\":NaN}\n".repeat(REFUSALS as usize));
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(15));
+        let mut max_queued = 0;
+        while pane
+            .failures
+            .latest
+            .as_ref()
+            .map_or(0, |failure| failure.count)
+            < REFUSALS
+        {
+            assert!(Instant::now() < deadline, "decoder lost refusal counts");
+            max_queued = max_queued.max(
+                pane.decoder
+                    .queued
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            pane.drain_runtime();
+            std::thread::yield_now();
+        }
+        assert_eq!(pane.failures.latest.as_ref().unwrap().count, REFUSALS);
+        drop(pane);
+        let logged = logs
+            .lines()
+            .iter()
+            .filter(|line| line.contains("malformed JSON in UI bridge output"))
+            .count();
+        assert!(
+            (1..=2).contains(&logged) && max_queued <= 65,
+            "queue reached {max_queued}; logged {logged} refusal lines"
+        );
+        println!("count={REFUSALS}, peak queued or waiting={max_queued}, log lines={logged}");
+    }
+
+    #[test]
     fn decoder_thread_emits_full_then_delta_frames() {
         let stdout = DrainableOutput::default();
         let stdin = AppendableStdin::default();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
         let reader = stdout.clone();
         let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -16068,7 +16275,7 @@ default = true
         let stdout = DrainableOutput::default();
         let stdin = AppendableStdin::default();
         let stdin_probe = stdin.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
         let reader = stdout.clone();
         let handle = std::thread::spawn(move || {
@@ -16093,10 +16300,10 @@ default = true
             request.contains("request_full_tree"),
             "expected resync request, got {request:?}"
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "no frame should be emitted for an unapplyable delta"
-        );
+        assert!(matches!(
+            rx.recv_timeout(crate::testing::load_aware_timeout(std::time::Duration::from_secs(2))),
+            Ok(DecodedOutput::ViewRefused(_))
+        ), "an unapplyable delta should report its refusal without emitting a frame");
 
         stdout.close();
         handle.join().expect("decoder thread");
@@ -16106,7 +16313,7 @@ default = true
     fn view_root_decoder_recovers_after_rejected_full_update() {
         let stdout = DrainableOutput::default();
         let input = AppendableStdin::default();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
         let reader = stdout.clone();
         let stdin = input.clone();
         let thread = std::thread::spawn(move || {
@@ -16145,7 +16352,7 @@ default = true
         let stdout = DrainableOutput::default();
         let stdin = AppendableStdin::default();
         let stdin_probe = stdin.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
         let reader = stdout.clone();
         let handle = std::thread::spawn(move || {

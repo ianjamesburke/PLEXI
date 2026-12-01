@@ -138,9 +138,10 @@ def test_view_root_nonfinite_wire_field_keeps_the_previous_delta_base(tmp_path):
         _send_event(proc, {"type": "ui_action", "handler_id": "invalid"})
         rejected = _render(proc, frame_id=2)
         assert not _find_events(rejected, "component_tree")
-        assert any("data.size" in log["message"] and "finite" in log["message"]
-                   for log in _find_events(rejected, "log"))
-        assert _find_events(rejected, "frame_done")
+        assert rejected[-2:] == [
+            {"type": "render_refusal", "reason": "Spacer.size must be finite"},
+            {"type": "frame_done", "frame_id": 2},
+        ]
         _send_event(proc, {"type": "ui_action", "handler_id": "recovered"})
         assert "updated body" in json.dumps(_find_events(_render(proc, frame_id=3), "component_tree"))
     finally:

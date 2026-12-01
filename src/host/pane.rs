@@ -2446,6 +2446,22 @@ pub enum ViewRuntime {
 }
 
 impl ViewRuntime {
+    pub(crate) fn plugin_failures(
+        &mut self,
+    ) -> Option<(&mut crate::host::plugin_failure::PluginFailures, bool)> {
+        match self {
+            Self::Python(runtime) => {
+                let has_view = runtime.has_rendered_tree();
+                Some((&mut runtime.failures, has_view))
+            }
+            Self::Wasm(runtime) => {
+                let has_view = runtime.has_admitted_view();
+                Some((&mut runtime.failures, has_view))
+            }
+            Self::Builtin(_) => None,
+        }
+    }
+
     /// Who this pane is (stint 1733): a Rust builtin, or a guest with the
     /// origin admission verified when it started. Fixed at construction;
     /// never re-resolved from the filesystem. Two panes with one plugin id

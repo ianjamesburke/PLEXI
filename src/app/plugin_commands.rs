@@ -7,6 +7,7 @@ use super::PlexiApp;
 use crate::host::keys::{plugin_view_commands, DiscoveredCommand, PluginCommandTarget};
 use crate::host::pane::ViewRuntime;
 use crate::host::wasm_python::OutboundEventError;
+use crate::ui::plugin_failure;
 use plexi_host_model::picker::InputOrigin;
 use plexi_protocol::PlexiEvent;
 
@@ -53,27 +54,54 @@ impl PlexiApp {
     pub(crate) fn run_plugin_command(&mut self, target: PluginCommandTarget, origin: InputOrigin) {
         let id = crate::host::guest_text::shown(&target.command);
         let pane_id = target.pane_id;
-        let result = self
+        let plugin_id = target.plugin.clone();
+        let plugin_name = target.plugin_name.clone();
+        let view = self
             .windows
             .iter_mut()
             .find_map(|window| window.panes.get_mut(&pane_id))
             .and_then(|pane| pane.as_view_mut())
             .filter(|view| {
                 view.incarnation == target.incarnation && view.manifest_id == target.plugin
-            })
-            .ok_or_else(|| {
+            });
+        let (reason, message) = match view {
+            Some(view) => {
+                let before = view.runtime.plugin_failures()
+                    .and_then(|(failures, _)| failures.latest.as_ref().map(|failure| failure.at));
+                match deliver_plugin_command(&mut view.runtime, target, origin) {
+                    Ok(()) => {
+                        log::info!("command: plugin dispatch id={id} pane={pane_id}");
+                        return;
+                    }
+                    Err(reason) => {
+                        if let Some((failures, _)) = view.runtime.plugin_failures() {
+                            if failures.latest.as_ref().map(|failure| failure.at) == before {
+                                failures.record(&plugin_id, &reason, "The host refused a palette command.");
+                            }
+                            self.ctx.request_repaint();
+                            return;
+                        }
+                        (reason, "Reopen the plugin view and try the command again.")
+                    }
+                }
+            }
+            None => (
                 format!(
                     "{id} is unavailable: its view closed or was replaced. Reopen the command palette to try again."
-                )
-            })
-            .and_then(|view| deliver_plugin_command(&mut view.runtime, target, origin));
-        match result {
-            Ok(()) => log::info!("command: plugin dispatch id={id} pane={pane_id}"),
-            Err(reason) => {
-                log::info!("command: rejected id={id} pane={pane_id} reason={reason}");
-                self.attention_queue.transient_hint = Some((reason, std::time::Instant::now()));
-            }
-        }
+                ),
+                "This command is unavailable because the plugin view was closed. Reopen the view and try again.",
+            ),
+        };
+
+        self.plugin_failure_toasts
+            .entry(plugin_id.clone())
+            .or_default()
+            .record(&plugin_id, &plugin_name, message, &reason);
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn draw_plugin_failure_toasts(&mut self, ctx: &egui::Context) {
+        plugin_failure::toast(ctx, &self.colors, &mut self.plugin_failure_toasts);
     }
 }
 

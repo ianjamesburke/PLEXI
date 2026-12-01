@@ -47,7 +47,8 @@ use super::wasm_view::bindings::plexi::platform::types::{
 };
 use super::wasm_view::{
     admission::legacy_action, Effect, InputEvent, KeyEvent, ListSelections, Modifiers, MouseButton,
-    MouseEvent, Point, StateSnapshot, SurfaceEvent, SystemStats, UiNodeData, UiTree, WasmView,
+    MouseEvent, Point, StateSnapshot, SurfaceEvent, SystemStats, UiNodeData, UiTree, ViewFailure,
+    WasmView,
 };
 
 /// A GPU surface the host allocated for the guest's `surface-node`.
@@ -954,7 +955,7 @@ impl WasmPane {
         if self.surface.is_some() || !self.app.has_gpu() {
             return Ok(());
         }
-        let tree = self.app.view()?;
+        let tree = self.view()?;
         let Some((logical_w, logical_h)) = first_surface_dims(&tree) else {
             return Ok(());
         };
@@ -1110,9 +1111,13 @@ impl WasmPane {
         &mut self, action: &TargetedAction, now_ms: u64, epoch: u128,
     ) -> wasmtime::Result<bool> {
         self.drain(now_ms)?;
-        let event = self.app.admitted_view()?.and_then(|tree| {
-            action.resolve(&tree, epoch).map_err(|error| error.to_string())
-        });
+        // The last good view may stay painted over a refused one, so it can
+        // name an item the guest no longer offers.
+        let event = match self.app.refresh_view() {
+            Ok(tree) => action.resolve(&tree, epoch).map_err(|error| error.to_string()),
+            Err(ViewFailure::Refused(reason)) => Err(reason),
+            Err(ViewFailure::Trapped(error)) => return Err(error),
+        };
         match event {
             Ok(event) => {
                 self.deliver_ui_input(InputEvent::UiAction(event), now_ms)?;
@@ -2017,6 +2022,9 @@ pub struct LiveWasmPane {
     title: Option<String>,
     pending_init: Option<StateSnapshot>,
     error: Option<String>,
+    pub(crate) failures: super::plugin_failure::PluginFailures,
+    view_before_reload: Option<UiTree>,
+    last_view_refusal: Option<(u64, String)>,
     /// Concatenated text of the last rendered view tree. Lets the headless
     /// scene runner assert on rendered content without re-entering the guest.
     #[cfg(test)]
@@ -2086,6 +2094,9 @@ impl LiveWasmPane {
             title: None,
             pending_init: Some(snapshot),
             error: None,
+            failures: Default::default(),
+            view_before_reload: None,
+            last_view_refusal: None,
             #[cfg(test)]
             last_text: String::new(),
             tree_seq: 0,
@@ -2213,20 +2224,79 @@ impl LiveWasmPane {
     }
 
     fn fail(&mut self, ctx: &str, e: impl std::fmt::Display) {
-        // A wasmtime error is host-written and multi-line, but can carry the
-        // guest's own text (a trap or panic message). The pane keeps its lines
-        // with every other unsafe character escaped; the log gets one line.
         let raw = format!("{ctx}: {e}");
-        log::error!(
-            "wasm pane error — {}",
-            guest_text::bound_line(&raw, guest_text::MAX_LINE_CHARS).0
-        );
+        self.failures.reloading = false;
+        self.failures
+            .record(self.inner.app.plugin_id(), "The WASM plugin stopped", &raw);
         self.error = Some(guest_text::guest_paragraph(
             &self.spawn_name,
             "error",
             &raw,
             guest_text::MAX_LINE_CHARS,
         ));
+    }
+
+    pub(crate) fn has_admitted_view(&self) -> bool {
+        self.inner.app.last_admitted_view().is_some() || self.view_before_reload.is_some()
+    }
+
+    pub(crate) fn inherit_reload_view(&mut self, previous: &mut Self) {
+        self.view_before_reload = previous
+            .inner
+            .app
+            .last_admitted_view()
+            .cloned()
+            .or_else(|| previous.view_before_reload.take());
+        // Painting the kept view stores selections, which belong to it alone.
+        self.list_selections = std::mem::take(&mut previous.list_selections);
+        self.failures = std::mem::take(&mut previous.failures);
+        self.failures.begin_reload();
+    }
+
+    pub(crate) fn state_for_reload(&self) -> (super::wasm_view::StateStore, bool) {
+        self.inner.app.state_for_reload()
+    }
+
+    pub(crate) fn launch_args(&self) -> &[String] {
+        &self.launch_args
+    }
+
+    fn refresh_view(&mut self) -> Option<UiTree> {
+        if self.error.is_none() {
+            match self.inner.app.refresh_view() {
+                Ok(tree) => {
+                    let reloaded = self.view_before_reload.take().is_some();
+                    if reloaded {
+                        self.list_selections = ListSelections::default();
+                    }
+                    if reloaded || self.failures.reloading {
+                        self.failures.latest = None;
+                        self.failures.reloading = false;
+                    }
+                    self.last_view_refusal = None;
+                    return Some(tree);
+                }
+                Err(ViewFailure::Refused(reason)) => {
+                    // Multiple paints of the same guest state are one refusal.
+                    let refusal = (self.inner.app.update_revision, reason);
+                    if self.last_view_refusal.as_ref() != Some(&refusal) {
+                        self.failures.reloading = false;
+                        self.failures.record(
+                            self.inner.app.plugin_id(),
+                            &refusal.1,
+                            "The host refused a WASM UI update.",
+                        );
+                        self.last_view_refusal = Some(refusal);
+                    }
+                }
+                Err(ViewFailure::Trapped(error)) => self.fail("view", format_args!("{error:#}")),
+            }
+        }
+        self.inner
+            .app
+            .last_admitted_view()
+            .or(self.view_before_reload.as_ref())
+            .cloned()
     }
 
     pub fn wants_close(&self) -> bool {
@@ -2522,16 +2592,15 @@ impl LiveWasmPane {
     }
 
     pub(crate) fn background_tick(&mut self) {
-        if self.pending_init.is_some() {
+        if self.pending_init.is_some() || self.error.is_some() {
             return;
         }
         if let Err(error) = self.inner.tick(self.guest_now_ms()) {
             self.fail("background step", error);
             return;
         }
-        match self.inner.view() {
-            Ok(tree) => self.commit_semantics(&tree),
-            Err(error) => self.fail("background view", error),
+        if let Some(tree) = self.refresh_view() {
+            self.commit_semantics(&tree);
         }
     }
 
@@ -2541,22 +2610,26 @@ impl LiveWasmPane {
     }
 
     pub(crate) fn needs_background_tick(&self) -> bool {
-        self.inner.has_pending_inputs()
+        self.error.is_none() && self.inner.has_pending_inputs()
     }
 
     /// Deliver `plexi pane action` to the guest and refresh the cached semantic
     /// tree immediately so pane-state callers observe the resulting view.
     pub fn dispatch_ui_action(&mut self, handler_id: impl Into<String>) -> Result<(), String> {
-        if self.pending_init.is_some() {
+        if let Some(error) = &self.error {
+            return Err(format!("WASM plugin is in an error state: {error}"));
+        }
+        if self.pending_init.is_some() || self.view_before_reload.is_some() {
             return Err("WASM plugin has not rendered its initial frame yet".to_string());
         }
-        self.inner
-            .dispatch_ui_action(handler_id, self.guest_now_ms())
-            .map_err(|e| format!("WASM action failed: {e}"))?;
-        let tree = self
+        if let Err(error) = self
             .inner
-            .view()
-            .map_err(|e| format!("WASM view after action failed: {e}"))?;
+            .dispatch_ui_action(handler_id, self.guest_now_ms())
+        {
+            self.fail("action", format_args!("{error:#}"));
+            return Err(format!("WASM action failed: {error}"));
+        }
+        let tree = self.current_tree()?;
         self.commit_semantics(&tree);
         Ok(())
     }
@@ -2578,9 +2651,12 @@ impl LiveWasmPane {
         if self.pending_init.is_some() {
             return Err("WASM plugin has no committed tree yet (not initialized)".to_string());
         }
-        self.inner
-            .view()
-            .map_err(|e| format!("WASM view for node activation failed: {e}"))
+        let tree = self.refresh_view();
+        if let Some(error) = &self.error {
+            return Err(format!("WASM plugin is in an error state: {error}"));
+        }
+        tree.filter(|_| self.view_before_reload.is_none())
+            .ok_or_else(|| "WASM plugin has no committed tree yet".to_string())
     }
 
     /// Check and deliver a node activation in one step. Every input queued
@@ -2612,10 +2688,7 @@ impl LiveWasmPane {
         let activation = crate::host::node_ref::resolve_activation(
             &tree, self.epoch, reference, &self.list_selections,
         )?;
-        let update_failed = |e| {
-            ActivationFailure::DeliveredThenFailed(format!("the guest's update failed: {e}"))
-        };
-        match &activation {
+        let delivered = match &activation {
             Activation::Action(action) => {
                 log::info!(
                     "wasm ui: node activation handler '{handler_id}'",
@@ -2623,15 +2696,13 @@ impl LiveWasmPane {
                 );
                 self.inner
                     .deliver_ui_input(InputEvent::UiAction(legacy_action(action.clone())), now)
-                    .map_err(update_failed)?;
             }
-            Activation::SelectListItem(click) => {
-                self.list_selections.select_by_ref(click, |event| {
-                    self.inner
-                        .deliver_ui_input(InputEvent::UiValueChange(event), now)
-                        .map_err(update_failed)
-                })?;
-            }
+            Activation::SelectListItem(click) => self
+                .list_selections
+                .select_by_ref(click, |event| {
+                    self.inner.deliver_ui_input(InputEvent::UiValueChange(event), now)
+                })
+                .map(|_| ()),
             Activation::Focus(_) => {
                 self.focus_request = Some(*reference);
                 return Ok(activation);
@@ -2639,14 +2710,17 @@ impl LiveWasmPane {
             Activation::TargetedAction(action) => {
                 let event = action.resolve(&tree, self.epoch)?;
                 self.inner.deliver_ui_input(InputEvent::UiAction(event), now)
-                    .map_err(update_failed)?;
             }
+        };
+        if let Err(error) = delivered {
+            self.fail("node activation", format_args!("{error:#}"));
+            return Err(ActivationFailure::DeliveredThenFailed(format!(
+                "the guest's update failed: {error}"
+            )));
         }
-        let tree = self.inner.view().map_err(|e| {
-            ActivationFailure::DeliveredThenFailed(format!(
-                "the WASM view after the node click failed: {e}"
-            ))
-        })?;
+        let tree = self
+            .current_tree()
+            .map_err(ActivationFailure::DeliveredThenFailed)?;
         self.commit_semantics(&tree);
         Ok(activation)
     }
@@ -2738,24 +2812,12 @@ impl LiveWasmPane {
         }
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        colors: &Colors,
-        pending_click: Option<crate::host::pane::PendingPaneClick>,
-        pane_key: u64,
-    ) {
-        if let Some(err) = &self.error {
-            ui.colored_label(colors.danger, err);
-            return;
-        }
-
+    fn step_for_ui(&mut self, ui: &egui::Ui, now: &mut u64) {
         let size = ui.available_size();
         // The guest clock, not wall time: a surface pane whose texture is
         // momentarily freed (a display-scale change) still takes the non-surface
         // branch below, and must not arm timers in a different domain than the
         // one the surface path fires them in.
-        let mut now = self.guest_now_ms();
         // Keep the guest's surface allocation in sync with the display scale
         // (stint 0527) — a display move/scale change frees and reallocates.
         self.inner.set_pixels_per_point(ui.ctx().pixels_per_point());
@@ -2767,18 +2829,18 @@ impl LiveWasmPane {
                 self.launch_args.len()
             );
             self.inner
-                .init(&snapshot, (size.x, size.y), now, &self.launch_args)
+                .init(&snapshot, (size.x, size.y), *now, &self.launch_args)
         } else if self.inner.surface_size().is_some() {
             // Surface panes are paced by the host clock, not by the repaint
             // rate: the guest advances in whole fixed steps on its own clock.
-            self.step_surface(Instant::now(), now).map(|(sim, _)| {
-                now = sim;
+            self.step_surface(Instant::now(), *now).map(|(sim, _)| {
+                *now = sim;
             })
         } else {
-            self.inner.tick(now)
+            self.inner.tick(*now)
         };
         if let Err(e) = stepped {
-            self.fail("step", e);
+            self.fail("step", format_args!("{e:#}"));
             return;
         }
 
@@ -2786,13 +2848,21 @@ impl LiveWasmPane {
             self.title = Some(t);
         }
         let _ = self.inner.take_status();
+    }
 
-        let tree = match self.inner.view() {
-            Ok(t) => t,
-            Err(e) => {
-                self.fail("view", e);
-                return;
-            }
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        colors: &Colors,
+        pending_click: Option<crate::host::pane::PendingPaneClick>,
+        pane_key: u64,
+    ) {
+        let mut now = self.guest_now_ms();
+        if self.error.is_none() {
+            self.step_for_ui(ui, &mut now);
+        }
+        let Some(tree) = self.refresh_view() else {
+            return;
         };
         // Composite the guest's GPU render zero-copy: register its surface
         // texture into the host's shared egui renderer once and sample it live.
@@ -2870,36 +2940,40 @@ impl LiveWasmPane {
             None => None,
         };
         self.tree_seq += 1;
-        let focus_node = self.take_focus_request(&tree);
+        let interactive = self.error.is_none() && self.view_before_reload.is_none();
+        let focus_node = interactive
+            .then(|| self.take_focus_request(&tree))
+            .flatten();
+        if self.view_before_reload.is_some() {
+            ui.disable();
+        }
         let result = super::wasm_render::render_ui_tree_with_canvas_fits(
             ui,
             &tree,
             colors,
             surface_tid,
             None,
-            pending_click,
+            pending_click.filter(|_| interactive),
             focus_node,
             Some(crate::ui::focus::SurfaceKey::Pane(pane_key)),
             self.tree_seq,
             &self.list_selections,
             self.epoch,
         );
+        if !interactive {
+            self.commit_semantics(&tree);
+            return;
+        }
         match self.inner.apply_render_result(result, now, self.epoch) {
             Ok(true) => {
-                match self.inner.view() {
-                    Ok(t) => {
-                        self.commit_semantics(&t);
-                    }
-                    Err(e) => {
-                        self.fail("view after input", e);
-                        return;
-                    }
+                if let Some(tree) = self.refresh_view() {
+                    self.commit_semantics(&tree);
                 }
                 ui.ctx().request_repaint();
             }
             Ok(false) => self.commit_semantics(&tree),
             Err(e) => {
-                self.fail("input", e);
+                self.fail("input", format_args!("{e:#}"));
                 return;
             }
         }
@@ -2962,6 +3036,9 @@ impl LiveWasmPane {
     /// paddle, a key being held down); OS auto-repeat is collapsed and Cmd-chords
     /// are reserved for host shortcuts. See [`translate_key_event`].
     pub fn handle_key(&mut self, input: &crate::app::input_router::PlexiInput) -> KeyDisposition {
+        if self.view_before_reload.is_some() {
+            return KeyDisposition::Passthrough;
+        }
         let mut consumed = false;
         let has_key_asterisk = input.events().iter().any(|ev| {
             matches!(
@@ -3052,7 +3129,7 @@ impl LiveWasmPane {
                 }
             };
             if let Err(error) = result {
-                self.fail("list input", error);
+                self.fail("list input", format_args!("{error:#}"));
                 break;
             }
         }

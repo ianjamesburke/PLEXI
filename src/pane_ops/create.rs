@@ -274,6 +274,16 @@ struct BuiltinPlacement<'a> {
     share: Option<f32>,
 }
 
+struct LoadedWasm {
+    app: crate::host::wasm_view::WasmView,
+    permissions: crate::app::permissions::PluginPermissions,
+    remembered: (
+        crate::app::permissions::PermissionStore,
+        HashSet<String>,
+        HashSet<String>,
+    ),
+}
+
 struct WasmViewInstanceSpec<'a> {
     target_win: usize,
     plugin_id: &'a str,
@@ -788,6 +798,9 @@ pub(crate) fn restore_view_pane_in_profile(
                     )
                 })?;
             let plugin_id = runtime.origin().owner().to_string();
+            if let Some(installed) = &resolved.installed {
+                runtime.failures.set_plugin_name(&installed.manifest.name);
+            }
             runtime.set_pipe_owner(crate::host::scope::Scope::Pane {
                 pane_id,
                 context_id,
@@ -1253,9 +1266,32 @@ impl PlexiApp {
         launch_args: Vec<String>,
         reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
     ) -> Result<PaneId, String> {
-        let reviewed_imports = reviewed.map_or(&[][..], |(imports, _)| imports);
         self.require_plugin(plugin_id)?;
-        use crate::host::wasm_view::{StateStore, WasmView};
+        let store = crate::host::wasm_view::StateStore::ephemeral();
+        let snapshot = store.snapshot();
+        let loaded = Self::load_raw_wasm(plugin_id, wasm_path, &workspace_root, reviewed, store)?;
+        self.open_wasm_view_instance(WasmViewInstanceSpec {
+            target_win: self.active_window,
+            plugin_id,
+            app: loaded.app,
+            snapshot,
+            workspace_root,
+            permissions: loaded.permissions,
+            remembered: Some(loaded.remembered),
+            layout: None,
+            launch_args,
+        })
+    }
+
+    fn load_raw_wasm(
+        plugin_id: &str,
+        wasm_path: &std::path::Path,
+        workspace_root: &std::path::Path,
+        reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
+        store: crate::host::wasm_view::StateStore,
+    ) -> Result<LoadedWasm, String> {
+        let reviewed_imports = reviewed.map_or(&[][..], |(imports, _)| imports);
+        use crate::host::wasm_view::WasmView;
 
         require_wasm_experiment()?;
         if let Some(feature) = release_feature_for_plugin_id(plugin_id) {
@@ -1275,8 +1311,6 @@ impl PlexiApp {
                 crate::host::guest_text::shown(plugin_id)
             ));
         }
-        let store = StateStore::ephemeral();
-        let snapshot = store.snapshot();
         let permission_store =
             crate::app::permissions::PermissionStore::load_or_default(&crate::config::config_dir())
                 .map_err(|error| error.to_string())?;
@@ -1285,7 +1319,7 @@ impl PlexiApp {
         let required_caps = required_grants.capability_ids();
         let declared: std::collections::HashSet<String> = required_caps.iter().cloned().collect();
         let (remembered_grants, remembered_blocks) =
-            gate_wasm_sets(plugin_id, &workspace_root, &declared);
+            gate_wasm_sets(plugin_id, workspace_root, &declared);
         let missing: Vec<String> = required_caps
             .iter()
             .filter(|cap| !remembered_grants.contains(*cap) && !reviewed_imports.contains(cap))
@@ -1311,7 +1345,7 @@ impl PlexiApp {
                     let Some((imports, decision)) = reviewed else {
                         return Ok(());
                     };
-                    record_reviewed_wasm_imports(decision, plugin_id, &workspace_root, imports)
+                    record_reviewed_wasm_imports(decision, plugin_id, workspace_root, imports)
                 })
                 .map_err(|e| format!("load {}: {e}", wasm_path.display()))
             },
@@ -1320,23 +1354,17 @@ impl PlexiApp {
             if reviewed_imports.is_empty() {
                 (permission_store, remembered_grants, remembered_blocks)
             } else {
-                let (granted, blocked) = gate_wasm_sets(plugin_id, &workspace_root, &declared);
+                let (granted, blocked) = gate_wasm_sets(plugin_id, workspace_root, &declared);
                 let store = crate::app::permissions::PermissionStore::load_or_default(
                     &crate::config::config_dir(),
                 )
                 .map_err(|error| error.to_string())?;
                 (store, granted, blocked)
             };
-        self.open_wasm_view_instance(WasmViewInstanceSpec {
-            target_win: self.active_window,
-            plugin_id,
+        Ok(LoadedWasm {
             app,
-            snapshot,
-            workspace_root,
-            permissions: crate::app::permissions::PluginPermissions::default(),
-            remembered: Some((permission_store, remembered_grants, remembered_blocks)),
-            layout: None,
-            launch_args,
+            permissions: Default::default(),
+            remembered: (permission_store, remembered_grants, remembered_blocks),
         })
     }
 
@@ -1374,6 +1402,9 @@ impl PlexiApp {
                 )
             })?;
         let plugin_id = runtime.origin().owner().to_string();
+        if let Some(installed) = &resolved.installed {
+            runtime.failures.set_plugin_name(&installed.manifest.name);
+        }
         // Captured before the runtime moves into the pane closure; the drain
         // pass re-syncs these if the pane's context root changes later.
         let state_paths = runtime.state_paths();
@@ -1577,8 +1608,36 @@ impl PlexiApp {
         layout: Option<&str>,
         launch_args: Vec<String>,
     ) -> Result<PaneId, String> {
+        let plugin_id = installed.manifest.id.clone();
+        let (loaded, snapshot) =
+            Self::load_installed_wasm(opened, &installed, &workspace_root, || {
+                crate::host::wasm_view::StateStore::persistent(wasm_state_path(
+                    &plugin_id,
+                    &workspace_root,
+                ))
+                .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))
+            })?;
+        self.open_wasm_view_instance(WasmViewInstanceSpec {
+            target_win,
+            plugin_id: &plugin_id,
+            app: loaded.app,
+            snapshot,
+            workspace_root,
+            permissions: loaded.permissions,
+            remembered: Some(loaded.remembered),
+            layout,
+            launch_args,
+        })
+    }
+
+    fn load_installed_wasm(
+        opened: crate::host::plugin_admission::OpenedBy,
+        installed: &crate::app::registry::InstalledPlugin,
+        workspace_root: &std::path::Path,
+        state: impl FnOnce() -> Result<crate::host::wasm_view::StateStore, String>,
+    ) -> Result<(LoadedWasm, crate::host::wasm_view::StateSnapshot), String> {
         use crate::app::permissions::{Capability, PermissionStore};
-        use crate::host::wasm_view::{Grants, StateStore, WasmView};
+        use crate::host::wasm_view::{Grants, WasmView};
 
         let plugin_id = installed.manifest.id.clone();
 
@@ -1613,8 +1672,7 @@ impl PlexiApp {
             ));
         }
         let config_dir = crate::config::config_dir();
-        let store = StateStore::persistent(wasm_state_path(&plugin_id, &workspace_root))
-            .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))?;
+        let store = state()?;
         let snapshot = store.snapshot();
         // Capability rows are planned inside the admitted start and written
         // only once the component starts, so a refused or failed start keeps
@@ -1627,7 +1685,7 @@ impl PlexiApp {
                     let (mut permissions, mut mints) = wasm_manifest_permissions(
                         &config_dir,
                         &plugin_id,
-                        &workspace_root,
+                        workspace_root,
                         &installed.manifest.capabilities.capabilities,
                         installed.manifest.capabilities.allowed_hosts.clone(),
                     )?;
@@ -1635,12 +1693,12 @@ impl PlexiApp {
                         .capabilities
                         .retain(|cap| !permissions.blocked.contains(cap));
                     let wasm_declared =
-                        wasm_runtime_capabilities_from_permissions(&permissions, &workspace_root);
+                        wasm_runtime_capabilities_from_permissions(&permissions, workspace_root);
                     let monitor = crate::broker::gate::PermissionMonitor::for_profile(&config_dir)
                         .map_err(|error| error.to_string())?;
                     let (mut remembered_grants, remembered_blocks, mint) = monitor.plan_wasm_sets(
                         &crate::broker::principal::PluginInstance::new(&plugin_id, None),
-                        &workspace_root,
+                        workspace_root,
                         &wasm_declared,
                     );
                     // The manifest rows this start mints are not stored yet,
@@ -1674,42 +1732,40 @@ impl PlexiApp {
             remembered_grants.len(),
             remembered_blocks.len()
         );
-        self.open_wasm_view_instance(WasmViewInstanceSpec {
-            target_win,
-            plugin_id: &plugin_id,
-            app,
+        Ok((
+            LoadedWasm {
+                app,
+                permissions,
+                remembered: (permission_store, remembered_grants, remembered_blocks),
+            },
             snapshot,
-            workspace_root,
-            permissions,
-            remembered: Some((permission_store, remembered_grants, remembered_blocks)),
-            layout,
-            launch_args,
-        })
+        ))
     }
 
-    /// Relaunch a CPython-in-WASM pane while preserving its pane envelope.
+    /// Relaunch a guest while preserving its pane envelope.
     pub(crate) fn reload_view_pane(&mut self, pane_id: PaneId, reason: &str) -> bool {
-        let Some(view_pane) = self
-            .windows
-            .iter_mut()
-            .find_map(|window| window.panes.get_mut(&pane_id))
-            .and_then(Pane::as_view_mut)
-        else {
+        let Some((context_id, view_pane)) = self.windows.iter_mut().find_map(|window| {
+            Some((
+                window.context_id,
+                window.panes.get_mut(&pane_id)?.as_view_mut()?,
+            ))
+        }) else {
             return false;
         };
-        let crate::host::pane::ViewRuntime::Python(runtime) = &mut view_pane.runtime else {
-            return false;
-        };
+        use crate::host::pane::ViewRuntime;
         log::info!(
-            "plugin::{} reload triggered ({reason}) for CPython WASM pane {pane_id}",
+            "plugin::{} reload triggered ({reason}) for pane {pane_id}",
             view_pane.manifest_id
         );
         // A reload is a new guest start: the pane's own plugin, resolved from
         // disk now, must still be admitted (its trust may have been revoked).
         // Edits in a trusted folder never ask again (stint 1398). A refusal
         // keeps the running incarnation.
-        let relaunched =
-            crate::app::registry::resolve_plugin_dir(runtime.origin().root()).and_then(|resolved| {
+        let relaunched = match &mut view_pane.runtime {
+            ViewRuntime::Python(runtime) => crate::app::registry::resolve_plugin_dir(
+                runtime.origin().root(),
+            )
+            .and_then(|resolved| {
                 crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                     &resolved,
                     |admitted| {
@@ -1718,9 +1774,29 @@ impl PlexiApp {
                             .map_err(|error| error.to_string())
                     },
                 )
-            });
+            }),
+            ViewRuntime::Wasm(runtime) => {
+                Self::reload_native_wasm(runtime, &view_pane.workspace_root).map(
+                    |(mut live, permissions)| {
+                        live.inherit_reload_view(runtime);
+                        live.set_pane_id(pane_id);
+                        live.set_context_id(context_id);
+                        **runtime = live;
+                        view_pane.permissions = permissions;
+                    },
+                )
+            }
+            ViewRuntime::Builtin(_) => return false,
+        };
         if let Err(error) = relaunched {
-            log::info!("plugin::{} reload refused: {error}", view_pane.manifest_id);
+            if let Some((failures, _)) = view_pane.runtime.plugin_failures() {
+                failures.reloading = false;
+                failures.record(
+                    &view_pane.manifest_id,
+                    "Could not reload the plugin",
+                    &error,
+                );
+            }
             return false;
         }
         // A relaunched guest is a new emitter: requests the old guest left
@@ -1741,11 +1817,83 @@ impl PlexiApp {
         true
     }
 
+    fn reload_native_wasm(
+        runtime: &crate::host::wasm_pane::LiveWasmPane,
+        workspace_root: &std::path::Path,
+    ) -> Result<
+        (
+            crate::host::wasm_pane::LiveWasmPane,
+            crate::app::permissions::PluginPermissions,
+        ),
+        String,
+    > {
+        use crate::host::plugin_admission::OpenedBy;
+        use crate::host::wasm_pane::{LiveWasmPane, SysinfoStats, WasmPane};
+
+        let origin = runtime.origin();
+        let resolved = crate::app::registry::resolve_component(origin.entry())?;
+        if resolved.owner != origin.owner() || resolved.root != origin.root() {
+            return Err(
+                "The component no longer belongs to the plugin that opened this pane.".into(),
+            );
+        }
+        let (state, persistent) = runtime.state_for_reload();
+        let (loaded, snapshot) = if persistent {
+            let installed = resolved
+                .installed
+                .as_ref()
+                .ok_or("The plugin manifest is missing.")?;
+            let opened = if origin.is_bundled() {
+                OpenedBy::Id
+            } else {
+                OpenedBy::Path
+            };
+            Self::load_installed_wasm(opened, installed, workspace_root, || Ok(state))?
+        } else {
+            let snapshot = state.snapshot();
+            let loaded =
+                Self::load_raw_wasm(origin.owner(), &resolved.entry, workspace_root, None, state)?;
+            (loaded, snapshot)
+        };
+        let (store, granted, blocked) = loaded.remembered;
+        let pane = WasmPane::new(loaded.app, Box::new(SysinfoStats::new()))
+            .with_remembered_capabilities(workspace_root.to_path_buf(), store, granted, blocked);
+        let live = LiveWasmPane::new(
+            pane,
+            origin.owner(),
+            snapshot,
+            runtime.launch_args().to_vec(),
+        );
+        Ok((live, loaded.permissions))
+    }
+
     /// Drain pending `ReloadRequest`s from the watcher channel and reload
     /// the matching panes. Called once per frame from the host update loop.
     pub(crate) fn drain_hot_reload_requests(&mut self) {
         while let Ok(req) = self.hot_reload_rx.try_recv() {
             self.reload_view_pane(req.pane_id, "watcher");
+        }
+        let now = std::time::Instant::now();
+        let mut next_summary = None;
+        let requested: Vec<_> = self
+            .windows
+            .iter_mut()
+            .flat_map(|window| window.panes.values_mut())
+            .filter_map(|pane| {
+                let view = pane.as_view_mut()?;
+                let (failures, _) = view.runtime.plugin_failures()?;
+                next_summary = next_summary
+                    .into_iter()
+                    .chain(failures.summarize_due(now))
+                    .min();
+                std::mem::take(&mut failures.reload_requested).then_some(view.id)
+            })
+            .collect();
+        if let Some(deadline) = next_summary {
+            self.ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+        for pane in requested {
+            self.reload_view_pane(pane, "error strip");
         }
     }
 
