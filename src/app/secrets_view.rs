@@ -834,7 +834,7 @@ impl View for SecretsView {
                 if !self.folders.is_empty() {
                     ui.add_space(style::SPACE_MD);
                     labels::section_header(ui, "Approved folders", colors);
-                    labels::description_label(ui, "Folders that may use the secrets saved under their workspace id. Select one and press d to remove it.", colors);
+                    labels::description_label(ui, "These folders may use their workspace's saved secrets. Press d to remove the selected one.", colors);
                     for (index, FolderRow { approved, present }) in self.folders.iter().enumerate() {
                         let index = self.entries.len() + index;
                         let (response, ()) = row::selectable_row(ui, index == self.selected, colors, |ui| {
