@@ -779,6 +779,8 @@ model = "openrouter/~z-ai/glm-flash-latest"
 fallback = "claude"
 ephemeral = true
 result_schema = '{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}'
+can_call = ["tester"]
+can_handoff = ["writer"]
 ```
 
 | Flag / Arg | Type | Required | Description |
@@ -796,6 +798,8 @@ result_schema = '{"type":"object","required":["answer"],"properties":{"answer":{
 | `--global` | flag | no | Write to the global profile registry (`~/.plexi-<channel>/agents/<name>/`) instead of the workspace |
 | `--cwd` | string | no | Directory used to resolve the workspace root (defaults to current working directory) |
 | `--flag` | string (repeatable) | no | Optional custom harness flag(s) passed to the adapter (can be repeated) |
+| `--can-call` | string (repeatable) | no | Role this agent may start with `plexi agent call` (can be repeated). Only with a new agent name |
+| `--can-handoff` | string (repeatable) | no | Role this agent may start with `plexi agent handoff` (can be repeated). Only with a new agent name |
 
 ### `plexi agent flags`
 

@@ -4516,6 +4516,199 @@ mod tests {
         }
     }
 
+    /// `agent create` as `root`'s panes run it.
+    fn create_agent(
+        profile: &std::path::Path,
+        root: &std::path::Path,
+        name: &str,
+        can_call: &[&str],
+        can_handoff: &[&str],
+    ) -> Result<PathBuf, String> {
+        let list = |roles: &[&str]| roles.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let (can_call, can_handoff) = (list(can_call), list(can_handoff));
+        crate::cli::agent::agent_create_in(
+            &crate::cli::agent::AgentCreateOptions {
+                name,
+                cli: "pi",
+                model: None,
+                fallback: None,
+                description: None,
+                persona: Some("Work."),
+                persona_file: None,
+                result_schema: None,
+                ephemeral: false,
+                display_name: None,
+                global: false,
+                cwd: Some(root),
+                flags: &[],
+                can_call: &can_call,
+                can_handoff: &can_handoff,
+            },
+            profile,
+        )
+    }
+
+    /// `agent call <role>` from `caller`'s own process and credential.
+    fn call_from(h: &mut HostHarness, caller: PaneId, role: &str) -> Result<AgentCallPlan, String> {
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let token = monitor.issue_credential(Some(caller), "agent:lead");
+        let origin = h.origin_from_pane(caller);
+        h.app.admit_agent_call(&AgentCallRequest {
+            role,
+            task: "Sub",
+            origin: &origin,
+            credential: Some(&token),
+            cwd: None,
+            worktree: None,
+            asynchronous: true,
+            handoff: false,
+            response_file: "",
+        })
+    }
+
+    /// Stint 1912: the lists `agent create` writes are the ones a worker of
+    /// that role is admitted with.
+    #[test]
+    fn agent_create_can_call_admits_the_listed_role_only() {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let root = h.workspace_root();
+        std::fs::create_dir_all(root.join(".plexi")).unwrap();
+        h.app.set_context_root(root.clone(), None);
+        let profile = h.profile_dir().to_path_buf();
+        create_agent(&profile, &root, "lead", &["tester"], &["writer"]).unwrap();
+        for role in ["tester", "writer", "other"] {
+            create_agent(&profile, &root, role, &[], &[]).unwrap();
+        }
+        let lead = worker(&mut h, &root, "lead", None, None);
+        let plan = call_from(&mut h, lead, "tester").expect("a listed role is admitted");
+        assert_eq!(plan.authority.launch.role.id, "tester");
+        for role in ["other", "writer"] {
+            let error = match call_from(&mut h, lead, role) {
+                Ok(_) => panic!("{role} is not in can_call"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains(&format!("'{role}': not in its can_call grant")),
+                "{error}"
+            );
+        }
+        let ctx = h.app.windows[window_of(&h, lead)].context_id;
+        let handoff = |role| {
+            h.app
+                .check_agent_tool_permission(Some(lead), ctx, role, true)
+        };
+        assert!(handoff("writer").is_ok());
+        assert!(handoff("tester").unwrap_err().contains("can_handoff"));
+    }
+
+    /// Stint 1912: a restricted agent pane that runs `agent create
+    /// --can-call` widens neither itself nor another role. Its own name and a
+    /// role in another tier are refused; a new role it starts is bounded by
+    /// its own grant, live and after a restart.
+    #[test]
+    fn agent_create_from_a_restricted_pane_widens_no_authority() {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
+        let profile = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".plexi")).unwrap();
+        let boss = profile.path().join("agents/boss");
+        std::fs::create_dir_all(&boss).unwrap();
+        std::fs::write(boss.join("AGENT.md"), "Boss").unwrap();
+        std::fs::write(
+            boss.join("settings.toml"),
+            "[agent]\nid='boss'\ndisplay_name='boss'\n[harness]\ncli='pi'\n",
+        )
+        .unwrap();
+        let check = |h: &mut HostHarness, lead: PaneId, helper: PaneId, label: &str| {
+            for (pane, role) in [(lead, "other"), (lead, "helper"), (helper, "other")] {
+                for handoff in [false, true] {
+                    let ctx = h.app.windows[window_of(h, pane)].context_id;
+                    let error = h
+                        .app
+                        .check_agent_tool_permission(Some(pane), ctx, role, handoff)
+                        .expect_err(label);
+                    assert!(error.contains("permission_denied"), "{label}: {error}");
+                }
+            }
+        };
+        let (lead, helper) = {
+            let mut h = HostHarness::from_profile_dir(profile.path());
+            h.add_test_pane();
+            h.app.set_context_root(root.path().to_path_buf(), None);
+            let create = |name: &str, list: &[&str]| {
+                create_agent(profile.path(), root.path(), name, list, list)
+            };
+            create_agent(profile.path(), root.path(), "lead", &["tester"], &[]).unwrap();
+            create("tester", &[]).unwrap();
+            create("other", &[]).unwrap();
+            let lead = worker(&mut h, root.path(), "lead", None, None);
+            let lead_settings = crate::agent::workspace_agents_dir(root.path())
+                .join("lead")
+                .join("settings.toml");
+            let before = std::fs::read(&lead_settings).unwrap();
+
+            // Its own role, and one it does not own.
+            assert!(create("lead", &["other"])
+                .unwrap_err()
+                .contains("already exists"));
+            assert_eq!(std::fs::read(&lead_settings).unwrap(), before);
+            let error = create("boss", &["other"]).unwrap_err();
+            assert!(
+                error.contains("boss") && error.contains("--can-call"),
+                "{error}"
+            );
+            assert!(!crate::agent::workspace_agents_dir(root.path())
+                .join("boss")
+                .exists());
+
+            // A new, broader role it starts itself.
+            create("helper", &["other", "tester"]).unwrap();
+            let origin = h.origin_from_pane(lead);
+            let spawned = h.app.agent_spawn_reply(
+                &origin,
+                &HostRequest::AgentSpawn {
+                    anchor_pane: None,
+                    role: "helper".to_string(),
+                    harness: "pi".to_string(),
+                    command: "sleep 30".to_string(),
+                    task: None,
+                    subcontext: None,
+                    ephemeral: Some(false),
+                    name: None,
+                    cwd: Some(root.path().to_string_lossy().into_owned()),
+                    worktree: None,
+                    result_schema: None,
+                    initial_slots: Vec::new(),
+                    focus: false,
+                    response_file: String::new(),
+                },
+            );
+            assert_eq!(spawned["ok"], true, "{spawned}");
+            let helper = spawned["pane_id"].as_u64().unwrap();
+            let ctx = h.app.windows[window_of(&h, lead)].context_id;
+            assert!(h
+                .app
+                .check_agent_tool_permission(Some(lead), ctx, "tester", false)
+                .is_ok());
+            // `tester` is in both lists, so the meet leaves the helper that
+            // one call; `other` is in the helper's own list alone.
+            let ctx = h.app.windows[window_of(&h, helper)].context_id;
+            assert!(h
+                .app
+                .check_agent_tool_permission(Some(helper), ctx, "tester", false)
+                .is_ok());
+            check(&mut h, lead, helper, "live");
+            assert!(h.app.save_workspace_now(), "saved");
+            (lead, helper)
+        };
+        let mut h = HostHarness::from_profile_dir(profile.path());
+        check(&mut h, lead, helper, "restored");
+    }
+
     /// Round 3 item 2b, round 4 missing role and legacy ancestry. A legacy
     /// grandparent, parent and child saved across windows, with the deny
     /// only on the grandparent's role and no saved parent posture, restores
