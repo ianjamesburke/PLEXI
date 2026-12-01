@@ -2418,7 +2418,12 @@ impl PlexiApp {
         // still renders for any genuinely-empty window elsewhere.
         let seed_cwd = app.windows[0].path.clone();
         let seed_context = app.pane_context_env_for_window(0);
-        let seed = app.desktop_terminal_launch(seed_context, Some(seed_cwd), None);
+        let seed = app.terminal_launch(
+            crate::broker::pane_authority::GrantSource::DesktopInput,
+            seed_context,
+            Some(seed_cwd),
+            None,
+        );
         if app.seed_window_root_pane(0, seed).is_some() {
             log::info!("first boot: seeded base root pane in context 1");
         } else {
@@ -4637,6 +4642,9 @@ impl PlexiApp {
         match action {
             Action::SplitHorizontal | Action::SplitVertical => {
                 let vertical = matches!(action, Action::SplitVertical);
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
                 if let Some(tile) = self.windows[self.active_window].zoomed_pane {
                     if let Some(egui_tiles::Tile::Pane(pane)) =
                         self.windows[self.active_window].tree.tiles.get(tile)
@@ -4644,23 +4652,29 @@ impl PlexiApp {
                         let pane = *pane;
                         if self.wrap_panes_to_subcontext(&[pane], pane, None) {
                             log::info!("wrap_panes: zoomed split pane={pane} vertical={vertical}");
-                            self.split_focused(vertical, None, false, false, None);
+                            self.split_focused_from(source, vertical, None, false, false, None);
                         }
                     }
                     return;
                 }
                 self.windows[self.active_window].clear_zoom();
-                self.split_focused(vertical, None, false, false, None);
+                self.split_focused_from(source, vertical, None, false, false, None);
                 self.mark_workspace_dirty();
             }
             Action::SplitRight => {
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
                 self.windows[self.active_window].clear_zoom();
-                self.split_focused_mirror(crate::host::command::Placement::Right);
+                self.split_focused_mirror(crate::host::command::Placement::Right, source);
                 self.mark_workspace_dirty();
             }
             Action::SplitDown => {
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
                 self.windows[self.active_window].clear_zoom();
-                self.split_focused_mirror(crate::host::command::Placement::Below);
+                self.split_focused_mirror(crate::host::command::Placement::Below, source);
                 self.mark_workspace_dirty();
             }
             Action::SelectPane(dir) => self.extend_pane_selection(dir),
@@ -4809,11 +4823,14 @@ impl PlexiApp {
                 self.step_focus_history_forward();
             }
             Action::NewTab => {
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
                 let win_idx = self.active_window;
                 let anchor = self.focused_tab_anchor(win_idx);
                 let context = self.pane_context_env_for_window(win_idx);
                 let cwd = self.tab_cwd(win_idx, anchor);
-                let launch = self.desktop_terminal_launch(context, Some(cwd), None);
+                let launch = self.terminal_launch(source, context, Some(cwd), None);
                 if let Err(error) = self.new_tab(win_idx, anchor, launch) {
                     log::warn!("new_tab: {error}");
                 }
@@ -5007,21 +5024,30 @@ impl PlexiApp {
                 self.force_reload_focused_view();
             }
             Action::NewPageRight => {
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
                 if self.windows[self.active_window].panes.is_empty()
                     || self.windows[self.active_window].tree.root.is_none()
                 {
-                    self.reset_active_context();
+                    self.reset_active_context(source);
                 } else {
-                    self.new_page_right();
+                    self.new_page_right(source);
                 }
                 self.mark_workspace_dirty();
             }
             Action::NewContext => {
-                self.new_context(crate::broker::pane_authority::GrantSource::DesktopInput);
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
+                self.new_context(source);
                 self.mark_workspace_dirty();
             }
             Action::NewChildContext => {
-                self.new_child_context_from_keyboard();
+                let Some(source) = self.input_launch_source(input.origin) else {
+                    return;
+                };
+                self.new_child_context_from_keyboard(source);
             }
             Action::PushPaneToSubcontext => {
                 self.push_pane_to_subcontext(None, None);

@@ -16,6 +16,7 @@ fn minimap_child_context(h: &mut HostHarness) -> usize {
             true,
             false,
             None,
+            crate::broker::pane_authority::GrantSource::DesktopInput,
         ))
         .expect("create a Portal-backed child context");
     h.app
@@ -29,7 +30,7 @@ fn minimap_opt_in_startup_restore() {
     let _experiments = crate::release::set_test_experiments(&[]);
     let mut h = HostHarness::new();
     h.add_focused_terminal();
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert_eq!(h.app.windows.len(), 2);
     if !h.app.minimap_visible() {
         toggle_minimap(&mut h);
@@ -49,7 +50,7 @@ fn minimap_opt_in_new_window() {
     let _experiments = crate::release::set_test_experiments(&[]);
     let mut h = HostHarness::new();
     h.add_test_pane();
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert_eq!(h.app.windows.len(), 2);
     assert!(
         !h.app.minimap_visible(),
@@ -57,13 +58,13 @@ fn minimap_opt_in_new_window() {
     );
 
     toggle_minimap(&mut h);
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert!(
         h.app.minimap_visible(),
         "a new window keeps an explicit show"
     );
     toggle_minimap(&mut h);
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert!(
         !h.app.minimap_visible(),
         "a new window keeps an explicit hide"
@@ -151,7 +152,7 @@ fn minimap_opt_in_portal_dissolve() {
     let child = minimap_child_context(&mut h);
     let child_id = h.app.router.get(child).context_id;
     h.app.switch_workspace(child);
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert_eq!(h.app.windows.len(), 3);
 
     h.app.dissolve_portal(child_id);
@@ -171,7 +172,7 @@ fn minimap_opt_in_close_window() {
     h.focus_pane(pane);
     let child = minimap_child_context(&mut h);
     h.app.switch_workspace(child);
-    h.app.new_page_right();
+    h.app.new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
     assert_eq!(h.app.windows.len(), 3);
     let background_window = h.app.active_window;
     if !h.app.minimap_visible() {

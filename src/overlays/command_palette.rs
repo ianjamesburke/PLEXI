@@ -2843,6 +2843,12 @@ impl PlexiApp {
                 );
                 continue;
             };
+            // Every step acts for the input that ran the command.
+            let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
+            if let Err(reason) = self.resolve_launch_source(&origin, None) {
+                self.refuse_saved_command(&command, &reason);
+                continue;
+            }
             // A palette row already resolved its workspace, including a
             // deliberate global-only lookup. A keyboard binding can resolve
             // from the captured pane in logic without consulting palette state.
@@ -3022,7 +3028,9 @@ impl PlexiApp {
         ws_root: Option<std::path::PathBuf>,
     ) -> Option<u64> {
         let name = &command.name;
-        if !force_split {
+        // A shell runs what is typed into it as its owner, so only a person's
+        // command is typed into one.
+        if !force_split && command.input == InputOrigin::Human {
             if let Some(pane_id) = command
                 .caller
                 .filter(|pane| self.idle_shell_pane_id(*pane).is_some())
@@ -3051,6 +3059,7 @@ impl PlexiApp {
             force_split,
             shell_cmd.chars().count()
         );
+        let source = self.input_launch_source(command.input)?;
         let win_idx = self.user_command_window(command)?;
         let pane = command.caller?;
         let tile = self.windows[win_idx].tree.tiles.find_pane(&pane)?;
@@ -3061,7 +3070,7 @@ impl PlexiApp {
         // A user command runs the workspace's command, not a shell for its
         // folder: no folder secrets.
         let launch = self.terminal_launch_with(
-            crate::broker::pane_authority::GrantSource::DesktopInput,
+            source,
             context,
             ws_root,
             Some(crate::pane_ops::construct::LaunchCommand {
@@ -3131,6 +3140,18 @@ impl PlexiApp {
         match parsed {
             crate::cli::ParsedStep::PlexiCli(argv) => {
                 self.execute_host_cli_step(command, argv, ws_root, default_pane_id)
+            }
+            crate::cli::ParsedStep::Shell(_) if command.input != InputOrigin::Human => {
+                // It would run as a child of the host, under no pane's grant.
+                log::info!(
+                    "user_command: refused shell step name={} origin=injected_input",
+                    command.name
+                );
+                self.notify_command_refused(
+                    &command.name,
+                    "injected input cannot run a shell step",
+                );
+                HostStepOutcome::Exited(1)
             }
             crate::cli::ParsedStep::Shell(sh) => {
                 log::info!(
@@ -3230,6 +3251,7 @@ impl PlexiApp {
             }
         };
 
+        let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
         match cli.command {
             Some(Commands::Pane { cmd }) => match cmd {
                 PaneCmd::New {
@@ -3319,7 +3341,7 @@ impl PlexiApp {
                         worktree,
                         result_schema: parsed_result_schema,
                     };
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, req);
+                    self.handle_pane_ipc_request(origin.clone(), req);
                     let mut created_pane_id = self.user_command_focused_pane(command);
                     if let Ok(content) = std::fs::read_to_string(&resp_path) {
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -3357,7 +3379,7 @@ impl PlexiApp {
                     if !exists {
                         return HostStepOutcome::Exited(1);
                     }
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::SetPaneTitle {
+                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::SetPaneTitle {
                         pane_id: pid,
                         name,
                     });
@@ -3381,7 +3403,7 @@ impl PlexiApp {
                     if !exists {
                         return HostStepOutcome::Exited(1);
                     }
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::FocusPane {
+                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::FocusPane {
                         pane_id,
                     });
                     HostStepOutcome::Exited(0)
@@ -3399,7 +3421,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::ClosePane {
+                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::ClosePane {
                         pane_id: pid,
                         response_file: Some(resp_str),
                     });
@@ -3424,7 +3446,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::SendToPane {
+                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::SendToPane {
                         generated_operation_id: false,
                         pane_id,
                         text,
@@ -3448,7 +3470,7 @@ impl PlexiApp {
                     };
                     let resp_path = next_resp_path();
                     let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, plexi_protocol::HostRequest::KeyPane {
+                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::KeyPane {
                         pane_id,
                         key,
                         response_file: Some(resp_str),
@@ -3500,7 +3522,7 @@ impl PlexiApp {
                     return HostStepOutcome::Exited(1);
                 };
                 let reply = self.agent_spawn_reply_admitted(
-                    &crate::broker::caller::RequestOrigin::from_input(command.input),
+                    &origin,
                     default_pane_id,
                     &req,
                     admitted,
@@ -3526,7 +3548,7 @@ impl PlexiApp {
                     &name,
                     &eff_cwd,
                     default_pane_id,
-                    &crate::broker::caller::RequestOrigin::from_input(command.input),
+                    &origin,
                 ) {
                     Ok(_) => HostStepOutcome::Exited(0),
                     Err(error) => {
@@ -3581,7 +3603,7 @@ impl PlexiApp {
                     return HostStepOutcome::Exited(1);
                 };
                 let reply = self.agent_spawn_reply_admitted(
-                    &crate::broker::caller::RequestOrigin::from_input(command.input),
+                    &origin,
                     from_id,
                     &req,
                     admitted,
@@ -3658,7 +3680,7 @@ impl PlexiApp {
                     worktree: None,
                     result_schema: None,
                 };
-                self.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostUi, req);
+                self.handle_pane_ipc_request(origin.clone(), req);
                 if let Ok(content) = std::fs::read_to_string(&resp_path) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
                         if val.get("error").is_some() {

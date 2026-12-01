@@ -462,6 +462,7 @@ fn child_context_portal_insert_leaves_parent_window_settled() {
             true,
             false,
             None,
+            crate::broker::pane_authority::GrantSource::DesktopInput,
         ))
         .expect("child context");
     h.assert_window_settled(0, "child context portal insert");

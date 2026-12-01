@@ -423,6 +423,7 @@ fn new_child_context_does_not_adopt_focused_pane() {
         true,
         false,
         None,
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ))
     .expect("child create should succeed");
 
@@ -475,6 +476,7 @@ fn new_child_context_no_focused_pane_inserts_sub_ctx() {
         true,
         false,
         None,
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ));
 
     // Whether success or failure, the parent's focused_pane must remain None.
@@ -532,6 +534,7 @@ fn new_child_context_anchor_pane_overrides_focused() {
         true,
         false,
         Some(pane_b),
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ))
     .expect("child create should succeed");
 
@@ -625,6 +628,7 @@ fn new_child_context_unknown_anchor_falls_back_to_focused() {
         true,
         false,
         Some(999_999),
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ))
     .expect("child create should succeed despite unknown anchor");
 
@@ -663,6 +667,7 @@ fn new_child_context_case_insensitive_parent() {
         true,
         false,
         None,
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ));
     match result {
         Ok(_) => {}
@@ -698,6 +703,7 @@ fn create_child_context_auto_zooms() {
         true,
         false,
         None,
+        crate::broker::pane_authority::GrantSource::DesktopInput,
     ));
 
     if result.is_err() {
@@ -743,7 +749,7 @@ fn new_child_context_from_keyboard_zooms_into_child() {
     let initial_depth = app.router.current_depth();
     let initial_ctx_count = app.router.len();
 
-    app.new_child_context_from_keyboard();
+    app.new_child_context_from_keyboard(crate::broker::pane_authority::GrantSource::DesktopInput);
 
     if app.router.len() == initial_ctx_count {
         // PTY unavailable — no child created, state unchanged.
@@ -811,6 +817,7 @@ fn depth_four_chain_has_portal_tiles() {
             true,
             false,
             None,
+            crate::broker::pane_authority::GrantSource::DesktopInput,
         ));
         if result.is_err() {
             // PTY unavailable — can't build the full chain in test env. Stop here.
@@ -3386,6 +3393,7 @@ fn child_context_takes_its_name_from_the_spec_not_the_path() {
             true,
             false,
             None,
+            crate::broker::pane_authority::GrantSource::DesktopInput,
         ))
         .expect("child create should succeed");
     assert_eq!(app.context_name_for(plain.context_id), derived);

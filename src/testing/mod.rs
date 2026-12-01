@@ -1106,6 +1106,8 @@ mod cargo_lease;
 mod daw_gate;
 #[cfg(all(test, unix))]
 mod desktop_launch_tests;
+#[cfg(all(test, unix))]
+mod injected_input_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
