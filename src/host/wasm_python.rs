@@ -1567,13 +1567,15 @@ pub struct LivePythonPane {
     /// or a live broker with a test backend.
     #[cfg(test)]
     ai_broker: Option<Arc<dyn crate::plexi_ai::broker::AiBroker>>,
-    /// Finished `ai_query` calls from this guest's worker threads, by the
-    /// guest's request id. Renewed on relaunch.
-    ai_tx: std::sync::mpsc::Sender<(String, crate::plexi_ai::broker::AiBrokerResponse)>,
-    ai_rx: std::sync::mpsc::Receiver<(String, crate::plexi_ai::broker::AiBrokerResponse)>,
-    /// Calls dispatched and not yet delivered; keeps the pane serviced from
-    /// `background_tick` while it is in an inactive context.
+    /// Finished `ai_query` calls from worker threads.
+    ai_tx: std::sync::mpsc::Sender<AiCompletion>,
+    ai_rx: std::sync::mpsc::Receiver<AiCompletion>,
+    /// Calls dispatched and not yet drained, also by a guest since replaced.
+    /// Caps the pane's workers and keeps it serviced from `background_tick`
+    /// while it is in an inactive context.
     ai_inflight: usize,
+    /// When each kind of `ai.query` refusal was last traced at info.
+    ai_refusal_traced_at: HashMap<&'static str, std::time::Instant>,
     /// Live MCP server processes this pane opened (stint 0382), keyed by the
     /// configured server id. Dropped with the pane, which kills every child.
     mcp_connections: connections::McpLinks,
@@ -3420,6 +3422,7 @@ impl LivePythonPane {
             ai_tx,
             ai_rx,
             ai_inflight: 0,
+            ai_refusal_traced_at: HashMap::new(),
             mcp_connections: connections::McpLinks::default(),
             mcp_registry: None,
             mcp_tx,
@@ -4003,9 +4006,8 @@ impl LivePythonPane {
         self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
-        while let Ok((request_id, response)) = self.ai_rx.try_recv() {
-            self.ai_inflight = self.ai_inflight.saturating_sub(1);
-            self.send_ai_response(&request_id, response);
+        while let Ok(completion) = self.ai_rx.try_recv() {
+            self.deliver_ai_completion(completion);
         }
         while let Ok((request_id, response)) = self.http_rx.try_recv() {
             self.send_to_runtime(&json!({
@@ -5581,11 +5583,14 @@ impl LivePythonPane {
     fn handle_ai_query(&mut self, message: &Value) {
         let capability = crate::app::permissions::Capability::AiQuery;
         let declared = manifest_declares(&self.config.declared_capabilities, capability.as_str());
-        match self.ai_query_request(message) {
-            // An undeclared plugin is told that, and nothing else.
-            Err((refusal, error)) if declared => self.answer_ai_refusal(message, refusal, error),
-            _ => self.consent_then_run(capability, message),
+        // An undeclared plugin is told that, and nothing else.
+        if declared {
+            if let Err((refusal, error)) = self.ai_query_request(message) {
+                self.answer_ai_refusal(message, refusal, error);
+                return;
+            }
         }
+        self.consent_then_run(capability, message);
     }
 
     /// The broker query `message` asks for, or why it could never run.
@@ -5596,6 +5601,17 @@ impl LivePythonPane {
     {
         use super::plugin_ai_query::Refusal;
         plugin_ai_blocked().map_err(|error| (Refusal::ExperimentOff, error))?;
+        if self.error.is_some() || self.runtime.is_finished() {
+            let error = "ai.query: the plugin is not running".to_string();
+            return Err((Refusal::GuestGone, error));
+        }
+        if self.ai_inflight >= super::plugin_ai_query::MAX_CALLS_PER_PANE {
+            let error = format!(
+                "ai_busy: '{}' already has an AI call running in this pane; retry when it finishes",
+                self.plugin_id
+            );
+            return Err((Refusal::Busy, error));
+        }
         python_ai_query(&self.plugin_id, message).map_err(|error| (Refusal::InvalidRequest, error))
     }
 
@@ -5614,14 +5630,21 @@ impl LivePythonPane {
             }
         };
         let call = super::plugin_ai_query::CallId::next();
+        let epoch = self.epoch;
         let request_id = ai_request_id(message).to_string();
         let plugin_id = self.plugin_id.clone();
         let wake = self.wake();
         let tx = self.ai_tx.clone();
         let deliver: super::plugin_ai_query::Deliver = Box::new(move |response| {
-            if tx.send((request_id, response)).is_err() {
+            let completion = AiCompletion {
+                epoch,
+                call,
+                request_id,
+                response,
+            };
+            if tx.send(completion).is_err() {
                 log::info!(
-                    "plugin::{plugin_id}: ai_query call {call} reply dropped: the guest that asked is gone"
+                    "plugin::{plugin_id}: ai_query call {call} reply dropped: its pane closed"
                 );
                 return;
             }
@@ -5653,10 +5676,36 @@ impl LivePythonPane {
         Ok(())
     }
 
+    /// Deliver a finished call to the guest that asked. One that outlived its
+    /// guest is dropped: it is in the ledger, but the new guest never asked.
+    fn deliver_ai_completion(&mut self, completion: AiCompletion) {
+        self.ai_inflight = self.ai_inflight.saturating_sub(1);
+        if completion.epoch != self.epoch {
+            log::info!(
+                "plugin::{}: ai_query call {} reply dropped: the guest that asked is gone",
+                self.plugin_id,
+                completion.call
+            );
+            return;
+        }
+        self.send_ai_response(&completion.request_id, completion.response);
+    }
+
+    /// Info for the first refusal of `kind` in a window, debug for repeats, so
+    /// a plugin that keeps asking cannot fill the log.
+    fn ai_refusal_level(&mut self, kind: &'static str) -> log::Level {
+        let now = std::time::Instant::now();
+        if !unhandled_warn_is_due(self.ai_refusal_traced_at.get(kind).copied(), now) {
+            return log::Level::Debug;
+        }
+        self.ai_refusal_traced_at.insert(kind, now);
+        log::Level::Info
+    }
+
     /// Answer an `ai_query` that makes no broker call, traced as a bounded
     /// refusal category under a fresh call id.
     fn answer_ai_refusal(
-        &self,
+        &mut self,
         message: &Value,
         refusal: super::plugin_ai_query::Refusal,
         error: String,
@@ -5665,7 +5714,9 @@ impl LivePythonPane {
             .get("mode")
             .and_then(Value::as_str)
             .and_then(|mode| crate::plexi_ai::broker::ModelMode::parse(mode).ok());
+        let level = self.ai_refusal_level(refusal.category());
         super::plugin_ai_query::trace_refusal(
+            level,
             &self.plugin_id,
             super::plugin_ai_query::CallId::next(),
             mode,
@@ -6083,7 +6134,8 @@ impl LivePythonPane {
             // Asking about AI that cannot run would be a half gate.
             if capability == crate::app::permissions::Capability::AiQuery.as_str() {
                 if let Err(error) = plugin_ai_blocked() {
-                    log::info!("plugin::{}: {capability} refused: {error}", self.plugin_id);
+                    let level = self.ai_refusal_level("capability_request");
+                    log::log!(level, "plugin::{}: {capability} refused: {error}", self.plugin_id);
                     self.send_to_runtime(
                         &json!({"type": "capability_decision", "capability": capability, "granted": false}),
                     );
@@ -7369,10 +7421,6 @@ impl LivePythonPane {
         }
         self.mcp_held = None;
         (self.mcp_tx, self.mcp_rx) = crate::host::mcp_client::inbound_channel();
-        // A call the old guest made still settles in the ledger, but the new
-        // guest never asked: its reply has nowhere to land.
-        (self.ai_tx, self.ai_rx) = std::sync::mpsc::channel();
-        self.ai_inflight = 0;
         self.awaiting_reload_frame = true;
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
@@ -8092,7 +8140,18 @@ fn plugin_ai_blocked() -> Result<(), String> {
     if crate::release::feature_enabled(feature) {
         return Ok(());
     }
-    Err(crate::release::feature_unavailable_message(feature))
+    // The caller traces it, at most once a window.
+    Err(crate::release::feature_unavailable_text(feature))
+}
+
+/// A finished `ai_query` worker call, bound to the guest that asked.
+struct AiCompletion {
+    /// `LivePythonPane::epoch` when the call was dispatched.
+    epoch: u128,
+    call: super::plugin_ai_query::CallId,
+    /// The guest's own id for the call; reply data only.
+    request_id: String,
+    response: crate::plexi_ai::broker::AiBrokerResponse,
 }
 
 /// The guest's own id for an `ai_query`; reply data only.

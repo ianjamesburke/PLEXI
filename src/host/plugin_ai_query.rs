@@ -44,6 +44,10 @@ impl std::fmt::Display for CallId {
 pub(crate) enum Refusal {
     /// The `plugin_ai` experiment is off.
     ExperimentOff,
+    /// The pane already has as many calls running as it may.
+    Busy,
+    /// The guest failed or exited: nothing is left to read an answer.
+    GuestGone,
     /// Malformed request: unknown mode, bad messages.
     InvalidRequest,
     /// The `ai.query` consent gate refused it.
@@ -53,9 +57,11 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    fn category(self) -> &'static str {
+    pub(crate) fn category(self) -> &'static str {
         match self {
             Self::ExperimentOff => "experiment_off",
+            Self::Busy => "pane_busy",
+            Self::GuestGone => "guest_gone",
             Self::InvalidRequest => "invalid_request",
             Self::Consent => "consent_refused",
             Self::WorkerSpawn => "worker_spawn_failed",
@@ -76,10 +82,14 @@ pub(crate) type OnDelta = Box<dyn for<'a> FnMut(TurnDelta<'a>) + Send>;
 /// Receives the final broker response on the worker thread.
 pub(crate) type Deliver = Box<dyn FnOnce(AiBrokerResponse) + Send>;
 
+/// Calls one pane may have running, so a looping plugin cannot pile up
+/// worker threads. The broker admits one per plugin id anyway.
+pub(crate) const MAX_CALLS_PER_PANE: usize = 1;
+
 /// Run `query` through `broker` on a dedicated worker thread named for
-/// `call`. `deliver` is called exactly once with the response. A spawn
-/// failure is returned to the caller, which owns reporting it to the plugin;
-/// `deliver` is not called.
+/// `call`. `deliver` is called exactly once with the response, also when the
+/// call panics. A spawn failure is returned to the caller, which owns
+/// reporting it to the plugin; `deliver` is not called.
 pub(crate) fn spawn(
     broker: Arc<dyn AiBroker>,
     call: CallId,
@@ -102,9 +112,15 @@ pub(crate) fn spawn(
         .spawn(move || {
             #[cfg(test)]
             let _profile = profile.map(crate::config::set_test_profile_dir);
+            let reply = Reply {
+                plugin_id: plugin_id.clone(),
+                call,
+                mode,
+                deliver: Some(deliver),
+            };
             let response = broker.dispatch(
                 AiBrokerRequest {
-                    plugin_id: plugin_id.clone(),
+                    plugin_id,
                     caller: Caller::Plugin,
                     model_mode: mode,
                     concrete_model: None,
@@ -122,10 +138,39 @@ pub(crate) fn spawn(
                 },
                 &mut *on_delta,
             );
-            trace_outcome(&plugin_id, call, Some(mode), &response);
-            deliver(response);
+            reply.send(response);
         })
         .map(drop)
+}
+
+/// The one answer a worker owes. Dropped unsent, which only a panic does, it
+/// answers with an error.
+struct Reply {
+    plugin_id: String,
+    call: CallId,
+    mode: ModelMode,
+    deliver: Option<Deliver>,
+}
+
+impl Reply {
+    fn send(mut self, response: AiBrokerResponse) {
+        self.answer(response);
+    }
+
+    fn answer(&mut self, response: AiBrokerResponse) {
+        if let Some(deliver) = self.deliver.take() {
+            trace_outcome(&self.plugin_id, self.call, Some(self.mode), &response);
+            deliver(response);
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.answer(AiBrokerResponse::err(
+            "ai_call_failed: the AI call stopped without an answer",
+        ));
+    }
 }
 
 /// The one `info` line for a brokered call. `mode` is `None` when the
@@ -150,15 +195,17 @@ pub(crate) fn trace_outcome(
     }
 }
 
-/// The one `info` line for a call the host answered itself.
+/// The one line for a call the host answered itself, at `level`.
 pub(crate) fn trace_refusal(
+    level: log::Level,
     plugin_id: &str,
     call: CallId,
     mode: Option<ModelMode>,
     refusal: Refusal,
 ) {
     let mode = mode.map_or("invalid", ModelMode::as_str);
-    log::info!(
+    log::log!(
+        level,
         "ai.query: plugin={plugin_id} call={call} mode={mode} outcome=refused category={}",
         refusal.category()
     );
@@ -172,6 +219,7 @@ fn broker_error_category(error: &str) -> &'static str {
         ("ai_config_missing", "ai_config_missing"),
         ("budget_exceeded", "budget_exceeded"),
         ("ai_busy", "ai_busy"),
+        ("ai_call_failed", "ai_call_failed"),
         ("ledger_unavailable", "ledger_unavailable"),
         ("accounting_failed", "accounting_failed"),
         ("api_key_missing", "api_key_missing"),

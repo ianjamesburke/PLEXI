@@ -237,6 +237,12 @@ fn openrouter_url(root: &str, path: &str) -> String {
 /// fails before a request can be sent with the provider key.
 pub(crate) fn openrouter_endpoint(path: &str) -> Result<String, String> {
     let raw = crate::config::test_hooks::OPENROUTER_BASE_URL.value();
+    // A test build never reaches the real provider, whatever a test or a
+    // mutation asks for.
+    #[cfg(test)]
+    if raw.is_none() {
+        return Err("tests must set a local OpenRouter base URL".to_string());
+    }
     let root = openrouter_api_root(raw.as_deref())
         .inspect_err(|error| log::info!("openrouter: {error}"))?;
     Ok(openrouter_url(&root, path))

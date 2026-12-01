@@ -56,6 +56,8 @@ fn write_ai_plugin(dir: &std::path::Path, declares_ai_query: bool) {
          \x20   if isinstance(event, UiAction) and event.handler_id.startswith(\"ask:\"):\n\
          \x20       _, mode, text = event.handler_id.split(\":\", 2)\n\
          \x20       return [AiQuery(\"q1\", mode, \"be brief\", [AiMessage(\"user\", text)])]\n\
+         \x20   if isinstance(event, UiAction) and event.handler_id == \"crash\":\n\
+         \x20       raise RuntimeError(\"crash\")\n\
          \x20   if isinstance(event, UiAction) and event.handler_id == \"request\":\n\
          \x20       return [RequestCapability(\"ai.query\")]\n\
          \x20   if isinstance(event, (CapabilityGranted, CapabilityDenied)):\n\
@@ -464,6 +466,12 @@ fn python_ai_query_reply_for_a_relaunched_guest_is_dropped() {
         .expect("relaunch the guest");
     wait_for_title(&mut probe.h, probe.pane, "ready");
 
+    let (_, error) = probe.ask_and_reply("fast");
+    assert!(
+        error.starts_with("ai_busy: "),
+        "a relaunch does not free the old call's place: {error}"
+    );
+
     release.send(()).expect("release the old call");
     // The worker owns a clone of the broker until it has delivered.
     pump_until(&mut probe.h, "the old call to finish", |_| {
@@ -618,12 +626,25 @@ fn python_ai_query_spend_refusals_reach_the_plugin() {
     pump_until(&mut probe.h, "the first call to reach the provider", |_| {
         backend.calls.load(Ordering::SeqCst) == 1
     });
-    let (content, error) = probe.ask_and_reply("fast");
-    assert_eq!(content, "None");
-    assert!(
-        error.starts_with("ai_busy: ") && error.contains("already has an AI call running"),
-        "{error}"
-    );
+    // The same pane is refused before a thread starts, another pane of the
+    // plugin by the broker.
+    let (dir, second) = second_pane(&mut probe);
+    for pane in [probe.pane, second] {
+        ask_in(&mut probe.h, pane, "fast", "hi");
+        let (content, error) = reply_in(&mut probe.h, pane);
+        assert_eq!(content, "None");
+        assert!(
+            error.starts_with("ai_busy: ") && error.contains("already has an AI call running"),
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("its cost is not known yet"),
+            pane == second,
+            "who refused: {error}"
+        );
+    }
+    drop(dir);
+    python(&mut probe.h, probe.pane).title = Some("ready".to_string());
     release.send(()).expect("release the first call");
     assert_eq!(probe.reply(), ("summary".to_string(), "None".to_string()));
     python(&mut probe.h, probe.pane).title = Some("ready".to_string());
@@ -670,6 +691,18 @@ impl AiBroker for EchoBroker {
     }
 }
 
+/// A second pane of the probe's plugin, granted, on the same broker.
+fn second_pane(probe: &mut Probe) -> (tempfile::TempDir, PaneId) {
+    let dir = tempfile::tempdir().expect("plugin dir");
+    write_ai_plugin(dir.path(), true);
+    let broker = python(&mut probe.h, probe.pane).ai_broker.clone();
+    let pane = launch(&mut probe.h, dir.path());
+    wait_for_title(&mut probe.h, pane, "ready");
+    grant_always_in(&mut probe.h, pane);
+    python(&mut probe.h, pane).ai_broker = broker;
+    (dir, pane)
+}
+
 /// Two panes of one plugin ask at once with the same request id. Each gets
 /// its own reply and never the other's.
 #[test]
@@ -681,13 +714,8 @@ fn python_ai_query_reply_reaches_only_the_pane_that_asked() {
     let mut probe = Probe::launch(true, broker.clone());
     probe.grant_always();
     let one = probe.pane;
-    let dir = tempfile::tempdir().expect("plugin dir");
-    write_ai_plugin(dir.path(), true);
-    let two = launch(&mut probe.h, dir.path());
+    let (_dir, two) = second_pane(&mut probe);
     assert_ne!(one, two);
-    wait_for_title(&mut probe.h, two, "ready");
-    grant_always_in(&mut probe.h, two);
-    python(&mut probe.h, two).set_ai_broker(broker);
 
     ask_in(&mut probe.h, one, "fast", "for one");
     pump_until(&mut probe.h, "the first pane's call", |h| {
@@ -809,4 +837,161 @@ fn python_ai_query_reads_the_config_at_each_call() {
         assert_eq!(content, "None");
         assert!(error.starts_with(expected), "{text:?}: {error}");
     }
+}
+
+/// Counts dispatches, each held until the test ends.
+struct HeldBroker {
+    started: AtomicUsize,
+    hold: Mutex<mpsc::Receiver<()>>,
+}
+
+impl AiBroker for HeldBroker {
+    fn dispatch(
+        &self,
+        _request: AiBrokerRequest,
+        _on_delta: &mut dyn FnMut(crate::plexi_ai::turn_loop::TurnDelta<'_>),
+    ) -> AiBrokerResponse {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let _ = self.hold.lock().unwrap().recv();
+        AiBrokerResponse::ok("done".to_string(), 1, 1)
+    }
+}
+
+/// A plugin that keeps asking has one worker. The others are refused before
+/// anyone is asked, and an ask approved while a call runs starts none.
+#[test]
+fn python_ai_query_loop_never_starts_a_second_worker() {
+    let (release, hold) = mpsc::channel();
+    let broker = Arc::new(HeldBroker {
+        started: AtomicUsize::new(0),
+        hold: Mutex::new(hold),
+    });
+    let mut probe = Probe::launch(true, broker.clone());
+    // Parked first, so it is approved while another call runs.
+    let parked = json!({
+        "type": "ai_query", "request_id": "parked", "mode": "fast", "system": "", "messages": [],
+    });
+    probe.grant_always();
+    let admitted = python(&mut probe.h, probe.pane)
+        .consent_gate("ai.query", &parked, &mut None)
+        .expect("admitted under the standing grant");
+    for n in 0..50 {
+        python(&mut probe.h, probe.pane).handle_ai_query(&json!({
+            "type": "ai_query", "request_id": format!("r{n}"), "mode": "fast",
+            "system": "", "messages": [],
+        }));
+    }
+    python(&mut probe.h, probe.pane).run_consented("ai.query", &parked, None, admitted);
+    assert_eq!(python(&mut probe.h, probe.pane).ai_inflight, 1);
+    pump_until(&mut probe.h, "the one call to start", |_| {
+        broker.started.load(Ordering::SeqCst) == 1
+    });
+    probe.h.run_frames(20);
+    let shown = wait_for_title(&mut probe.h, probe.pane, "ai|parked|");
+    assert!(shown.contains("ai_busy: "), "{shown}");
+    assert_eq!(broker.started.load(Ordering::SeqCst), 1);
+    assert!(
+        prompt(&mut probe.h, probe.pane).is_none(),
+        "nobody is asked"
+    );
+
+    release.send(()).expect("release the call");
+    wait_for_title(&mut probe.h, probe.pane, "ai|r0|done|None");
+    assert_eq!(python(&mut probe.h, probe.pane).ai_inflight, 0);
+}
+
+/// A plugin that keeps asking with the experiment off logs one info line.
+#[test]
+fn python_ai_query_repeated_refusals_log_once() {
+    let broker = Arc::new(RecordingBroker::default());
+    let mut probe = Probe::launch_with(true, broker, crate::release::set_test_experiments(&[]));
+    let logs = crate::testing::test_log::capture();
+    for _ in 0..50 {
+        let pane = python(&mut probe.h, probe.pane);
+        pane.handle_ai_query(&json!({"type": "ai_query", "request_id": "q1", "mode": "fast"}));
+        pane.handle_capability_request(
+            &json!({"type": "capability_request", "capability": "ai.query"}),
+        );
+    }
+    let lines: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("ai.query") || line.contains("release_gate"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+
+    // An undeclared plugin hears about its manifest, not the experiment.
+    let mut probe = Probe::launch_with(
+        false,
+        Arc::new(RecordingBroker::default()),
+        crate::release::set_test_experiments(&[]),
+    );
+    let (_, error) = probe.ask_and_reply("fast");
+    assert_eq!(error, "missing capability ai.query");
+}
+
+/// A plugin's mode is echoed short, whatever its size.
+#[test]
+fn python_ai_query_unknown_mode_echo_is_bounded() {
+    let error = ModelMode::parse(&"\u{202e}".repeat(1_000_000)).expect_err("unknown mode");
+    assert!(error.len() < 1024, "{} bytes", error.len());
+    assert!(error.contains("accepted values: fast, slow"), "{error}");
+}
+
+struct PanickingBroker;
+
+impl AiBroker for PanickingBroker {
+    fn dispatch(
+        &self,
+        _request: AiBrokerRequest,
+        _on_delta: &mut dyn FnMut(crate::plexi_ai::turn_loop::TurnDelta<'_>),
+    ) -> AiBrokerResponse {
+        panic!("broker bug");
+    }
+}
+
+/// A worker that panics still answers, and the plugin can ask again.
+#[test]
+fn python_ai_query_worker_panic_still_answers() {
+    let mut probe = Probe::launch(true, Arc::new(PanickingBroker));
+    probe.grant_always();
+    for _ in 0..2 {
+        let (content, error) = probe.ask_and_reply("fast");
+        assert_eq!(content, "None");
+        assert!(error.starts_with("ai_call_failed: "), "{error}");
+        assert_eq!(python(&mut probe.h, probe.pane).ai_inflight, 0);
+    }
+}
+
+/// A request approved after its guest failed or exited is not paid for:
+/// nothing is left to read the answer.
+#[test]
+fn python_ai_query_for_a_dead_guest_does_not_run() {
+    let broker = Arc::new(RecordingBroker::default());
+    let mut probe = Probe::launch(true, broker.clone());
+    probe.grant_always();
+    let message = json!({
+        "type": "ai_query", "request_id": "q1", "mode": "fast", "system": "", "messages": [],
+    });
+    let admit = |probe: &mut Probe| {
+        python(&mut probe.h, probe.pane)
+            .consent_gate("ai.query", &message, &mut None)
+            .expect("admitted under the standing grant")
+    };
+    python(&mut probe.h, probe.pane)
+        .send_to_runtime(&json!({"type": "ui_action", "handler_id": "crash"}));
+    pump_until(&mut probe.h, "the guest to fail and exit", |h| {
+        let pane = python(h, probe.pane);
+        pane.error.is_some() && pane.runtime.is_finished()
+    });
+    for errored in [true, false] {
+        let admitted = admit(&mut probe);
+        let pane = python(&mut probe.h, probe.pane);
+        if !errored {
+            pane.error = None;
+        }
+        pane.run_consented("ai.query", &message, None, admitted);
+        assert_eq!(pane.ai_inflight, 0, "errored={errored}");
+    }
+    assert!(broker.seen.lock().unwrap().is_empty(), "no broker call");
 }

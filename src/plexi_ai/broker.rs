@@ -40,6 +40,9 @@ pub enum ModelMode {
     Slow,
 }
 
+/// How much of an unknown mode its refusal repeats.
+const MODE_ECHO_CHARS: usize = 64;
+
 impl ModelMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -55,7 +58,8 @@ impl ModelMode {
             "fast" => Ok(Self::Fast),
             "slow" => Ok(Self::Slow),
             other => Err(format!(
-                "ai.query: unknown mode {other:?}; accepted values: fast, slow"
+                "ai.query: unknown mode {:?}; accepted values: fast, slow",
+                text::head_tail(other, MODE_ECHO_CHARS, text::Style::Head)
             )),
         }
     }
@@ -949,53 +953,25 @@ fn run_turn_and_respond(
         );
     }
     if let Some(gen_id) = lookup {
-        // Rounds that did report a cost; the lookup prices the one that did not.
-        let priced_usd = turn_cost.sum;
         let plugin_id = request.plugin_id.clone();
-        let fill_ts = row_ts.clone();
         log::info!(
             "ai_broker[{plugin_id}]: usage had no cost; generation lookup will fill row ts={row_ts} gen_id={gen_id}"
         );
+        let pending = PendingCost {
+            reservation: Some(reservation),
+            plugin_id,
+            row_ts,
+            priced_usd: turn_cost.known(),
+        };
         let spawn_result = std::thread::Builder::new()
             .name("plexi-ai-metrics".to_string())
             .spawn(move || {
-                match fetch_generation_metrics(&gen_id, &api_key) {
-                    Some(metrics) => match metrics.cost_usd {
-                        Some(cost) => {
-                            log::info!(
-                                "ai_broker[{plugin_id}]: generation {gen_id} cost_usd={cost} cached={:?} reasoning={:?}",
-                                metrics.cached_tokens,
-                                metrics.reasoning_tokens,
-                            );
-                            // The reservation holds this call's budget until
-                            // its cost is in the ledger or given up on.
-                            let total = priced_usd + cost;
-                            match reservation.settle(&fill_ts, total) {
-                                Ok(()) => log::info!(
-                                    "ai_broker[{plugin_id}]: settled cost_usd={total} from generation {gen_id} on row ts={fill_ts}"
-                                ),
-                                Err(error) => log::info!(
-                                    "ai_broker[{plugin_id}]: accounting_failed cost_usd={total} for row ts={fill_ts}; AI calls are refused until the ledger accepts it: {error}"
-                                ),
-                            }
-                        }
-                        None => {
-                            let tokens_usable = generation_metrics_usable(&metrics);
-                            log::info!(
-                                "ai_broker[{plugin_id}]: generation {gen_id} returned no cost (tokens_usable={tokens_usable}); row ts={fill_ts} stays unknown"
-                            );
-                        }
-                    },
-                    None => {
-                        log::info!(
-                            "ai_broker[{plugin_id}]: generation {gen_id} lookup failed; row ts={fill_ts} stays unknown"
-                        );
-                    }
-                }
+                let metrics = fetch_generation_metrics(&gen_id, &api_key);
+                pending.finish(&gen_id, metrics);
             });
         if let Err(e) = spawn_result {
             log::error!(
-                "ai_broker[{}]: failed to spawn generation cost lookup: {e} — row ts={row_ts} keeps a null cost",
+                "ai_broker[{}]: failed to spawn generation cost lookup: {e}",
                 request.plugin_id,
             );
         }
@@ -1018,6 +994,71 @@ fn run_turn_and_respond(
         total_tokens_in.unwrap_or(0),
         total_tokens_out.unwrap_or(0),
     )
+}
+
+/// A recorded row whose last cost is being looked up. The reservation holds
+/// the call's budget until that cost is in the ledger or given up on; giving
+/// up, by any route, still charges the rounds that were priced.
+struct PendingCost {
+    reservation: Option<SpendReservation>,
+    plugin_id: String,
+    row_ts: String,
+    /// What the priced rounds add up to, `None` when there were none.
+    priced_usd: Option<f64>,
+}
+
+impl PendingCost {
+    fn finish(mut self, gen_id: &str, metrics: Option<GenerationMetrics>) {
+        let plugin_id = &self.plugin_id;
+        let Some(metrics) = metrics else {
+            log::info!("ai_broker[{plugin_id}]: generation {gen_id} lookup failed");
+            return;
+        };
+        let Some(cost) = metrics.cost_usd else {
+            let tokens_usable = generation_metrics_usable(&metrics);
+            log::info!(
+                "ai_broker[{plugin_id}]: generation {gen_id} returned no cost (tokens_usable={tokens_usable})"
+            );
+            return;
+        };
+        log::info!(
+            "ai_broker[{plugin_id}]: generation {gen_id} cost_usd={cost} cached={:?} reasoning={:?}",
+            metrics.cached_tokens,
+            metrics.reasoning_tokens,
+        );
+        self.settle(self.priced_usd.unwrap_or(0.0) + cost);
+    }
+
+    fn settle(&mut self, total: f64) {
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
+        let (plugin_id, row_ts) = (&self.plugin_id, &self.row_ts);
+        match reservation.settle(row_ts, total) {
+            Ok(()) => {
+                log::info!("ai_broker[{plugin_id}]: settled cost_usd={total} on row ts={row_ts}")
+            }
+            Err(error) => log::info!(
+                "ai_broker[{plugin_id}]: accounting_failed cost_usd={total} for row ts={row_ts}; AI calls are refused until the ledger accepts it: {error}"
+            ),
+        }
+    }
+}
+
+impl Drop for PendingCost {
+    fn drop(&mut self) {
+        if self.reservation.is_none() {
+            return;
+        }
+        match self.priced_usd {
+            Some(priced_usd) => self.settle(priced_usd),
+            None => log::info!(
+                "ai_broker[{}]: row ts={} keeps an unknown cost",
+                self.plugin_id,
+                self.row_ts
+            ),
+        }
+    }
 }
 
 /// Running USD cost across tool rounds.
@@ -2979,6 +3020,113 @@ mod tests {
         );
         assert!(response.error.is_some());
         assert_eq!(ledger::today_spend().unwrap().per_plugin["app1"], 0.3);
+    }
+
+    /// One priced and one unpriced round: the priced one is charged on every
+    /// way the lookup of the other can be given up.
+    #[test]
+    fn a_lookup_that_is_given_up_settles_the_priced_rounds() {
+        struct PricedThenCut(AtomicUsize);
+        impl AiBackend for PricedThenCut {
+            fn name(&self) -> &str {
+                "openrouter"
+            }
+            fn stream_to_channel(
+                &self,
+                _req: AiBackendRequest,
+                tx: std::sync::mpsc::Sender<StreamEvent>,
+            ) -> Result<(), AiBackendError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = tx.send(StreamEvent::ToolCalls(vec![
+                        crate::plexi_ai::backend::RawToolCall {
+                            id: "t".into(),
+                            name: "none".into(),
+                            arguments: "{}".into(),
+                        },
+                    ]));
+                }
+                let first = self.0.load(Ordering::SeqCst) == 1;
+                let _ = tx.send(StreamEvent::Done {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                    cost_usd: first.then_some(0.3),
+                    generation_id: Some(if first { "gen-1" } else { "gen-2" }.into()),
+                });
+                Ok(())
+            }
+        }
+        let (_profile, _guard) = isolated_profile();
+        let config = caps(100.0, 1000.0);
+        let spent = |plugin: &str| {
+            ledger::today_spend()
+                .unwrap()
+                .per_plugin
+                .get(plugin)
+                .copied()
+                .unwrap_or(0.0)
+        };
+
+        // The lookup fails: a test build has no provider host to ask.
+        let request = spend_request("app1");
+        let reservation = admit(&request, &config).ok().expect("admitted");
+        run_turn_and_respond(
+            request,
+            &PricedThenCut(AtomicUsize::new(0)),
+            BillingModel::Metered,
+            "test/model".to_string(),
+            "sk-test".to_string(),
+            reservation,
+            &mut |_| {},
+        );
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(20));
+        while spent("app1") != 0.3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spent {}",
+                spent("app1")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // The rest of the ways out, on the same pending cost.
+        let pending = |plugin: &str| {
+            let reservation = admit(&spend_request(plugin), &config).ok().unwrap();
+            let row = LedgerRow::with_attribution(
+                "openrouter",
+                BillingModel::Metered,
+                Some(plugin.to_string()),
+                None,
+                None,
+                None,
+                None,
+            );
+            let row_ts = row.ts.clone();
+            reservation.record(row).unwrap();
+            PendingCost {
+                reservation: Some(reservation),
+                plugin_id: plugin.to_string(),
+                row_ts,
+                priced_usd: Some(0.3),
+            }
+        };
+        pending("no-cost").finish("gen", Some(GenerationMetrics::default()));
+        assert_eq!(spent("no-cost"), 0.3);
+        // What a failed spawn or a panicking lookup does to it.
+        drop(pending("dropped"));
+        assert_eq!(spent("dropped"), 0.3);
+        let found = GenerationMetrics {
+            cost_usd: Some(0.2),
+            ..GenerationMetrics::default()
+        };
+        pending("found").finish("gen", Some(found));
+        assert_eq!(spent("found"), 0.5, "both rounds, once each");
+        let mut unpriced = pending("unpriced");
+        unpriced.priced_usd = None;
+        unpriced.finish("gen", None);
+        let rows = std::fs::read_to_string(ledger::ledger_path()).unwrap();
+        let row = rows.lines().find(|line| line.contains("unpriced")).unwrap();
+        assert!(row.contains(r#""cost_usd":null"#), "{row}");
     }
 
     /// Unreadable, unwritable and damaged ledgers each deny before dispatch.
