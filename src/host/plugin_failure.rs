@@ -9,12 +9,16 @@ const MAX_NOTICE_CHARS: usize = 256;
 #[derive(Default)]
 pub(crate) struct PluginFailures {
     pub(crate) latest: Option<PluginFailure>,
+    /// The plugin's own errors since the last reload began. Unlike a refusal,
+    /// these are still news when the reload ends.
+    raised: Option<PluginFailure>,
     pub(crate) reload_requested: bool,
     pub(crate) reloading: bool,
     plugin_name: Option<String>,
     burst: Option<FailureBurst>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PluginFailure {
     pub(crate) reason: String,
     pub(crate) guest_message: Option<String>,
@@ -59,8 +63,20 @@ impl PluginFailures {
     }
 
     pub(crate) fn begin_reload(&mut self) {
-        self.latest = None;
+        self.dismiss();
         self.reloading = true;
+    }
+
+    /// The first frame of the new guest: a refusal made while it was not
+    /// ready is over.
+    pub(super) fn finish_reload(&mut self) {
+        self.latest = self.raised.take();
+        self.reloading = false;
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        self.latest = None;
+        self.raised = None;
     }
 
     pub(crate) fn summarize_due(&mut self, now: Instant) -> Option<Instant> {
@@ -79,6 +95,25 @@ impl PluginFailures {
 
     pub(crate) fn record(&mut self, plugin_id: &str, reason: &str, detail: &str) {
         self.record_with_message(plugin_id, reason, detail, None);
+    }
+
+    /// Record an exception the plugin raised and outlived.
+    pub(super) fn record_raised(
+        &mut self,
+        plugin_id: &str,
+        reason: &str,
+        detail: &str,
+        message: &str,
+    ) {
+        self.record_with_message(plugin_id, reason, detail, Some(message));
+        let count = self
+            .raised
+            .as_ref()
+            .map_or(1, |failure| failure.count.saturating_add(1));
+        self.raised = self
+            .latest
+            .clone()
+            .map(|latest| PluginFailure { count, ..latest });
     }
 
     pub(super) fn record_with_message(

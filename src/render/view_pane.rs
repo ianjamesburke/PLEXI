@@ -171,7 +171,7 @@ pub fn render(
                 .inner;
             failures.reload_requested |= action.reload;
             if action.dismiss {
-                failures.latest = None;
+                failures.dismiss();
                 ui.ctx().request_repaint();
             }
             if action.reload {
