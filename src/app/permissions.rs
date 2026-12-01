@@ -53,7 +53,7 @@ pub enum Capability {
     Timer,
     /// Issue tier-routed LLM calls through the Plexi AI broker (`ai.query`).
     /// The host owns the API key and the cost ledger; plugins never see the key.
-    /// Plugin availability: WebAssembly plugins only, not yet Python plugins.
+    /// Plugin availability: WebAssembly plugins; Python plugins while the `plugin_ai` experiment is on.
     AiQuery,
     /// Receive MIDI 1.0 byte streams from a connected hardware controller via
     /// the host CoreMIDI broker (#320). Per-port; the manifest declares the

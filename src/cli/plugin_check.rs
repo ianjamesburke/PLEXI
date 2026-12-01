@@ -315,6 +315,20 @@ pub fn plugin_check_cli(path: &str, sizes: &[String], png_dir: Option<&str>) -> 
             crate::release::feature_unavailable_message(crate::release::ReleaseFeature::McpClient)
         ));
     }
+    if manifest.runtime.kind == crate::app::registry::ManifestType::Python
+        && manifest
+            .plugin
+            .capabilities
+            .capabilities
+            .iter()
+            .any(|c| c == "ai.query")
+        && !crate::release::feature_enabled(crate::release::ReleaseFeature::PluginAi)
+    {
+        warnings.push(format!(
+            "ai.query — {}",
+            crate::release::feature_unavailable_message(crate::release::ReleaseFeature::PluginAi)
+        ));
+    }
     warnings.extend(scaffold_metadata_warnings(plugin_dir));
 
     let is_python_entry = entry_path.extension().and_then(|ext| ext.to_str()) == Some("py");

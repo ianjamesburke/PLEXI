@@ -57,7 +57,7 @@ view or command declaration also fail validation.
 | `gpu.render` | Available | Render through the WASM GPU surface |
 | `video.playback` | Not available to plugins yet | Decode and display video |
 | `timer` | Available | Schedule timers |
-| `ai.query` | WebAssembly plugins only, not yet Python plugins | Make AI calls through the Plexi broker |
+| `ai.query` | WebAssembly plugins; Python plugins while the `plugin_ai` experiment is on | Make AI calls through the Plexi broker |
 | `midi.in` | Not available to plugins yet | Receive input from MIDI devices |
 | `midi.out` | Not available to plugins yet | Send output to MIDI devices |
 | `terminal.bindings` | Not available to plugins yet | Drive a linked terminal pane |

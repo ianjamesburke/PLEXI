@@ -18,7 +18,7 @@ def update(event):
     if isinstance(event, UiAction) and event.handler_id in ("prompt", "ask"):
         prompt = state.get("prompt", "").strip()
         if prompt:
-            return [AiQuery("research-agent-query", "medium", SYSTEM_PROMPT,
+            return [AiQuery("research-agent-query", "fast", SYSTEM_PROMPT,
                             [AiMessage("user", prompt)])]
     if isinstance(event, AiResponse) and event.request_id == "research-agent-query":
         return [SetState({"answer": event.error or event.content or "No response."})]
