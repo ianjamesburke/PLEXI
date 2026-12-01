@@ -734,6 +734,8 @@ fn main() -> eframe::Result {
                             global,
                             cwd,
                             flags,
+                            can_call,
+                            can_handoff,
                         } => cli::trace::exit(cli::agent_create_cli(
                             &name,
                             &harness_cli,
@@ -748,6 +750,8 @@ fn main() -> eframe::Result {
                             global,
                             cwd.as_deref(),
                             &flags,
+                            &can_call,
+                            &can_handoff,
                         )),
                         AgentCmd::Flags { target, cwd } => cli::trace::exit(cli::agent_flags_cli(
                             target.as_deref(),

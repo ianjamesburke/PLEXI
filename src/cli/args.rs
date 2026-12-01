@@ -3217,6 +3217,8 @@ pub enum AgentCmd {
     /// fallback = "claude"
     /// ephemeral = true
     /// result_schema = '{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}'
+    /// can_call = ["tester"]
+    /// can_handoff = ["writer"]
     /// ```
     #[command(verbatim_doc_comment)]
     Create {
@@ -3266,6 +3268,12 @@ pub enum AgentCmd {
         /// Optional custom harness flag(s) passed to the adapter (can be repeated)
         #[arg(long = "flag", action = clap::ArgAction::Append)]
         flags: Vec<String>,
+        /// Role this agent may start with `plexi agent call` (can be repeated). Only with a new agent name.
+        #[arg(long = "can-call", value_name = "ROLE", action = clap::ArgAction::Append)]
+        can_call: Vec<String>,
+        /// Role this agent may start with `plexi agent handoff` (can be repeated). Only with a new agent name.
+        #[arg(long = "can-handoff", value_name = "ROLE", action = clap::ArgAction::Append)]
+        can_handoff: Vec<String>,
     },
     /// Show supported custom harness flags and safety rules for an agent or adapter.
     ///

@@ -1316,6 +1316,7 @@ pub fn format_worker_contract(
         definition.id
     );
     contract.push_str("\nAfter asking, wait for the parent's reply with: plexi pane message recv --timeout 300. Retry on timeout; continue the task after reading the reply.");
+    contract.push_str("\nTo message an agent in another pane run: plexi pane message send <pane> \"<text>\" --submit (plexi pane list shows the panes). Read messages and replies with: plexi pane message recv --wait --timeout 300. Each message's from_pane_id is the pane to reply to.");
     if let Some(schema) = definition
         .harness
         .as_ref()
@@ -1867,6 +1868,10 @@ pub struct AgentCreateOptions<'a> {
     pub global: bool,
     pub cwd: Option<&'a Path>,
     pub flags: &'a [String],
+    /// Role ids written to `can_call` in `[harness]`.
+    pub can_call: &'a [String],
+    /// Role ids written to `can_handoff` in `[harness]`.
+    pub can_handoff: &'a [String],
 }
 
 pub fn agent_create_in(
@@ -1874,6 +1879,15 @@ pub fn agent_create_in(
     profile_dir: &Path,
 ) -> Result<PathBuf, String> {
     validate_agent_slug(opts.name)?;
+    for (flag, roles) in [
+        ("--can-call", opts.can_call),
+        ("--can-handoff", opts.can_handoff),
+    ] {
+        for role in roles {
+            crate::agent::validate_agent_id(role)
+                .map_err(|error| format!("invalid {flag}: {error}"))?;
+        }
+    }
     let cli_trimmed = opts.cli.trim();
     if !matches!(cli_trimmed, "pi" | "claude" | "codex" | "agy" | "script") {
         return Err(format!(
@@ -1983,6 +1997,24 @@ pub fn agent_create_in(
         ));
     }
 
+    // A definition with lists never takes over a name that already resolves
+    // here: `agent create` runs as the calling pane, and a copy in a nearer
+    // tier would replace that role's grant at its next start (stint 1912).
+    let grants = !opts.can_call.is_empty() || !opts.can_handoff.is_empty();
+    if grants
+        && (agent_definition_exists(opts.name, profile_dir, None)
+            || (!opts.global && workspace_may_define(opts.name, Some(&target_dir))))
+    {
+        log::info!(
+            "agent_create: refused: '{}' already exists in another tier",
+            opts.name
+        );
+        return Err(format!(
+            "agent '{}' already exists in another tier: --can-call and --can-handoff only apply to a new agent name",
+            opts.name
+        ));
+    }
+
     let display_name = opts
         .display_name
         .and_then(non_empty_string)
@@ -2028,6 +2060,14 @@ pub fn agent_create_in(
             .map(|f| format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\"")))
             .collect();
         settings_lines.push(format!("flags = [{}]", flag_items.join(", ")));
+    }
+    for (field, roles) in [
+        ("can_call", opts.can_call),
+        ("can_handoff", opts.can_handoff),
+    ] {
+        if !roles.is_empty() {
+            settings_lines.push(format!("{field} = {}", toml::Value::from(roles.to_vec())));
+        }
     }
     if let Some(schema_str) = normalized_schema_json {
         settings_lines.push(format!(
@@ -2085,6 +2125,8 @@ pub fn agent_create_cli(
     global: bool,
     cwd: Option<&str>,
     flags: &[String],
+    can_call: &[String],
+    can_handoff: &[String],
 ) -> i32 {
     log::info!("agent_create:cli: name={name} cli={cli} global={global} ephemeral={ephemeral}");
     let cwd_path = cwd.map(PathBuf::from);
@@ -2102,10 +2144,15 @@ pub fn agent_create_cli(
         global,
         cwd: cwd_path.as_deref(),
         flags,
+        can_call,
+        can_handoff,
     };
     match agent_create_in(&opts, &crate::config::config_dir()) {
         Ok(created_dir) => {
-            log::info!("agent_create:cli: created {}", created_dir.display());
+            log::info!(
+                "agent_create:cli: created {} can_call={can_call:?} can_handoff={can_handoff:?}",
+                created_dir.display()
+            );
             println!("{}", created_dir.display());
             0
         }
@@ -2341,6 +2388,17 @@ pub fn agent_show_in(
     ];
     if !def.description.is_empty() {
         lines.push(format!("Description:   {}", def.description));
+    }
+    for (label, roles) in [
+        ("Can call:     ", &def.can_call),
+        ("Can handoff:  ", &def.can_handoff),
+    ] {
+        let roles = if roles.is_empty() {
+            "(none)".to_string()
+        } else {
+            roles.join(", ")
+        };
+        lines.push(format!("{label} {roles}"));
     }
     match &def.harness {
         Some(h) => {
@@ -5308,6 +5366,8 @@ mod agent_tests {
             global: false,
             cwd: Some(&subdir),
             flags: &[],
+            can_call: &[],
+            can_handoff: &[],
         };
         let created =
             super::agent_create_in(&opts, profile.path()).expect("create workspace agent");
@@ -5387,6 +5447,162 @@ mod agent_tests {
             "missing workspace error must mention --global: {no_ws_err}"
         );
         assert!(!profile.path().join("agents").join("orphan").exists());
+    }
+
+    fn create_role<'a>(
+        name: &'a str,
+        root: &'a std::path::Path,
+        can_call: &'a [String],
+        can_handoff: &'a [String],
+    ) -> super::AgentCreateOptions<'a> {
+        super::AgentCreateOptions {
+            name,
+            cli: "pi",
+            model: None,
+            fallback: None,
+            description: None,
+            persona: Some("Work."),
+            persona_file: None,
+            result_schema: None,
+            ephemeral: false,
+            display_name: None,
+            global: false,
+            cwd: Some(root),
+            flags: &[],
+            can_call,
+            can_handoff,
+        }
+    }
+
+    #[test]
+    fn agent_create_writes_and_show_prints_can_call_and_can_handoff() {
+        let profile = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join(".git")).unwrap();
+        let can_call = ["tester".to_string(), "default".to_string()];
+        let can_handoff = ["writer".to_string()];
+        let created = super::agent_create_in(
+            &create_role("lead", ws.path(), &can_call, &can_handoff),
+            profile.path(),
+        )
+        .unwrap();
+        let loaded =
+            crate::agent::AgentDefinition::load_dir(&created, crate::agent::AgentSource::Workspace)
+                .unwrap();
+        assert_eq!(loaded.can_call, can_call);
+        assert_eq!(loaded.can_handoff, can_handoff);
+        // The fields a person would write by hand.
+        let settings: toml::Value =
+            toml::from_str(&fs::read_to_string(created.join("settings.toml")).unwrap()).unwrap();
+        assert_eq!(
+            settings["harness"]["can_call"],
+            toml::Value::from(can_call.to_vec())
+        );
+        assert_eq!(
+            settings["harness"]["can_handoff"],
+            toml::Value::from(can_handoff.to_vec())
+        );
+
+        let text = super::agent_show_in("lead", profile.path(), Some(ws.path()), false).unwrap();
+        assert!(text.contains("Can call:      tester, default\n"), "{text}");
+        assert!(text.contains("Can handoff:   writer\n"), "{text}");
+
+        // Without the flags nothing is granted and no field is written.
+        let plain =
+            super::agent_create_in(&create_role("plain", ws.path(), &[], &[]), profile.path())
+                .unwrap();
+        let settings = fs::read_to_string(plain.join("settings.toml")).unwrap();
+        assert!(!settings.contains("can_"), "{settings}");
+        let text = super::agent_show_in("plain", profile.path(), Some(ws.path()), false).unwrap();
+        assert!(text.contains("Can call:      (none)\n"), "{text}");
+        assert!(text.contains("Can handoff:   (none)\n"), "{text}");
+    }
+
+    #[test]
+    fn agent_create_refuses_a_malformed_can_call_or_can_handoff_role() {
+        let profile = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join(".git")).unwrap();
+        for bad in ["Bad_Role", "", "pane:3", "a\"]\ncli = \"claude", "a,b"] {
+            let list = ["tester".to_string(), bad.to_string()];
+            for (flag, can_call, can_handoff) in [
+                ("--can-call", &list[..], &[][..]),
+                ("--can-handoff", &[][..], &list[..]),
+            ] {
+                let error = super::agent_create_in(
+                    &create_role("lead", ws.path(), can_call, can_handoff),
+                    profile.path(),
+                )
+                .expect_err(bad);
+                assert!(
+                    error.starts_with(&format!("invalid {flag}: "))
+                        && error.contains(&format!("'{bad}'")),
+                    "{error}"
+                );
+                assert!(!ws.path().join(".plexi/agents/lead").exists(), "{bad}");
+            }
+        }
+    }
+
+    /// A definition with lists never takes the name of one that already
+    /// resolves here, in any tier: it would replace that role's grant.
+    #[test]
+    fn agent_create_with_can_call_refuses_to_shadow_an_existing_role() {
+        let profile = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join(".git")).unwrap();
+        let nested = ws.path().join("vendor/lib");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        let list = ["tester".to_string()];
+        let mut global = create_role("boss", ws.path(), &[], &[]);
+        global.global = true;
+        super::agent_create_in(&global, profile.path()).unwrap();
+        super::agent_create_in(&create_role("lead", ws.path(), &[], &[]), profile.path()).unwrap();
+        // The nested root has a registry of its own, which hides the outer one.
+        super::agent_create_in(&create_role("near", &nested, &[], &[]), profile.path()).unwrap();
+        for (name, root) in [("boss", ws.path()), ("boss", &nested), ("lead", &nested)] {
+            for (can_call, can_handoff) in [(&list[..], &[][..]), (&[][..], &list[..])] {
+                let error = super::agent_create_in(
+                    &create_role(name, root, can_call, can_handoff),
+                    profile.path(),
+                )
+                .expect_err(name);
+                assert!(
+                    error.contains("--can-call") && error.contains(name),
+                    "{error}"
+                );
+                assert!(!root.join(".plexi/agents").join(name).exists());
+            }
+            // Shadowing without lists is as before: it grants nothing.
+            super::agent_create_in(&create_role(name, root, &[], &[]), profile.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_contract_names_how_to_message_another_pane() {
+        let definition = crate::agent::AgentDefinition::parse(
+            "Work.",
+            "[agent]\nid = \"lead\"\ndisplay_name = \"Lead\"\n[harness]\ncli = \"pi\"\n",
+        )
+        .unwrap();
+        let contract = super::format_worker_contract(&definition, None);
+        assert!(
+            contract.contains("\nTo message an agent in another pane run: plexi pane message send <pane> \"<text>\" --submit (plexi pane list shows the panes). Read messages and replies with: plexi pane message recv --wait --timeout 300. Each message's from_pane_id is the pane to reply to."),
+            "{contract}"
+        );
+        for harness in ["pi", "claude", "codex", "agy"] {
+            let command = super::build_agent_start_command(
+                &definition,
+                super::harness_adapter(harness).unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                command.contains("plexi pane message send <pane> \"<text>\" --submit"),
+                "{harness}: {command}"
+            );
+        }
     }
 
     #[test]
@@ -5493,6 +5709,8 @@ mod agent_tests {
                 global: true,
                 cwd: Some(ws.path()),
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             profile.path(),
         )
@@ -5512,6 +5730,8 @@ mod agent_tests {
                 global: true,
                 cwd: Some(ws.path()),
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             profile.path(),
         )
@@ -5533,6 +5753,8 @@ mod agent_tests {
                 global: false,
                 cwd: Some(ws.path()),
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             profile.path(),
         )
@@ -5847,6 +6069,8 @@ mod agent_tests {
                 global: true,
                 cwd: None,
                 flags: &flags,
+                can_call: &[],
+                can_handoff: &[],
             },
             profile.path(),
         )
@@ -6160,6 +6384,8 @@ mod agent_tests {
                 global: true,
                 cwd: None,
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             &profile,
         )
@@ -6179,6 +6405,8 @@ mod agent_tests {
                 global: true,
                 cwd: None,
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             &profile,
         )
@@ -6235,6 +6463,8 @@ mod agent_tests {
                 global: false,
                 cwd: Some(&proj),
                 flags: &[],
+                can_call: &[],
+                can_handoff: &[],
             },
             &profile,
         )
