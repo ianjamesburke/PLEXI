@@ -5555,7 +5555,7 @@ mod agent_tests {
         .unwrap();
         let arr = list_json["agents"].as_array().unwrap();
         // The two authored agents plus the built-in `default` (stint 1035).
-        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.len(), 4);
         let builtin_default = arr.iter().find(|v| v["name"] == "default").unwrap();
         assert_eq!(builtin_default["tier"], "built-in");
         assert_eq!(builtin_default["cli"], "pi");
@@ -6254,7 +6254,7 @@ mod agent_tests {
         // Unknown names list available agents without discovering the home decoy.
         let err = admit("nonexistent", &proj, None).unwrap_err();
         assert!(
-            err.contains("available agents: default, researcher, reviewer"),
+            err.contains("available agents: default, plugin-builder, researcher, reviewer"),
             "unknown agent error must list available agents (including the launchable built-in `default`, stint 1035): {err}"
         );
         assert!(
