@@ -525,6 +525,64 @@ fn screenshot_explorer_new_file_name_taken() {
     }
 }
 
+/// Walkthrough step 3 (stint 1904): the browsing footer names no letter keys,
+/// typing `rea` filters with no dialog, and Cmd+Shift+. shows hidden files
+/// with the filter kept.
+#[test]
+fn screenshot_explorer_typed_filter_and_hidden_files() {
+    for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [".realm", "README.md", "other.txt", "area.md"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+        }
+        let mut h = PlexiUiHarness::new_sized(width, 560.0);
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        let paints = |h: &mut PlexiUiHarness, label: &str| {
+            h.harness().output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+        for gone in ["sort", "inspector", "cd terminal"] {
+            assert!(!paints(&mut h, gone), "{tag}: footer hint {gone:?}");
+        }
+        assert!(paints(&mut h, "close"), "{tag}: the footer keeps Esc close");
+        h.save_screenshot(&evidence_png!(format!("_{tag}_browsing")))
+            .expect("browsing screenshot");
+
+        for (key, text) in [
+            (egui::Key::R, "r"),
+            (egui::Key::E, "e"),
+            (egui::Key::A, "a"),
+        ] {
+            h.harness().key_press(key);
+            h.harness().event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+        }
+        h.run_steps(3);
+        assert!(paints(&mut h, "rea"), "{tag}: the field reads rea");
+        assert!(paints(&mut h, "README.md"), "{tag}");
+        assert!(!paints(&mut h, "other.txt"), "{tag}");
+        assert!(!paints(&mut h, ".realm"), "{tag}");
+        assert!(
+            h.harness().query_by_label("Cancel").is_none(),
+            "{tag}: typing opens no dialog"
+        );
+        h.save_screenshot(&evidence_png!(format!("_{tag}_rea")))
+            .expect("filter screenshot");
+
+        h.harness().key_press_modifiers(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::Period,
+        );
+        h.run_steps(3);
+        assert!(paints(&mut h, "rea"), "{tag}: the filter stays");
+        assert!(paints(&mut h, ".realm"), "{tag}: hidden files show");
+        h.save_screenshot(&evidence_png!(format!("_{tag}_hidden")))
+            .expect("hidden-files screenshot");
+    }
+}
+
 /// Visual review (stint 1557): Move to Trash and Rename are `ActionModal`s
 /// ("Cancel Esc" with "Move to Trash ↵" / "Rename ↵"), at a roomy and a
 /// narrow window. Reviewed against "Unsaved changes".

@@ -296,6 +296,17 @@ Bind chords to user commands defined in `~/.plexi-<channel>/commands.toml` or `<
 |---|---|---|---|
 | `tips` | bool | `true` | Print contextual tips after CLI commands. Default: `true`. Set to `false` to suppress. |
 
+### Explorer (`[explorer]`)
+
+What every Explorer shows. Changing one of these in an Explorer writes it to the global config; a workspace config cannot override them. Applies live on config reload.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `show_hidden` | bool | `false` | Show names that start with a dot. Default: `false`. |
+| `folders_first` | bool | `false` | List folders above files. Default: `false`. |
+| `sort` | string | `"modified desc"` | Sort column and direction (`asc` or `desc`). Columns: `name`, `kind`, `size`, `modified`, `created`, `extension`, `permissions`. Default: `"modified desc"`. |
+| `columns` | list | `["size", "modified"]` | Columns shown beside the name. Default: `["size", "modified"]`. |
+
 ### Permissions (`[permissions]`)
 
 | Field | Type | Default | Description |
@@ -451,6 +462,13 @@ high   = "claude --dangerously-skip-permissions '{cmd}'"
 
 [cli]
 tips = true
+
+[explorer]
+# What every Explorer shows. Changing it in an Explorer writes it here.
+# show_hidden = false
+# folders_first = false
+# sort = "modified desc"       # a column, then asc or desc
+# columns = ["size", "modified"] # shown beside the name; also kind, created, extension, permissions
 
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`
