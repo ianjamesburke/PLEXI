@@ -597,6 +597,68 @@ fn add_attention_result_terminal(
     pane_id
 }
 
+/// Stint 1890: a question with nothing to pick shows Dismiss on `x`, with or
+/// without its pane; a question with choices does not.
+#[test]
+fn screenshot_typed_question_rows_show_dismiss_key() {
+    use crate::broker::gate::{NeedsYouDetails, NeedsYouFile, NeedsYouKind, PermissionMonitor};
+    use crate::broker::principal::RecordOwner;
+
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    add_focused_pane(&mut h);
+    h.step();
+    let (live, closing) = h.with_app_mut(|app| {
+        let mut terminal = || app.split_focused(true, None, false, false, None).unwrap();
+        (terminal(), terminal())
+    });
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let file = |pane: u64, summary: &str, choices: &[&str]| {
+        let owner = h.with_app(|app| app.pane_principal(pane).unwrap());
+        monitor
+            .file_needs_you_with_details(
+                NeedsYouFile {
+                    kind: NeedsYouKind::Question,
+                    actor: RecordOwner::Pane(owner),
+                    resource: "workspace".into(),
+                    summary: summary.into(),
+                    expires_at: None,
+                    run_tag: None,
+                },
+                Some(NeedsYouDetails {
+                    choices: choices.iter().map(|c| c.to_string()).collect(),
+                    pane_id: Some(pane),
+                    explicit_ask: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+    };
+    let open_pane = file(live, "Which branch should I use?", &[]);
+    let gone_pane = file(closing, "What should the release be called?", &[]);
+    let choice = file(live, "Tea or coffee?", &["tea", "coffee"]);
+    h.with_app_mut(|app| {
+        app.close_pane_by_id(closing);
+        app.toggle_attention_queue_list();
+    });
+    h.run_steps(4);
+    let texts = painted_texts(&mut h);
+    let dismiss = texts.iter().filter(|(_, text)| text.contains("Dismiss")).count();
+    assert_eq!(dismiss, 2, "{texts:?}");
+    h.save_screenshot(&evidence_png!()).unwrap();
+
+    for id in [&open_pane, &gone_pane] {
+        h.with_app_mut(|app| {
+            app.attention_queue.selected_idx =
+                app.attention_queue.items.iter().position(|bar| bar.id == **id).unwrap();
+        });
+        h.harness().key_press(egui::Key::X);
+        h.run_steps(2);
+    }
+    let open: Vec<String> =
+        monitor.host_records().open().into_iter().map(|row| row.id).collect();
+    assert_eq!(open, [choice]);
+}
+
 #[test]
 fn attention_result_enter_and_click_use_live_parent_activation_paths() {
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);

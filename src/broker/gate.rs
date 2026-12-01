@@ -270,6 +270,10 @@ pub struct NeedsYouDetails {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// The agent filed this as a question of its own, so its later state
+    /// reports do not end it. Unset: a state report filed it and ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_ask: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -312,6 +316,50 @@ impl NeedsYouRecord {
                 .details
                 .as_ref()
                 .is_some_and(|details| !details.claude_questions.is_empty())
+    }
+
+    /// A question with nothing to pick: the person types the answer in the pane.
+    pub(crate) fn is_typed_question(&self) -> bool {
+        self.kind == NeedsYouKind::Question
+            && !self.is_claude_question()
+            && self
+                .details
+                .as_ref()
+                .is_none_or(|details| details.choices.is_empty())
+    }
+}
+
+/// What happened to a pane's agent that may end its open questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentQuestionEnd {
+    /// A non-attention state report, such as a finished tool call.
+    StateReport,
+    /// A prompt started a new turn in the pane.
+    TurnStarted,
+    AgentDone,
+    Reply,
+}
+
+impl AgentQuestionEnd {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::StateReport => "state_report",
+            Self::TurnStarted => "turn_started",
+            Self::AgentDone => "agent_done",
+            Self::Reply => "reply",
+        }
+    }
+
+    fn ends(self, row: &NeedsYouRecord) -> bool {
+        let Some(details) = row.details.as_ref().filter(|details| details.explicit_ask) else {
+            return true;
+        };
+        match self {
+            Self::StateReport => false,
+            // With no choices the person answers by typing in the pane.
+            Self::TurnStarted => details.choices.is_empty(),
+            Self::AgentDone | Self::Reply => true,
+        }
     }
 }
 
@@ -432,6 +480,8 @@ pub enum RunOutcome {
     /// The permission change named an ask or entry that no longer exists:
     /// nothing was changed (stint 1383).
     AskGone,
+    /// The person dismissed the question; it has no answer.
+    Dismissed,
 }
 
 impl RunOutcome {
@@ -442,6 +492,7 @@ impl RunOutcome {
             Self::RetryRequired => "retry_required",
             Self::Canceled => "canceled",
             Self::AskGone => "ask_gone",
+            Self::Dismissed => "dismissed",
         }
     }
 }
@@ -2787,6 +2838,9 @@ impl PermissionMonitor {
             return Err("needs-you actor and summary are required".to_string());
         }
         let now = self.now_secs();
+        let explicit = |details: &Option<NeedsYouDetails>| {
+            details.as_ref().is_some_and(|details| details.explicit_ask)
+        };
         let (id, record) = {
             let mut map = self.needs_you.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tag) = filed.run_tag.as_deref() {
@@ -2795,6 +2849,8 @@ impl PermissionMonitor {
                         && row.kind == filed.kind
                         && row.actor == filed.actor
                         && row.run_tag.as_deref() == Some(tag)
+                        // A state report may end the open row, and with it the ask.
+                        && (explicit(&row.details) || !explicit(&details))
                         && (!matches!(
                             filed.kind,
                             NeedsYouKind::Question | NeedsYouKind::BlockedRun
@@ -2974,15 +3030,17 @@ impl PermissionMonitor {
     }
 
     /// Withdraw open agent-filed `Question` and `BlockedRun` attention items
-    /// for this pane lifetime when the agent transitions to a
-    /// non-attention state (`idle`, `working`, `completed`, `interrupted`).
+    /// for this pane lifetime that `end` ends.
     ///
     /// Never records an approval or mints a grant, and never touches
     /// broker-filed items (`ApprovalClick`, `PermissionChange`,
     /// `PermissionRequest`, `Integrity`, `Keychain`).
-    pub fn withdraw_agent_needs_you(&self, owner: &PanePrincipal) -> Vec<String> {
+    pub(crate) fn withdraw_agent_needs_you(
+        &self,
+        owner: &PanePrincipal,
+        end: AgentQuestionEnd,
+    ) -> Vec<String> {
         let _guard = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
-        let pane_id = owner.number();
         let matching_ids: Vec<String> = self
             .needs_you
             .lock()
@@ -2993,26 +3051,51 @@ impl PermissionMonitor {
                     && matches!(row.kind, NeedsYouKind::Question | NeedsYouKind::BlockedRun)
                     && row.actor.pane() == Some(owner)
                     && !row.is_claude_question()
+                    && end.ends(row)
             })
             .map(|row| row.id.clone())
             .collect();
-        let mut withdrawn = Vec::new();
-        for id in matching_ids {
-            let outcome = self.run_outcome_for(&id);
-            if !self.close_needs_you(&id, NeedsYouResolution::Denied, "withdrawn", "") {
-                continue;
-            }
-            self.run_outcomes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.clone(), outcome);
-            log::info!(
-                "needs_you: withdrew {id} pane_id={pane_id} run_outcome={}",
-                outcome.as_str()
-            );
-            withdrawn.push(id);
+        matching_ids
+            .into_iter()
+            .filter(|id| {
+                self.withdraw_locked(id, "withdrawn", end.as_str(), self.run_outcome_for(id))
+            })
+            .collect()
+    }
+
+    /// Close the question behind a continuation its own agent canceled.
+    pub(crate) fn withdraw_canceled_question(&self, run: &ContinuationRecord) {
+        let Some(id) = run.needs_you_id.as_deref() else {
+            return;
+        };
+        let _guard = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        if self.needs_you_of(id).is_some_and(|row| {
+            row.actor == run.actor
+                && matches!(row.kind, NeedsYouKind::Question | NeedsYouKind::BlockedRun)
+        }) {
+            self.withdraw_locked(id, "withdrawn", "canceled", self.run_outcome_for(id));
         }
-        withdrawn
+    }
+
+    fn withdraw_locked(
+        &self,
+        id: &str,
+        decision: &str,
+        reason: &str,
+        outcome: RunOutcome,
+    ) -> bool {
+        if !self.close_needs_you(id, NeedsYouResolution::Denied, decision, "") {
+            return false;
+        }
+        self.run_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), outcome);
+        log::info!(
+            "needs_you: withdrew {id} reason={reason} run_outcome={}",
+            outcome.as_str()
+        );
+        true
     }
 
     pub(crate) fn finish_claude_question(
@@ -3297,7 +3380,19 @@ impl PermissionMonitor {
         &self,
         id: &str,
     ) -> Result<NeedsYouReceipt, NeedsYouResolveError> {
+        if self.needs_you_of(id).is_some_and(|row| row.is_typed_question()) {
+            return self.dismiss_typed_question(id);
+        }
         self.resolve_needs_you_on(id, false, ResolveSurface::Desktop, None)
+    }
+
+    fn dismiss_typed_question(&self, id: &str) -> Result<NeedsYouReceipt, NeedsYouResolveError> {
+        let _guard = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_needs_you_locked();
+        let already = !self.withdraw_locked(id, "dismissed", "dismissed", RunOutcome::Dismissed);
+        self.resolved_receipt(id, already).ok_or_else(|| {
+            NeedsYouResolveError::Failed(format!("needs-you item {id} could not be audited"))
+        })
     }
 
     /// Close an agent-finished notice once its result was opened. It grants
@@ -4049,10 +4144,10 @@ impl PermissionMonitor {
             }
             return false;
         }
-        let outcome = if decision == "outcome_unknown" {
-            RunOutcome::OutcomeUnknown
-        } else {
-            self.decision_run_outcome(id, resolution)
+        let outcome = match decision {
+            "outcome_unknown" => RunOutcome::OutcomeUnknown,
+            "dismissed" => RunOutcome::Dismissed,
+            _ => self.decision_run_outcome(id, resolution),
         };
         self.update_continuation_on_needs_you(id, resolution, snapshot.answer.clone(), outcome);
         log::info!("needs_you: resolved {id} {decision}");

@@ -160,6 +160,7 @@ export class PlexiLifecycleReporter {
       detail?: string;
       sessionId?: string;
       blockedReason?: "permission_prompt" | "question" | "usage_limit" | "error";
+      event?: "before_agent_start";
       force?: boolean;
     } = {},
   ): Promise<void> {
@@ -178,6 +179,7 @@ export class PlexiLifecycleReporter {
       detail: options.detail,
       sessionId: options.sessionId,
       blockedReason: options.blockedReason,
+      event: options.event,
     });
   }
 }

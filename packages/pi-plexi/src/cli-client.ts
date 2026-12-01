@@ -359,8 +359,10 @@ export class PlexiCliClient {
     detail?: string;
     sessionId?: string;
     blockedReason?: "permission_prompt" | "question" | "usage_limit" | "error";
+    event?: "before_agent_start";
   }): Promise<CliResult<string>> {
     const args = ["agent", "report", "--state", options.state, "--agent", "pi"];
+    if (options.event) args.push("--event", options.event);
     if (options.detail) args.push("--detail", options.detail);
     if (options.sessionId) args.push("--session-id", options.sessionId);
     if (options.blockedReason) {

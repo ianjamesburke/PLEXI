@@ -538,6 +538,8 @@ test("Stint 0815: session_start and session_shutdown omit sessionId until sessio
     "working",
     "--agent",
     "pi",
+    "--event",
+    "before_agent_start",
     "--session-id",
     "unpersisted-uuid",
   ]);

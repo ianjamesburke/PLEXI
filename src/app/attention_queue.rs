@@ -94,6 +94,8 @@ pub enum QueueSource {
     NeedsYou {
         request_id: String,
         is_question: bool,
+        /// A question with nothing to pick, which `x` dismisses.
+        dismissible: bool,
     },
     AgentState {
         pane_id: u64,
@@ -1045,6 +1047,7 @@ impl PlexiApp {
                         && item.details.as_ref().is_some_and(|d| {
                             !d.choices.is_empty() || !d.claude_questions.is_empty()
                         }),
+                    dismissible: item.is_typed_question(),
                 },
             });
         }
@@ -1584,6 +1587,7 @@ impl PlexiApp {
         if let QueueSource::NeedsYou {
             request_id,
             is_question: true,
+            ..
         } = &bar.source
         {
             let group = PermissionMonitor::loaded(&crate::config::config_dir())
@@ -2154,6 +2158,7 @@ impl PlexiApp {
             QueueSource::NeedsYou {
                 request_id,
                 is_question,
+                ..
             } => {
                 if option.key == "acknowledge" {
                     self.acknowledge_notice(request_id);
@@ -2490,7 +2495,7 @@ impl PlexiApp {
     /// Handle keyboard input when the Attention Queue list (`Cmd+I`) is open.
     /// Bars never answer inline (`a`/`d` do nothing); `j`/`k` move selection,
     /// `Enter` jumps to the bar's pane (and opens Decision Overlay for asks),
-    /// `x` dismisses non-ask bars only.
+    /// `x` dismisses non-ask bars and questions with nothing to pick.
     pub(crate) fn handle_attention_queue_list_input(
         &mut self,
         input: &mut PlexiInput,
@@ -2563,8 +2568,19 @@ impl PlexiApp {
                 .get(self.attention_queue.selected_idx)
                 .cloned()
             {
-                if bar.category == QueueCategory::Ask {
-                    // Asks are NEVER dismissed by `x` (R37).
+                if let QueueSource::NeedsYou {
+                    request_id,
+                    dismissible: true,
+                    ..
+                } = &bar.source
+                {
+                    if let Err(error) = self.dismiss_typed_question(request_id) {
+                        log::info!("attention: dismiss {request_id} not applied: {error}");
+                        self.attention_queue.transient_hint = Some((error, Instant::now()));
+                    }
+                    self.sync_attention_queue();
+                } else if bar.category == QueueCategory::Ask {
+                    // `x` never dismisses an ask the person can decide (R37).
                     self.record_edge_bump(crate::host::keys::Direction::Right);
                 } else {
                     self.dismiss_queue_bar(&bar.id);
@@ -2772,7 +2788,7 @@ impl PlexiApp {
                                 badge: Some(if is_ask {
                                     (
                                         format!(
-                                            "{} ▸ {}",
+                                            "{} ▸ {}{}",
                                             crate::ui::shortcuts::key_text(&["Enter"]),
                                             if bar.options.is_empty() {
                                                 if self
@@ -2785,6 +2801,20 @@ impl PlexiApp {
                                                 }
                                             } else {
                                                 "Decide"
+                                            },
+                                            if matches!(
+                                                bar.source,
+                                                QueueSource::NeedsYou {
+                                                    dismissible: true,
+                                                    ..
+                                                }
+                                            ) {
+                                                format!(
+                                                    " · {} ▸ Dismiss",
+                                                    crate::ui::shortcuts::key_text(&["x"])
+                                                )
+                                            } else {
+                                                String::new()
                                             }
                                         ),
                                         colors.zoom_needs,
@@ -6173,7 +6203,10 @@ mod tests {
         let duplicate = send_claude_question_event(&mut h, &origin, &permission);
         assert!(read_claude_question_reply(&duplicate)["decision"].is_null());
         assert_eq!(monitor.host_records().questions(true).len(), 1);
-        h.app.withdraw_agent_attention_items(pane);
+        h.app.withdraw_agent_attention_items(
+            pane,
+            crate::broker::gate::AgentQuestionEnd::AgentDone,
+        );
         assert_eq!(monitor.host_records().questions(true).len(), 1);
 
         h.app.sync_attention_queue();
@@ -6739,7 +6772,10 @@ mod tests {
         }
 
         // The later pane reporting done withdraws only its own question.
-        h.app.withdraw_agent_attention_items(pane);
+        h.app.withdraw_agent_attention_items(
+            pane,
+            crate::broker::gate::AgentQuestionEnd::AgentDone,
+        );
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let open = |id: &str| {
             monitor
@@ -6913,6 +6949,328 @@ mod tests {
             )
             .unwrap();
         pane_id
+    }
+
+    fn needs_you_call(
+        h: &mut HostHarness,
+        pane: u64,
+        op: &str,
+        payload: &serde_json::Value,
+    ) -> serde_json::Value {
+        let origin = h.origin_from_pane(pane);
+        let response = crate::rpc::response_file_in(h.profile_dir(), op, "json");
+        h.app.handle_needs_you_api(op, payload, &origin, &response);
+        serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+    }
+
+    fn file_ask(h: &mut HostHarness, pane: u64, choices: &[&str]) -> String {
+        let payload = serde_json::json!({"summary": "Tea or coffee?", "choices": choices});
+        let ask = needs_you_call(h, pane, "ask", &payload);
+        ask["id"].as_str().unwrap_or_else(|| panic!("{ask}")).into()
+    }
+
+    fn report_state(
+        h: &mut HostHarness,
+        pane_id: u64,
+        state: plexi_protocol::AgentState,
+        event: Option<&str>,
+    ) {
+        h.inject_from_pane(
+            pane_id,
+            plexi_protocol::HostRequest::SetAgentState {
+                pane_id,
+                state,
+                agent: "pi".into(),
+                detail: None,
+                session_id: None,
+                event: event.map(str::to_string),
+                blocked_reason: None,
+            },
+        );
+        h.hidden_frame();
+    }
+
+    fn is_open(h: &HostHarness, id: &str) -> bool {
+        PermissionMonitor::for_profile(h.profile_dir())
+            .unwrap()
+            .host_records()
+            .question(id)
+            .is_some_and(|row| row.resolution.is_none())
+    }
+
+    /// The ask is itself a tool call, so every harness reports working after it
+    /// (stint 1890). Pi's package names no event; Claude and Codex do.
+    #[test]
+    fn explicit_ask_stays_open_through_its_agents_state_reports() {
+        use plexi_protocol::AgentState;
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
+        let typed = file_ask(&mut h, pane, &[]);
+
+        for (state, event) in [
+            (AgentState::Working, None),
+            (AgentState::Working, Some("PostToolUse")),
+            (AgentState::Working, Some("tool_result")),
+            (AgentState::Idle, None),
+            (AgentState::Idle, Some("Stop")),
+            (AgentState::Idle, Some("SessionEnd")),
+            (AgentState::Completed, None),
+        ] {
+            report_state(&mut h, pane, state.clone(), event);
+            assert!(is_open(&h, &choice), "choices: {state:?} {event:?}");
+            assert!(is_open(&h, &typed), "no choices: {state:?} {event:?}");
+        }
+        h.app.sync_attention_queue();
+        for id in [&choice, &typed] {
+            assert!(h.app.attention_queue.items.iter().any(|bar| bar.id == *id));
+        }
+    }
+
+    #[test]
+    fn new_turn_ends_only_an_ask_without_choices() {
+        use plexi_protocol::AgentState;
+        for event in ["UserPromptSubmit", "before_agent_start"] {
+            let mut h = HostHarness::new();
+            let pane = h.add_focused_terminal();
+            let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
+            let typed = file_ask(&mut h, pane, &[]);
+            report_state(&mut h, pane, AgentState::Working, Some(event));
+            assert!(is_open(&h, &choice), "{event}");
+            assert!(!is_open(&h, &typed), "{event}");
+        }
+    }
+
+    #[test]
+    fn explicit_ask_ends_on_answer_cancel_reply_and_agent_done() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+
+        let answered = file_ask(&mut h, pane, &["tea", "coffee"]);
+        monitor
+            .answer_needs_you_decided(
+                crate::broker::consent::DecisionEvidence::for_test(&answered, "tea"),
+                &answered,
+                "tea",
+            )
+            .unwrap();
+        assert!(!is_open(&h, &answered));
+
+        let canceled = file_ask(&mut h, pane, &["tea", "coffee"]);
+        let kept = file_ask(&mut h, pane, &["tea", "coffee"]);
+        let payload = serde_json::json!({"id": canceled, "state": "canceled"});
+        let reply = needs_you_call(&mut h, pane, "complete", &payload);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(!is_open(&h, &canceled));
+        assert_eq!(
+            monitor.host_records().run(&canceled).unwrap().state,
+            crate::broker::gate::ContinuationState::Canceled
+        );
+        assert!(is_open(&h, &kept), "cancel ends only its own question");
+
+        let other = h.add_test_pane();
+        h.app.reply_to_fleet_agent(pane, other, "tea".into());
+        assert!(!is_open(&h, &kept));
+
+        let done = file_ask(&mut h, pane, &["tea", "coffee"]);
+        h.inject_from_pane(
+            pane,
+            plexi_protocol::HostRequest::AgentDone {
+                pane_id: pane,
+                result: None,
+                summary: Some("finished".into()),
+                response_file: h
+                    .workspace_root()
+                    .join("done.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        );
+        h.hidden_frame();
+        assert!(!is_open(&h, &done));
+    }
+
+    #[test]
+    fn agent_ask_survives_tool_reports_and_ends_on_the_next_turn() {
+        use plexi_protocol::AgentState;
+        let mut h = HostHarness::new();
+        let pane = add_unparented_agent(&mut h);
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let reply = ask_from_pane(&mut h, pane, "Which branch?");
+        assert_eq!(reply["ok"], true, "{reply}");
+        let id = monitor
+            .host_records()
+            .open()
+            .into_iter()
+            .find(|row| row.summary == "Which branch?")
+            .unwrap()
+            .id;
+        report_state(&mut h, pane, AgentState::Working, Some("PostToolUse"));
+        assert!(is_open(&h, &id));
+        report_state(&mut h, pane, AgentState::Working, Some("UserPromptSubmit"));
+        assert!(!is_open(&h, &id));
+    }
+
+    fn press_x(h: &mut HostHarness, id: &str) {
+        h.app.attention_queue.open = true;
+        h.app.sync_attention_queue();
+        h.app.attention_queue.selected_idx = h
+            .app
+            .attention_queue
+            .items
+            .iter()
+            .position(|bar| bar.id == id)
+            .unwrap();
+        let mut input = PlexiInput::synthetic(
+            vec![egui::Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        h.app.handle_attention_queue_list_input(&mut input);
+    }
+
+    fn assert_dismissed(h: &HostHarness, id: &str) {
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        assert!(!is_open(h, id));
+        let run = monitor.host_records().run(id).unwrap();
+        assert_eq!(run.run_outcome.as_deref(), Some("dismissed"));
+        assert_eq!(run.state, crate::broker::gate::ContinuationState::Canceled);
+        assert!(h.app.attention_queue.items.iter().all(|bar| bar.id != id));
+    }
+
+    #[test]
+    fn x_dismisses_a_typed_question_and_tells_its_live_agent() {
+        let mut h = HostHarness::new();
+        let pane = add_unparented_agent(&mut h);
+        ask_from_pane(&mut h, pane, "Which branch?");
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let id = monitor.host_records().open()[0].id.clone();
+        let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
+        let typed = file_ask(&mut h, pane, &[]);
+
+        h.app.synthetic_input_frame = true;
+        press_x(&mut h, &id);
+        assert!(is_open(&h, &id), "only the person dismisses a question");
+        h.app.synthetic_input_frame = false;
+        press_x(&mut h, &choice);
+        assert!(is_open(&h, &choice), "choices are decided, not dismissed");
+
+        press_x(&mut h, &id);
+        assert_dismissed(&h, &id);
+        assert!(is_open(&h, &choice));
+        assert!(is_open(&h, &typed));
+        let message: serde_json::Value =
+            serde_json::from_str(&h.app.pane_mailboxes[&pane].back().unwrap().payload).unwrap();
+        assert_eq!(message["status"], "dismissed");
+        assert_eq!(message["needs_you_id"], id.as_str());
+        let shown = needs_you_call(&mut h, pane, "show", &serde_json::json!({"id": id}));
+        assert_eq!(shown["continuation"]["run_outcome"], "dismissed", "{shown}");
+        assert!(
+            h.app.attention_queue.items.iter().all(|bar| bar.summary != "Which branch?"),
+            "the waiting agent leaves no second row"
+        );
+    }
+
+    #[test]
+    fn x_dismisses_a_typed_question_whose_pane_closed() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        h.add_test_pane();
+        let typed = file_ask(&mut h, pane, &[]);
+        let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
+        h.app.close_pane_by_id(pane);
+        h.hidden_frame();
+        assert!(is_open(&h, &typed), "a question outlives its pane");
+        press_x(&mut h, &typed);
+        assert_dismissed(&h, &typed);
+        assert!(is_open(&h, &choice));
+        assert!(!h.app.pane_mailboxes.contains_key(&pane));
+    }
+
+    #[test]
+    fn restored_explicit_ask_keeps_its_marker_and_can_be_dismissed() {
+        use plexi_protocol::AgentState;
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let typed = file_ask(&mut h, pane, &[]);
+        let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
+        let restored = PermissionMonitor::reload_for_test(h.profile_dir());
+        let row = restored.host_records().question(&typed).unwrap();
+        assert!(row.details.unwrap().explicit_ask, "the marker survives a restart");
+        report_state(&mut h, pane, AgentState::Working, Some("PostToolUse"));
+        assert!(is_open(&h, &typed));
+
+        // A restart gives the restored pane a new incarnation.
+        let terminal = h.app.windows[0]
+            .panes
+            .get_mut(&pane)
+            .unwrap()
+            .terminal_incarnation_mut()
+            .unwrap();
+        let grant = terminal.authority().unwrap().grant().clone();
+        terminal.replace_grant_for_test(grant);
+        press_x(&mut h, &typed);
+        assert_dismissed(&h, &typed);
+        assert!(is_open(&h, &choice));
+        assert!(
+            !h.app.pane_mailboxes.contains_key(&pane),
+            "a later incarnation is not told"
+        );
+        let again = PermissionMonitor::reload_for_test(h.profile_dir());
+        assert!(again.host_records().open().iter().all(|row| row.id != typed));
+    }
+
+    #[test]
+    fn agent_ask_does_not_reuse_a_state_reports_row() {
+        use plexi_protocol::AgentState;
+        let mut h = HostHarness::new();
+        let pane = add_unparented_agent(&mut h);
+        h.inject_from_pane(
+            pane,
+            plexi_protocol::HostRequest::SetAgentState {
+                pane_id: pane,
+                state: AgentState::NeedsYou,
+                agent: "codex".into(),
+                detail: Some("Which branch?".into()),
+                session_id: None,
+                event: None,
+                blocked_reason: None,
+            },
+        );
+        h.hidden_frame();
+        ask_from_pane(&mut h, pane, "Which branch?");
+        report_state(&mut h, pane, AgentState::Working, Some("PostToolUse"));
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let open = monitor.host_records().open();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(open[0].details.as_ref().unwrap().explicit_ask);
+    }
+
+    /// The marker is written only for an explicit ask, so a record without it
+    /// keeps its earlier meaning.
+    #[test]
+    fn blocked_run_clears_when_the_run_resumes_and_carries_no_ask_marker() {
+        use plexi_protocol::AgentState;
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        report_state(&mut h, pane, AgentState::Blocked, None);
+        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let row = monitor
+            .host_records()
+            .open()
+            .into_iter()
+            .find(|row| row.kind == NeedsYouKind::BlockedRun)
+            .unwrap();
+        let details = serde_json::to_value(row.details.unwrap()).unwrap();
+        assert!(details.get("explicit_ask").is_none(), "{details}");
+        report_state(&mut h, pane, AgentState::Working, None);
+        assert!(!is_open(&h, &row.id));
     }
 
     #[test]

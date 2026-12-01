@@ -547,6 +547,7 @@ impl PlexiApp {
                     context_id: Some(resolved_context),
                     pane_id: resolved_pane,
                     expected_revision,
+                    explicit_ask: true,
                     ..Default::default()
                 };
                 file_needs_you_ask(
@@ -700,10 +701,15 @@ impl PlexiApp {
                         .and_then(|row| {
                             monitor.complete_continuation(&row.handle(), state, receipt)
                         }) {
-                        Ok(continuation) => serde_json::json!({
-                            "ok": true,
-                            "continuation": continuation,
-                        }),
+                        Ok(continuation) => {
+                            if state == crate::broker::gate::ContinuationState::Canceled {
+                                monitor.withdraw_canceled_question(&continuation);
+                            }
+                            serde_json::json!({
+                                "ok": true,
+                                "continuation": continuation,
+                            })
+                        }
                         Err(error) => serde_json::json!({
                             "ok": false,
                             "error": error,

@@ -437,7 +437,12 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
           if (onUiRefresh) await onUiRefresh(ctx);
           return textResult({
             ok: item.resolution === "approved",
-            status: item.resolution === "approved" ? "answered" : "denied",
+            status:
+            item.resolution === "approved"
+              ? "answered"
+              : continuation?.run_outcome === "dismissed"
+                ? "dismissed"
+                : "denied",
             id: itemId,
             resolution: item.resolution,
             answer: item.answer ?? continuation?.answer ?? null,
