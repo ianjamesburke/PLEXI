@@ -136,6 +136,33 @@ def test_every_save_in_the_list_reaches_the_host_before_the_error(tmp_path, effe
     assert max(i for i, k in enumerate(kinds) if k == "save_plugin_state") < kinds.index("fatal_error")
 
 
+def test_the_other_effects_in_the_list_keep_their_order(tmp_path):
+    messages = _run(_write_plugin(
+        tmp_path,
+        'PersistState({"k": 1})',
+        'SetTitle("before"), SetState({"k": 2}), SetTitle("after"), PersistState({"other": 3})',
+    ))
+    title, save = "set_title", "save_plugin_state"
+    sent = [m for m in messages if m["type"] in (title, save, "fatal_error")]
+    assert [m["type"] for m in sent] == [save, title, title, save, "fatal_error"]
+    assert [m["title"] for m in _of_type(sent, title)] == ["before", "after"]
+    assert sent[3]["payload"] == {"k": 1, "other": 3}
+
+
+def test_a_conflict_ends_the_run_exactly_like_any_exception_in_update(tmp_path):
+    conflict = _run(_write_plugin(tmp_path, 'PersistState({"k": 1})', 'SetState({"k": 2})'))
+    ordinary = _run(_write_plugin(tmp_path, 'PersistState({"k": 1})', "1 / 0"))
+
+    # The line is left out: 1 / 0 raises inside update, a conflict after it.
+    def outline(messages):
+        return [
+            (m["type"], m.get("phase"), m.get("file"))
+            for m in messages if m["type"] != "log"
+        ]
+
+    assert outline(conflict) == outline(ordinary)
+
+
 @pytest.mark.parametrize("effects", [
     'SetState({"k": 1}, scope="global"), PersistState({"k": 2}, scope="context")',
     'SetState({"draft": 1}), PersistState({"k": 2}), SetState({"draft": 3})',

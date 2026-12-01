@@ -643,8 +643,8 @@ A pane value would hide an outside edit to the same key, so `SetState` of a key
 the plugin also passes to `PersistState` in that scope raises an error naming
 the key and scope, whichever comes first. Keyed component values are separate
 keys. The saves in that effect list are still sent before the plugin stops.
-The check covers the keys the running pane has passed to `PersistState`, not
-keys that are only present in the loaded file.
+The check covers only keys this run has passed to `PersistState`: a `SetState`
+of a key that is merely in the loaded file still hides the saved value.
 
 ## Approved CLI Operations
 
