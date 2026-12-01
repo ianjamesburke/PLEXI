@@ -164,7 +164,7 @@ class PluginRuntime:
         self._confirmed_values: dict[str, dict] = {"global": {}}
         self._pane_values: dict[str, dict] = {"global": {}}
         self._pending_saves: dict[str, deque[_PendingSave]] = {"global": deque()}
-        self._state_bindings: dict[str, str] = {}
+        self._state_bindings: dict[str, str | None] = {}
         self._state_revisions: dict[str, str | None] = {}
         self._state_generations: dict[str, int] = {}
         self._next_save_id = 1
@@ -926,8 +926,7 @@ class PluginRuntime:
 
     def _handle_command_invoked(self, ev: dict) -> None:
         command_id = ev.get("command_id")
-        handler_id = self._command_handlers.get(command_id) if isinstance(command_id, str) else None
-        if not handler_id:
+        if not isinstance(command_id, str) or not (handler_id := self._command_handlers.get(command_id)):
             _host_log("warn", f"refused unknown manifest command {command_id!r}")
             return
         args = ev.get("args")
@@ -1100,9 +1099,9 @@ class PluginRuntime:
                 predecessor = self._visible_save(scope)
                 observed = predecessor.observed_revision if predecessor else base[2]
                 attempted = deepcopy(effect.data)
-                payload = deepcopy(predecessor.payload if predecessor else self._confirmed_values[scope])
-                self._merge_state_effect(payload, attempted)
-                save = _PendingSave(self._next_save_id, base, observed, payload, attempted)
+                snapshot = deepcopy(predecessor.payload if predecessor else self._confirmed_values[scope])
+                self._merge_state_effect(snapshot, attempted)
+                save = _PendingSave(self._next_save_id, base, observed, snapshot, attempted)
                 self._pending_saves[scope].append(save)
                 self._next_save_id += 1
                 request = {
@@ -1111,7 +1110,7 @@ class PluginRuntime:
                     "binding": base[0],
                     "save_id": save.save_id,
                     "expected_revision": observed,
-                    "payload": payload,
+                    "payload": snapshot,
                 }
                 if predecessor is not None:
                     request["predecessor_save_id"] = predecessor.save_id
