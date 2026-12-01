@@ -484,7 +484,7 @@ fn explorer_rename_button_commits_and_esc_cancels() {
 }
 
 /// Stint 1894: New file with a taken name shows the refusal on the Explorer's
-/// error line and opens no editor.
+/// error line, above the file list, and opens no editor.
 #[test]
 fn screenshot_explorer_new_file_name_taken() {
     for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
@@ -512,6 +512,13 @@ fn screenshot_explorer_new_file_name_taken() {
                         && text.galley.text().contains("already exists"))
             }),
             "{tag}: the refusal must be visible"
+        );
+        assert!(
+            h.harness().output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with("plexi-1557-"))
+            }),
+            "{tag}: the file list must stay visible under the refusal"
         );
         assert_eq!(panes(&mut h), before, "{tag}: no editor may open");
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");

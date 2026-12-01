@@ -8175,6 +8175,95 @@ mod tests {
         (query, caret)
     }
 
+    /// One frame carrying what a physical letter key produces: the key press
+    /// and its text.
+    fn press_letter_frame(h: &mut crate::testing::HostHarness, key: Key) {
+        let text = key.name().to_lowercase();
+        h.frame(RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![key_event(key, Modifiers::NONE), Event::Text(text)],
+            ..Default::default()
+        });
+    }
+
+    /// Walkthrough step 3 (stint 1904): a name typed into an Explorer filters.
+    #[test]
+    fn typing_rea_filters_and_opens_no_dialog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["README.md", "other.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+        }
+        let mut h = explorer_harness(dir.path());
+        for key in [Key::R, Key::E, Key::A] {
+            press_letter_frame(&mut h, key);
+        }
+        h.run_frames(1);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "rea");
+        assert!(!browser.dialog_open(), "typing a name must open no dialog");
+        assert_eq!(selected_hit_name(browser).as_deref(), Some("README.md"));
+    }
+
+    /// Ian, 2026-11-25: j and k move the selection. They do so only while no
+    /// text is being edited; a filter that has text takes them.
+    #[test]
+    fn j_and_k_move_while_the_filter_is_empty_and_type_once_it_has_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+        }
+        let mut h = explorer_harness(dir.path());
+        press_letter_frame(&mut h, Key::J);
+        assert_eq!(explorer_in_harness(&mut h).1.selected, 1);
+        press_letter_frame(&mut h, Key::K);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.selected, 0);
+        assert!(!browser.in_search, "j and k leave the filter empty");
+
+        for key in [Key::A, Key::J, Key::K] {
+            press_letter_frame(&mut h, key);
+        }
+        h.run_frames(1);
+        assert_eq!(explorer_in_harness(&mut h).1.search_query, "ajk");
+    }
+
+    /// Walkthrough step 3 presses the hidden-files chord with `rea` typed.
+    #[test]
+    fn hidden_files_chord_works_while_filtering_and_keeps_the_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".real"), b"x").expect("write fixture");
+        let mut h = explorer_harness(dir.path());
+        for key in [Key::R, Key::E, Key::A] {
+            press_letter_frame(&mut h, key);
+        }
+        assert_eq!(explorer_in_harness(&mut h).1.search_session.hits().len(), 0);
+        h.press_key(Key::Period, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.run_frames(1);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert!(browser.show_hidden());
+        assert_eq!(browser.search_query, "rea");
+        assert_eq!(selected_hit_name(browser).as_deref(), Some(".real"));
+    }
+
+    /// A bare letter bound in browsing swallows the first letter of a name.
+    #[test]
+    fn only_j_and_k_are_bare_letter_bindings() {
+        let letters: Vec<_> = EXPLORER_KEYS
+            .iter()
+            .filter(|row| !matches!(row.mods, KeyMods::Cmd { .. }))
+            .filter(|row| row.mode != KeyMode::Typing)
+            .map(|row| row.key)
+            .filter(|key| {
+                let name = key.name();
+                name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic()
+            })
+            .collect();
+        assert_eq!(letters, [Key::J, Key::K]);
+    }
+
     #[test]
     fn explorer_search_keeps_typed_order_after_a_stale_caret_from_an_earlier_focus() {
         let dir = tempfile::tempdir().expect("tempdir");
