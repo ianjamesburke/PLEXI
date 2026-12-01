@@ -34,21 +34,30 @@ fn play(rev: i64, op: &str, mv: &str, game: &str) -> serde_json::Value {
     })
 }
 
-fn events_since(start: usize) -> Vec<crate::host::plugin_timeline::PluginEventRecord> {
+/// Events recorded after `start`, an event id from [`last_event_id`]. Never a
+/// position: once the process-global ring is full, a position taken at its end
+/// hides every later event.
+fn events_since(start: u64) -> Vec<crate::host::plugin_timeline::PluginEventRecord> {
     let timeline = crate::host::plugin_timeline::global();
     let timeline = timeline.lock().unwrap();
-    timeline.events().iter().skip(start).cloned().collect()
+    timeline
+        .events()
+        .iter()
+        .filter(|event| event.event_id > start)
+        .cloned()
+        .collect()
 }
 
-fn event_len() -> usize {
+fn last_event_id() -> u64 {
     crate::host::plugin_timeline::global()
         .lock()
         .unwrap()
         .events()
-        .len()
+        .back()
+        .map_or(0, |event| event.event_id)
 }
 
-fn commits_for(start: usize, op: &str) -> usize {
+fn commits_for(start: u64, op: &str) -> usize {
     events_since(start)
         .iter()
         .filter(|record| {
@@ -67,7 +76,7 @@ fn commits_for(start: usize, op: &str) -> usize {
 /// The socket reply can return before `chess.move_committed` is on the
 /// process-global timeline. A slow runner (macos-x64) observed revision 1
 /// with `commits_for` still 0.
-fn expect_commits(h: &mut HostHarness, start: usize, op: &str, n: usize) {
+fn expect_commits(h: &mut HostHarness, start: u64, op: &str, n: usize) {
     if n > 0 && commits_for(start, op) < n {
         pump_until(h, |_| commits_for(start, op) >= n);
     }
@@ -403,7 +412,7 @@ fn run_ingress(ingress: Ingress) {
     let mon = monitor();
     let (caller, credential, caller_pid) = terminal_caller(&mut h);
     let (mcp_port, mcp_token) = start_mcp(&h, ctx, &workspace);
-    let start = event_len();
+    let start = last_event_id();
     let op = format!("gate-{}-e4", uuid::Uuid::new_v4());
     let input = play(0, &op, "e2e4", "game-1");
 
@@ -649,7 +658,7 @@ fn refuse_without_commit(
     caller_pid: u32,
     credential: &str,
     input: &serde_json::Value,
-    start: usize,
+    start: u64,
 ) {
     let before = commits_for(start, input["operation_id"].as_str().unwrap_or(""));
     match ingress {
@@ -1308,7 +1317,7 @@ fn plugin_call_rejects_forged_or_missing_identity() {
     let mut h = HostHarness::new();
     isolate_tool_context(&mut h);
     let _chess = h.launch_bundled_view("chess", &[]);
-    let start = event_len();
+    let start = last_event_id();
     let input = play(0, "forged-op", "e2e4", "game-1");
 
     let forged = socket_call(&mut h, None, &[], input.clone());
@@ -1405,7 +1414,7 @@ fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
         "{initial}"
     );
 
-    let start = event_len();
+    let start = last_event_id();
     let op = "lost-reply-op";
     let input = play(0, op, "e2e4", "game-1");
     let first = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
@@ -1528,7 +1537,7 @@ fn plugin_call_and_mcp_are_gated_and_audited() {
     let workspace = h.workspace_root();
     let mon = monitor();
     let (caller, credential, caller_pid) = terminal_caller(&mut h);
-    let start = event_len();
+    let start = last_event_id();
     let input = play(0, "ungated-bc4", "b1c3", "game-1");
 
     let called = socket_call(&mut h, Some(&credential), &[caller_pid], input.clone());
@@ -1596,7 +1605,7 @@ fn second_chess_pane_routes_by_instance() {
 
     let mon = monitor();
     let (caller, credential, caller_pid) = terminal_caller(&mut h);
-    let start = event_len();
+    let start = last_event_id();
     let dev = format!("dev:chess:{second}");
     // The bare bundled name selects the first board. The dev board is reachable
     // through its own pane-qualified identity, including while both are open.
@@ -1667,7 +1676,7 @@ fn gate_denial_reaches_the_host_log() {
     let mut h = HostHarness::new();
     isolate_tool_context(&mut h);
     let pane = h.launch_bundled_view("chess", &[]);
-    let start = event_len();
+    let start = last_event_id();
     // A process outside every pane holds no pane identity to call with.
     let denied = socket_call(
         &mut h,

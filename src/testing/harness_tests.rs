@@ -18540,6 +18540,11 @@ mod agent_state_restoration_tests {
         let pane_id = h.add_focused_terminal();
         let tmp = tempfile::tempdir().expect("tempdir");
 
+        // The frame that drains a request also runs the debounced save, which
+        // clears the flag once the host is a second old. Hold the save so the
+        // flag shows only the mutation, however long the frames take.
+        h.app.last_workspace_save =
+            std::time::Instant::now() + std::time::Duration::from_secs(3600);
         h.app.workspace_dirty = false;
         h.inject_ipc(HostRequest::SetAgentState {
             pane_id,

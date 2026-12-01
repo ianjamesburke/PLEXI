@@ -16166,6 +16166,7 @@ default = true
         let mut pane =
             LivePythonPane::launch_for_test(state_test_config(app.path(), "test.refusal-flood"))
                 .expect("launch pane");
+        let started = Instant::now();
         // Feed the same runtime stdout the live decoder reads. Without init,
         // the fixture does not produce any views of its own.
         pane.runtime
@@ -16189,18 +16190,38 @@ default = true
             pane.drain_runtime();
             std::thread::yield_now();
         }
+        let flood_time = started.elapsed();
         assert_eq!(pane.failures.latest.as_ref().unwrap().count, REFUSALS);
         drop(pane);
-        let logged = logs
-            .lines()
+        let lines = logs.lines();
+        let refusal_lines: Vec<&String> = lines
             .iter()
             .filter(|line| line.contains("malformed JSON in UI bridge output"))
-            .count();
+            .collect();
+        let logged = refusal_lines.len();
+        // A warning stands for one refusal, a summary for the repeats it names.
+        let accounted: u32 = refusal_lines
+            .iter()
+            .map(|line| {
+                line.strip_suffix(" identical repeats)")
+                    .and_then(|line| line.rsplit_once('('))
+                    .map_or(1, |(_, repeats)| repeats.parse().expect("repeat count"))
+            })
+            .sum();
+        assert_eq!(accounted, REFUSALS, "the log lost refusals: {refusal_lines:?}");
+        // One warning and one closing summary, plus what each full summary
+        // interval of the flood can add: a timed summary, or a lull that closes
+        // one burst and opens the next (two lines).
+        let intervals =
+            flood_time.as_nanos() / crate::host::plugin_failure::REPEAT_SUMMARY_INTERVAL.as_nanos();
+        let most_lines = 2 + 2 * intervals as usize;
         assert!(
-            (1..=2).contains(&logged) && max_queued <= 65,
-            "queue reached {max_queued}; logged {logged} refusal lines"
+            logged <= most_lines && max_queued <= 65,
+            "queue reached {max_queued}; logged {logged} refusal lines, at most {most_lines} in {flood_time:?}"
         );
-        println!("count={REFUSALS}, peak queued or waiting={max_queued}, log lines={logged}");
+        println!(
+            "count={REFUSALS}, peak queued or waiting={max_queued}, log lines={logged} of {most_lines} in {flood_time:?}"
+        );
     }
 
     #[test]

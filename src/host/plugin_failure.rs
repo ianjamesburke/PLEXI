@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::guest_text;
 
-const REPEAT_SUMMARY_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const REPEAT_SUMMARY_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_NOTICE_CHARS: usize = 256;
 
 /// The latest failure and its accumulated count. The log retains the history.
