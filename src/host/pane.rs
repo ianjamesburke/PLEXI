@@ -798,9 +798,7 @@ impl Pane {
             return Some(pip.as_agent_state());
         }
         if let Pane::Terminal(t) = self {
-            if t.is_agent_pane()
-                && (t.exited || t.agent_completed || t.slots.contains_key("completed"))
-            {
+            if t.is_agent_pane() && (t.exited || t.completion_stands() || t.waits()) {
                 use plexi_protocol::AgentState;
                 return Some(match t.effective_agent_state().0 {
                     AgentState::Working => &AgentState::Working,
@@ -958,6 +956,24 @@ impl Pane {
 // TerminalPane — PTY-only state
 // ---------------------------------------------------------------------------
 
+/// An open record says this pane's agent waits on the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersonWait {
+    /// The question. `None` for an approval, whose text only its requester reads.
+    pub(crate) detail: Option<String>,
+}
+
+/// One permission prompt a harness is showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPrompt {
+    /// The subagent that asked, or the main agent.
+    pub(crate) agent_id: Option<String>,
+    pub(crate) call: String,
+    pub(crate) detail: Option<String>,
+    /// The row it filed for the person; a child of an agent files none.
+    pub(crate) needs_you_id: Option<String>,
+}
+
 pub struct TerminalPane {
     _process_group: super::process_cleanup::PaneProcessGroup,
     pub fleet_result: Option<serde_json::Value>,
@@ -1019,6 +1035,15 @@ pub struct TerminalPane {
     pub tail_preview: Option<String>,
     /// Set when the agent explicitly completed via `plexi agent done` or clean ephemeral exit.
     pub agent_completed: bool,
+    /// A prompt started a turn after the last completion, so the `completed`
+    /// slot describes earlier work (stint 1890).
+    pub turn_since_completed: bool,
+    /// What the agent is waiting on the person for. Written only by
+    /// [`crate::app::PlexiApp::sync_person_waits`], from the open records.
+    pub(crate) waiting_on_person: Option<PersonWait>,
+    /// Claude permission prompts still on screen. Reports from subagents and
+    /// sibling tools do not end them (stint 1890).
+    pub(crate) open_prompts: Vec<OpenPrompt>,
     /// The agent launch the host started in this pane, if it has not ended.
     /// Set only through [`TerminalPane::begin_agent_launch`]; ended only by
     /// [`TerminalPane::observe_agent_launch`] (stint 1396).
@@ -1303,6 +1328,9 @@ impl TerminalPane {
             last_blocked_reason: None,
             tail_preview: None,
             agent_completed: false,
+            turn_since_completed: false,
+            waiting_on_person: None,
+            open_prompts: Vec::new(),
             agent_launch: None,
             standby_session: None,
             standby_resume_command: None,
@@ -1836,8 +1864,35 @@ impl TerminalPane {
         }
     }
 
-    /// Completion takes precedence over a failed process exit, then the report.
+    /// Whether the agent's last completion still describes its work.
+    pub(crate) fn completion_stands(&self) -> bool {
+        self.agent_completed || (!self.turn_since_completed && self.slots.contains_key("completed"))
+    }
+
+    /// Whether the live agent is waiting on someone, whatever it reports.
+    pub(crate) fn waits(&self) -> bool {
+        !self.exited && (self.waiting_on_person.is_some() || !self.open_prompts.is_empty())
+    }
+
+    /// The state every surface shows: what the agent is waiting on, then its
+    /// own state.
     pub(crate) fn effective_agent_state(&self) -> (plexi_protocol::AgentState, Option<String>) {
+        use plexi_protocol::AgentState;
+        let (state, detail) = self.own_agent_state();
+        if self.exited {
+            (state, detail)
+        } else if let Some(wait) = &self.waiting_on_person {
+            (AgentState::NeedsYou, wait.detail.clone().or(detail))
+        } else if let Some(prompt) = self.open_prompts.last() {
+            (AgentState::Blocked, prompt.detail.clone().or(detail))
+        } else {
+            (state, detail)
+        }
+    }
+
+    /// Completion takes precedence over a failed process exit, then the report.
+    /// Saved with the session: a record outlives a restart, a wait does not.
+    fn own_agent_state(&self) -> (plexi_protocol::AgentState, Option<String>) {
         let report = self.selected_agent(std::time::Instant::now());
         let state = report
             .map(|a| a.state.clone())
@@ -1848,8 +1903,12 @@ impl TerminalPane {
                 .as_ref()
                 .and_then(|s| s.last_detail.clone())
         });
+        // A live agent that is working is not completed, whatever it finished.
+        let working = state == plexi_protocol::AgentState::Working
+            && !self.exited
+            && self.standby_session.is_none();
         Self::resolve_agent_state(
-            self.agent_completed || self.slots.contains_key("completed"),
+            self.completion_stands() && !working,
             self.exited.then_some(self.exit_status).flatten(),
             state,
             detail,
@@ -1947,7 +2006,8 @@ impl TerminalPane {
             if let Ok(Some(posture)) = self.permission_ceiling() {
                 s.permission_posture = Some(posture.clone());
             }
-            (s.last_state, s.last_detail) = self.effective_agent_state();
+            (s.last_state, s.last_detail) = self.own_agent_state();
+            s.turn_since_completed = self.turn_since_completed;
             if self.last_blocked_reason.is_some() {
                 s.last_blocked_reason = self.last_blocked_reason;
             }
@@ -1983,7 +2043,7 @@ impl TerminalPane {
             .agent_session_id
             .clone()
             .or_else(|| self.agent.as_ref().and_then(|a| a.session_id.clone()));
-        let (last_state, last_detail) = self.effective_agent_state();
+        let (last_state, last_detail) = self.own_agent_state();
 
         Some(crate::workspace::SavedAgentSession {
             fleet_result: self.fleet_result.clone(),
@@ -2007,6 +2067,7 @@ impl TerminalPane {
             ephemeral: self.ephemeral,
             tail_preview: self.capture_tail_preview(),
             standby_scrollback_tail: self.capture_standby_scrollback_tail(standby_scrollback_lines),
+            turn_since_completed: self.turn_since_completed,
         })
     }
 
@@ -2264,6 +2325,7 @@ mod agent_source_tests {
             pending_child_results: Vec::new(),
             ephemeral: false,
             tail_preview: None,
+            turn_since_completed: false,
             standby_scrollback_tail: None,
         }
     }

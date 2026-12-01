@@ -1234,6 +1234,7 @@ impl PlexiApp {
         origin: crate::broker::caller::RequestOrigin,
         cmd: plexi_protocol::HostRequest,
     ) {
+        self.sync_person_waits();
         match &cmd {
             plexi_protocol::HostRequest::SubmitAssistantTurn {
                 text,
@@ -4532,6 +4533,10 @@ impl PlexiApp {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()),
                         );
+                        // The program cannot say it is waiting; the host can.
+                        if terminal.waits() {
+                            status["verdict"] = "blocked".into();
+                        }
                         status["heartbeat"] = self.pane_heartbeat_json(*pane_id);
                         Ok(status)
                     });
@@ -4794,6 +4799,7 @@ impl PlexiApp {
                 session_id,
                 event,
                 blocked_reason,
+                hook,
             } => {
                 if let Some(error) = self.foreign_report(&origin, *pane_id) {
                     log::info!("pane_ipc: kind=set_agent_state refused: {error}");
@@ -4851,6 +4857,7 @@ impl PlexiApp {
                     detail.is_some()
                 );
                 if event.as_deref() == Some("HarnessExit") {
+                    self.forget_prompts(*pane_id);
                     let has_terminal = self.terminal_incarnation(*pane_id).is_some();
                     let (tail, parent_pane_id, child_agent) = self
                         .windows
@@ -4970,13 +4977,26 @@ impl PlexiApp {
                     );
                     return;
                 }
+                if self.hold_report(*pane_id, agent, state, event.as_deref(), hook.as_ref()) {
+                    if event.as_deref() == Some("UserPromptSubmit") {
+                        self.end_agent_completion(*pane_id);
+                        self.withdraw_agent_attention_items(
+                            *pane_id,
+                            crate::broker::gate::AgentQuestionEnd::TurnStarted,
+                        );
+                    } else {
+                        self.withdraw_agent_attention_items(
+                            *pane_id,
+                            crate::broker::gate::AgentQuestionEnd::StateReport,
+                        );
+                    }
+                    return;
+                }
                 let mut found = false;
                 let mut dirty = false;
-                let mut has_parent_pane = false;
                 for win in &mut self.windows {
                     if let Some(pane) = win.panes.get_mut(pane_id) {
                         if let Some(t) = pane.as_terminal_mut() {
-                            has_parent_pane = t.parent_pane_id.is_some();
                             if let Some(sid) = session_id.as_ref().filter(|s| !s.is_empty()) {
                                 if t.agent_session_id.as_ref() != Some(sid) {
                                     t.agent_session_id = Some(sid.clone());
@@ -5099,7 +5119,7 @@ impl PlexiApp {
                     self.refresh_portal_context_states();
                     log::info!("pane_ipc: set_agent_state: pane_id={pane_id} stored on pane");
                     // 2-tier escalation (stint 0802):
-                    // Tier 1 (`AgentState::Blocked`) on a child worker pane with a `parent_pane_id`
+                    // Tier 1 (`AgentState::Blocked`) on a child worker pane whose parent is an agent
                     // wakes the master agent via `PaneLifecycleEvent::AgentBlocked` without
                     // interrupting the human via `PermissionMonitor::file_needs_you`.
                     // Tier 2 (`AgentState::NeedsYou`, or `Blocked` on an unparented root agent)
@@ -5107,7 +5127,7 @@ impl PlexiApp {
                     let should_file_human_needs_you = match state {
                         plexi_protocol::AgentState::NeedsYou => true,
                         plexi_protocol::AgentState::Blocked => {
-                            !has_parent_pane
+                            !self.asks_parent_agent(*pane_id)
                                 && *blocked_reason
                                     != Some(plexi_protocol::AgentBlockedReason::PermissionPrompt)
                         }
@@ -5127,8 +5147,10 @@ impl PlexiApp {
                             crate::broker::gate::NeedsYouKind::BlockedRun
                         };
                         // Fire-and-forget: a failure is traced, with no caller to tell.
-                        let _ =
-                            self.file_pane_needs_you(*pane_id, kind, summary, session_id.clone(), false);
+                        let filed = self
+                            .file_pane_needs_you(*pane_id, kind, summary, session_id.clone(), false)
+                            .ok();
+                        self.note_prompt_row(*pane_id, event.as_deref(), filed);
                     } else if !matches!(
                         state,
                         plexi_protocol::AgentState::NeedsYou
@@ -5136,6 +5158,7 @@ impl PlexiApp {
                     ) {
                         let end = match event.as_deref() {
                             Some("UserPromptSubmit" | "before_agent_start") => {
+                                self.end_agent_completion(*pane_id);
                                 crate::broker::gate::AgentQuestionEnd::TurnStarted
                             }
                             _ => crate::broker::gate::AgentQuestionEnd::StateReport,
@@ -6033,10 +6056,16 @@ impl PlexiApp {
                         },
                     );
                     self.refresh_portal_context_states();
-                    // Tier 1 escalation: if this pane has a `parent_pane_id`, wake the master
-                    // agent via `PaneLifecycleEvent::AgentBlocked` (and its `question` slot)
-                    // without interrupting the human. Only file human `NeedsYou` when unparented.
-                    let filed = if parent_pane_id.is_none() {
+                    // Tier 1 escalation: a parent agent is woken via
+                    // `PaneLifecycleEvent::AgentBlocked` (and the `question` slot) without
+                    // interrupting the human. A pane started from a plain shell has a parent
+                    // pane but no one there to answer, so the person is asked (stint 1890).
+                    let asks_agent = self.asks_parent_agent(*pane_id);
+                    log::info!(
+                        "agent_ask: pane_id={pane_id} parent={parent_pane_id:?} asked={}",
+                        if asks_agent { "parent_agent" } else { "person" }
+                    );
+                    let filed = if !asks_agent {
                         self.file_pane_needs_you(
                             *pane_id,
                             crate::broker::gate::NeedsYouKind::Question,
@@ -6242,6 +6271,7 @@ impl PlexiApp {
         if slot_name == "completed" {
             if let Some(t) = pane.as_terminal_mut() {
                 t.agent_completed = true;
+                t.turn_since_completed = false;
             }
         }
         let Some(slots) = pane.slots_mut() else {

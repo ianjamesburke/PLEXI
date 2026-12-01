@@ -35,6 +35,18 @@ impl AgentState {
     }
 }
 
+/// The identity a harness hook payload carries.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentHookCall {
+    /// Set when the hook fired inside a subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Digest of the tool name and input, so a permission prompt, which names
+    /// no tool use id, can be told from another call of the same tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+}
+
 /// A reported blocking condition. Unknown preserves legacy reports without guessing.
 #[derive(
     Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum,
@@ -505,6 +517,9 @@ pub enum HostRequest {
         event: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_reason: Option<AgentBlockedReason>,
+        /// Which part of the harness the hook fired in; absent for other reports.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<AgentHookCall>,
     },
     /// Report a plugin's own pip status (red/yellow/green) for its activity dot.
     /// Fire-and-forget; set by the plugin process via `App.set_pip_status`. Takes

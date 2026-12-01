@@ -311,6 +311,7 @@ fn set_agent_state_from_one_pane_cannot_change_another_pane() {
         session_id: None,
         event: None,
         blocked_reason: None,
+        hook: None,
     };
     for req in [report(victim), report(attacker)] {
         let line = serde_json::to_string(&req).unwrap();

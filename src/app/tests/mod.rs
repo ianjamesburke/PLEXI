@@ -1,3 +1,4 @@
+mod agent_status_truth_tests;
 mod context_tests;
 mod focus_tests;
 mod misc_tests;

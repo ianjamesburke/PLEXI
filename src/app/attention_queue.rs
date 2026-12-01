@@ -4292,6 +4292,7 @@ mod tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         h.app.sync_attention_queue();
@@ -4306,6 +4307,7 @@ mod tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         h.app.sync_attention_queue();
@@ -4358,6 +4360,7 @@ mod tests {
                 session_id: None,
                 event: None,
                 blocked_reason: None,
+                hook: None,
             });
         }
         h.hidden_frame();
@@ -4416,6 +4419,7 @@ mod tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         h.app.sync_attention_queue();
@@ -4469,6 +4473,7 @@ mod tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         h.app.sync_attention_queue();
@@ -6584,6 +6589,7 @@ mod tests {
                 session_id: pre["session_id"].as_str().map(str::to_owned),
                 event: Some("PermissionRequest".into()),
                 blocked_reason: None,
+                hook: None,
             },
         );
         h.app.sync_attention_queue();
@@ -6916,6 +6922,7 @@ mod tests {
                 session_id: None,
                 event: None,
                 blocked_reason: None,
+                hook: None,
             },
         );
         h.hidden_frame();
@@ -6985,6 +6992,7 @@ mod tests {
                 session_id: None,
                 event: event.map(str::to_string),
                 blocked_reason: None,
+                hook: None,
             },
         );
         h.hidden_frame();
@@ -7241,6 +7249,7 @@ mod tests {
                 session_id: None,
                 event: None,
                 blocked_reason: None,
+                hook: None,
             },
         );
         h.hidden_frame();

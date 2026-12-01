@@ -4,7 +4,215 @@ use crate::agent::fleet::{AgentInput, AgentsView, BlockedOn};
 use plexi_protocol::FleetFilter;
 use plexi_protocol::{AgentBlockedReason, AgentState};
 
+/// The open record that says terminal `t`'s agent is waiting on the person.
+fn open_human_record<'a>(
+    t: &crate::host::pane::TerminalPane,
+    pane_id: u64,
+    needs_you: &'a [crate::broker::gate::NeedsYouRecord],
+) -> Option<&'a crate::broker::gate::NeedsYouRecord> {
+    let pane_actor = format!("pane:{pane_id}");
+    needs_you.iter().find(|n| {
+        n.kind != crate::broker::gate::NeedsYouKind::AgentDone
+            && match &n.actor {
+                crate::broker::principal::RecordOwner::Pane(owner) => {
+                    t.authority().is_some_and(|live| live.principal() == *owner)
+                }
+                crate::broker::principal::RecordOwner::Legacy(_) => false,
+                _ => {
+                    n.details.as_ref().and_then(|d| d.pane_id) == Some(pane_id)
+                        || n.resource == pane_actor
+                        || n.run_tag.as_deref() == Some(pane_actor.as_str())
+                        || n.run_tag
+                            .as_ref()
+                            .zip(t.agent_session_id.as_ref())
+                            .is_some_and(|(a, b)| a == b)
+                }
+            }
+    })
+}
+
 impl PlexiApp {
+    /// Keep each pane's wait in step with the open records. Runs each frame
+    /// and before each request, the two places a pane's state is read.
+    pub(crate) fn sync_person_waits(&mut self) {
+        use crate::broker::gate::NeedsYouKind;
+        let needs_you = crate::app::attention_queue::open_needs_you_items();
+        let mut changed = false;
+        for win in &mut self.windows {
+            for (&pane_id, pane) in win.panes.iter_mut() {
+                let Some(t) = pane.terminal_incarnation_mut() else {
+                    continue;
+                };
+                let wait = open_human_record(t, pane_id, &needs_you).map(|record| {
+                    crate::host::pane::PersonWait {
+                        // An approval's text is its requester's to read.
+                        detail: matches!(
+                            record.kind,
+                            NeedsYouKind::Question | NeedsYouKind::BlockedRun
+                        )
+                        .then(|| record.summary.clone()),
+                    }
+                });
+                if t.waiting_on_person != wait {
+                    log::info!(
+                        "agents: pane_id={pane_id} waiting on the person={}",
+                        wait.is_some()
+                    );
+                    t.waiting_on_person = wait;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.refresh_portal_context_states();
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Whether a question from `pane_id` goes to the agent in its parent pane.
+    /// That pane must be live and running an agent: no other pane is woken,
+    /// and who spawned a pane does not say who will answer it.
+    pub(crate) fn asks_parent_agent(&self, pane_id: u64) -> bool {
+        self.terminal_incarnation(pane_id)
+            .and_then(|t| t.parent_pane_id)
+            .and_then(|parent| self.terminal_incarnation(parent))
+            .is_some_and(|parent| {
+                !parent.exited
+                    && !parent.is_standby()
+                    && (parent.agent_launch.is_some()
+                        || parent.observed_agent.is_some()
+                        || parent.agent.as_ref().is_some_and(|agent| {
+                            !matches!(
+                                agent.state,
+                                AgentState::Interrupted
+                                    | AgentState::Failed
+                                    | AgentState::ExitedUnreported
+                            )
+                        }))
+            })
+    }
+
+    /// Record what a hook report says about the pane's open permission
+    /// prompts. True when the report must not change the pane's state: a
+    /// prompt is still open, or a subagent spoke for a completed agent.
+    ///
+    /// Claude's PermissionRequest names no tool use id, so a prompt is matched
+    /// by agent, tool and input, and otherwise ends with its batch or turn
+    /// (https://code.claude.com/docs/en/hooks).
+    pub(crate) fn hold_report(
+        &mut self,
+        pane_id: u64,
+        agent: &str,
+        state: &AgentState,
+        event: Option<&str>,
+        hook: Option<&plexi_protocol::AgentHookCall>,
+    ) -> bool {
+        if agent != "claude-code" {
+            return false;
+        }
+        let Some(t) = self
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane_id)?.terminal_incarnation_mut())
+        else {
+            return false;
+        };
+        let agent_id = hook.and_then(|hook| hook.agent_id.clone());
+        let call = hook.and_then(|hook| hook.call.clone());
+        if event == Some("PermissionRequest") {
+            if let Some(call) = call {
+                t.open_prompts.push(crate::host::pane::OpenPrompt {
+                    agent_id,
+                    call,
+                    detail: None,
+                    needs_you_id: None,
+                });
+            }
+            return false;
+        }
+        if matches!(
+            state,
+            AgentState::Blocked | AgentState::NeedsYou | AgentState::Completed
+        ) {
+            return false;
+        }
+        let before = t.open_prompts.len();
+        match event {
+            Some("PostToolUse") => {
+                if let Some(index) = t
+                    .open_prompts
+                    .iter()
+                    .position(|p| p.agent_id == agent_id && Some(&p.call) == call.as_ref())
+                {
+                    t.open_prompts.remove(index);
+                }
+            }
+            Some("PreToolUse") => {}
+            Some("SessionEnd") | None => t.open_prompts.clear(),
+            Some(_) => t.open_prompts.retain(|p| p.agent_id != agent_id),
+        }
+        let ended = before - t.open_prompts.len();
+        let held = !t.open_prompts.is_empty()
+            || (agent_id.is_some() && t.completion_stands())
+            || (event == Some("SubagentStop") && ended == 0);
+        if held || ended > 0 {
+            log::info!(
+                "agents: pane_id={pane_id} event={event:?} subagent={} prompts_ended={ended} prompts_open={} held={held}",
+                agent_id.is_some(),
+                t.open_prompts.len()
+            );
+        }
+        held
+    }
+
+    /// Bind the row a permission prompt filed to that prompt.
+    pub(crate) fn note_prompt_row(
+        &mut self,
+        pane_id: u64,
+        event: Option<&str>,
+        filed: Option<String>,
+    ) {
+        if event != Some("PermissionRequest") {
+            return;
+        }
+        if let Some(prompt) = self
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane_id)?.terminal_incarnation_mut())
+            .and_then(|t| t.open_prompts.last_mut())
+        {
+            prompt.needs_you_id = filed;
+        }
+    }
+
+    /// The harness exited: nothing it asked is on screen.
+    pub(crate) fn forget_prompts(&mut self, pane_id: u64) {
+        if let Some(t) = self
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane_id)?.terminal_incarnation_mut())
+        {
+            t.open_prompts.clear();
+        }
+    }
+
+    /// A prompt started a turn: the pane's last completion describes earlier
+    /// work. Its result stays readable.
+    pub(crate) fn end_agent_completion(&mut self, pane_id: u64) {
+        let Some(t) = self
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane_id)?.as_terminal_mut())
+        else {
+            return;
+        };
+        if t.completion_stands() {
+            log::info!("agents: new turn ends completion pane_id={pane_id}");
+        }
+        t.agent_completed = false;
+        t.turn_since_completed = true;
+    }
+
     pub(crate) fn fleet_focused_pane(&self) -> Option<u64> {
         if let Some(parent) = self.conjoined_parent() {
             if self.conjoined_parent_focus == Some(parent) {
@@ -188,26 +396,9 @@ impl PlexiApp {
                 let question = report
                     .and_then(|a| a.detail.clone())
                     .filter(|s| !s.is_empty());
-                let pane_actor = format!("pane:{pane_id}");
-                let human_record = needs_you.iter().find(|n| {
-                    n.kind != crate::broker::gate::NeedsYouKind::AgentDone
-                        && match &n.actor {
-                            crate::broker::principal::RecordOwner::Pane(owner) => {
-                                t.authority().is_some_and(|live| live.principal() == *owner)
-                            }
-                            crate::broker::principal::RecordOwner::Legacy(_) => false,
-                            _ => {
-                                n.details.as_ref().and_then(|d| d.pane_id) == Some(pane_id)
-                                    || n.resource == pane_actor
-                                    || n.run_tag.as_deref() == Some(pane_actor.as_str())
-                                    || n.run_tag
-                                        .as_ref()
-                                        .zip(t.agent_session_id.as_ref())
-                                        .is_some_and(|(a, b)| a == b)
-                            }
-                        }
-                });
-                let state = if human_record.is_some() {
+                let human_record = open_human_record(t, pane_id, needs_you);
+                // The caller's records may be newer than the pane's last sync.
+                let state = if human_record.is_some() && !t.exited {
                     AgentState::NeedsYou
                 } else {
                     state
@@ -737,6 +928,7 @@ mod tests {
             session_id: Some("pi-sess-1".into()),
             event: Some("agent_start".into()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -760,6 +952,7 @@ mod tests {
             session_id: Some("pi-sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -790,6 +983,7 @@ mod tests {
             session_id: Some("pi-sess-1".into()),
             event: Some("agent_end".into()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -811,6 +1005,7 @@ mod tests {
             session_id: Some("pi-sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -841,6 +1036,7 @@ mod tests {
             session_id: Some("pi-sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -1096,6 +1292,7 @@ mod attention_tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         };
         h.inject_ipc(report.clone());
         h.inject_ipc(report);
@@ -1141,6 +1338,7 @@ mod attention_tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -1159,6 +1357,7 @@ mod attention_tests {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -1213,6 +1412,7 @@ mod attention_tests {
             session_id: Some("sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         let perm_req_id = monitor
             .file_needs_you_with_details(
@@ -1244,6 +1444,7 @@ mod attention_tests {
             session_id: Some("sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -1275,6 +1476,7 @@ mod attention_tests {
             session_id: Some("sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         assert_eq!(crate::app::attention_queue::open_needs_you_items().len(), 1);
@@ -1287,6 +1489,7 @@ mod attention_tests {
             session_id: Some("sess-1".into()),
             event: None,
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         assert!(
@@ -1525,10 +1728,20 @@ impl PlexiApp {
         let Some(owner) = self.pane_principal(pane_id) else {
             return;
         };
+        // A prompt still on screen keeps its row.
+        let held: Vec<String> = self
+            .terminal_incarnation(pane_id)
+            .map(|t| {
+                t.open_prompts
+                    .iter()
+                    .filter_map(|prompt| prompt.needs_you_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let withdrawn =
             match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             {
-                Ok(monitor) => monitor.withdraw_agent_needs_you(&owner, end),
+                Ok(monitor) => monitor.withdraw_agent_needs_you(&owner, end, &held),
                 Err(error) => {
                     log::error!("attention: agent items not withdrawn: {error}");
                     Vec::new()
@@ -1542,11 +1755,21 @@ impl PlexiApp {
                 withdrawn
             );
         }
-        self.clear_agent_attention_notification(&owner);
+        if held.is_empty() {
+            self.clear_agent_attention_notification(&owner);
+        }
     }
 
     pub(crate) fn service_agent_attention(&mut self, ctx: &egui::Context) {
         for agent in self.agent_inputs().into_iter().filter(|a| a.live) {
+            // The rest of the turn that ran `agent done` is not news.
+            if agent.state == AgentState::Working
+                && self
+                    .terminal_incarnation(agent.pane_id)
+                    .is_some_and(|t| t.completion_stands())
+            {
+                continue;
+            }
             let detail = agent.blocked_on.as_ref().map(|reason| reason.label());
             self.report_agent_attention(agent.pane_id, &agent.state, detail.as_deref());
         }

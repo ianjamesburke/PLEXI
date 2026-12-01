@@ -145,7 +145,8 @@ pub fn render(
             .is_some_and(|s| s.is_failure());
     let pane_agent_state = (terminal.agent.is_some()
         || terminal.reported_7501.is_some()
-        || terminal.observed_agent.is_some())
+        || terminal.observed_agent.is_some()
+        || (terminal.is_agent_pane() && terminal.waits()))
         .then(|| terminal.effective_agent_state().0)
         .or_else(|| {
             terminal

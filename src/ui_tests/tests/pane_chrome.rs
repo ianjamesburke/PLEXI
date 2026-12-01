@@ -1110,6 +1110,18 @@ fn screenshot_visual_escalation_panes_and_portals() {
             .unwrap(),
         );
     }
+    // Blocked is a worker waiting on its parent agent. With none, it is the
+    // person's and reads NEEDS YOU.
+    let under = |h: &mut PlexiUiHarness, worker: u64, parent: u64| {
+        h.with_app_mut(|app| {
+            app.windows
+                .iter_mut()
+                .find_map(|w| w.panes.get_mut(&worker)?.as_terminal_mut())
+                .unwrap()
+                .parent_pane_id = Some(parent);
+        });
+    };
+    under(&mut h, sq1_b1, sq1_w1);
     send_req(
         &mut h,
         serde_json::from_value(serde_json::json!({
@@ -1262,6 +1274,7 @@ fn screenshot_visual_escalation_panes_and_portals() {
         }))
         .unwrap(),
     );
+    under(&mut h, pane_blocked, pane_working);
     send_req(
         &mut h,
         serde_json::from_value(serde_json::json!({
@@ -1360,6 +1373,67 @@ fn screenshot_visual_escalation_panes_and_portals() {
         assert_eq!(working_layout.elided_label.as_deref(), Some("lane-working"));
     });
 
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
+/// An agent that asked and went on reporting working (stint 1890): header,
+/// border and sidebar all show the wait.
+#[test]
+fn screenshot_agent_waiting_on_the_person_header_and_sidebar() {
+    let mut h = PlexiUiHarness::new_sized_ppp(1100.0, 640.0, 2.0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    h.step();
+    let ws_root = h.workspace_root().to_path_buf();
+    h.open_target(HarnessOpenTarget::Builtin {
+        id: "file_browser",
+        cwd: &ws_root,
+        args: &[],
+    })
+    .expect("open a first pane");
+    h.step();
+    let pane = h.with_app_mut(|app| {
+        app.sidebar_visible = true;
+        app.spawn_agent_worker_pane(
+            "plugin-builder", "pi", "sleep 30", "", None, false, None, None, None, None, false,
+            None,
+        )
+        .expect("spawn an agent")
+        .0
+    });
+    let send = |h: &mut PlexiUiHarness, request: serde_json::Value| {
+        h.with_app_mut(|app| {
+            app.handle_pane_ipc_request(
+                crate::broker::caller::RequestOrigin::HostSystem,
+                serde_json::from_value(request).unwrap(),
+            );
+        });
+        h.run_steps(3);
+    };
+    let working = serde_json::json!({
+        "type": "set_agent_state", "pane_id": pane, "state": "working",
+        "agent": "pi", "event": "tool_result",
+    });
+    send(&mut h, working.clone());
+    send(
+        &mut h,
+        serde_json::json!({
+            "type": "agent_ask", "pane_id": pane, "question": "Which plugin should I build?",
+            "response_file": dir.path().join("ask.json"),
+        }),
+    );
+    send(&mut h, working);
+    let colors = h.with_app(|app| app.colors.clone());
+    h.with_app(|app| {
+        let shown = &app.windows[app.active_window].panes[&pane];
+        assert_eq!(
+            shown.effective_activity(),
+            Some(&plexi_protocol::AgentState::NeedsYou)
+        );
+        assert_eq!(
+            crate::ui::activity::pane_state_color(shown, &colors),
+            Some(colors.state_needs_you)
+        );
+    });
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
 

@@ -169,6 +169,9 @@ pub struct SavedAgentSession {
     /// Saved terminal scrollback shown while a lazily restored pane is in Standby.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_scrollback_tail: Option<Vec<String>>,
+    /// See [`crate::host::pane::TerminalPane::turn_since_completed`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_since_completed: bool,
 }
 
 /// Closed-run history ledger record written to `~/.plexi-<channel>/agent_history.jsonl`
@@ -1894,6 +1897,7 @@ mod tests {
                 pending_child_results: Vec::new(),
                 ephemeral: true,
                 tail_preview: Some("Waiting for permission...".to_string()),
+                turn_since_completed: false,
                 standby_scrollback_tail: Some(vec!["Waiting for permission...".to_string()]),
             }),
         };

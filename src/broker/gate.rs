@@ -336,6 +336,8 @@ pub(crate) enum AgentQuestionEnd {
     StateReport,
     /// A prompt started a new turn in the pane.
     TurnStarted,
+    /// The shell that started the agent sent it a message.
+    ShellMessage,
     AgentDone,
     Reply,
 }
@@ -345,6 +347,7 @@ impl AgentQuestionEnd {
         match self {
             Self::StateReport => "state_report",
             Self::TurnStarted => "turn_started",
+            Self::ShellMessage => "shell_message",
             Self::AgentDone => "agent_done",
             Self::Reply => "reply",
         }
@@ -352,12 +355,12 @@ impl AgentQuestionEnd {
 
     fn ends(self, row: &NeedsYouRecord) -> bool {
         let Some(details) = row.details.as_ref().filter(|details| details.explicit_ask) else {
-            return true;
+            return self != Self::ShellMessage;
         };
         match self {
             Self::StateReport => false,
-            // With no choices the person answers by typing in the pane.
-            Self::TurnStarted => details.choices.is_empty(),
+            // With no choices the person answers by typing to the agent.
+            Self::TurnStarted | Self::ShellMessage => details.choices.is_empty(),
             Self::AgentDone | Self::Reply => true,
         }
     }
@@ -3039,6 +3042,7 @@ impl PermissionMonitor {
         &self,
         owner: &PanePrincipal,
         end: AgentQuestionEnd,
+        held: &[String],
     ) -> Vec<String> {
         let _guard = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
         let matching_ids: Vec<String> = self
@@ -3051,6 +3055,7 @@ impl PermissionMonitor {
                     && matches!(row.kind, NeedsYouKind::Question | NeedsYouKind::BlockedRun)
                     && row.actor.pane() == Some(owner)
                     && !row.is_claude_question()
+                    && !held.contains(&row.id)
                     && end.ends(row)
             })
             .map(|row| row.id.clone())
