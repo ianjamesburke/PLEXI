@@ -16,12 +16,27 @@ fn opening_chords() -> Vec<(&'static str, Action, egui::Key, egui::Modifiers)> {
     let cmd = Modifiers::COMMAND;
     vec![
         ("cmd+d", Action::SplitHorizontal, Key::D, cmd),
-        ("cmd+shift+d", Action::SplitVertical, Key::D, cmd | Modifiers::SHIFT),
+        (
+            "cmd+shift+d",
+            Action::SplitVertical,
+            Key::D,
+            cmd | Modifiers::SHIFT,
+        ),
         ("cmd+\\", Action::SplitRight, Key::Backslash, cmd),
-        ("cmd+shift+\\", Action::SplitDown, Key::Backslash, cmd | Modifiers::SHIFT),
+        (
+            "cmd+shift+\\",
+            Action::SplitDown,
+            Key::Backslash,
+            cmd | Modifiers::SHIFT,
+        ),
         ("cmd+t", Action::NewTab, Key::T, cmd),
         ("cmd+n", Action::NewPageRight, Key::N, cmd),
-        ("cmd+shift+n", Action::NewContext, Key::N, cmd | Modifiers::SHIFT),
+        (
+            "cmd+shift+n",
+            Action::NewContext,
+            Key::N,
+            cmd | Modifiers::SHIFT,
+        ),
         (
             "cmd+shift+alt+n",
             Action::NewChildContext,
@@ -223,11 +238,9 @@ fn run_saved(desk: &mut Desk, definition: toml::Table, origin: InputOrigin) -> V
     desk.h.write_saved_command_fixture("probe", definition);
     let before = panes(&desk.h);
     let ctx = desk.h.app.ctx.clone();
-    desk.h.app.dispatch_input_action(
-        Action::RunUserCommand("probe".into(), None),
-        &ctx,
-        origin,
-    );
+    desk.h
+        .app
+        .dispatch_input_action(Action::RunUserCommand("probe".into(), None), &ctx, origin);
     desk.h.run_frames(6);
     before
 }
@@ -239,10 +252,7 @@ fn steps(step: &str) -> toml::Table {
 /// A saved command that opens a terminal: as one line, and as a step.
 fn saved_terminals() -> Vec<toml::Table> {
     vec![
-        toml::Table::from_iter([
-            ("run".into(), "true".into()),
-            ("split".into(), true.into()),
-        ]),
+        toml::Table::from_iter([("run".into(), "true".into()), ("split".into(), true.into())]),
         steps("pane new true"),
     ]
 }
@@ -275,7 +285,11 @@ fn a_saved_command_opens_a_terminal_for_who_ran_it() {
 fn a_saved_view_open_is_refused_for_input_no_pane_received() {
     for (origin, opens) in [(InputOrigin::Human, 1), (InputOrigin::Synthetic(None), 0)] {
         let mut desk = desk();
-        let before = run_saved(&mut desk, steps("view open file_browser --split right"), origin);
+        let before = run_saved(
+            &mut desk,
+            steps("view open file_browser --split right"),
+            origin,
+        );
         assert_eq!(panes(&desk.h).len(), before.len() + opens, "{origin:?}");
     }
 }
@@ -318,7 +332,11 @@ fn a_saved_command_types_into_a_shell_only_for_a_person() {
         steps(&format!("pane send {terminal} 'echo probe'")),
         injected,
     );
-    assert!(desk.h.terminal_backend(terminal).take_input_tap().is_empty());
+    assert!(desk
+        .h
+        .terminal_backend(terminal)
+        .take_input_tap()
+        .is_empty());
 }
 
 /// A shell step is a child of the host, under no pane's grant.
@@ -333,7 +351,11 @@ fn a_saved_shell_step_runs_only_for_a_person() {
         } else {
             InputOrigin::Synthetic(Some(desk.view))
         };
-        run_saved(&mut desk, steps(&format!("touch '{}'", marker.display())), origin);
+        run_saved(
+            &mut desk,
+            steps(&format!("touch '{}'", marker.display())),
+            origin,
+        );
         let deadline =
             std::time::Instant::now() + load_aware_timeout(std::time::Duration::from_secs(2));
         while person && !marker.exists() && std::time::Instant::now() < deadline {
