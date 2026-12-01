@@ -3180,7 +3180,7 @@ mod tests {
     }
 
     /// Stint 1887: a git worktree of an approved checkout needs no click; a
-    /// fresh clone of it does.
+    /// fresh clone of it, or a folder pretending to be the worktree, does.
     #[test]
     fn launch_plan_terminal_secrets_follow_a_git_worktree_but_not_a_clone() {
         let mut h = HostHarness::new();
@@ -3215,6 +3215,15 @@ mod tests {
         let launch = spec(&h, "split_h", None, None);
         assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
         assert_eq!(folder_asks(&h).len(), 1);
+
+        // A folder carrying the worktree's own `.git` file and id.
+        let pretender = parent.path().join("pretender");
+        copy_folder(&worktree, &pretender);
+        assert!(pretender.join(".git").is_file());
+        h.app.set_context_root(pretender, None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert_eq!(folder_asks(&h).len(), 2);
     }
 
     /// An agent pane gets no workspace secret, in the original or in a copy.
