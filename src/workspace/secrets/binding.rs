@@ -68,7 +68,8 @@ pub enum FolderAccess {
 /// Decide whether `root` may resolve the secrets saved under `id`. `uses` is
 /// how many names the caller takes from the folder's files beyond its terminal
 /// injection list. Reads account names only, and only for a folder that is not
-/// approved. Files no ask.
+/// approved. Approves a proven git worktree of an approved checkout. Files no
+/// ask.
 pub fn bind_workspace(
     monitor: &PermissionMonitor,
     store: &dyn NonDestructiveStore,
@@ -82,7 +83,9 @@ pub fn bind_workspace(
     }
     let folder = std::fs::canonicalize(root)
         .map_err(|error| format!("workspace folder {}: {error}", root.display()))?;
-    if monitor.secret_folder_decision(&folder, id) == Decision::Allow {
+    if monitor.secret_folder_decision(&folder, id) == Decision::Allow
+        || follows_worktree(monitor, &folder, id)
+    {
         return Ok(FolderAccess::Bound(BoundWorkspace {
             id: id.to_string(),
             root: folder,
@@ -105,7 +108,7 @@ pub fn bind_workspace(
     let others = monitor.secret_folders(id);
     if saved == Some(0) && wanted == Some(0) {
         return Ok(FolderAccess::Empty {
-            new_id: others.is_empty(),
+            new_id: !monitor.secret_folder_id_known(id),
         });
     }
     let held = HeldFolder {
@@ -123,6 +126,32 @@ pub fn bind_workspace(
         held.wanted
     );
     Ok(FolderAccess::Held(held))
+}
+
+/// Approve `folder` when it is a git worktree of a checkout approved for `id`
+/// and no person has decided about it. Anything unproven asks instead.
+fn follows_worktree(monitor: &PermissionMonitor, folder: &Path, id: &str) -> bool {
+    if !monitor.secret_folder_may_follow(folder, id) {
+        return false;
+    }
+    let Some(approved) = monitor
+        .secret_folders(id)
+        .into_iter()
+        .filter(|approved| monitor.secret_folder_decision(approved, id) == Decision::Allow)
+        .find(|approved| super::worktree::is_worktree_of(approved, folder))
+    else {
+        return false;
+    };
+    match monitor.follow_secret_folder(&approved, folder, id) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "secret_folder: worktree {} not followed: {error}",
+                folder.display()
+            );
+            false
+        }
+    }
 }
 
 impl HeldFolder {
@@ -164,7 +193,7 @@ impl HeldFolder {
                     "It has the same workspace id as {}, which is no longer there.",
                     gone.display()
                 ),
-                None => "No folder is approved for its workspace id yet.".into(),
+                None => "No folder is approved for its workspace id.".into(),
             };
         };
         format!("It has the same workspace id as {}.", other.display())
@@ -201,19 +230,16 @@ impl HeldFolder {
             "To be asked, open Secrets in that folder in the Plexi window"
         };
         let rest = if self.original().is_some() {
-            // The injection list goes too: kept, it would hold the new id as well.
             format!(
-                "Or give the folder its own id: delete workspace.toml and secrets.toml in its {} \
-                 and run `{} workspace init`.",
-                crate::config::workspace_channel_dir(),
+                "Or give the folder its own id: run `{} workspace init --new-id` in it.",
                 crate::cli::setup::cli_name()
             )
         } else if self.saved == Some(0) {
             "It is waiting for Allow.".into()
         } else {
             // A moved or not yet approved project: a new id would strand its values.
-            "Its saved secrets are kept and waiting for Allow. Deleting workspace.toml would cut \
-             the folder off from them."
+            "Its saved secrets are kept and waiting for Allow. A new workspace id would cut the \
+             folder off from them."
                 .into()
         };
         format!(
@@ -276,7 +302,7 @@ mod tests {
     /// Only a copy of a folder that is still there is told how to take its own
     /// id. Anything else could cut itself off from its only saved values.
     #[test]
-    fn only_a_copy_is_told_to_delete_its_workspace_file() {
+    fn only_a_copy_is_told_to_take_its_own_id() {
         let parent = tempfile::tempdir().unwrap();
         let (original, folder) = (parent.path().join("original"), parent.path().join("folder"));
         std::fs::create_dir(&original).unwrap();
@@ -296,8 +322,8 @@ mod tests {
         let keeps_values = |(messages, ask): ([String; 2], String)| {
             for message in messages {
                 assert!(message.contains("saved secrets are kept and waiting for Allow"), "{message}");
-                assert!(message.contains("Deleting workspace.toml would cut"), "{message}");
-                for advice in ["delete ", "secrets.toml", "workspace init", "own id"] {
+                assert!(message.contains("A new workspace id would cut"), "{message}");
+                for advice in ["delete ", "secrets.toml", "--new-id", "own id"] {
                     assert!(!message.contains(advice), "{advice}: {message}");
                 }
             }
@@ -312,8 +338,7 @@ mod tests {
         monitor.allow_secret_folder_for_test(&original, "ws-advice");
         let (messages, ask) = texts(&monitor);
         for message in messages {
-            assert!(message.contains("delete workspace.toml and secrets.toml"), "{message}");
-            assert!(message.contains("workspace init"), "{message}");
+            assert!(message.contains("workspace init --new-id"), "{message}");
             assert!(!message.contains("would cut"), "{message}");
         }
         assert!(!ask.contains(".toml"), "{ask}");

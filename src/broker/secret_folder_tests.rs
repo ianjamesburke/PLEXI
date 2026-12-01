@@ -279,3 +279,65 @@ grant_id = "grant_older"
         Decision::Allow
     );
 }
+
+/// Stint 1887: a removed folder is withheld until a click, and neither a
+/// first save nor a worktree follow brings it back.
+#[test]
+fn a_removed_folder_comes_back_only_by_a_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+    let (a, b) = (folder("a"), folder("b"));
+    monitor.approve_first_save(&a, "ws").unwrap();
+    monitor.allow_secret_folder_for_test(&b, "ws");
+    assert!(monitor.remove_secret_folder(&a, "other").is_err(), "not that id");
+    monitor.remove_secret_folder(&a, "ws").unwrap();
+    assert_eq!(monitor.secret_folder_decision(&a, "ws"), Decision::Ask);
+    assert_eq!(monitor.secret_folder_decision(&b, "ws"), Decision::Allow, "only that one");
+    assert!(monitor.remove_secret_folder(&a, "ws").is_err(), "not listed");
+    assert!(monitor.follow_secret_folder(&b, &a, "ws").is_err());
+    monitor.remove_secret_folder(&b, "ws").unwrap();
+    assert!(monitor.approved_secret_folders().is_empty());
+    let revokes = monitor.host_records().audit();
+    assert_eq!(
+        revokes.iter().filter(|row| row.kind == "revoke" && row.decision == "revoked").count(),
+        2
+    );
+    drop(monitor);
+
+    let again = reopen(dir.path());
+    for path in [&a, &b] {
+        assert_eq!(again.secret_folder_decision(path, "ws"), Decision::Ask, "kept");
+        assert!(again.approve_first_save(path, "ws").is_err(), "the id is not new");
+        assert!(!again.secret_folder_may_follow(path, "ws"));
+    }
+    assert!(again.secret_folder_may_follow(&a, "fresh"), "one id only");
+    again.allow_secret_folder_for_test(&a, "ws");
+    assert_eq!(again.approved_secret_folders(), [ApprovedFolder { folder: a, id: "ws".into() }]);
+}
+
+/// Revoking the row in Permissions is the same removal.
+#[test]
+fn a_revoke_in_permissions_removes_the_folder_for_good() {
+    let monitor = PermissionMonitor::ephemeral();
+    let a = folder("a");
+    monitor.approve_first_save(&a, "ws").unwrap();
+    let id = monitor.grant_store().records()[0].grant_id.clone();
+    assert_eq!(monitor.revoke_grant_id(&id), Ok(true));
+    assert!(!monitor.secret_folder_may_follow(&a, "ws"));
+    assert!(monitor.approve_first_save(&a, "ws").is_err());
+}
+
+/// A follow needs a checkout that is approved at that moment.
+#[test]
+fn a_follow_needs_a_standing_approval() {
+    let monitor = PermissionMonitor::ephemeral();
+    let (a, b) = (folder("a"), folder("b"));
+    assert!(monitor.follow_secret_folder(&a, &b, "ws").is_err());
+    monitor.allow_secret_folder_for_test(&a, "ws");
+    assert!(monitor.follow_secret_folder(&a, &b, "other").is_err());
+    assert_eq!(monitor.follow_secret_folder(&a, &b, "ws"), Ok(()));
+    assert!(monitor.follow_secret_folder(&a, &b, "ws").is_err(), "already decided");
+    monitor.remove_secret_folder(&a, "ws").unwrap();
+    assert_eq!(monitor.secret_folder_decision(&b, "ws"), Decision::Allow, "its own row");
+    assert!(monitor.follow_secret_folder(&a, &folder("c"), "ws").is_err());
+}

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub fn workspace_init() -> i32 {
+pub fn workspace_init(new_id: bool) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -22,6 +22,18 @@ pub fn workspace_init() -> i32 {
         return 1;
     }
     let channel_dir = crate::config::workspace_channel_dir();
+    let previous = if new_id {
+        match crate::workspace::secrets::renew_workspace_id(&cwd) {
+            Ok(previous) => previous,
+            Err(error) => {
+                log::warn!("workspace_init:cli: new id failed: {error}");
+                eprintln!("error: workspace init --new-id failed: {error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     match crate::workspace::secrets::init_workspace(&cwd, &channel_dir) {
         Ok(cfg) => {
             log::info!(
@@ -32,6 +44,16 @@ pub fn workspace_init() -> i32 {
             );
             println!("Initialized workspace at {}", cwd.display());
             println!("  workspace id: {}", cfg.id);
+            if let Some(previous) = previous {
+                println!("  previous id:  {}", previous.previous_id);
+                println!("  Secrets saved under the previous id are kept. Put it back in workspace.toml to use them here.");
+                if !previous.unexported.is_empty() {
+                    println!(
+                        "  No longer exported to terminals here: {}",
+                        previous.unexported.join(", ")
+                    );
+                }
+            }
             println!("  channel dir:  {channel_dir}/");
             println!("  router:       {channel_dir}/secrets.toml (fallback = true)");
             println!(

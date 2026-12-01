@@ -830,10 +830,8 @@ mod tests {
         let target = workspace_target(copy.path()).unwrap().unwrap();
         let printed = mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("copy"))
             .unwrap_err();
-        assert!(printed.contains("workspace init"), "{printed}");
-        for word in printed.split_whitespace().filter(|word| word.ends_with(".toml")) {
-            std::fs::remove_file(copy.path().join(&channel).join(word)).unwrap();
-        }
+        assert!(printed.contains("workspace init --new-id"), "{printed}");
+        crate::workspace::secrets::renew_workspace_id(copy.path()).unwrap();
         let own = crate::workspace::secrets::init_workspace(copy.path(), &channel).unwrap();
         assert_ne!(own.id, cfg.id);
         let target = workspace_target(copy.path()).unwrap().unwrap();

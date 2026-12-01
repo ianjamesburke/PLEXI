@@ -5538,12 +5538,11 @@ impl PermissionMonitor {
             return Ok(false);
         }
         let (actor, saved) = self.commit_grants("revoke_grant_id", Persist::Always, |rows| {
-            let actor = rows
-                .iter()
-                .find(|row| row.grant_id == grant_id)
-                .map(GrantRecord::owner);
-            rows.retain(|row| row.grant_id != grant_id);
-            actor
+            let removed: Vec<_> = rows.extract_if(.., |row| row.grant_id == grant_id).collect();
+            for block in removed.iter().filter_map(super::secret_folder::removed_block) {
+                insert_row(rows, block);
+            }
+            removed.first().map(GrantRecord::owner)
         });
         let found = actor.is_some();
         // One fact for what went and one for what still stands.

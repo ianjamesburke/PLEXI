@@ -99,6 +99,97 @@ pub fn init_workspace(workspace_root: &Path, channel_dir: &str) -> Result<Worksp
     Ok(cfg)
 }
 
+/// What [`renew_workspace_id`] replaced.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenewedWorkspace {
+    pub previous_id: String,
+    /// Names the folder no longer exports to its terminals.
+    pub unexported: Vec<String>,
+}
+
+/// Give the workspace at `root` a new id, keeping the rest of its
+/// `workspace.toml`. Nothing is saved under a new id, so this needs no consent,
+/// and no saved value is moved or removed. The terminal injection list came
+/// with the old id and can name global secrets, so it is emptied: kept, the
+/// folder would have to ask again. `None` when there is no workspace yet.
+pub fn renew_workspace_id(root: &Path) -> Result<Option<RenewedWorkspace>, String> {
+    let dir = root.join(crate::config::workspace_channel_dir());
+    crate::app::retired_layout::check(&dir)?;
+    let path = dir.join("workspace.toml");
+    // A link would change the id of the folder it leads to.
+    for path in [&dir, &path] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a link, so its id belongs to another folder. Replace it with this folder's own file, then rerun.",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        }
+    }
+    let router = dir.join("secrets.toml");
+    let unexported = match std::fs::symlink_metadata(&router) {
+        // It is edited in place, which would reach its other name too.
+        Ok(meta)
+            if meta.file_type().is_symlink()
+                || std::os::unix::fs::MetadataExt::nlink(&meta) > 1 =>
+        {
+            return Err(format!(
+                "{} is a link, so it belongs to another folder too. Replace it with this folder's own file, then rerun.",
+                router.display()
+            ));
+        }
+        Ok(_) => WorkspaceSecrets::load(root)?
+            .map(|router| router.terminal.env.inject)
+            .unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("read {}: {error}", router.display())),
+    };
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let previous_id = toml::from_str::<WorkspaceConfig>(&raw)
+        .map_err(|error| format!("parse {}: {error}", path.display()))?
+        .id;
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let value = doc
+        .get_mut("id")
+        .and_then(toml_edit::Item::as_value_mut)
+        .ok_or_else(|| format!("parse {}: no id", path.display()))?;
+    let decor = value.decor().clone();
+    *value = id.as_str().into();
+    *value.decor_mut() = decor;
+    // A new file in its place, so a hard link's other name keeps its id.
+    let mut file = tempfile::NamedTempFile::new_in(&dir)
+        .map_err(|error| format!("create in {}: {error}", dir.display()))?;
+    std::io::Write::write_all(&mut file, doc.to_string().as_bytes())
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+    let mode = std::fs::metadata(&path)
+        .map_err(|error| format!("read {}: {error}", path.display()))?
+        .permissions();
+    std::fs::set_permissions(file.path(), mode)
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+    for name in &unexported {
+        write_terminal_env_inject(root, name, false)?;
+    }
+    file.persist(&path)
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+    log::info!(
+        "workspace_secrets: new workspace id={id} previous={previous_id} unexported={} folder={}",
+        unexported.len(),
+        root.display()
+    );
+    Ok(Some(RenewedWorkspace {
+        previous_id,
+        unexported,
+    }))
+}
+
 /// Ensure channel-neutral plugin state cannot be committed with a context root.
 ///
 /// App state is personal, single-user, local data — never committed, never
@@ -444,6 +535,75 @@ mod tests {
             std::fs::read_to_string(gitignore).unwrap(),
             "# personal\ncustom/\napp_states/\n"
         );
+    }
+
+    /// Stint 1887: a duplicated folder takes its own id in one step, keeps the
+    /// rest of its file, and reaches none of the original's values.
+    #[test]
+    fn a_new_id_parts_a_copy_from_its_original() {
+        use crate::broker::gate::PermissionMonitor;
+        use crate::workspace::secrets::{
+            bind_workspace, FolderAccess, InMemoryKeychain, NonDestructiveStore, SecretStore,
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let (original, copy) = (parent.path().join("original"), parent.path().join("copy"));
+        let channel = crate::config::workspace_channel_dir();
+        assert_eq!(renew_workspace_id(&original), Ok(None), "no workspace yet");
+        let old = init_workspace(&original, &channel).unwrap().id;
+        let file = |root: &Path| root.join(&channel).join("workspace.toml");
+        std::fs::create_dir_all(copy.join(&channel)).unwrap();
+        let text = format!("# mine\nid = \"{old}\" # kept\n\n[context]\nname = \"App\"\n");
+        std::fs::write(file(&copy), &text).unwrap();
+        let untouched = std::fs::read_to_string(file(&original)).unwrap();
+
+        let store = InMemoryKeychain::new();
+        store.set(&format!("plexi:{old}:NAME"), "canary").unwrap();
+        let monitor = PermissionMonitor::ephemeral();
+        monitor.allow_secret_folder_for_test(&original, &old);
+        assert!(matches!(
+            bind_workspace(&monitor, &store, &old, &copy, 0),
+            Ok(FolderAccess::Held(_))
+        ));
+
+        std::fs::write(
+            copy.join(&channel).join("secrets.toml"),
+            "fallback = true # mine\n\n[terminal.env]\ninject = [\"NAME\", \"GLOBAL\"]\n",
+        )
+        .unwrap();
+        let renewed = renew_workspace_id(&copy).unwrap().unwrap();
+        assert_eq!(renewed.previous_id, old);
+        assert_eq!(renewed.unexported, ["NAME", "GLOBAL"]);
+        let router = WorkspaceSecrets::load(&copy).unwrap().unwrap();
+        assert!(router.terminal.env.inject.is_empty());
+        let new = init_workspace(&copy, &channel).unwrap().id;
+        assert_ne!(new, old);
+        assert_eq!(std::fs::read_to_string(file(&copy)).unwrap(), text.replace(&old, &new));
+        assert_eq!(std::fs::read_to_string(file(&original)).unwrap(), untouched);
+        assert!(matches!(
+            bind_workspace(&monitor, &store, &new, &copy, 0),
+            Ok(FolderAccess::Empty { new_id: true })
+        ));
+        assert!(store.get(&format!("plexi:{old}:NAME")).is_some());
+
+        // Another folder's file reached through a link is not changed.
+        let linked = parent.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(original.join(&channel), linked.join(&channel)).unwrap();
+        assert!(renew_workspace_id(&linked).is_err());
+        std::fs::remove_file(file(&copy)).unwrap();
+        std::os::unix::fs::symlink(file(&original), file(&copy)).unwrap();
+        assert!(renew_workspace_id(&copy).is_err());
+        std::fs::remove_file(file(&copy)).unwrap();
+        std::fs::hard_link(file(&original), file(&copy)).unwrap();
+        assert!(renew_workspace_id(&copy).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(file(&original)).unwrap(), untouched);
+        let router = copy.join(&channel).join("secrets.toml");
+        std::fs::remove_file(&router).unwrap();
+        std::os::unix::fs::symlink(original.join(&channel).join("secrets.toml"), &router).unwrap();
+        assert!(renew_workspace_id(&copy).is_err(), "the original's list is not edited");
+        std::fs::remove_file(&router).unwrap();
+        std::fs::write(file(&copy), "id = [").unwrap();
+        assert!(renew_workspace_id(&copy).is_err());
     }
 
     /// The standing ruling made effective: in a real git repository, a state

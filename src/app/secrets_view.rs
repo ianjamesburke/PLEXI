@@ -1,4 +1,6 @@
 use crate::app::view_trait::{KeyDisposition, View, ViewRenderContext};
+use crate::broker::secret_folder::ApprovedFolder;
+use crate::host::guest_text;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::{labels, row, style};
@@ -21,6 +23,17 @@ struct PendingImport {
     ready: Arc<AtomicBool>,
 }
 
+struct FolderRow {
+    approved: ApprovedFolder,
+    /// Whether the folder was there when the list was read.
+    present: bool,
+}
+
+/// A whole path, made safe to paint: two folders must not read the same.
+fn shown_folder(folder: &Path) -> String {
+    guest_text::bound_line(&folder.display().to_string(), guest_text::MAX_LINE_CHARS).0
+}
+
 pub struct SecretsView {
     entries: Vec<SecretEntry>,
     selected: usize,
@@ -38,6 +51,9 @@ pub struct SecretsView {
     pending_import: Option<PendingImport>,
     picker: Arc<dyn crate::host::services::PickerService>,
     terminal_inject: Vec<String>,
+    /// Folders that may use saved secrets, listed after the secrets. `selected`
+    /// counts through both.
+    folders: Vec<FolderRow>,
     /// The workspace whose secrets are held back from this folder.
     held: Option<SecretTarget>,
     status_msg: String,
@@ -62,6 +78,7 @@ impl SecretsView {
             pending_import: None,
             picker: crate::host::services::default_picker_service(),
             terminal_inject: Vec::new(),
+            folders: Vec::new(),
             held: None,
             status_msg: String::new(),
         };
@@ -101,6 +118,8 @@ impl SecretsView {
     }
 
     fn refresh_with(&mut self, asked: bool) {
+        // A confirmation is for the row it named.
+        self.pending_delete = false;
         self.held = None;
         match manager::secret_inventory(&self.cwd, false) {
             Ok(entries) => self.entries = entries,
@@ -116,6 +135,7 @@ impl SecretsView {
             Ok(None) => {}
             Err(error) => self.report_error(error),
         }
+        self.load_folders();
         // Workspace edits stay off until the folder is approved.
         if self.held.is_some()
             && !self.form_open
@@ -123,7 +143,61 @@ impl SecretsView {
         {
             self.target = SecretTarget::Global;
         }
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        self.selected = self.selected.min(self.last_row());
+    }
+
+    fn last_row(&self) -> usize {
+        (self.entries.len() + self.folders.len()).saturating_sub(1)
+    }
+
+    fn selected_folder(&self) -> Option<&ApprovedFolder> {
+        let index = self.selected.checked_sub(self.entries.len())?;
+        self.folders.get(index).map(|row| &row.approved)
+    }
+
+    fn load_folders(&mut self) {
+        match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            Ok(monitor) => {
+                self.folders = monitor
+                    .approved_secret_folders()
+                    .into_iter()
+                    .map(|approved| FolderRow {
+                        present: approved.folder.is_dir(),
+                        approved,
+                    })
+                    .collect();
+            }
+            Err(error) => self.report_error(error.to_string()),
+        }
+    }
+
+    /// Take the selected folder off the list. Files no ask: its next use does.
+    fn remove_folder(&mut self, removed: ApprovedFolder) {
+        let result =
+            crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                .map_err(|error| error.to_string())
+                .and_then(|monitor| monitor.remove_secret_folder(&removed.folder, &removed.id));
+        self.load_folders();
+        if let Err(error) = result {
+            return self.report_error(error);
+        }
+        let target = SecretTarget::Workspace {
+            id: removed.id,
+            root: removed.folder.clone(),
+        };
+        if matches!(manager::workspace_target(&self.cwd), Ok(Some(here)) if here == target) {
+            self.entries.retain(|entry| entry.target != target);
+            self.terminal_inject.clear();
+            if self.target == target {
+                self.target = SecretTarget::Global;
+            }
+            self.held = Some(target);
+        }
+        self.selected = self.selected.min(self.last_row());
+        self.status_msg = format!(
+            "Removed {}. Terminals already open in it keep what they have.",
+            shown_folder(&removed.folder)
+        );
     }
 
     fn held_notice(&self) -> Option<&'static str> {
@@ -242,6 +316,9 @@ impl SecretsView {
 
     fn delete_selected(&mut self) {
         self.pending_delete = false;
+        if let Some(folder) = self.selected_folder().cloned() {
+            return self.remove_folder(folder);
+        }
         let Some(entry) = self.entries.get(self.selected).cloned() else {
             return;
         };
@@ -624,7 +701,7 @@ impl View for SecretsView {
             return KeyDisposition::Consumed;
         }
         if pressed(egui::Key::J, "j") || input.key_pressed(egui::Key::ArrowDown) {
-            self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
+            self.selected = (self.selected + 1).min(self.last_row());
             self.pending_delete = false;
         } else if pressed(egui::Key::K, "k") || input.key_pressed(egui::Key::ArrowUp) {
             self.selected = self.selected.saturating_sub(1);
@@ -633,7 +710,9 @@ impl View for SecretsView {
             self.begin_add();
         } else if input.key_pressed(egui::Key::Enter) {
             self.begin_edit();
-        } else if pressed(egui::Key::D, "d") && !self.entries.is_empty() {
+        } else if pressed(egui::Key::D, "d")
+            && !(self.entries.is_empty() && self.folders.is_empty())
+        {
             if self.pending_delete {
                 self.delete_selected();
             } else {
@@ -686,6 +765,30 @@ impl View for SecretsView {
             ui.separator();
             egui::ScrollArea::vertical().id_salt("secrets_body").show(ui, |ui| {
                 if self.form_open { self.form(ui, ctx); return; }
+                if self.pending_delete {
+                    let confirm = if let Some(folder) = self.selected_folder() {
+                        ui.label(format!("Remove {} from approved folders? It gets no saved secrets until you allow it again.", shown_folder(&folder.folder)));
+                        "Remove"
+                    } else {
+                        if let Some(entry) = self.entries.get(self.selected) { ui.label(format!("Delete {} from {}?", entry.name, entry.scope)); }
+                        "Delete"
+                    };
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(button::KitButton::new(confirm, colors).kind(ButtonKind::Danger).min_width(80.0))
+                            .clicked()
+                        {
+                            self.delete_selected();
+                        }
+                        if ui
+                            .add(button::KitButton::new("Cancel", colors).kind(ButtonKind::Secondary).min_width(80.0))
+                            .clicked()
+                        {
+                            self.pending_delete = false;
+                        }
+                    });
+                    HintBar::new(&[HintGroup::new(&["d", "y"], "confirm"), HintGroup::new(&["Esc"], "cancel")]).show(ui, colors);
+                }
                 if self.entries.is_empty() {
                     labels::section_header(ui, "No secrets stored", colors);
                     labels::description_label(ui, "Add a secret, or import literal NAME=value entries from a .env file.", colors);
@@ -700,25 +803,6 @@ impl View for SecretsView {
                         }
                     });
                     HintBar::new(&[HintGroup::new(&["i"], "import .env")]).show(ui, colors);
-                    return;
-                }
-                if self.pending_delete {
-                    if let Some(entry) = self.entries.get(self.selected) { ui.label(format!("Delete {} from {}?", entry.name, entry.scope)); }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(button::KitButton::new("Delete", colors).kind(ButtonKind::Danger).min_width(80.0))
-                            .clicked()
-                        {
-                            self.delete_selected();
-                        }
-                        if ui
-                            .add(button::KitButton::new("Cancel", colors).kind(ButtonKind::Secondary).min_width(80.0))
-                            .clicked()
-                        {
-                            self.pending_delete = false;
-                        }
-                    });
-                    HintBar::new(&[HintGroup::new(&["d", "y"], "confirm"), HintGroup::new(&["Esc"], "cancel")]).show(ui, colors);
                 }
                 let mut select = None;
                 let mut edit = false;
@@ -747,6 +831,21 @@ impl View for SecretsView {
                     if response.clicked() { select = Some(index); }
                     if response.double_clicked() { select = Some(index); edit = true; }
                 }
+                if !self.folders.is_empty() {
+                    ui.add_space(style::SPACE_MD);
+                    labels::section_header(ui, "Approved folders", colors);
+                    labels::description_label(ui, "Folders that may use the secrets saved under their workspace id. Select one and press d to remove it.", colors);
+                    for (index, FolderRow { approved, present }) in self.folders.iter().enumerate() {
+                        let index = self.entries.len() + index;
+                        let (response, ()) = row::selectable_row(ui, index == self.selected, colors, |ui| {
+                            ui.label(shown_folder(&approved.folder));
+                            let gone = if *present { "" } else { ". Not there now" };
+                            labels::description_label(ui, &format!("Workspace id: {}{gone}", guest_text::shown(&approved.id)), colors);
+                        });
+                        if index == self.selected && self.scroll_to_selected { response.scroll_to_me(Some(egui::Align::Center)); }
+                        if response.clicked() { select = Some(index); }
+                    }
+                }
                 self.scroll_to_selected = false;
                 if let Some(index) = select { self.selected = index; self.pending_delete = false; }
                 if edit { self.begin_edit(); }
@@ -759,7 +858,7 @@ impl View for SecretsView {
     }
     fn restore_state(&mut self, state: &serde_json::Value) {
         if let Some(selected) = state.get("selected").and_then(|v| v.as_u64()) {
-            self.selected = (selected as usize).min(self.entries.len().saturating_sub(1));
+            self.selected = (selected as usize).min(self.last_row());
         }
     }
 }
@@ -828,6 +927,86 @@ mod tests {
         h.run_steps(4);
         assert!(!h.host_has_label(HELD_WAITING));
         assert!(h.host_has_label(HELD_APPROVED), "open terminals keep their old environment");
+    }
+
+    /// Stint 1887: approved folders are listed after the secrets, and the
+    /// keys that delete a secret remove one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn screenshot_approved_folders_are_listed_and_removed() {
+        use crate::broker::gate::PermissionMonitor;
+
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let mut h = crate::ui_tests::PlexiUiHarness::new_sized(1000.0, 700.0);
+        let root = tempfile::tempdir().unwrap();
+        let here = crate::platform::path::canonical_or_self(root.path());
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+        let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "LISTED_1887");
+        let store = crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST);
+        store.set(&account, "listed-view-canary").unwrap();
+        crate::workspace::secrets::approve_workspace_for_test(root.path());
+        let other = Path::new("/nonexistent-1887/old project");
+        monitor.allow_secret_folder_for_test(other, "3f0c2f0e-0000-4000-8000-000000001887");
+
+        let mut view = SecretsView::new(root.path().into());
+        // Other tests share the process-wide store.
+        view.entries.retain(|entry| entry.name == "LISTED_1887");
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.folders.len(), 2);
+        h.with_app_mut(|app| {
+            app.sidebar_visible = false;
+            app.open_builtin_view_pane(
+                Box::new(view),
+                crate::app::permissions::PluginPermissions::builtin(),
+                root.path().into(),
+                None,
+                None,
+                None,
+            );
+        });
+        h.run_steps(4);
+        assert!(h.host_has_label("Approved folders"));
+        let press = |h: &mut crate::ui_tests::PlexiUiHarness, key: &str| {
+            h.harness().input_mut().events.push(egui::Event::Text(key.into()));
+            h.run_steps(3);
+        };
+        press(&mut h, "j");
+        press(&mut h, "j");
+        h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
+        press(&mut h, "d");
+        assert!(h.host_has_label("Remove"));
+        assert_eq!(monitor.approved_secret_folders().len(), 2, "not before the confirmation");
+        h.save_screenshot(&crate::ui_tests::evidence_png!("_confirm")).unwrap();
+        press(&mut h, "d");
+        let left = monitor.approved_secret_folders();
+        assert_eq!(left.len(), 1);
+        // Whichever was listed second is gone; now the other one.
+        press(&mut h, "d");
+        press(&mut h, "y");
+        assert!(monitor.approved_secret_folders().is_empty());
+        assert!(!h.host_has_label("Approved folders"));
+        assert!(!h.host_has_label("LISTED_1887"), "this folder's names are held back again");
+        assert!(h.host_has_label(HELD_UNASKED));
+        assert!(monitor.host_records().pending().is_empty(), "removing files no ask");
+        h.save_screenshot(&crate::ui_tests::evidence_png!("_removed")).unwrap();
+        assert!(store.get(&account).is_some(), "no saved value is touched");
+        press(&mut h, "r");
+        assert_eq!(monitor.host_records().pending().len(), 1, "the next use asks");
+        assert_eq!(
+            monitor.secret_folder_decision(&here, &cfg.id),
+            crate::broker::Decision::Ask
+        );
+        h.harness().set_size(egui::vec2(520.0, 650.0));
+        crate::workspace::secrets::approve_workspace_for_test(root.path());
+        h.run_steps(4);
+        h.save_screenshot(&crate::ui_tests::evidence_png!("_narrow")).unwrap();
+        store.delete(&account).unwrap();
     }
 
     /// After a Deny the notice never points at a request that is not there:

@@ -46,6 +46,7 @@ mod pane_read;
 mod reconcile;
 mod resolver;
 mod store;
+mod worktree;
 
 pub(crate) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -95,7 +96,7 @@ pub use binding::{bind_workspace, BoundWorkspace, FolderAccess, HeldFolder};
 pub(crate) use binding::{approve_workspace_for_test, git_for_test, workspace_account_for_test};
 
 pub(crate) use file::ensure_plugin_state_gitignore;
-pub use file::{init_workspace, write_default_route, write_terminal_env_inject};
+pub use file::{init_workspace, renew_workspace_id, write_default_route, write_terminal_env_inject};
 
 // ── Keychain naming ──────────────────────────────────────────────────────────
 

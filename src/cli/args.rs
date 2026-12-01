@@ -1397,7 +1397,15 @@ pub enum WorkspaceCmd {
     /// Run this once inside your project folder. It creates `<repo>/.plexi-<channel>/`
     /// (or `<repo>/.plexi/` on stable) with `workspace.toml`, `secrets.toml`, `plugins.toml`,
     /// and `commands.toml` so that secrets, plugins, and commands are scoped to this project.
-    Init,
+    Init {
+        /// Give this folder a new workspace id.
+        ///
+        /// Use it in a copied project that should not share the original's saved secrets.
+        /// Secrets saved under the old id stay where they are and are no longer reached
+        /// from this folder, and its list of secrets exported to terminals is emptied.
+        #[arg(long)]
+        new_id: bool,
+    },
     /// Remove pane slot files for panes that are no longer open.
     Clean {
         /// Print slot directories that would be removed without deleting them.
