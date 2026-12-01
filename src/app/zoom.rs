@@ -1770,7 +1770,6 @@ impl PlexiApp {
     /// - Center: Niri-style column strip position pips (`• ● •`) at `Columns`, or atlas count
     /// - Right: Calm Attention Queue pill (`◆N · total` + top bar preview, clickable to toggle `Cmd+I`)
     pub(crate) fn draw_zoom_path_bar(&mut self, ui: &mut egui::Ui) {
-        self.sync_attention_queue();
         let colors = self.colors;
         let active_ctx_id = match self.zoom.level {
             ZoomLevel::Columns => self.router.active().context_id,

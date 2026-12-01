@@ -412,8 +412,6 @@ impl PlexiApp {
         let mut unpark_context: Option<usize> = None;
         let mut parked_header_rect: Option<Rect> = None;
 
-        self.sync_attention_queue();
-
         // Build display order: top-level contexts only. Subcontexts never appear
         // as independent entries. Only the active ancestry is disclosed inside
         // its root card, without changing numbering or drag order.

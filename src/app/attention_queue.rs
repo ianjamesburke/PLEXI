@@ -6950,6 +6950,55 @@ mod tests {
             .any(|item| item.id == questions[0].id));
     }
 
+    /// The queue is rebuilt several times a frame, so a question that outlives
+    /// its pane must not trace the missing requester on every rebuild (stint 1892).
+    #[test]
+    fn open_question_traces_its_missing_requester_once_per_change() {
+        let mut h = HostHarness::new();
+        let pane = add_unparented_agent(&mut h);
+        let kept = h.add_focused_terminal();
+        ask_from_pane(&mut h, pane, "Which branch?");
+        let traces = |logs: &crate::testing::test_log::LogCapture, pane: u64| {
+            let line = format!("pane_authority: pane {pane} has no current requester");
+            logs.lines().iter().filter(|l| **l == line).count()
+        };
+
+        let logs = crate::testing::test_log::capture();
+        h.app.close_pane_by_id(pane);
+        for _ in 0..5 {
+            h.frame(egui::RawInput::default());
+        }
+        assert!(
+            h.app.attention_queue.items.iter().any(|bar| bar.summary == "Which branch?"),
+            "the question outlives its pane"
+        );
+        assert_eq!(traces(&logs, pane), 1);
+
+        // Each time a pane loses its requester is its own fact.
+        for lost in 1..=2 {
+            let terminal = h.app.windows[0]
+                .panes
+                .get_mut(&kept)
+                .unwrap()
+                .terminal_incarnation_mut()
+                .unwrap();
+            let live = terminal.authority().unwrap().clone();
+            assert!(h.app.pane_principal(kept).is_some());
+            live.revoke();
+            for _ in 0..5 {
+                assert!(h.app.pane_principal(kept).is_none());
+            }
+            assert_eq!(traces(&logs, kept), lost);
+            h.app.windows[0]
+                .panes
+                .get_mut(&kept)
+                .unwrap()
+                .terminal_incarnation_mut()
+                .unwrap()
+                .replace_grant_for_test(live.grant().clone());
+        }
+    }
+
     #[test]
     fn agent_ask_reports_a_question_that_was_not_filed() {
         let mut h = HostHarness::new();
