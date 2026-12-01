@@ -47,8 +47,8 @@ const START: &str = "\
 Build a Plexi plugin
 
 A plugin is a directory with a manifest.toml and one Python file that defines
-init, update and view. This guide is part of the plexi command you ran, so it
-matches this build and works offline.
+init, update and view. You edit the source; there is no build step. This guide
+is part of the installed command, so it matches this build and works offline.
 
 New plugin (run inside a workspace, or add --global)
   plexi plugin init myplugin
@@ -164,7 +164,7 @@ fn first_screen() -> String {
     for (name, source) in EXAMPLES {
         out.push_str(&format!("  {name:<16} {}\n", summary(source)));
     }
-    out.push_str("\nGuide: plexi plugin guide <topic>\n");
+    out.push_str("\nGuide: plexi plugin guide <topic>, starting with app-contract\n");
     for section in SECTIONS.iter() {
         out.push_str(&format!("  {}\n", section.name));
     }

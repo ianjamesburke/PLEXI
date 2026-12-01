@@ -1970,7 +1970,7 @@ pub fn view_render(
         };
         match output {
             Some(path) => {
-                if let Err(e) = std::fs::write(path, &png_bytes) {
+                if let Err(e) = write_render_output(path, &png_bytes) {
                     eprintln!("error: could not write output to '{path}': {e}");
                     return 1;
                 }
@@ -2005,7 +2005,7 @@ pub fn view_render(
         };
         match output {
             Some(path) => {
-                if let Err(e) = std::fs::write(path, &json) {
+                if let Err(e) = write_render_output(path, json.as_bytes()) {
                     eprintln!("error: could not write output to '{path}': {e}");
                     return 1;
                 }
@@ -2020,6 +2020,15 @@ pub fn view_render(
     }
 
     0
+}
+
+/// Write a rendered frame, creating the directory it goes in.
+fn write_render_output(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = std::path::Path::new(path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
 }
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
@@ -3374,6 +3383,20 @@ mod scaffold_marketplace_tests {
             "--state is read relative to the cwd, so the printed path must be complete: {lines}"
         );
         crate::cli::plugin_guide::assert_only_commands_of("plexi-pr-7", &lines);
+    }
+
+    /// Stint 1816: `view render --output render-output/shot.png` is the first
+    /// render a new plugin makes, before anything created the directory.
+    #[test]
+    fn a_render_is_written_into_a_directory_that_does_not_exist_yet() {
+        let dir = TempDir::new().unwrap();
+        let shot = dir.path().join("render-output/shot.png");
+        for bytes in [b"one".as_slice(), b"two"] {
+            write_render_output(shot.to_str().unwrap(), bytes).unwrap();
+            assert_eq!(std::fs::read(&shot).unwrap(), bytes);
+        }
+        let blocked = shot.join("below-a-file.png");
+        assert!(write_render_output(blocked.to_str().unwrap(), b"x").is_err());
     }
 
     /// Stint 1816: a scaffold tells its author to run the build that wrote it.
