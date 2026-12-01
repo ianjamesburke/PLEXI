@@ -1685,28 +1685,25 @@ impl FileBrowserView {
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             return Err("File name must be a non-empty single name".to_string());
         }
+        let path = self.cwd.join(trimmed);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|err| {
+                let msg = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "Unable to create file '{}': a file or folder with that name already exists",
+                        path.display()
+                    )
+                } else {
+                    format!("Unable to create file '{}': {err}", path.display())
+                };
+                log::warn!("file_browser: {msg}");
+                msg
+            })?;
         if trimmed.starts_with('.') && !self.columns.show_hidden {
             self.columns.show_hidden = true;
-        }
-        let path = self.cwd.join(trimmed);
-        if path.is_dir() {
-            let msg = format!(
-                "Unable to create file '{}': a folder with that name already exists",
-                path.display()
-            );
-            log::warn!("file_browser: {msg}");
-            return Err(msg);
-        }
-        if !path.exists() {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|err| {
-                    let msg = format!("Unable to create file '{}': {err}", path.display());
-                    log::warn!("file_browser: {msg}");
-                    msg
-                })?;
         }
         log::info!("file_browser: created file '{}'", path.display());
         self.refresh_preserving_filter();
@@ -7634,6 +7631,35 @@ mod tests {
                 ..
             } if path == &expected_path.display().to_string()
         ));
+    }
+
+    /// Stint 1894: creating a file whose name is taken (by a file, a folder or
+    /// a dangling link) says so, opens nothing and leaves the entry alone.
+    #[test]
+    fn create_file_with_a_taken_name_is_refused_and_opens_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("taken.txt"), b"keep").expect("write taken");
+        std::fs::write(dir.path().join(".taken"), b"keep").expect("write hidden taken");
+        std::fs::create_dir(dir.path().join("folder")).expect("create folder");
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link"))
+            .expect("create dangling link");
+        let mut app = FileBrowserView::new(dir.path().to_path_buf());
+        app.take_pending_commands();
+        for name in ["taken.txt", ".taken", "folder", "link"] {
+            let result = app.execute_intent(FileExplorerIntent::CreateFile {
+                name: name.to_string(),
+                open_in_editor: true,
+            });
+            let err = result.expect_err(name);
+            assert!(err.contains("already exists"), "{err}");
+        }
+        assert!(app.opened_files.is_empty(), "nothing may open");
+        assert!(app.take_pending_commands().is_empty(), "nothing may open");
+        assert!(!app.columns.show_hidden, "a refusal changes no setting");
+        for name in ["taken.txt", ".taken"] {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
+        }
+        assert!(!dir.path().join("gone").exists(), "the link target stays absent");
     }
 
     #[test]
