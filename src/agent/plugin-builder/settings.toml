@@ -1,0 +1,10 @@
+# Built-in `plugin-builder` agent. A global or workspace definition with this
+# id replaces it whole.
+[agent]
+id = "plugin-builder"
+display_name = "Plugin builder"
+default_tier = "medium"
+description = "Builds Plexi plugins: scaffolds, tests, checks and opens them, launched on the Pi harness"
+
+[harness]
+cli = "pi"

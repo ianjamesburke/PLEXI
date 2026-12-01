@@ -273,7 +273,7 @@ mod tests {
     use super::*;
 
     fn definition(id: &str, source: AgentSource, path: Option<PathBuf>) -> AgentDefinition {
-        let mut def = super::super::builtin_default_agent().expect("built-in default");
+        let mut def = super::super::builtin_agents().remove(0);
         def.id = id.to_string();
         def.source = source;
         def.path = path;

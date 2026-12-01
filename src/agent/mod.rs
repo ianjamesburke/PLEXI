@@ -64,22 +64,33 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_AGENT_SETTINGS: &str = include_str!("default/settings.toml");
 pub const DEFAULT_AGENT_PERSONA: &str = include_str!("default/persona.md");
 
-/// Parse the embedded built-in `default`. `None` only if the compiled-in
-/// template is invalid, which `builtin_default_agent_is_a_launchable_pi_agent`
-/// keeps from shipping.
-fn builtin_default_agent() -> Option<AgentDefinition> {
-    match AgentDefinition::parse_from(
-        DEFAULT_AGENT_PERSONA,
-        DEFAULT_AGENT_SETTINGS,
-        AgentSource::BuiltIn,
-        None,
-    ) {
-        Ok(definition) => Some(definition),
-        Err(error) => {
-            log::error!("assistant: embedded default agent template is invalid: {error}");
-            None
-        }
-    }
+/// The built-in `plugin-builder` agent's template. Never seeded: it stays the
+/// compiled-in definition until a definition of the same id replaces it whole.
+const PLUGIN_BUILDER_AGENT_SETTINGS: &str = include_str!("plugin-builder/settings.toml");
+pub const PLUGIN_BUILDER_AGENT_PERSONA: &str = include_str!("plugin-builder/persona.md");
+
+/// Every built-in agent's (settings, persona) template.
+const BUILTIN_AGENT_TEMPLATES: [(&str, &str); 2] = [
+    (DEFAULT_AGENT_SETTINGS, DEFAULT_AGENT_PERSONA),
+    (PLUGIN_BUILDER_AGENT_SETTINGS, PLUGIN_BUILDER_AGENT_PERSONA),
+];
+
+/// Parse the embedded built-in agents. One is missing only if its compiled-in
+/// template is invalid, which `every_builtin_agent_template_parses` keeps from
+/// shipping.
+fn builtin_agents() -> Vec<AgentDefinition> {
+    BUILTIN_AGENT_TEMPLATES
+        .iter()
+        .filter_map(|(settings, persona)| {
+            AgentDefinition::parse_from(persona, settings, AgentSource::BuiltIn, None)
+                .inspect_err(|error| {
+                    log::error!(
+                        "assistant: embedded agent template is invalid: {error}; template:\n{settings}"
+                    )
+                })
+                .ok()
+        })
+        .collect()
 }
 
 // ── Agent definition ─────────────────────────────────────────────────────────
@@ -595,7 +606,7 @@ impl AgentRegistry {
     }
 
     pub fn load_with_optional_workspace(profile_dir: &Path, workspace_root: Option<&Path>) -> Self {
-        let builtin_default = builtin_default_agent();
+        let builtin = builtin_agents();
         let user_dir = profile_dir.join("agents");
         let user_agents = load_agents_dir(&user_dir, AgentSource::User);
         let workspace_agents = workspace_root
@@ -603,11 +614,11 @@ impl AgentRegistry {
             .unwrap_or_default();
         log::info!(
             "assistant: agent registry sources built-in={} user={} workspace={}",
-            usize::from(builtin_default.is_some()),
+            builtin.len(),
             user_agents.len(),
             workspace_agents.len()
         );
-        let mut definitions: Vec<AgentDefinition> = builtin_default.into_iter().collect();
+        let mut definitions = builtin;
         definitions.extend(user_agents);
         definitions.extend(workspace_agents);
         let mut active = BTreeMap::new();
@@ -620,9 +631,15 @@ impl AgentRegistry {
                     .push(replaced);
             }
         }
+        let resolved_builtin: Vec<&str> = active
+            .values()
+            .filter(|definition: &&AgentDefinition| definition.source == AgentSource::BuiltIn)
+            .map(|definition| definition.id.as_str())
+            .collect();
         log::info!(
-            "assistant: agent registry loaded {} active, {} shadowed",
+            "assistant: agent registry loaded {} active (built-in: {}), {} shadowed",
             active.len(),
+            resolved_builtin.join(", "),
             shadowed.values().map(Vec::len).sum::<usize>()
         );
         Self { active, shadowed }
@@ -1762,6 +1779,89 @@ default = "ask"
         }
     }
 
+    /// The registry skips a template that does not parse, so a broken one
+    /// would otherwise ship as a missing agent.
+    #[test]
+    fn every_builtin_agent_template_parses() {
+        for (settings, persona) in BUILTIN_AGENT_TEMPLATES {
+            AgentDefinition::parse_from(persona, settings, AgentSource::BuiltIn, None)
+                .unwrap_or_else(|error| panic!("{error}\n{settings}"));
+        }
+    }
+
+    #[test]
+    fn builtin_plugin_builder_is_a_launchable_pi_agent() {
+        let _channel = crate::config::set_test_channel("alpha");
+        let profile = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let logs = crate::testing::test_log::capture();
+        let registry = AgentRegistry::load(profile.path(), ws.path());
+
+        let builder = registry
+            .active("plugin-builder")
+            .expect("built-in plugin-builder exists");
+        assert_eq!(builder.source, AgentSource::BuiltIn);
+        assert_eq!(builder.harness.as_ref().map(|h| h.cli.as_str()), Some("pi"));
+        assert_eq!(builder.prompt, PLUGIN_BUILDER_AGENT_PERSONA);
+        assert!(registry.shadowed("plugin-builder").is_empty());
+        assert!(
+            logs.lines()
+                .iter()
+                .any(|line| line.contains("(built-in: default, plugin-builder)")),
+            "{:?}",
+            logs.lines()
+        );
+    }
+
+    /// A global definition replaces the built-in whole; a workspace one
+    /// replaces both.
+    #[test]
+    fn plugin_builder_resolves_workspace_over_global_over_builtin() {
+        let _channel = crate::config::set_test_channel("alpha");
+        let profile = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let write_agent = |agents_dir: PathBuf, name: &str| {
+            let dir = agents_dir.join("plugin-builder");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("AGENT.md"), format!("{name} prompt")).unwrap();
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("[agent]\nid = \"plugin-builder\"\ndisplay_name = \"{name}\"\n\n[harness]\ncli = \"claude\"\n"),
+            )
+            .unwrap();
+        };
+
+        write_agent(profile.path().join("agents"), "Global");
+        let logs = crate::testing::test_log::capture();
+        let registry = AgentRegistry::load(profile.path(), ws.path());
+        let builder = registry.active("plugin-builder").unwrap();
+        assert_eq!(builder.source, AgentSource::User);
+        assert_eq!(builder.prompt, "Global prompt");
+        assert_eq!(
+            builder.harness.as_ref().map(|h| h.cli.as_str()),
+            Some("claude")
+        );
+        assert!(
+            logs.lines()
+                .iter()
+                .any(|line| line.contains("(built-in: default)")),
+            "a replaced built-in is not reported as resolved: {:?}",
+            logs.lines()
+        );
+
+        write_agent(workspace_agents_dir(ws.path()), "Workspace");
+        let registry = AgentRegistry::load(profile.path(), ws.path());
+        let builder = registry.active("plugin-builder").unwrap();
+        assert_eq!(builder.source, AgentSource::Workspace);
+        assert_eq!(builder.prompt, "Workspace prompt");
+        let shadowed: Vec<AgentSource> = registry
+            .shadowed("plugin-builder")
+            .iter()
+            .map(|definition| definition.source)
+            .collect();
+        assert_eq!(shadowed, [AgentSource::BuiltIn, AgentSource::User]);
+    }
+
     /// Stint 1035: first use seeds `<workspace>/.plexi/agents/default/` — a file
     /// the user owns, which a later first use must not overwrite.
     #[test]
@@ -2622,7 +2722,7 @@ default_tier = "low"
 
     #[test]
     fn discovery_card_projects_skills_without_authority() {
-        let mut definition = builtin_default_agent().unwrap();
+        let mut definition = builtin_agents().remove(0);
         definition.skills = vec!["research".to_string()];
         definition.can_call = vec!["private-child".to_string()];
         let card = serde_json::to_value(AgentCard::from_definition(&definition)).unwrap();
