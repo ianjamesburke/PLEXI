@@ -59,7 +59,8 @@ pub enum FolderAccess {
     /// Not approved, and there is nothing to use: no value is saved under the
     /// id and the folder's files ask for none.
     Empty {
-        /// No folder holds the id, so the first save approves this one.
+        /// Nothing was decided for the id and the folder was never removed, so
+        /// the first save approves it.
         new_id: bool,
     },
     Held(HeldFolder),
@@ -105,7 +106,7 @@ pub fn bind_workspace(
     let others = monitor.secret_folders(id);
     if saved == Some(0) && wanted == Some(0) {
         return Ok(FolderAccess::Empty {
-            new_id: !monitor.secret_folder_id_known(id),
+            new_id: monitor.first_save_approves(&folder, id),
         });
     }
     let held = HeldFolder {

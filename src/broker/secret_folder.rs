@@ -26,7 +26,8 @@ use super::{
 /// Broker tool for letting one folder use one workspace id's secrets.
 pub(crate) const USE_FOLDER_TOOL: &str = "secret.use_folder";
 
-/// A Deny row for this says the folder was removed, so its id is not new.
+/// A Deny row for this says the folder was removed, so no first save approves
+/// it, under its id or another.
 const REMOVED_FOLDER_TOOL: &str = "secret.removed_folder";
 
 /// The block that removing an approved-folder row leaves behind.
@@ -47,9 +48,13 @@ pub(crate) struct ApprovedFolder {
     pub(crate) id: String,
 }
 
-fn names_folder_rule(row: &GrantRecord, id: &str) -> bool {
-    matches!(row.target_id.as_str(), USE_FOLDER_TOOL | REMOVED_FOLDER_TOOL)
-        && row.resource_id.as_deref() == Some(id)
+fn bars_first_save(row: &GrantRecord, folder: &Path, id: &str) -> bool {
+    let same_id = row.resource_id.as_deref() == Some(id);
+    match row.target_id.as_str() {
+        USE_FOLDER_TOOL => same_id,
+        REMOVED_FOLDER_TOOL => same_id || row.workspace_root.as_deref() == Some(folder),
+        _ => false,
+    }
 }
 
 /// The broker's answer to a folder that is not approved.
@@ -155,13 +160,14 @@ impl PermissionMonitor {
         Ok(())
     }
 
-    /// Whether any folder was ever decided for `id`: approved, denied, or
-    /// removed again.
-    pub(crate) fn secret_folder_id_known(&self, id: &str) -> bool {
-        self.store()
+    /// Whether the first save under `id` approves `folder`: no folder was ever
+    /// decided for the id, and this one was never removed.
+    pub(crate) fn first_save_approves(&self, folder: &Path, id: &str) -> bool {
+        !self
+            .store()
             .records()
             .iter()
-            .any(|row| names_folder_rule(row, id))
+            .any(|row| bars_first_save(row, folder, id))
     }
 
     /// File (or reuse) the one ask for `folder` and `id`.
@@ -194,13 +200,13 @@ impl PermissionMonitor {
             .contains(&(folder.to_path_buf(), id.to_string()))
     }
 
-    /// Approve the folder making the first save under `id`. Refused once any
-    /// folder holds the id.
+    /// Approve the folder making the first save under `id`. Refused unless
+    /// [`Self::first_save_approves`].
     pub(crate) fn approve_first_save(&self, folder: &Path, id: &str) -> Result<(), String> {
         let row = self.folder_row(folder, id)?;
         let store = self.store();
-        if store.records().iter().any(|row| names_folder_rule(row, id)) {
-            return Err("This workspace id already belongs to a folder.".into());
+        if store.records().iter().any(|row| bars_first_save(row, folder, id)) {
+            return Err("This folder needs your Allow before it can save here.".into());
         }
         let ((), saved) = self.commit_held(store, "secret_first_save", Persist::Always, |rows| {
             insert_row(rows, row);

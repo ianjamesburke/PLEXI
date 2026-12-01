@@ -308,7 +308,9 @@ fn a_removed_folder_comes_back_only_by_a_click() {
         assert_eq!(again.secret_folder_decision(path, "ws"), Decision::Ask, "kept");
         assert!(again.approve_first_save(path, "ws").is_err(), "the id is not new");
     }
-    assert!(!again.secret_folder_id_known("fresh"), "one id only");
+    assert!(again.approve_first_save(&a, "fresh").is_err(), "a new id is no way back");
+    assert!(again.approve_first_save(&folder("c"), "fresh").is_ok(), "that folder only");
+    again.remove_secret_folder(&folder("c"), "fresh").unwrap();
     again.allow_secret_folder_for_test(&a, "ws");
     assert_eq!(again.approved_secret_folders(), [ApprovedFolder { folder: a, id: "ws".into() }]);
 }

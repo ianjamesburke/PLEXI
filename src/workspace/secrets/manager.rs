@@ -844,6 +844,18 @@ mod tests {
         };
         assert_eq!(held(&own.id), "copy-canary");
         assert_eq!(held(&cfg.id), "original-canary");
+
+        // Not for a folder the person removed: its save asks under any id.
+        let SecretTarget::Workspace { root, .. } = &owner else {
+            panic!("workspace");
+        };
+        let root = crate::platform::path::canonical_or_self(root);
+        monitor.remove_secret_folder(&root, &cfg.id).unwrap();
+        crate::workspace::secrets::renew_workspace_id(original.path()).unwrap();
+        let target = workspace_target(original.path()).unwrap().unwrap();
+        let error = mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("back"))
+            .unwrap_err();
+        assert!(error.contains("held back"), "{error}");
     }
 
     /// A held folder's names are not listed; the listing says why.

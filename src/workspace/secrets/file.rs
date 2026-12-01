@@ -320,9 +320,8 @@ pub fn write_terminal_env_inject(
     let raw = std::fs::read_to_string(&secrets_path)
         .map_err(|e| format!("read {}: {e}", secrets_path.display()))?;
 
-    let mut names = WorkspaceSecrets::parse(&raw)
-        .map(|router| router.terminal.env.inject)
-        .unwrap_or_default();
+    let at = |error| format!("{}: {error}", secrets_path.display());
+    let mut names = WorkspaceSecrets::parse(&raw).map_err(at)?.terminal.env.inject;
     let already_present = names.iter().any(|name| name == canonical);
     if enabled && !already_present {
         names.push(canonical.to_string());
@@ -332,7 +331,7 @@ pub fn write_terminal_env_inject(
         return Ok(());
     }
 
-    let updated = upsert_terminal_env_inject_section(&raw, &names);
+    let updated = set_terminal_env_inject(&raw, &names).map_err(at)?;
     std::fs::write(&secrets_path, updated)
         .map_err(|e| format!("write {}: {e}", secrets_path.display()))
 }
@@ -396,59 +395,42 @@ fn upsert_default_route_line(raw: &str, canonical: &str, friendly: &str) -> Stri
     }
 }
 
-fn upsert_terminal_env_inject_section(raw: &str, names: &[String]) -> String {
-    let mut names = names.to_vec();
-    names.sort();
-    names.dedup();
-
-    let section = render_terminal_env_inject_section(&names);
-    let lines: Vec<&str> = raw.lines().collect();
-    let trailing_newline = raw.ends_with('\n');
-
-    if let Some(start) = lines.iter().position(|line| {
-        let trimmed = line.trim();
-        trimmed == "[terminal.env]"
-            || (trimmed.starts_with("[terminal.env]")
-                && trimmed[14..].trim_start().starts_with('#'))
-    }) {
-        let end = lines[start + 1..]
-            .iter()
-            .position(|line| {
-                let trimmed = line.trim();
-                trimmed.starts_with('[') && !trimmed.starts_with('#')
-            })
-            .map(|pos| start + 1 + pos)
-            .unwrap_or(lines.len());
-
-        let mut parts: Vec<&str> = Vec::with_capacity(lines.len() + section.lines().count());
-        parts.extend_from_slice(&lines[..start]);
-        parts.extend(section.trim_end_matches('\n').lines());
-        parts.extend_from_slice(&lines[end..]);
-        let joined = parts.join("\n");
-        if trailing_newline {
-            format!("{joined}\n")
-        } else {
-            joined
+/// `raw` with its terminal injection list holding exactly `names`, however the
+/// list is written. Comments and everything else stay. Refused when the result
+/// would not read back as that.
+fn set_terminal_env_inject(raw: &str, names: &[String]) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut =
+        raw.parse().map_err(|error| format!("parse secrets.toml: {error}"))?;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for key in ["terminal", "env"] {
+        if !table.contains_key(key) {
+            let mut added = toml_edit::Table::new();
+            added.set_implicit(true);
+            table.insert(key, added.into());
         }
-    } else {
-        let base = raw.trim_end_matches('\n');
-        if base.is_empty() {
-            section
-        } else {
-            format!("{base}\n\n{section}")
-        }
+        table = table
+            .get_mut(key)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(|| format!("secrets.toml: {key} is not a table"))?;
     }
-}
-
-fn render_terminal_env_inject_section(names: &[String]) -> String {
-    let mut out = String::from("[terminal.env]\ninject = [\n");
+    if !table.contains_key("inject") {
+        table.insert("inject", toml_edit::Array::new().into());
+    }
+    let list = table
+        .get_mut("inject")
+        .and_then(toml_edit::Item::as_array_mut)
+        .ok_or("secrets.toml: inject is not a list")?;
+    list.retain(|value| value.as_str().is_some_and(|value| names.iter().any(|name| name == value)));
     for name in names {
-        out.push_str("  \"");
-        out.push_str(name);
-        out.push_str("\",\n");
+        if !list.iter().any(|value| value.as_str() == Some(name)) {
+            list.push(name);
+        }
     }
-    out.push_str("]\n");
-    out
+    let updated = doc.to_string();
+    if WorkspaceSecrets::parse(&updated)?.terminal.env.inject != names {
+        return Err("secrets.toml: the terminal list could not be edited".into());
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -783,6 +765,79 @@ mod tests {
             parsed.terminal.env.inject,
             vec!["OPENROUTER_API_KEY".to_string()]
         );
+    }
+
+    /// The list is edited where it stands. A second `[terminal.env]` would make
+    /// the file unreadable.
+    fn edits_terminal_list(list: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let channel_dir = crate::config::workspace_channel_dir();
+        let id = init_workspace(tmp.path(), &channel_dir).unwrap().id;
+        let path = tmp.path().join(&channel_dir).join("secrets.toml");
+        let text = format!("# top\nfallback = true\n{list}\n[default] # routes\nA = \"a\"\n");
+        std::fs::write(&path, text).unwrap();
+        let injected = || {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            for comment in ["# top", "# mine", "[default] # routes"] {
+                assert!(raw.contains(comment), "{comment}: {raw}");
+            }
+            let router = WorkspaceSecrets::parse(&raw).unwrap_or_else(|e| panic!("{e}: {raw}"));
+            assert_eq!(router.default["A"], "a");
+            router.terminal.env.inject
+        };
+        write_terminal_env_inject(tmp.path(), "C", true).unwrap();
+        assert_eq!(injected(), ["A", "B", "C"]);
+        write_terminal_env_inject(tmp.path(), "B", false).unwrap();
+        assert_eq!(injected(), ["A", "C"]);
+        let renewed = renew_workspace_id(tmp.path()).unwrap().unwrap();
+        assert_eq!(renewed.unexported, ["A", "C"]);
+        assert!(injected().is_empty());
+        assert_ne!(init_workspace(tmp.path(), &channel_dir).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_dotted_terminal_list_is_edited() {
+        edits_terminal_list("terminal.env.inject = [\"A\", \"B\"] # mine\n");
+    }
+
+    #[test]
+    fn a_spaced_terminal_list_is_edited() {
+        edits_terminal_list("[ terminal.env ] # mine\ninject = [\n  \"A\", # first\n  \"B\",\n]\n");
+    }
+
+    #[test]
+    fn an_inline_terminal_list_is_edited() {
+        edits_terminal_list("[terminal] # mine\nenv = { inject = [\"A\", \"B\"] }\n");
+        edits_terminal_list("terminal = { env = { inject = [\"A\", \"B\"] } } # mine\n");
+    }
+
+    #[test]
+    fn a_terminal_list_under_a_bare_terminal_table_is_added() {
+        let raw = "fallback = true\n[terminal] # mine\n[default]\nA = \"a\"\n";
+        let out = set_terminal_env_inject(raw, &["A".into()]).unwrap();
+        assert!(out.contains("[terminal] # mine"), "{out}");
+        assert_eq!(WorkspaceSecrets::parse(&out).unwrap().terminal.env.inject, ["A"]);
+    }
+
+    /// A file that cannot be edited safely is left as it was, id included.
+    #[test]
+    fn a_terminal_list_that_cannot_be_edited_is_refused() {
+        for text in [
+            "fallback = true\n[terminal.env]\ninject = [\n",
+            "[terminal.env]\ninject = [\"A\"]\n",
+            "fallback = true\nterminal = [[[\"A\"]]]\n",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let channel_dir = crate::config::workspace_channel_dir();
+            let id = init_workspace(tmp.path(), &channel_dir).unwrap().id;
+            let path = tmp.path().join(&channel_dir).join("secrets.toml");
+            std::fs::write(&path, text).unwrap();
+            assert!(write_terminal_env_inject(tmp.path(), "B", true).is_err(), "{text}");
+            assert!(renew_workspace_id(tmp.path()).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            let now = crate::workspace::secrets::WorkspaceConfig::load(tmp.path());
+            assert_eq!(now.unwrap().unwrap().id, id);
+        }
     }
 
     #[test]
