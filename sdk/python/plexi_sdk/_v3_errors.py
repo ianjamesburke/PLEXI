@@ -1,8 +1,9 @@
-"""Structured report of the exception that ends a plugin's run.
+"""Structured report of an exception a plugin raised.
 
-The runtime sends one `fatal_error` message before it exits, so every host
-surface can lead with the plugin's own exception (file, line, type, message)
-without scraping a CPython traceback off stderr. Paths are reported relative
+The runtime sends one `plugin_error` message for an exception the plugin
+outlives, or one `fatal_error` before it exits, so every host surface can lead
+with the plugin's own exception (file, line, type, message) without scraping a
+CPython traceback off stderr. Paths are reported relative
 to the plugin folder: the guest mount point is a host detail the author never
 chose and cannot open.
 """
@@ -75,7 +76,7 @@ def fatal_error_fields(
     plugin_root: Path,
     module: ModuleType | None,
 ) -> dict:
-    """Describe `exc` as the fields of the runtime's `fatal_error` message.
+    """Describe `exc` as the fields of a `fatal_error` or `plugin_error` message.
 
     `file` and `line` point at the innermost frame inside the plugin folder.
     When the exception never entered plugin code (a wrong return value, a wrong
@@ -94,12 +95,12 @@ def fatal_error_fields(
         "file": location[0] if location else None,
         "line": location[1] if location else None,
         "exception": type(exc).__name__,
-        "message": _message_text(exc),
+        "message": message_text(exc),
         "traceback": "".join(summary.format()),
     }
 
 
-def _message_text(exc: BaseException) -> str:
+def message_text(exc: BaseException) -> str:
     """`str(exc)`, or a placeholder when the exception's own `__str__` raises."""
     try:
         return str(exc)

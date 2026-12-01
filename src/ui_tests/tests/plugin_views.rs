@@ -37,6 +37,7 @@ from plexi_sdk._v3_runtime import _emit_line
 mode = ""
 clicks = 0
 invalid_update = False
+view_broken = False
 
 def init(size, args):
     global mode
@@ -44,7 +45,7 @@ def init(size, args):
     return []
 
 def update(event):
-    global clicks, invalid_update
+    global clicks, invalid_update, view_broken
     if isinstance(event, UiAction):
         if event.handler_id == "refuse":
             for _ in range(10):
@@ -57,11 +58,16 @@ def update(event):
             raise RuntimeError("The update handler failed")
         elif event.handler_id == "exit":
             raise SystemExit(0)
+        elif event.handler_id == "break-view":
+            view_broken = True
         elif event.handler_id == "work":
             clicks += 1
+            view_broken = False
     return []
 
 def view():
+    if view_broken:
+        raise RuntimeError("The view failed")
     if mode == "invalid" or invalid_update:
         return Text("First frame", size=float("nan"))
     return Column([
@@ -70,6 +76,7 @@ def view():
         Button("Send invalid text size", on_click="nonfinite"),
         Button("Send guest words", on_click="guest-words"),
         Button("Raise in handler", on_click="raise"),
+        Button("Break the view", on_click="break-view"),
         Button("Exit plugin", on_click="exit"),
         Button("Refresh report", on_click="work"),
     ])
@@ -301,6 +308,49 @@ fn python_plugin_errors_preserve_the_report_until_reload() {
         wait_for_plugin_label(&mut h, "Report ready (0)");
         assert!(h.harness().query_by_label("Copy plugin error").is_none());
     }
+}
+
+/// Stint 1900: a handler that raises costs its own click, not the plugin.
+#[test]
+fn python_plugin_keeps_working_after_its_handler_raises() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Raise in handler").click();
+    wait_for_plugin_label(
+        &mut h,
+        "First Render Refusal says: The update handler failed",
+    );
+    assert!(h.pane_has_label(pane, "Report ready (0)"));
+    h.harness().get_by_label("Refresh report").click();
+    wait_for_plugin_label(&mut h, "Report ready (1)");
+    assert!(
+        h.harness().query_by_label("Reload plugin").is_some(),
+        "a later success does not clear the error"
+    );
+    h.harness().get_by_label("Raise in handler").click();
+    wait_for_plugin_label(
+        &mut h,
+        "This plugin hit an error. Showing the last view that worked. (2 errors)",
+    );
+    h.harness().get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(h.harness().query_by_label("Reload plugin").is_none());
+    h.harness().get_by_label("Refresh report").click();
+    wait_for_plugin_label(&mut h, "Report ready (2)");
+}
+
+/// The same for `view`: the last view stays until one renders again.
+#[test]
+fn python_plugin_keeps_its_last_view_while_view_raises() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+    wait_for_plugin_label(&mut h, "Report ready (0)");
+    h.harness().get_by_label("Break the view").click();
+    wait_for_plugin_label(&mut h, "First Render Refusal says: The view failed");
+    assert!(h.pane_has_label(pane, "Report ready (0)"));
+    h.harness().get_by_label("Refresh report").click();
+    wait_for_plugin_label(&mut h, "Report ready (1)");
 }
 
 #[test]

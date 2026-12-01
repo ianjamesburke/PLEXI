@@ -377,3 +377,169 @@ fn relaunch_after_a_fatal_error_services_the_new_guest() {
     assert_eq!(pane.display_name(), "healthy again");
     assert_eq!(pane.dropped_after_fatal, None);
 }
+
+fn plugin_error(message: &str) -> Value {
+    json!({
+        "type": "plugin_error",
+        "phase": "update",
+        "file": "main.py",
+        "line": 3,
+        "exception": "ValueError",
+        "message": message,
+        "traceback": "Traceback (most recent call last):\nValueError\n",
+    })
+}
+
+/// Stint 1900: an exception the plugin outlives goes to the strip, and the
+/// pane keeps serving the guest.
+#[test]
+fn live_pane_keeps_running_after_a_plugin_error() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let mut pane = launch_test_pane(app.path());
+    let frame_id = pane
+        .frame_scheduler
+        .poll_render(std::time::Instant::now())
+        .expect("host render frame");
+    pane.handle_decoded_tree(Some(frame_id), test_tree());
+
+    pane.handle_message(plugin_error("bad row"));
+
+    assert_eq!(pane.error(), None);
+    assert_eq!(pane.dropped_after_fatal, None);
+    let failure = pane.failures.latest.as_ref().expect("one notice");
+    assert_eq!(
+        failure.reason,
+        "plugin error in main.py:3 (update): ValueError: bad row"
+    );
+    assert_eq!(failure.guest_message.as_deref(), Some("bad row"));
+    assert!(failure.text.contains("Traceback"), "{}", failure.text);
+
+    pane.handle_message(json!({"type": "frame_done", "frame_id": frame_id}));
+    assert!(pane.tree.is_some(), "the frame in flight still commits");
+    assert_eq!(pane.lifecycle(), ("running", None));
+    pane.handle_message(json!({"type": "set_title", "title": "still serving"}));
+    assert_eq!(pane.display_name(), "still serving");
+    pane.handle_message(json!({"type": "schedule_render", "after_ms": 0}));
+    assert!(pane
+        .frame_scheduler
+        .poll_render(std::time::Instant::now())
+        .is_some());
+}
+
+#[test]
+fn sixty_identical_plugin_errors_are_one_strip_and_a_bounded_log() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let mut pane = launch_test_pane(app.path());
+    let logs = crate::testing::test_log::capture();
+    for _ in 0..60 {
+        pane.handle_message(plugin_error("every event"));
+    }
+    assert_eq!(pane.failures.latest.as_ref().map(|f| f.count), Some(60));
+    assert_eq!(pane.error(), None);
+    let records: Vec<_> = logs
+        .records()
+        .into_iter()
+        .filter(|(level, _)| *level <= log::Level::Info)
+        .collect();
+    let survived = "plugin::test.fatal-error: keeps running after its own error";
+    assert_eq!(
+        records
+            .iter()
+            .filter(|(level, line)| *level == log::Level::Info && line == survived)
+            .count(),
+        1,
+        "one info trace per strip: {records:?}"
+    );
+    let reports = records
+        .iter()
+        .filter(|(_, line)| line.contains("every event"))
+        .count();
+    // The first report, plus a repeat summary only if two seconds passed.
+    assert!(reports <= 2, "{records:?}");
+}
+
+#[test]
+fn a_malformed_plugin_error_is_reported_and_does_not_stop_the_plugin() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let mut pane = launch_test_pane(app.path());
+    pane.handle_message(json!({"type": "plugin_error", "phase": "update"}));
+    assert_eq!(pane.error(), None);
+    let failure = pane.failures.latest.as_ref().expect("one notice");
+    assert!(
+        failure.reason.contains("malformed error report"),
+        "{}",
+        failure.reason
+    );
+}
+
+/// The first frame after a reload ends the reload; it does not answer for an
+/// `update` that raised on the way to it.
+#[test]
+fn a_plugin_error_before_the_first_reloaded_frame_stays_on_the_strip() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let mut pane = launch_test_pane(app.path());
+    pane.handle_message(plugin_error("old guest"));
+    pane.relaunch_for_test().expect("relaunch");
+    assert!(pane.failures.latest.is_none(), "reload resets the strip");
+
+    let frame_id = pane
+        .frame_scheduler
+        .poll_render(std::time::Instant::now())
+        .expect("host render frame");
+    pane.handle_message(plugin_error("new guest"));
+    pane.handle_decoded_tree(Some(frame_id), test_tree());
+    pane.handle_message(json!({"type": "frame_done", "frame_id": frame_id}));
+
+    assert!(!pane.failures.reloading);
+    assert!(!pane.awaiting_reload_frame);
+    let failure = pane.failures.latest.as_ref().expect("the error stays");
+    assert_eq!(
+        (failure.guest_message.as_deref(), failure.count),
+        (Some("new guest"), 1)
+    );
+}
+
+/// `plugin check` and `view render` still fail on an error a live pane
+/// outlives, whichever call raised it.
+#[test]
+fn headless_run_fails_on_an_update_that_raises() {
+    let source = "from plexi_sdk.ui import Text\n\
+        def init(size, args):\n    return []\n\
+        def update(event):\n    raise ValueError(\"broken handler\")\n\
+        def view():\n    return Text(\"ok\")\n";
+    assert_leads_with(
+        &headless_failure(source, &[]),
+        "plugin error in main.py:5 (update): ValueError: broken handler",
+    );
+}
+
+#[test]
+fn headless_click_fails_on_the_handler_that_raises() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    std::fs::write(
+        app.path().join("main.py"),
+        "from plexi_sdk.events import UiAction\n\
+        from plexi_sdk.ui import Text\n\
+        def init(size, args):\n    return []\n\
+        def update(event):\n\
+        \x20   if isinstance(event, UiAction) and event.handler_id == \"boom\":\n\
+        \x20       raise ValueError(\"broken handler\")\n\
+        \x20   return []\n\
+        def view():\n    return Text(\"ok\")\n",
+    )
+    .expect("write entry");
+    let handlers = ["fine".to_string(), "boom".to_string()];
+    let (_, outcomes) = run_headless_ui_action_sequence(
+        &launch_config(app.path()),
+        (320.0, 240.0),
+        None,
+        &handlers,
+    )
+    .expect("the first frame renders");
+    assert!(outcomes[0].1.is_ok());
+    let error = outcomes[1].1.as_ref().expect_err("the click must fail");
+    assert_leads_with(
+        &error.to_string(),
+        "plugin error in main.py:7 (update): ValueError: broken handler",
+    );
+}

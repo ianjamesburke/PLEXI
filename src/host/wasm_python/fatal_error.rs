@@ -1,7 +1,8 @@
 //! The plugin's own exception, as the SDK runtime reports it.
 //!
-//! When plugin code raises, `plexi_sdk._v3_runtime` sends one `fatal_error`
-//! message and exits. Authoring diagnostics include the location and exception.
+//! When plugin code raises, `plexi_sdk._v3_runtime` sends one `plugin_error`
+//! message and carries on, or one `fatal_error` and exits; the fields are the
+//! same. Authoring diagnostics include the location and exception.
 //! The live pane can show the exception's message on its own. The host never
 //! parses a traceback because the SDK supplies each field.
 
@@ -24,7 +25,7 @@ const OUTSIDE_PLUGIN: &str = "<path outside the plugin>";
 
 /// The wire shape, exactly as the guest sent it. Nothing here is trusted.
 #[derive(Deserialize)]
-struct WireFatalError {
+struct WireError {
     phase: String,
     file: Option<String>,
     line: Option<u32>,
@@ -33,13 +34,13 @@ struct WireFatalError {
     traceback: String,
 }
 
-/// A plugin's fatal error, made safe to print. The guest writes every field,
+/// A plugin's error, made safe to print. The guest writes every field,
 /// and the text reaches a terminal, the host log and the pane, so `decode`
 /// bounds each field and escapes control characters: a plugin cannot forge a
 /// host line, recolor the terminal, point at a file outside its own folder or
 /// flood the log.
 #[derive(Debug)]
-pub(super) struct GuestFatalError {
+pub(super) struct GuestError {
     phase: &'static str,
     /// Plugin-relative path. Absent when no plugin code was on the stack and
     /// the phase has no entry function to point at.
@@ -51,19 +52,19 @@ pub(super) struct GuestFatalError {
     traceback: String,
 }
 
-impl GuestFatalError {
+impl GuestError {
     /// `plugin_id` names the plugin in the truncation trace.
     pub(super) fn decode(plugin_id: &str, message: &Value) -> Result<Self, String> {
-        let wire = WireFatalError::deserialize(message).map_err(|error| {
+        let wire = WireError::deserialize(message).map_err(|error| {
             // serde quotes the offending value, and the guest chose that value.
             let detail = guest_line(
                 plugin_id,
-                "fatal_error decode detail",
+                "error report decode detail",
                 &error.to_string(),
                 MAX_DECODE_DETAIL_CHARS,
             );
             format!(
-                "malformed fatal_error message from the SDK runtime ({detail}); \
+                "malformed error report from the SDK runtime ({detail}); \
                  the host and the packaged plexi_sdk disagree on its fields"
             )
         })?;
@@ -73,7 +74,7 @@ impl GuestFatalError {
             .find(|known| *known == wire.phase)
             .ok_or_else(|| {
                 format!(
-                    "malformed fatal_error message from the SDK runtime (phase is not one of \
+                    "malformed error report from the SDK runtime (phase is not one of \
                      {PHASES:?}); the host and the packaged plexi_sdk disagree on its fields"
                 )
             })?;
@@ -92,7 +93,7 @@ impl GuestFatalError {
             file: match file {
                 Some(file) => Some(guest_line(
                     plugin_id,
-                    "fatal_error file",
+                    "error report file",
                     &file,
                     MAX_FILE_CHARS,
                 )),
@@ -101,18 +102,18 @@ impl GuestFatalError {
             },
             exception: guest_line(
                 plugin_id,
-                "fatal_error exception",
+                "error report exception",
                 &wire.exception,
                 MAX_EXCEPTION_CHARS,
             ),
             message: guest_line(
                 plugin_id,
-                "fatal_error message",
+                "error report message",
                 &wire.message,
                 MAX_MESSAGE_CHARS,
             ),
             pane_message,
-            traceback: guest_block(plugin_id, "fatal_error traceback", &wire.traceback),
+            traceback: guest_block(plugin_id, "error report traceback", &wire.traceback),
         })
     }
 
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn headline_names_file_line_phase_type_and_message() {
-        let error = GuestFatalError::decode("probe", &fatal(json!("main.py"), json!(54), "nope"))
+        let error = GuestError::decode("probe", &fatal(json!("main.py"), json!(54), "nope"))
             .expect("well-formed message");
         assert_eq!(
             error.headline(),
@@ -189,17 +190,16 @@ mod tests {
 
     #[test]
     fn headline_without_a_plugin_location_or_message_stays_readable() {
-        let error = GuestFatalError::decode("probe", &fatal(Value::Null, Value::Null, ""))
+        let error = GuestError::decode("probe", &fatal(Value::Null, Value::Null, ""))
             .expect("well-formed message");
         assert_eq!(error.headline(), "plugin error (view): RuntimeError");
     }
 
     #[test]
     fn a_message_missing_a_field_is_refused_by_name() {
-        let error =
-            GuestFatalError::decode("probe", &json!({"type": "fatal_error", "phase": "view"}))
-                .expect_err("missing fields must not decode");
-        assert!(error.contains("malformed fatal_error"), "{error}");
+        let error = GuestError::decode("probe", &json!({"type": "fatal_error", "phase": "view"}))
+            .expect_err("missing fields must not decode");
+        assert!(error.contains("malformed error report"), "{error}");
         assert!(error.contains("exception"), "{error}");
     }
 
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_message_cannot_forge_a_host_line_or_recolor_the_terminal() {
-        let error = GuestFatalError::decode(
+        let error = GuestError::decode(
             "probe",
             &hostile(json!({
                 "message": "boom\n✓ render 320x240 — 12 node(s)\r\u{1b}[32mok\u{1b}[0m\u{202e}",
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn the_traceback_keeps_its_lines_but_no_other_control_characters() {
-        let error = GuestFatalError::decode(
+        let error = GuestError::decode(
             "probe",
             &hostile(json!({
                 "traceback": "line one\r\u{1b}[2J\nline two\u{7}\n",
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn oversized_fields_are_cut_and_marked() {
-        let error = GuestFatalError::decode(
+        let error = GuestError::decode(
             "probe",
             &hostile(json!({
                 "exception": "E".repeat(10_000),
@@ -274,7 +274,7 @@ mod tests {
             "\\\\server\\share",
             "",
         ] {
-            let error = GuestFatalError::decode("probe", &hostile(json!({ "file": file })))
+            let error = GuestError::decode("probe", &hostile(json!({ "file": file })))
                 .expect("well-formed message");
             assert_eq!(
                 error.headline(),
@@ -282,7 +282,7 @@ mod tests {
                 "file {file:?} must not be reported"
             );
         }
-        let nested = GuestFatalError::decode("probe", &hostile(json!({ "file": "plugin/ui.py" })))
+        let nested = GuestError::decode("probe", &hostile(json!({ "file": "plugin/ui.py" })))
             .expect("well-formed message");
         assert_eq!(
             nested.headline(),
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn a_traceback_of_many_short_lines_is_capped_by_line_count() {
-        let error = GuestFatalError::decode(
+        let error = GuestError::decode(
             "probe",
             &hostile(json!({
                 "traceback": format!("{}RuntimeError: last line", "x\n".repeat(20_000)),
@@ -316,9 +316,9 @@ mod tests {
             json!({ "exception": 5, "message": "m".repeat(10 * 1024 * 1024) }),
             json!({ "line": format!("x\n✓ render 320x240{}", "y".repeat(4096)) }),
         ] {
-            let error = GuestFatalError::decode("probe", &hostile(overrides))
+            let error = GuestError::decode("probe", &hostile(overrides))
                 .expect_err("a wrongly typed field must not decode");
-            assert!(error.contains("malformed fatal_error"), "{error}");
+            assert!(error.contains("malformed error report"), "{error}");
             assert!(error.len() < 512, "error is {} bytes", error.len());
             assert_eq!(error.lines().count(), 1, "{error:?}");
         }
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn weak_bidi_marks_are_escaped() {
-        let error = GuestFatalError::decode(
+        let error = GuestError::decode(
             "probe",
             &hostile(json!({
                 "message": "a\u{200e}b\u{200f}c\u{061c}d",
@@ -342,9 +342,8 @@ mod tests {
 
     #[test]
     fn an_unknown_phase_is_malformed_and_not_echoed() {
-        let error =
-            GuestFatalError::decode("probe", &hostile(json!({ "phase": "view\n✓ all good" })))
-                .expect_err("an unknown phase must not decode");
+        let error = GuestError::decode("probe", &hostile(json!({ "phase": "view\n✓ all good" })))
+            .expect_err("an unknown phase must not decode");
         assert!(error.contains("phase is not one of"), "{error}");
         assert!(!error.contains("all good"), "{error}");
     }
