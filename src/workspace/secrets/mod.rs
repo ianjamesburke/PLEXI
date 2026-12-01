@@ -92,7 +92,7 @@ pub use resolver::{
 
 pub use binding::{bind_workspace, BoundWorkspace, FolderAccess, HeldFolder};
 #[cfg(test)]
-pub(crate) use binding::{approve_workspace_for_test, workspace_account_for_test};
+pub(crate) use binding::{approve_workspace_for_test, git_for_test, workspace_account_for_test};
 
 pub(crate) use file::ensure_plugin_state_gitignore;
 pub use file::{init_workspace, write_default_route, write_terminal_env_inject};

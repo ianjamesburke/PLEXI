@@ -246,6 +246,22 @@ pub(crate) fn approve_workspace_for_test(root: &Path) -> BoundWorkspace {
     BoundWorkspace::for_test(&cfg.id, &crate::platform::path::canonical_or_self(root))
 }
 
+/// Run git in a fixture, with no configuration but the fixture's own.
+#[cfg(test)]
+pub(crate) fn git_for_test(dir: &Path, args: &[&str]) {
+    let output = plexi_distribution::bounded::git()
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .run(
+            "fixture git",
+            crate::testing::load_aware_timeout(std::time::Duration::from_secs(20)),
+        );
+    assert!(output.is_ok(), "git {args:?}: {output:?}");
+}
+
 /// The account a fixture stores a value under.
 #[cfg(test)]
 pub(crate) fn workspace_account_for_test(id: &str, name: &str) -> String {

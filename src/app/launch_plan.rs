@@ -3179,6 +3179,44 @@ mod tests {
         );
     }
 
+    /// Stint 1887: a git worktree of an approved checkout needs no click; a
+    /// fresh clone of it does.
+    #[test]
+    fn launch_plan_terminal_secrets_follow_a_git_worktree_but_not_a_clone() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let main = parent.path().join(format!("main-{}", uuid::Uuid::new_v4()));
+        let (worktree, clone) = (parent.path().join("worktree"), parent.path().join("clone"));
+        let secret = "PLEXI_TEST_WORKTREE_SECRET_1887";
+        terminal_secret_workspace(&main, secret);
+        crate::workspace::secrets::git_for_test(&main, &["init", "-q"]);
+        // The router is ignored by default; a project may commit it.
+        crate::workspace::secrets::git_for_test(&main, &["add", "-f", "."]);
+        crate::workspace::secrets::git_for_test(&main, &["commit", "-qm", "x"]);
+        let path = worktree.to_str().unwrap();
+        crate::workspace::secrets::git_for_test(&main, &["worktree", "add", "-q", path]);
+        crate::workspace::secrets::git_for_test(
+            parent.path(),
+            &["clone", "-q", main.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+
+        h.app.set_context_root(worktree.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        let env = launch_observed(&mut h, &launch).env;
+        assert_eq!(
+            env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE),
+            "a worktree of the approved checkout needs no click"
+        );
+        assert!(folder_asks(&h).is_empty());
+
+        h.app.set_context_root(clone.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
+        assert_eq!(folder_asks(&h).len(), 1);
+    }
+
     /// An agent pane gets no workspace secret, in the original or in a copy.
     #[test]
     fn launch_plan_terminal_secrets_never_reach_an_agent_pane_in_original_or_copy() {
