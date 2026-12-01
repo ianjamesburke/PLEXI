@@ -778,6 +778,8 @@ mod tests {
         });
         pane.relaunch_for_test().unwrap();
         wait_for_python_state(&mut pane, 60, |pane| pane.display_name() == "2");
+        // Keys reach a reloaded guest only once its first view replaces the kept one.
+        wait_for_python_state(&mut pane, 10, |pane| pane.lifecycle().0 == "running");
 
         pane.handle_key(&PlexiInput::synthetic(
             vec![egui::Event::Key {
