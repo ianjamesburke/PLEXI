@@ -47,16 +47,28 @@ fn hostile(repo: &Repo, name: &str, dot_git: &str) -> PathBuf {
 fn a_worktree_is_proven_from_the_main_checkout_and_from_a_sibling() {
     let repo = repo();
     let sibling = repo.root.join("sibling");
-    git(&repo.main, &["worktree", "add", "-q", sibling.to_str().unwrap()]);
+    git(
+        &repo.main,
+        &["worktree", "add", "-q", sibling.to_str().unwrap()],
+    );
     assert!(is_worktree_of(&repo.main, &repo.tree));
     assert!(is_worktree_of(&repo.tree, &sibling));
-    assert!(!is_worktree_of(&repo.tree, &repo.main), "a main checkout asks");
+    assert!(
+        !is_worktree_of(&repo.tree, &repo.main),
+        "a main checkout asks"
+    );
     assert!(!is_worktree_of(&repo.main, &repo.main));
 
     let relative = repo.root.join("relative");
     git(
         &repo.main,
-        &["worktree", "add", "-q", "--relative-paths", relative.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            relative.to_str().unwrap(),
+        ],
     );
     assert!(is_worktree_of(&repo.main, &relative));
 }
@@ -68,14 +80,21 @@ fn a_folder_that_only_claims_to_be_a_worktree_is_not() {
     let record = repo.record();
     let claim = format!("gitdir: {}\n", record.display());
     let copy = hostile(&repo, "copy", &claim);
-    assert!(!is_worktree_of(&repo.main, &copy), "the record names another folder");
+    assert!(
+        !is_worktree_of(&repo.main, &copy),
+        "the record names another folder"
+    );
 
     // A whole record of its own, naming the approved repository.
     let own = hostile(&repo, "own", "");
     let fake = own.join("worktrees/x");
     std::fs::create_dir_all(&fake).unwrap();
     std::fs::write(own.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
-    std::fs::write(fake.join("gitdir"), format!("{}\n", own.join(".git").display())).unwrap();
+    std::fs::write(
+        fake.join("gitdir"),
+        format!("{}\n", own.join(".git").display()),
+    )
+    .unwrap();
     std::fs::write(
         fake.join("commondir"),
         format!("{}\n", repo.main.join(".git").display()),
@@ -87,10 +106,7 @@ fn a_folder_that_only_claims_to_be_a_worktree_is_not() {
     let escape = hostile(&repo, "escape", "");
     std::fs::write(
         escape.join(".git"),
-        format!(
-            "gitdir: {}/../../../../own/worktrees/x\n",
-            record.display()
-        ),
+        format!("gitdir: {}/../../../../own/worktrees/x\n", record.display()),
     )
     .unwrap();
     assert!(!is_worktree_of(&repo.main, &escape));
@@ -98,15 +114,36 @@ fn a_folder_that_only_claims_to_be_a_worktree_is_not() {
     let clone = repo.root.join("clone");
     git(
         &repo.root,
-        &["clone", "-q", repo.main.to_str().unwrap(), clone.to_str().unwrap()],
+        &[
+            "clone",
+            "-q",
+            repo.main.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
     );
-    assert!(!is_worktree_of(&repo.main, &clone), "a clone has its own repository");
+    assert!(
+        !is_worktree_of(&repo.main, &clone),
+        "a clone has its own repository"
+    );
     let inside = repo.main.join("vendor");
     std::fs::create_dir(&inside).unwrap();
-    assert!(!is_worktree_of(&repo.main, &inside), "a folder inside is not one");
-    for odd in ["", "gitdir: \n", "gitdir: /\n", "gitdir: .\n", &"x".repeat(9000)] {
+    assert!(
+        !is_worktree_of(&repo.main, &inside),
+        "a folder inside is not one"
+    );
+    for odd in [
+        "",
+        "gitdir: \n",
+        "gitdir: /\n",
+        "gitdir: .\n",
+        &"x".repeat(9000),
+    ] {
         std::fs::write(copy.join(".git"), odd).unwrap();
-        assert!(!is_worktree_of(&repo.main, &copy), "{:?}", &odd[..odd.len().min(20)]);
+        assert!(
+            !is_worktree_of(&repo.main, &copy),
+            "{:?}",
+            &odd[..odd.len().min(20)]
+        );
     }
 }
 
@@ -143,21 +180,37 @@ fn each_direction_is_needed() {
     let repo = repo();
     let gitdir = repo.record().join("gitdir");
     let back = std::fs::read(&gitdir).unwrap();
-    std::fs::write(&gitdir, format!("{}/.git\n", repo.root.join("other").display())).unwrap();
-    assert!(!is_worktree_of(&repo.main, &repo.tree), "the record names another");
+    std::fs::write(
+        &gitdir,
+        format!("{}/.git\n", repo.root.join("other").display()),
+    )
+    .unwrap();
+    assert!(
+        !is_worktree_of(&repo.main, &repo.tree),
+        "the record names another"
+    );
     std::fs::write(&gitdir, back).unwrap();
 
     let dot_git = repo.tree.join(".git");
     let forth = std::fs::read(&dot_git).unwrap();
     std::fs::write(&dot_git, "gitdir: /nowhere/worktrees/tree\n").unwrap();
-    assert!(!is_worktree_of(&repo.main, &repo.tree), "the folder names another");
+    assert!(
+        !is_worktree_of(&repo.main, &repo.tree),
+        "the folder names another"
+    );
     std::fs::write(&dot_git, forth).unwrap();
     assert!(is_worktree_of(&repo.main, &repo.tree));
 
-    git(&repo.main, &["worktree", "remove", "--force", repo.tree.to_str().unwrap()]);
+    git(
+        &repo.main,
+        &["worktree", "remove", "--force", repo.tree.to_str().unwrap()],
+    );
     std::fs::create_dir(&repo.tree).unwrap();
     std::fs::write(&dot_git, format!("gitdir: {}\n", repo.record().display())).unwrap();
-    assert!(!is_worktree_of(&repo.main, &repo.tree), "removed from the repository");
+    assert!(
+        !is_worktree_of(&repo.main, &repo.tree),
+        "removed from the repository"
+    );
 }
 
 /// Git runs in the approved folder only, and not at all for a folder that
@@ -177,20 +230,23 @@ fn git_runs_only_in_the_approved_folder() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(
-        &fake,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let copy = hostile(
         &repo,
         "copy",
         &format!("gitdir: {}\n", repo.record().display()),
     );
     assert!(!is_worktree_of_with(fake.as_os_str(), &repo.main, &copy));
-    assert!(!calls.exists(), "git was not started for an unproven folder");
+    assert!(
+        !calls.exists(),
+        "git was not started for an unproven folder"
+    );
 
-    assert!(is_worktree_of_with(fake.as_os_str(), &repo.main, &repo.tree));
+    assert!(is_worktree_of_with(
+        fake.as_os_str(),
+        &repo.main,
+        &repo.tree
+    ));
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap(),
         format!(
@@ -227,7 +283,10 @@ fn a_followed_worktree_is_its_own_approved_row() {
     let store = InMemoryKeychain::new();
     store.set("plexi:ws-tree:NAME", "canary").unwrap();
     let monitor = PermissionMonitor::ephemeral();
-    assert!(bound(access(&monitor, &store, &repo.tree)).is_none(), "nothing is approved");
+    assert!(
+        bound(access(&monitor, &store, &repo.tree)).is_none(),
+        "nothing is approved"
+    );
     monitor.allow_secret_folder_for_test(&repo.main, "other-id");
     assert!(
         bound(access(&monitor, &store, &repo.tree)).is_none(),
@@ -237,12 +296,18 @@ fn a_followed_worktree_is_its_own_approved_row() {
     monitor.allow_secret_folder_for_test(&repo.main, "ws-tree");
     assert!(bound(access(&monitor, &store, &repo.tree)).is_some());
     assert!(monitor.host_records().pending().is_empty());
-    assert_eq!(monitor.secret_folder_decision(&repo.tree, "other-id"), Decision::Ask);
+    assert_eq!(
+        monitor.secret_folder_decision(&repo.tree, "other-id"),
+        Decision::Ask
+    );
     let mut folders = monitor.secret_folders("ws-tree");
     folders.sort();
     assert_eq!(folders, [repo.main.clone(), repo.tree.clone()]);
     let audit = monitor.host_records().audit();
-    let follows: Vec<_> = audit.iter().filter(|row| row.kind == "secret_folder_follow").collect();
+    let follows: Vec<_> = audit
+        .iter()
+        .filter(|row| row.kind == "secret_folder_follow")
+        .collect();
     assert_eq!(follows.len(), 1);
     assert!(follows[0].resource_id.contains("tree"));
 
@@ -255,7 +320,11 @@ fn a_followed_worktree_is_its_own_approved_row() {
 #[test]
 fn a_waiting_denied_or_removed_worktree_does_not_follow() {
     use crate::broker::gate::ApprovalChoice;
-    for choice in [None, Some(ApprovalChoice::Deny), Some(ApprovalChoice::DenyAlways)] {
+    for choice in [
+        None,
+        Some(ApprovalChoice::Deny),
+        Some(ApprovalChoice::DenyAlways),
+    ] {
         let repo = repo();
         let store = InMemoryKeychain::new();
         store.set("plexi:ws-tree:NAME", "canary").unwrap();
@@ -265,11 +334,16 @@ fn a_waiting_denied_or_removed_worktree_does_not_follow() {
         };
         held.ask(&monitor);
         if let Some(choice) = choice {
-            let id = monitor.host_records().pending()[0].pending_request_id.clone();
+            let id = monitor.host_records().pending()[0]
+                .pending_request_id
+                .clone();
             monitor.approve_pending(&id, choice).unwrap();
         }
         monitor.allow_secret_folder_for_test(&repo.main, "ws-tree");
-        assert!(bound(access(&monitor, &store, &repo.tree)).is_none(), "{choice:?}");
+        assert!(
+            bound(access(&monitor, &store, &repo.tree)).is_none(),
+            "{choice:?}"
+        );
     }
 
     let repo = repo();
@@ -285,7 +359,10 @@ fn a_waiting_denied_or_removed_worktree_does_not_follow() {
     held.ask(&monitor);
     assert_eq!(monitor.host_records().pending().len(), 1);
     monitor.allow_secret_folder_for_test(&repo.tree, "ws-tree");
-    assert!(bound(access(&monitor, &store, &repo.tree)).is_some(), "a click still allows it");
+    assert!(
+        bound(access(&monitor, &store, &repo.tree)).is_some(),
+        "a click still allows it"
+    );
 }
 
 /// A follow the audit or the store cannot keep is no follow.

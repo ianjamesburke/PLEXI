@@ -118,13 +118,15 @@ fn real(path: &Path) -> Option<PathBuf> {
 }
 
 fn is_plain(path: &Path, dir: bool) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        if dir {
-            meta.is_dir()
-        } else {
-            meta.is_file()
-        }
-    })
+    std::fs::symlink_metadata(path).is_ok_and(
+        |meta| {
+            if dir {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }
+        },
+    )
 }
 
 /// Whether git, run in `approved`, lists both folders as its worktrees.
@@ -145,7 +147,14 @@ fn listed(git: &OsStr, approved: &Path, folder: &Path) -> bool {
     }
     let output = helper
         .current_dir(approved)
-        .args(["-c", "core.fsmonitor=false", "worktree", "list", "--porcelain", "-z"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ])
         .run("git worktree list", GIT_LIMIT);
     let output = match output {
         Ok(output) => output.stdout,
