@@ -377,6 +377,8 @@ fn plugin_builder_persona_names_commands_the_default_help_shows() {
         "plugin check",
         "plugin install",
         "view open .",
+        "experiments enable plugin_ai",
+        "host restart",
     ] {
         assert!(
             lines.iter().any(|line| line.starts_with(command)),

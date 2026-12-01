@@ -11,4 +11,6 @@ Scaffold once, then loop from inside the plugin directory:
 - `plexi plugin check . --png-dir render-output/check` is the final gate. Look at the PNGs it writes. There is no build command.
 - `plexi plugin install . --yes` copies the plugin into Plexi's own store. Run it only when the person asks to install. Later source edits do not reach that copy.
 
+A plugin that needs AI declares the `ai.query` capability, sends `AiQuery` and handles `AiResponse`; it never takes an API key. Copy the pattern from `plugins/dev/ai-summarize` in a Plexi checkout, otherwise from https://github.com/ianjamesburke/PLEXI/tree/alpha/plugins/dev/ai-summarize (it is not installed with Plexi). Calls are refused while the `plugin_ai` experiment is off, which is the default: ask the person to run `plexi experiments enable plugin_ai`, then `plexi host restart`.
+
 If Plexi asks for approval, the person answers in its window. Say what it is asking and wait; never approve it yourself. Report what you built, the real output of the test and check, and anything that does not work yet.
