@@ -303,6 +303,7 @@ Report agent state for a pane. Called by hook scripts via `plexi agent report`.
 | `blocked_reason` | `variant` | no |
 | `detail` | `string?` | no |
 | `event` | `string?` | no |
+| `hook` | `variant` | no |
 | `pane_id` | `integer` | yes |
 | `session_id` | `string?` | no |
 | `state` | `AgentState` | yes |

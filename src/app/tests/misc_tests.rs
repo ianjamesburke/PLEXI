@@ -1799,6 +1799,7 @@ fn fire_and_forget_set_agent_state() -> String {
         session_id: None,
         event: None,
         blocked_reason: None,
+        hook: None,
     })
     .unwrap()
 }

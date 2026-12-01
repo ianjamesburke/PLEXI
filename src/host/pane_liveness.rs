@@ -245,7 +245,8 @@ fn evaluate_inactive_claim(
 pub fn compute(pane: &Pane, stale_after_secs: Option<u64>) -> serde_json::Value {
     let claimed = claimed_state(pane);
     let observed = observed_state(pane);
-    let agent_state = pane.agent().map(|agent| &agent.state);
+    let agent = pane.effective_agent();
+    let agent_state = agent.as_ref().map(|agent| &agent.state);
     let stale = evaluate_stale_claim(&claimed, &observed, stale_after_secs);
     let inactive = evaluate_inactive_claim(&claimed, &observed, agent_state);
     log::info!(

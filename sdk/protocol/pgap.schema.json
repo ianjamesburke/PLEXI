@@ -13,6 +13,26 @@
           ],
           "type": "string"
         },
+        "AgentHookCall": {
+          "description": "The identity a harness hook payload carries.",
+          "properties": {
+            "agent_id": {
+              "description": "Set when the hook fired inside a subagent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "call": {
+              "description": "Digest of the tool name and input, so a permission prompt, which names\nno tool use id, can be told from another call of the same tool.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "AgentState": {
           "description": "Agent state reported by a hook script or restored by the workspace.",
           "enum": [
@@ -1162,6 +1182,17 @@
                 "string",
                 "null"
               ]
+            },
+            "hook": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentHookCall"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which part of the harness the hook fired in; absent for other reports."
             },
             "pane_id": {
               "format": "uint64",

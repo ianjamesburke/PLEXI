@@ -130,6 +130,7 @@ impl PlexiApp {
         crate::platform::logging::time_drain("drain_pane_cmd_channel", || {
             self.drain_pane_cmd_channel()
         });
+        self.sync_person_waits();
         if let Some((reply, restart)) = self.quit_coordinator.take_host_stop() {
             crate::app::quit::trace("host_stop_received");
             self.request_host_stop(reply, restart);

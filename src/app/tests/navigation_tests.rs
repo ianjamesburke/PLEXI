@@ -602,6 +602,7 @@ fn pane_info_and_list_include_agent_state() {
         session_id: Some("session-33".to_string()),
         event: None,
         blocked_reason: None,
+        hook: None,
     });
     h.app.drain_pane_cmd_channel();
 
@@ -684,6 +685,7 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
         session_id: None,
         event: None,
         blocked_reason: None,
+        hook: None,
     });
     h.inject_ipc(plexi_protocol::HostRequest::SetAgentState {
         pane_id: terminal_pane,
@@ -693,6 +695,7 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
         session_id: None,
         event: None,
         blocked_reason: None,
+        hook: None,
     });
     h.app.drain_pane_cmd_channel();
 

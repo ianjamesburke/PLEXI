@@ -14440,6 +14440,7 @@ mod agent_boot {
             session_id: None,
             event: None,
             blocked_reason: None,
+            hook: None,
         });
     }
 
@@ -17247,6 +17248,11 @@ mod pane_lifecycle_events {
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
         let mut h = HostHarness::new();
         let master_pane = h.add_focused_terminal();
+        crate::testing::agent_submission_tests::set_agent(
+            &mut h,
+            master_pane,
+            plexi_protocol::AgentState::Working,
+        );
         let dir = tempfile::tempdir().unwrap();
         let mon = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             .unwrap();
@@ -17387,6 +17393,11 @@ mod pane_lifecycle_events {
         let mut h = HostHarness::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let master_pane = h.add_focused_terminal();
+        crate::testing::agent_submission_tests::set_agent(
+            &mut h,
+            master_pane,
+            plexi_protocol::AgentState::Working,
+        );
         let parent_ctx_id = h.app.router.active().context_id;
 
         let spawn_worker = |h: &mut HostHarness, role: &str| -> (u64, u64) {
@@ -18554,6 +18565,7 @@ mod agent_state_restoration_tests {
             session_id: Some("sess-claude-0803".to_string()),
             event: Some("PreToolUse".to_string()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         assert!(
@@ -18724,6 +18736,7 @@ mod agent_state_restoration_tests {
                                 tail_preview: Some(
                                     "Compiling plexi v0.9.0\nRunning tests...".to_string(),
                                 ),
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -18799,6 +18812,7 @@ mod agent_state_restoration_tests {
                             pending_child_results: Vec::new(),
                             ephemeral: false,
                             tail_preview: Some("Waiting on parent answer".to_string()),
+                            turn_since_completed: false,
                             standby_scrollback_tail: Some(vec![
                                 "Waiting on parent answer".to_string(),
                                 "".to_string(),
@@ -18849,6 +18863,7 @@ mod agent_state_restoration_tests {
                             pending_child_results: Vec::new(),
                             ephemeral: true,
                             tail_preview: Some("Done.".to_string()),
+                            turn_since_completed: false,
                             standby_scrollback_tail: None,
                         }),
                     }],
@@ -19073,6 +19088,7 @@ mod agent_state_restoration_tests {
             pending_child_results: Vec::new(),
             ephemeral: false,
             tail_preview: None,
+            turn_since_completed: false,
             standby_scrollback_tail: Some(vec!["saved line".to_string()]),
         });
 
@@ -19169,6 +19185,7 @@ mod agent_state_restoration_tests {
             pending_child_results: Vec::new(),
             ephemeral: false,
             tail_preview: None,
+            turn_since_completed: false,
             standby_scrollback_tail: Some(vec!["saved line".to_string()]),
         });
 
@@ -19235,6 +19252,7 @@ mod agent_state_restoration_tests {
             session_id: Some("pi-sess-900".into()),
             event: Some("SessionEnd".into()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -19410,6 +19428,7 @@ mod agent_state_restoration_tests {
                                 pending_child_results: Vec::new(),
                                 ephemeral: false,
                                 tail_preview: None,
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -19447,6 +19466,7 @@ mod agent_state_restoration_tests {
                                 pending_child_results: Vec::new(),
                                 ephemeral: false,
                                 tail_preview: None,
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -19484,6 +19504,7 @@ mod agent_state_restoration_tests {
                                 pending_child_results: Vec::new(),
                                 ephemeral: false,
                                 tail_preview: None,
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -19533,6 +19554,7 @@ mod agent_state_restoration_tests {
                                 pending_child_results: Vec::new(),
                                 ephemeral: false,
                                 tail_preview: None,
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -19570,6 +19592,7 @@ mod agent_state_restoration_tests {
                                 pending_child_results: Vec::new(),
                                 ephemeral: false,
                                 tail_preview: None,
+                                turn_since_completed: false,
                                 standby_scrollback_tail: None,
                             }),
                         },
@@ -19621,6 +19644,7 @@ mod agent_state_restoration_tests {
             session_id: None,
             event: Some("session_start".to_string()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
         h.inject_ipc(HostRequest::SetAgentState {
@@ -19631,6 +19655,7 @@ mod agent_state_restoration_tests {
             session_id: None,
             event: Some("session_shutdown".to_string()),
             blocked_reason: None,
+            hook: None,
         });
         h.hidden_frame();
 
@@ -21495,6 +21520,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
         session_id: Some("lead-sess-1".into()),
         event: Some("Stop".into()),
         blocked_reason: None,
+        hook: None,
     });
     h.hidden_frame();
 
@@ -21531,6 +21557,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
         session_id: Some("lead-sess-1".into()),
         event: Some("UserPromptSubmit".into()),
         blocked_reason: None,
+        hook: None,
     });
     h.hidden_frame();
 
@@ -21569,6 +21596,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
         session_id: Some("lead-sess-1".into()),
         event: Some("Stop".into()),
         blocked_reason: None,
+        hook: None,
     });
     h.hidden_frame();
     assert_eq!(
@@ -22036,6 +22064,7 @@ allow = ["pane.send"]
         session_id: None,
         event: Some("HarnessExit".to_string()),
         blocked_reason: None,
+        hook: None,
     });
     h.hidden_frame();
 
@@ -22148,6 +22177,7 @@ ask = ["pane.send"]
                         pending_child_results: Vec::new(),
                         ephemeral: false,
                         tail_preview: None,
+                        turn_since_completed: false,
                         standby_scrollback_tail: None,
                     }),
                 },
@@ -22829,6 +22859,7 @@ fn pane_tree_uses_title_and_script_pane_done_remains_completed() {
         session_id: None,
         event: Some("HarnessExit".to_string()),
         blocked_reason: None,
+        hook: None,
     });
     h.hidden_frame();
 
@@ -22967,6 +22998,7 @@ mod restore_followups_0983b {
                         pending_child_results: Vec::new(),
                         ephemeral: false,
                         tail_preview: None,
+                        turn_since_completed: false,
                         standby_scrollback_tail: Some(vec!["final output line".to_string()]),
                     }),
                 }],
@@ -23108,6 +23140,7 @@ mod restore_followups_0983b {
                 session_id: None,
                 event: None,
                 blocked_reason: None,
+                hook: None,
             });
             h.hidden_frame();
 
@@ -26210,6 +26243,7 @@ fn named_agent_focuses_standby_pane_without_waking_it() {
         pending_child_results: Vec::new(),
         ephemeral: false,
         tail_preview: None,
+        turn_since_completed: false,
         standby_scrollback_tail: Some(vec!["saved line".to_string()]),
     });
     h.app.pane_navigate(caller);

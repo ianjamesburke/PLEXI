@@ -1225,10 +1225,10 @@ impl PlexiApp {
         let mut state = CardState::Idle;
         for win in self.windows.iter().filter(|w| w.context_id == context_id) {
             for pane in win.panes.values() {
-                match pane.agent().map(|a| &a.state) {
-                    Some(&AgentState::Failed) => return CardState::Failed,
-                    Some(&AgentState::Working) => state = CardState::Working,
-                    Some(&AgentState::Completed) if state == CardState::Idle => {
+                match pane.effective_agent().map(|a| a.state) {
+                    Some(AgentState::Failed) => return CardState::Failed,
+                    Some(AgentState::Working) => state = CardState::Working,
+                    Some(AgentState::Completed) if state == CardState::Idle => {
                         state = CardState::Done
                     }
                     _ => {}

@@ -548,6 +548,13 @@ impl PlexiApp {
             state.state = AgentState::Working;
             state.detail = None;
         }
+        // With no agent above it, the question went to the person at that shell.
+        if parent.is_some() && !self.asks_parent_agent(pane_id) {
+            self.withdraw_agent_attention_items(
+                pane_id,
+                crate::broker::gate::AgentQuestionEnd::ShellMessage,
+            );
+        }
         let (message_id, _) = self.enqueue_pane_message(pane_id, parent, text.into());
         log::info!(
             "agent_message: parent={parent:?} child={pane_id} message_id={message_id} wait={wait}"

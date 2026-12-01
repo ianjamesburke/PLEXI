@@ -8,6 +8,7 @@ const CLAUDE_CODE_HOOK_EVENTS: &[&str] = &[
     "PermissionRequest",
     "PostToolUse",
     "PostToolBatch",
+    "SubagentStop",
     "Stop",
     "StopFailure",
     "SessionEnd",
@@ -3029,7 +3030,7 @@ pub fn agent_report_cli(
         agent,
         detail,
         session_id,
-        event,
+        (event, None),
         blocked_reason,
         super::CliDiagnostics::Stderr,
     )
@@ -3040,7 +3041,7 @@ fn agent_report(
     agent: &str,
     detail: Option<&str>,
     session_id: Option<&str>,
-    event: Option<&str>,
+    (event, hook): (Option<&str>, Option<plexi_protocol::AgentHookCall>),
     blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     diagnostics: super::CliDiagnostics,
 ) -> i32 {
@@ -3109,8 +3110,13 @@ fn agent_report(
     if let Some(reason) = blocked_reason {
         payload["blocked_reason"] = serde_json::json!(reason);
     }
+    // The pane's OSC 7501 state is the main agent's.
+    let in_subagent = hook.as_ref().is_some_and(|hook| hook.agent_id.is_some());
+    if let Some(hook) = hook.filter(|hook| *hook != Default::default()) {
+        payload["hook"] = serde_json::json!(hook);
+    }
     let code = super::send_to_socket_with_diagnostics(payload, diagnostics);
-    if code == 0 {
+    if code == 0 && !in_subagent {
         use crate::program_status::State;
         let (state, kind) = match normalized {
             "working" => (Some(State::Working), None),
@@ -3523,6 +3529,7 @@ pub(crate) struct HookReport {
     pub detail: Option<String>,
     pub session_id: Option<String>,
     pub event: String,
+    pub hook: plexi_protocol::AgentHookCall,
 }
 
 fn hook_str<'a>(input: &'a serde_json::Value, paths: &[&[&str]]) -> Option<&'a str> {
@@ -3614,6 +3621,8 @@ fn hook_tool_detail(input: &serde_json::Value) -> Option<String> {
 pub(crate) fn map_hook_payload(input: &serde_json::Value) -> Option<HookReport> {
     let event = hook_str(input, &[&["hook_event_name"]])?;
     let (state, with_tool) = match event {
+        // Only ends the subagent's own prompts; the host ignores it otherwise.
+        "SubagentStop" => ("working", false),
         "PreToolUse" | "tool_call" | "PostToolUse" | "PostToolBatch" | "tool_result" => {
             ("working", true)
         }
@@ -3633,7 +3642,23 @@ pub(crate) fn map_hook_payload(input: &serde_json::Value) -> Option<HookReport> 
         },
         session_id: hook_str(input, &[&["session_id"], &["sessionId"]]).map(str::to_string),
         event: event.to_string(),
+        hook: plexi_protocol::AgentHookCall {
+            agent_id: hook_str(input, &[&["agent_id"]]).map(str::to_string),
+            call: hook_call_digest(input),
+        },
     })
+}
+
+/// The tool call a payload is about, by its name and input.
+fn hook_call_digest(input: &serde_json::Value) -> Option<String> {
+    let call = serde_json::json!([input.get("tool_name")?, input.get("tool_input")?]);
+    match crate::broker::gate::fingerprint_args(&call.to_string()) {
+        Ok(digest) => Some(digest),
+        Err(error) => {
+            log::info!("agent_hook: tool call not identified: {error}");
+            None
+        }
+    }
 }
 
 /// `plexi agent hook-event [--agent <name>]` — read one harness hook payload
@@ -3665,7 +3690,7 @@ pub fn agent_hook_event_cli(agent: Option<&str>) -> i32 {
         &agent,
         report.detail.as_deref(),
         report.session_id.as_deref(),
-        Some(&report.event),
+        (Some(&report.event), Some(report.hook)),
         None,
         super::CliDiagnostics::LogOnly,
     );

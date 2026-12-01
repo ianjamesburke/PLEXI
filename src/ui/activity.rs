@@ -67,6 +67,7 @@ pub fn pane_state_color(pane: &crate::host::pane::Pane, colors: &Colors) -> Opti
         if terminal.agent.is_some()
             || terminal.reported_7501.is_some()
             || terminal.observed_agent.is_some()
+            || (terminal.is_agent_pane() && terminal.waits())
         {
             return ring(&terminal.effective_agent_state().0);
         }

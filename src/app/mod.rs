@@ -6134,7 +6134,7 @@ pub(crate) fn restore_workspace(
             let is_completed_ephemeral = saved_pane.agent_session.as_ref().is_some_and(|s| {
                 s.ephemeral
                     && (s.last_state == plexi_protocol::AgentState::Completed
-                        || saved_pane.slots.contains_key("completed"))
+                        || (!s.turn_since_completed && saved_pane.slots.contains_key("completed")))
             });
             if is_completed_ephemeral
                 && (!config.core_only.unwrap_or(false)
@@ -6565,7 +6565,9 @@ pub(crate) fn restore_workspace(
                                 pane.tail_preview = session.tail_preview.clone();
                                 pane.agent_completed = session.last_state
                                     == plexi_protocol::AgentState::Completed
-                                    || saved_pane.slots.contains_key("completed");
+                                    || (!session.turn_since_completed
+                                        && saved_pane.slots.contains_key("completed"));
+                                pane.turn_since_completed = session.turn_since_completed;
                                 pane.agent = Some(plexi_protocol::PaneAgentState {
                                     pane_id: saved_pane.id,
                                     state: session.last_state.clone(),
