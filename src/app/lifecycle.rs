@@ -736,24 +736,30 @@ impl PlexiApp {
         caller: super::launch_plan::LaunchCaller,
     ) -> serde_json::Value {
         let adapter = crate::cli::agent::harness_adapter(&record.harness);
-        let claude = adapter.filter(|adapter| adapter.harness == crate::cli::AgentHarness::Claude);
-        let resume_cmd = match record.session_id.as_deref() {
-            Some(sid) if !sid.trim().is_empty() => {
-                if let Some(adapter) = adapter {
-                    let flags = crate::cli::agent::resolved_session_harness_flags_in(
-                        record.config_name.as_deref(),
-                        adapter.harness,
-                        &crate::config::config_dir(),
-                        Some(&record.cwd),
-                    );
-                    adapter.resume_command_with_flags(sid, &flags)
-                } else {
-                    format!("{} --resume {}", record.harness, sid.trim())
-                }
+        let definition_source = crate::agent::source::DefinitionSource::recorded(
+            record.definition_source.as_ref(),
+            record.claude_memory.as_ref(),
+            record.spawned_by.as_deref(),
+        );
+        let session_id = record
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty());
+        let resume_cmd = match (adapter, session_id) {
+            (Some(adapter), _) => crate::cli::agent::RecordedAgent {
+                role: record.config_name.as_deref(),
+                harness: adapter.harness,
+                source: definition_source.clone(),
+                ephemeral: record.ephemeral,
+                cwd: Some(&record.cwd),
             }
-            _ => claude
-                .map(|adapter| adapter.binary.to_string())
-                .unwrap_or_else(|| record.harness.clone()),
+            .reopen(session_id, &crate::config::config_dir()),
+            (None, Some(sid)) => crate::cli::agent::ResumeCommand::plain(format!(
+                "{} --resume {sid}",
+                record.harness
+            )),
+            (None, None) => crate::cli::agent::ResumeCommand::plain(record.harness.clone()),
         };
         let role = record
             .config_name
@@ -789,10 +795,11 @@ impl PlexiApp {
                     record.config_name.as_deref(),
                     record.ephemeral,
                 )?;
-                let launch_command = crate::cli::agent::with_claude_resume_hooks(
+                let launch_command = crate::cli::agent::with_resume_hooks(
                     crate::cli::AgentHarness::parse(&record.harness),
-                    &resume_cmd,
-                    record.session_id.as_deref(),
+                    &resume_cmd.run,
+                    session_id,
+                    record.config_name.is_some(),
                     record.claude_memory.is_some(),
                 );
                 self.launch_agent_worker(
@@ -808,6 +815,7 @@ impl PlexiApp {
                         harness: &record.harness,
                         command: &launch_command,
                         claude_memory: record.claude_memory.clone(),
+                        definition_source,
                         task: record.summary.as_deref().unwrap_or_default(),
                         ephemeral: false,
                         result_schema: None,
@@ -823,7 +831,7 @@ impl PlexiApp {
                     if let Some(pane) = win.panes.get_mut(&new_pane_id) {
                         if let Some(t) = pane.as_terminal_mut() {
                             t.agent_session_id = record.session_id.clone();
-                            t.last_resumed_command = Some(resume_cmd.clone());
+                            t.last_resumed_command = Some(resume_cmd.shown.clone());
                             t.slots = record.slots.clone();
                             if let Some(ref mut a) = t.agent {
                                 a.session_id = record.session_id.clone();
@@ -848,7 +856,7 @@ impl PlexiApp {
                     "session_id": record.session_id,
                     "harness": record.harness,
                     "role": role,
-                    "command": resume_cmd,
+                    "command": resume_cmd.shown,
                     "cwd": record.cwd,
                 })
             }
@@ -6586,6 +6594,7 @@ impl PlexiApp {
                         t.agent_harness = None;
                         t.agent_role = None;
                         t.claude_memory = None;
+                        t.definition_source = None;
                         t.agent_session_id = None;
                         t.set_reported_7501(None);
                         log::info!("observed agent: pane {pane_id} returned to shell; cleared idle hand-launched agent");

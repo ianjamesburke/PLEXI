@@ -3449,7 +3449,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
             ("PLEXI_AGENT_ROLE".into(), "worker".into()),
             ("PLEXI_PARENT_PANE".into(), "6".into()),
             ("PLEXI_EPHEMERAL".into(), "1".into()),
-            ("PLEXI_RESUME_COMMAND".into(), "resume".into()),
             ("PLEXI_HOST_MCP_PORT".into(), "9999".into()),
             ("PLEXI_HOST_MCP_TOKEN".into(), "secret".into()),
             ("PLEXI_CHANNEL".into(), "beta".into()), // must be overridden, not inherited
@@ -3485,7 +3484,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         assert_eq!(map.get("PLEXI_AGENT_ROLE"), None);
         assert_eq!(map.get("PLEXI_PARENT_PANE"), None);
         assert_eq!(map.get("PLEXI_EPHEMERAL"), None);
-        assert_eq!(map.get("PLEXI_RESUME_COMMAND"), None);
         assert_eq!(map.get("PLEXI_HOST_MCP_PORT"), None);
         assert_eq!(map.get("PLEXI_HOST_MCP_TOKEN"), None);
         assert_eq!(map.get("PLEXI_CHANNEL"), Some(&"alpha"));

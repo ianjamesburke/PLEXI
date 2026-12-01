@@ -868,6 +868,7 @@ impl PlexiApp {
                     harness: &member.harness,
                     command: &command,
                     claude_memory: None,
+                    definition_source: Some(crate::agent::source::DefinitionSource::Unbound),
                     task: &task,
                     ephemeral: false,
                     result_schema: Some(run.team.schema()),

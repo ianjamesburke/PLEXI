@@ -114,6 +114,7 @@ pub(crate) struct AgentWorkerLaunch<'a> {
     pub(crate) harness: &'a str,
     pub(crate) command: &'a str,
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
+    pub(crate) definition_source: Option<crate::agent::source::DefinitionSource>,
     pub(crate) task: &'a str,
     pub(crate) ephemeral: bool,
     pub(crate) result_schema: Option<serde_json::Value>,
@@ -127,6 +128,7 @@ pub(crate) struct ConfiguredAgentLaunch {
     pub(crate) harness: crate::cli::AgentHarness,
     pub(crate) command: String,
     pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
+    pub(crate) definition_source: crate::agent::source::DefinitionSource,
     pub(crate) ephemeral: bool,
     pub(crate) result_schema: Option<serde_json::Value>,
 }
@@ -178,6 +180,8 @@ impl ConfiguredAgentLaunch {
         let adapter = resolve_harness_adapter(config)?;
         let ephemeral = ephemeral.unwrap_or(config.ephemeral);
         let result_schema = config.result_schema.clone();
+        let definition_source =
+            crate::agent::source::DefinitionSource::of(&definition, workspace.clone())?;
         let mut claude_memory = None;
         let mut prompt_memory = None;
         if !ephemeral {
@@ -201,6 +205,7 @@ impl ConfiguredAgentLaunch {
             harness: adapter.harness,
             command,
             claude_memory,
+            definition_source,
             ephemeral,
             result_schema,
         })
@@ -2791,8 +2796,16 @@ impl PlexiApp {
             (None, None) => crate::broker::pane_authority::GrantSource::OutsideProcess,
         });
         let resolved;
-        let (role, harness, command, ephemeral, result_schema, claude_memory, role_grant) =
-            match command {
+        let (
+            role,
+            harness,
+            command,
+            ephemeral,
+            result_schema,
+            claude_memory,
+            definition_source,
+            role_grant,
+        ) = match command {
                 WorkerCommand::Raw {
                     harness,
                     command,
@@ -2807,6 +2820,7 @@ impl PlexiApp {
                         command,
                         ephemeral,
                         result_schema,
+                        None,
                         None,
                         role_grant,
                     )
@@ -2834,6 +2848,7 @@ impl PlexiApp {
                         launch.ephemeral,
                         launch.result_schema.clone(),
                         launch.claude_memory.clone(),
+                        Some(launch.definition_source.clone()),
                         Some(launch.role.clone()),
                     )
                 }
@@ -2851,6 +2866,7 @@ impl PlexiApp {
                 harness,
                 command,
                 claude_memory,
+                definition_source,
                 task,
                 ephemeral,
                 result_schema,
@@ -2929,6 +2945,7 @@ impl PlexiApp {
             harness,
             command,
             claude_memory,
+            definition_source,
             task,
             ephemeral,
             result_schema,
@@ -3018,6 +3035,7 @@ impl PlexiApp {
         pane.agent_harness = Some(harness.to_string());
         pane.agent_role = Some(role.to_string());
         pane.claude_memory = claude_memory;
+        pane.definition_source = definition_source;
         pane.begin_agent_launch(crate::host::pane::AgentLaunchKind::Command);
         if let Ok(Some(posture)) = pane.permission_ceiling() {
             log::info!(

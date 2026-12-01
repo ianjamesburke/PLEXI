@@ -17294,7 +17294,10 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
         let info = read_json_response(&info_reply);
-        assert_eq!(info["resume_command"], "codex resume sess-77");
+        assert_eq!(
+            info["resume_command"],
+            "codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' resume sess-77"
+        );
         assert_eq!(info["parent_pane_id"], master_pane);
 
         // Tier 1 (`plexi agent ask`): worker transitions to Blocked, writes `question` slot,
@@ -18705,6 +18708,7 @@ mod agent_state_restoration_tests {
                                 claude_memory: Some(serde_json::from_value(
                                     serde_json::json!({"scope": "global", "agent_id": "lead"}),
                                 ).unwrap()),
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: Some("sess-active-10".to_string()),
                                 last_state: AgentState::Working,
@@ -18781,6 +18785,7 @@ mod agent_state_restoration_tests {
                             harness: "codex".to_string(),
                             config_name: Some("worker".to_string()),
                             claude_memory: None,
+                            definition_source: None,
                             permission_posture: None,
                             session_id: Some("thread-bg-20".to_string()),
                             last_state: AgentState::Blocked,
@@ -18830,6 +18835,7 @@ mod agent_state_restoration_tests {
                             harness: "pi".to_string(),
                             config_name: Some("scout".to_string()),
                             claude_memory: None,
+                            definition_source: None,
                             permission_posture: None,
                             session_id: Some("pi-done-30".to_string()),
                             last_state: AgentState::Completed,
@@ -18892,7 +18898,7 @@ mod agent_state_restoration_tests {
         assert_claude_memory_command(
             active_term.last_resumed_command.as_deref().unwrap(),
             &recorded_memory,
-            " --verbose --resume sess-active-10",
+            " --verbose --append-system-prompt '<AGENT.md>' --resume sess-active-10",
         );
         assert!(recorded_memory.is_dir());
         assert!(!tmp.path().join(".plexi/agent_memory/lead").exists());
@@ -18902,10 +18908,20 @@ mod agent_state_restoration_tests {
             let (command, _) = launch
                 .split_once("; exec ")
                 .expect("interactive shell suffix");
+            let (definition, _) =
+                crate::cli::agent::resolve_agent_definition_in("lead", profile_dir.path(), None)
+                    .unwrap();
+            let instructions = format!(
+                "Resume with the configured flags.\n\n{}",
+                crate::cli::agent::format_worker_contract(&definition, None)
+            )
+            .replace('\'', "'\\''");
             assert_claude_memory_command(
                 command,
                 &recorded_memory,
-                " --verbose --resume sess-active-10",
+                &format!(
+                    " --verbose --append-system-prompt '{instructions}' --resume sess-active-10"
+                ),
             );
         }
         assert_eq!(
@@ -19008,7 +19024,9 @@ mod agent_state_restoration_tests {
         );
         assert_eq!(
             bg_term_after.last_resumed_command.as_deref(),
-            Some("codex --verbose resume thread-bg-20")
+            Some(
+                "codex --verbose --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' -c 'developer_instructions=<AGENT.md>' resume thread-bg-20"
+            )
         );
         // Stint 1396: the wake records its launch, so the agent stays running
         // between leaving Standby and the first tick that sees it.
@@ -19041,6 +19059,7 @@ mod agent_state_restoration_tests {
             harness: "codex".to_string(),
             config_name: Some("worker".to_string()),
             claude_memory: None,
+            definition_source: None,
             permission_posture: None,
             session_id: Some("thread-enter".to_string()),
             last_state: AgentState::Idle,
@@ -19067,7 +19086,7 @@ mod agent_state_restoration_tests {
         assert!(!terminal.is_standby(), "Enter must dismiss Standby");
         assert_eq!(
             terminal.last_resumed_command.as_deref(),
-            Some("codex resume thread-enter")
+            Some("codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' resume thread-enter")
         );
     }
 
@@ -19136,6 +19155,7 @@ mod agent_state_restoration_tests {
             harness: "claude".to_string(),
             config_name: None,
             claude_memory: None,
+            definition_source: None,
             permission_posture: None,
             session_id: Some("9faadb29-no-transcript".to_string()),
             last_state: AgentState::Idle,
@@ -19271,7 +19291,8 @@ mod agent_state_restoration_tests {
         assert_eq!(reopened["ok"], true);
         assert_eq!(reopened["session_id"], "pi-sess-900");
         assert_eq!(reopened["harness"], "pi");
-        assert_eq!(reopened["command"], "pi --verbose --session pi-sess-900");
+        let expected = "pi --no-extensions --no-mcp --models '*' --verbose --append-system-prompt '<AGENT.md>' --session pi-sess-900";
+        assert_eq!(reopened["command"], expected);
         let new_pane_id = reopened["pane_id"].as_u64().unwrap();
         let reopened_term = h.app.windows[0].panes[&new_pane_id]
             .as_terminal()
@@ -19282,7 +19303,7 @@ mod agent_state_restoration_tests {
         );
         assert_eq!(
             reopened_term.last_resumed_command.as_deref(),
-            Some("pi --verbose --session pi-sess-900")
+            Some(expected)
         );
         assert!(reopened_term.slots.contains_key("summary"));
     }
@@ -19373,6 +19394,7 @@ mod agent_state_restoration_tests {
                                 harness: "pi".to_string(),
                                 config_name: None,
                                 claude_memory: None,
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: None,
                                 last_state: AgentState::Idle,
@@ -19409,6 +19431,7 @@ mod agent_state_restoration_tests {
                                 harness: "pi".to_string(),
                                 config_name: None,
                                 claude_memory: None,
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: Some("pi-unpersisted-11".to_string()),
                                 last_state: AgentState::Idle,
@@ -19445,6 +19468,7 @@ mod agent_state_restoration_tests {
                                 harness: "pi".to_string(),
                                 config_name: None,
                                 claude_memory: None,
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: Some("pi-persisted-12".to_string()),
                                 last_state: AgentState::Idle,
@@ -19493,6 +19517,7 @@ mod agent_state_restoration_tests {
                                 harness: "pi".to_string(),
                                 config_name: None,
                                 claude_memory: None,
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: None,
                                 last_state: AgentState::Idle,
@@ -19529,6 +19554,7 @@ mod agent_state_restoration_tests {
                                 harness: "pi".to_string(),
                                 config_name: None,
                                 claude_memory: None,
+                                definition_source: None,
                                 permission_posture: None,
                                 session_id: Some("pi-unpersisted-21".to_string()),
                                 last_state: AgentState::Idle,
@@ -19628,7 +19654,8 @@ mod agent_state_restoration_tests {
                     .as_terminal()
                     .expect("terminal pane")
                     .standby_resume_command
-                    .as_deref(),
+                    .as_ref()
+                    .map(|command| command.run.as_str()),
                 Some("pi"),
                 "Standby display must use the restore-time availability cache"
             );
@@ -22105,6 +22132,7 @@ ask = ["pane.send"]
                         harness: "claude".to_string(),
                         config_name: Some("lead".to_string()),
                         claude_memory: None,
+                        definition_source: None,
                         permission_posture: None,
                         session_id: Some("sess-lead-10".to_string()),
                         last_state: plexi_protocol::AgentState::Idle,
@@ -22923,6 +22951,7 @@ mod restore_followups_0983b {
                         harness: "script".to_string(),
                         config_name: None,
                         claude_memory: None,
+                        definition_source: None,
                         permission_posture: None,
                         session_id: None,
                         last_state: AgentState::Completed,
@@ -25672,6 +25701,7 @@ pub(super) fn researcher_history_record(
         harness: harness.into(),
         config_name: Some("researcher".into()),
         claude_memory: None,
+        definition_source: None,
         permission_posture: None,
         authority: None,
         session_id: Some(session_id.into()),
@@ -26164,6 +26194,7 @@ fn named_agent_focuses_standby_pane_without_waking_it() {
         harness: "pi".to_string(),
         config_name: Some("researcher".to_string()),
         claude_memory: None,
+        definition_source: None,
         permission_posture: None,
         session_id: Some("sess-standby".to_string()),
         last_state: plexi_protocol::AgentState::Idle,

@@ -1067,6 +1067,66 @@ impl HarnessAdapter {
         )
     }
 
+    /// The argv of a conversation before its message or session selector: the
+    /// one builder for start and every resume (stint 1891).
+    fn launch_args(
+        &self,
+        model: Option<&str>,
+        instructions: Option<&str>,
+        flags: &[String],
+        extensions: &[String],
+    ) -> Vec<String> {
+        if self.harness == AgentHarness::Script {
+            return flags.to_vec();
+        }
+        let mut args = Vec::new();
+        if self.harness == AgentHarness::Pi {
+            args.extend(["--no-extensions", "--no-mcp", "--models", "*"].map(str::to_string));
+        }
+        args.extend_from_slice(flags);
+        if self.harness == AgentHarness::Pi {
+            for extension in extensions.iter().filter_map(|e| non_empty_string(e)) {
+                args.extend(["-e".to_string(), extension.to_string()]);
+            }
+        }
+        args.extend(model_args(model));
+        if self.harness == AgentHarness::Codex {
+            args.extend(
+                [
+                    "--sandbox",
+                    "workspace-write",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                ]
+                .map(str::to_string),
+            );
+        }
+        if let Some(instructions) = instructions.and_then(non_empty_string) {
+            match self.harness {
+                AgentHarness::Pi | AgentHarness::Claude => args.extend([
+                    "--append-system-prompt".to_string(),
+                    instructions.to_string(),
+                ]),
+                AgentHarness::Codex => args.extend([
+                    "-c".to_string(),
+                    format!("developer_instructions={instructions}"),
+                ]),
+                AgentHarness::Agy | AgentHarness::Script => {}
+            }
+        }
+        args
+    }
+
+    /// Whether `command` selects session `session_id`. The selector is always
+    /// the last part of a resume command.
+    pub(crate) fn command_resumes(&self, command: &str, session_id: &str) -> bool {
+        command.ends_with(&format!(
+            " {} {}",
+            self.resume_subcommand_or_flag,
+            shell_quote_arg(session_id.trim())
+        ))
+    }
+
     /// Summarize the composed CLI flags for logging without including persona or task prose.
     #[cfg(test)]
     pub fn spawn_flags_summary(
@@ -1107,50 +1167,11 @@ impl HarnessAdapter {
             return parts.join(" ");
         }
         let mut parts = vec![self.binary.to_string()];
-        if self.harness == AgentHarness::Pi {
-            parts.push("--no-extensions".to_string());
-            parts.push("--no-mcp".to_string());
-            parts.push("--models".to_string());
-            parts.push("'*'".to_string());
-        }
-        for f in flags {
-            parts.push(shell_quote_arg(f));
-        }
-        if self.harness == AgentHarness::Pi {
-            for ext in extensions {
-                if let Some(e) = non_empty_string(ext) {
-                    parts.push("-e".to_string());
-                    parts.push(shell_quote_arg(e));
-                }
-            }
-        }
-        parts.extend(model_args(model).iter().map(|arg| shell_quote_arg(arg)));
-        if self.harness == AgentHarness::Codex {
-            parts.extend(
-                [
-                    "--sandbox",
-                    "workspace-write",
-                    "-c",
-                    "sandbox_workspace_write.network_access=true",
-                ]
-                .map(str::to_string),
-            );
-        }
-        if let Some(persona) = append_system_prompt.and_then(non_empty_string) {
-            match self.harness {
-                AgentHarness::Pi | AgentHarness::Claude => {
-                    parts.push("--append-system-prompt".to_string());
-                    parts.push(shell_quote_arg(persona));
-                }
-                AgentHarness::Codex => {
-                    parts.push("-c".to_string());
-                    parts.push(shell_quote_arg(&format!(
-                        "developer_instructions={persona}"
-                    )));
-                }
-                AgentHarness::Agy | AgentHarness::Script => {}
-            }
-        }
+        parts.extend(
+            self.launch_args(model, append_system_prompt, flags, extensions)
+                .iter()
+                .map(|arg| shell_quote_arg(arg)),
+        );
         if let Some(msg) = message.and_then(non_empty_string) {
             if self.harness == AgentHarness::Agy {
                 parts.push("--prompt-interactive".to_string());
@@ -1314,6 +1335,28 @@ pub fn format_worker_contract(
     contract
 }
 
+/// The persona and worker contract as `harness` takes them on its argv, or
+/// `None` for a harness with no such option (agy's persona is in its first message).
+fn native_instructions(
+    definition: &crate::agent::AgentDefinition,
+    harness: AgentHarness,
+    memory: Option<&Path>,
+) -> Option<String> {
+    if matches!(harness, AgentHarness::Agy | AgentHarness::Script) {
+        return None;
+    }
+    let persona = definition.prompt.trim();
+    let contract = format_worker_contract(
+        definition,
+        memory.filter(|_| harness != AgentHarness::Claude),
+    );
+    Some(match (persona.is_empty(), harness) {
+        (true, _) => contract,
+        (false, AgentHarness::Codex) => format!("# Persona\n{persona}\n\n{contract}"),
+        (false, _) => format!("{persona}\n\n{contract}"),
+    })
+}
+
 /// Unified pure function building the exact interactive shell command `plexi agent spawn`,
 /// `plexi agent start`, `plexi agent call`/`handoff`, `plexi agent team run`, and GUI/palette
 /// spawns run for `(definition, adapter, task)`.
@@ -1359,40 +1402,19 @@ pub fn build_agent_start_command(
             &[],
         ));
     }
-    let persona = definition.prompt.trim();
-    let contract = format_worker_contract(
-        definition,
-        memory.filter(|_| adapter.harness != AgentHarness::Claude),
-    );
-    let system_instructions = if persona.is_empty() {
-        contract.clone()
-    } else {
-        format!("{persona}\n\n{contract}")
-    };
+    let append_prompt = native_instructions(definition, adapter.harness, memory);
     let initial_message = message.and_then(non_empty_string);
-    let (append_prompt, effective_message) = match adapter.harness {
-        AgentHarness::Pi | AgentHarness::Claude => (
-            Some(system_instructions),
-            initial_message.map(str::to_string),
-        ),
-        AgentHarness::Codex => {
-            let dev_instructions = if persona.is_empty() {
-                contract
-            } else {
-                format!("# Persona\n{persona}\n\n{contract}")
-            };
-            (Some(dev_instructions), initial_message.map(str::to_string))
-        }
-        AgentHarness::Agy => {
-            let full_prompt = match (persona.is_empty(), initial_message) {
-                (false, Some(msg)) => format!("# Persona\n{persona}\n\n{msg}\n\n{contract}"),
-                (false, None) => format!("# Persona\n{persona}\n\n{contract}"),
-                (true, Some(msg)) => format!("{msg}\n\n{contract}"),
-                (true, None) => contract,
-            };
-            (None, Some(full_prompt))
-        }
-        AgentHarness::Script => (None, initial_message.map(str::to_string)),
+    let effective_message = if adapter.harness == AgentHarness::Agy {
+        let persona = definition.prompt.trim();
+        let contract = format_worker_contract(definition, memory);
+        Some(match (persona.is_empty(), initial_message) {
+            (false, Some(msg)) => format!("# Persona\n{persona}\n\n{msg}\n\n{contract}"),
+            (false, None) => format!("# Persona\n{persona}\n\n{contract}"),
+            (true, Some(msg)) => format!("{msg}\n\n{contract}"),
+            (true, None) => contract,
+        })
+    } else {
+        initial_message.map(str::to_string)
     };
     let flags_summary = adapter.start_flags_summary_with_custom(
         harness_cfg.model.as_deref(),
@@ -1427,46 +1449,248 @@ pub fn build_agent_start_command(
     ))
 }
 
-/// Resolve the already-validated custom flags for a persisted agent session.
+/// A relaunch command, and the same command as host surfaces show it: the
+/// agent's persona text is not repeated in pane JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResumeCommand {
+    pub(crate) run: String,
+    pub(crate) shown: String,
+}
+
+impl ResumeCommand {
+    /// A command with nothing to hide.
+    pub(crate) fn plain(command: impl Into<String>) -> Self {
+        let run = command.into();
+        Self {
+            shown: run.clone(),
+            run,
+        }
+    }
+}
+
+/// What stands for the persona and worker contract in a shown command.
+pub(crate) const SHOWN_INSTRUCTIONS: &str = "<AGENT.md>";
+
+/// A recorded agent session to relaunch: its start argv plus the session
+/// selector (stint 1891).
 ///
-/// A saved session keeps its configured role and harness, while the definition
-/// remains the source of truth for its argv array. If the definition disappeared
-/// or now resolves to a different adapter, resume safely falls back to no custom
-/// flags instead of applying flags for another harness.
-pub fn resolved_session_harness_flags_in(
-    role: Option<&str>,
-    harness: AgentHarness,
-    profile_dir: &Path,
-    cwd: Option<&Path>,
-) -> Vec<String> {
-    let Some(role) = role else {
-        return Vec::new();
+/// The definition is today's, read only from the recorded source. Without it
+/// the harness's base flags still apply, so a relaunch never drops the
+/// sandbox its start had. A session with no role was launched by hand and
+/// gets no flags.
+pub(crate) struct RecordedAgent<'a> {
+    pub(crate) role: Option<&'a str>,
+    pub(crate) harness: AgentHarness,
+    pub(crate) source: Option<crate::agent::source::DefinitionSource>,
+    pub(crate) ephemeral: bool,
+    pub(crate) cwd: Option<&'a Path>,
+}
+
+impl<'a> RecordedAgent<'a> {
+    pub(crate) fn of_session(
+        session: &'a crate::workspace::SavedAgentSession,
+        cwd: Option<&'a Path>,
+    ) -> Option<Self> {
+        Some(Self {
+            role: session.config_name.as_deref(),
+            harness: AgentHarness::parse(&session.harness)?,
+            source: crate::agent::source::DefinitionSource::recorded(
+                session.definition_source.as_ref(),
+                session.claude_memory.as_ref(),
+                session.spawned_by.as_deref(),
+            ),
+            ephemeral: session.ephemeral,
+            cwd,
+        })
+    }
+
+    /// Resume `session_id`, or start without it when it has nothing saved.
+    pub(crate) fn restore(&self, session_id: Option<&str>, profile_dir: &Path) -> ResumeCommand {
+        let (run, shown) = self.launch_args(profile_dir);
+        let run = self.harness.restore_command_with_flags(session_id, &run);
+        let resumed =
+            session_id.filter(|sid| self.harness.adapter().command_resumes(&run, sid));
+        ResumeCommand {
+            shown: self.command(resumed, &shown),
+            run,
+        }
+    }
+
+    /// Resume `session_id` as recorded.
+    pub(crate) fn reopen(&self, session_id: Option<&str>, profile_dir: &Path) -> ResumeCommand {
+        let session_id = session_id.and_then(non_empty_string);
+        let (run, shown) = self.launch_args(profile_dir);
+        ResumeCommand {
+            run: self.command(session_id, &run),
+            shown: self.command(session_id, &shown),
+        }
+    }
+
+    /// The resume command as host surfaces show it.
+    pub(crate) fn shown_resume(&self, session_id: &str, profile_dir: &Path) -> String {
+        let definition = self
+            .role
+            .and_then(|role| self.definition(role, profile_dir).ok());
+        self.command(Some(session_id), &self.shown_args(definition.as_ref()))
+    }
+
+    fn command(&self, session_id: Option<&str>, args: &[String]) -> String {
+        match session_id {
+            Some(sid) => self.harness.resume_command_with_flags(sid, args),
+            None => self.harness.restore_command_with_flags(None, args),
+        }
+    }
+
+    /// The argv to run and the argv to show.
+    fn launch_args(&self, profile_dir: &Path) -> (Vec<String>, Vec<String>) {
+        let Some(role) = self.role else {
+            return (Vec::new(), Vec::new());
+        };
+        let resolved = self.definition(role, profile_dir).and_then(|definition| {
+            let memory = if self.ephemeral
+                || matches!(self.harness, AgentHarness::Claude | AgentHarness::Script)
+            {
+                None
+            } else {
+                Some(crate::agent::memory::ensure_memory_dir(&definition)?)
+            };
+            let instructions =
+                native_instructions(&definition, self.harness, memory.as_deref());
+            Ok((definition, instructions))
+        });
+        match resolved {
+            Ok((definition, instructions)) => {
+                log::info!(
+                    "agent_restore: role={role} harness={} relaunches from its {} definition",
+                    self.harness.as_str(),
+                    definition.source.label()
+                );
+                (
+                    self.args(Some(&definition), instructions.as_deref()),
+                    self.shown_args(Some(&definition)),
+                )
+            }
+            Err(error) => {
+                log::warn!(
+                    "agent_restore: agent '{role}' harness={} relaunches with base flags only, without its persona: {error}",
+                    self.harness.as_str()
+                );
+                (self.args(None, None), self.shown_args(None))
+            }
+        }
+    }
+
+    fn shown_args(&self, definition: Option<&crate::agent::AgentDefinition>) -> Vec<String> {
+        self.args(definition, definition.map(|_| SHOWN_INSTRUCTIONS))
+    }
+
+    fn args(
+        &self,
+        definition: Option<&crate::agent::AgentDefinition>,
+        instructions: Option<&str>,
+    ) -> Vec<String> {
+        if self.role.is_none() {
+            return Vec::new();
+        }
+        let adapter = self.harness.adapter();
+        match definition.and_then(|definition| definition.harness.as_ref()) {
+            Some(config) => adapter.launch_args(
+                config.model.as_deref(),
+                instructions,
+                &config.flags,
+                &config.extensions,
+            ),
+            None => adapter.launch_args(None, None, &[], &[]),
+        }
+    }
+
+    /// Today's definition of `role`, from the recorded source only.
+    fn definition(
+        &self,
+        role: &str,
+        profile_dir: &Path,
+    ) -> Result<crate::agent::AgentDefinition, String> {
+        use crate::agent::source::DefinitionSource;
+        let definition = match &self.source {
+            Some(DefinitionSource::Unbound) => {
+                return Err("its launch was not composed from a definition".to_string())
+            }
+            Some(DefinitionSource::WorkspaceRoot(root)) => {
+                let (definition, _) =
+                    resolve_agent_definition_in(role, profile_dir, Some(root.as_path()))?;
+                if definition.source != crate::agent::AgentSource::Workspace {
+                    return Err(format!(
+                        "its workspace definition under {} is gone",
+                        root.display()
+                    ));
+                }
+                definition
+            }
+            Some(DefinitionSource::Global) => {
+                resolve_agent_definition_in(role, profile_dir, None)?.0
+            }
+            None => {
+                // The record predates sources, so a workspace definition of
+                // this name may or may not be the one that launched it.
+                if workspace_may_define(role, self.cwd) {
+                    return Err(
+                        "its record names no source and a workspace definition of that name may exist"
+                            .to_string(),
+                    );
+                }
+                resolve_agent_definition_in(role, profile_dir, None)?.0
+            }
+        };
+        let config = definition
+            .harness
+            .as_ref()
+            .ok_or("its definition has no [harness] table")?;
+        let runs_here = std::iter::once(config.cli.as_str())
+            .chain(config.fallback.as_deref())
+            .filter_map(harness_adapter)
+            .any(|adapter| adapter.harness == self.harness);
+        if !runs_here {
+            return Err(format!(
+                "its definition no longer runs {}",
+                self.harness.as_str()
+            ));
+        }
+        Ok(definition)
+    }
+}
+
+/// Whether a workspace at or above `cwd` holds anything named `role`, loadable
+/// or not. An unknown folder cannot rule one out.
+fn workspace_may_define(role: &str, cwd: Option<&Path>) -> bool {
+    use crate::app::registry;
+    let Some(cwd) = cwd else {
+        return true;
     };
-    let workspace_root = cwd.and_then(crate::app::registry::resolve_agent_lookup_workspace_root);
-    let Ok((definition, _)) =
-        resolve_agent_definition_in(role, profile_dir, workspace_root.as_deref())
-    else {
-        return Vec::new();
+    let stops = match registry::workspace_walk_stops() {
+        Ok(stops) => stops,
+        Err(error) => {
+            log::warn!("agent_restore: workspace lookup for agent '{role}' failed: {error}");
+            return true;
+        }
     };
-    let Some(config) = definition.harness else {
-        return Vec::new();
-    };
-    let primary = harness_adapter(&config.cli).is_some_and(|adapter| adapter.harness == harness);
-    let fallback = config
-        .fallback
+    let mut start = Some(cwd.to_path_buf());
+    while let Some(root) = start
         .as_deref()
-        .and_then(harness_adapter)
-        .is_some_and(|adapter| adapter.harness == harness);
-    if !(primary || fallback) {
-        return Vec::new();
+        .and_then(|start| registry::resolve_agent_lookup_workspace_root_stopping_at(start, &stops))
+    {
+        let named = std::iter::once(crate::agent::workspace_agents_dir(&root))
+            .chain(crate::agent::legacy_workspace_agents_dir(&root))
+            .any(|dir| dir.join(role).symlink_metadata().is_ok());
+        if named
+            || crate::agent::load_workspace_agent_definitions(&root)
+                .iter()
+                .any(|definition| definition.id == role)
+        {
+            return true;
+        }
+        start = root.parent().map(Path::to_path_buf);
     }
-    let mut flags = config.flags;
-    // The definition's model is part of its launch argv; a resume repeats it,
-    // or the harness falls back to its own default model (stint 1841).
-    if primary && harness != AgentHarness::Script {
-        flags.extend(model_args(config.model.as_deref()));
-    }
-    flags
+    false
 }
 
 /// The argv that selects `model`. One source for the start and resume commands.
@@ -3473,12 +3697,12 @@ pub(crate) fn with_claude_auto_memory(command: &str, memory: &Path) -> Result<St
 
 /// Reconstruct the binding for a saved run without consulting its current definition.
 pub(crate) fn bind_saved_claude_memory(
-    command: String,
+    command: ResumeCommand,
     memory: Option<&crate::agent::memory::ClaudeMemoryIdentity>,
     harness: &str,
     role: Option<&str>,
     ephemeral: bool,
-) -> Result<String, String> {
+) -> Result<ResumeCommand, String> {
     let Some(memory) = memory else {
         return Ok(command);
     };
@@ -3490,7 +3714,11 @@ pub(crate) fn bind_saved_claude_memory(
             "invalid Claude memory binding for role={role:?} harness={harness}"
         ));
     }
-    with_claude_auto_memory(&command, &memory.ensure_dir()?)
+    let dir = memory.ensure_dir()?;
+    Ok(ResumeCommand {
+        run: with_claude_auto_memory(&command.run, &dir)?,
+        shown: with_claude_auto_memory(&command.shown, &dir)?,
+    })
 }
 
 /// Make state reporting work on first launch with zero `plexi agent hook
@@ -3529,28 +3757,33 @@ pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> Strin
     }
 }
 
-/// Add the fresh-launch hook settings to a Claude resume without a memory binding.
-/// A validated memory binding already supplies these hooks in its inline settings.
-pub(crate) fn with_claude_resume_hooks(
+/// Add a fresh launch's state hooks to a relaunch: to every agent with a role,
+/// as its start had, and to a Claude resume. A validated memory binding
+/// already supplies these hooks in its inline settings.
+pub(crate) fn with_resume_hooks(
     harness: Option<AgentHarness>,
     command: &str,
     session_id: Option<&str>,
+    has_role: bool,
     memory_is_bound: bool,
 ) -> String {
-    // Match the adapter's final resume suffix so bare restore fallbacks stay bare.
-    if !memory_is_bound
-        && harness == Some(AgentHarness::Claude)
-        && session_id.is_some_and(|sid| {
-            command.ends_with(&format!(" --resume {}", shell_quote_arg(sid.trim())))
-        })
-    {
-        let launch_command = with_auto_state_hooks(AgentHarness::Claude.adapter(), command.into());
-        if launch_command != command {
-            log::info!("agent_hook: attached Claude resume settings");
-        }
-        return launch_command;
+    let Some(adapter) = harness.map(AgentHarness::adapter).filter(|_| !memory_is_bound) else {
+        return command.into();
+    };
+    // A hand-launched Claude that fell back to a bare launch stays bare.
+    let resumes_claude = adapter.harness == AgentHarness::Claude
+        && session_id.is_some_and(|sid| adapter.command_resumes(command, sid));
+    if !has_role && !resumes_claude {
+        return command.into();
     }
-    command.into()
+    let launch_command = with_auto_state_hooks(adapter, command.into());
+    if launch_command != command {
+        log::info!(
+            "agent_hook: attached {} resume hooks",
+            adapter.harness.as_str()
+        );
+    }
+    launch_command
 }
 
 fn install_claude_code_hooks(script_str: &str) -> i32 {
@@ -4834,7 +5067,7 @@ mod agent_tests {
         );
         assert_eq!(
             codex.spawn_command("run tests", None, None),
-            "codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true 'run tests'"
+            "codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' 'run tests'"
         );
         assert_eq!(
             codex.capture_session_id(&serde_json::json!({"thread_id": "t-99"})),
@@ -4953,7 +5186,7 @@ mod agent_tests {
         let codex_cmd =
             super::build_agent_spawn_command(&codex_def, codex_adapter, "Run suite", None).unwrap();
         assert!(
-            codex_cmd.starts_with("codex --model gpt-5-codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true -c "),
+            codex_cmd.starts_with("codex --model gpt-5-codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' -c "),
             "unexpected codex command: {codex_cmd}"
         );
         assert!(!codex_cmd.contains(" exec "));
@@ -5861,7 +6094,7 @@ mod agent_tests {
                 .unwrap();
         assert!(
             codex_cmd.starts_with(
-                "codex --model gpt-5-codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true -c "
+                "codex --model gpt-5-codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' -c "
             ),
             "unexpected codex start command: {codex_cmd}"
         );

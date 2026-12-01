@@ -35,6 +35,7 @@
 pub mod fleet;
 pub mod memory;
 pub mod runs;
+pub(crate) mod source;
 pub(crate) mod team;
 
 #[cfg(test)]
