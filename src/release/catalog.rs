@@ -28,6 +28,7 @@ pub enum ReleaseFeature {
     CliOperations,
     Routines,
     AgentMesh,
+    PluginAi,
 }
 
 impl ReleaseFeature {
@@ -49,6 +50,7 @@ impl ReleaseFeature {
         Self::CliOperations,
         Self::Routines,
         Self::AgentMesh,
+        Self::PluginAi,
     ];
 
     /// The `[experiments]` config key and the name used by `plexi experiments`.
@@ -71,6 +73,7 @@ impl ReleaseFeature {
             Self::CliOperations => "cli_operations",
             Self::Routines => "routines",
             Self::AgentMesh => "agent_mesh",
+            Self::PluginAi => "plugin_ai",
         }
     }
 
@@ -97,6 +100,7 @@ impl ReleaseFeature {
             Self::CliOperations => "Approved typed CLI operations for sandboxed plugins",
             Self::Routines => "Scheduled commands (`routine`)",
             Self::AgentMesh => "Agent roles, spawning, teams and fleet control (`agent` beyond status hooks and worker completion)",
+            Self::PluginAi => "AI calls from Python plugins (`ai.query`)",
         }
     }
 
@@ -155,7 +159,8 @@ impl ReleaseFeature {
             | Self::TreeAtlas
             | Self::Daw
             | Self::MediaIo
-            | Self::Accessibility => &[],
+            | Self::Accessibility
+            | Self::PluginAi => &[],
         }
     }
 }

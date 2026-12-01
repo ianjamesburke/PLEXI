@@ -350,7 +350,7 @@ pub(crate) const TABLE: &[Line] = &[
     line(R::Python, F::Network, &["net.http"], PY_CONSENT),
     na(R::Python, F::Secrets, "secrets.get is declarable but LivePythonPane has no secret effect; nothing reaches admission"),
     line(R::Python, F::CliExec, &["cli.operations"], PY_CLI_OPERATION),
-    na(R::Python, F::Ai, "LivePythonPane has no ai.query or llm effect handler"),
+    line(R::Python, F::Ai, &["ai.query"], PY_CONSENT),
     na(R::Python, F::Clipboard, "the Python bridge has no clipboard effect"),
     line(R::Python, F::Events, &["publisher.plugin::changed"], EVENTS),
     line(
@@ -428,10 +428,6 @@ pub(crate) const PYTHON_UNPROBED: &[(&str, &str)] = &[
         "no Python effect (Secrets line is not-applicable)",
     ),
     (
-        "ai.query",
-        "no Python effect (Ai line is not-applicable); its RequestCapability consent is pinned by consent_tests",
-    ),
-    (
         "gpu.render",
         "not consulted through LivePythonPane::has_capability",
     ),
@@ -495,6 +491,7 @@ pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
     (R::Python, F::FsRead, "python_file_read_admission_matrix"),
     (R::Python, F::FsWrite, "python_runtime_admission_matrix"),
     (R::Python, F::Network, "python_runtime_admission_matrix"),
+    (R::Python, F::Ai, "python_runtime_admission_matrix"),
     (R::Python, F::CliExec, "python_runtime_admission_matrix"),
     (R::Python, F::Panes, "python_runtime_admission_matrix"),
     (R::Python, F::Pipes, "python_runtime_admission_matrix"),

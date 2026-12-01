@@ -15,7 +15,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::plexi_ai::backend::BillingModel;
@@ -306,8 +306,16 @@ pub fn append_result(row: &LedgerRow) -> Result<(), String> {
     let mut line =
         serde_json::to_string(row).map_err(|error| format!("failed to serialize row: {error}"))?;
     line.push('\n');
-    open_for_append()?
-        .write_all(line.as_bytes())
+    let mut file = open_for_append()?;
+    // A hand repair or a short write can leave the file without a final
+    // newline. Two rows on one line are two rows no cap can read.
+    let cut = ends_mid_line(&mut file)
+        .map_err(|error| format!("failed to read {}: {error}", ledger_path().display()))?;
+    if cut {
+        log::warn!("ai ledger: the last line had no newline; starting a new line");
+        line.insert(0, '\n');
+    }
+    file.write_all(line.as_bytes())
         .map_err(|error| format!("failed to write {}: {error}", ledger_path().display()))?;
     log::info!(
         "ai ledger: appended row input_tokens={} output_tokens={} client={} kind={} run_id={} agent_id={} client_ref={}",
@@ -320,6 +328,16 @@ pub fn append_result(row: &LedgerRow) -> Result<(), String> {
         row.client_ref.as_deref().unwrap_or("-"),
     );
     Ok(())
+}
+
+fn ends_mid_line(file: &mut std::fs::File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(std::io::SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 fn open_for_append() -> Result<std::fs::File, String> {
@@ -336,6 +354,7 @@ fn open_for_append() -> Result<std::fs::File, String> {
     }
     std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|error| format!("failed to open {}: {error}", path.display()))
@@ -856,6 +875,33 @@ mod ledger_tests {
 
     fn ledger_file() -> std::path::PathBuf {
         crate::config::config_dir().join("ai-ledger.jsonl")
+    }
+
+    /// A row appended after an unterminated line starts its own line, so
+    /// neither charge is lost.
+    #[test]
+    fn a_row_after_a_line_without_a_newline_starts_its_own_line() {
+        let (_dir, _guard) = isolated_ledger();
+        let now = chrono::Utc::now().to_rfc3339();
+        let repaired = format!(r#"{{"ts":"{now}","plugin_id":"app1","cost_usd":0.25}}"#);
+        let row = || {
+            LedgerRow::with_attribution(
+                "openrouter",
+                BillingModel::Metered,
+                Some("app1".to_string()),
+                None,
+                None,
+                None,
+                Some(0.5),
+            )
+        };
+        std::fs::write(ledger_file(), &repaired).unwrap();
+        append_result(&row()).unwrap();
+        append_result(&row()).unwrap();
+        let text = std::fs::read_to_string(ledger_file()).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(!text.contains("\n\n"), "{text}");
+        assert_eq!(today_spend().unwrap().per_plugin["app1"], 1.25);
     }
 
     #[test]

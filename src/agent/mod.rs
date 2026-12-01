@@ -1590,6 +1590,7 @@ impl AgentHost {
 
         let request = AiBrokerRequest {
             plugin_id: format!("agent:{}", agent.def.id),
+            caller: crate::plexi_ai::spend::Caller::HostTurn,
             model_mode: match agent.def.default_tier {
                 ModelTier::High => crate::plexi_ai::broker::ModelMode::Slow,
                 ModelTier::Low | ModelTier::Medium => crate::plexi_ai::broker::ModelMode::Fast,

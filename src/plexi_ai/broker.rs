@@ -47,6 +47,18 @@ impl ModelMode {
             Self::Slow => "slow",
         }
     }
+
+    /// Parse a plugin-supplied mode name. Anything but `fast` or `slow` is
+    /// refused with an error naming the accepted values.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "fast" => Ok(Self::Fast),
+            "slow" => Ok(Self::Slow),
+            other => Err(format!(
+                "ai.query: unknown mode {other:?}; accepted values: fast, slow"
+            )),
+        }
+    }
 }
 
 fn backend_tier(mode: ModelMode) -> ModelTier {
@@ -107,6 +119,9 @@ pub fn get_pane_snapshot() -> Arc<Vec<PaneContext>> {
 #[derive(Debug, Clone)]
 pub struct AiBrokerRequest {
     pub plugin_id: String,
+    /// Who the call is charged to. Never inferred from the rest of the
+    /// request.
+    pub caller: spend::Caller,
     pub model_mode: ModelMode,
     /// Optional agent-selected provider/model route. Ordinary plugin callers
     /// leave this unset and retain configured tier routing.
@@ -204,6 +219,11 @@ pub struct LiveAiBroker {
     /// `None` when the section is absent; `dispatch` fails fast in that case.
     ai_config: Option<AiConfig>,
     model_modes: ResolvedModelModes,
+    /// Test backend that replaces the configured provider after every gate
+    /// (config, budget, mode resolution) has run, so plugin tests exercise the
+    /// real gates and ledger without a network call.
+    #[cfg(test)]
+    test_backend: Option<Arc<dyn AiBackend>>,
 }
 
 impl LiveAiBroker {
@@ -220,6 +240,28 @@ impl LiveAiBroker {
         Self {
             ai_config,
             model_modes,
+            #[cfg(test)]
+            test_backend: None,
+        }
+    }
+
+    /// The broker every plugin pane uses: `[ai]` and `[models.*]` from the
+    /// current config.
+    pub fn from_current_config() -> Self {
+        let config = crate::config::PlexiConfig::load();
+        let modes = config.resolved_model_modes();
+        Self::with_model_modes(config.ai, modes)
+    }
+
+    #[cfg(test)]
+    pub fn with_test_backend(
+        ai_config: Option<AiConfig>,
+        model_modes: ResolvedModelModes,
+        backend: Arc<dyn AiBackend>,
+    ) -> Self {
+        Self {
+            test_backend: Some(backend),
+            ..Self::with_model_modes(ai_config, model_modes)
         }
     }
 }
@@ -252,6 +294,20 @@ impl AiBroker for LiveAiBroker {
             ModelMode::Fast => &self.model_modes.fast,
             ModelMode::Slow => &self.model_modes.slow,
         };
+        #[cfg(test)]
+        if let Some(backend) = &self.test_backend {
+            let mut request = request;
+            fill_run_tags(&mut request, ai_config.client.as_deref());
+            return run_turn_and_respond(
+                request,
+                backend.as_ref(),
+                BillingModel::Metered,
+                configured.model.clone(),
+                String::new(),
+                reservation,
+                on_delta,
+            );
+        }
         let backend_name = request
             .concrete_model
             .as_ref()
@@ -293,14 +349,7 @@ fn admit(
     request: &AiBrokerRequest,
     ai_config: &AiConfig,
 ) -> Result<SpendReservation, AiBrokerResponse> {
-    // Only the Assistant and the agent host attach a dispatcher; plugin
-    // `ai.query` calls never do.
-    let caller = if request.tool_dispatcher.is_some() {
-        spend::Caller::HostTurn
-    } else {
-        spend::Caller::Plugin
-    };
-    spend::reserve(&request.plugin_id, caller, ai_config).map_err(|denial| {
+    spend::reserve(&request.plugin_id, request.caller, ai_config).map_err(|denial| {
         refuse(
             &request.plugin_id,
             request.workspace_root.as_deref(),
@@ -661,7 +710,6 @@ fn run_turn_and_respond(
     let mut total_tokens_in: Option<u32> = None;
     let mut total_tokens_out: Option<u32> = None;
     let mut turn_cost = TurnCost::default();
-    let mut last_generation_id: Option<String> = None;
     let mut final_text = String::new();
     // A round that fails after the provider accepted work is still recorded.
     let mut failure: Option<String> = None;
@@ -699,7 +747,6 @@ fn run_turn_and_respond(
                 &mut total_tokens_in,
                 &mut total_tokens_out,
                 &mut turn_cost,
-                &mut last_generation_id,
                 &mut *on_delta,
             );
             break;
@@ -722,8 +769,7 @@ fn run_turn_and_respond(
         match turn {
             Err(failed) => {
                 if failed.started {
-                    turn_cost.note(None);
-                    last_generation_id = failed.generation_id.or(last_generation_id);
+                    turn_cost.note(None, failed.generation_id);
                 }
                 let e = failed.error;
                 // A cancel that races the stream surfaces as ChannelClosed
@@ -752,10 +798,7 @@ fn run_turn_and_respond(
             Ok(result) => {
                 add_reported_tokens(&mut total_tokens_in, result.input_tokens);
                 add_reported_tokens(&mut total_tokens_out, result.output_tokens);
-                turn_cost.note(result.cost_usd);
-                if result.generation_id.is_some() {
-                    last_generation_id = result.generation_id;
-                }
+                turn_cost.note(result.cost_usd, result.generation_id);
 
                 // Cancelled while this round streamed: commit whatever text the
                 // model produced and stop — do not dispatch tools or loop again.
@@ -859,7 +902,11 @@ fn run_turn_and_respond(
     // row on that background thread) drops the row when the host stops in
     // the gap. Stream `usage.cost` is the cost. The generation lookup only
     // fills a still-null cost afterwards and does not touch tokens.
-    let cost_usd = turn_cost.total();
+    let lookup = turn_cost.lookup(&api_key);
+    let cost_usd = match lookup {
+        Some(_) => None,
+        None => turn_cost.known(),
+    };
     let wall_ms = Some(elapsed_ms(started));
     let tags = RunTags {
         client: request.client.clone(),
@@ -901,8 +948,8 @@ fn run_turn_and_respond(
             None,
         );
     }
-    if let Some(gen_id) = generation_cost_fallback(cost_usd, &last_generation_id, &api_key) {
-        // Rounds that did report a cost; the lookup prices only the last one.
+    if let Some(gen_id) = lookup {
+        // Rounds that did report a cost; the lookup prices the one that did not.
         let priced_usd = turn_cost.sum;
         let plugin_id = request.plugin_id.clone();
         let fill_ts = row_ts.clone();
@@ -973,31 +1020,48 @@ fn run_turn_and_respond(
     )
 }
 
-/// Running USD cost across tool rounds. The total is `Some` only when every
-/// completed round reported a cost, so a partial sum is never stored as the
-/// whole turn. No completed rounds stays unknown.
+/// Running USD cost across tool rounds.
 #[derive(Default)]
 struct TurnCost {
+    /// What the rounds that reported a cost add up to.
     sum: f64,
-    incomplete: bool,
+    priced: u32,
     rounds: u32,
+    /// The last round that reported no cost and can still be looked up. Never
+    /// a priced round's id: its cost is already in `sum`.
+    unpriced_generation: Option<String>,
 }
 
 impl TurnCost {
-    fn note(&mut self, reported: Option<f64>) {
+    fn note(&mut self, reported: Option<f64>, generation_id: Option<String>) {
         self.rounds += 1;
         match reported {
-            Some(n) => self.sum += n,
-            None => self.incomplete = true,
+            Some(n) => {
+                self.sum += n;
+                self.priced += 1;
+            }
+            None => {
+                self.unpriced_generation = generation_id
+                    .filter(|id| !id.is_empty())
+                    .or(self.unpriced_generation.take());
+            }
         }
     }
 
-    fn total(&self) -> Option<f64> {
-        if self.rounds > 0 && !self.incomplete {
-            Some(self.sum)
-        } else {
-            None
-        }
+    /// The generation to look up for a cost the stream did not carry. `None`
+    /// when every round was priced, or nothing identifies the missing one, or
+    /// there is no key to ask with.
+    fn lookup(&self, api_key: &str) -> Option<String> {
+        self.unpriced_generation
+            .clone()
+            .filter(|_| !api_key.is_empty())
+    }
+
+    /// The cost of the priced rounds, `None` when there were none. A reported
+    /// zero is a real cost. With an unpriced round that cannot be looked up
+    /// this is a lower bound: a known charge still counts against the caps.
+    fn known(&self) -> Option<f64> {
+        (self.priced > 0).then_some(self.sum)
     }
 }
 
@@ -1005,19 +1069,6 @@ fn cost_cents(cost_usd: Option<f64>) -> u64 {
     cost_usd
         .map(|usd| (usd * 100.0).round().max(0.0) as u64)
         .unwrap_or(0)
-}
-
-/// Generation id to look up, or `None` when the stream already carried a
-/// cost, the key is empty, or there is no id. `Some(0.0)` is a real cost.
-fn generation_cost_fallback(
-    cost_usd: Option<f64>,
-    generation_id: &Option<String>,
-    api_key: &str,
-) -> Option<String> {
-    if cost_usd.is_some() || api_key.is_empty() {
-        return None;
-    }
-    generation_id.as_ref().filter(|id| !id.is_empty()).cloned()
 }
 
 /// Add a provider-reported count into a running total. `None` and `Some(0)`
@@ -1050,7 +1101,6 @@ fn summarize_progress_on_pause(
     total_tokens_in: &mut Option<u32>,
     total_tokens_out: &mut Option<u32>,
     turn_cost: &mut TurnCost,
-    last_generation_id: &mut Option<String>,
     on_delta: &mut dyn FnMut(turn_loop::TurnDelta<'_>),
 ) -> String {
     let fallback = || {
@@ -1083,10 +1133,7 @@ fn summarize_progress_on_pause(
         Ok(result) => {
             add_reported_tokens(total_tokens_in, result.input_tokens);
             add_reported_tokens(total_tokens_out, result.output_tokens);
-            turn_cost.note(result.cost_usd);
-            if result.generation_id.is_some() {
-                *last_generation_id = result.generation_id;
-            }
+            turn_cost.note(result.cost_usd, result.generation_id);
             if result.text.is_empty() {
                 fallback()
             } else {
@@ -1098,10 +1145,7 @@ fn summarize_progress_on_pause(
                 "ai_broker[{plugin_id}]: pause-summary turn failed: {} — falling back to canned message",
                 failed.error
             );
-            turn_cost.note(None);
-            if failed.generation_id.is_some() {
-                *last_generation_id = failed.generation_id;
-            }
+            turn_cost.note(None, failed.generation_id);
             fallback()
         }
     }
@@ -1376,6 +1420,7 @@ mod tests {
         let resp = broker.dispatch(
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
+                caller: spend::Caller::Plugin,
                 model_mode: ModelMode::Fast,
                 concrete_model: None,
                 reasoning_effort: None,
@@ -1788,6 +1833,7 @@ mod tests {
         let resp = broker.dispatch(
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
+                caller: spend::Caller::Plugin,
                 model_mode: ModelMode::Fast,
                 concrete_model: None,
                 reasoning_effort: None,
@@ -1831,6 +1877,7 @@ mod tests {
         let resp = broker.dispatch(
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
+                caller: spend::Caller::Plugin,
                 model_mode: ModelMode::Fast,
                 concrete_model: None,
                 reasoning_effort: None,
@@ -1952,6 +1999,7 @@ mod tests {
         // the next iteration, where the backend returns the final text.
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
+            caller: spend::Caller::Plugin,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2112,6 +2160,7 @@ mod tests {
         let response = run_turn_and_respond(
             AiBrokerRequest {
                 plugin_id: "model-outcome-audit".into(),
+                caller: spend::Caller::HostTurn,
                 model_mode: ModelMode::Fast,
                 concrete_model: None,
                 reasoning_effort: None,
@@ -2209,6 +2258,7 @@ mod tests {
         };
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
+            caller: spend::Caller::Plugin,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2299,6 +2349,7 @@ mod tests {
         cancel.cancel();
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
+            caller: spend::Caller::Plugin,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2385,6 +2436,7 @@ mod tests {
         };
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
+            caller: spend::Caller::Plugin,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2526,6 +2578,7 @@ mod tests {
         let _guard = crate::config::set_test_profile_dir(dir.path().to_path_buf());
         let request = AiBrokerRequest {
             plugin_id: "assistant".to_string(),
+            caller: spend::Caller::HostTurn,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2568,28 +2621,54 @@ mod tests {
                 && body.contains(r#""client":"narrative""#),
             "the row must be on disk before the turn returns: {body}"
         );
-        assert!(
-            generation_cost_fallback(Some(0.021), &Some("gen-priced".to_string()), "sk-test")
-                .is_none(),
-            "a stream cost must not start a generation lookup"
-        );
+    }
+
+    /// Each `(cost, generation id)` round of a turn.
+    fn turn_cost(rounds: &[(Option<f64>, Option<&str>)]) -> TurnCost {
+        let mut cost = TurnCost::default();
+        for (reported, id) in rounds {
+            cost.note(*reported, id.map(str::to_string));
+        }
+        cost
     }
 
     #[test]
     fn generation_lookup_runs_only_when_stream_cost_is_missing() {
-        let id = Some("gen-1".to_string());
-        assert_eq!(
-            generation_cost_fallback(None, &id, "sk-test").as_deref(),
-            Some("gen-1")
-        );
-        assert!(generation_cost_fallback(Some(0.021), &id, "sk-test").is_none());
+        let lookup = |cost, id, key: &str| turn_cost(&[(cost, id)]).lookup(key);
+        let id = Some("gen-1");
+        assert_eq!(lookup(None, id, "sk-test").as_deref(), id);
+        assert!(lookup(Some(0.021), id, "sk-test").is_none());
         assert!(
-            generation_cost_fallback(Some(0.0), &id, "sk-test").is_none(),
+            lookup(Some(0.0), id, "sk-test").is_none(),
             "a reported zero is a real cost"
         );
-        assert!(generation_cost_fallback(None, &id, "").is_none());
-        assert!(generation_cost_fallback(None, &None, "sk-test").is_none());
-        assert!(generation_cost_fallback(None, &Some(String::new()), "sk-test").is_none());
+        assert!(lookup(None, id, "").is_none());
+        assert!(lookup(None, None, "sk-test").is_none());
+        assert!(lookup(None, Some(""), "sk-test").is_none());
+    }
+
+    /// The lookup prices the round that reported nothing. A priced round's id
+    /// is never looked up, which would charge it a second time.
+    #[test]
+    fn a_priced_round_is_never_looked_up_and_charged_again() {
+        for (rounds, looked_up) in [
+            // The unpriced round is not the last one.
+            (
+                &[(None, Some("gen-1")), (Some(0.3), Some("gen-2"))][..],
+                Some("gen-1"),
+            ),
+            (
+                &[(Some(0.3), Some("gen-1")), (None, Some("gen-2"))],
+                Some("gen-2"),
+            ),
+            // The unpriced round has no id: only the priced one could be found.
+            (&[(Some(0.3), Some("gen-1")), (None, None)], None),
+        ] {
+            let cost = turn_cost(rounds);
+            assert_eq!(cost.lookup("sk-test").as_deref(), looked_up, "{rounds:?}");
+            assert_eq!(cost.sum, 0.3);
+            assert_eq!(cost.known(), Some(0.3), "a reported charge still counts");
+        }
     }
 
     /// A workspace event whose 200th byte falls inside an emoji is truncated on
@@ -2651,6 +2730,7 @@ mod tests {
     fn spend_request(plugin_id: &str) -> AiBrokerRequest {
         AiBrokerRequest {
             plugin_id: plugin_id.to_string(),
+            caller: spend::Caller::Plugin,
             model_mode: ModelMode::Fast,
             concrete_model: None,
             reasoning_effort: None,
@@ -2816,6 +2896,89 @@ mod tests {
         );
         let spent = ledger::today_spend().unwrap().global_usd;
         assert!(spent <= 1.0, "settled ${spent} passes the $1.00 cap");
+    }
+
+    /// The caller is what the request says, whatever tools it carries: a
+    /// plugin call with a dispatcher still holds its budget, and a host turn
+    /// without one holds none.
+    #[test]
+    fn the_caller_is_the_requests_own_and_never_inferred_from_its_tools() {
+        let (_profile, _guard) = isolated_profile();
+        let config = caps(1.0, 10.0);
+        let dispatcher = Arc::new(ToolDispatcher::from_registry(
+            crate::plexi_ai::tool_dispatch::DispatchScope::new(
+                1,
+                crate::broker::principal::Principal::plugin_in_pane("app1", 1),
+                "/ws-caller",
+                100,
+            ),
+            crate::broker::gate::PermissionMonitor::ephemeral(),
+        ));
+        let plugin = AiBrokerRequest {
+            tool_dispatcher: Some(dispatcher),
+            ..spend_request("app1")
+        };
+        let _held = admit(&plugin, &config).ok().expect("first plugin call");
+        let error = admit(&plugin, &config).err().expect("busy").error.unwrap();
+        assert!(error.starts_with("ai_busy: "), "{error}");
+
+        let host = AiBrokerRequest {
+            caller: spend::Caller::HostTurn,
+            ..spend_request("app1")
+        };
+        let _one = admit(&host, &config).ok().expect("first host turn");
+        let _two = admit(&host, &config).ok().expect("second host turn");
+    }
+
+    /// A round cut off before its id arrived, after a priced one: the ledger
+    /// keeps the charge the provider reported, once.
+    #[test]
+    fn a_cut_round_without_an_id_keeps_the_priced_rounds_charge() {
+        struct CutOnSecondRound(AtomicUsize);
+        impl AiBackend for CutOnSecondRound {
+            fn name(&self) -> &str {
+                "openrouter"
+            }
+            fn stream_to_channel(
+                &self,
+                _req: AiBackendRequest,
+                tx: std::sync::mpsc::Sender<StreamEvent>,
+            ) -> Result<(), AiBackendError> {
+                let events = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => vec![
+                        StreamEvent::ToolCalls(vec![crate::plexi_ai::backend::RawToolCall {
+                            id: "t".into(),
+                            name: "none".into(),
+                            arguments: "{}".into(),
+                        }]),
+                        StreamEvent::Done {
+                            input_tokens: None,
+                            output_tokens: None,
+                            cost_usd: Some(0.3),
+                            generation_id: Some("gen-priced".into()),
+                        },
+                    ],
+                    _ => vec![
+                        StreamEvent::Started {
+                            generation_id: None,
+                        },
+                        StreamEvent::Error("cut".into()),
+                    ],
+                };
+                for event in events {
+                    let _ = tx.send(event);
+                }
+                Ok(())
+            }
+        }
+        let (_profile, _guard) = isolated_profile();
+        let response = admit_and_run(
+            "app1",
+            &caps(1.0, 10.0),
+            &CutOnSecondRound(AtomicUsize::new(0)),
+        );
+        assert!(response.error.is_some());
+        assert_eq!(ledger::today_spend().unwrap().per_plugin["app1"], 0.3);
     }
 
     /// Unreadable, unwritable and damaged ledgers each deny before dispatch.

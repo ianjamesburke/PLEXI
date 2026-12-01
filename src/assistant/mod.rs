@@ -2309,6 +2309,7 @@ impl AssistantView {
         };
         let request = AiBrokerRequest {
             plugin_id: "assistant".to_string(),
+            caller: crate::plexi_ai::spend::Caller::HostTurn,
             model_mode: match tier {
                 ModelTier::High => crate::plexi_ai::broker::ModelMode::Slow,
                 ModelTier::Low | ModelTier::Medium => crate::plexi_ai::broker::ModelMode::Fast,

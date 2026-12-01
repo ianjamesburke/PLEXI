@@ -1563,6 +1563,16 @@ pub struct LivePythonPane {
     context_root: PathBuf,
     http_tx: std::sync::mpsc::Sender<(String, crate::host::services::HttpResponse)>,
     http_rx: std::sync::mpsc::Receiver<(String, crate::host::services::HttpResponse)>,
+    /// Broker for `ai_query` (stint 1450). Live config broker in production;
+    /// tests swap in a recording broker or a live broker with a test backend.
+    ai_broker: Arc<dyn crate::plexi_ai::broker::AiBroker>,
+    /// Finished `ai_query` calls from this guest's worker threads, by the
+    /// guest's request id. Renewed on relaunch.
+    ai_tx: std::sync::mpsc::Sender<(String, crate::plexi_ai::broker::AiBrokerResponse)>,
+    ai_rx: std::sync::mpsc::Receiver<(String, crate::plexi_ai::broker::AiBrokerResponse)>,
+    /// Calls dispatched and not yet delivered; keeps the pane serviced from
+    /// `background_tick` while it is in an inactive context.
+    ai_inflight: usize,
     /// Live MCP server processes this pane opened (stint 0382), keyed by the
     /// configured server id. Dropped with the pane, which kills every child.
     mcp_connections: connections::McpLinks,
@@ -3299,6 +3309,7 @@ impl LivePythonPane {
         let persisted_states = load_python_states(&config);
         let context_root = config.context_root.clone();
         let (http_tx, http_rx) = std::sync::mpsc::channel();
+        let (ai_tx, ai_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = crate::host::mcp_client::inbound_channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let runtime =
@@ -3403,6 +3414,10 @@ impl LivePythonPane {
             context_root,
             http_tx,
             http_rx,
+            ai_broker: Arc::new(crate::plexi_ai::broker::LiveAiBroker::from_current_config()),
+            ai_tx,
+            ai_rx,
+            ai_inflight: 0,
             mcp_connections: connections::McpLinks::default(),
             mcp_registry: None,
             mcp_tx,
@@ -3986,6 +4001,10 @@ impl LivePythonPane {
         self.drain_state_save_results();
         self.poll_consent();
         self.poll_cli_operations();
+        while let Ok((request_id, response)) = self.ai_rx.try_recv() {
+            self.ai_inflight = self.ai_inflight.saturating_sub(1);
+            self.send_ai_response(&request_id, response);
+        }
         while let Ok((request_id, response)) = self.http_rx.try_recv() {
             self.send_to_runtime(&json!({
                 "type": "http_response", "request_id": request_id,
@@ -4368,6 +4387,7 @@ impl LivePythonPane {
             Some("open_file_picker") => self.handle_open_file_picker(&message),
             Some("read_host_log") => self.handle_read_host_log(&message),
             Some("http_request") => self.handle_http_request(&message),
+            Some("ai_query") => self.handle_ai_query(&message),
             Some("mcp_connect") => self.handle_mcp_connect(&message),
             Some("mcp_send") => self.handle_mcp_send(&message),
             Some("mcp_disconnect") => self.handle_mcp_disconnect(&message),
@@ -4712,6 +4732,10 @@ impl LivePythonPane {
                 });
                 return;
             }
+            Some("ai_query") => {
+                self.answer_ai_refusal(message, super::plugin_ai_query::Refusal::Consent, text);
+                return;
+            }
             _ => json!({"type": "capability_decision", "capability": capability, "granted": false}),
         };
         self.send_to_runtime(&reply);
@@ -4777,6 +4801,7 @@ impl LivePythonPane {
     ) {
         let ran = match message.get("type").and_then(Value::as_str) {
             Some("http_request") => self.run_http_request(message, &admitted),
+            Some("ai_query") => self.run_ai_query(message, &admitted),
             Some("file_read") => self.run_file_read(message, &admitted),
             Some("file_write") => self.run_file_write(message, &admitted),
             Some("open_file_picker") => self.run_open_file_picker(message, &admitted),
@@ -5547,6 +5572,129 @@ impl LivePythonPane {
         Ok(())
     }
 
+    /// `ai_query` (stint 1450). A request that could not run whatever the
+    /// person answers is refused before anyone is asked. Any other takes the
+    /// `ai.query` consent gate: admitted it runs now, or it waits on the
+    /// in-pane ask, or it is refused. Every refusal is an `ai_response` error.
+    fn handle_ai_query(&mut self, message: &Value) {
+        let capability = crate::app::permissions::Capability::AiQuery;
+        let declared = manifest_declares(&self.config.declared_capabilities, capability.as_str());
+        match self.ai_query_request(message) {
+            // An undeclared plugin is told that, and nothing else.
+            Err((refusal, error)) if declared => self.answer_ai_refusal(message, refusal, error),
+            _ => self.consent_then_run(capability, message),
+        }
+    }
+
+    /// The broker query `message` asks for, or why it could never run.
+    fn ai_query_request(
+        &self,
+        message: &Value,
+    ) -> Result<super::plugin_ai_query::PluginAiQuery, (super::plugin_ai_query::Refusal, String)>
+    {
+        use super::plugin_ai_query::Refusal;
+        plugin_ai_blocked().map_err(|error| (Refusal::ExperimentOff, error))?;
+        python_ai_query(&self.plugin_id, message).map_err(|error| (Refusal::InvalidRequest, error))
+    }
+
+    /// Send an admitted `ai_query` to the shared broker path off the UI
+    /// thread. Config, spend and ledger are applied by the broker.
+    fn run_ai_query(
+        &mut self,
+        message: &Value,
+        admitted: &consent::Admitted,
+    ) -> Result<(), consent::Refusal> {
+        let query = match self.ai_query_request(message) {
+            Ok(query) => query,
+            Err((refusal, error)) => {
+                self.answer_ai_refusal(message, refusal, error);
+                return Ok(());
+            }
+        };
+        let call = super::plugin_ai_query::CallId::next();
+        let request_id = ai_request_id(message).to_string();
+        let plugin_id = self.plugin_id.clone();
+        let wake = self.wake();
+        let tx = self.ai_tx.clone();
+        let deliver: super::plugin_ai_query::Deliver = Box::new(move |response| {
+            if tx.send((request_id, response)).is_err() {
+                log::info!(
+                    "plugin::{plugin_id}: ai_query call {call} reply dropped: the guest that asked is gone"
+                );
+                return;
+            }
+            wake();
+        });
+        let _live = admitted.commit()?;
+        // Streaming is out of scope for Python (stint 1450): deltas are dropped.
+        match super::plugin_ai_query::spawn(
+            Arc::clone(&self.ai_broker),
+            call,
+            query,
+            Box::new(|_| {}),
+            deliver,
+        ) {
+            Ok(()) => self.ai_inflight += 1,
+            Err(error) => {
+                log::error!(
+                    "plugin::{}: ai_query call {call}: worker thread spawn failed: {error}",
+                    self.plugin_id
+                );
+                self.answer_ai_refusal(
+                    message,
+                    super::plugin_ai_query::Refusal::WorkerSpawn,
+                    format!("ai.query: worker thread spawn failed: {error}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer an `ai_query` that makes no broker call, traced as a bounded
+    /// refusal category under a fresh call id.
+    fn answer_ai_refusal(
+        &self,
+        message: &Value,
+        refusal: super::plugin_ai_query::Refusal,
+        error: String,
+    ) {
+        let mode = message
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(|mode| crate::plexi_ai::broker::ModelMode::parse(mode).ok());
+        super::plugin_ai_query::trace_refusal(
+            &self.plugin_id,
+            super::plugin_ai_query::CallId::next(),
+            mode,
+            refusal,
+        );
+        self.send_ai_response(
+            ai_request_id(message),
+            crate::plexi_ai::broker::AiBrokerResponse::err(error),
+        );
+    }
+
+    #[cfg(test)]
+    fn set_ai_broker(&mut self, broker: Arc<dyn crate::plexi_ai::broker::AiBroker>) {
+        self.ai_broker = broker;
+    }
+
+    /// The reply is data in one JSON line: nothing in it is read by the host.
+    fn send_ai_response(
+        &self,
+        request_id: &str,
+        response: crate::plexi_ai::broker::AiBrokerResponse,
+    ) {
+        self.send_to_runtime(&json!({
+            "type": "ai_response",
+            "request_id": request_id,
+            "content": response.content,
+            "tokens_in": response.tokens_in,
+            "tokens_out": response.tokens_out,
+            "error": response.error,
+        }));
+    }
+
     /// Open a connection to a server the *user* configured. `server_id` is
     /// resolved against `mcp_servers.toml`; the plugin never supplies argv, so
     /// `mcp.client` cannot become arbitrary process execution (stint 0382).
@@ -5826,7 +5974,8 @@ impl LivePythonPane {
         }
     }
 
-    fn cli_wake(&self) -> crate::host::cli_ops::exec::Wake {
+    /// Wakes this pane from a worker thread.
+    fn wake(&self) -> crate::host::cli_ops::exec::Wake {
         let repaint = Arc::clone(&self.repaint);
         Arc::new(move || {
             if let Some((context, viewport)) =
@@ -5857,7 +6006,7 @@ impl LivePythonPane {
                 });
         let search_dirs = crate::host::cli_ops::search_dirs();
         let seal_base = crate::host::cli_ops::seal_base();
-        let wake = self.cli_wake();
+        let wake = self.wake();
         let enabled =
             crate::release::feature_enabled(crate::release::ReleaseFeature::CliOperations);
         let message = if enabled {
@@ -5918,6 +6067,16 @@ impl LivePythonPane {
             .unwrap_or_default();
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
+            // Asking about AI that cannot run would be a half gate.
+            if capability == crate::app::permissions::Capability::AiQuery.as_str() {
+                if let Err(error) = plugin_ai_blocked() {
+                    log::info!("plugin::{}: {capability} refused: {error}", self.plugin_id);
+                    self.send_to_runtime(
+                        &json!({"type": "capability_decision", "capability": capability, "granted": false}),
+                    );
+                    return;
+                }
+            }
             if let Some(admitted) = self.consent_gate(&capability, message, &mut None) {
                 self.run_consented(&capability, message, None, admitted);
             }
@@ -6862,6 +7021,7 @@ impl LivePythonPane {
         };
         intake_ready
             || self.cli_ops.has_work()
+            || self.ai_inflight > 0
             || !self.pending_commands.is_empty()
             || (self.error.is_none()
                 && !self.exit_reported
@@ -7196,6 +7356,10 @@ impl LivePythonPane {
         }
         self.mcp_held = None;
         (self.mcp_tx, self.mcp_rx) = crate::host::mcp_client::inbound_channel();
+        // A call the old guest made still settles in the ledger, but the new
+        // guest never asked: its reply has nowhere to land.
+        (self.ai_tx, self.ai_rx) = std::sync::mpsc::channel();
+        self.ai_inflight = 0;
         self.awaiting_reload_frame = true;
         self.pending_trees.clear();
         self.last_unexpected_tree_at = None;
@@ -7907,6 +8071,55 @@ impl Drop for LaunchAdmissionMemo {
     fn drop(&mut self) {
         self.flush(std::time::Instant::now());
     }
+}
+
+/// Why no Python plugin can call AI now: the `plugin_ai` experiment is off.
+fn plugin_ai_blocked() -> Result<(), String> {
+    let feature = crate::release::ReleaseFeature::PluginAi;
+    if crate::release::feature_enabled(feature) {
+        return Ok(());
+    }
+    Err(crate::release::feature_unavailable_message(feature))
+}
+
+/// The guest's own id for an `ai_query`; reply data only.
+fn ai_request_id(message: &Value) -> &str {
+    message
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// An `ai_query` message parsed for the broker. `mode` is `fast` or `slow`;
+/// `messages` a list of `{role, content}` string pairs.
+fn python_ai_query(
+    plugin_id: &str,
+    message: &Value,
+) -> Result<super::plugin_ai_query::PluginAiQuery, String> {
+    let field = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mode = crate::plexi_ai::broker::ModelMode::parse(field("mode"))?;
+    let Some(items) = message.get("messages").and_then(Value::as_array) else {
+        return Err("ai.query: messages must be a list of {role, content}".to_string());
+    };
+    let messages = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_string);
+            match (text("role"), text("content")) {
+                (Some(role), Some(content)) => Ok(plexi_protocol::AiMessage { role, content }),
+                _ => Err(format!(
+                    "ai.query: messages[{index}] needs string role and content"
+                )),
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(super::plugin_ai_query::PluginAiQuery {
+        plugin_id: plugin_id.to_string(),
+        mode,
+        system: field("system").to_string(),
+        messages,
+    })
 }
 
 /// Launch-set admission.
@@ -9732,6 +9945,10 @@ mod fatal_error_tests;
 #[cfg(test)]
 #[path = "wasm_python/consent_tests.rs"]
 mod consent_tests;
+
+#[cfg(test)]
+#[path = "wasm_python/ai_query_tests.rs"]
+mod ai_query_tests;
 
 #[cfg(test)]
 mod tests {
@@ -14808,6 +15025,7 @@ default = true
             Family::FsRead,
             Family::FsWrite,
             Family::Network,
+            Family::Ai,
             Family::CliExec,
             Family::Panes,
             Family::Pipes,
@@ -14830,7 +15048,11 @@ default = true
                     .iter()
                     .map(|cap| cap.as_str().to_string())
                     .collect();
-                let message = json!({"type": "http_request", "url": "https://api.test/x"});
+                let message = if family == Family::Ai {
+                    json!({"type": "ai_query", "mode": "fast", "messages": []})
+                } else {
+                    json!({"type": "http_request", "url": "https://api.test/x"})
+                };
                 let hosts = vec!["api.test".to_string()];
                 let request = consent::Request {
                     plugin_id: PLUGIN,
@@ -14905,7 +15127,7 @@ default = true
             }
             panic!("{family:?} {id} is neither asked for nor implicit");
         });
-        assert_eq!(checked, 15 * matrix::STATES.len());
+        assert_eq!(checked, 16 * matrix::STATES.len());
     }
 
     /// `insert_path_token` and `command_preview` need `terminal.bindings`
