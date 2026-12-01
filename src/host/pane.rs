@@ -644,6 +644,19 @@ impl Pane {
         }
     }
 
+    /// Hand the Explorer preferences to every view in this slot, covered or
+    /// not.
+    pub(crate) fn apply_explorer_prefs(&mut self, prefs: &crate::file_browser::ExplorerPrefs) {
+        if let Pane::View(view) = self {
+            if let ViewRuntime::Builtin(app) = &mut view.runtime {
+                app.apply_explorer_prefs(prefs);
+            }
+            if let Some(covered) = view.overlay_replaced.as_deref_mut() {
+                covered.apply_explorer_prefs(prefs);
+            }
+        }
+    }
+
     /// Revoke the credentials of every terminal in this slot, covered or
     /// not, at the slot's logical removal.
     pub(crate) fn revoke_credentials(&mut self) {
@@ -2664,6 +2677,16 @@ impl ViewRuntime {
     pub fn submit_on_focused_text_input_enter(&self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.submit_on_focused_text_input_enter(),
+            ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => false,
+        }
+    }
+
+    pub(crate) fn runs_chord_while_typing(
+        &self,
+        chord: &crate::app::input_router::PlexiInput,
+    ) -> bool {
+        match self {
+            ViewRuntime::Builtin(app) => app.runs_chord_while_typing(chord),
             ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => false,
         }
     }

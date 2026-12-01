@@ -29,7 +29,8 @@ pub fn edit_config_file(
         .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
-/// Navigate/create nested tables in a toml_edit document and set the leaf value.
+/// Navigate/create nested tables in a toml_edit document and set the leaf
+/// value. A comment after the value it replaces stays.
 pub fn set_value(
     doc: &mut toml_edit::DocumentMut,
     segments: &[&str],
@@ -48,7 +49,16 @@ pub fn set_value(
             .and_then(|i| i.as_table_mut())
             .ok_or_else(|| format!("{seg} is not a table"))?;
     }
-    table.insert(leaf, toml_edit::Item::Value(value));
+    match table.get_mut(leaf).and_then(|item| item.as_value_mut()) {
+        Some(existing) => {
+            let decor = existing.decor().clone();
+            *existing = value;
+            *existing.decor_mut() = decor;
+        }
+        None => {
+            table.insert(leaf, toml_edit::Item::Value(value));
+        }
+    }
     Ok(())
 }
 

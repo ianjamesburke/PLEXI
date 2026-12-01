@@ -367,7 +367,12 @@ pub(crate) enum OriginQuery<'a> {
 /// `open_view_by_id_with_layout` requires no further changes.
 ///
 /// `"terminal"` is intentionally absent — it is a PTY pane, not an `App`.
-pub(crate) fn builtin_factory(id: &str, cwd: &Path, args: &[String]) -> Option<Box<dyn View>> {
+pub(crate) fn builtin_factory(
+    id: &str,
+    cwd: &Path,
+    args: &[String],
+    explorer_prefs: &crate::file_browser::ExplorerPrefs,
+) -> Option<Box<dyn View>> {
     match id {
         "agents" => Some(Box::new(crate::app::agents_view::AgentsPaneView::default())),
         "image-viewer" => {
@@ -407,8 +412,9 @@ pub(crate) fn builtin_factory(id: &str, cwd: &Path, args: &[String]) -> Option<B
                 crate::render::cli_renderer_view::CliRendererView::new(path),
             ))
         }
-        "file_browser" => Some(Box::new(crate::file_browser::FileBrowserView::new(
+        "file_browser" => Some(Box::new(crate::file_browser::FileBrowserView::with_prefs(
             cwd.to_path_buf(),
+            explorer_prefs,
         ))),
         "secrets_manager" => Some(Box::new(crate::app::secrets_view::SecretsView::new(
             cwd.to_path_buf(),
@@ -504,6 +510,7 @@ pub(crate) fn restore_builtin_view_pane(
     pane_id: PaneId,
     cwd: PathBuf,
     plugin_state: Option<&serde_json::Value>,
+    explorer_prefs: &crate::file_browser::ExplorerPrefs,
 ) -> Option<Pane> {
     if let Some(feature) = release_feature_for_plugin_id(plugin_id) {
         if !crate::release::feature_enabled(feature) {
@@ -512,7 +519,7 @@ pub(crate) fn restore_builtin_view_pane(
         }
     }
     let args = builtin_restore_args(plugin_id, plugin_state)?;
-    let mut app = builtin_factory(plugin_id, &cwd, &args)?;
+    let mut app = builtin_factory(plugin_id, &cwd, &args, explorer_prefs)?;
     if let Some(state) = plugin_state {
         app.restore_state(state);
     }
@@ -3139,7 +3146,9 @@ impl PlexiApp {
             });
         let cwd = self.file_browser_start_directory(caller, ctx.context_id);
 
-        let app: Box<dyn View> = Box::new(crate::file_browser::FileBrowserView::new(cwd.clone()));
+        let app: Box<dyn View> = Box::new(
+            crate::file_browser::FileBrowserView::with_prefs(cwd.clone(), &self.explorer_prefs),
+        );
 
         // Track only the invoking terminal, including its overlay replacement.
         let perms = crate::app::permissions::PluginPermissions::builtin();
@@ -3799,7 +3808,7 @@ impl PlexiApp {
         // reusing a builtin id never stands in for it (stint 1733).
         if is_builtin_view_id(id) {
             let cwd = self.launch_cwd(context_id, cwd_override);
-            let Some(app) = builtin_factory(id, &cwd, args) else {
+            let Some(app) = builtin_factory(id, &cwd, args, &self.explorer_prefs) else {
                 let shown = crate::host::guest_text::shown(id);
                 log::info!("open_view_by_id_with_layout: builtin '{shown}' needs a file argument");
                 return Err(format!("'{shown}' opens a file: pass its path"));

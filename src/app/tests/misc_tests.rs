@@ -1658,6 +1658,7 @@ fn file_browser_restore_preserves_saved_navigation_without_caller_link() {
         browser_id,
         root,
         Some(&state),
+        &h.app.explorer_prefs,
     )
     .unwrap();
     h.app.windows[0].replace_pane_for_test(browser_id, restored);

@@ -6,7 +6,7 @@ pub mod intent;
 /// Re-exported so the host open resolver (`plugin::canvas_bindings`) can use the
 /// same media classification the File Explorer does (#2283).
 pub(crate) use helpers::MediaKind;
-pub use helpers::{ColumnId, Entry, SortDirection};
+pub use helpers::{ColumnId, Entry, ExplorerPrefs, SortDirection};
 pub use intent::{
     parse_file_explorer_intent, rank_file_explorer_candidates, CandidateResolution,
     FileExplorerContext, FileExplorerIntent, PaletteCandidate,
@@ -73,11 +73,8 @@ enum FileBrowserAction {
     EnterSearch,
     EnterPaletteSlash,
     TabComplete,
-    ToggleSort,
-    ToggleInspector,
     ToggleQuickLook,
     ToggleHidden,
-    CdTerminalAndClose,
     SelectAll,
     Rename,
     Copy,
@@ -149,8 +146,8 @@ fn cmd_key_pressed_no_repeat(
     })
 }
 
-// text_entry_active (search or palette) gates all letter keys so that
-// j/k/h/l/s/r/slash fall through to AppendText instead of firing navigation or
+// text_entry_active (search or palette) gates the bare keys so that
+// j/k/slash/space fall through to AppendText instead of firing navigation or
 // action commands while the user is typing a query. Arrow keys, Enter, Escape,
 // and Backspace always work.
 fn classify_key(
@@ -190,9 +187,10 @@ enum KeyMods {
     Any,
 }
 
-/// When a row applies. While typing (search or palette), letter keys fall
+/// When a row applies. While typing (search or palette), bare keys fall
 /// through to the query instead of firing navigation or actions; arrows,
-/// Enter, Escape and Backspace always work.
+/// Enter, Escape and Backspace always work. While browsing, every letter
+/// except j and k starts the filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyMode {
     Always,
@@ -338,7 +336,7 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             A::ToggleHidden,
             egui::Key::Period,
             cmd(true),
-            Browsing,
+            Always,
             "Show / hide hidden files",
         ),
         ExplorerKey::new(A::CopyPath, egui::Key::C, cmd(true), Browsing, "Copy path"),
@@ -351,8 +349,6 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ),
         ExplorerKey::new(A::EnterSearch, egui::Key::F, cmd(false), Always, "Search"),
         ExplorerKey::new(A::Rename, egui::Key::F2, Bare, Browsing, "Rename"),
-        ExplorerKey::new(A::Rename, egui::Key::R, Bare, Browsing, "Rename"),
-        ExplorerKey::new(A::CopyPath, egui::Key::Y, Bare, Browsing, "Copy path"),
         ExplorerKey::new(A::Copy, egui::Key::C, cmd(false), Browsing, "Copy")
             .or_clipboard(ClipEvent::Copy),
         ExplorerKey::new(A::Cut, egui::Key::X, cmd(false), Browsing, "Cut")
@@ -405,7 +401,6 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ExplorerKey::new(A::PageUp, egui::Key::PageUp, Any, Always, "Page up").repeating(),
         ExplorerKey::new(A::Activate, egui::Key::Enter, NoCmd, Always, "Open"),
         ExplorerKey::new(A::Activate, egui::Key::ArrowRight, NoCmd, Browsing, "Open"),
-        ExplorerKey::new(A::Activate, egui::Key::L, NoCmd, Browsing, "Open"),
         ExplorerKey::new(
             A::NavigateUp,
             egui::Key::ArrowLeft,
@@ -413,21 +408,12 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             Browsing,
             "Up a folder",
         ),
-        ExplorerKey::new(A::NavigateUp, egui::Key::H, NoCmd, Browsing, "Up a folder"),
         ExplorerKey::new(
             A::EnterPaletteSlash,
             egui::Key::Slash,
             NoCmd,
             Browsing,
             "Actions",
-        ),
-        ExplorerKey::new(A::ToggleSort, egui::Key::S, Bare, Browsing, "Change sort"),
-        ExplorerKey::new(
-            A::ToggleInspector,
-            egui::Key::I,
-            Bare,
-            Browsing,
-            "Show / hide inspector",
         ),
         ExplorerKey::new(
             A::ToggleQuickLook,
@@ -436,15 +422,17 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             Browsing,
             "Quick Look",
         ),
-        ExplorerKey::new(
-            A::CdTerminalAndClose,
-            egui::Key::T,
-            Bare,
-            Browsing,
-            "cd the linked terminal here, close",
-        ),
     ]
 };
+
+/// The footer's hints while browsing, least important first (the front drops
+/// when the pane is narrow). Each shows its action's first `EXPLORER_KEYS` row.
+const BROWSING_HINTS: &[(FileBrowserAction, &str)] = &[
+    (FileBrowserAction::EnterPaletteSlash, "actions"),
+    (FileBrowserAction::ToggleQuickLook, "quick look"),
+    (FileBrowserAction::Activate, "open"),
+    (FileBrowserAction::Escape, "close"),
+];
 
 /// The Explorer's keys for the shortcuts sheet, one entry per label in table
 /// order, with every key that does it.
@@ -467,6 +455,9 @@ pub struct FileBrowserView {
     selection_anchor: Option<usize>,
     columns: ColumnModel,
     font_size: f32,
+    /// Why `cwd` could not be listed; there is no list to draw.
+    listing_error: Option<String>,
+    /// Why the last file operation failed; drawn above the list.
     error: Option<String>,
     open_outside_folder: bool,
     // Image preview
@@ -722,7 +713,13 @@ fn move_to_system_trash(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 impl FileBrowserView {
+    #[cfg(test)]
     pub fn new(cwd: PathBuf) -> Self {
+        Self::with_prefs(cwd, &ExplorerPrefs::default())
+    }
+
+    /// An Explorer on `cwd` showing the host's current preferences.
+    pub fn with_prefs(cwd: PathBuf, prefs: &ExplorerPrefs) -> Self {
         log::info!("file_browser: opened with middle-elided filenames and tabular counts");
         let mut app = Self {
             cwd,
@@ -730,8 +727,12 @@ impl FileBrowserView {
             selected: 0,
             multi_selected: BTreeSet::new(),
             selection_anchor: None,
-            columns: ColumnModel::default(),
+            columns: ColumnModel {
+                prefs: prefs.clone(),
+                ..ColumnModel::default()
+            },
             font_size: FONT_SIZE_DEFAULT,
+            listing_error: None,
             error: None,
             open_outside_folder: false,
             preview_texture: None,
@@ -804,6 +805,7 @@ impl FileBrowserView {
 
     fn refresh(&mut self) {
         self.entries.clear();
+        self.listing_error = None;
         self.error = None;
         match fs::read_dir(&self.cwd) {
             Ok(dir) => {
@@ -813,7 +815,7 @@ impl FileBrowserView {
                         let name = e.file_name().to_string_lossy().to_string();
                         let path = e.path();
                         let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                        if name.starts_with('.') && !self.columns.show_hidden {
+                        if name.starts_with('.') && !self.columns.prefs.show_hidden {
                             return None;
                         }
                         let meta = e.metadata().ok();
@@ -851,7 +853,8 @@ impl FileBrowserView {
                     })
                     .collect();
 
-                sort_entries(&mut entries, self.columns.sort, self.columns.folders_on_top);
+                let prefs = &self.columns.prefs;
+                sort_entries(&mut entries, prefs.sort, prefs.folders_first);
                 self.entries = entries;
                 self.selected = self.selected.min(self.entries.len().saturating_sub(1));
                 let live_paths = self
@@ -866,7 +869,7 @@ impl FileBrowserView {
                     "file_browser: listing failed to read directory cwd={}: {e}",
                     self.cwd.display()
                 );
-                self.error = Some(format!("Cannot read directory: {e}"));
+                self.listing_error = Some(format!("Cannot read directory: {e}"));
             }
         }
     }
@@ -899,7 +902,8 @@ impl FileBrowserView {
         self.refresh();
         if self.in_search {
             let shallow = self.shallow_walk_entries();
-            let hidden = crate::search::HiddenPolicy::from_show_hidden(self.columns.show_hidden);
+            let hidden =
+                crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
             self.search_session
                 .update_query(&self.cwd, hidden, &self.search_query, &shallow, true);
             self.apply_search_results_update();
@@ -956,10 +960,40 @@ impl FileBrowserView {
             .map(|hit| hit.path.clone());
     }
 
-    /// Refresh after an external change, keeping the selected path selected
-    /// (the index alone would drift when a file lands above it) and the filter
-    /// intact. Does not scroll: the user may be looking elsewhere.
+    /// Change the shared preferences: this view shows the result at once and
+    /// the host is told, so it can store them and update every other Explorer.
+    fn change_prefs(&mut self, change: impl FnOnce(&mut ExplorerPrefs)) {
+        let mut prefs = self.columns.prefs.clone();
+        change(&mut prefs);
+        if self.show_prefs(&prefs) {
+            self.pending_cmds.push(ViewCommand::SetExplorerPrefs(prefs));
+        }
+    }
+
+    /// Show `prefs`; returns whether they differ from what was shown.
+    fn show_prefs(&mut self, prefs: &ExplorerPrefs) -> bool {
+        if self.columns.prefs == *prefs {
+            return false;
+        }
+        log::info!("file_browser: preferences {:?} -> {prefs:?}", self.columns.prefs);
+        self.columns.prefs = prefs.clone();
+        self.refresh_keeping_selection();
+        true
+    }
+
     fn refresh_after_external_change(&mut self) {
+        self.refresh_keeping_selection();
+        log::info!(
+            "file_browser: listing refreshed after external change cwd={} entries={}",
+            self.cwd.display(),
+            self.entries.len()
+        );
+    }
+
+    /// Refresh, keeping the selected path selected (the index alone would
+    /// drift when a row lands above it) and the filter intact. Does not
+    /// scroll: the user may be looking elsewhere.
+    fn refresh_keeping_selection(&mut self) {
         let selected_path = self.selected_entry_or_hit().map(|entry| entry.path);
         let scroll = self.pending_scroll;
         if self.in_search {
@@ -974,11 +1008,6 @@ impl FileBrowserView {
             }
         }
         self.pending_scroll = scroll;
-        log::info!(
-            "file_browser: listing refreshed after external change cwd={} entries={}",
-            self.cwd.display(),
-            self.entries.len()
-        );
     }
 
     fn navigate_into(&mut self, path: PathBuf) {
@@ -1024,21 +1053,6 @@ impl FileBrowserView {
             self.pending_search_open = Some(path.to_string_lossy().into_owned());
         }
         self.open_file(path);
-    }
-
-    /// Explicit cwd handoff (#2145): the ONLY path that writes a `cd` into
-    /// the linked terminal. Browsing must never inject keystrokes into the
-    /// terminal behind the explorer — a coding agent may be running there.
-    fn cd_terminal_and_close(&mut self) {
-        log::info!(
-            "file_browser: explicit cd handoff to linked terminal: '{}'",
-            self.cwd.display()
-        );
-        self.pending_cmds.push(ViewCommand::CdRequest {
-            cwd: self.cwd.to_string_lossy().to_string(),
-            sender_pane_id: 0, // dispatch.rs stamps the real pane_id
-        });
-        self.should_close = true;
     }
 
     fn navigate_up(&mut self) {
@@ -1251,7 +1265,7 @@ impl FileBrowserView {
         self.open_outside_folder = false;
         self.pending_search_open = None;
         let shallow = self.shallow_walk_entries();
-        let hidden = crate::search::HiddenPolicy::from_show_hidden(self.columns.show_hidden);
+        let hidden = crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
         self.search_session
             .update_query(&self.cwd, hidden, &self.search_query, &shallow, false);
         self.sync_search_indices();
@@ -1315,8 +1329,8 @@ impl FileBrowserView {
             self.selected_entry(),
             selected_paths,
             &self.entries,
-            self.columns.show_hidden,
-            self.columns.folders_on_top,
+            self.columns.prefs.show_hidden,
+            self.columns.prefs.folders_first,
         )
     }
 
@@ -1463,6 +1477,9 @@ impl FileBrowserView {
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| self.cwd.clone())
                 };
+                // The only path that writes a `cd` into the linked terminal
+                // (#2145): browsing must never inject keystrokes there, where
+                // a coding agent may be running.
                 log::info!(
                     "file_browser: explicit cd handoff to linked terminal: '{}'",
                     target_dir.display()
@@ -1475,31 +1492,21 @@ impl FileBrowserView {
                 Ok(())
             }
             FileExplorerIntent::SortBy { column, direction } => {
-                self.columns.sort = helpers::SortDescriptor { column, direction };
-                self.refresh_preserving_filter();
-                log::info!(
-                    "file_browser: sort changed to {} {}",
-                    column.key(),
-                    direction.key()
-                );
+                self.change_prefs(|prefs| {
+                    prefs.sort = helpers::SortDescriptor { column, direction };
+                });
                 Ok(())
             }
             FileExplorerIntent::ToggleHidden { enabled } => {
-                self.columns.show_hidden = enabled.unwrap_or(!self.columns.show_hidden);
-                self.refresh_preserving_filter();
-                log::info!(
-                    "file_browser: show_hidden toggled to {}",
-                    self.columns.show_hidden
-                );
+                self.change_prefs(|prefs| {
+                    prefs.show_hidden = enabled.unwrap_or(!prefs.show_hidden);
+                });
                 Ok(())
             }
             FileExplorerIntent::ToggleFoldersFirst { enabled } => {
-                self.columns.folders_on_top = enabled.unwrap_or(!self.columns.folders_on_top);
-                self.refresh_preserving_filter();
-                log::info!(
-                    "file_browser: folders_on_top changed to {}",
-                    self.columns.folders_on_top
-                );
+                self.change_prefs(|prefs| {
+                    prefs.folders_first = enabled.unwrap_or(!prefs.folders_first);
+                });
                 Ok(())
             }
         }
@@ -1660,13 +1667,17 @@ impl FileBrowserView {
         }
     }
 
+    /// A created dotfile turns hidden files on, so the new entry is listed.
+    fn show_hidden_for(&mut self, name: &str) {
+        if name.starts_with('.') {
+            self.change_prefs(|prefs| prefs.show_hidden = true);
+        }
+    }
+
     fn create_named_folder(&mut self, name: &str) -> Result<PathBuf, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             return Err("Folder name must be a non-empty single name".to_string());
-        }
-        if trimmed.starts_with('.') && !self.columns.show_hidden {
-            self.columns.show_hidden = true;
         }
         let path = self.cwd.join(trimmed);
         fs::create_dir(&path).map_err(|err| {
@@ -1675,6 +1686,7 @@ impl FileBrowserView {
             msg
         })?;
         log::info!("file_browser: created folder '{}'", path.display());
+        self.show_hidden_for(trimmed);
         self.refresh_preserving_filter();
         self.select_path(&path);
         Ok(path)
@@ -1702,9 +1714,7 @@ impl FileBrowserView {
                 log::warn!("file_browser: {msg}");
                 msg
             })?;
-        if trimmed.starts_with('.') && !self.columns.show_hidden {
-            self.columns.show_hidden = true;
-        }
+        self.show_hidden_for(trimmed);
         log::info!("file_browser: created file '{}'", path.display());
         self.refresh_preserving_filter();
         self.select_path(&path);
@@ -2508,13 +2518,7 @@ impl FileBrowserView {
                 egui::Sense::drag(),
             );
             if header_response.clicked() {
-                self.columns.toggle_sort(column.id);
-                self.refresh_preserving_filter();
-                log::info!(
-                    "file_browser: sort changed to {} {}",
-                    self.columns.sort.column.key(),
-                    self.columns.sort.direction.key()
-                );
+                self.change_prefs(|prefs| prefs.toggle_sort(column.id));
             }
             if header_response.drag_stopped() {
                 let delta = header_response.drag_delta().x;
@@ -2549,8 +2553,9 @@ impl FileBrowserView {
                         .unwrap_or(column.width)
                 );
             }
-            let sort_suffix = if self.columns.sort.column == column.id {
-                match self.columns.sort.direction {
+            let sort = self.columns.prefs.sort;
+            let sort_suffix = if sort.column == column.id {
+                match sort.direction {
                     SortDirection::Asc => " \u{2191}",
                     SortDirection::Desc => " \u{2193}",
                 }
@@ -3358,23 +3363,13 @@ impl FileBrowserView {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .open_memory(set_open)
                     .show(|ui| {
-                        let mut folders_on_top = self.columns.folders_on_top;
-                        if ui.checkbox(&mut folders_on_top, "Folders first").changed() {
-                            self.columns.folders_on_top = folders_on_top;
-                            self.refresh_preserving_filter();
-                            log::info!(
-                                "file_browser: folders_on_top changed to {}",
-                                self.columns.folders_on_top
-                            );
+                        let mut folders_first = self.columns.prefs.folders_first;
+                        if ui.checkbox(&mut folders_first, "Folders first").changed() {
+                            self.change_prefs(|prefs| prefs.folders_first = folders_first);
                         }
-                        let mut show_hidden = self.columns.show_hidden;
+                        let mut show_hidden = self.columns.prefs.show_hidden;
                         if ui.checkbox(&mut show_hidden, "Show hidden files").changed() {
-                            self.columns.show_hidden = show_hidden;
-                            self.refresh_preserving_filter();
-                            log::info!(
-                                "file_browser: show_hidden changed to {}",
-                                self.columns.show_hidden
-                            );
+                            self.change_prefs(|prefs| prefs.show_hidden = show_hidden);
                         }
                         let mut inspector = self.inspector_open;
                         if ui.checkbox(&mut inspector, "Inspector").changed() {
@@ -3389,20 +3384,9 @@ impl FileBrowserView {
                             ColumnId::Extension,
                             ColumnId::Permissions,
                         ] {
-                            let mut visible = self
-                                .columns
-                                .columns
-                                .iter()
-                                .find(|column| column.id == id)
-                                .map(|column| column.visible)
-                                .unwrap_or(false);
+                            let mut visible = self.columns.prefs.columns.contains(&id);
                             if ui.checkbox(&mut visible, id.label()).changed() {
-                                self.columns.set_column_visible(id, visible);
-                                log::info!(
-                                    "file_browser: column {} visibility changed to {}",
-                                    id.key(),
-                                    visible
-                                );
+                                self.change_prefs(|prefs| prefs.set_column_visible(id, visible));
                             }
                         }
                     });
@@ -3785,15 +3769,17 @@ impl FileBrowserView {
                     HintGroup::new(&["Enter"], "open"),
                     HintGroup::new(&["\u{2191}", "\u{2193}"], "navigate"),
                 ];
-                let all_normal = [
-                    HintGroup::new(&["/"], "actions"),
-                    HintGroup::new(&["s"], "sort"),
-                    HintGroup::new(&["i"], "inspector"),
-                    HintGroup::new(&["Space"], "quick look"),
-                    HintGroup::new(&["Enter"], "open"),
-                    HintGroup::new(&["t"], "cd terminal"),
-                    HintGroup::new(&["Esc"], "close"),
-                ];
+                let browsing_hints = BROWSING_HINTS
+                    .iter()
+                    .filter_map(|(action, label)| {
+                        let row = EXPLORER_KEYS.iter().find(|row| row.action == *action)?;
+                        Some((row.chips(), *label))
+                    })
+                    .collect::<Vec<_>>();
+                let all_normal = browsing_hints
+                    .iter()
+                    .map(|(chips, label)| HintGroup::new(chips, label))
+                    .collect::<Vec<_>>();
                 let all: &[HintGroup] = if self.in_search {
                     &all_search
                 } else {
@@ -3831,7 +3817,7 @@ impl FileBrowserView {
     /// where the private `columns` field is unreachable).
     #[cfg(test)]
     pub(crate) fn show_hidden(&self) -> bool {
-        self.columns.show_hidden
+        self.columns.prefs.show_hidden
     }
 
     /// Queue the same `OpenArtifact` a user activation (Enter / double-click)
@@ -3940,18 +3926,20 @@ impl View for FileBrowserView {
                 }
 
                 ui.add_space(style::SPACE_XS);
-                if self.open_outside_folder {
+                let outside_folder = self
+                    .open_outside_folder
+                    .then_some("The selected file is outside this folder");
+                for notice in [outside_folder, self.error.as_deref()].into_iter().flatten() {
                     ui.colored_label(
                         colors.warning,
-                        egui::RichText::new("The selected file is outside this folder")
-                            .size(self.font_size),
+                        egui::RichText::new(notice).size(self.font_size),
                     );
                 }
 
                 let mut navigate_to: Option<(PathBuf, bool)> = None;
                 let body_height = (ui.available_height() - STATUS_BAR_H).max(0.0);
 
-                if let Some(err) = &self.error.clone() {
+                if let Some(err) = &self.listing_error.clone() {
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), body_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -4183,11 +4171,11 @@ impl View for FileBrowserView {
                 self.should_close = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::CdTerminalAndClose)) => {
-                self.cd_terminal_and_close();
+            (Mode::Normal | Mode::Search, Some(FileBrowserAction::ToggleHidden)) => {
+                self.change_prefs(|prefs| prefs.show_hidden = !prefs.show_hidden);
                 KeyDisposition::Consumed
             }
-            // NavigateUp (← / H): global — no modal conflict
+            // NavigateUp (←): global — no modal conflict
             (Mode::Normal, Some(FileBrowserAction::NavigateUp)) => {
                 self.navigate_up();
                 KeyDisposition::Consumed
@@ -4305,33 +4293,10 @@ impl View for FileBrowserView {
                 }
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::ToggleSort)) => {
-                self.columns.toggle_legacy_sort();
-                self.refresh();
-                log::info!(
-                    "file_browser: sort changed to {} {}",
-                    self.columns.sort.column.key(),
-                    self.columns.sort.direction.key()
-                );
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::ToggleInspector)) => {
-                self.toggle_inspector();
-                KeyDisposition::Consumed
-            }
             (Mode::Normal, Some(FileBrowserAction::ToggleQuickLook))
                 if !self.entries.is_empty() =>
             {
                 self.toggle_quick_look();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::ToggleHidden)) => {
-                self.columns.show_hidden = !self.columns.show_hidden;
-                self.refresh_preserving_filter();
-                log::info!(
-                    "file_browser: show_hidden toggled to {}",
-                    self.columns.show_hidden
-                );
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::SelectAll)) if !self.entries.is_empty() => {
@@ -4372,6 +4337,10 @@ impl View for FileBrowserView {
         std::mem::take(&mut self.pending_cmds)
     }
 
+    fn apply_explorer_prefs(&mut self, prefs: &ExplorerPrefs) {
+        self.show_prefs(prefs);
+    }
+
     fn artifact_guard_finished(&mut self, path: &str, mode: ArtifactOpenMode, allowed: bool) {
         self.open_outside_folder = !allowed;
         if mode == ArtifactOpenMode::OpenInPane && self.pending_search_open.as_deref() == Some(path) {
@@ -4384,6 +4353,12 @@ impl View for FileBrowserView {
 
     fn keyboard_capture(&self) -> bool {
         self.quick_look_open || self.dialog_open()
+    }
+
+    fn runs_chord_while_typing(&self, chord: &crate::app::input_router::PlexiInput) -> bool {
+        self.in_search
+            && !self.dialog_open()
+            && classify_key(chord, true) == Some(FileBrowserAction::ToggleHidden)
     }
 
     fn submit_on_focused_text_input_enter(&self) -> bool {
@@ -4402,7 +4377,7 @@ impl View for FileBrowserView {
         Some(serde_json::json!({
             "cwd": self.cwd.display().to_string(),
             "selected": self.selected,
-            "columns": self.columns.to_json(),
+            "columns": self.columns.layout_json(),
             "font_size": self.font_size,
         }))
     }
@@ -4418,10 +4393,7 @@ impl View for FileBrowserView {
         if let Some(sel) = state["selected"].as_u64() {
             self.selected = (sel as usize).min(self.entries.len().saturating_sub(1));
         }
-        if state.get("columns").is_some() {
-            self.columns = ColumnModel::from_json(&state["columns"]);
-            self.refresh();
-        }
+        self.columns.restore_layout(&state["columns"]);
         if let Some(size) = state["font_size"].as_f64() {
             self.font_size = (size as f32).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
         }
@@ -4613,11 +4585,8 @@ mod tests {
                 | A::EnterSearch
                 | A::EnterPaletteSlash
                 | A::TabComplete
-                | A::ToggleSort
-                | A::ToggleInspector
                 | A::ToggleQuickLook
                 | A::ToggleHidden
-                | A::CdTerminalAndClose
                 | A::SelectAll
                 | A::Rename
                 | A::Copy
@@ -4642,11 +4611,8 @@ mod tests {
             A::EnterSearch,
             A::EnterPaletteSlash,
             A::TabComplete,
-            A::ToggleSort,
-            A::ToggleInspector,
             A::ToggleQuickLook,
             A::ToggleHidden,
-            A::CdTerminalAndClose,
             A::SelectAll,
             A::Rename,
             A::Copy,
@@ -4717,17 +4683,6 @@ mod tests {
     }
 
     #[test]
-    fn i_toggles_inspector_in_normal_mode() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::I, Modifiers::default())]);
-        assert!(consumed);
-        assert!(app.inspector_open);
-
-        run_handle_key(&mut app, vec![key_event(Key::I, Modifiers::default())]);
-        assert!(!app.inspector_open);
-    }
-
-    #[test]
     fn browsing_never_queues_cd_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
@@ -4748,11 +4703,11 @@ mod tests {
     }
 
     #[test]
-    fn t_hands_off_cwd_and_closes() {
+    fn slash_cd_hands_off_cwd_and_closes() {
         let (mut app, dir) = make_populated_dir_plugin();
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::T, Modifiers::default())]);
+        let intent = app.parse_intent("/cd").expect("/cd is an action");
+        app.execute_intent(intent).expect("/cd runs");
 
-        assert!(consumed);
         assert!(app.should_close);
         let cd_cwd = app
             .take_pending_commands()
@@ -4765,31 +4720,6 @@ mod tests {
             cd_cwd.as_deref(),
             Some(dir.path().to_string_lossy().as_ref())
         );
-    }
-
-    #[test]
-    fn t_in_search_mode_is_not_a_handoff() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        run_handle_key(
-            &mut app,
-            vec![key_event(
-                Key::F,
-                Modifiers {
-                    command: true,
-                    ..Default::default()
-                },
-            )],
-        );
-        assert!(app.in_search);
-
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::T, Modifiers::default())]);
-
-        assert!(consumed);
-        assert!(!app.should_close);
-        assert!(!app
-            .take_pending_commands()
-            .iter()
-            .any(|c| matches!(c, ViewCommand::CdRequest { .. })));
     }
 
     #[test]
@@ -4851,15 +4781,6 @@ mod tests {
         );
         assert!(consumed, "← must be consumed in empty dir");
         assert_eq!(app.cwd, parent, "← must navigate to parent in empty dir");
-    }
-
-    #[test]
-    fn empty_dir_h_navigates_up() {
-        let (mut app, _dir) = make_empty_dir_plugin();
-        let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::H, Modifiers::default())]);
-        assert!(consumed, "H must be consumed in empty dir");
-        assert_eq!(app.cwd, parent, "H must navigate to parent in empty dir");
     }
 
     #[test]
@@ -5015,7 +4936,7 @@ mod tests {
         std::fs::write(dir.path().join("bravo.txt"), b"b").expect("write bravo");
         std::fs::write(dir.path().join("charlie.txt"), b"c").expect("write charlie");
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        app.columns.sort = SortDescriptor {
+        app.columns.prefs.sort = SortDescriptor {
             column: ColumnId::Name,
             direction: SortDirection::Asc,
         };
@@ -5247,8 +5168,8 @@ mod tests {
         assert_eq!(app.entries.len(), 3);
 
         // Enable folders_on_top and name ascending to test deterministic ordering & metadata
-        app.columns.folders_on_top = true;
-        app.columns.sort = SortDescriptor {
+        app.columns.prefs.folders_first = true;
+        app.columns.prefs.sort = SortDescriptor {
             column: ColumnId::Name,
             direction: SortDirection::Asc,
         };
@@ -5274,7 +5195,7 @@ mod tests {
         assert_eq!(app.entries[2].extension.as_deref(), Some("png"));
 
         // Toggle show_hidden
-        app.columns.show_hidden = true;
+        app.columns.prefs.show_hidden = true;
         app.refresh();
         assert_eq!(app.entries.len(), 4);
         assert!(app.entries.iter().any(|e| e.name == ".hidden.txt"));
@@ -5696,7 +5617,7 @@ mod tests {
             std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
         app.service_external(&wake);
         assert_eq!(app.entries.len(), 1);
-        assert!(app.error.is_none());
+        assert!(app.listing_error.is_none());
 
         // Delete the directory while the explorer is open
         std::fs::remove_dir_all(&deleted_sub).unwrap();
@@ -5708,7 +5629,7 @@ mod tests {
             "entries must be cleared when directory is deleted"
         );
         assert!(
-            app.error.is_some(),
+            app.listing_error.is_some(),
             "error message must be set for deleted directory"
         );
 
@@ -5718,7 +5639,7 @@ mod tests {
         // Nonexistent path on startup
         let nonexistent = temp.path().join("does_not_exist");
         let mut app2 = FileBrowserView::new(nonexistent);
-        assert!(app2.error.is_some());
+        assert!(app2.listing_error.is_some());
         assert!(app2.entries.is_empty());
         let _ = app2.service_external(&wake);
     }
@@ -5874,14 +5795,6 @@ mod tests {
     }
 
     #[test]
-    fn l_key_on_file_opens_file() {
-        let (mut app, _dir) = make_file_only_dir_plugin();
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::L, Modifiers::default())]);
-        assert!(consumed);
-        assert_eq!(app.opened_files.len(), 1, "l on a file must call open_file");
-    }
-
-    #[test]
     fn arrow_right_on_file_opens_file() {
         let (mut app, _dir) = make_file_only_dir_plugin();
         let consumed = run_handle_key(
@@ -5938,67 +5851,6 @@ mod tests {
     // Regression tests for issue #258.
 
     #[test]
-    fn search_mode_h_does_not_navigate_up() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        let original_cwd = app.cwd.clone();
-        app.in_search = true;
-        app.refilter();
-        run_handle_key(&mut app, vec![key_event(Key::H, Modifiers::default())]);
-        assert_eq!(
-            app.cwd, original_cwd,
-            "H in search mode must not navigate to parent"
-        );
-    }
-
-    #[test]
-    fn search_mode_h_appends_to_query() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
-        app.refilter();
-        run_handle_key(
-            &mut app,
-            vec![
-                key_event(Key::H, Modifiers::default()),
-                egui::Event::Text("h".to_string()),
-            ],
-        );
-        assert_eq!(
-            app.search_query, "h",
-            "H in search mode must append to query"
-        );
-    }
-
-    #[test]
-    fn search_mode_l_does_not_activate() {
-        let (mut app, _dir) = make_file_only_dir_plugin();
-        app.in_search = true;
-        app.refilter();
-        run_handle_key(&mut app, vec![key_event(Key::L, Modifiers::default())]);
-        assert!(
-            app.opened_files.is_empty(),
-            "L in search mode must not open a file"
-        );
-    }
-
-    #[test]
-    fn search_mode_l_appends_to_query() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
-        app.refilter();
-        run_handle_key(
-            &mut app,
-            vec![
-                key_event(Key::L, Modifiers::default()),
-                egui::Event::Text("l".to_string()),
-            ],
-        );
-        assert_eq!(
-            app.search_query, "l",
-            "L in search mode must append to query"
-        );
-    }
-
-    #[test]
     fn search_mode_j_appends_to_query() {
         let (mut app, _dir) = make_populated_dir_plugin();
         app.in_search = true;
@@ -6035,46 +5887,30 @@ mod tests {
     }
 
     #[test]
-    fn search_mode_s_does_not_toggle_sort() {
+    fn serialized_state_keeps_layout_and_leaves_preferences_to_the_config() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        let original_sort = app.columns.sort;
-        app.in_search = true;
-        app.refilter();
-        run_handle_key(
-            &mut app,
-            vec![
-                key_event(Key::S, Modifiers::default()),
-                egui::Event::Text("s".to_string()),
-            ],
-        );
-        assert_eq!(
-            app.columns.sort, original_sort,
-            "S in search mode must not toggle sort"
-        );
-        assert_eq!(
-            app.search_query, "s",
-            "S in search mode must append to query"
-        );
-    }
-
-    #[test]
-    fn serialized_state_persists_column_preferences() {
-        let (mut app, _dir) = make_populated_dir_plugin();
-        app.columns.toggle_sort(ColumnId::Size);
+        app.columns.prefs.toggle_sort(ColumnId::Size);
+        app.columns.prefs.set_column_visible(ColumnId::Created, true);
+        app.columns.prefs.folders_first = true;
+        app.columns.prefs.show_hidden = true;
         app.columns.resize_column(ColumnId::Name, 344.0);
-        app.columns.set_column_visible(ColumnId::Created, true);
         app.columns.move_column(ColumnId::Created, -1);
-        app.columns.folders_on_top = false;
-        app.columns.show_hidden = true;
 
-        let state = app.serialize_state().expect("state");
+        let mut state = app.serialize_state().expect("state");
+        let columns = state["columns"].as_object().expect("columns");
+        assert_eq!(columns.keys().collect::<Vec<_>>(), ["columns"]);
+        for column in columns["columns"].as_array().expect("column list") {
+            let keys: Vec<_> = column.as_object().expect("column").keys().collect();
+            assert_eq!(keys, ["id", "width"]);
+        }
+
+        // A state an older build saved still carries the preference fields.
+        state["columns"]["show_hidden"] = true.into();
+        state["columns"]["folders_on_top"] = true.into();
         let mut restored = FileBrowserView::new(app.cwd.clone());
         restored.restore_state(&state);
 
-        assert_eq!(restored.columns.sort.column, ColumnId::Size);
-        assert_eq!(restored.columns.sort.direction, SortDirection::Desc);
-        assert!(!restored.columns.folders_on_top);
-        assert!(restored.columns.show_hidden);
+        assert_eq!(restored.columns.prefs, ExplorerPrefs::default());
         assert_eq!(
             restored
                 .columns
@@ -6083,15 +5919,6 @@ mod tests {
                 .find(|column| column.id == ColumnId::Name)
                 .map(|column| column.width),
             Some(344.0)
-        );
-        assert_eq!(
-            restored
-                .columns
-                .columns
-                .iter()
-                .find(|column| column.id == ColumnId::Created)
-                .map(|column| column.visible),
-            Some(true)
         );
         let created_index = restored
             .columns
@@ -6117,7 +5944,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(".config")).expect("create dot directory");
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
 
-        assert!(!app.columns.show_hidden, "hidden files are off by default");
+        assert!(!app.columns.prefs.show_hidden, "hidden files are off by default");
         assert!(app.entries.iter().any(|e| e.name == "visible.txt"));
         assert!(
             !app.entries.iter().any(|e| e.name == ".hidden"),
@@ -6140,7 +5967,7 @@ mod tests {
             )],
         );
         assert!(consumed, "Cmd+Shift+. must toggle show_hidden");
-        assert!(app.columns.show_hidden);
+        assert!(app.columns.prefs.show_hidden);
         assert!(app.entries.iter().any(|e| e.name == "visible.txt"));
         assert!(
             app.entries.iter().any(|e| e.name == ".hidden"),
@@ -6162,7 +5989,7 @@ mod tests {
                 },
             )],
         );
-        assert!(!app.columns.show_hidden);
+        assert!(!app.columns.prefs.show_hidden);
         assert!(
             !app.entries.iter().any(|e| e.name == ".hidden"),
             "dotfile must be filtered again once show_hidden is toggled back off"
@@ -6179,7 +6006,7 @@ mod tests {
         std::fs::write(dir.path().join("aaa.txt"), b"a").expect("write a");
         std::fs::write(dir.path().join("bbb.txt"), b"b").expect("write b");
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        app.columns.sort = SortDescriptor {
+        app.columns.prefs.sort = SortDescriptor {
             column: ColumnId::Name,
             direction: SortDirection::Asc,
         };
@@ -6192,7 +6019,7 @@ mod tests {
             Some("bbb.txt")
         );
 
-        app.columns.sort = SortDescriptor {
+        app.columns.prefs.sort = SortDescriptor {
             column: ColumnId::Name,
             direction: SortDirection::Desc,
         };
@@ -6209,7 +6036,7 @@ mod tests {
     fn details_columns_keep_enabled_columns_reachable_when_wide() {
         let (mut app, _dir) = make_populated_dir_plugin();
         for id in ColumnId::ALL {
-            app.columns.set_column_visible(id, true);
+            app.columns.prefs.set_column_visible(id, true);
         }
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, DETAILS_HEADER_H));
         let columns = app.details_columns(rect);
@@ -7108,26 +6935,17 @@ mod tests {
     }
 
     #[test]
-    fn r_and_f2_open_rename_modal() {
+    fn f2_opens_rename_modal() {
         let (mut app, dir) = make_three_file_plugin();
-        let consumed = run_handle_key(&mut app, vec![key_event(Key::R, Modifiers::default())]);
-        assert!(consumed);
-        assert_eq!(app.rename_path, Some(dir.path().join("alpha.txt")));
-        app.cancel_rename_modal();
-
         let consumed_f2 = run_handle_key(&mut app, vec![key_event(Key::F2, Modifiers::default())]);
         assert!(consumed_f2);
         assert_eq!(app.rename_path, Some(dir.path().join("alpha.txt")));
     }
 
     #[test]
-    fn y_and_cmd_shift_c_copy_selected_path() {
+    fn cmd_shift_c_copies_selected_path() {
         let (mut app, dir) = make_three_file_plugin();
         let expected = dir.path().join("alpha.txt").display().to_string();
-
-        let consumed_y = run_handle_key(&mut app, vec![key_event(Key::Y, Modifiers::default())]);
-        assert!(consumed_y);
-        assert_eq!(app.pending_clipboard_text.take(), Some(expected.clone()));
 
         let consumed_cmd_shift_c = run_handle_key(
             &mut app,
@@ -7655,7 +7473,7 @@ mod tests {
         }
         assert!(app.opened_files.is_empty(), "nothing may open");
         assert!(app.take_pending_commands().is_empty(), "nothing may open");
-        assert!(!app.columns.show_hidden, "a refusal changes no setting");
+        assert!(!app.columns.prefs.show_hidden, "a refusal changes no setting");
         for name in ["taken.txt", ".taken"] {
             assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
         }
@@ -7669,7 +7487,7 @@ mod tests {
         std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("write hidden");
 
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        assert!(!app.columns.show_hidden);
+        assert!(!app.columns.prefs.show_hidden);
 
         // Press `/` to open the action palette pre-filled with `/`.
         let entered = run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
@@ -7707,8 +7525,8 @@ mod tests {
             "palette must close after executing /hidden"
         );
         assert!(
-            app.columns.show_hidden,
-            "/hidden + Enter must toggle columns.show_hidden on"
+            app.columns.prefs.show_hidden,
+            "/hidden + Enter must toggle show_hidden on"
         );
         assert!(
             app.entries.iter().any(|e| e.name == ".env"),
@@ -7879,11 +7697,11 @@ mod tests {
                 };
                 b.as_any_mut().downcast_ref::<FileBrowserView>()
             })
-            .map(|fb| fb.columns.show_hidden)
+            .map(|fb| fb.columns.prefs.show_hidden)
             .expect("file_browser runtime");
         assert!(
             show_hidden,
-            "HostHarness `/` -> `hidden` -> `Enter` must toggle columns.show_hidden"
+            "HostHarness `/` -> `hidden` -> `Enter` must toggle show_hidden"
         );
 
         // 2. Press `/` again, type `new file hello.rs`, and press Enter: creates hello.rs, selects it, and opens in editor.
@@ -8246,6 +8064,120 @@ mod tests {
         assert!(browser.show_hidden());
         assert_eq!(browser.search_query, "rea");
         assert_eq!(selected_hit_name(browser).as_deref(), Some(".real"));
+    }
+
+    /// Every open Explorer's folder, whether it lists `.hidden`, and its
+    /// selected file.
+    fn open_explorers(h: &mut crate::testing::HostHarness) -> Vec<(PathBuf, bool, Option<String>)> {
+        let mut found: Vec<_> = h
+            .app
+            .windows
+            .iter_mut()
+            .flat_map(|w| w.panes.values_mut())
+            .filter_map(|pane| {
+                let crate::host::pane::ViewRuntime::Builtin(b) = &mut pane.as_view_mut()?.runtime
+                else {
+                    return None;
+                };
+                let browser = b.as_any_mut().downcast_mut::<FileBrowserView>()?;
+                Some((
+                    browser.cwd.clone(),
+                    browser.entries.iter().any(|e| e.name == ".hidden"),
+                    browser.selected_entry().map(|e| e.name.clone()),
+                ))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Walkthrough step 3 (stint 1904): one hidden-files choice for every
+    /// Explorer, open or new, in any folder, and after a restart.
+    #[test]
+    fn hidden_files_choice_reaches_a_new_explorer_and_survives_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = |name: &str| root.path().join(name);
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir(dir(name)).expect("mkdir");
+            for file in [".hidden", "seen.txt"] {
+                std::fs::write(dir(name).join(file), b"x").expect("write fixture");
+            }
+        }
+        let seen = || Some("seen.txt".to_string());
+        let mut h = crate::testing::HostHarness::new();
+        let config = h.profile_dir().join("config.toml");
+        std::fs::write(&config, "# mine\nfont_size = 15.0 # big\n").expect("write config");
+        h.app.open_file_browser_at(dir("a"));
+        h.run_frames(2);
+        h.app.open_file_browser_at(dir("b"));
+        h.run_frames(2);
+        assert_eq!(
+            open_explorers(&mut h),
+            [(dir("a"), false, seen()), (dir("b"), false, seen())]
+        );
+
+        h.press_key(Key::Period, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.run_frames(1);
+        h.app.open_file_browser_at(dir("c"));
+        h.run_frames(2);
+        let open = open_explorers(&mut h);
+        assert!(open.iter().all(|(_, hidden, _)| *hidden), "{open:?}");
+        assert_eq!(open[0].2, seen(), "a pushed choice keeps the selected file");
+
+        h.app.flush_explorer_prefs_persist_now();
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("read config"),
+            "# mine\nfont_size = 15.0 # big\n\n[explorer]\nshow_hidden = true\n"
+        );
+        let mut restarted = crate::testing::HostHarness::from_profile_dir(h.profile_dir());
+        restarted.app.open_file_browser_at(dir("d"));
+        restarted.run_frames(2);
+        let open = open_explorers(&mut restarted);
+        assert_eq!(open.len(), 1);
+        assert!(open[0].1, "the choice survives a restart");
+    }
+
+    /// Each preference reaches the host from the control that changes it.
+    #[test]
+    fn every_preference_change_is_sent_to_the_host() {
+        let (mut app, _dir) = make_populated_dir_plugin();
+        let sent = |app: &mut FileBrowserView| {
+            app.take_pending_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    ViewCommand::SetExplorerPrefs(prefs) => Some(prefs),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for intent in ["/hidden", "/folders", "/sort name asc"] {
+            let parsed = app.parse_intent(intent).expect(intent);
+            app.execute_intent(parsed).expect(intent);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{intent}");
+        }
+        assert_ne!(app.columns.prefs, ExplorerPrefs::default());
+        assert!(app.columns.prefs.show_hidden && app.columns.prefs.folders_first);
+
+        app.change_prefs(|prefs| prefs.set_column_visible(ColumnId::Kind, true));
+        assert_eq!(sent(&mut app), [app.columns.prefs.clone()]);
+
+        let pushed = ExplorerPrefs::default();
+        app.apply_explorer_prefs(&pushed);
+        assert_eq!(app.columns.prefs, pushed);
+        assert!(sent(&mut app).is_empty(), "a value from the host is not sent back");
+
+        for create in ["/new file .one", "/hidden", "/new folder .two"] {
+            let parsed = app.parse_intent(create).expect(create);
+            app.execute_intent(parsed).expect(create);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{create}");
+        }
+        assert!(app.columns.prefs.show_hidden);
+        let parsed = app.parse_intent("/hidden").expect("/hidden");
+        app.execute_intent(parsed).expect("/hidden");
+        sent(&mut app);
+        let taken = app.parse_intent("/new folder .two").expect("new folder");
+        app.execute_intent(taken).expect_err("the name is taken");
+        assert!(sent(&mut app).is_empty(), "a refusal changes no setting");
     }
 
     /// A bare letter bound in browsing swallows the first letter of a name.
