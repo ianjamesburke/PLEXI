@@ -32,7 +32,7 @@
     "description": "Builds Plexi plugins: scaffolds, tests, checks and opens them, launched on the Pi harness",
     "display_name": "Plugin builder",
     "harness": "pi",
-    "model": null,
+    "model": "anthropic/claude-sonnet-5-5",
     "name": "plugin-builder",
     "path": null,
     "shadows_global": false,

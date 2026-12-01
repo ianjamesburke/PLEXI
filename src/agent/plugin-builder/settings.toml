@@ -8,3 +8,4 @@ description = "Builds Plexi plugins: scaffolds, tests, checks and opens them, la
 
 [harness]
 cli = "pi"
+model = "anthropic/claude-sonnet-5-5"
