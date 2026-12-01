@@ -4,6 +4,9 @@ Manifest:
     [state]
     scopes = ["context"]
 
+fixtures/state.json:
+    {"count": 3}
+
 With no [state] table the scope is "global": one value everywhere. Use
 PersistState for a value you keep and SetState for a value that can be lost,
 never both for one key. Each save ends in one StateChanged.

@@ -1,5 +1,8 @@
 """A form with a focused field, Save on Enter, and Cancel on Escape.
 
+fixtures/state.json:
+    {"name": "Ada"}
+
 A field sends its text as UiValueChange on every edit. Enter sends a UiAction
 with no text, so keep the latest value in state and read it on submit.
 """

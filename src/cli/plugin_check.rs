@@ -2847,9 +2847,20 @@ mod gauntlet_probe_tests {
         std::fs::create_dir_all(&plugin_dir).unwrap();
         crate::cli::plugin::scaffold_python_plugin(&plugin_dir, "myapp", "plexi-alpha")
             .expect("scaffold");
+        assert_no_findings("scaffold", &plugin_dir);
+    }
 
-        let (manifest, entry) = super::load_local_plugin(&plugin_dir).expect("scaffold loads");
-        let config = super::python_launch_config(&manifest, &entry, &plugin_dir).unwrap();
+    /// Stint 1816: an example from `plugin guide`, built as the guide says,
+    /// passes the final gate it names.
+    #[test]
+    fn guide_examples_have_no_layout_or_probe_findings() {
+        crate::cli::plugin_guide::for_each_example(assert_no_findings);
+    }
+
+    fn assert_no_findings(name: &str, plugin_dir: &std::path::Path) {
+        let (manifest, entry) = super::load_local_plugin(plugin_dir)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let config = super::python_launch_config(&manifest, &entry, plugin_dir).unwrap();
         let plan = super::plan_check_sizes(
             super::check_sizes(&[]).unwrap(),
             (manifest.launch.min_width, manifest.launch.min_height),
@@ -2861,21 +2872,20 @@ mod gauntlet_probe_tests {
                 (width as f32, height as f32),
                 None,
             )
-            .expect("scaffold renders");
+            .unwrap_or_else(|error| panic!("{name} renders: {error}"));
             let layout =
                 crate::host::wasm_render::render_ui_tree_layout(&tree, width as f32, height as f32);
             let findings =
                 super::layout_findings(&tree, &layout, plan.strict == Some((width, height)));
             assert!(
                 findings.is_empty(),
-                "scaffold {width}x{height}: {:?}",
-                findings
+                "{name} {width}x{height}: {findings:?}"
             );
         }
 
-        let fixture = super::load_seed_fixture(&plugin_dir)
+        let fixture = super::load_seed_fixture(plugin_dir)
             .expect("fixture parses")
-            .expect("scaffold ships fixtures/state.json");
+            .expect("it has fixtures/state.json");
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         super::run_seeded_state_and_action_probe(
@@ -2885,8 +2895,8 @@ mod gauntlet_probe_tests {
             &mut errors,
             &mut warnings,
         );
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(errors.is_empty(), "{name}: {errors:?}");
+        assert!(warnings.is_empty(), "{name}: {warnings:?}");
     }
 
     /// End to end through the live CPython-WASM runtime: a plugin that reads

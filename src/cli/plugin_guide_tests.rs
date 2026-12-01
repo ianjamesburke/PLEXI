@@ -209,6 +209,7 @@ fn every_first_screen_command_is_accepted_by_this_build() {
             "plugin init",
             "plugin test",
             "view render",
+            "view render",
             "plugin check",
             "view open"
         ]
@@ -302,8 +303,10 @@ fn the_sdk_topic_looks_up_one_symbol() {
         .unwrap()
         .starts_with("### `read_bytes("));
 
-    let error = page("plexi", Some(SDK), Some("HttpRequest")).unwrap_err();
+    let error = page("plexi-pr-7", Some(SDK), Some("HttpRequest")).unwrap_err();
     assert!(error.contains("HttpRequest"), "{error}");
+    assert!(error.contains("plexi-pr-7 plugin guide sdk"), "{error}");
+    assert_only_commands_of("plexi-pr-7", &error);
     let error = page("plexi", Some("http"), Some("Button")).unwrap_err();
     assert!(error.contains("only the sdk topic"), "{error}");
     let error = page("plexi", Some("nope"), None).unwrap_err();
@@ -341,40 +344,42 @@ fn every_symbol_an_example_imports_is_in_the_sdk_reference() {
     assert!(checked > 20, "found only {checked} imports");
 }
 
-/// An example is a whole plugin: its source as printed, with the manifest
-/// lines its docstring gives added to the scaffold's manifest, loads.
-#[test]
-fn every_example_loads_with_the_manifest_lines_it_prints() {
-    let mut with_lines = Vec::new();
+/// What an example's docstring gives under `heading`.
+fn docstring_block(source: &str, heading: &str) -> Option<String> {
+    let (_, rest) = source.split_once(&format!("\n{heading}:\n"))?;
+    let lines: Vec<&str> = rest
+        .lines()
+        .take_while(|line| line.starts_with("    "))
+        .map(|line| &line[4..])
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Build each example the way the first screen says to: a new scaffold, with
+/// the printed `main.py` and the manifest and fixture lines it gives.
+pub(crate) fn for_each_example(check: impl Fn(&str, &std::path::Path)) {
+    let mut with_manifest_lines = Vec::new();
     for (name, _) in EXAMPLES {
-        let source = page("plexi-pr-7", Some(name), None).unwrap();
-        let mut manifest: toml::Table = toml::from_str(
-            &include_str!("../../sdk/python/plexi_sdk/templates/manifest.toml")
-                .replace("__PLUGIN_ID__", "example")
-                .replace("__DISPLAY_NAME__", "Example"),
-        )
-        .unwrap();
-        if let Some((_, rest)) = source.split_once("\nManifest:\n") {
-            let lines: Vec<&str> = rest
-                .lines()
-                .take_while(|line| line.starts_with("    "))
-                .map(|line| &line[4..])
-                .collect();
-            let added: toml::Table = toml::from_str(&lines.join("\n")).unwrap();
-            merge(&mut manifest, added);
-            with_lines.push(*name);
-        }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("manifest.toml"),
-            toml::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("main.py"), &source).unwrap();
-        crate::cli::plugin_check::load_local_plugin(dir.path())
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let plugin = dir.path().join("example");
+        std::fs::create_dir(&plugin).unwrap();
+        crate::cli::plugin::scaffold_python_plugin(&plugin, "example", "plexi-pr-7").unwrap();
+        let source = page("plexi-pr-7", Some(name), None).unwrap();
+        if let Some(lines) = docstring_block(&source, "Manifest") {
+            let path = plugin.join("manifest.toml");
+            let mut manifest: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            merge(&mut manifest, toml::from_str(&lines).unwrap());
+            std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+            with_manifest_lines.push(*name);
+        }
+        let fixture = docstring_block(&source, "fixtures/state.json")
+            .unwrap_or_else(|| panic!("{name} gives no fixtures/state.json"));
+        std::fs::write(plugin.join("fixtures/state.json"), fixture).unwrap();
+        std::fs::write(plugin.join("main.py"), source).unwrap();
+        check(name, &plugin);
     }
-    assert_eq!(with_lines, ["http", "saved-state"]);
+    assert_eq!(with_manifest_lines, ["http", "saved-state"]);
 }
 
 fn merge(into: &mut toml::Table, from: toml::Table) {

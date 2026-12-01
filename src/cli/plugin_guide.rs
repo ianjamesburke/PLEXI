@@ -66,11 +66,21 @@ From inside the plugin directory
       Runs tests/ without a window. Needs uv. Write the failing test first.
   plexi view render . --png --output render-output/shot.png
       Draws the plugin to a picture without a window. Look at it.
+  plexi view render . --state fixtures/state.json
+      Prints what it draws as JSON, starting from that state.
   plexi plugin check . --png-dir render-output/check
-      The final gate: manifest, types, and a render at several sizes.
+      The final gate: manifest, types, and a render at several sizes. It also
+      fails unless a value from fixtures/state.json shows in the view, so
+      change that file when main.py changes.
   plexi view open .
       Opens it in a pane beside you. Do this once, when you want to see it
       live: each save after that updates the same pane.
+";
+
+const EXAMPLES_INTRO: &str = "\
+Examples, each a whole main.py: plexi plugin guide <topic>
+  To use one, save it as main.py, copy the manifest.toml and fixtures/state.json
+  lines from its first comment, and rewrite tests/test_plugin.py to match.
 ";
 
 /// Every topic name, in listing order.
@@ -121,17 +131,18 @@ fn start_log() {
     }
 }
 
-/// One page of the guide, with every command spelled as `command`.
+/// One page of the guide or why there is none, with every command spelled as
+/// `command`.
 fn page(command: &str, topic: Option<&str>, symbol: Option<&str>) -> Result<String, String> {
-    let text = match (topic, symbol) {
-        (None, _) => first_screen(),
-        (Some(SDK), Some(symbol)) => symbol_reference(symbol)?,
-        (Some(topic), Some(_)) => {
-            return Err(format!("only the sdk topic takes a symbol, not {topic}"));
-        }
-        (Some(topic), None) => topic_page(topic)?,
-    };
-    Ok(super::help::name_commands(&text, command))
+    let named = |text: String| super::help::name_commands(&text, command);
+    match (topic, symbol) {
+        (None, _) => Ok(first_screen()),
+        (Some(SDK), Some(symbol)) => symbol_reference(symbol),
+        (Some(topic), Some(_)) => Err(format!("only the sdk topic takes a symbol, not {topic}")),
+        (Some(topic), None) => topic_page(topic),
+    }
+    .map(named)
+    .map_err(named)
 }
 
 fn topic_page(topic: &str) -> Result<String, String> {
@@ -160,7 +171,7 @@ fn topic_page(topic: &str) -> Result<String, String> {
 
 fn first_screen() -> String {
     let mut out = format!("{START}\n{WORK}\n");
-    out.push_str("Examples, each a whole main.py: plexi plugin guide <topic>\n");
+    out.push_str(EXAMPLES_INTRO);
     for (name, source) in EXAMPLES {
         out.push_str(&format!("  {name:<16} {}\n", summary(source)));
     }
@@ -362,7 +373,7 @@ fn link_text(dest: &str, label: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) use tests::assert_only_commands_of;
+pub(crate) use tests::{assert_only_commands_of, for_each_example};
 
 #[cfg(test)]
 #[path = "plugin_guide_tests.rs"]

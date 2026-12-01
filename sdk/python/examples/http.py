@@ -5,6 +5,9 @@ Manifest:
     capabilities = ["net.http"]
     allowed_hosts = ["api.github.com"]
 
+fixtures/state.json:
+    {"text": "Keep it simple."}
+
 Plexi asks the person in the pane at the first request, so a reply can wait for
 their answer. Draw a waiting state, and show a refusal as a refusal.
 """

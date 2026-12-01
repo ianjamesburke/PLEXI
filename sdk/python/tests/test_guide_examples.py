@@ -101,6 +101,13 @@ def test_list_acts_on_the_row_the_action_names():
         assert "Opened: Make it pass" in _frame(h)
 
 
+def test_list_starts_from_restored_tasks():
+    with _harness("list") as h:
+        h._send({"type": "state_changed", "scope": "global", "source": "external", "payload": {"tasks": ["Buy milk"]}})
+        frame = _frame(h)
+        assert "Buy milk" in frame and "Write the test" not in frame
+
+
 # ── form ────────────────────────────────────────────────────────────────────
 
 
