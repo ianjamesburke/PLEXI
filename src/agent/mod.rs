@@ -1802,7 +1802,16 @@ default = "ask"
             .active("plugin-builder")
             .expect("built-in plugin-builder exists");
         assert_eq!(builder.source, AgentSource::BuiltIn);
-        assert_eq!(builder.harness.as_ref().map(|h| h.cli.as_str()), Some("pi"));
+        let harness = builder
+            .harness
+            .as_ref()
+            .expect("plugin-builder has a harness");
+        assert_eq!(harness.cli, "pi");
+        assert_eq!(
+            harness.model.as_deref(),
+            Some("anthropic/claude-sonnet-5-5"),
+            "unset, the model is whichever one Pi falls back to"
+        );
         assert_eq!(builder.prompt, PLUGIN_BUILDER_AGENT_PERSONA);
         assert!(registry.shadowed("plugin-builder").is_empty());
         assert!(
