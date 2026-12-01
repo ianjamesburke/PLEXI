@@ -790,3 +790,23 @@ fn python_ai_query_request_id_never_names_the_worker() {
     let shown = wait_for_title(&mut probe.h, probe.pane, "ai|");
     assert!(shown.contains("recorded"), "{shown:?}");
 }
+
+/// Config is read at each call: adding `[ai]` after the pane opened moves the
+/// answer past `ai_config_missing` without reopening it.
+#[test]
+fn python_ai_query_reads_the_config_at_each_call() {
+    let mut probe = Probe::launch(true, Arc::new(RecordingBroker::default()));
+    probe.grant_always();
+    python(&mut probe.h, probe.pane).ai_broker = None;
+    let config = crate::config::config_dir().join("config.toml");
+    // A cap of zero refuses before any key lookup or request.
+    for (text, expected) in [
+        ("", "ai_config_missing"),
+        ("[ai]\nglobal_daily_usd = 0.0\n", "budget_exceeded"),
+    ] {
+        std::fs::write(&config, text).expect("write config");
+        let (content, error) = probe.ask_and_reply("fast");
+        assert_eq!(content, "None");
+        assert!(error.starts_with(expected), "{text:?}: {error}");
+    }
+}

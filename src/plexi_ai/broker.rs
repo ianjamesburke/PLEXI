@@ -245,8 +245,8 @@ impl LiveAiBroker {
         }
     }
 
-    /// The broker every plugin pane uses: `[ai]` and `[models.*]` from the
-    /// current config.
+    /// The broker plugin panes use: `[ai]` and `[models.*]` from the current
+    /// config.
     pub fn from_current_config() -> Self {
         let config = crate::config::PlexiConfig::load();
         let modes = config.resolved_model_modes();

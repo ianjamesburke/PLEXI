@@ -1563,9 +1563,10 @@ pub struct LivePythonPane {
     context_root: PathBuf,
     http_tx: std::sync::mpsc::Sender<(String, crate::host::services::HttpResponse)>,
     http_rx: std::sync::mpsc::Receiver<(String, crate::host::services::HttpResponse)>,
-    /// Broker for `ai_query` (stint 1450). Live config broker in production;
-    /// tests swap in a recording broker or a live broker with a test backend.
-    ai_broker: Arc<dyn crate::plexi_ai::broker::AiBroker>,
+    /// Replaces the live broker for `ai_query` (stint 1450): a recording broker
+    /// or a live broker with a test backend.
+    #[cfg(test)]
+    ai_broker: Option<Arc<dyn crate::plexi_ai::broker::AiBroker>>,
     /// Finished `ai_query` calls from this guest's worker threads, by the
     /// guest's request id. Renewed on relaunch.
     ai_tx: std::sync::mpsc::Sender<(String, crate::plexi_ai::broker::AiBrokerResponse)>,
@@ -3414,7 +3415,8 @@ impl LivePythonPane {
             context_root,
             http_tx,
             http_rx,
-            ai_broker: Arc::new(crate::plexi_ai::broker::LiveAiBroker::from_current_config()),
+            #[cfg(test)]
+            ai_broker: None,
             ai_tx,
             ai_rx,
             ai_inflight: 0,
@@ -5625,10 +5627,11 @@ impl LivePythonPane {
             }
             wake();
         });
+        let broker = self.live_ai_broker();
         let _live = admitted.commit()?;
         // Streaming is out of scope for Python (stint 1450): deltas are dropped.
         match super::plugin_ai_query::spawn(
-            Arc::clone(&self.ai_broker),
+            broker,
             call,
             query,
             Box::new(|_| {}),
@@ -5676,7 +5679,17 @@ impl LivePythonPane {
 
     #[cfg(test)]
     fn set_ai_broker(&mut self, broker: Arc<dyn crate::plexi_ai::broker::AiBroker>) {
-        self.ai_broker = broker;
+        self.ai_broker = Some(broker);
+    }
+
+    /// The broker for one call, from the config as it is now: an edited model
+    /// or cap applies to the next call without reopening the pane.
+    fn live_ai_broker(&self) -> Arc<dyn crate::plexi_ai::broker::AiBroker> {
+        #[cfg(test)]
+        if let Some(broker) = &self.ai_broker {
+            return Arc::clone(broker);
+        }
+        Arc::new(crate::plexi_ai::broker::LiveAiBroker::from_current_config())
     }
 
     /// The reply is data in one JSON line: nothing in it is read by the host.
