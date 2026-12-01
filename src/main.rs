@@ -699,7 +699,9 @@ fn main() -> eframe::Result {
                         None => cli::trace::exit(cli::run_list_commands(json)),
                     },
                     Commands::Workspace { cmd } => match cmd {
-                        WorkspaceCmd::Init => cli::trace::exit(cli::workspace_init()),
+                        WorkspaceCmd::Init { new_id } => {
+                            cli::trace::exit(cli::workspace_init(new_id))
+                        }
                         WorkspaceCmd::Clean { dry_run } => {
                             cli::trace::exit(cli::workspace_clean_cli(dry_run, mode))
                         }

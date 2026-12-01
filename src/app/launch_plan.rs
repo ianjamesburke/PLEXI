@@ -3179,6 +3179,52 @@ mod tests {
         );
     }
 
+    /// Stint 1887: a git worktree of an approved checkout is a folder like any
+    /// other. It gets nothing until one Allow.
+    #[test]
+    fn launch_plan_terminal_secrets_are_not_resolved_by_a_git_worktree_without_a_click() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let parent = tempfile::tempdir().unwrap();
+        let main = parent.path().join(format!("main-{}", uuid::Uuid::new_v4()));
+        let worktree = parent.path().join("worktree");
+        let secret = "PLEXI_TEST_WORKTREE_SECRET_1887";
+        terminal_secret_workspace(&main, secret);
+        init_repo(&main);
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["worktree", "add", "-q", "-b", "worktree"])
+            .arg(&worktree)
+            .status();
+        assert!(status.is_ok_and(|status| status.success()));
+        assert!(worktree.join(".git").is_file(), "a linked worktree");
+        // As a project that commits its workspace files would have.
+        let channel = crate::config::workspace_channel_dir();
+        copy_folder(&main.join(&channel), &worktree.join(&channel));
+
+        h.app.set_context_root(worktree.clone(), None);
+        let launch = spec(&h, "split_h", None, None);
+        for _ in 0..2 {
+            assert!(
+                !launch_observed(&mut h, &launch).env.contains_key(secret),
+                "a worktree received the checkout's secret with no click"
+            );
+        }
+        let asks = folder_asks(&h);
+        assert_eq!(asks.len(), 1, "asked once: {asks:?}");
+        monitor_of(&h)
+            .approve_pending(
+                &asks[0].pending_request_id,
+                crate::broker::gate::ApprovalChoice::Always,
+            )
+            .unwrap();
+        assert_eq!(
+            launch_observed(&mut h, &launch).env.get(secret).map(String::as_str),
+            Some(TERMINAL_SECRET_FIXTURE_VALUE)
+        );
+    }
+
     /// An agent pane gets no workspace secret, in the original or in a copy.
     #[test]
     fn launch_plan_terminal_secrets_never_reach_an_agent_pane_in_original_or_copy() {

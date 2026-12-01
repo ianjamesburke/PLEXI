@@ -8,6 +8,9 @@
 //! A person's Allow writes a `user` row. The two writes no click stands behind,
 //! the one-time upgrade seed and the first save under a new id, write
 //! `workspace` rows through the methods here.
+//!
+//! Removing a row leaves a [`REMOVED_FOLDER_TOOL`] block behind, so the folder
+//! comes back only by a click.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -22,6 +25,37 @@ use super::{
 
 /// Broker tool for letting one folder use one workspace id's secrets.
 pub(crate) const USE_FOLDER_TOOL: &str = "secret.use_folder";
+
+/// A Deny row for this says the folder was removed, so no first save approves
+/// it, under its id or another.
+const REMOVED_FOLDER_TOOL: &str = "secret.removed_folder";
+
+/// The block that removing an approved-folder row leaves behind.
+pub(super) fn removed_block(row: &GrantRecord) -> Option<GrantRecord> {
+    (row.target_id == USE_FOLDER_TOOL && row.decision == Decision::Allow).then(|| GrantRecord {
+        target_id: REMOVED_FOLDER_TOOL.into(),
+        decision: Decision::Deny,
+        source: GrantSource::Workspace,
+        grant_id: format!("grant_{}", uuid::Uuid::new_v4()),
+        ..row.clone()
+    })
+}
+
+/// A folder and the workspace id it may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovedFolder {
+    pub(crate) folder: PathBuf,
+    pub(crate) id: String,
+}
+
+fn bars_first_save(row: &GrantRecord, folder: &Path, id: &str) -> bool {
+    let same_id = row.resource_id.as_deref() == Some(id);
+    match row.target_id.as_str() {
+        USE_FOLDER_TOOL => same_id,
+        REMOVED_FOLDER_TOOL => same_id || row.workspace_root.as_deref() == Some(folder),
+        _ => false,
+    }
+}
 
 /// The broker's answer to a folder that is not approved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +113,63 @@ impl PermissionMonitor {
             .collect()
     }
 
+    /// Every approved folder, by path.
+    pub(crate) fn approved_secret_folders(&self) -> Vec<ApprovedFolder> {
+        let mut folders: Vec<_> = self
+            .store()
+            .records()
+            .iter()
+            .filter(|row| row.target_id == USE_FOLDER_TOOL && row.decision == Decision::Allow)
+            .filter_map(|row| {
+                Some(ApprovedFolder {
+                    folder: row.workspace_root.clone()?,
+                    id: row.resource_id.clone()?,
+                })
+            })
+            .collect();
+        folders.sort_by(|a, b| (&a.folder, &a.id).cmp(&(&b.folder, &b.id)));
+        folders.dedup();
+        folders
+    }
+
+    /// Take `folder` off the list for `id`. Its secrets are withheld again and
+    /// its next use asks.
+    pub(crate) fn remove_secret_folder(&self, folder: &Path, id: &str) -> Result<(), String> {
+        let rows: Vec<String> = self
+            .store()
+            .records()
+            .iter()
+            .filter(|row| {
+                row.target_id == USE_FOLDER_TOOL
+                    && row.decision == Decision::Allow
+                    && row.workspace_root.as_deref() == Some(folder)
+                    && row.resource_id.as_deref() == Some(id)
+            })
+            .map(|row| row.grant_id.clone())
+            .collect();
+        if rows.is_empty() {
+            return Err(format!("{} is not an approved folder.", folder.display()));
+        }
+        for row in &rows {
+            self.revoke_grant_id(row)?;
+        }
+        log::info!(
+            "secret_folder: removed folder={} id={id}",
+            folder.display()
+        );
+        Ok(())
+    }
+
+    /// Whether the first save under `id` approves `folder`: no folder was ever
+    /// decided for the id, and this one was never removed.
+    pub(crate) fn first_save_approves(&self, folder: &Path, id: &str) -> bool {
+        !self
+            .store()
+            .records()
+            .iter()
+            .any(|row| bars_first_save(row, folder, id))
+    }
+
     /// File (or reuse) the one ask for `folder` and `id`.
     pub(crate) fn ask_secret_folder(
         &self,
@@ -109,17 +200,13 @@ impl PermissionMonitor {
             .contains(&(folder.to_path_buf(), id.to_string()))
     }
 
-    /// Approve the folder making the first save under `id`. Refused once any
-    /// folder holds the id.
+    /// Approve the folder making the first save under `id`. Refused unless
+    /// [`Self::first_save_approves`].
     pub(crate) fn approve_first_save(&self, folder: &Path, id: &str) -> Result<(), String> {
         let row = self.folder_row(folder, id)?;
         let store = self.store();
-        if store
-            .records()
-            .iter()
-            .any(|row| row.target_id == USE_FOLDER_TOOL && row.resource_id.as_deref() == Some(id))
-        {
-            return Err("This workspace id already belongs to a folder.".into());
+        if store.records().iter().any(|row| bars_first_save(row, folder, id)) {
+            return Err("This folder needs your Allow before it can save here.".into());
         }
         let ((), saved) = self.commit_held(store, "secret_first_save", Persist::Always, |rows| {
             insert_row(rows, row);

@@ -830,10 +830,8 @@ mod tests {
         let target = workspace_target(copy.path()).unwrap().unwrap();
         let printed = mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("copy"))
             .unwrap_err();
-        assert!(printed.contains("workspace init"), "{printed}");
-        for word in printed.split_whitespace().filter(|word| word.ends_with(".toml")) {
-            std::fs::remove_file(copy.path().join(&channel).join(word)).unwrap();
-        }
+        assert!(printed.contains("workspace init --new-id"), "{printed}");
+        crate::workspace::secrets::renew_workspace_id(copy.path()).unwrap();
         let own = crate::workspace::secrets::init_workspace(copy.path(), &channel).unwrap();
         assert_ne!(own.id, cfg.id);
         let target = workspace_target(copy.path()).unwrap().unwrap();
@@ -846,6 +844,18 @@ mod tests {
         };
         assert_eq!(held(&own.id), "copy-canary");
         assert_eq!(held(&cfg.id), "original-canary");
+
+        // Not for a folder the person removed: its save asks under any id.
+        let SecretTarget::Workspace { root, .. } = &owner else {
+            panic!("workspace");
+        };
+        let root = crate::platform::path::canonical_or_self(root);
+        monitor.remove_secret_folder(&root, &cfg.id).unwrap();
+        crate::workspace::secrets::renew_workspace_id(original.path()).unwrap();
+        let target = workspace_target(original.path()).unwrap().unwrap();
+        let error = mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("back"))
+            .unwrap_err();
+        assert!(error.contains("held back"), "{error}");
     }
 
     /// A held folder's names are not listed; the listing says why.

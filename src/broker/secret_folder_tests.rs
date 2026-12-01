@@ -279,3 +279,49 @@ grant_id = "grant_older"
         Decision::Allow
     );
 }
+
+/// Stint 1887: a removed folder is withheld until a click; a first save
+/// does not bring it back.
+#[test]
+fn a_removed_folder_comes_back_only_by_a_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+    let (a, b) = (folder("a"), folder("b"));
+    monitor.approve_first_save(&a, "ws").unwrap();
+    monitor.allow_secret_folder_for_test(&b, "ws");
+    assert!(monitor.remove_secret_folder(&a, "other").is_err(), "not that id");
+    monitor.remove_secret_folder(&a, "ws").unwrap();
+    assert_eq!(monitor.secret_folder_decision(&a, "ws"), Decision::Ask);
+    assert_eq!(monitor.secret_folder_decision(&b, "ws"), Decision::Allow, "only that one");
+    assert!(monitor.remove_secret_folder(&a, "ws").is_err(), "not listed");
+    monitor.remove_secret_folder(&b, "ws").unwrap();
+    assert!(monitor.approved_secret_folders().is_empty());
+    let revokes = monitor.host_records().audit();
+    assert_eq!(
+        revokes.iter().filter(|row| row.kind == "revoke" && row.decision == "revoked").count(),
+        2
+    );
+    drop(monitor);
+
+    let again = reopen(dir.path());
+    for path in [&a, &b] {
+        assert_eq!(again.secret_folder_decision(path, "ws"), Decision::Ask, "kept");
+        assert!(again.approve_first_save(path, "ws").is_err(), "the id is not new");
+    }
+    assert!(again.approve_first_save(&a, "fresh").is_err(), "a new id is no way back");
+    assert!(again.approve_first_save(&folder("c"), "fresh").is_ok(), "that folder only");
+    again.remove_secret_folder(&folder("c"), "fresh").unwrap();
+    again.allow_secret_folder_for_test(&a, "ws");
+    assert_eq!(again.approved_secret_folders(), [ApprovedFolder { folder: a, id: "ws".into() }]);
+}
+
+/// Revoking the row in Permissions is the same removal.
+#[test]
+fn a_revoke_in_permissions_removes_the_folder_for_good() {
+    let monitor = PermissionMonitor::ephemeral();
+    let a = folder("a");
+    monitor.approve_first_save(&a, "ws").unwrap();
+    let id = monitor.grant_store().records()[0].grant_id.clone();
+    assert_eq!(monitor.revoke_grant_id(&id), Ok(true));
+    assert!(monitor.approve_first_save(&a, "ws").is_err());
+}
