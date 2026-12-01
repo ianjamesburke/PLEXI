@@ -443,12 +443,20 @@ mod tests {
             ("plexi-pr-7", None, Some("pr-7"), "plexi-pr-7"),
             ("plexi", None, Some("alpha"), "PLEXI_CHANNEL=alpha plexi"),
             ("plexi", Some("lab"), Some("lab"), "plexi --profile lab"),
-            ("plexi-beta", Some("lab"), Some("lab"), "plexi-beta --profile lab"),
+            (
+                "plexi-beta",
+                Some("lab"),
+                Some("lab"),
+                "plexi-beta --profile lab",
+            ),
         ] {
             assert_eq!(command_for(bin, profile, channel), want);
         }
         assert_eq!(
-            name_commands("Run `plexi view open .`; plexi_sdk and Plexi stay.", "plexi-pr-7"),
+            name_commands(
+                "Run `plexi view open .`; plexi_sdk and Plexi stay.",
+                "plexi-pr-7"
+            ),
             "Run `plexi-pr-7 view open .`; plexi_sdk and Plexi stay."
         );
     }

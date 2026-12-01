@@ -292,9 +292,7 @@ fn python_init_next_steps(
         format!("  Guide: {command} plugin guide"),
         format!("  Test with: {command} plugin test {dir}"),
         format!("  Check gate: {command} plugin check {dir} --png-dir /tmp/{name}-shots"),
-        format!(
-            "  Render state: {command} view render {dir} --state {dir}/fixtures/state.json"
-        ),
+        format!("  Render state: {command} view render {dir} --state {dir}/fixtures/state.json"),
         "  Hot reload: after open, edit source and verify the same pane id updates with pane state"
             .to_string(),
         "  Host probes:".to_string(),
@@ -3121,7 +3119,9 @@ mod scaffold_marketplace_tests {
 
     #[test]
     fn stable_python_scaffold_omits_marketplace_placeholder() {
-        assert_no_placeholder(&manifest_for(|dir, name| scaffold_python_plugin(dir, name, "plexi")));
+        assert_no_placeholder(&manifest_for(|dir, name| {
+            scaffold_python_plugin(dir, name, "plexi")
+        }));
     }
 
     #[test]
@@ -3460,7 +3460,9 @@ mod scaffold_marketplace_tests {
     fn scaffolds_keep_marketplace_placeholder_when_the_experiment_is_on() {
         let _on =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Marketplace]);
-        assert_placeholder(&manifest_for(|dir, name| scaffold_python_plugin(dir, name, "plexi")));
+        assert_placeholder(&manifest_for(|dir, name| {
+            scaffold_python_plugin(dir, name, "plexi")
+        }));
     }
 }
 
