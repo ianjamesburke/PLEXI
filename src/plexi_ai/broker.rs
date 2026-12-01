@@ -25,7 +25,7 @@ use crate::platform::text;
 use crate::plexi_ai::backend::openrouter::OpenRouterBackend;
 use crate::plexi_ai::backend::{AiBackend, AiBackendRequest, BillingModel};
 pub use crate::plexi_ai::backend::{ConcreteModelRoute, ReasoningEffort};
-use crate::plexi_ai::ledger::{self, LedgerRow, RunKind, RunTags};
+use crate::plexi_ai::ledger::{LedgerRow, RunKind, RunTags};
 use crate::plexi_ai::spend::{self, SpendReservation};
 use crate::plexi_ai::tool_dispatch::ToolDispatcher;
 use crate::plexi_ai::turn_loop::{self, TurnError};
@@ -1269,6 +1269,7 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
 mod tests {
     use super::*;
     use crate::config::{AiConfig, ResolvedModelMode, ResolvedModelModes};
+    use crate::plexi_ai::ledger;
     use std::sync::{Arc, Mutex};
 
     /// The lookup for a folder the person approved.

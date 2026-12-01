@@ -83,7 +83,7 @@ struct Hold {
 }
 
 enum Charge {
-    Row(LedgerRow),
+    Row(Box<LedgerRow>),
     Cost { ts: String, cost_usd: f64 },
 }
 
@@ -224,7 +224,7 @@ impl SpendReservation {
         }
         let written = ledger::append_result(&row);
         if written.is_err() {
-            admission.unrecorded.push(Charge::Row(row));
+            admission.unrecorded.push(Charge::Row(Box::new(row)));
         }
         written
     }
