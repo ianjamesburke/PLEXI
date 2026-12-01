@@ -472,31 +472,66 @@ fn a_malformed_plugin_error_is_reported_and_does_not_stop_the_plugin() {
     );
 }
 
-/// The first frame after a reload ends the reload; it does not answer for an
-/// `update` that raised on the way to it.
-#[test]
-fn a_plugin_error_before_the_first_reloaded_frame_stays_on_the_strip() {
-    let app = tempfile::tempdir().expect("plugin dir");
-    let mut pane = launch_test_pane(app.path());
+fn reloaded_test_pane(plugin_dir: &Path) -> (LivePythonPane, u64) {
+    let mut pane = launch_test_pane(plugin_dir);
     pane.handle_message(plugin_error("old guest"));
     pane.relaunch_for_test().expect("relaunch");
     assert!(pane.failures.latest.is_none(), "reload resets the strip");
-
     let frame_id = pane
         .frame_scheduler
         .poll_render(std::time::Instant::now())
         .expect("host render frame");
-    pane.handle_message(plugin_error("new guest"));
+    (pane, frame_id)
+}
+
+fn commit_first_reloaded_frame(pane: &mut LivePythonPane, frame_id: u64) {
     pane.handle_decoded_tree(Some(frame_id), test_tree());
     pane.handle_message(json!({"type": "frame_done", "frame_id": frame_id}));
-
     assert!(!pane.failures.reloading);
     assert!(!pane.awaiting_reload_frame);
+}
+
+/// The first frame after a reload ends the reload; it does not answer for an
+/// `update` that raised on the way to it, whatever the host refused meanwhile.
+#[test]
+fn a_plugin_error_before_the_first_reloaded_frame_stays_on_the_strip() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let (mut pane, frame_id) = reloaded_test_pane(app.path());
+    let refuse = |pane: &mut LivePythonPane| {
+        pane.failures
+            .record("test.fatal-error", "still initializing", "refused");
+    };
+    refuse(&mut pane);
+    pane.handle_message(plugin_error("new guest"));
+    refuse(&mut pane);
+    commit_first_reloaded_frame(&mut pane, frame_id);
     let failure = pane.failures.latest.as_ref().expect("the error stays");
     assert_eq!(
         (failure.guest_message.as_deref(), failure.count),
         (Some("new guest"), 1)
     );
+}
+
+/// What the host refused because the replacement was not ready is over once
+/// it is.
+#[test]
+fn a_refusal_before_the_first_reloaded_frame_ends_with_the_reload() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let (mut pane, frame_id) = reloaded_test_pane(app.path());
+    pane.failures
+        .record("test.fatal-error", "still initializing", "refused");
+    commit_first_reloaded_frame(&mut pane, frame_id);
+    assert!(pane.failures.latest.is_none());
+}
+
+#[test]
+fn an_error_dismissed_during_a_reload_does_not_come_back() {
+    let app = tempfile::tempdir().expect("plugin dir");
+    let (mut pane, frame_id) = reloaded_test_pane(app.path());
+    pane.handle_message(plugin_error("new guest"));
+    pane.failures.dismiss();
+    commit_first_reloaded_frame(&mut pane, frame_id);
+    assert!(pane.failures.latest.is_none());
 }
 
 /// `plugin check` and `view render` still fail on an error a live pane

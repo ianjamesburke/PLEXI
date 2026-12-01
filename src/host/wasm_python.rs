@@ -4373,7 +4373,7 @@ impl LivePythonPane {
                         if self.awaiting_reload_frame {
                             self.awaiting_reload_frame = false;
                             self.list_selections = ListSelections::default();
-                            self.failures.reloading = false;
+                            self.failures.finish_reload();
                         } else if let Some(tree) = &self.tree {
                             self.list_selections.retain(&tree.tree);
                         }
@@ -4441,11 +4441,11 @@ impl LivePythonPane {
                 }
                 self.failures.reloading = false;
                 match fatal_error::GuestError::decode(&self.plugin_id, &message) {
-                    Ok(error) => self.failures.record_with_message(
+                    Ok(error) => self.failures.record_raised(
                         &self.plugin_id,
                         &error.headline(),
                         error.traceback(),
-                        Some(error.pane_message()),
+                        error.pane_message(),
                     ),
                     Err(error) => self.failures.record(
                         &self.plugin_id,
