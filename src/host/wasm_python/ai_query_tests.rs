@@ -753,6 +753,17 @@ fn python_ai_query_reply_is_delivered_to_a_hidden_pane() {
     pump_until(&mut probe.h, "the call", |h| {
         python(h, probe.pane).ai_inflight == 1
     });
+    // Nothing else keeps an idle hidden pane serviced, so the running call must.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    probe.h.run_frames(20);
+    let pane = python(&mut probe.h, probe.pane);
+    assert!(
+        pane.needs_background_tick(),
+        "a running call wakes the host"
+    );
+    pane.ai_inflight = 0;
+    assert!(!pane.needs_background_tick(), "the pane is otherwise idle");
+    pane.ai_inflight = 1;
     release.send(()).expect("release the call");
     let start = std::time::Instant::now();
     while !title(&mut probe.h, probe.pane).contains("ai|q1|hidden|None") {
