@@ -979,6 +979,11 @@ mod tests {
         press(&mut h, "j");
         press(&mut h, "j");
         h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
+        h.harness().set_size(egui::vec2(520.0, 650.0));
+        h.run_steps(3);
+        h.save_screenshot(&crate::ui_tests::evidence_png!("_narrow")).unwrap();
+        h.harness().set_size(egui::vec2(1000.0, 700.0));
+        h.run_steps(3);
         press(&mut h, "d");
         assert!(h.host_has_label("Remove"));
         assert_eq!(monitor.approved_secret_folders().len(), 2, "not before the confirmation");
@@ -1002,10 +1007,6 @@ mod tests {
             monitor.secret_folder_decision(&here, &cfg.id),
             crate::broker::Decision::Ask
         );
-        h.harness().set_size(egui::vec2(520.0, 650.0));
-        crate::workspace::secrets::approve_workspace_for_test(root.path());
-        h.run_steps(4);
-        h.save_screenshot(&crate::ui_tests::evidence_png!("_narrow")).unwrap();
         store.delete(&account).unwrap();
     }
 

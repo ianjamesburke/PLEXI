@@ -3,7 +3,7 @@ use crate::broker::gate::PermissionMonitor;
 use crate::broker::Decision;
 use crate::workspace::secrets::{
     bind_workspace, git_for_test as git, BoundWorkspace, FolderAccess, InMemoryKeychain,
-    SecretStore,
+    NonDestructiveStore, SecretStore,
 };
 
 struct Repo {
@@ -300,4 +300,35 @@ fn a_follow_that_cannot_be_recorded_is_withheld() {
     assert!(bound(access(&monitor, &store, &repo.tree)).is_none());
     monitor.fail_audit(false);
     assert!(bound(access(&monitor, &store, &repo.tree)).is_some());
+}
+
+/// A folder that only claims to be a worktree reads nothing, changes nothing
+/// and is asked about.
+#[test]
+fn a_false_worktree_cannot_read_set_or_delete() {
+    use crate::workspace::secrets::manager::{mutate_secret, Mutation, SecretTarget};
+    let repo = repo();
+    let store = InMemoryKeychain::new();
+    store.set("plexi:ws-tree:NAME", "canary").unwrap();
+    let monitor = PermissionMonitor::ephemeral();
+    monitor.allow_secret_folder_for_test(&repo.main, "ws-tree");
+    let copy = hostile(
+        &repo,
+        "copy",
+        &format!("gitdir: {}\n", repo.record().display()),
+    );
+    let FolderAccess::Held(held) = access(&monitor, &store, &copy) else {
+        panic!("held");
+    };
+    held.ask(&monitor);
+    assert_eq!(monitor.host_records().pending().len(), 1);
+    let target = SecretTarget::Workspace {
+        id: "ws-tree".into(),
+        root: copy.clone(),
+    };
+    for mutation in [Mutation::Set("overwritten"), Mutation::Delete] {
+        assert!(mutate_secret(&store, &monitor, &target, "NAME", mutation).is_err());
+    }
+    assert_eq!(store.get("plexi:ws-tree:NAME").unwrap().as_str(), "canary");
+    assert_eq!(monitor.secret_folders("ws-tree"), [repo.main.clone()]);
 }

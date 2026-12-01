@@ -173,6 +173,18 @@ withheld and must use permission-controlled reads.
 
 A workspace's secrets are used only in folders you approved. Copying, moving or cloning a project asks once in Needs you; until you allow it, that folder gets no Plexi secrets and cannot change them.
 
+A git worktree of an approved checkout is approved without asking, when git's own records in the approved repository name that folder. The workspace must be at the top of the checkout. A separate clone always asks.
+
+**Approved folders** at the end of Secrets (Cmd+Shift+S) lists every approved folder, worktrees included. Select one and press `d` to remove it. A removed folder gets no Plexi secrets and asks on its next use. Saved values are not deleted, and terminals already open in that folder keep what they have.
+
+To stop a copied project from sharing the original's secrets, give it its own workspace id:
+
+```sh
+plexi workspace init --new-id
+```
+
+The copy starts with no saved workspace secrets and exports none to terminals. The original keeps its id and its values.
+
 Secrets are scoped by workspace. A secret set inside one project is not handed to terminals of another workspace. Use `--global` to share a secret across all workspaces on the machine.
 
 ### Human Pane Authority and Context Boundary

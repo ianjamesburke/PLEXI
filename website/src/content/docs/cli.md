@@ -330,6 +330,10 @@ Set up a .plexi/ workspace in the current directory.
 
 Run this once inside your project folder. It creates `<repo>/.plexi-<channel>/` (or `<repo>/.plexi/` on stable) with `workspace.toml`, `secrets.toml`, `plugins.toml`, and `commands.toml` so that secrets, plugins, and commands are scoped to this project.
 
+| Flag / Arg | Type | Required | Description |
+|---|---|---|---|
+| `--new-id` | flag | no | Give this folder a new workspace id.  Use it in a copied project that should not share the original's saved secrets. Secrets saved under the old id stay where they are and are no longer reached from this folder, and its list of secrets exported to terminals is emptied. |
+
 ### `plexi workspace clean`
 
 Remove pane slot files for panes that are no longer open
