@@ -1,7 +1,7 @@
 Stint: 1401
 Status: active
 
-# Core walkthrough on an installed alpha
+# Workbench walkthrough on an installed build
 
 Step numbers follow `.stint/runs/workbench-plan/PLAN.md` section 1 (ledger row 176). Keys come from `KeyBindings::default` in `src/host/keys.rs`, the Explorer's `EXPLORER_KEYS` in `src/file_browser/mod.rs` and the palette's `picker_key` in `src/ui/picker.rs`.
 
@@ -15,36 +15,41 @@ Step numbers follow `.stint/runs/workbench-plan/PLAN.md` section 1 (ledger row 1
 
 Record each step as pass, fail or blocked, with what you saw. A step passes only if every expected result happens.
 
-## 0.6 Palette release gate
+## 0.7 Workbench gate: steps 1 to 6 and 12
+
+The numbers skip 10: Check spelling left the journey on 2026-11-29.
 
 | # | Do | Expect |
 |---|---|---|
-| 1 | Cmd+P. Tab, Tab (chip reads Agents). Type `walker`. Enter. | The row shows `walker`, "not running". Enter opens a new chat beside the terminal. Close that pane, repeat: the last chat resumes. Repeat with the pane open: focus jumps to it. |
-| 2 | In the agent pane, ask: "Ask me a question with two choices, then wait for my answer." Click the terminal pane. When the agent has asked, press Cmd+I. | Nothing took focus when the question arrived. The queue lists the question. Enter on it opens the answer card. Press 1 or 2 (or move with J, K or the arrows, then Enter). The agent continues with your choice. Esc closes the card and leaves the question queued. |
-| 3 | Focus the terminal. Cmd+E. Type `rea`. Press Cmd+Shift+. . | Explorer covers the terminal as an overlay, not a split. The field reads `rea` and the list shows only matching names, in order. Cmd+Shift+. toggles hidden files. Record whether the choice survives opening another folder; this build does not remember it. |
-| 4 | With `rea` still filtering, select `README.md` and press Enter. | The file opens in the editor. Record where it lands (beside, below or over the Explorer) and whether the text shows. |
+| 1 | Cmd+P. Tab, Tab (chip reads Agents). Type `walker`. Enter. | The row shows `walker`, "not running". Enter opens a new chat beside the terminal. Close that pane, repeat: the last chat resumes. Repeat with the pane open: focus jumps to it. Repeat with an editor focused before Cmd+P: the agent pane has no banner about refused permissions. |
+| 2 | In the agent pane, ask: "Ask me a question with two choices, then wait for my answer." Click the terminal pane. When the agent has asked, press Cmd+I. | Repeat for each harness you have. Nothing took focus when the question arrived. The queue lists the question. Enter on it opens the answer card. Press 1 or 2 (or move with J, K or the arrows, then Enter). The agent continues with your choice. Esc closes the card and leaves the question queued. |
+| 3 | Focus the terminal. Cmd+E. Type `rea`. Press Cmd+Shift+. . | Explorer covers the terminal as an overlay, not a split. The field reads `rea` and the list shows only matching names, letters in order, with no key needed first. Cmd+Shift+. toggles hidden files. Close Explorer, focus a terminal in another folder, Cmd+E: the hidden-files choice is the same. |
+| 4 | With `rea` still filtering, select `README.md` and press Enter. | The file opens in the editor. It opens beside the Explorer, the text shows, and the Explorer stays open. |
 | 5 | Close the Explorer. Cmd+P. Tab (chip reads Files). Type `readme`. | The list shows files under the workspace folder with a preview on the right, and no Explorer is open. Enter opens the file in the editor beside the focused pane. Tab again is Agents, a third Tab is Commands, Shift+Tab goes back. The query stays across stops. |
+| 6 | Cmd+E in a nested folder. Press `/`, type `new file t.md`, Enter. | `t.md` exists in that folder and opens beside the Explorer. Cmd+N opens a new window: the host reserves that chord. |
+| | `/`, type `new file cancel.md`, Esc. Then `/`, `new file t.md`, Enter. | No `cancel.md` exists. Plexi says `t.md` already exists and its contents do not change. |
 | 12 | Type some text in the open editor and leave it unsaved. Cmd+Q. | A dialog asks about the unsaved text. Choose Save, then confirm Plexi quits. |
 | | Open Plexi again. | The layout returns: terminal, agent pane and editor where they were. |
-| | Cmd+P, Tab, Tab, `walker`, Enter. | The same chat resumes, with its earlier messages. |
+| | Cmd+P, Tab, Tab, `walker`, Enter. | The same chat resumes, with its earlier messages, and the agent still follows its persona. Check both the pane that reopened by itself and one reopened from Cmd+P. |
 | | In a Plexi terminal: `plexi-alpha agent new-chat walker`. Then open `walker` as above. | The old chat is archived and a new, empty one opens. The memory folder is untouched: ask the agent for something you told it before. |
 
 ## Where a step depends on this build
 
-- Step 2: the two-choice round trip has not been run on an installed build. If the queue shows the question but offers no choices, record that.
-- Step 4: placement from an overlaid Explorer has not been checked. The Done-When asks for beside.
-- Step 12: New chat is a CLI verb. The palette's Actions list for an agent holds Focus, Answer and Close pane. Restore of the layout after a quit has not been run on an installed build.
+- Step 2: the installed two-choice round trip needs a person. If the queue shows the question but offers no choices, record that.
+- Step 6: the journey says Cmd+N. The Explorer's command line is the only file-creation entry until inline palette fields exist (stint 1393).
+- Step 12: New chat is a CLI verb. The palette's Actions list for an agent holds Focus, Answer and Close pane.
 
 ## Pass
 
-Each step in the 0.6 gate must pass for a tester on a clean profile and again for Ian. Record new failures in the stint for the affected area.
+Each gate step must pass for a tester on a clean profile and again for Ian. Record new failures in the stint for the affected area.
 
-## 0.7 Workbench
+## Plugin steps: 7, 8, 9 and 11
 
-### Step 6. Create a file in Explorer
+These belong to the plugin release (ledger row 176). Run them to record the gap; they do not block the gate.
 
-On installed alpha.33, Cmd+N in Explorer opened a new pane during Ian’s file-creation check. This is a known failure for 0.6. Run this step after stint 1393 lands.
-
-Open a nested folder in Explorer. Press Cmd+P, choose **New File**, type `t.md`, and press Enter. Check that `t.md` exists in that folder and opens beside Explorer.
-
-Open **New File** again, type `cancel.md`, and press Esc. Check that the folder has no `cancel.md`. Try `t.md` again and check that Plexi reports the name already exists.
+| # | Do | Expect |
+|---|---|---|
+| 7 | Cmd+0, type a thought, Enter. Cmd+O. | The note is saved, and the notes picker lists it with a preview. |
+| 8 | Cmd+P, type `todo`, Enter. | The to-do list opens as a right split. Shift+Enter opens it below. |
+| 9 | Ask an agent to build a word-count plugin with one command. Open its view. Cmd+P, type the command's name. | `plugin init`, `plugin check` and the local install work from the CLI alone. The command row names the plugin and runs. With the view closed the row is absent until stint 1823. |
+| 11 | Cmd+P, `Plugins`. Turn the word-count plugin off, then on. | Off: its command leaves the palette. On: it returns. Needs stints 1370 and 1399. |
