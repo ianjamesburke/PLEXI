@@ -163,6 +163,9 @@ class PluginRuntime:
         self._scopes: list[str] = ["global"]
         self._confirmed_values: dict[str, dict] = {"global": {}}
         self._pane_values: dict[str, dict] = {"global": {}}
+        # What this run has passed to PersistState. Not the loaded values: a
+        # file or seed can carry a pane key without the author's mistake.
+        self._persisted_paths: dict[str, set[tuple[str, ...]]] = {"global": set()}
         self._pending_saves: dict[str, deque[_PendingSave]] = {"global": deque()}
         self._state_bindings: dict[str, str | None] = {}
         self._state_revisions: dict[str, str | None] = {}
@@ -625,6 +628,7 @@ class PluginRuntime:
                 if isinstance(scoped_state, dict):
                     self._confirmed_values[scope_name] = deepcopy(scoped_state)
         self._pane_values = {s: {} for s in self._scopes}
+        self._persisted_paths = {s: set() for s in self._scopes}
         self._pending_saves = {s: deque() for s in self._scopes}
         self._state_bindings = dict(ev.get("state_bindings") or {})
         self._state_revisions = dict(ev.get("state_revisions") or {})
@@ -1086,15 +1090,40 @@ class PluginRuntime:
         _v3_state._state = snapshot
         _v3_state._in_view = in_view
 
+    def _state_key_conflict(
+        self, scope: str, paths: set[tuple[str, ...]], others: set[tuple[str, ...]],
+    ) -> _v3_errors.StateKeyConflictError | None:
+        overlap = _v3_state._overlapping_paths(paths, others)
+        if not overlap:
+            return None
+        names = ", ".join(sorted(map(_v3_state._path_label, overlap)))
+        _host_log("info", f"refused SetState and PersistState of {names} in scope '{scope}'")
+        return _v3_errors.StateKeyConflictError(
+            f"SetState and PersistState both use {names} in scope '{scope}'. The pane value "
+            "would hide the saved value. Use a different key for the pane value, or write "
+            "this key only with PersistState."
+        )
+
     def _apply_effects(self, app_effects) -> None:
         state_changed = False
+        # Raised once the list is applied, so it never costs the plugin a save.
+        conflict: _v3_errors.StateKeyConflictError | None = None
         for effect in app_effects or []:
             if isinstance(effect, effects.SetState):
                 scope = self._resolve_scope(effect.scope)
+                paths = _v3_state._state_paths(effect.data)
+                if refused := self._state_key_conflict(scope, paths, self._persisted_paths[scope]):
+                    conflict = conflict or refused
+                    continue
                 self._merge_state_effect(self._pane_values[scope], effect.data)
                 state_changed = True
             elif isinstance(effect, effects.PersistState):
                 scope = self._resolve_scope(effect.scope)
+                paths = _v3_state._state_paths(effect.data)
+                conflict = conflict or self._state_key_conflict(
+                    scope, paths, _v3_state._state_paths(self._pane_values[scope])
+                )
+                self._persisted_paths[scope] |= paths
                 base = self._state_save_base(scope)
                 predecessor = self._visible_save(scope)
                 observed = predecessor.observed_revision if predecessor else base[2]
@@ -1338,6 +1367,8 @@ class PluginRuntime:
                 )
         if state_changed:
             self._set_state(in_view=False)
+        if conflict is not None:
+            raise conflict
         self._tell_dropped_sends()
 
     @staticmethod

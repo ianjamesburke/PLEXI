@@ -195,7 +195,8 @@ The host accepts `SetStatus` and discards it, so the text shows nowhere.
 
 `SetState` keeps changes in the pane. `PersistState` makes its values available
 in the pane and merges them into the durable snapshot. Values supplied only to
-`SetState` stay out of that snapshot. Both take an optional
+`SetState` stay out of that snapshot. Use each key in a scope with one of the
+two, never both. Both take an optional
 `scope=` naming one of the plugin's declared state scopes (see `[state] scopes`
 in the Manifest section); omitted means the plugin's default scope, and an
 undeclared scope raises — never a silent fallback. `state.get`/`state.all`/`state.load`/`state.patch`
@@ -637,6 +638,13 @@ with `source="external"` or `source="retarget"` and no save ID. Each event
 carries the full confirmed snapshot for the scope. A file read or decode
 error surfaces through `event.error`; the last valid values for that
 binding remain available until the file can be read again.
+
+A pane value would hide an outside edit to the same key, so `SetState` of a key
+the plugin also passes to `PersistState` in that scope raises an error naming
+the key and scope, whichever comes first. Keyed component values are separate
+keys. The saves in that effect list are still sent before the plugin stops.
+The check covers the keys the running pane has passed to `PersistState`, not
+keys that are only present in the loaded file.
 
 ## Approved CLI Operations
 

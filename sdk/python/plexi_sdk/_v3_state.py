@@ -88,6 +88,39 @@ class StateProxy:
         return _require_state().scopes
 
 
+def _state_paths(data: Mapping[str, Any]) -> set[tuple[str, ...]]:
+    """The separately owned values in effect data: each key, and each named
+    value of each component beneath the reserved key."""
+    paths: set[tuple[str, ...]] = set()
+    for key, value in data.items():
+        if key != _COMPONENT_STATE_NAMESPACE or not isinstance(value, Mapping):
+            paths.add((key,))
+            continue
+        for component_key, names in value.items():
+            if isinstance(names, Mapping):
+                paths.update((key, component_key, name) for name in names)
+            else:
+                paths.add((key, component_key))
+    return paths
+
+
+def _overlapping_paths(
+    paths: set[tuple[str, ...]], others: set[tuple[str, ...]]
+) -> list[tuple[str, ...]]:
+    """The entries of ``paths`` that name, contain, or sit inside one of ``others``."""
+    return [
+        path for path in paths
+        if any(path[:len(other)] == other[:len(path)] for other in others)
+    ]
+
+
+def _path_label(path: tuple[str, ...]) -> str:
+    if path[0] != _COMPONENT_STATE_NAMESPACE or len(path) == 1:
+        return repr(path[0])
+    label = f"component {path[1]!r}"
+    return f"{label} value {path[2]!r}" if len(path) == 3 else label
+
+
 class ComponentState:
     """State owned by one explicitly keyed component.
 

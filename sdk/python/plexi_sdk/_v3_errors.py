@@ -34,6 +34,10 @@ class InvalidSelectListError(ValueError):
     """A keyed selection declaration cannot be admitted."""
 
 
+class StateKeyConflictError(ValueError):
+    """A plugin used one state key for both a pane value and a saved value."""
+
+
 def call_entry(module: ModuleType, name: str, *args: Any) -> Any:
     """Call a plugin entry function; a wrong arity names the expected signature.
 
