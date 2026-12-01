@@ -5554,7 +5554,7 @@ mod agent_tests {
         )
         .unwrap();
         let arr = list_json["agents"].as_array().unwrap();
-        // The two authored agents plus the built-in `default` (stint 1035).
+        // The two authored agents plus the built-in `default` and `plugin-builder`.
         assert_eq!(arr.len(), 4);
         let builtin_default = arr.iter().find(|v| v["name"] == "default").unwrap();
         assert_eq!(builtin_default["tier"], "built-in");
@@ -5724,8 +5724,8 @@ mod agent_tests {
     }
 
     /// Stint 1098: adding the report must not touch the agent array. The
-    /// expected array is the pre-change output captured from the base commit
-    /// (`testdata/agent_list_json_base_agents.json`), not a retyped literal.
+    /// expected array (`testdata/agent_list_json_base_agents.json`) is the output
+    /// captured before that change, plus one row per built-in agent added since.
     #[test]
     fn agent_list_json_keeps_the_agent_array_unchanged_for_a_recognised_workspace() {
         let _channel = crate::config::set_test_channel("alpha");
