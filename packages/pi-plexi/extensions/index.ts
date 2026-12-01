@@ -178,7 +178,8 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
       }
       lifecycle.markTurnStarted();
       const sid = resolveSessionIdFromContext(ctx);
-      await lifecycle.report("working", { sessionId: sid, force: true });
+      // Tells the host a prompt started a turn: it ends questions answered in the pane.
+      await lifecycle.report("working", { sessionId: sid, event: "before_agent_start", force: true });
     });
 
     pi.on("agent_start", async (_event: any, ctx: any) => {

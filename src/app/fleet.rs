@@ -478,6 +478,13 @@ impl PlexiApp {
             Some(from_pane_id),
             serde_json::json!({"answer":text}).to_string(),
         );
+        self.resume_agent_state(index, pane_id);
+        self.withdraw_agent_attention_items(pane_id, crate::broker::gate::AgentQuestionEnd::Reply);
+        self.mark_workspace_dirty();
+        log::info!("agents: reply delivered pane_id={pane_id} from_pane_id={from_pane_id}");
+    }
+
+    fn resume_agent_state(&mut self, index: usize, pane_id: u64) {
         if let Some(pane) = self.windows[index].panes.get_mut(&pane_id) {
             if let Some(mut state) = pane.agent().cloned() {
                 state.state = AgentState::Working;
@@ -488,9 +495,52 @@ impl PlexiApp {
                 t.last_blocked_reason = None;
             }
         }
-        self.withdraw_agent_attention_items(pane_id);
-        self.mark_workspace_dirty();
-        log::info!("agents: reply delivered pane_id={pane_id} from_pane_id={from_pane_id}");
+    }
+
+    /// The person cleared a question with nothing to pick. Its agent, if it
+    /// is still the one that asked, is told through its mailbox.
+    pub(crate) fn dismiss_typed_question(&mut self, id: &str) -> Result<(), String> {
+        let monitor =
+            crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                .map_err(|error| error.to_string())?;
+        let row = monitor
+            .host_records()
+            .question(id)
+            .filter(|row| row.is_typed_question())
+            .ok_or_else(|| format!("{id} is not a question without choices"))?;
+        self.refuse_from_desktop(id, "question dismiss")?;
+        let live = row
+            .actor
+            .pane()
+            .filter(|owner| self.pane_principal(owner.number()).as_ref() == Some(*owner))
+            .map(|owner| owner.number());
+        let Some(pane_id) = live else {
+            log::info!("attention: dismissed {id}; its agent is gone");
+            return Ok(());
+        };
+        self.enqueue_pane_message(
+            pane_id,
+            None,
+            serde_json::json!({
+                "status": "dismissed", "needs_you_id": id, "question": row.summary,
+            })
+            .to_string(),
+        );
+        if let Some((index, _)) = self.find_pane_in_any_window(pane_id) {
+            let waiting_on_it = self.windows[index].panes[&pane_id].agent().is_some_and(|a| {
+                matches!(a.state, AgentState::NeedsYou | AgentState::Blocked)
+                    && a.detail.as_deref() == Some(row.summary.as_str())
+            });
+            if waiting_on_it {
+                self.resume_agent_state(index, pane_id);
+                self.mark_workspace_dirty();
+            }
+        }
+        if let Some(owner) = row.actor.pane() {
+            self.clear_agent_attention_notification(owner);
+        }
+        log::info!("attention: dismissed {id}; told pane_id={pane_id}");
+        Ok(())
     }
 
     pub(crate) fn open_agents_pane(&mut self) {
@@ -1467,14 +1517,18 @@ impl PlexiApp {
         }
     }
 
-    pub(crate) fn withdraw_agent_attention_items(&mut self, pane_id: u64) {
+    pub(crate) fn withdraw_agent_attention_items(
+        &mut self,
+        pane_id: u64,
+        end: crate::broker::gate::AgentQuestionEnd,
+    ) {
         let Some(owner) = self.pane_principal(pane_id) else {
             return;
         };
         let withdrawn =
             match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             {
-                Ok(monitor) => monitor.withdraw_agent_needs_you(&owner),
+                Ok(monitor) => monitor.withdraw_agent_needs_you(&owner, end),
                 Err(error) => {
                     log::error!("attention: agent items not withdrawn: {error}");
                     Vec::new()
@@ -1482,8 +1536,9 @@ impl PlexiApp {
             };
         if !withdrawn.is_empty() {
             log::info!(
-                "attention: withdrew {} agent needs-you item(s) for pane_id={pane_id}: {:?}",
+                "attention: withdrew {} agent needs-you item(s) for pane_id={pane_id} reason={}: {:?}",
                 withdrawn.len(),
+                end.as_str(),
                 withdrawn
             );
         }

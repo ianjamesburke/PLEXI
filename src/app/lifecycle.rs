@@ -415,6 +415,7 @@ impl PlexiApp {
         kind: crate::broker::gate::NeedsYouKind,
         summary: String,
         session_id: Option<String>,
+        explicit_ask: bool,
     ) -> Result<String, String> {
         let owner = self
             .pane_principal(pane_id)
@@ -437,6 +438,7 @@ impl PlexiApp {
                         Some(crate::broker::gate::NeedsYouDetails {
                             pane_id: Some(pane_id),
                             session_id,
+                            explicit_ask,
                             ..Default::default()
                         }),
                     )
@@ -1016,7 +1018,10 @@ impl PlexiApp {
                         (None, None)
                     }
                 };
-                self.withdraw_agent_attention_items(*pane_id);
+                self.withdraw_agent_attention_items(
+                    *pane_id,
+                    crate::broker::gate::AgentQuestionEnd::AgentDone,
+                );
                 if !self.pane_has_parent_agent(*pane_id) {
                     let done_title = if summary_str.trim().is_empty() {
                         format!("{agent_label} done")
@@ -5101,13 +5106,19 @@ impl PlexiApp {
                         };
                         // Fire-and-forget: a failure is traced, with no caller to tell.
                         let _ =
-                            self.file_pane_needs_you(*pane_id, kind, summary, session_id.clone());
+                            self.file_pane_needs_you(*pane_id, kind, summary, session_id.clone(), false);
                     } else if !matches!(
                         state,
                         plexi_protocol::AgentState::NeedsYou
                             | plexi_protocol::AgentState::Blocked
                     ) {
-                        self.withdraw_agent_attention_items(*pane_id);
+                        let end = match event.as_deref() {
+                            Some("UserPromptSubmit" | "before_agent_start") => {
+                                crate::broker::gate::AgentQuestionEnd::TurnStarted
+                            }
+                            _ => crate::broker::gate::AgentQuestionEnd::StateReport,
+                        };
+                        self.withdraw_agent_attention_items(*pane_id, end);
                     }
                     // Fast path: answer a parked `pane new --agent` spawn the
                     // frame the hook report lands. The host-observed detector
@@ -6009,6 +6020,7 @@ impl PlexiApp {
                             crate::broker::gate::NeedsYouKind::Question,
                             question.clone(),
                             session_id,
+                            true,
                         )
                         .map(drop)
                     } else {
