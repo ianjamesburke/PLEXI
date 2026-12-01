@@ -1,8 +1,8 @@
 //! Cost ledger — one JSONL row per AI call, written to
 //! `~/.plexi-alpha/ai-ledger.jsonl` (or the build-appropriate config dir).
 //!
-//! Budget enforcement is active: `check_budget` gates every `ai.query` call
-//! against per-plugin and global daily spend caps from `[ai]` config.
+//! Daily caps are enforced in `plexi_ai::spend`, which reads [`today_spend`]
+//! before every brokered call.
 //!
 //! Row format (cost_usd is null for subscription billing; client is null when
 //! the run and `[ai] client` both leave it unset; wall_ms is omitted until a
@@ -279,6 +279,12 @@ impl LedgerRow {
         }
     }
 
+    /// Price a row whose cost was unknown when it was built.
+    pub fn set_cost(&mut self, cost_usd: f64) {
+        self.cost_usd = Some(cost_usd);
+        self.cost_cents = (cost_usd * 100.0).round().max(0.0) as u64;
+    }
+
     /// Stamp the run's tags and measured wall time onto a row.
     pub fn tagged(mut self, tags: RunTags, wall_ms: Option<u64>) -> Self {
         self.client = tags.client;
@@ -288,46 +294,21 @@ impl LedgerRow {
     }
 }
 
-/// Append `row` to the ledger file. Creates the file if it doesn't exist.
-/// Silently logs and returns on I/O failure — billing ledger errors must
-/// never crash the UI or interrupt the conversation.
 fn ledger_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn append(row: &LedgerRow) {
-    if let Err(error) = append_result(row) {
-        log::warn!("plexi_ai ledger: {error}");
-    }
-}
-
-/// Append `row` and return the I/O or encode error. Agent runs use this so a
-/// missing ledger line is a failed spawn, not a silent zero.
+/// Append `row`, creating the ledger if needed. A missing ledger line is a
+/// failure the caller must handle, never a silent zero.
 pub fn append_result(row: &LedgerRow) -> Result<(), String> {
     let _guard = ledger_lock();
-    // Checked before the file is created: a new ledger beside an old-name one
-    // would silently orphan its history.
-    if let Some(error) = retired_ledger_error() {
-        log::error!("plexi_ai ledger: {error}");
-        return Err(error);
-    }
-    let path = ledger_path();
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create dir {}: {error}", parent.display()))?;
-    }
-
-    let line =
+    let mut line =
         serde_json::to_string(row).map_err(|error| format!("failed to serialize row: {error}"))?;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
-    writeln!(file, "{line}").map_err(|error| format!("write error: {error}"))?;
+    line.push('\n');
+    open_for_append()?
+        .write_all(line.as_bytes())
+        .map_err(|error| format!("failed to write {}: {error}", ledger_path().display()))?;
     log::info!(
         "ai ledger: appended row input_tokens={} output_tokens={} client={} kind={} run_id={} agent_id={} client_ref={}",
         token_log(row.input_tokens),
@@ -339,6 +320,31 @@ pub fn append_result(row: &LedgerRow) -> Result<(), String> {
         row.client_ref.as_deref().unwrap_or("-"),
     );
     Ok(())
+}
+
+fn open_for_append() -> Result<std::fs::File, String> {
+    // Checked before the file is created: a new ledger beside an old-name one
+    // would silently orphan its history.
+    if let Some(error) = retired_ledger_error() {
+        log::error!("plexi_ai ledger: {error}");
+        return Err(error);
+    }
+    let path = ledger_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create dir {}: {error}", parent.display()))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("failed to open {}: {error}", path.display()))
+}
+
+/// Whether the ledger would accept a row now. Creates it if it is missing.
+pub fn ensure_writable() -> Result<(), String> {
+    let _guard = ledger_lock();
+    open_for_append().map(|_file| ())
 }
 
 /// File name of the AI ledger in the channel profile.
@@ -398,23 +404,16 @@ pub fn has_agent_run_row(run_id: &str) -> Result<bool, String> {
 
 /// Fill `cost_usd` on the row whose `ts` matches, when that field is still
 /// null. Other lines are left byte-for-byte. Returns whether a row was
-/// patched. A row that already has a cost is left alone.
-pub fn fill_cost(path: &Path, ts: &str, cost_usd: f64) -> bool {
+/// patched; a row that already has a cost is left alone. An I/O failure is an
+/// error, so a known cost is never lost silently.
+pub fn fill_cost(path: &Path, ts: &str, cost_usd: f64) -> Result<bool, String> {
     if !cost_usd.is_finite() || cost_usd < 0.0 {
         log::warn!("plexi_ai ledger: refusing to fill non-finite cost {cost_usd}");
-        return false;
+        return Ok(false);
     }
     let _guard = ledger_lock();
-    let data = match std::fs::read_to_string(path) {
-        Ok(data) => data,
-        Err(e) => {
-            log::warn!(
-                "plexi_ai ledger: cost fill skipped, failed to read {}: {e}",
-                path.display()
-            );
-            return false;
-        }
-    };
+    let data = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     let mut changed = false;
     let mut out = String::with_capacity(data.len() + 16);
     for line in data.split_inclusive('\n') {
@@ -429,26 +428,17 @@ pub fn fill_cost(path: &Path, ts: &str, cost_usd: f64) -> bool {
     }
     if !changed {
         log::info!("ai ledger: no null-cost row matched ts={ts}");
-        return false;
+        return Ok(false);
     }
     let tmp = path.with_extension("jsonl.cost");
-    if let Err(e) = std::fs::write(&tmp, &out) {
-        log::warn!(
-            "plexi_ai ledger: cost fill failed to write {}: {e}",
-            tmp.display()
-        );
-        return false;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        log::warn!(
-            "plexi_ai ledger: cost fill failed to replace {}: {e}",
-            path.display()
-        );
+    std::fs::write(&tmp, &out)
+        .map_err(|error| format!("failed to write {}: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|error| {
         let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
+        format!("failed to replace {}: {error}", path.display())
+    })?;
     log::info!("ai ledger: filled cost_usd={cost_usd} on row ts={ts}");
-    true
+    Ok(true)
 }
 
 /// Replace a null `cost_usd` on the line with this `ts`. `None` when the
@@ -679,131 +669,66 @@ pub struct DailySpend {
     pub per_plugin: HashMap<String, f64>,
 }
 
-/// Read today's ledger and compute total spend. O(n) scan — called before each
-/// `ai.query`. Fails open: any I/O or parse error is logged and returns zero
-/// spend so a bad ledger never blocks queries.
-pub fn today_spend() -> DailySpend {
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+/// Read today's ledger and compute total spend. O(n) scan, run at every spend
+/// admission. A missing ledger is zero spend. Anything that leaves today's
+/// total unknown is an error, so the caller refuses to spend: a read failure,
+/// or a damaged line that could be one of today's rows. Rows are in append
+/// order, so a damaged line before a row from an earlier day is not.
+pub fn today_spend() -> Result<DailySpend, String> {
+    let today = chrono::Utc::now().date_naive();
     let path = ledger_path();
-
+    let mut spend = DailySpend {
+        global_usd: 0.0,
+        per_plugin: HashMap::new(),
+    };
     let data = match std::fs::read_to_string(&path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // No ledger yet — zero spend.
-            return DailySpend {
-                global_usd: 0.0,
-                per_plugin: HashMap::new(),
-            };
-        }
-        Err(e) => {
-            log::warn!(
-                "plexi_ai ledger: failed to read {} for budget check: {e}",
-                path.display()
-            );
-            return DailySpend {
-                global_usd: 0.0,
-                per_plugin: HashMap::new(),
-            };
-        }
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(spend),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
     };
 
-    let mut global_usd = 0.0f64;
-    let mut per_plugin: HashMap<String, f64> = HashMap::new();
-
-    for line in data.lines() {
+    let mut damaged_line: Option<usize> = None;
+    for (index, line) in data.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let v: serde_json::Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("plexi_ai ledger: skipping malformed line during budget scan: {e}");
-                continue;
-            }
-        };
-        // Only count today's rows.
-        let ts = v["ts"].as_str().unwrap_or("");
-        if !ts.starts_with(&today) {
+        let Some((day, plugin_id, cost)) = spend_of_line(line) else {
+            damaged_line.get_or_insert(index + 1);
             continue;
-        }
-        let cost = v["cost_usd"].as_f64().unwrap_or(0.0);
-        global_usd += cost;
-        if let Some(plugin_id) = v["plugin_id"].as_str() {
-            *per_plugin.entry(plugin_id.to_string()).or_insert(0.0) += cost;
+        };
+        if day < today {
+            damaged_line = None;
+        } else if day == today {
+            spend.global_usd += cost;
+            if let Some(plugin_id) = plugin_id {
+                *spend.per_plugin.entry(plugin_id).or_insert(0.0) += cost;
+            }
         }
     }
-
-    DailySpend {
-        global_usd,
-        per_plugin,
+    match damaged_line {
+        Some(line) => Err(format!(
+            "line {line} of {} is damaged, so today's AI spend is unknown. Fix: repair or remove that line.",
+            path.display()
+        )),
+        None => Ok(spend),
     }
 }
 
-/// Why the budget gate refused an AI request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BudgetDenial {
-    /// Spend cannot be read or recorded, so no cap can be enforced.
-    LedgerUnavailable(String),
-    /// A daily cap is reached.
-    Exceeded(String),
-}
-
-impl BudgetDenial {
-    /// The machine-readable code the broker reports to its caller.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::LedgerUnavailable(_) => "ledger_unavailable",
-            Self::Exceeded(_) => "budget_exceeded",
-        }
-    }
-}
-
-impl std::fmt::Display for BudgetDenial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::LedgerUnavailable(message) | Self::Exceeded(message) => f.write_str(message),
-        }
-    }
-}
-
-/// Check if an `ai.query` from `plugin_id` would exceed budget limits.
-/// Fails open on a read error (`today_spend` returns zero), but fails closed
-/// while an old-name ledger makes spend unrecordable.
-pub fn check_budget(plugin_id: &str, config: &crate::config::AiConfig) -> Result<(), BudgetDenial> {
-    // Spend cannot be read or recorded while the old-name ledger is in place,
-    // so the caps cannot be enforced: refuse rather than spend unmetered.
-    if let Some(error) = retired_ledger_error() {
-        log::error!("ai_broker[{plugin_id}]: refused, budget unenforceable: {error}");
-        return Err(BudgetDenial::LedgerUnavailable(error));
-    }
-    let spend = today_spend();
-    let global_cap = config.effective_global_daily_usd();
-    if spend.global_usd >= global_cap {
-        log::warn!(
-            "ai_broker[{plugin_id}]: global daily budget exceeded (${:.4} / ${:.2})",
-            spend.global_usd,
-            global_cap,
-        );
-        return Err(BudgetDenial::Exceeded(format!(
-            "global daily AI budget exceeded (${:.2} / ${:.2})",
-            spend.global_usd, global_cap
-        )));
-    }
-    let plugin_cap = config.effective_per_plugin_daily_usd();
-    let plugin_spend = spend.per_plugin.get(plugin_id).copied().unwrap_or(0.0);
-    if plugin_spend >= plugin_cap {
-        log::warn!(
-            "ai_broker[{plugin_id}]: per-plugin daily budget exceeded (${:.4} / ${:.2})",
-            plugin_spend,
-            plugin_cap,
-        );
-        return Err(BudgetDenial::Exceeded(format!(
-            "per-plugin daily AI budget exceeded for '{plugin_id}' (${:.2} / ${:.2})",
-            plugin_spend, plugin_cap
-        )));
-    }
-    Ok(())
+/// The UTC day, plugin and cost of one ledger line, or `None` when the line
+/// cannot be accounted for. An unpriced row costs zero.
+fn spend_of_line(line: &str) -> Option<(chrono::NaiveDate, Option<String>, f64)> {
+    let row: serde_json::Value = serde_json::from_str(line).ok()?;
+    let ts = chrono::DateTime::parse_from_rfc3339(row.get("ts")?.as_str()?).ok()?;
+    let cost = match row.get("cost_usd") {
+        None | Some(serde_json::Value::Null) => 0.0,
+        Some(value) => value.as_f64().filter(|cost| *cost >= 0.0)?,
+    };
+    let plugin_id = row
+        .get("plugin_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_string);
+    Some((ts.with_timezone(&chrono::Utc).date_naive(), plugin_id, cost))
 }
 
 #[cfg(test)]
@@ -893,91 +818,34 @@ mod ledger_tests {
         );
     }
 
-    // ── Budget enforcement tests ──────────────────────────────────────────────
+    #[test]
+    fn today_spend_is_zero_on_a_missing_ledger() {
+        let (_dir, _guard) = isolated_ledger();
+        assert_eq!(today_spend().unwrap().global_usd, 0.0);
+    }
 
-    fn budget_config(per_plugin: f64, global: f64) -> crate::config::AiConfig {
-        crate::config::AiConfig {
-            per_plugin_daily_usd: Some(per_plugin),
-            global_daily_usd: Some(global),
-            ..Default::default()
+    /// A damaged line may hide one of today's charges, unless a later row
+    /// proves it belongs to an earlier day.
+    #[test]
+    fn a_damaged_line_that_could_be_todays_charge_makes_spend_unknown() {
+        let (_dir, _guard) = isolated_ledger();
+        let old = r#"{"ts":"2026-04-09T12:00:00Z","cost_usd":5.0}"#;
+        let now = chrono::Utc::now().to_rfc3339();
+        let today = format!(r#"{{"ts":"{now}","plugin_id":"app1","cost_usd":0.25}}"#);
+        std::fs::write(ledger_file(), format!("not json\n{old}\n{today}\n")).unwrap();
+        let spend = today_spend().expect("the damaged line predates an old row");
+        assert_eq!(spend.global_usd, 0.25);
+        assert_eq!(spend.per_plugin["app1"], 0.25);
+        for damaged in [
+            &today[..today.len() - 4],
+            r#"{"cost_usd":0.1}"#,
+            &format!(r#"{{"ts":"{now}","cost_usd":-1.0}}"#),
+            &format!(r#"{{"ts":"{now}","cost_usd":"lots"}}"#),
+        ] {
+            std::fs::write(ledger_file(), format!("{old}\n{damaged}\n{today}\n")).unwrap();
+            let error = today_spend().err().expect("spend is unknown");
+            assert!(error.contains("line 2 of"), "{damaged}: {error}");
         }
-    }
-
-    #[test]
-    fn check_budget_passes_under_limit() {
-        let config = budget_config(1.0, 10.0);
-        // Build a mock DailySpend inline by calling check_budget with a config
-        // where limits are well above any actual ledger spend. Since we are in
-        // a test environment with no real ledger, today_spend() returns zero —
-        // this call must succeed.
-        let result = check_budget("app1", &config);
-        assert!(
-            result.is_ok(),
-            "should pass when spend is under limit: {result:?}"
-        );
-    }
-
-    #[test]
-    fn check_budget_blocks_global_over_limit() {
-        // Set global cap very low so even zero today_spend() doesn't trigger...
-        // We need to actually write a ledger row for today to test blocking.
-        // Use a temp dir to isolate. Since ledger_path() uses config_dir() which
-        // is process-global, we test the logic directly using a known spend
-        // by setting a cap below the mock spend value.
-        //
-        // Instead, test the error message shape by using a cap of 0.0 (any spend
-        // would exceed it — but spend is 0 from an empty ledger).
-        // To truly trigger the global block without mocking, set global cap to 0.0
-        // which means 0.0 >= 0.0 is true.
-        let config = crate::config::AiConfig {
-            global_daily_usd: Some(0.0),
-            per_plugin_daily_usd: Some(1.0),
-            ..Default::default()
-        };
-        let result = check_budget("app1", &config);
-        assert!(result.is_err(), "should block when global spend >= cap");
-        let denial = result.unwrap_err();
-        assert_eq!(denial.code(), "budget_exceeded");
-        let msg = denial.to_string();
-        assert!(
-            msg.contains("global daily"),
-            "error must mention 'global daily': {msg}"
-        );
-    }
-
-    #[test]
-    fn check_budget_blocks_per_plugin_over_limit() {
-        // Set per-plugin cap to 0.0 so any spend (including 0 >= 0) triggers.
-        // But global cap is high so that path doesn't fire first.
-        let config = crate::config::AiConfig {
-            global_daily_usd: Some(100.0),
-            per_plugin_daily_usd: Some(0.0),
-            ..Default::default()
-        };
-        // With empty ledger, plugin_spend = 0.0 which is NOT >= 0.0... actually 0.0 >= 0.0 is true.
-        let result = check_budget("app1", &config);
-        assert!(result.is_err(), "should block when per-plugin spend >= cap");
-        let denial = result.unwrap_err();
-        assert_eq!(denial.code(), "budget_exceeded");
-        let msg = denial.to_string();
-        assert!(
-            msg.contains("app1"),
-            "error must mention the plugin_id: {msg}"
-        );
-        assert!(
-            msg.contains("per-plugin daily"),
-            "error must mention 'per-plugin daily': {msg}"
-        );
-    }
-
-    #[test]
-    fn today_spend_returns_zero_on_missing_ledger() {
-        // today_spend() must not panic when ledger doesn't exist.
-        // We can't control the ledger path in tests (it's process-global),
-        // but we can verify it returns a DailySpend without panicking.
-        let spend = today_spend();
-        // global_usd is >= 0 (sanity check — no panics, no negative values)
-        assert!(spend.global_usd >= 0.0, "global_usd must be non-negative");
     }
 
     fn isolated_ledger() -> (tempfile::TempDir, crate::config::TestProfileDirGuard) {
@@ -1009,7 +877,7 @@ mod ledger_tests {
             },
             Some(1500),
         );
-        append(&row);
+        append_result(&row).unwrap();
         let text = std::fs::read_to_string(ledger_file()).expect("ledger");
         let value: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(value["client"], "narrative");
@@ -1149,8 +1017,13 @@ mod ledger_tests {
             Ok(report) => panic!("an old-name ledger must stop the summary: {report:?}"),
             Err(error) => error,
         };
-        let budget = check_budget("app1", &crate::config::AiConfig::default())
-            .expect_err("an unmetered ledger must refuse AI calls");
+        let budget = crate::plexi_ai::spend::reserve(
+            "app1",
+            crate::plexi_ai::spend::Caller::Plugin,
+            &crate::config::AiConfig::default(),
+        )
+        .err()
+        .expect("an unmetered ledger must refuse AI calls");
         assert_eq!(budget.code(), "ledger_unavailable");
         for message in [appended, summarized, budget.to_string()] {
             assert!(message.contains(&old.display().to_string()), "{message}");
@@ -1228,11 +1101,11 @@ mod ledger_tests {
             Some(4),
             Some(0.5),
         );
-        append(&missing);
-        append(&priced);
+        append_result(&missing).unwrap();
+        append_result(&priced).unwrap();
         let before = std::fs::read_to_string(ledger_file()).unwrap();
         let priced_line = before.lines().nth(1).unwrap().to_string();
-        assert!(fill_cost(&ledger_file(), &missing.ts, 0.021));
+        assert!(fill_cost(&ledger_file(), &missing.ts, 0.021).unwrap());
         let after = std::fs::read_to_string(ledger_file()).unwrap();
         let mut lines = after.lines();
         let filled = lines.next().unwrap();
@@ -1248,7 +1121,7 @@ mod ledger_tests {
             priced_line,
             "a row that already has a cost must keep its bytes"
         );
-        assert!(!fill_cost(&ledger_file(), &missing.ts, 9.0));
+        assert!(!fill_cost(&ledger_file(), &missing.ts, 9.0).unwrap());
         assert_eq!(std::fs::read_to_string(ledger_file()).unwrap(), after);
     }
 

@@ -74,6 +74,9 @@ pub enum BillingModel {
 /// Streaming event delivered to the turn loop.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// The provider accepted the request, so the round may be charged even if
+    /// the stream never finishes. Carries the `X-Generation-Id` header.
+    Started { generation_id: Option<String> },
     /// Incremental text chunk — append to the pane's output buffer.
     Text(String),
     /// Incremental reasoning ("thinking") chunk from a reasoning model.

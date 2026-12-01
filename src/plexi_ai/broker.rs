@@ -25,7 +25,8 @@ use crate::platform::text;
 use crate::plexi_ai::backend::openrouter::OpenRouterBackend;
 use crate::plexi_ai::backend::{AiBackend, AiBackendRequest, BillingModel};
 pub use crate::plexi_ai::backend::{ConcreteModelRoute, ReasoningEffort};
-use crate::plexi_ai::ledger::{self, LedgerRow, RunKind, RunTags};
+use crate::plexi_ai::ledger::{LedgerRow, RunKind, RunTags};
+use crate::plexi_ai::spend::{self, SpendReservation};
 use crate::plexi_ai::tool_dispatch::ToolDispatcher;
 use crate::plexi_ai::turn_loop::{self, TurnError};
 use crate::plexi_ai::CancelToken;
@@ -242,16 +243,10 @@ impl AiBroker for LiveAiBroker {
             }
         };
 
-        // Budget gate: fails open on a ledger read error (today_spend returns
-        // 0), closed while an old-name ledger makes spend unrecordable.
-        if let Err(denial) = ledger::check_budget(&request.plugin_id, ai_config) {
-            log::warn!(
-                "ai_broker[{}]: request denied by budget gate ({}) — {denial}",
-                request.plugin_id,
-                denial.code()
-            );
-            return AiBrokerResponse::err(format!("{}: {denial}", denial.code()));
-        }
+        let reservation = match admit(&request, ai_config) {
+            Ok(reservation) => reservation,
+            Err(refusal) => return refusal,
+        };
 
         let configured = match request.model_mode {
             ModelMode::Fast => &self.model_modes.fast,
@@ -264,7 +259,9 @@ impl AiBroker for LiveAiBroker {
             .unwrap_or_else(|| configured.provider.clone());
 
         match backend_name.as_str() {
-            "openrouter" => dispatch_openrouter(request, ai_config, configured, on_delta),
+            "openrouter" => {
+                dispatch_openrouter(request, ai_config, configured, reservation, on_delta)
+            }
             other => AiBrokerResponse::err(format!("unsupported_model_provider: {other}")),
         }
     }
@@ -276,11 +273,49 @@ fn fill_run_tags(request: &mut AiBrokerRequest, config_client: Option<&str>) {
     request.kind = Some(tags.kind);
 }
 
+/// Refuse `request`, tracing plugin, workspace and reason. Prompt content is
+/// never logged.
+fn refuse(
+    plugin_id: &str,
+    workspace_root: Option<&std::path::Path>,
+    code: &str,
+    detail: &str,
+) -> AiBrokerResponse {
+    log::info!(
+        "ai_broker[{plugin_id}]: refused workspace={} reason={code}",
+        workspace_root.map_or_else(|| "-".to_string(), |root| root.display().to_string())
+    );
+    AiBrokerResponse::err(format!("{code}: {detail}"))
+}
+
+/// Hold budget for `request` before anything is sent, or the refusal to return.
+fn admit(
+    request: &AiBrokerRequest,
+    ai_config: &AiConfig,
+) -> Result<SpendReservation, AiBrokerResponse> {
+    // Only the Assistant and the agent host attach a dispatcher; plugin
+    // `ai.query` calls never do.
+    let caller = if request.tool_dispatcher.is_some() {
+        spend::Caller::HostTurn
+    } else {
+        spend::Caller::Plugin
+    };
+    spend::reserve(&request.plugin_id, caller, ai_config).map_err(|denial| {
+        refuse(
+            &request.plugin_id,
+            request.workspace_root.as_deref(),
+            denial.code(),
+            &denial.to_string(),
+        )
+    })
+}
+
 /// Dispatch through the OpenRouter backend.
 fn dispatch_openrouter(
     mut request: AiBrokerRequest,
     ai_config: &AiConfig,
     configured: &crate::config::ResolvedModelMode,
+    reservation: SpendReservation,
     on_delta: &mut dyn FnMut(turn_loop::TurnDelta<'_>),
 ) -> AiBrokerResponse {
     let model_id = request
@@ -306,6 +341,7 @@ fn dispatch_openrouter(
         BillingModel::Metered,
         model_id,
         api_key,
+        reservation,
         on_delta,
     )
 }
@@ -571,6 +607,7 @@ fn run_turn_and_respond(
     billing: BillingModel,
     model_id: String,
     api_key: String,
+    reservation: SpendReservation,
     on_delta: &mut dyn FnMut(turn_loop::TurnDelta<'_>),
 ) -> AiBrokerResponse {
     let started = std::time::Instant::now();
@@ -626,6 +663,8 @@ fn run_turn_and_respond(
     let mut turn_cost = TurnCost::default();
     let mut last_generation_id: Option<String> = None;
     let mut final_text = String::new();
+    // A round that fails after the provider accepted work is still recorded.
+    let mut failure: Option<String> = None;
 
     for iteration in 0..=max_tool_iterations {
         // Cancelled between rounds (ESC / event preempt): stop before starting
@@ -681,7 +720,12 @@ fn run_turn_and_respond(
         let turn = turn_loop::run_turn(backend, backend_req, &mut *on_delta);
 
         match turn {
-            Err(e) => {
+            Err(failed) => {
+                if failed.started {
+                    turn_cost.note(None);
+                    last_generation_id = failed.generation_id.or(last_generation_id);
+                }
+                let e = failed.error;
                 // A cancel that races the stream surfaces as ChannelClosed
                 // (backend dropped `tx` mid-read). That is a clean interrupt,
                 // not a failure — fold the partial instead of an error row.
@@ -698,12 +742,12 @@ fn run_turn_and_respond(
                     request.plugin_id,
                     e.to_string().chars().count()
                 );
-                let message = match e {
+                failure = Some(match e {
                     TurnError::BackendError(be) => format!("backend error: {be}"),
                     TurnError::StreamError(s) => format!("stream error: {s}"),
                     TurnError::ChannelClosed => "stream closed before completion".to_string(),
-                };
-                return AiBrokerResponse::err(message);
+                });
+                break;
             }
             Ok(result) => {
                 add_reported_tokens(&mut total_tokens_in, result.input_tokens);
@@ -803,6 +847,13 @@ fn run_turn_and_respond(
         }
     }
 
+    if turn_cost.rounds == 0 {
+        // The provider accepted nothing, so there is nothing to record.
+        if let Some(message) = failure {
+            return AiBrokerResponse::err(message);
+        }
+    }
+
     // Write the ledger row before returning. The generation record appears
     // several seconds after the stream ends; waiting for it (or writing the
     // row on that background thread) drops the row when the host stops in
@@ -833,25 +884,26 @@ fn run_turn_and_respond(
     )
     .tagged(tags, wall_ms);
     let row_ts = row.ts.clone();
-    ledger::append(&row);
+    let recorded = reservation.record(row);
     let cost_cents = cost_cents(cost_usd);
     // Free function with no `PlexiApp`/router access and `pane_id: None`
     // already — no origin is resolvable here without a new ambient lookup.
     // Billing reads the ledger, so a later cost patch does not emit again.
-    event_log::emit_scoped(
-        HostEvent::AgentTurn {
-            pane_id: None,
-            tokens_in: total_tokens_in.unwrap_or(0),
-            tokens_out: total_tokens_out.unwrap_or(0),
-            cost_cents,
-            timestamp: event_log::now_timestamp(),
-        },
-        None,
-    );
+    if failure.is_none() {
+        event_log::emit_scoped(
+            HostEvent::AgentTurn {
+                pane_id: None,
+                tokens_in: total_tokens_in.unwrap_or(0),
+                tokens_out: total_tokens_out.unwrap_or(0),
+                cost_cents,
+                timestamp: event_log::now_timestamp(),
+            },
+            None,
+        );
+    }
     if let Some(gen_id) = generation_cost_fallback(cost_usd, &last_generation_id, &api_key) {
-        // Capture the ledger path on this thread. `config_dir()` is
-        // thread-local under test, so the worker must not look it up itself.
-        let ledger_path = ledger::ledger_path();
+        // Rounds that did report a cost; the lookup prices only the last one.
+        let priced_usd = turn_cost.sum;
         let plugin_id = request.plugin_id.clone();
         let fill_ts = row_ts.clone();
         log::info!(
@@ -868,10 +920,16 @@ fn run_turn_and_respond(
                                 metrics.cached_tokens,
                                 metrics.reasoning_tokens,
                             );
-                            if ledger::fill_cost(&ledger_path, &fill_ts, cost) {
-                                log::info!(
-                                    "ai_broker[{plugin_id}]: filled ledger cost_usd={cost} from generation {gen_id} on row ts={fill_ts}"
-                                );
+                            // The reservation holds this call's budget until
+                            // its cost is in the ledger or given up on.
+                            let total = priced_usd + cost;
+                            match reservation.settle(&fill_ts, total) {
+                                Ok(()) => log::info!(
+                                    "ai_broker[{plugin_id}]: settled cost_usd={total} from generation {gen_id} on row ts={fill_ts}"
+                                ),
+                                Err(error) => log::info!(
+                                    "ai_broker[{plugin_id}]: accounting_failed cost_usd={total} for row ts={fill_ts}; AI calls are refused until the ledger accepts it: {error}"
+                                ),
                             }
                         }
                         None => {
@@ -894,6 +952,19 @@ fn run_turn_and_respond(
                 request.plugin_id,
             );
         }
+    }
+    if let Err(error) = recorded {
+        return refuse(
+            &request.plugin_id,
+            request.workspace_root.as_deref(),
+            "accounting_failed",
+            &format!(
+                "this call's charge could not be recorded ({error}); AI calls are refused until the ledger accepts it"
+            ),
+        );
+    }
+    if let Some(message) = failure {
+        return AiBrokerResponse::err(message);
     }
     AiBrokerResponse::ok(
         final_text,
@@ -1022,11 +1093,15 @@ fn summarize_progress_on_pause(
                 result.text
             }
         }
-        Err(e) => {
+        Err(failed) => {
             log::warn!(
-                "ai_broker[{plugin_id}]: pause-summary turn failed: {e} — falling back to canned message",
+                "ai_broker[{plugin_id}]: pause-summary turn failed: {} — falling back to canned message",
+                failed.error
             );
             turn_cost.note(None);
+            if failed.generation_id.is_some() {
+                *last_generation_id = failed.generation_id;
+            }
             fallback()
         }
     }
@@ -1194,6 +1269,7 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
 mod tests {
     use super::*;
     use crate::config::{AiConfig, ResolvedModelMode, ResolvedModelModes};
+    use crate::plexi_ai::ledger;
     use std::sync::{Arc, Mutex};
 
     /// The lookup for a folder the person approved.
@@ -1422,7 +1498,9 @@ mod tests {
         backing
             .set("plexi:ws-unapproved:OPENROUTER_API_KEY", "sk-workspace")
             .unwrap();
-        backing.set("plexi:user:OPENROUTER_API_KEY", "sk-global").unwrap();
+        backing
+            .set("plexi:user:OPENROUTER_API_KEY", "sk-global")
+            .unwrap();
         let store = CountingStore::new(&backing);
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
         let error = || {
@@ -1899,6 +1977,7 @@ mod tests {
             billing,
             "test-model".to_string(),
             String::new(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
         assert!(
@@ -2051,6 +2130,7 @@ mod tests {
             BillingModel::Subscription,
             "test-model".into(),
             String::new(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
         assert_eq!(response.content.as_deref(), Some("done"));
@@ -2153,6 +2233,7 @@ mod tests {
             BillingModel::Subscription,
             "test-model".to_string(),
             String::new(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
 
@@ -2241,6 +2322,7 @@ mod tests {
             BillingModel::Subscription,
             "m".to_string(),
             String::new(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
         assert_eq!(
@@ -2326,6 +2408,7 @@ mod tests {
             BillingModel::Subscription,
             "m".to_string(),
             String::new(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
         assert_eq!(
@@ -2467,6 +2550,7 @@ mod tests {
             BillingModel::Metered,
             "xiaomi/mimo-v2.5".to_string(),
             "sk-test".to_string(),
+            crate::plexi_ai::spend::SpendReservation::detached(),
             &mut |_| {},
         );
         assert!(
@@ -2557,5 +2641,297 @@ mod tests {
                 prefix.chars().count()
             );
         }
+    }
+
+    // ── Spend integrity (stint 1691) ─────────────────────────────────────────
+
+    use crate::plexi_ai::backend::{AiBackendError, StreamEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn spend_request(plugin_id: &str) -> AiBrokerRequest {
+        AiBrokerRequest {
+            plugin_id: plugin_id.to_string(),
+            model_mode: ModelMode::Fast,
+            concrete_model: None,
+            reasoning_effort: None,
+            system: String::new(),
+            messages: vec![AiMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            }],
+            tools: vec![],
+            workspace_root: None,
+            open_panes: Arc::new(Vec::new()),
+            tool_dispatcher: None,
+            cancel: CancelToken::new(),
+            max_tool_iterations: None,
+            client: None,
+            kind: None,
+        }
+    }
+
+    /// Admission and the run, with `backend` in place of the provider.
+    fn admit_and_run(
+        plugin_id: &str,
+        ai_config: &AiConfig,
+        backend: &dyn AiBackend,
+    ) -> AiBrokerResponse {
+        let request = spend_request(plugin_id);
+        match admit(&request, ai_config) {
+            Ok(reservation) => run_turn_and_respond(
+                request,
+                backend,
+                BillingModel::Metered,
+                "test/model".to_string(),
+                String::new(),
+                reservation,
+                &mut |_| {},
+            ),
+            Err(refusal) => refusal,
+        }
+    }
+
+    fn caps(per_plugin: f64, global: f64) -> AiConfig {
+        AiConfig {
+            per_plugin_daily_usd: Some(per_plugin),
+            global_daily_usd: Some(global),
+            ..Default::default()
+        }
+    }
+
+    /// Counts calls, optionally waits for `gate`, runs `on_call`, then streams
+    /// `events`.
+    struct ScriptedBackend {
+        calls: AtomicUsize,
+        gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        on_call: Box<dyn Fn() + Send + Sync>,
+        events: Vec<StreamEvent>,
+    }
+
+    impl ScriptedBackend {
+        fn priced(cost_usd: Option<f64>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                gate: None,
+                on_call: Box::new(|| {}),
+                events: vec![
+                    StreamEvent::Text("paid".to_string()),
+                    StreamEvent::Done {
+                        input_tokens: Some(10),
+                        output_tokens: Some(5),
+                        cost_usd,
+                        generation_id: None,
+                    },
+                ],
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AiBackend for ScriptedBackend {
+        fn name(&self) -> &str {
+            "openrouter"
+        }
+        fn stream_to_channel(
+            &self,
+            _req: AiBackendRequest,
+            tx: std::sync::mpsc::Sender<StreamEvent>,
+        ) -> Result<(), AiBackendError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            }
+            (self.on_call)();
+            for event in &self.events {
+                let _ = tx.send(event.clone());
+            }
+            Ok(())
+        }
+    }
+
+    fn isolated_profile() -> (tempfile::TempDir, crate::config::TestProfileDirGuard) {
+        let profile = tempfile::tempdir().unwrap();
+        let guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        (profile, guard)
+    }
+
+    #[cfg(unix)]
+    fn set_ledger_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Four calls race a cap that fits one. Without a hold they all pass the
+    /// same completed-spend check.
+    #[test]
+    fn concurrent_plugin_calls_over_the_cap_are_refused_before_dispatch() {
+        const CALLS: usize = 4;
+        let (profile, _guard) = isolated_profile();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let backend = Arc::new(ScriptedBackend {
+            gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::priced(Some(0.6))
+        });
+        let finished = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..CALLS)
+            .map(|_| {
+                let (profile, backend, finished) = (
+                    profile.path().to_path_buf(),
+                    Arc::clone(&backend),
+                    Arc::clone(&finished),
+                );
+                std::thread::spawn(move || {
+                    let _guard = crate::config::set_test_profile_dir(profile);
+                    let response = admit_and_run("racer", &caps(1.0, 100.0), &*backend);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    response
+                })
+            })
+            .collect();
+        // Admitted calls stay inside the provider until every worker has been
+        // admitted or refused, so all of them race admission.
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(20));
+        while backend.calls() + finished.load(Ordering::SeqCst) < CALLS {
+            assert!(std::time::Instant::now() < deadline, "workers stuck");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let refused: Vec<String> = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().unwrap().error)
+            .collect();
+        assert_eq!(backend.calls(), 1, "{refused:?}");
+        assert_eq!(refused.len(), CALLS - 1);
+        assert!(
+            refused.iter().all(|error| error.starts_with("ai_busy: ")),
+            "{refused:?}"
+        );
+        let spent = ledger::today_spend().unwrap().global_usd;
+        assert!(spent <= 1.0, "settled ${spent} passes the $1.00 cap");
+    }
+
+    /// Unreadable, unwritable and damaged ledgers each deny before dispatch.
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_that_cannot_account_denies_before_dispatch() {
+        let (_profile, _guard) = isolated_profile();
+        let path = ledger::ledger_path();
+        let backend = ScriptedBackend::priced(Some(0.01));
+        let refused = |why: &str| {
+            let error = admit_and_run("app1", &caps(1.0, 10.0), &backend)
+                .error
+                .unwrap_or_else(|| panic!("{why} ledger must refuse"));
+            assert!(error.starts_with("ledger_unavailable: "), "{why}: {error}");
+            assert!(
+                error.contains(&path.display().to_string()),
+                "{why}: {error}"
+            );
+        };
+        std::fs::write(&path, "").unwrap();
+        set_ledger_mode(&path, 0o222);
+        refused("unreadable");
+        set_ledger_mode(&path, 0o444);
+        refused("unwritable");
+        set_ledger_mode(&path, 0o644);
+        std::fs::write(&path, "{\"ts\":\"20").unwrap();
+        refused("damaged");
+        assert_eq!(backend.calls(), 0);
+
+        std::fs::write(&path, "").unwrap();
+        let ok = admit_and_run("app1", &caps(1.0, 10.0), &backend);
+        assert_eq!(ok.content.as_deref(), Some("paid"), "{:?}", ok.error);
+    }
+
+    /// A paid call the ledger refuses is an error, blocks the next call, and
+    /// is recorded exactly once when the ledger accepts it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_append_after_a_paid_call_is_an_error_and_blocks_the_next_call() {
+        let (_profile, _guard) = isolated_profile();
+        let path = ledger::ledger_path();
+        std::fs::write(&path, "").unwrap();
+        let paid = ScriptedBackend {
+            on_call: {
+                let path = path.clone();
+                Box::new(move || set_ledger_mode(&path, 0o444))
+            },
+            ..ScriptedBackend::priced(Some(0.4))
+        };
+        let config = caps(1.0, 10.0);
+        let error = admit_and_run("app1", &config, &paid)
+            .error
+            .expect("an unrecorded charge is an error");
+        assert!(error.starts_with("accounting_failed: "), "{error}");
+
+        // Every principal is blocked, not only the one that paid.
+        let next = ScriptedBackend::priced(Some(0.4));
+        let error = admit_and_run("app2", &config, &next)
+            .error
+            .expect("blocked");
+        assert!(error.starts_with("accounting_failed: "), "{error}");
+        assert_eq!(next.calls(), 0);
+
+        set_ledger_mode(&path, 0o644);
+        let ok = admit_and_run("app2", &config, &next);
+        assert_eq!(ok.content.as_deref(), Some("paid"), "{:?}", ok.error);
+        let spend = ledger::today_spend().unwrap();
+        assert_eq!(spend.per_plugin["app1"], 0.4);
+        assert_eq!(spend.per_plugin["app2"], 0.4);
+    }
+
+    /// Once the provider accepts a request it may charge for it, so a stream
+    /// that breaks afterwards is recorded. One it never accepted is not.
+    #[test]
+    fn a_stream_that_breaks_after_the_provider_accepted_it_is_recorded() {
+        let (_profile, _guard) = isolated_profile();
+        let config = caps(1.0, 10.0);
+        let rows = || {
+            std::fs::read_to_string(ledger::ledger_path())
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let broken = |events| ScriptedBackend {
+            events,
+            ..ScriptedBackend::priced(None)
+        };
+        let refused = broken(vec![StreamEvent::Error("http error 402".into())]);
+        assert!(admit_and_run("app1", &config, &refused).error.is_some());
+        assert_eq!(rows(), 0);
+        let cut = broken(vec![
+            StreamEvent::Started {
+                generation_id: Some("gen-1".into()),
+            },
+            StreamEvent::Error("sse read error".into()),
+        ]);
+        let response = admit_and_run("app1", &config, &cut);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("stream error: sse read error")
+        );
+        assert_eq!(rows(), 1);
+    }
+
+    /// A call that costs nothing, reported as zero or not at all, never uses
+    /// up a budget.
+    #[test]
+    fn zero_cost_calls_keep_working() {
+        let (_profile, _guard) = isolated_profile();
+        for cost in [Some(0.0), None] {
+            let backend = ScriptedBackend::priced(cost);
+            for _ in 0..3 {
+                let response = admit_and_run("app1", &caps(0.01, 0.01), &backend);
+                assert_eq!(response.error, None);
+            }
+        }
+        assert_eq!(ledger::today_spend().unwrap().global_usd, 0.0);
     }
 }

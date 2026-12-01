@@ -73,6 +73,15 @@ pub enum TurnError {
     ChannelClosed,
 }
 
+/// A turn that did not finish. `started` means the provider accepted the
+/// request, so it may be charged; `generation_id` finds that charge.
+#[derive(Debug)]
+pub struct FailedTurn {
+    pub error: TurnError,
+    pub started: bool,
+    pub generation_id: Option<String>,
+}
+
 /// Run a single user turn through the backend and return the full response.
 ///
 /// Synchronous — blocks until the backend delivers `StreamEvent::Done` or
@@ -88,27 +97,38 @@ pub fn run_turn(
     backend: &dyn AiBackend,
     request: AiBackendRequest,
     mut on_delta: impl FnMut(TurnDelta<'_>),
-) -> Result<TurnResult, TurnError> {
+) -> Result<TurnResult, FailedTurn> {
     let (tx, rx) = mpsc::channel::<StreamEvent>();
 
     backend
         .stream_to_channel(request, tx)
-        .map_err(TurnError::BackendError)?;
+        .map_err(|error| FailedTurn {
+            error: TurnError::BackendError(error),
+            started: false,
+            generation_id: None,
+        })?;
 
     let mut text = String::new();
     let mut input_tokens: Option<u32> = None;
     let mut output_tokens: Option<u32> = None;
     let mut cost_usd: Option<f64> = None;
     let mut generation_id: Option<String> = None;
+    let mut started = false;
     let mut tool_calls: Vec<RawToolCall> = Vec::new();
 
     loop {
         match rx.recv() {
+            Ok(StreamEvent::Started { generation_id: id }) => {
+                started = true;
+                generation_id = id;
+            }
             Ok(StreamEvent::Text(chunk)) => {
+                started = true;
                 on_delta(TurnDelta::Text(&chunk));
                 text.push_str(&chunk);
             }
             Ok(StreamEvent::Reasoning(chunk)) => {
+                started = true;
                 on_delta(TurnDelta::Reasoning(&chunk));
             }
             Ok(StreamEvent::ToolCalls(calls)) => {
@@ -133,12 +153,20 @@ pub fn run_turn(
                 break;
             }
             Ok(StreamEvent::Error(msg)) => {
-                return Err(TurnError::StreamError(msg));
+                return Err(FailedTurn {
+                    error: TurnError::StreamError(msg),
+                    started,
+                    generation_id,
+                });
             }
             Err(_) => {
                 // Sender dropped without sending Done — treat as unexpected close.
                 if text.is_empty() && tool_calls.is_empty() {
-                    return Err(TurnError::ChannelClosed);
+                    return Err(FailedTurn {
+                        error: TurnError::ChannelClosed,
+                        started,
+                        generation_id,
+                    });
                 }
                 log::warn!("plexi_ai: stream channel closed before Done; returning partial result");
                 break;

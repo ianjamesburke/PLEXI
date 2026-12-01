@@ -390,6 +390,9 @@ fn stream_openai_compatible(
     // This header is stable for the entire call and used to fetch real cost.
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let gen_id = resp.header("X-Generation-Id").map(|s| s.to_string());
+    let _ = tx.send(StreamEvent::Started {
+        generation_id: gen_id.clone(),
+    });
 
     // A server that answers the streamed request with one JSON chat
     // completion (OpenAI's non-streaming shape) never emits `data:` lines.
@@ -1164,5 +1167,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A stream cut off mid-body still hands the broker the generation id, so
+    /// its charge can be looked up.
+    #[test]
+    fn a_cut_stream_reports_the_generation_it_started() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let (close, closing) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read(&mut [0u8; 65536]).unwrap();
+            let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: gen-cut\r\nContent-Length: 9999\r\n\r\n{chunk}"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            // Cut the body only after the client has read the first chunk.
+            let _ = closing.recv();
+        });
+        let (tx, rx) = mpsc::channel();
+        let request = AiBackendRequest {
+            messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
+            ..Default::default()
+        };
+        let client = std::thread::spawn(move || {
+            stream_openai_compatible(&endpoint, "k".into(), "m".into(), request, tx)
+        });
+        let mut events = Vec::new();
+        for event in rx {
+            if matches!(event, StreamEvent::Text(_)) {
+                close.send(()).unwrap();
+            }
+            events.push(event);
+        }
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(events.first(), Some(StreamEvent::Started { generation_id: Some(id) }) if id == "gen-cut"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Error(_))),
+            "{events:?}"
+        );
     }
 }
