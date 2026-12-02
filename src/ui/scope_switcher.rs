@@ -39,9 +39,13 @@ pub(crate) struct ScopeSwitcher<'a> {
     active: usize,
 }
 
-/// Gap between icons, and the icon's inset from the field's right edge.
+/// Gap between icons.
 const GAP: f32 = style::SPACE_XS;
-const INSET: f32 = style::SPACE_XS / 2.0;
+/// Space above and below each icon cell, inside the field border.
+const INSET_Y: f32 = style::SPACE_XS;
+/// Gap from the icon strip to the field's right edge: the same as the
+/// field's left text margin.
+const INSET_X: f32 = text_field::FIELD_MARGIN_X as f32;
 /// The glyph's share of its icon cell.
 const GLYPH_FRACTION: f32 = 0.62;
 /// Font size of a glyph icon, per point of its glyph box.
@@ -66,7 +70,7 @@ impl<'a> ScopeSwitcher<'a> {
     }
 
     fn side(ui: &Ui) -> f32 {
-        text_field::field_height(ui) - INSET * 2.0
+        text_field::field_height(ui) - INSET_Y * 2.0
     }
 
     fn strip_width(&self, ui: &Ui) -> f32 {
@@ -77,7 +81,7 @@ impl<'a> ScopeSwitcher<'a> {
     /// How far from the field's right edge its text must stop, so typed text
     /// never runs under the icons. Pass it to `TextField::end_inset`.
     pub(crate) fn end_inset(&self, ui: &Ui) -> f32 {
-        INSET + self.strip_width(ui) + style::SPACE_SM
+        INSET_X + self.strip_width(ui) + style::SPACE_SM
     }
 
     /// Paint the icons inside `field`, the rect the search box drew. Returns
@@ -87,7 +91,7 @@ impl<'a> ScopeSwitcher<'a> {
         let side = Self::side(ui);
         let strip = Rect::from_min_size(
             pos2(
-                field.right() - INSET - self.strip_width(ui),
+                field.right() - INSET_X - self.strip_width(ui),
                 field.center().y - side / 2.0,
             ),
             vec2(self.strip_width(ui), side),
@@ -109,9 +113,12 @@ impl<'a> ScopeSwitcher<'a> {
                         pos2(strip.left() + (side + GAP) * index as f32, strip.top()),
                         vec2(side, side),
                     );
+                    // The click target tiles the strip and fills the field's
+                    // height, so the inset highlight stays a comfortable target.
+                    let hit = cell.expand2(vec2(GAP / 2.0, INSET_Y));
                     let response = ui
                         .interact(
-                            cell,
+                            hit,
                             ui.id().with(("scope", index)),
                             Sense::CLICK | Sense::DRAG,
                         )

@@ -27,7 +27,7 @@ impl Default for FieldOptions {
 }
 
 /// Horizontal text margin of a single-line field, both sides by default.
-const FIELD_MARGIN_X: i8 = 8;
+pub(super) const FIELD_MARGIN_X: i8 = 8;
 const FIELD_MARGIN_Y: i8 = 5;
 
 /// Height of a single-line field at the global UI size.
