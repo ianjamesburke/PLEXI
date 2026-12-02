@@ -41,13 +41,14 @@ pub(crate) struct ScopeSwitcher<'a> {
 
 /// Gap between icons.
 const GAP: f32 = style::SPACE_XS;
-/// Space above and below each icon cell, inside the field border.
-const INSET_Y: f32 = style::SPACE_XS;
-/// Gap from the icon strip to the field's right edge: the same as the
-/// field's left text margin.
-const INSET_X: f32 = text_field::FIELD_MARGIN_X as f32;
+/// Space between the icon cells and the field border above and below.
+const INSET_Y: f32 = 3.0;
+/// Space between the last cell and the field's right edge. Larger than
+/// `INSET_Y` because glyphs sit inset in their cells and the field end is
+/// rounded; the ink then clears the border by about as much as it does above.
+const INSET_X: f32 = 6.0;
 /// The glyph's share of its icon cell.
-const GLYPH_FRACTION: f32 = 0.62;
+const GLYPH_FRACTION: f32 = 0.72;
 /// Font size of a glyph icon, per point of its glyph box.
 const GLYPH_FONT_SIZE_FRACTION: f32 = 1.2;
 
