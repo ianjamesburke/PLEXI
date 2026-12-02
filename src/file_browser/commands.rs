@@ -15,6 +15,9 @@ enum Verb {
     Copy,
     Cut,
     Paste,
+    Duplicate,
+    Back,
+    Forward,
     CopyPath,
     MoveToTrash,
     RevealInFinder,
@@ -33,6 +36,9 @@ impl Verb {
             Self::Copy => FileBrowserAction::Copy,
             Self::Cut => FileBrowserAction::Cut,
             Self::Paste => FileBrowserAction::Paste,
+            Self::Duplicate => FileBrowserAction::Duplicate,
+            Self::Back => FileBrowserAction::Back,
+            Self::Forward => FileBrowserAction::Forward,
             Self::CopyPath => FileBrowserAction::CopyPath,
             Self::MoveToTrash => FileBrowserAction::MoveToTrash,
             Self::ToggleHidden => FileBrowserAction::ToggleHidden,
@@ -48,13 +54,16 @@ impl Verb {
         match self {
             Self::Copy
             | Self::Cut
+            | Self::Duplicate
             | Self::CopyPath
             | Self::MoveToTrash
             | Self::RevealInFinder
             | Self::OpenWithDefault
             | Self::Rename
             | Self::QuickLook => true,
-            Self::Paste | Self::ToggleHidden | Self::SortBy(_) => false,
+            Self::Paste | Self::Back | Self::Forward | Self::ToggleHidden | Self::SortBy(_) => {
+                false
+            }
         }
     }
 
@@ -117,7 +126,7 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "explorer/copy",
         "Copy",
         "Copy the selected items",
-        "explorer files copy clipboard duplicate",
+        "explorer files copy clipboard",
         Verb::Copy,
     ),
     command(
@@ -135,11 +144,34 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         Verb::Paste,
     ),
     command(
+        "explorer/back",
+        "Go Back",
+        "Return to the folder visited before this one",
+        "explorer files back previous history folder",
+        Verb::Back,
+    )
+    .in_menus_as("Back"),
+    command(
+        "explorer/forward",
+        "Go Forward",
+        "Go to the folder Back came from",
+        "explorer files forward next history folder",
+        Verb::Forward,
+    )
+    .in_menus_as("Forward"),
+    command(
         "explorer/copy-path",
         "Copy Path",
         "Copy the selected items' paths",
         "explorer files copy path clipboard location",
         Verb::CopyPath,
+    ),
+    command(
+        "explorer/duplicate",
+        "Duplicate",
+        "Copy the selected items beside themselves as \"name copy\"",
+        "explorer files duplicate copy clone",
+        Verb::Duplicate,
     ),
     // "Rename file" reads apart from the host's Rename pane and Rename
     // context in Cmd+P; the Explorer's own menus say "Rename".
@@ -254,6 +286,12 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
 const SELECT_FIRST: &str = "Select an item first";
 const SELECT_ONE: &str = "Select one item to rename";
 const COPY_FIRST: &str = "Copy or cut an item first";
+const NO_EARLIER_FOLDER: &str = "No earlier folder";
+const NO_LATER_FOLDER: &str = "No later folder";
+
+pub(super) const DUPLICATE: &str = "explorer/duplicate";
+pub(super) const BACK: &str = "explorer/back";
+pub(super) const FORWARD: &str = "explorer/forward";
 
 /// The chord of `action`'s first `EXPLORER_KEYS` row.
 fn chord(action: &FileBrowserAction) -> Option<(egui::Modifiers, egui::Key)> {
@@ -261,6 +299,7 @@ fn chord(action: &FileBrowserAction) -> Option<(egui::Modifiers, egui::Key)> {
     let modifiers = match row.mods {
         KeyMods::Cmd { shift: false } => egui::Modifiers::COMMAND,
         KeyMods::Cmd { shift: true } => egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        KeyMods::Ctrl => egui::Modifiers::CTRL,
         KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => egui::Modifiers::NONE,
     };
     Some((modifiers, row.key))
@@ -274,6 +313,10 @@ impl FileBrowserView {
             Some(SELECT_ONE)
         } else if verb == Verb::Paste && self.operation_clipboard.is_none() {
             Some(COPY_FIRST)
+        } else if verb == Verb::Back && !self.can_go_back() {
+            Some(NO_EARLIER_FOLDER)
+        } else if verb == Verb::Forward && !self.can_go_forward() {
+            Some(NO_LATER_FOLDER)
         } else {
             None
         }
@@ -354,6 +397,17 @@ impl FileBrowserView {
                     self.error = Some(err);
                 }
             }
+            Verb::Duplicate => {
+                if let Err(err) = self.duplicate_paths(paths) {
+                    self.error = Some(err);
+                }
+            }
+            Verb::Back => {
+                self.go_back();
+            }
+            Verb::Forward => {
+                self.go_forward();
+            }
             Verb::CopyPath => self.copy_paths(&paths),
             Verb::MoveToTrash => self.request_move_to_trash(paths),
             Verb::RevealInFinder => {
@@ -387,6 +441,26 @@ impl FileBrowserView {
             }
         }
         Ok(())
+    }
+
+    /// A key that does what command `id` does: it takes the same path as the
+    /// menu entry, on the folder and selection as they are now. When the
+    /// command has nothing to act on, the key does nothing.
+    pub(super) fn run_key_command(&mut self, id: &str) {
+        let scope = ViewCommandScope {
+            folder: self.cwd.clone(),
+            selection: self.selected_paths(),
+        };
+        let Some(command) = EXPLORER_COMMANDS.iter().find(|command| command.id == id) else {
+            log::error!("file_browser: key bound to unknown command {id}");
+            return;
+        };
+        if self.command_unavailable(command.verb, &scope).is_some() {
+            return;
+        }
+        if let Err(err) = self.run_explorer_command(id, &scope) {
+            self.error = Some(err);
+        }
     }
 
     /// Make the captured `target` the selected entry for a command that

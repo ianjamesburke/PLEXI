@@ -1,4 +1,5 @@
 mod commands;
+mod history;
 pub(crate) mod helpers;
 mod icons;
 mod preview;
@@ -54,6 +55,9 @@ const QUICK_LOOK_TEXT_LINES: usize = 24;
 const PALETTE_MAX_VISIBLE_CANDIDATES: usize = 5;
 const VIEW_LABEL: &str = "View \u{2304}";
 const ACTIONS_LABEL: &str = "Actions \u{2304}";
+/// Codicons `arrow-left` and `arrow-right` from the bundled Nerd Font.
+const BACK_GLYPH: &str = "\u{ea9b}";
+const FORWARD_GLYPH: &str = "\u{ea9c}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -86,6 +90,9 @@ enum FileBrowserAction {
     Cut,
     Paste,
     MoveToTrash,
+    Duplicate,
+    Back,
+    Forward,
     AppendText(String),
 }
 
@@ -150,6 +157,30 @@ fn cmd_key_pressed_no_repeat(
     })
 }
 
+/// A Ctrl chord (no Cmd, Shift or Alt). On macOS Ctrl is its own modifier, so
+/// Cmd+[ and Cmd+] stay the host's tab chords.
+fn ctrl_key_pressed_no_repeat(
+    input: &crate::app::input_router::PlexiInput,
+    key: egui::Key,
+) -> bool {
+    input.events().iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: k,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if *k == key
+                && (modifiers.ctrl || input.modifiers().ctrl)
+                && !(modifiers.command || input.modifiers().command)
+                && !(modifiers.shift || input.modifiers().shift)
+                && !(modifiers.alt || input.modifiers().alt)
+        )
+    })
+}
+
 // text_entry_active (search or palette) gates the bare keys so that
 // j/k/slash/space fall through to AppendText instead of firing navigation or
 // action commands while the user is typing a query. Arrow keys, Enter, Escape,
@@ -183,6 +214,8 @@ fn classify_key(
 enum KeyMods {
     /// Cmd held; Shift held exactly when `shift`.
     Cmd { shift: bool },
+    /// Ctrl held, with no Cmd, Shift or Alt.
+    Ctrl,
     /// No modifier held.
     Bare,
     /// Anything but Cmd.
@@ -266,6 +299,7 @@ impl ExplorerKey {
         let held = input.modifiers();
         let pressed = match self.mods {
             KeyMods::Cmd { shift } => cmd_key_pressed_no_repeat(input, self.key, shift),
+            KeyMods::Ctrl => ctrl_key_pressed_no_repeat(input, self.key),
             mods => {
                 let mods_ok = match mods {
                     KeyMods::Bare => !held.any(),
@@ -294,11 +328,15 @@ impl ExplorerKey {
     /// The chips the shortcuts sheet draws for this row.
     pub(crate) fn chips(&self) -> Vec<&'static str> {
         let mut chips = Vec::new();
-        if let KeyMods::Cmd { shift } = self.mods {
-            chips.push("cmd");
-            if shift {
-                chips.push("shift");
+        match self.mods {
+            KeyMods::Cmd { shift } => {
+                chips.push("cmd");
+                if shift {
+                    chips.push("shift");
+                }
             }
+            KeyMods::Ctrl => chips.push("ctrl"),
+            KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => {}
         }
         chips.push(key_chip(self.key));
         chips
@@ -334,7 +372,7 @@ const fn cmd(shift: bool) -> KeyMods {
 pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
     use FileBrowserAction as A;
     use KeyMode::{Always, Browsing, Typing};
-    use KeyMods::{Any, Bare, NoCmd};
+    use KeyMods::{Any, Bare, Ctrl, NoCmd};
     &[
         ExplorerKey::new(
             A::ToggleHidden,
@@ -353,6 +391,15 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ),
         ExplorerKey::new(A::EnterSearch, egui::Key::F, cmd(false), Always, "Search"),
         ExplorerKey::new(A::Rename, egui::Key::F2, Bare, Browsing, "Rename"),
+        ExplorerKey::new(A::Duplicate, egui::Key::D, Ctrl, Browsing, "Duplicate"),
+        ExplorerKey::new(A::Back, egui::Key::OpenBracket, Ctrl, Browsing, "Back"),
+        ExplorerKey::new(
+            A::Forward,
+            egui::Key::CloseBracket,
+            Ctrl,
+            Browsing,
+            "Forward",
+        ),
         ExplorerKey::new(A::Copy, egui::Key::C, cmd(false), Browsing, "Copy")
             .or_clipboard(ClipEvent::Copy),
         ExplorerKey::new(A::Cut, egui::Key::X, cmd(false), Browsing, "Cut")
@@ -502,6 +549,8 @@ pub struct FileBrowserView {
     /// Remembers which entry was selected when leaving a directory,
     /// so navigating back restores the selection.
     directory_selection_memory: std::collections::HashMap<PathBuf, String>,
+    /// The folders visited, for Back and Forward (stint 1939).
+    history: history::FolderHistory,
     // Fuzzy + deep search (stint 0814)
     in_search: bool,
     pending_search_open: Option<String>,
@@ -772,6 +821,7 @@ impl FileBrowserView {
             selected_row_rect: None,
             actions_button_rect: None,
             directory_selection_memory: std::collections::HashMap::new(),
+            history: history::FolderHistory::default(),
             in_search: false,
             pending_search_open: None,
             search_query: String::new(),
@@ -1029,9 +1079,65 @@ impl FileBrowserView {
             self.directory_selection_memory
                 .insert(self.cwd.clone(), entry.name.clone());
         }
+        if path != self.cwd {
+            self.history.visit(self.cwd.clone());
+        }
         self.cwd = path;
         self.selected = 0;
         self.refresh();
+        self.pending_scroll = true;
+        self.clear_multi_selection();
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.history.can_forward()
+    }
+
+    /// Return to the folder visited before this one. False when there is none.
+    fn go_back(&mut self) -> bool {
+        let Some(target) = self.history.back(self.cwd.clone()) else {
+            return false;
+        };
+        log::info!("file_browser: back to '{}'", target.display());
+        self.show_visited_folder(target);
+        true
+    }
+
+    /// Return to the folder Back left. False when there is none.
+    fn go_forward(&mut self) -> bool {
+        let Some(target) = self.history.forward(self.cwd.clone()) else {
+            return false;
+        };
+        log::info!("file_browser: forward to '{}'", target.display());
+        self.show_visited_folder(target);
+        true
+    }
+
+    /// Show a folder from the history, with the row that was selected when
+    /// the Explorer last left it.
+    fn show_visited_folder(&mut self, target: PathBuf) {
+        if self.in_search {
+            self.exit_search();
+        }
+        self.open_outside_folder = false;
+        self.pending_search_open = None;
+        if let Some(entry) = self.selected_entry() {
+            self.directory_selection_memory
+                .insert(self.cwd.clone(), entry.name.clone());
+        }
+        let restore_name = self.directory_selection_memory.get(&target).cloned();
+        self.cwd = target;
+        self.selected = 0;
+        self.refresh();
+        if let Some(name) = restore_name {
+            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
+                self.selected = idx;
+            }
+        }
         self.pending_scroll = true;
         self.clear_multi_selection();
     }
@@ -1078,6 +1184,7 @@ impl FileBrowserView {
                 .cwd
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string());
+            self.history.visit(self.cwd.clone());
             self.cwd = parent;
             self.selected = 0;
             self.refresh();
@@ -1536,6 +1643,7 @@ impl FileBrowserView {
                 .insert(self.cwd.clone(), entry.name.clone());
         }
         let restore_name = self.directory_selection_memory.get(&new_cwd).cloned();
+        self.history.visit(self.cwd.clone());
         self.cwd = new_cwd;
         self.selected = 0;
         self.refresh();
@@ -2154,6 +2262,124 @@ impl FileBrowserView {
         Ok(())
     }
 
+    /// A source's name split for numbering: folders and extensionless files
+    /// keep the whole name as the stem.
+    fn name_parts<'a>(source: &'a Path, file_name: &'a str) -> (&'a str, Option<&'a str>) {
+        if source.is_dir() {
+            return (file_name, None);
+        }
+        match (
+            source.file_stem().and_then(|s| s.to_str()),
+            source.extension().and_then(|e| e.to_str()),
+        ) {
+            (Some(s), Some(e)) if !s.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        }
+    }
+
+    /// The first free "stem copy.ext", then "stem copy 2.ext", "stem copy 3.ext".
+    fn duplicate_child_path(parent: &Path, stem: &str, extension: Option<&str>) -> PathBuf {
+        let mut number = 1usize;
+        loop {
+            let base = if number == 1 {
+                format!("{stem} copy")
+            } else {
+                format!("{stem} copy {number}")
+            };
+            let name = match extension {
+                Some(ext) if !ext.is_empty() => format!("{base}.{ext}"),
+                _ => base,
+            };
+            let path = parent.join(name);
+            // `symlink_metadata`, not `exists`: a dangling symlink still
+            // occupies its name.
+            if fs::symlink_metadata(&path).is_err() {
+                return path;
+            }
+            number += 1;
+        }
+    }
+
+    fn duplicate_paths(&mut self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        self.duplicate_paths_with(paths, &mut |_| {})
+    }
+
+    /// Copy each of `paths` beside itself under a free name, never replacing
+    /// anything, then select the copies. `target_chosen` is called after each
+    /// free name is chosen and before anything is written there, so tests can
+    /// race another writer into it (the paste's stint 1496 seam).
+    fn duplicate_paths_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_chosen: &mut dyn FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut created = Vec::new();
+        let mut failure = None;
+        for source in &paths {
+            let (Some(file_name), Some(parent)) = (
+                source.file_name().and_then(|name| name.to_str()),
+                source.parent(),
+            ) else {
+                continue;
+            };
+            let (stem, ext) = Self::name_parts(source, file_name);
+            let mut attempts = 0;
+            let (target, result) = loop {
+                let target = Self::duplicate_child_path(parent, stem, ext);
+                target_chosen(&target);
+                let result = Self::copy_to_new_path(source, &target);
+                attempts += 1;
+                match result {
+                    Err(PasteStepError::NameTaken) if attempts < PASTE_NAME_ATTEMPTS => {
+                        log::info!(
+                            "file_browser: '{}' was taken before the duplicate wrote it; trying the next name",
+                            target.display()
+                        );
+                    }
+                    other => break (target, other.map_err(PasteStepError::into_message)),
+                }
+            };
+            if let Err(err) = result {
+                failure = Some(err);
+                break;
+            }
+            created.push(target);
+        }
+        log::info!(
+            "file_browser: duplicated {} of {} path(s){}",
+            created.len(),
+            paths.len(),
+            if failure.is_some() {
+                " before a failure"
+            } else {
+                ""
+            }
+        );
+        for path in &created {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                self.show_hidden_for(name);
+            }
+        }
+        self.refresh_preserving_filter();
+        self.clear_multi_selection();
+        if let Some(first) = created.first() {
+            self.select_path(first);
+            if created.len() > 1 {
+                self.multi_selected = created.iter().cloned().collect();
+            }
+        }
+        match failure {
+            None => Ok(created),
+            Some(err) if created.is_empty() => Err(err),
+            Some(err) => Err(format!(
+                "{}. Already duplicated {} of {}.",
+                err.trim_end_matches('.'),
+                created.len(),
+                paths.len()
+            )),
+        }
+    }
+
     fn paste_into_current_dir(&mut self) -> Result<Vec<PathBuf>, String> {
         self.paste_into_current_dir_with(&mut |_| {})
     }
@@ -2178,17 +2404,7 @@ impl FileBrowserView {
             let Some(file_name) = source.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let (stem, ext) = if source.is_dir() {
-                (file_name, None)
-            } else {
-                match (
-                    source.file_stem().and_then(|s| s.to_str()),
-                    source.extension().and_then(|e| e.to_str()),
-                ) {
-                    (Some(s), Some(e)) if !s.is_empty() => (s, Some(e)),
-                    _ => (file_name, None),
-                }
-            };
+            let (stem, ext) = Self::name_parts(source, file_name);
             // Every write below is exclusive: if another writer takes the
             // chosen name first, nothing is replaced and the next free name
             // is tried (stint 1496).
@@ -3343,8 +3559,12 @@ impl FileBrowserView {
                 .size(crate::ui::button::ButtonSize::Sm)
         };
         ui.horizontal(|ui| {
+            let arrows_reserve = (toolbar_button(BACK_GLYPH).natural_width(ui)
+                + toolbar_button(FORWARD_GLYPH).natural_width(ui))
+                + style::SPACE_MD;
             let buttons_reserve = toolbar_button(VIEW_LABEL).natural_width(ui)
                 + toolbar_button(ACTIONS_LABEL).natural_width(ui)
+                + arrows_reserve
                 + style::SPACE_MD;
             let max_breadcrumb_w = (ui.available_width() - buttons_reserve).max(48.0);
             let segments = Self::breadcrumb_segments(&self.cwd);
@@ -3380,6 +3600,39 @@ impl FileBrowserView {
                 start += 1;
             }
 
+            for (glyph, name, id, enabled, keys) in [
+                (
+                    BACK_GLYPH,
+                    "Back",
+                    commands::BACK,
+                    self.can_go_back(),
+                    ["ctrl", "["],
+                ),
+                (
+                    FORWARD_GLYPH,
+                    "Forward",
+                    commands::FORWARD,
+                    self.can_go_forward(),
+                    ["ctrl", "]"],
+                ),
+            ] {
+                let hover = format!("{name} ({})", crate::ui::shortcuts::key_text(&keys));
+                let clicked = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        crate::ui::button::toolbar_button(
+                            ui,
+                            crate::ui::button::KitButton::new(glyph, colors)
+                                .text_size(font_size)
+                                .text_color(colors.text_primary),
+                            &hover,
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if clicked {
+                    self.run_key_command(id);
+                }
+            }
             ui.spacing_mut().item_spacing.x = 2.0;
             if start > 0 {
                 ui.label(
@@ -4438,6 +4691,18 @@ impl View for FileBrowserView {
                 self.copy_selected_path();
                 KeyDisposition::Consumed
             }
+            (Mode::Normal, Some(FileBrowserAction::Duplicate)) => {
+                self.run_key_command(commands::DUPLICATE);
+                KeyDisposition::Consumed
+            }
+            (Mode::Normal, Some(FileBrowserAction::Back)) => {
+                self.run_key_command(commands::BACK);
+                KeyDisposition::Consumed
+            }
+            (Mode::Normal, Some(FileBrowserAction::Forward)) => {
+                self.run_key_command(commands::FORWARD);
+                KeyDisposition::Consumed
+            }
             _ => KeyDisposition::Passthrough,
         }
     }
@@ -4670,6 +4935,10 @@ mod tests {
                 shift,
                 ..Default::default()
             },
+            KeyMods::Ctrl => Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
             KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => Modifiers::default(),
         }
     }
@@ -4726,7 +4995,10 @@ mod tests {
                 | A::CopyPath
                 | A::Cut
                 | A::Paste
-                | A::MoveToTrash => true,
+                | A::MoveToTrash
+                | A::Duplicate
+                | A::Back
+                | A::Forward => true,
             }
         }
         use FileBrowserAction as A;
@@ -4753,6 +5025,9 @@ mod tests {
             A::Cut,
             A::Paste,
             A::MoveToTrash,
+            A::Duplicate,
+            A::Back,
+            A::Forward,
             A::AppendText(String::new()),
         ];
         for action in all.iter().filter(|a| keyed(a)) {
@@ -5140,6 +5415,275 @@ mod tests {
 
         assert!(!consumed);
         assert!(!dir.path().join("alpha copy.txt").exists());
+    }
+
+    fn ctrl_key(key: Key) -> Vec<Event> {
+        vec![key_event(
+            key,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )]
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn duplicate(app: &mut FileBrowserView, paths: &[PathBuf]) -> Vec<PathBuf> {
+        app.duplicate_paths(paths.to_vec()).expect("duplicate")
+    }
+
+    #[test]
+    fn duplicate_names_the_copy_beside_the_file_and_never_overwrites() {
+        let (mut app, dir) = make_three_file_plugin();
+        let alpha = dir.path().join("alpha.txt");
+
+        let first = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(first, [dir.path().join("alpha copy.txt")]);
+        assert_eq!(std::fs::read(&first[0]).expect("copy"), b"a");
+
+        // The first copy is edited; a second duplicate must leave it alone.
+        std::fs::write(&first[0], b"edited").expect("edit copy");
+        let second = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(second, [dir.path().join("alpha copy 2.txt")]);
+        let third = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(third, [dir.path().join("alpha copy 3.txt")]);
+        assert_eq!(std::fs::read(&first[0]).expect("copy"), b"edited");
+        assert_eq!(std::fs::read(&alpha).expect("source"), b"a");
+        // Duplicating a copy names it from the copy, not a copy of a copy.
+        let again = duplicate(&mut app, &[first[0].clone()]);
+        assert_eq!(again, [dir.path().join("alpha copy copy.txt")]);
+    }
+
+    #[test]
+    fn duplicate_names_files_without_an_extension_and_dotfiles() {
+        let (mut app, dir) = make_three_file_plugin();
+        std::fs::write(dir.path().join("Makefile"), b"m").expect("write");
+        std::fs::write(dir.path().join(".env"), b"e").expect("write");
+        let made = duplicate(
+            &mut app,
+            &[dir.path().join("Makefile"), dir.path().join(".env")],
+        );
+        assert_eq!(
+            made,
+            [
+                dir.path().join("Makefile copy"),
+                dir.path().join(".env copy")
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_copies_a_folder_with_its_contents() {
+        let (mut app, dir) = make_three_file_plugin();
+        let folder = dir.path().join("pics");
+        std::fs::create_dir_all(folder.join("inner")).expect("mkdir");
+        std::fs::write(folder.join("inner").join("a.png"), b"png").expect("write");
+
+        let made = duplicate(&mut app, &[folder.clone()]);
+        assert_eq!(made, [dir.path().join("pics copy")]);
+        assert_eq!(
+            std::fs::read(dir.path().join("pics copy/inner/a.png")).expect("copied file"),
+            b"png"
+        );
+        let again = duplicate(&mut app, &[folder]);
+        assert_eq!(again, [dir.path().join("pics copy 2")]);
+    }
+
+    #[test]
+    fn duplicate_a_multi_selection_copies_each_and_selects_the_copies() {
+        let (mut app, dir) = make_three_file_plugin();
+        let sources = vec![dir.path().join("alpha.txt"), dir.path().join("charlie.txt")];
+
+        let made = duplicate(&mut app, &sources);
+
+        assert_eq!(
+            made,
+            [
+                dir.path().join("alpha copy.txt"),
+                dir.path().join("charlie copy.txt")
+            ]
+        );
+        assert_eq!(
+            names(dir.path()),
+            [
+                "alpha copy.txt",
+                "alpha.txt",
+                "bravo.txt",
+                "charlie copy.txt",
+                "charlie.txt"
+            ]
+        );
+        let mut selected = app.selected_paths();
+        selected.sort();
+        assert_eq!(selected, made);
+    }
+
+    #[test]
+    fn duplicate_a_single_file_selects_the_copy() {
+        let (mut app, dir) = make_three_file_plugin();
+        let made = duplicate(&mut app, &[dir.path().join("bravo.txt")]);
+        assert_eq!(app.selected_paths(), made);
+    }
+
+    #[test]
+    fn duplicate_skips_a_name_taken_after_it_was_chosen() {
+        let (mut app, dir) = make_three_file_plugin();
+        let alpha = dir.path().join("alpha.txt");
+        let taken = dir.path().join("alpha copy.txt");
+        let racer = taken.clone();
+        let made = app
+            .duplicate_paths_with(vec![alpha], &mut |chosen| {
+                if chosen == racer {
+                    std::fs::write(chosen, b"racer").expect("racer write");
+                }
+            })
+            .expect("duplicate");
+        assert_eq!(made, [dir.path().join("alpha copy 2.txt")]);
+        assert_eq!(std::fs::read(&taken).expect("racer kept"), b"racer");
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_the_selection() {
+        let (mut app, dir) = make_three_file_plugin();
+
+        let consumed = run_handle_key(&mut app, ctrl_key(Key::D));
+
+        assert!(consumed);
+        assert!(dir.path().join("alpha copy.txt").exists());
+    }
+
+    fn history_fixture() -> (FileBrowserView, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for sub in ["a", "a/b", "c"] {
+            std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+        }
+        (FileBrowserView::new(dir.path().to_path_buf()), dir)
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_visited_folders() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        assert!(!app.can_go_back() && !app.can_go_forward());
+
+        app.navigate_into(root.join("a"));
+        app.navigate_into(root.join("a/b"));
+        app.navigate_up();
+        assert_eq!(app.cwd, root.join("a"));
+
+        assert!(app.go_back());
+        assert_eq!(app.cwd, root.join("a/b"));
+        assert!(app.go_back());
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_back());
+        assert_eq!(app.cwd, root);
+        assert!(!app.can_go_back());
+        assert!(!app.go_back());
+
+        assert!(app.go_forward());
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_forward());
+        assert_eq!(app.cwd, root.join("a/b"));
+        assert!(app.go_forward());
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(!app.can_go_forward());
+        assert!(!app.go_forward());
+    }
+
+    #[test]
+    fn a_new_navigation_clears_forward() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        assert!(app.go_back());
+        assert!(app.can_go_forward());
+
+        app.navigate_into(root.join("c"));
+
+        assert!(!app.can_go_forward());
+        assert!(app.go_back());
+        assert_eq!(app.cwd, root);
+    }
+
+    #[test]
+    fn going_back_returns_to_the_row_that_was_selected() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.select_path(&root.join("c"));
+        app.navigate_into(root.join("c"));
+        assert!(app.go_back());
+        assert_eq!(app.selected_paths(), [root.join("c")]);
+    }
+
+    #[test]
+    fn ctrl_brackets_go_back_and_forward() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+
+        assert!(run_handle_key(&mut app, ctrl_key(Key::OpenBracket)));
+        assert_eq!(app.cwd, root);
+        assert!(run_handle_key(&mut app, ctrl_key(Key::CloseBracket)));
+        assert_eq!(app.cwd, root.join("a"));
+    }
+
+    #[test]
+    fn ctrl_chords_do_nothing_while_text_is_being_edited() {
+        let (mut app, dir) = make_three_file_plugin();
+        let before = names(dir.path());
+        app.in_search = true;
+        run_handle_key(&mut app, ctrl_key(Key::D));
+        assert_eq!(names(dir.path()), before);
+        app.in_search = false;
+
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.in_search = true;
+        run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
+        assert_eq!(
+            app.cwd,
+            root.join("a"),
+            "Ctrl+[ must not go back while searching"
+        );
+        app.in_search = false;
+        app.in_palette = true;
+        run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
+        assert_eq!(
+            app.cwd,
+            root.join("a"),
+            "Ctrl+[ must not go back in the palette"
+        );
+    }
+
+    #[test]
+    fn cmd_brackets_stay_the_hosts_tab_chords() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        let cmd = Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        assert!(!run_handle_key(
+            &mut app,
+            vec![key_event(Key::OpenBracket, cmd)]
+        ));
+        assert_eq!(app.cwd, root.join("a"));
     }
 
     #[test]
@@ -8318,7 +8862,7 @@ mod tests {
     fn only_j_and_k_are_bare_letter_bindings() {
         let letters: Vec<_> = EXPLORER_KEYS
             .iter()
-            .filter(|row| !matches!(row.mods, KeyMods::Cmd { .. }))
+            .filter(|row| !matches!(row.mods, KeyMods::Cmd { .. } | KeyMods::Ctrl))
             .filter(|row| row.mode != KeyMode::Typing)
             .map(|row| row.key)
             .filter(|key| {

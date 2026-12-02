@@ -17,6 +17,7 @@ const ROW_MENU: &[&str] = &[
     "explorer/copy",
     "explorer/cut",
     "explorer/copy-path",
+    "explorer/duplicate",
     "explorer/rename",
     "explorer/open-with-default",
     "explorer/reveal-in-finder",
@@ -27,6 +28,8 @@ const ROW_MENU: &[&str] = &[
 /// Folder-level commands: in the Actions menu and Cmd+P, never the row menu.
 const FOLDER_ONLY: &[&str] = &[
     "explorer/paste",
+    "explorer/back",
+    "explorer/forward",
     "explorer/toggle-hidden",
     "explorer/sort-by-name",
     "explorer/sort-by-kind",
@@ -246,7 +249,7 @@ fn row_menu_lists_only_selection_commands() {
     // The selection's commands, then the Sort choices at the bottom.
     let row: Vec<String> = ROW_MENU
         .iter()
-        .chain(&FOLDER_ONLY[2..])
+        .chain(&FOLDER_ONLY[4..])
         .map(|id| id.to_string())
         .collect();
 
@@ -637,4 +640,141 @@ fn screenshot_explorer_actions_and_row_menus() {
         h.save_screenshot(&evidence_png!(format!("_row_{suffix}")))
             .expect("render failed");
     }
+}
+
+fn explorer_cwd(h: &mut PlexiUiHarness, pane: u64) -> std::path::PathBuf {
+    h.with_app_mut(|app| explorer(app, pane).cwd.clone())
+}
+
+fn ctrl_chord(h: &mut PlexiUiHarness, key: egui::Key) {
+    h.harness().key_press_modifiers(egui::Modifiers::CTRL, key);
+    h.run_steps(3);
+}
+
+fn command_traces(logs: &crate::testing::test_log::LogCapture, id: &str) -> usize {
+    let needle = format!("file_browser: command {id} ");
+    logs.lines()
+        .iter()
+        .filter(|line| line.contains(&needle))
+        .count()
+}
+
+/// Stint 1939: Ctrl+D duplicates through the same command id as the row
+/// menu, and writes the copy beside the source without touching it.
+#[test]
+fn ctrl_d_and_the_menu_run_the_duplicate_command() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (dir, files, pane) = explorer_with(&mut h, &["alpha"]);
+    let logs = crate::testing::test_log::capture();
+    let stem = files[0].file_stem().unwrap().to_string_lossy().into_owned();
+    let first = dir.path().join(format!("{stem} copy.txt"));
+    let second = dir.path().join(format!("{stem} copy copy.txt"));
+
+    ctrl_chord(&mut h, egui::Key::D);
+    assert!(first.exists(), "Ctrl+D wrote the copy");
+    assert_eq!(command_traces(&logs, "explorer/duplicate"), 1);
+    assert_eq!(
+        selection(&mut h, pane),
+        vec![first.clone()],
+        "the copy is selected"
+    );
+
+    ctrl_enter(&mut h);
+    run_from_menu(&mut h, "explorer/duplicate");
+    assert!(second.exists(), "the menu entry wrote the next copy");
+    assert_eq!(command_traces(&logs, "explorer/duplicate"), 2);
+    assert!(files[0].exists() && first.exists(), "nothing was replaced");
+}
+
+/// Ctrl+[ and Ctrl+] run the Back and Forward command ids; the menu entries
+/// say why they are unavailable when there is nowhere to go.
+#[test]
+fn ctrl_brackets_and_the_menu_run_back_and_forward() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (dir, _files, pane) = explorer_with(&mut h, &["alpha"]);
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let logs = crate::testing::test_log::capture();
+
+    click_actions_button(&mut h);
+    assert_eq!(
+        menu_reason(&mut h, "explorer/back"),
+        Some("No earlier folder")
+    );
+    assert_eq!(
+        menu_reason(&mut h, "explorer/forward"),
+        Some("No later folder")
+    );
+    press(&mut h, egui::Key::Escape);
+
+    h.with_app_mut(|app| explorer(app, pane).sync_cwd(sub.clone()));
+    h.run_steps(2);
+    ctrl_chord(&mut h, egui::Key::OpenBracket);
+    assert_eq!(explorer_cwd(&mut h, pane), dir.path());
+    assert_eq!(command_traces(&logs, "explorer/back"), 1);
+    ctrl_chord(&mut h, egui::Key::CloseBracket);
+    assert_eq!(explorer_cwd(&mut h, pane), sub);
+    assert_eq!(command_traces(&logs, "explorer/forward"), 1);
+
+    click_actions_button(&mut h);
+    run_from_menu(&mut h, "explorer/back");
+    assert_eq!(explorer_cwd(&mut h, pane), dir.path());
+    assert_eq!(command_traces(&logs, "explorer/back"), 2);
+    click_actions_button(&mut h);
+    run_from_menu(&mut h, "explorer/forward");
+    assert_eq!(explorer_cwd(&mut h, pane), sub);
+    assert_eq!(command_traces(&logs, "explorer/forward"), 2);
+}
+
+/// Typing a search query is text editing: Ctrl+D and Ctrl+[ do nothing.
+#[test]
+fn ctrl_chords_do_nothing_while_searching() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (dir, files, pane) = explorer_with(&mut h, &["alpha"]);
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    h.with_app_mut(|app| explorer(app, pane).sync_cwd(sub.clone()));
+    h.run_steps(2);
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    h.run_steps(3);
+    let logs = crate::testing::test_log::capture();
+
+    ctrl_chord(&mut h, egui::Key::D);
+    ctrl_chord(&mut h, egui::Key::OpenBracket);
+
+    assert_eq!(explorer_cwd(&mut h, pane), sub);
+    assert_eq!(command_traces(&logs, "explorer/duplicate"), 0);
+    assert_eq!(command_traces(&logs, "explorer/back"), 0);
+    assert!(files[0].exists());
+}
+
+/// Visual review (stint 1939): the toolbar's Back and Forward arrows disabled,
+/// with Back available, and with both, and the menus with their Ctrl chords.
+#[test]
+fn screenshot_back_forward_arrows_and_menus() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (dir, _files, pane) = explorer_with(&mut h, &["alpha", "bravo"]);
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    h.save_screenshot(&evidence_png!("_1_no_history"))
+        .expect("render failed");
+
+    h.with_app_mut(|app| explorer(app, pane).sync_cwd(sub.clone()));
+    h.run_steps(2);
+    h.save_screenshot(&evidence_png!("_2_back_only"))
+        .expect("render failed");
+
+    ctrl_chord(&mut h, egui::Key::OpenBracket);
+    h.save_screenshot(&evidence_png!("_3_forward_only"))
+        .expect("render failed");
+
+    click_actions_button(&mut h);
+    h.save_screenshot(&evidence_png!("_4_actions_menu"))
+        .expect("render failed");
+    press(&mut h, egui::Key::Escape);
+
+    ctrl_enter(&mut h);
+    h.save_screenshot(&evidence_png!("_5_row_menu"))
+        .expect("render failed");
 }

@@ -366,11 +366,17 @@ fn actions_lists_folder_commands_before_selection_commands() {
     })
     .expect("an open menu");
     assert_eq!(
-        top[..3],
-        ["Paste", "Show / Hide Hidden Files", GROUP],
+        top[..5],
+        [
+            "Paste",
+            "Back",
+            "Forward",
+            "Show / Hide Hidden Files",
+            GROUP
+        ],
         "folder commands first: {top:?}"
     );
-    assert_eq!(top[3], "Copy", "then the selection's, in their order");
+    assert_eq!(top[5], "Copy", "then the selection's, in their order");
     let reason = with_menu(&mut h, |menu| menu.entries[0].unavailable).flatten();
     assert_eq!(
         reason,
