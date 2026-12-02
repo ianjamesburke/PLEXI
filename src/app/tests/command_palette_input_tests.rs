@@ -852,3 +852,103 @@ fn command_palette_argument_fields_step_forward_and_back() {
     assert_eq!(picker.query(), "pair", "the query is kept");
     assert!(palette_test_log::take_activations().is_empty());
 }
+
+/// The PLEXI workspace's `worktree` command (stint 1393): one field, the
+/// branch; it ends with the new worktree's pane focused. A saved command's
+/// `pane new` keeps focus on the invoking pane, so the last step focuses the
+/// new pane by the name the first step gave it.
+const WORKTREE_COMMAND: &str = r#"
+[commands.worktree]
+description = "Create a wtp worktree from this checkout and open it in a new pane"
+args = ["branch"]
+steps = ["pane new --worktree $1 -n $1", "pane focus $1"]
+"#;
+
+/// Stint 1393: the `worktree` command run from the palette creates the
+/// worktree, opens it in a new pane named for the branch, and leaves that
+/// pane focused.
+#[test]
+fn command_palette_worktree_command_ends_on_the_new_worktree_pane() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let repo = h.workspace_root().to_path_buf();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "alpha"]);
+    git(&["config", "user.email", "test@plexiapp.com"]);
+    git(&["config", "user.name", "Plexi Test"]);
+    // Worktrees land inside the test's own directory, as PLEXI's do.
+    std::fs::write(
+        repo.join(".wtp.yml"),
+        "version: \"1.0\"\ndefaults:\n  base_dir: worktrees\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".gitignore"), "worktrees/\n.plexi*/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    let commands = repo
+        .join(crate::config::workspace_channel_dir())
+        .join("commands.toml");
+    std::fs::create_dir_all(commands.parent().unwrap()).unwrap();
+    std::fs::write(&commands, WORKTREE_COMMAND).unwrap();
+    h.run_frames(2);
+
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("worktree".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("feature/1393-poc".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() || !h.app.pending_user_commands.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(60)),
+            "the worktree command never finished"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.run_frames(2);
+    let worktree = repo.join("worktrees").join("feature/1393-poc");
+    assert!(worktree.is_dir(), "wtp created {}", worktree.display());
+    let focused = h.app.focused_pane_id().expect("a pane is focused");
+    assert_ne!(focused, pane, "focus left the invoking pane");
+    let managed = h
+        .app
+        .pane_worktrees
+        .get(&focused)
+        .expect("the focused pane owns the new worktree");
+    assert_eq!(managed.branch, "feature/1393-poc");
+    let window = &h.app.windows[h.app.active_window];
+    let terminal = window.panes[&focused]
+        .as_terminal()
+        .expect("a terminal pane");
+    assert_eq!(
+        terminal.display_name(),
+        Some("feature/1393-poc"),
+        "named for the branch"
+    );
+}
