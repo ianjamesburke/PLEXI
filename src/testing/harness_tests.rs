@@ -11772,6 +11772,8 @@ fn ctrl_enter_activates_markdown_link_at_caret() {
         "Ctrl+Enter should activate the markdown link at caret; state={state}"
     );
     assert_eq!(h.pane_count(), 2, "the target note opens in a split");
+    // Text being edited keeps Ctrl+Enter: no actions menu (stint 1940).
+    assert!(h.app.actions_menu.is_none(), "the editor opens no actions menu");
 }
 
 /// Ctrl+Enter on a `[[wiki]]` link to a nonexistent note creates the note and
