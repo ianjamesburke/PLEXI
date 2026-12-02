@@ -2286,9 +2286,7 @@ pub use plugin_check::plugin_check_cli;
 pub use routine::{routine_add, routine_list, routine_remove, routine_run, routine_set_enabled};
 #[cfg(test)]
 pub(crate) use run::format_list_commands_for_root;
-pub(crate) use run::{
-    completed_steps_report, failed_step_report, prepare_step, retired_step_error,
-};
+pub(crate) use run::{completed_steps_report, failed_step_report, prepare_step};
 pub use run::{
     parse_step, run_command, run_list_commands, substitute_step_args, ParsedStep, StepRunReport,
 };
