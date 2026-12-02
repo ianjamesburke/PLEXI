@@ -1509,6 +1509,7 @@ impl PlexiApp {
                 from_pane_id,
                 placement,
                 no_focus,
+                create,
                 response_file,
             } => {
                 let request = super::file_open::FileOpenRequest {
@@ -1517,6 +1518,7 @@ impl PlexiApp {
                     from_pane_id: *from_pane_id,
                     placement: *placement,
                     no_focus: *no_focus,
+                    create: *create,
                 };
                 self.serve_file_open(&request, &origin, response_file);
             }

@@ -313,6 +313,30 @@ pub struct ExternalTurnOpts {
     pub kind: Option<String>,
 }
 
+/// How a view's document came to be, from its one read of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DocumentLoad {
+    /// The file was read.
+    Loaded,
+    /// The file was missing at read time: an empty, unsaved new document.
+    New,
+    /// The read failed for another reason.
+    Failed(String),
+}
+
+impl DocumentLoad {
+    /// Why a view in this state is not the file a caller asked to open, if it
+    /// is not. A new document is the file only when the caller is creating it.
+    pub(crate) fn refusal(self, creating: bool) -> Option<String> {
+        match self {
+            Self::Loaded => None,
+            Self::New if creating => None,
+            Self::New => Some("the file was not on disk when the editor read it".to_string()),
+            Self::Failed(reason) => Some(reason),
+        }
+    }
+}
+
 pub trait View: Send {
     /// Unique stable identifier, e.g. `"file_browser"`. Used for serialisation.
     fn type_id(&self) -> &'static str;
@@ -522,10 +546,9 @@ pub trait View: Send {
         false
     }
 
-    /// Whether this view holds the document it was opened on, read from
-    /// disk: `None` for a view with no document, `Some(Err(reason))` when it
-    /// did not load (including a file missing at read time).
-    fn document_load(&self) -> Option<Result<(), String>> {
+    /// How this view came by the document it was opened on: `None` for a
+    /// view with no document.
+    fn document_load(&self) -> Option<DocumentLoad> {
         None
     }
 

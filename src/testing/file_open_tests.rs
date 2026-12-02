@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 
 use egui_tiles::{Container, LinearDir, Tile};
 
-use crate::host::pane::ViewRuntime;
+use crate::app::view_trait::DocumentLoad;
 use crate::broker::caller::{AncestryEnd, PeerHop, PeerWitness};
-use plexi_protocol::{HostRequest, OpenPlacement};
-use plexi_host_model::model::PaneId;
+use crate::host::pane::ViewRuntime;
 use crate::testing::HostHarness;
+use plexi_host_model::model::PaneId;
+use plexi_protocol::{HostRequest, OpenPlacement};
 
 /// A harness with one terminal (the caller) and its pid.
 fn caller() -> (HostHarness, PaneId, u32) {
@@ -26,6 +27,7 @@ struct Open<'a> {
     from: Option<u64>,
     placement: Option<OpenPlacement>,
     no_focus: bool,
+    create: bool,
 }
 
 impl<'a> Open<'a> {
@@ -37,6 +39,7 @@ impl<'a> Open<'a> {
             from: None,
             placement: None,
             no_focus: false,
+            create: false,
         }
     }
 
@@ -56,6 +59,7 @@ impl<'a> Open<'a> {
             from_pane_id: self.from,
             placement: self.placement,
             no_focus: self.no_focus,
+            create: self.create,
             response_file: token.to_string_lossy().into_owned(),
         };
         let line = serde_json::to_string(&request).unwrap();
@@ -79,7 +83,10 @@ impl<'a> Open<'a> {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("file.open receipt: {error}"),
             }
-            assert!(std::time::Instant::now() < deadline, "file.open never replied");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "file.open never replied"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -113,6 +120,23 @@ fn editor_buffer(h: &mut HostHarness, pane: PaneId) -> (PathBuf, String) {
         .expect("text editor");
     let buffer = editor.open_buffer();
     (PathBuf::from(buffer.path), buffer.text)
+}
+
+/// Type `text` into the editor in `pane` and press Cmd+S.
+fn save_in_editor(h: &mut HostHarness, pane: PaneId, text: &str) {
+    let window = window_of(h, pane);
+    let view = h.app.windows[window]
+        .panes
+        .get_mut(&pane)
+        .and_then(|p| p.as_view_mut())
+        .expect("view pane");
+    let ViewRuntime::Builtin(app) = &mut view.runtime else {
+        panic!("editor is a builtin view");
+    };
+    app.as_any_mut()
+        .downcast_mut::<crate::app::text_editor_view::TextEditorView>()
+        .expect("text editor")
+        .test_save(text);
 }
 
 /// Whether `right` is the next tile after `left` in a side-by-side
@@ -197,12 +221,18 @@ fn cli_large_file_open_reads_off_the_host_thread() {
     let threads = crate::app::file_open::prepared_on::threads(&doc);
     assert!(!threads.is_empty(), "the target was classified");
     assert!(
-        threads.iter().all(|thread| *thread != std::thread::current().id()),
+        threads
+            .iter()
+            .all(|thread| *thread != std::thread::current().id()),
         "CLI classified the target on the host thread: {threads:?}"
     );
     let readers = crate::app::file_open::prepared_on::body_reads(&doc);
     assert_eq!(readers.len(), 1, "the editor body was read once");
-    assert_ne!(readers[0], std::thread::current().id(), "the body read ran on the host thread");
+    assert_ne!(
+        readers[0],
+        std::thread::current().id(),
+        "the body read ran on the host thread"
+    );
 }
 
 #[test]
@@ -233,6 +263,128 @@ fn a_file_named_like_a_view_opens_the_file_never_the_view() {
     let reply = Open::new("agents", &root, caller).send(&mut h, &[pid]);
     assert_eq!(reply["error_code"], "not_found", "{reply}");
     assert_eq!(pane_count(&h), before, "a missing file launches nothing");
+}
+
+#[test]
+fn create_opens_a_missing_file_as_a_new_unsaved_document() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let new = root.join("new.md");
+
+    let reply = Open {
+        create: true,
+        ..Open::new("new.md", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    assert_eq!(reply["status"], "opened", "{reply}");
+    assert_eq!(reply["handler"], "text-editor", "{reply}");
+    assert_eq!(reply["matched_by"], "created", "{reply}");
+    assert_eq!(reply["path"], new.display().to_string(), "{reply}");
+    let pane = reply["pane_id"].as_u64().expect("pane id");
+    assert_eq!(editor_buffer(&mut h, pane).1, "");
+    assert!(!new.exists(), "opening never touches the disk");
+
+    // Saving writes the file.
+    save_in_editor(&mut h, pane, "hello\n");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "hello\n");
+
+    // Without the flag a missing file is still refused, and a missing parent
+    // is refused even with it.
+    let before = pane_count(&h);
+    let reply = Open::new("other.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert_eq!(reply["can_create"], true, "{reply}");
+    let reply = Open::new("nodir/x.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert!(
+        reply.get("can_create").is_none(),
+        "no prompt for a missing parent: {reply}"
+    );
+    let reply = Open {
+        create: true,
+        ..Open::new("nodir/x.md", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert_eq!(pane_count(&h), before);
+    assert!(!root.join("other.md").exists() && !root.join("nodir").exists());
+}
+
+#[test]
+fn a_created_document_is_reused_by_a_plain_open_until_it_is_closed() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let first = Open {
+        create: true,
+        ..Open::new("draft.md", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    let pane = first["pane_id"].as_u64().expect("pane id");
+    let before = pane_count(&h);
+
+    // No flag, no prompt, no not_found: the live editor is the file.
+    let again = Open::new("draft.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(again["status"], "reused", "{again}");
+    assert_eq!(again["pane_id"], pane, "{again}");
+    assert_eq!(pane_count(&h), before);
+    assert!(!root.join("draft.md").exists());
+}
+
+#[test]
+fn create_refuses_a_directory_shaped_path() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let before = pane_count(&h);
+    let reply = Open {
+        create: true,
+        ..Open::new("newdir/", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "invalid_path", "{reply}");
+    let reply = Open::new("newdir/", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert!(reply.get("can_create").is_none(), "{reply}");
+    assert_eq!(pane_count(&h), before);
+}
+
+/// A nested workspace is outside the caller's authority whether or not the
+/// file is there, and the refusal arrives on the first request so the CLI
+/// never asks to create it.
+#[test]
+fn a_missing_file_in_a_nested_workspace_is_refused_before_anything_else() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir_all(nested.join(".plexi/agents")).unwrap();
+    let before = pane_count(&h);
+    for (path, create) in [
+        ("nested/new.md", false),
+        ("nested/new.md", true),
+        ("nested/missing-dir/new.md", false),
+        ("nested/missing-dir/new.md", true),
+    ] {
+        let reply = Open {
+            create,
+            ..Open::new(path, &root, caller)
+        }
+        .send(&mut h, &[pid]);
+        assert_eq!(reply["error_code"], "outside_authority", "{path}: {reply}");
+        assert!(reply.get("can_create").is_none(), "{path}: {reply}");
+        let message = reply["error"].as_str().unwrap();
+        assert!(
+            message.contains(&format!(
+                "belongs to the nested workspace {}",
+                nested.display()
+            )),
+            "{path}: {message}"
+        );
+        assert!(
+            !message.contains("is outside the calling pane's authority (root"),
+            "{message}"
+        );
+    }
+    assert_eq!(pane_count(&h), before);
+    assert!(!nested.join("new.md").exists());
 }
 
 #[test]
@@ -1016,6 +1168,7 @@ fn external_from<'a>(path: &'a str, cwd: &Path, from: PaneId) -> Open<'a> {
         cwd: Some(cwd.to_path_buf()),
         path,
         no_focus: false,
+        create: false,
     }
 }
 
@@ -1180,10 +1333,10 @@ fn an_editor_on_a_missing_file_reports_it_did_not_load() {
     use crate::app::view_trait::View;
     let dir = tempfile::tempdir().unwrap();
     let editor = crate::app::text_editor_view::TextEditorView::new(dir.path().join("vanished.txt"));
-    assert!(matches!(editor.document_load(), Some(Err(_))));
+    assert_eq!(editor.document_load(), Some(DocumentLoad::New));
     std::fs::write(dir.path().join("here.txt"), "here").unwrap();
     let editor = crate::app::text_editor_view::TextEditorView::new(dir.path().join("here.txt"));
-    assert_eq!(editor.document_load(), Some(Ok(())));
+    assert_eq!(editor.document_load(), Some(DocumentLoad::Loaded));
 }
 
 /// A handler that is not a file viewer is refused before it starts: no
@@ -1223,13 +1376,37 @@ fn the_editor_load_result_is_its_read_result() {
         None,
         Err(std::io::ErrorKind::NotFound.into()),
     );
-    assert!(matches!(missed.document_load(), Some(Err(_))));
+    assert_eq!(missed.document_load(), Some(DocumentLoad::New));
     let read = crate::app::text_editor_view::TextEditorView::from_read(
         path,
         None,
         Ok("now here".to_string()),
     );
-    assert_eq!(read.document_load(), Some(Ok(())));
+    assert_eq!(read.document_load(), Some(DocumentLoad::Loaded));
+    let denied = crate::app::text_editor_view::TextEditorView::from_read(
+        dir.path().join("denied.txt"),
+        None,
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+    );
+    assert!(matches!(
+        denied.document_load(),
+        Some(DocumentLoad::Failed(_))
+    ));
+}
+
+/// Creating accepts a new document and nothing else that did not load.
+#[test]
+fn creating_accepts_only_a_new_document() {
+    let failed = DocumentLoad::Failed("permission denied".into());
+    for creating in [false, true] {
+        assert_eq!(DocumentLoad::Loaded.refusal(creating), None);
+        assert_eq!(
+            failed.clone().refusal(creating).as_deref(),
+            Some("permission denied")
+        );
+    }
+    assert!(DocumentLoad::New.refusal(false).is_some());
+    assert_eq!(DocumentLoad::New.refusal(true), None);
 }
 
 /// The handler guard decides on the id the launcher dispatches on: a view
@@ -1302,7 +1479,10 @@ fn a_builtin_placement_failure_reaches_file_open_with_its_reason() {
             ..Open::new("note.txt", &root, caller)
         }
         .send(&mut h, &[pid]);
-        assert_eq!(reply["error_code"], "handler_unavailable", "{placement:?}: {reply}");
+        assert_eq!(
+            reply["error_code"], "handler_unavailable",
+            "{placement:?}: {reply}"
+        );
         assert!(
             reply["error"].as_str().unwrap_or("").contains("core-only"),
             "{placement:?}: the reason is the launcher's: {reply}"

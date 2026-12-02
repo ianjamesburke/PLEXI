@@ -8,6 +8,7 @@
 use super::args::FileOpenArgs;
 use super::reply::OutputMode;
 use plexi_protocol::HostRequest;
+use std::io::IsTerminal;
 
 /// The request both spellings send. `response_file` is filled in by the
 /// transport.
@@ -22,6 +23,7 @@ fn file_open_request(
         from_pane_id,
         placement: args.placement(),
         no_focus: args.no_focus,
+        create: args.create,
         response_file: String::new(),
     }
 }
@@ -83,30 +85,102 @@ pub fn file_open_cli(args: &FileOpenArgs, from_pane_id: Option<u64>, mode: Outpu
             None
         }
     };
+    let reply = match send_open(args, from_pane_id, cwd.clone()) {
+        Ok(reply) => reply,
+        Err(code) => return code,
+    };
+    let reply = match reply {
+        super::reply::HostReply::Refused(refusal)
+            if offers_create(args, &refusal, interactive())
+                && confirm_create(
+                    &args.path,
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stderr().lock(),
+                ) =>
+        {
+            log::info!("file_open:cli: path={:?} create confirmed", args.path);
+            let create = FileOpenArgs {
+                create: true,
+                ..args.clone()
+            };
+            match send_open(&create, from_pane_id, cwd) {
+                Ok(reply) => reply,
+                Err(code) => return code,
+            }
+        }
+        reply => reply,
+    };
+    print_outcome(&outcome(reply, mode))
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Whether a refusal is worth a "Create it?" question: the host said the
+/// file is missing and creating it would work, a person is at the terminal,
+/// and `--create` was not already tried.
+fn offers_create(args: &FileOpenArgs, refusal: &super::reply::Refusal, interactive: bool) -> bool {
+    interactive
+        && !args.create
+        && refusal.code.as_deref() == Some("not_found")
+        && refusal.fields["can_create"] == true
+}
+
+/// Send one `file.open` request and decode the host's reply.
+fn send_open(
+    args: &FileOpenArgs,
+    from_pane_id: Option<u64>,
+    cwd: Option<String>,
+) -> Result<super::reply::HostReply, i32> {
     let request = file_open_request(args, from_pane_id, cwd);
     let payload = match serde_json::to_value(&request) {
         Ok(payload) => payload,
         Err(error) => {
             eprintln!("error: internal: file open request did not serialize: {error}");
-            return 1;
+            return Err(1);
         }
     };
     log::info!(
-        "file_open:cli: path={:?} from={from_pane_id:?} placement={:?} no_focus={}",
+        "file_open:cli: path={:?} from={from_pane_id:?} placement={:?} no_focus={} create={}",
         args.path,
         args.placement(),
-        args.no_focus
+        args.no_focus,
+        args.create
     );
-    let reply = match super::request_reply(
+    super::request_reply(
         payload,
         "file-open-response",
         "file open",
         crate::rpc::DEFAULT_TIMEOUT,
-    ) {
-        Ok(reply) => reply,
-        Err(code) => return code,
-    };
-    print_outcome(&outcome(reply, mode))
+    )
+}
+
+/// Ask whether to create the missing `path`. Enter and `y`/`yes` accept; any
+/// other answer, or the input ending, declines.
+fn confirm_create(
+    path: &str,
+    input: &mut impl std::io::BufRead,
+    prompt: &mut impl std::io::Write,
+) -> bool {
+    if let Err(error) =
+        write!(prompt, "{path} does not exist. Create it? [Y/n] ").and_then(|()| prompt.flush())
+    {
+        log::warn!("file_open:cli: create prompt not written: {error}");
+        return false;
+    }
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(0) => false,
+        Ok(_) => matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "" | "y" | "yes"
+        ),
+        Err(error) => {
+            log::warn!("file_open:cli: create answer unreadable: {error}");
+            false
+        }
+    }
 }
 
 fn print_outcome(outcome: &Outcome) -> i32 {
@@ -184,6 +258,86 @@ mod tests {
                 "response_file": "",
             })
         );
+    }
+
+    #[test]
+    fn create_flag_is_on_the_wire_only_when_set_and_matches_across_spellings() {
+        let short = parse(&["plexi", "open", "--create", "new.md"]).unwrap();
+        let long = parse(&["plexi", "file", "open", "--create", "new.md"]).unwrap();
+        assert_eq!(short, long);
+        assert_eq!(wire(&short), wire(&long));
+        assert_eq!(wire(&short)["create"], true);
+        assert!(wire(&parse(&["plexi", "open", "new.md"]).unwrap())
+            .get("create")
+            .is_none());
+    }
+
+    #[test]
+    fn only_a_creatable_not_found_at_a_terminal_is_offered_creation() {
+        use super::super::reply::HostReply;
+        let refusal = |body: &str| match HostReply::decode(Ok(body.to_owned())) {
+            HostReply::Refused(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        let creatable = refusal(
+            r#"{"error":"/w/x does not exist","error_code":"not_found","can_create":true}"#,
+        );
+        let missing_parent = refusal(r#"{"error":"/w/d does not exist","error_code":"not_found"}"#);
+        let outside = refusal(r#"{"error":"x","error_code":"outside_authority"}"#);
+        let plain = parse(&["plexi", "open", "x"]).unwrap();
+        let flagged = parse(&["plexi", "open", "--create", "x"]).unwrap();
+        assert!(offers_create(&plain, &creatable, true));
+        assert!(!offers_create(&plain, &creatable, false), "no terminal");
+        assert!(!offers_create(&flagged, &creatable, true), "already tried");
+        assert!(!offers_create(&plain, &missing_parent, true));
+        assert!(!offers_create(&plain, &outside, true));
+    }
+
+    #[test]
+    fn the_create_prompt_defaults_to_yes() {
+        let ask = |answer: &str| {
+            let mut shown = Vec::new();
+            let accepted = confirm_create("poop.md", &mut answer.as_bytes(), &mut shown);
+            assert_eq!(
+                String::from_utf8(shown).unwrap(),
+                "poop.md does not exist. Create it? [Y/n] "
+            );
+            accepted
+        };
+        for yes in ["\n", "y\n", "Y\n", "yes\n"] {
+            assert!(ask(yes), "{yes:?} accepts");
+        }
+        for no in ["n\n", "no\n", "maybe\n", ""] {
+            assert!(!ask(no), "{no:?} declines");
+        }
+    }
+
+    #[test]
+    fn a_non_tty_not_found_is_not_prompted_and_not_retried() {
+        use std::io::{BufRead, BufReader};
+        let env = crate::cli::test_env::socket_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("open.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        env.set(&socket);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+            crate::cli::test_env::hold_reply_stream(&payload, stream);
+            let file = payload["response_file"].as_str().unwrap().to_string();
+            assert!(crate::rpc::write_response(
+                &file,
+                br#"{"error":"/w/new.md does not exist","error_code":"not_found"}"#
+            ));
+            payload
+        });
+        let args = parse(&["plexi", "open", "new.md"]).unwrap();
+        // Test stdio is piped, so there is no prompt: the refusal is final.
+        assert_eq!(file_open_cli(&args, None, OutputMode::Json), 1);
+        let payload = server.join().unwrap();
+        assert!(payload.get("create").is_none(), "{payload}");
     }
 
     #[test]
