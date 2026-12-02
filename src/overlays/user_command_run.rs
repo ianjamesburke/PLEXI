@@ -3,8 +3,12 @@
 //! Plexi CLI steps act on host state, so they run on the logic thread. Shell
 //! steps run on a worker thread so a slow command never holds `App::logic`
 //! (stint 1625); the run parks until the worker reports the exit code, which
-//! `drain_user_command_runs` picks up in logic. Steps still run strictly in
-//! order and stop at the first failure, exactly as `cli::run_steps_with` does.
+//! `drain_user_command_runs` picks up in logic. A host verb that answers
+//! later (an approval, a confirmation) parks the run the same way until its
+//! reply arrives. Steps still run strictly in order and stop at the first
+//! failure, exactly as `cli::run_steps_with` does. Every finished run goes
+//! through `finish_user_command_run`, the one place a failure is logged and
+//! shown.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -13,12 +17,42 @@ use super::command_palette::PendingUserCommand;
 use crate::app::PlexiApp;
 use crate::cli::{ParsedStep, StepRunReport};
 
+/// How a finished step ended: its exit code and, when it failed, why in
+/// one sentence. Every step returns one; a failure is never discarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepExit {
+    pub(crate) code: i32,
+    pub(crate) reason: Option<String>,
+}
+
+impl StepExit {
+    pub(crate) fn ok() -> Self {
+        Self {
+            code: 0,
+            reason: None,
+        }
+    }
+
+    pub(crate) fn failed(code: i32, reason: impl Into<String>) -> Self {
+        debug_assert_ne!(code, 0, "a failed step exits non-zero");
+        Self {
+            code,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// A step that ended in failure, with why.
+pub(crate) fn step_failed(code: i32, reason: impl Into<String>) -> HostStepOutcome {
+    HostStepOutcome::Exited(StepExit::failed(code, reason))
+}
+
 /// What a host step did when the logic thread started it.
 pub(crate) enum HostStepOutcome {
-    /// The step finished with this exit code.
-    Exited(i32),
-    /// A shell step is running off the logic thread.
-    Running(ShellStep),
+    /// The step finished.
+    Exited(StepExit),
+    /// The step is still running: the run parks until it ends.
+    Running(ParkedStep),
     /// The step opened a pane whose `--on-load` steps run next; their result
     /// is this step's exit code.
     Nested {
@@ -27,9 +61,49 @@ pub(crate) enum HostStepOutcome {
     },
 }
 
+/// A step the run waits on.
+pub(crate) enum ParkedStep {
+    Shell(ShellStep),
+    Reply(ReplyStep),
+}
+
+/// A host verb whose answer has not arrived yet.
+pub(crate) struct ReplyStep {
+    reply: crate::rpc::InProcessReply,
+    verb: &'static str,
+    /// The `--on-load` steps of a `pane new` step, run once it answers.
+    on_load: Vec<String>,
+}
+
+impl ReplyStep {
+    pub(crate) fn new(
+        reply: crate::rpc::InProcessReply,
+        verb: &'static str,
+        on_load: Vec<String>,
+    ) -> Self {
+        Self {
+            reply,
+            verb,
+            on_load,
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<Vec<u8>> {
+        self.reply.take()
+    }
+
+    pub(crate) fn verb(&self) -> &'static str {
+        self.verb
+    }
+
+    pub(crate) fn into_on_load(self) -> Vec<String> {
+        self.on_load
+    }
+}
+
 /// A shell step in flight on its worker thread.
 pub(crate) struct ShellStep {
-    exit: mpsc::Receiver<i32>,
+    exit: mpsc::Receiver<StepExit>,
     started: std::time::Instant,
 }
 
@@ -41,7 +115,10 @@ pub(crate) struct ShellStep {
 /// marker, so quitting the host kills it and everything it started, as it
 /// does pane processes. The worker sends the exit code and wakes the host;
 /// a launch failure, a kill or a step that could not be stopped is logged
-/// and reported as a non-zero exit.
+/// and reported as a non-zero exit. The step gets the same channel identity
+/// a pane shell has (`PLEXI_CHANNEL`, `PLEXI_CONFIG_DIR`, the pane `PATH`),
+/// so a bare `plexi` in it reaches this host's channel, and the last
+/// `STDERR_TAIL` bytes of its stderr name why it failed.
 pub(crate) fn spawn_shell_step(
     script: &str,
     cwd: Option<&Path>,
@@ -58,6 +135,9 @@ pub(crate) fn spawn_shell_step(
     )
 }
 
+/// How much of a shell step's stderr is kept for its failure reason.
+const STDERR_TAIL: usize = 4096;
+
 fn spawn_marked_shell_step(
     script: &str,
     cwd: Option<&Path>,
@@ -72,9 +152,16 @@ fn spawn_marked_shell_step(
         .arg("-c")
         .arg(script)
         .env(crate::host::process_cleanup::SESSION_ENV, marker)
-        // No one reads a step's output; its size must not fail the step.
+        .env("PLEXI_CONFIG_DIR", crate::config::config_dir())
+        // Output size must not fail the step; only the stderr tail is read.
         .stdout(plexi_distribution::bounded::OutputPolicy::Discard)
-        .stderr(plexi_distribution::bounded::OutputPolicy::Discard);
+        .stderr(plexi_distribution::bounded::OutputPolicy::Tail { keep: STDERR_TAIL });
+    if let Some(channel) = crate::config::build_channel() {
+        helper.env("PLEXI_CHANNEL", channel);
+    }
+    if let Some(path) = crate::host::shell::augmented_pane_path() {
+        helper.env("PATH", path);
+    }
     if let Some(root) = cwd {
         helper.current_dir(root);
     }
@@ -85,7 +172,10 @@ fn spawn_marked_shell_step(
         Ok(started) => started,
         Err(e) => {
             log::error!("user_command: shell step failed command_chars={command_chars} error={e}");
-            return HostStepOutcome::Exited(1);
+            return HostStepOutcome::Exited(StepExit::failed(
+                1,
+                format!("the shell step did not start: {e}"),
+            ));
         }
     };
     let pid = started.id();
@@ -99,47 +189,72 @@ fn spawn_marked_shell_step(
         .spawn(move || {
             let waited = started.wait_for(plexi_distribution::bounded::Deadline::HostSession);
             drop(registration);
-            let code = match waited {
-                Ok(exited) => match exited.status.code() {
-                    Some(code) => {
-                        log::info!("user_command: shell step exited pid={pid} code={code}");
-                        code
+            let exit = match waited {
+                Ok(exited) => {
+                    let stderr = String::from_utf8_lossy(&exited.output.stderr);
+                    match exited.status.code() {
+                        Some(0) => {
+                            log::info!("user_command: shell step exited pid={pid} code=0");
+                            StepExit::ok()
+                        }
+                        Some(code) => {
+                            log::info!("user_command: shell step exited pid={pid} code={code}");
+                            StepExit::failed(code, shell_failure_reason(&stderr, code))
+                        }
+                        None => {
+                            #[cfg(unix)]
+                            let signal =
+                                std::os::unix::process::ExitStatusExt::signal(&exited.status);
+                            #[cfg(not(unix))]
+                            let signal: Option<i32> = None;
+                            log::info!(
+                                "user_command: shell step killed pid={pid} signal={signal:?}"
+                            );
+                            StepExit::failed(1, format!("the shell step was killed by signal {}", signal.unwrap_or(0)))
+                        }
                     }
-                    None => {
-                        #[cfg(unix)]
-                        let signal = std::os::unix::process::ExitStatusExt::signal(&exited.status);
-                        #[cfg(not(unix))]
-                        let signal: Option<i32> = None;
-                        log::info!(
-                            "user_command: shell step killed pid={pid} signal={signal:?}"
-                        );
-                        1
-                    }
-                },
+                }
                 Err(e) => {
                     log::error!(
                         "user_command: shell step failed pid={pid} command_chars={command_chars} error={e}"
                     );
-                    1
+                    StepExit::failed(1, format!("the shell step failed: {e}"))
                 }
             };
             // The receiver is gone only when the host dropped the run; the
             // exit code then has no reader.
-            let _ = tx.send(code);
+            let _ = tx.send(exit);
             wake.wake("user_command_step");
         });
     match spawned {
-        Ok(_) => HostStepOutcome::Running(ShellStep {
+        Ok(_) => HostStepOutcome::Running(ParkedStep::Shell(ShellStep {
             exit,
             started: std::time::Instant::now(),
-        }),
+        })),
         Err(e) => {
             log::error!(
                 "user_command: could not start shell step thread command_chars={command_chars} error={e}"
             );
-            HostStepOutcome::Exited(1)
+            HostStepOutcome::Exited(StepExit::failed(
+                1,
+                format!("the shell step did not start: {e}"),
+            ))
         }
     }
+}
+
+/// A failed shell step's reason: the last line it wrote to stderr, or its
+/// exit code when it wrote nothing.
+fn shell_failure_reason(stderr: &str, code: i32) -> String {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || format!("it exited {code} with no error output"),
+            str::to_string,
+        )
 }
 
 /// Which pane a frame's steps target.
@@ -180,7 +295,7 @@ pub(crate) struct UserCommandRun {
     command: PendingUserCommand,
     ws_root: Option<PathBuf>,
     frames: Vec<StepFrame>,
-    shell: Option<ShellStep>,
+    parked: Option<ParkedStep>,
 }
 
 impl UserCommandRun {
@@ -208,30 +323,31 @@ impl UserCommandRun {
                 pane: FramePane::Known(pane),
                 after,
             }],
-            shell: None,
+            parked: None,
         }
     }
 
     /// Record the in-progress step's exit code (if any) and find the next
     /// step to start, or the command's final report.
-    fn advance(&mut self, mut exit: Option<i32>) -> Next {
+    fn advance(&mut self, mut exit: Option<StepExit>) -> Next {
         loop {
             let Some(frame) = self.frames.last_mut() else {
                 return Next::Finished(crate::cli::completed_steps_report(0));
             };
-            if let Some(code) = exit.take() {
+            if let Some(step) = exit.take() {
                 let rendered = frame.current.take().unwrap_or_default();
-                if code != 0 {
+                if step.code != 0 {
                     let report = crate::cli::failed_step_report(
                         frame.next + 1,
                         frame.steps.len(),
                         rendered,
-                        code,
+                        step.code,
+                        step.reason,
                     );
-                    if let Some(done) = self.end_frame(report) {
-                        return Next::Finished(done);
+                    match self.end_frame(report) {
+                        Ok(done) => return Next::Finished(done),
+                        Err(parent) => exit = Some(parent),
                     }
-                    exit = Some(code);
                     continue;
                 }
                 frame.next += 1;
@@ -248,7 +364,7 @@ impl UserCommandRun {
                         pane: FramePane::FocusedWhenStarted,
                         after: AfterFrame::Finish,
                     }),
-                    Some(AfterFrame::ParentStep) => exit = Some(0),
+                    Some(AfterFrame::ParentStep) => exit = Some(StepExit::ok()),
                     Some(AfterFrame::Finish) | None => return Next::Finished(report),
                 }
                 continue;
@@ -263,26 +379,28 @@ impl UserCommandRun {
                     frame.current = Some(rendered.clone());
                     return Next::Start(rendered, parsed);
                 }
-                Err(refused) => {
-                    let code = refused.exit_code;
-                    if let Some(done) = self.end_frame(refused) {
-                        return Next::Finished(done);
-                    }
-                    exit = Some(code);
-                }
+                Err(refused) => match self.end_frame(refused) {
+                    Ok(done) => return Next::Finished(done),
+                    Err(parent) => exit = Some(parent),
+                },
             }
         }
     }
 
     /// Drop the failed top frame. Returns the command's final report, or
-    /// `None` when the failure becomes the parent step's exit code.
-    fn end_frame(&mut self, report: StepRunReport) -> Option<StepRunReport> {
+    /// the parent step's failure when the frame was that step's `--on-load`.
+    fn end_frame(&mut self, report: StepRunReport) -> Result<StepRunReport, StepExit> {
         match self.frames.pop().map(|frame| frame.after) {
-            Some(AfterFrame::ParentStep) => None,
+            Some(AfterFrame::ParentStep) => Err(StepExit::failed(
+                report.exit_code,
+                report
+                    .error_message
+                    .unwrap_or_else(|| "an on-load step failed".to_string()),
+            )),
             // A failed main step skips `on_load`.
             Some(AfterFrame::Finish | AfterFrame::OnLoad(_)) | None => {
                 self.frames.clear();
-                Some(report)
+                Ok(report)
             }
         }
     }
@@ -313,57 +431,88 @@ impl PlexiApp {
         }
     }
 
-    /// Resume every run whose shell step has exited. Called from `App::logic`.
+    /// Resume every run whose parked step has ended. Called from `App::logic`.
     pub(crate) fn drain_user_command_runs(&mut self) {
         for mut run in std::mem::take(&mut self.user_command_runs) {
-            let polled = run.shell.as_ref().map(|shell| shell.exit.try_recv());
-            let code = match polled {
-                Some(Err(mpsc::TryRecvError::Empty)) => {
-                    self.user_command_runs.push(run);
-                    continue;
-                }
-                Some(Ok(code)) => code,
-                Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    log::error!(
-                        "user_command: shell step worker ended without an exit code name={}",
-                        run.command.name
+            let outcome = match run.parked.take() {
+                Some(ParkedStep::Shell(shell)) => {
+                    let step = match shell.exit.try_recv() {
+                        Err(mpsc::TryRecvError::Empty) => {
+                            run.parked = Some(ParkedStep::Shell(shell));
+                            self.user_command_runs.push(run);
+                            continue;
+                        }
+                        Ok(step) => step,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            log::error!(
+                                "user_command: shell step worker ended without an exit code name={}",
+                                run.command.name
+                            );
+                            StepExit::failed(1, "the shell step ended without an exit code")
+                        }
+                    };
+                    log::info!(
+                        "user_command: shell step exited name={} code={} elapsed_ms={}",
+                        run.command.name,
+                        step.code,
+                        shell.started.elapsed().as_millis()
                     );
-                    1
+                    HostStepOutcome::Exited(step)
                 }
-                // A parked run always has a shell step; finish it as failed.
-                None => 1,
+                Some(ParkedStep::Reply(reply)) => match reply.take() {
+                    None => {
+                        run.parked = Some(ParkedStep::Reply(reply));
+                        self.user_command_runs.push(run);
+                        continue;
+                    }
+                    Some(answer) => {
+                        log::info!(
+                            "user_command: host answered name={} verb={}",
+                            run.command.name,
+                            reply.verb()
+                        );
+                        self.reply_step_outcome(&run.command, reply, &answer)
+                    }
+                },
+                // A parked run always waits on a step; finish it as failed.
+                None => step_failed(1, "the run stopped without a step to wait on"),
             };
-            if let Some(shell) = run.shell.take() {
-                log::info!(
-                    "user_command: shell step exited name={} code={code} elapsed_ms={}",
-                    run.command.name,
-                    shell.started.elapsed().as_millis()
-                );
-            }
-            if let Some(parked) = self.advance_user_command_run(run, Some(code)) {
+            if let Some(parked) = self.advance_user_command_run(run, Some(outcome)) {
                 self.user_command_runs.push(parked);
             }
         }
     }
 
-    /// Run steps until one parks on a shell step (returns the run) or the
-    /// command finishes (returns `None`).
+    /// Apply `outcome` (the step in progress), then run steps until one parks
+    /// (returns the run) or the command finishes (returns `None`).
     fn advance_user_command_run(
         &mut self,
         mut run: UserCommandRun,
-        mut exit: Option<i32>,
+        mut outcome: Option<HostStepOutcome>,
     ) -> Option<UserCommandRun> {
         loop {
-            let (rendered, parsed) = match run.advance(exit.take()) {
+            let exit = match outcome.take() {
+                None => None,
+                Some(HostStepOutcome::Exited(step)) => Some(step),
+                Some(HostStepOutcome::Running(parked)) => {
+                    run.parked = Some(parked);
+                    return Some(run);
+                }
+                Some(HostStepOutcome::Nested { steps, pane }) => {
+                    run.frames.push(StepFrame {
+                        steps,
+                        next: 0,
+                        current: None,
+                        pane: FramePane::Known(pane),
+                        after: AfterFrame::ParentStep,
+                    });
+                    None
+                }
+            };
+            let (rendered, parsed) = match run.advance(exit) {
                 Next::Start(rendered, parsed) => (rendered, parsed),
                 Next::Finished(report) => {
-                    log::info!(
-                        "user_command: run finished name={} exit={} completed={}/{}",
-                        run.command.name,
-                        report.exit_code,
-                        report.completed_steps,
-                        report.total_steps
-                    );
+                    self.finish_user_command_run(&run.command.name, &report);
                     self.mark_workspace_dirty();
                     return None;
                 }
@@ -376,28 +525,51 @@ impl PlexiApp {
                     pane
                 }
             };
-            let outcome = self.execute_host_step(
+            outcome = Some(self.execute_host_step(
                 &run.command,
                 &rendered,
                 &parsed,
                 run.ws_root.as_deref(),
                 pane,
-            );
-            match outcome {
-                HostStepOutcome::Exited(code) => exit = Some(code),
-                HostStepOutcome::Running(shell) => {
-                    run.shell = Some(shell);
-                    return Some(run);
-                }
-                HostStepOutcome::Nested { steps, pane } => run.frames.push(StepFrame {
-                    steps,
-                    next: 0,
-                    current: None,
-                    pane: FramePane::Known(pane),
-                    after: AfterFrame::ParentStep,
-                }),
-            }
+            ));
         }
+    }
+
+    /// The one sink for a finished palette-launched run. A failure, at any
+    /// step, writes one `error` record and raises one sticky failure toast
+    /// and one attention entry, whatever the command.
+    pub(crate) fn finish_user_command_run(&mut self, name: &str, report: &StepRunReport) {
+        if report.exit_code == 0 {
+            log::info!(
+                "user_command: run finished name={name} exit=0 completed={}/{}",
+                report.completed_steps,
+                report.total_steps
+            );
+            return;
+        }
+        let step = report
+            .failed_step_index
+            .map_or_else(|| "?".to_string(), |index| index.to_string());
+        let rendered = report.failed_step.as_deref().unwrap_or("");
+        let reason = report
+            .reason
+            .as_deref()
+            .unwrap_or("the step gave no reason");
+        log::error!(
+            "user_command: run failed name={name:?} step={step}/{} rendered={rendered:?} exit={} reason={reason:?}",
+            report.total_steps,
+            report.exit_code
+        );
+        let failure = crate::ui::command_failure::CommandFailure {
+            name: name.to_string(),
+            step: format!("{step}/{}", report.total_steps),
+            command: rendered.to_string(),
+            exit: report.exit_code,
+            reason: reason.to_string(),
+        };
+        self.notify_command_refused(name, &format!("Step {} failed: {reason}", failure.step));
+        self.command_failure_toasts.record(failure);
+        self.ctx.request_repaint();
     }
 }
 
@@ -408,10 +580,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn recv(outcome: HostStepOutcome, within: Duration) -> Option<i32> {
-        let HostStepOutcome::Running(step) = outcome else {
+        let HostStepOutcome::Running(ParkedStep::Shell(step)) = outcome else {
             panic!("the shell step did not start");
         };
-        step.exit.recv_timeout(within).ok()
+        step.exit.recv_timeout(within).ok().map(|exit| exit.code)
     }
 
     fn wake() -> std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> {

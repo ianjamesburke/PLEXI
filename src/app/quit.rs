@@ -1443,11 +1443,17 @@ mod tests {
                 None,
             );
         }
-        exit_host(
-            ExitReason::HostStop,
-            WorkspaceDurability::Saved,
-            Some(dir.join("stop-reply.json").display().to_string()),
-        );
+        // A parent that reads the stop reply listens here; connect as the
+        // socket caller `plexi host stop` is.
+        let stop_socket = dir.join("stop-reply.sock");
+        let stop_reply_to = stop_socket.exists().then(|| {
+            let stream = std::os::unix::net::UnixStream::connect(&stop_socket)
+                .expect("connect the stop reply socket");
+            let token = "exit-host-stop".to_string();
+            assert!(crate::rpc::ReplyRegistry::register(token.clone(), stream));
+            token
+        });
+        exit_host(ExitReason::HostStop, WorkspaceDurability::Saved, stop_reply_to);
     }
 
     fn child_report(output: &std::process::Output) -> String {
@@ -1465,6 +1471,9 @@ mod tests {
     fn exit_host_ends_without_running_exit_handlers() {
         exit_host_child_if_asked();
         let dir = tempfile::tempdir().unwrap();
+        let stop_socket =
+            std::os::unix::net::UnixListener::bind(dir.path().join("stop-reply.sock")).unwrap();
+        stop_socket.set_nonblocking(true).unwrap();
         let output = run_exit_host_child(
             "app::quit::tests::exit_host_ends_without_running_exit_handlers",
             dir.path(),
@@ -1481,10 +1490,12 @@ mod tests {
             !dir.path().join("atexit-ran").exists(),
             "a C exit handler ran: exit_host did not end in _exit\n{report}"
         );
-        let reply: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join("stop-reply.json")).expect("the host stop reply"),
-        )
-        .expect("the reply is JSON");
+        // The child has exited: its connection and reply are already queued.
+        let (mut connection, _) = stop_socket.accept().expect("the host stop connection");
+        connection.set_nonblocking(false).unwrap();
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut connection, &mut body).expect("the host stop reply");
+        let reply: serde_json::Value = serde_json::from_str(&body).expect("the reply is JSON");
         assert_eq!(
             reply["status"],
             output.status.code().expect("exit code"),

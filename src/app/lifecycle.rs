@@ -4407,9 +4407,7 @@ impl PlexiApp {
                         Ok(v) => v.to_string(),
                         Err(msg) => serde_json::json!({"error": msg}).to_string(),
                     };
-                    if let Err(e) = std::fs::write(rf, &json) {
-                        log::error!("pane_ipc: drag_pane: could not write response file: {e}");
-                    }
+                    crate::rpc::write_response(rf, json.as_bytes());
                 }
             }
             plexi_protocol::HostRequest::CapturePane {

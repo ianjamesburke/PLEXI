@@ -3461,11 +3461,11 @@ mod tests {
             .questions(true)
             .iter()
             .any(|row| row.id == id));
-        let list_path = workspace.join("needs-you-list.json");
+        let list_path = crate::testing::reply::expect("needs-you-list");
         h.app
-            .observe_needs_you(&crate::broker::caller::RequestOrigin::HostSystem, "list", None, None, list_path.to_str().unwrap());
+            .observe_needs_you(&crate::broker::caller::RequestOrigin::HostSystem, "list", None, None, &list_path);
         let list: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(list_path).unwrap()).unwrap();
+            crate::testing::reply::json(&list_path);
         assert!(!list["items"]
             .as_array()
             .unwrap()
@@ -4053,13 +4053,13 @@ mod tests {
                 3 => {
                     // host key IPC (enters after raw_input_hook, inside `logic`).
                     for key in [digit_str(option_idx), "enter".to_string()] {
-                        let response = self.root.path().join(format!("host-key-{key}.json"));
+                        let response = crate::testing::reply::expect(&format!("host-key-{key}"));
                         self.h.inject_ipc(plexi_protocol::HostRequest::HostKey {
                             key: key.clone(),
-                            response_file: response.to_string_lossy().into_owned(),
+                            response_file: response.clone(),
                         });
                         self.h.run_frames(1);
-                        let body = std::fs::read_to_string(&response)
+                        let body = crate::testing::reply::read_to_string(&response)
                             .expect("host-key request was not handled");
                         assert!(
                             body.contains("\"ok\":true"),
@@ -4074,26 +4074,21 @@ mod tests {
                 }
                 4 => {
                     // pane key IPC to the terminal pane writes PTY bytes; it must not reach the overlay.
-                    let response = self.root.path().join("key-pane.json");
+                    let response = crate::testing::reply::expect("key-pane");
                     self.h.inject_ipc(plexi_protocol::HostRequest::KeyPane {
                         pane_id: self.pane_id,
                         key: digit_str(option_idx),
-                        response_file: Some(response.to_string_lossy().into_owned()),
+                        response_file: Some(response.clone()),
                     });
                     self.h.run_frames(1);
-                    assert!(response.exists(), "key-pane request was not handled");
+                    assert!(crate::testing::reply::answered(&response), "key-pane request was not handled");
                     self.assert_undecided("key-pane ipc");
                 }
                 5 => {
                     // Mixed frame: a physical key beside injected input fails closed.
                     self.h.inject_ipc(plexi_protocol::HostRequest::HostKey {
                         key: digit_str(option_idx),
-                        response_file: self
-                            .root
-                            .path()
-                            .join("mixed.json")
-                            .to_string_lossy()
-                            .into_owned(),
+                        response_file: crate::testing::reply::expect("mixed"),
                     });
                     self.h.frame(egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -4899,15 +4894,14 @@ mod tests {
     fn notification_decision_is_serviced_in_hidden_logic() {
         let mut h = HostHarness::new();
         let source = h.add_focused_terminal();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("response");
+        let path = crate::testing::reply::expect("response");
         h.app
             .pending_notifications
             .push(crate::app::notifications::PendingNotification {
                 notify_id: "deferred".into(),
                 sender_pane_id: source,
                 title: "Choice".into(),
-                response_file: Some(path.to_string_lossy().into_owned()),
+                response_file: Some(path.clone()),
                 options: vec![plexi_protocol::NotifyOption {
                     label: "Go".into(),
                     value: "go".into(),
@@ -4932,10 +4926,10 @@ mod tests {
             h.app.handle_decision_overlay_input(&mut input),
             KeyDisposition::Consumed
         ));
-        assert!(!path.exists(), "UI input must not perform external I/O");
+        assert!(!crate::testing::reply::answered(&path), "UI input must not perform external I/O");
         h.hidden_frame();
         assert!(
-            path.exists(),
+            crate::testing::reply::answered(&path),
             "pending={:?} error={:?} overlay={:?}",
             h.app.attention_queue.pending_notification_decision,
             h.app.approval_keyboard.last_error,
@@ -4945,7 +4939,7 @@ mod tests {
                 .as_ref()
                 .map(|o| &o.ask_id)
         );
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "go");
+        assert_eq!(crate::testing::reply::text(&path), "go");
     }
 
     #[test]
@@ -4960,15 +4954,14 @@ mod tests {
             pane.name = Some("unrelated-codex".into());
         }
         let context = h.app.router.active().context_id;
-        let dir = tempfile::tempdir().unwrap();
-        let response = dir.path().join("response");
+        let response = crate::testing::reply::expect("response");
         h.app
             .pending_notifications
             .push(crate::app::notifications::PendingNotification {
                 notify_id: "unbound-choice".into(),
                 title: "CLI request".into(),
                 source_context_id: context,
-                response_file: Some(response.to_string_lossy().into_owned()),
+                response_file: Some(response.clone()),
                 required: true,
                 options: vec![plexi_protocol::NotifyOption {
                     label: "Continue".into(),
@@ -5004,7 +4997,7 @@ mod tests {
         }
         assert!(h.app.open_decision_overlay_for_ask("notify-unbound-choice"));
         assert!(h.app.pick_decision_overlay_option(0));
-        assert_eq!(std::fs::read_to_string(response).unwrap(), "go");
+        assert_eq!(crate::testing::reply::text(&response), "go");
         assert_eq!(h.app.active_focused_pane_id(), Some(focused));
     }
 
@@ -5063,20 +5056,19 @@ mod tests {
         let mut h = HostHarness::new();
         let source = h.add_focused_terminal();
         let destination = h.add_test_pane();
-        let dir = tempfile::tempdir().unwrap();
-        let response = dir.path().join("response");
+        let response = crate::testing::reply::expect("response");
         assert_eq!(
             h.app.deliver_notify_action(
                 u64::MAX,
                 "file".into(),
                 "Continue".into(),
                 Some("go".into()),
-                Some(response.to_string_lossy().into_owned()),
+                Some(response.clone()),
                 None
             ),
             crate::app::notifications::NotifyDelivery::Delivered
         );
-        assert_eq!(std::fs::read_to_string(response).unwrap(), "go");
+        assert_eq!(crate::testing::reply::text(&response), "go");
         assert_eq!(
             h.app.deliver_notify_action(
                 source,
@@ -5095,15 +5087,14 @@ mod tests {
     fn dead_sender_does_not_hide_live_response_file_route() {
         let mut h = HostHarness::new();
         h.add_focused_terminal();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("response");
+        let path = crate::testing::reply::expect("response");
         h.app
             .pending_notifications
             .push(crate::app::notifications::PendingNotification {
                 notify_id: "independent-file".into(),
                 sender_pane_id: u64::MAX,
                 title: "Choice".into(),
-                response_file: Some(path.to_string_lossy().into_owned()),
+                response_file: Some(path.clone()),
                 options: vec![plexi_protocol::NotifyOption {
                     label: "Continue".into(),
                     value: "go".into(),
@@ -5117,7 +5108,7 @@ mod tests {
             .app
             .open_decision_overlay_for_ask("notify-independent-file"));
         assert!(h.app.pick_decision_overlay_option(0));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "go");
+        assert_eq!(crate::testing::reply::text(&path), "go");
     }
 
     #[test]
@@ -6137,11 +6128,9 @@ mod tests {
 
         let list =
             |h: &mut HostHarness, origin: crate::broker::caller::RequestOrigin, name: &str| {
-                let path = dir.path().join(name);
-                h.app
-                    .observe_needs_you(&origin, "list", None, None, path.to_str().unwrap());
-                let body: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let path = crate::testing::reply::expect(name);
+                h.app.observe_needs_you(&origin, "list", None, None, &path);
+                let body = crate::testing::reply::json(&path);
                 body["items"]
                     .as_array()
                     .unwrap()
@@ -6173,12 +6162,10 @@ mod tests {
             .id;
         let show =
             |h: &mut HostHarness, origin: crate::broker::caller::RequestOrigin, name: &str| {
-                let path = dir.path().join(name);
+                let path = crate::testing::reply::expect(name);
                 let payload = serde_json::json!({ "id": id });
-                h.app
-                    .handle_needs_you_api("show", &payload, &origin, path.to_str().unwrap());
-                let body: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                h.app.handle_needs_you_api("show", &payload, &origin, &path);
+                let body = crate::testing::reply::json(&path);
                 body["ok"] == true
             };
         let own = h.origin_from_pane(pane);
@@ -6224,14 +6211,14 @@ mod tests {
         origin: &crate::broker::caller::RequestOrigin,
         payload: &serde_json::Value,
     ) -> String {
-        let response = crate::rpc::response_file_in(h.profile_dir(), "claude-hook", "json");
+        let response = crate::testing::reply::expect("claude-hook");
         h.app
             .handle_needs_you_api("claude_hook", payload, origin, &response);
         response
     }
 
     fn read_claude_question_reply(response: &str) -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+        crate::testing::reply::json(response)
     }
 
     #[test]
@@ -6247,7 +6234,7 @@ mod tests {
         assert_eq!(registration["ok"], true, "{registration}");
         let response = send_claude_question_event(&mut h, &origin, &permission);
         assert!(
-            !Path::new(&response).exists(),
+            !crate::testing::reply::answered(&response),
             "PermissionRequest waits for the person"
         );
         let rows = monitor.host_records().questions(true);
@@ -6408,7 +6395,7 @@ mod tests {
             .unwrap();
         assert_eq!(group.current, 1);
         group.drafts[1].other = Some("custom color canary".into());
-        assert!(!Path::new(&response).exists());
+        assert!(!crate::testing::reply::answered(&response));
         assert!(h.app.pick_decision_overlay_option(3));
         let ctx = h.app.ctx.clone();
         h.app.service_claude_questions(&monitor, &ctx);
@@ -6549,7 +6536,7 @@ mod tests {
         wrong["tool_use_id"] = json!("toolu_other");
         send_claude_question_event(&mut h, &origin, &wrong);
         assert!(
-            !Path::new(&response).exists(),
+            !crate::testing::reply::answered(&response),
             "a stale completion cannot withdraw the card"
         );
         monitor.set_now_for_test(expiry);
@@ -6719,13 +6706,13 @@ mod tests {
         let call = |h: &mut HostHarness, pane, op: &str, payload: &Value| -> Value {
             let origin = h.origin_from_pane(pane);
             assert_eq!(origin.class(), "pane", "{origin:?}");
-            let response = crate::rpc::response_file_in(h.profile_dir(), op, "json");
+            let response = crate::testing::reply::expect(op);
             if op == "list" {
                 h.app.observe_needs_you(&origin, op, None, None, &response);
             } else {
                 h.app.handle_needs_you_api(op, payload, &origin, &response);
             }
-            serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+            serde_json::from_str(&crate::testing::reply::text(&response)).unwrap()
         };
 
         let ask = call(
@@ -6792,9 +6779,9 @@ mod tests {
         let pane = h.add_focused_terminal();
         let call = |h: &mut HostHarness, op: &str, payload: &Value| -> Value {
             let origin = h.origin_from_pane(pane);
-            let response = crate::rpc::response_file_in(h.profile_dir(), op, "json");
+            let response = crate::testing::reply::expect(op);
             h.app.handle_needs_you_api(op, payload, &origin, &response);
-            serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+            serde_json::from_str(&crate::testing::reply::text(&response)).unwrap()
         };
         let retry = json!({"summary": "Proceed?", "run_tag": "op-1"});
         let first = call(&mut h, "ask", &retry);
@@ -6860,9 +6847,9 @@ mod tests {
         let pane = h.add_focused_terminal();
         let call = |h: &mut HostHarness, op: &str, payload: &Value| -> Value {
             let origin = h.origin_from_pane(pane);
-            let response = crate::rpc::response_file_in(h.profile_dir(), op, "json");
+            let response = crate::testing::reply::expect(op);
             h.app.handle_needs_you_api(op, payload, &origin, &response);
-            serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+            serde_json::from_str(&crate::testing::reply::text(&response)).unwrap()
         };
         let ask = json!({"summary": "Proceed?", "run_tag": "op-1"});
         let op = json!({"id": "op-1", "state": "completed", "receipt": "done"});
@@ -6908,17 +6895,17 @@ mod tests {
     }
 
     fn ask_from_pane(h: &mut HostHarness, pane_id: u64, question: &str) -> serde_json::Value {
-        let response = h.workspace_root().join("ask.json");
+        let response = crate::testing::reply::expect("ask");
         h.inject_from_pane(
             pane_id,
             plexi_protocol::HostRequest::AgentAsk {
                 pane_id,
                 question: question.into(),
-                response_file: response.to_string_lossy().into_owned(),
+                response_file: response.clone(),
             },
         );
         h.hidden_frame();
-        serde_json::from_slice(&std::fs::read(&response).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::text(&response)).unwrap()
     }
 
     fn assert_agent_ask_refuses_plain_shell(experiments: &[crate::release::ReleaseFeature]) {
@@ -6931,8 +6918,8 @@ mod tests {
         assert!(!terminal.is_agent_pane());
         let slots = terminal.slots.clone();
         let blocked_reason = terminal.last_blocked_reason;
-        let waiter = h.workspace_root().join("parent-wait.json");
-        h.app.park_agent_tool_wait(pane_id, waiter.to_str().unwrap());
+        let waiter = crate::testing::reply::expect("parent-wait");
+        h.app.park_agent_tool_wait(pane_id, waiter.as_str());
 
         let reply = ask_from_pane(&mut h, pane_id, "Which branch?");
 
@@ -6947,7 +6934,7 @@ mod tests {
         assert_eq!(monitor.host_records().questions(true), questions);
         h.app.sync_attention_queue();
         assert!(h.app.attention_queue.items.is_empty());
-        assert!(!waiter.exists(), "refused ask woke the parent waiter");
+        assert!(!crate::testing::reply::answered(&waiter), "refused ask woke the parent waiter");
     }
 
     #[test]
@@ -6985,9 +6972,9 @@ mod tests {
         let slots = terminal.slots.clone();
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let questions = monitor.host_records().questions(true);
-        let waiter = h.workspace_root().join("parent-wait.json");
+        let waiter = crate::testing::reply::expect("parent-wait");
         h.app
-            .park_agent_tool_wait(pane_id, waiter.to_str().unwrap());
+            .park_agent_tool_wait(pane_id, waiter.as_str());
 
         let reply = ask_from_pane(&mut h, pane_id, "Which branch?");
 
@@ -6998,7 +6985,7 @@ mod tests {
         assert_eq!(terminal.agent.as_ref().unwrap().state, AgentState::Working);
         assert_eq!(terminal.slots, slots);
         assert_eq!(monitor.host_records().questions(true), questions);
-        assert!(!waiter.exists(), "refused ask woke the parent waiter");
+        assert!(!crate::testing::reply::answered(&waiter), "refused ask woke the parent waiter");
     }
 
     fn add_unparented_agent(h: &mut HostHarness) -> u64 {
@@ -7019,9 +7006,9 @@ mod tests {
         payload: &serde_json::Value,
     ) -> serde_json::Value {
         let origin = h.origin_from_pane(pane);
-        let response = crate::rpc::response_file_in(h.profile_dir(), op, "json");
+        let response = crate::testing::reply::expect(op);
         h.app.handle_needs_you_api(op, payload, &origin, &response);
-        serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::text(&response)).unwrap()
     }
 
     fn file_ask(h: &mut HostHarness, pane: u64, choices: &[&str]) -> String {
@@ -7142,11 +7129,7 @@ mod tests {
                 pane_id: pane,
                 result: None,
                 summary: Some("finished".into()),
-                response_file: h
-                    .workspace_root()
-                    .join("done.json")
-                    .to_string_lossy()
-                    .into_owned(),
+                response_file: crate::testing::reply::expect("done"),
             },
         );
         h.hidden_frame();

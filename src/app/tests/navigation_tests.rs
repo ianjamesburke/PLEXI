@@ -606,15 +606,15 @@ fn pane_info_and_list_include_agent_state() {
     });
     h.app.drain_pane_cmd_channel();
 
-    let info_file = std::env::temp_dir().join("plexi_test_pane_info_agent_2119.json");
+    let info_file = crate::testing::reply::expect("plexi_test_pane_info_agent_2119");
     h.inject_ipc(plexi_protocol::HostRequest::GetPaneInfo {
         pane_id,
-        response_file: info_file.to_string_lossy().to_string(),
+        response_file: info_file.clone(),
     });
     h.app.drain_pane_cmd_channel();
 
     let info_json =
-        std::fs::read_to_string(&info_file).expect("GetPaneInfo must write response file");
+        crate::testing::reply::read_to_string(&info_file).expect("GetPaneInfo must write response file");
     let info: serde_json::Value = serde_json::from_str(&info_json).expect("valid pane info JSON");
     assert_eq!(info["agent"]["pane_id"], pane_id);
     assert_eq!(info["agent"]["state"], "working");
@@ -622,15 +622,15 @@ fn pane_info_and_list_include_agent_state() {
     assert_eq!(info["agent"]["detail"], "Bash: cargo test");
     assert_eq!(info["agent"]["session_id"], "session-33");
 
-    let list_file = std::env::temp_dir().join("plexi_test_pane_list_agent_2119.json");
+    let list_file = crate::testing::reply::expect("plexi_test_pane_list_agent_2119");
     h.inject_ipc(plexi_protocol::HostRequest::ListPanes {
-        response_file: list_file.to_string_lossy().to_string(),
+        response_file: list_file.clone(),
         context_id: None,
     });
     h.app.drain_pane_cmd_channel();
 
     let list_json =
-        std::fs::read_to_string(&list_file).expect("ListPanes must write response file");
+        crate::testing::reply::read_to_string(&list_file).expect("ListPanes must write response file");
     let panes: Vec<serde_json::Value> = serde_json::from_str(&list_json).expect("valid JSON");
     let pane = panes
         .iter()
@@ -642,8 +642,6 @@ fn pane_info_and_list_include_agent_state() {
     assert_eq!(pane["agent"]["detail"], "Bash: cargo test");
     assert_eq!(pane["agent"]["session_id"], "session-33");
 
-    let _ = std::fs::remove_file(&info_file);
-    let _ = std::fs::remove_file(&list_file);
 }
 
 #[test]
@@ -653,16 +651,15 @@ fn list_panes_returns_ids_ascending() {
         h.add_focused_terminal();
     }
 
-    let list_file = std::env::temp_dir().join("plexi_test_pane_list_order_1828.json");
+    let list_file = crate::testing::reply::expect("plexi_test_pane_list_order_1828");
     h.inject_ipc(plexi_protocol::HostRequest::ListPanes {
-        response_file: list_file.to_string_lossy().to_string(),
+        response_file: list_file.clone(),
         context_id: None,
     });
     h.app.drain_pane_cmd_channel();
 
     let list_json =
-        std::fs::read_to_string(&list_file).expect("ListPanes must write response file");
-    let _ = std::fs::remove_file(&list_file);
+        crate::testing::reply::read_to_string(&list_file).expect("ListPanes must write response file");
     let panes: Vec<serde_json::Value> = serde_json::from_str(&list_json).expect("valid JSON");
     let ids: Vec<u64> = panes.iter().filter_map(|p| p["id"].as_u64()).collect();
     assert!(ids.len() >= 6, "expected at least six panes, got {ids:?}");
@@ -710,14 +707,14 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
         terminal.exit_status = Some(crate::host::pane_lifecycle::ExitStatus::Code(3));
     }
 
-    let states_file = std::env::temp_dir().join("plexi_test_agent_states_2119.json");
+    let states_file = crate::testing::reply::expect("plexi_test_agent_states_2119");
     h.inject_ipc(plexi_protocol::HostRequest::GetAgentStates {
-        response_file: states_file.to_string_lossy().to_string(),
+        response_file: states_file.clone(),
     });
     h.app.drain_pane_cmd_channel();
 
     let states_json =
-        std::fs::read_to_string(&states_file).expect("GetAgentStates must write response file");
+        crate::testing::reply::read_to_string(&states_file).expect("GetAgentStates must write response file");
     let states: Vec<serde_json::Value> = serde_json::from_str(&states_json).expect("valid JSON");
     assert_eq!(states.len(), 2);
     let plugin_state = states
@@ -738,29 +735,28 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
     assert_eq!(terminal_state["detail"], "exited (3)");
     assert!(terminal_state["session_id"].is_null());
 
-    let responses = tempfile::tempdir().unwrap();
-    let info_file = responses.path().join("info.json");
-    let list_file = responses.path().join("list.json");
-    let fleet_file = responses.path().join("fleet.json");
+    let info_file = crate::testing::reply::expect("info");
+    let list_file = crate::testing::reply::expect("list");
+    let fleet_file = crate::testing::reply::expect("fleet");
     h.inject_ipc(plexi_protocol::HostRequest::GetPaneInfo {
         pane_id: terminal_pane,
-        response_file: info_file.to_string_lossy().into_owned(),
+        response_file: info_file.clone(),
     });
     h.inject_ipc(plexi_protocol::HostRequest::ListPanes {
-        response_file: list_file.to_string_lossy().into_owned(),
+        response_file: list_file.clone(),
         context_id: None,
     });
     h.inject_ipc(plexi_protocol::HostRequest::AgentFleet {
         filter: plexi_protocol::FleetFilter::All,
-        response_file: fleet_file.to_string_lossy().into_owned(),
+        response_file: fleet_file.clone(),
     });
     h.app.drain_pane_cmd_channel();
-    let fleet_json = std::fs::read_to_string(fleet_file).unwrap();
+    let fleet_json = crate::testing::reply::read_to_string(&fleet_file).unwrap();
     assert!(fleet_json.contains("exited (3)"));
     let info: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(info_file).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::text(&info_file)).unwrap();
     let list: Vec<serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(list_file).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::text(&list_file)).unwrap();
     let entry = list.iter().find(|p| p["id"] == terminal_pane).unwrap();
     assert_eq!(info["agent"]["state"], "failed");
     assert_eq!(entry["agent"]["state"], "failed");
@@ -795,7 +791,6 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
         plexi_protocol::AgentState::Completed
     );
 
-    let _ = std::fs::remove_file(&states_file);
 }
 
 #[test]
@@ -1041,16 +1036,15 @@ fn get_previous_pane_info_returns_previous_pane() {
     let window_id = h.app.windows[0].window_id;
     h.app.pane_focus_history.push((window_id, tile_a));
 
-    let resp_file = std::env::temp_dir().join("plexi_test_prev_pane_info.json");
-    let _ = std::fs::remove_file(&resp_file);
+    let resp_file = crate::testing::reply::expect("plexi_test_prev_pane_info");
 
     h.inject_ipc(plexi_protocol::HostRequest::GetPreviousPaneInfo {
-        response_file: resp_file.to_string_lossy().to_string(),
+        response_file: resp_file.clone(),
         steps: 1,
     });
     h.app.drain_pane_cmd_channel();
 
-    let json = std::fs::read_to_string(&resp_file).expect("response file must be written");
+    let json = crate::testing::reply::read_to_string(&resp_file).expect("response file must be written");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(v.get("error").is_none(), "unexpected error: {json}");
     assert_eq!(
@@ -1058,7 +1052,6 @@ fn get_previous_pane_info_returns_previous_pane() {
         Some(pane_a),
         "previous pane must be pane_a, not pane_b; got: {json}"
     );
-    let _ = std::fs::remove_file(&resp_file);
     let _ = pane_b;
 }
 
@@ -1080,16 +1073,15 @@ fn get_previous_pane_info_skips_stale_tile() {
     h.app.pane_focus_history.push((window_id, tile_a)); // older: pane_a
     h.app.pane_focus_history.push((window_id, stale_tile)); // newer (but stale)
 
-    let resp_file = std::env::temp_dir().join("plexi_test_prev_pane_stale.json");
-    let _ = std::fs::remove_file(&resp_file);
+    let resp_file = crate::testing::reply::expect("plexi_test_prev_pane_stale");
 
     h.inject_ipc(plexi_protocol::HostRequest::GetPreviousPaneInfo {
-        response_file: resp_file.to_string_lossy().to_string(),
+        response_file: resp_file.clone(),
         steps: 1,
     });
     h.app.drain_pane_cmd_channel();
 
-    let json = std::fs::read_to_string(&resp_file).expect("response file must be written");
+    let json = crate::testing::reply::read_to_string(&resp_file).expect("response file must be written");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(
         v.get("error").is_none(),
@@ -1100,7 +1092,6 @@ fn get_previous_pane_info_skips_stale_tile() {
         Some(pane_a),
         "must fall through to pane_a after skipping stale tile; got: {json}"
     );
-    let _ = std::fs::remove_file(&resp_file);
 }
 
 /// GetPreviousPaneInfo returns an error JSON when history is empty.
@@ -1113,23 +1104,21 @@ fn get_previous_pane_info_empty_history_returns_error() {
         "history must start empty"
     );
 
-    let resp_file = std::env::temp_dir().join("plexi_test_prev_pane_empty.json");
-    let _ = std::fs::remove_file(&resp_file);
+    let resp_file = crate::testing::reply::expect("plexi_test_prev_pane_empty");
 
     h.inject_ipc(plexi_protocol::HostRequest::GetPreviousPaneInfo {
-        response_file: resp_file.to_string_lossy().to_string(),
+        response_file: resp_file.clone(),
         steps: 1,
     });
     h.app.drain_pane_cmd_channel();
 
     let json =
-        std::fs::read_to_string(&resp_file).expect("response file must be written even on error");
+        crate::testing::reply::read_to_string(&resp_file).expect("response file must be written even on error");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(
         v.get("error").is_some(),
         "expected error field in response; got: {json}"
     );
-    let _ = std::fs::remove_file(&resp_file);
 }
 
 /// GetPreviousPaneInfo with steps=2 skips the immediately previous pane and
@@ -1157,16 +1146,15 @@ fn get_previous_pane_info_steps_two_returns_second_pane() {
     h.app.pane_focus_history.push((window_id, tile_a));
     h.app.pane_focus_history.push((window_id, tile_b));
 
-    let resp_file = std::env::temp_dir().join("plexi_test_prev_pane_steps2.json");
-    let _ = std::fs::remove_file(&resp_file);
+    let resp_file = crate::testing::reply::expect("plexi_test_prev_pane_steps2");
 
     h.inject_ipc(plexi_protocol::HostRequest::GetPreviousPaneInfo {
-        response_file: resp_file.to_string_lossy().to_string(),
+        response_file: resp_file.clone(),
         steps: 2,
     });
     h.app.drain_pane_cmd_channel();
 
-    let json = std::fs::read_to_string(&resp_file).expect("response file must be written");
+    let json = crate::testing::reply::read_to_string(&resp_file).expect("response file must be written");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(v.get("error").is_none(), "unexpected error: {json}");
     assert_eq!(
@@ -1174,7 +1162,6 @@ fn get_previous_pane_info_steps_two_returns_second_pane() {
         Some(pane_a),
         "step 2 must return pane_a (2 hops back); got: {json}"
     );
-    let _ = std::fs::remove_file(&resp_file);
 }
 
 /// GetPreviousPaneInfo returns an error when steps exceeds available valid history.
@@ -1191,24 +1178,22 @@ fn get_previous_pane_info_steps_exceeds_history_returns_error() {
         .expect("tile_a must exist");
     h.app.pane_focus_history.push((window_id, tile_a));
 
-    let resp_file = std::env::temp_dir().join("plexi_test_prev_pane_steps_overflow.json");
-    let _ = std::fs::remove_file(&resp_file);
+    let resp_file = crate::testing::reply::expect("plexi_test_prev_pane_steps_overflow");
 
     // Only 1 valid entry in history; requesting step 5 should error.
     h.inject_ipc(plexi_protocol::HostRequest::GetPreviousPaneInfo {
-        response_file: resp_file.to_string_lossy().to_string(),
+        response_file: resp_file.clone(),
         steps: 5,
     });
     h.app.drain_pane_cmd_channel();
 
     let json =
-        std::fs::read_to_string(&resp_file).expect("response file must be written even on error");
+        crate::testing::reply::read_to_string(&resp_file).expect("response file must be written even on error");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(
         v.get("error").is_some(),
         "expected error when steps exceeds history; got: {json}"
     );
-    let _ = std::fs::remove_file(&resp_file);
 }
 
 // ── `[launch] on_launch` dedup policy (#0336) ───────────────────────────────

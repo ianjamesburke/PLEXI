@@ -5759,14 +5759,12 @@ mod agent_tests {
         let mut payload =
             super::agent_spawn_payload("worker", &root, Some("sleep 30"), None, None, &[]).unwrap();
         assert_eq!(payload["role"], "worker");
-        let reply_dir = tempfile::tempdir().unwrap();
-        let spawn_reply = reply_dir.path().join("spawn.json");
+        let spawn_reply = crate::testing::reply::expect("spawn");
         payload["response_file"] = serde_json::json!(spawn_reply);
         let request: plexi_protocol::HostRequest = serde_json::from_value(payload).unwrap();
         h.inject_in_process(request);
         h.hidden_frame();
-        let spawned: serde_json::Value =
-            serde_json::from_slice(&fs::read(&spawn_reply).unwrap()).unwrap();
+        let spawned = crate::testing::reply::json(&spawn_reply);
         assert_eq!(spawned["ok"], true, "{spawned}");
         let pane_id = spawned["pane_id"].as_u64().unwrap();
         let (win, _) = h.app.find_pane_in_any_window(pane_id).unwrap();
@@ -5787,13 +5785,12 @@ mod agent_tests {
             .iter()
             .flat_map(|task| &task.rows)
             .any(|row| row.pane_id == pane_id && row.role == "worker"));
-        let next_reply = reply_dir.path().join("next.json");
+        let next_reply = crate::testing::reply::expect("next");
         h.app
             .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::AgentNext {
-                response_file: next_reply.to_string_lossy().into_owned(),
+                response_file: next_reply.clone(),
             });
-        let next: serde_json::Value =
-            serde_json::from_slice(&fs::read(next_reply).unwrap()).unwrap();
+        let next = crate::testing::reply::json(&next_reply);
         assert_eq!(next["pane_id"], pane_id);
         let run = crate::agent::runs::handle_request(
             "spawn_run",

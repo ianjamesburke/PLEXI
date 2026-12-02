@@ -22,6 +22,7 @@ mod modal_kit_guard_tests;
 pub mod overlay;
 pub(crate) mod pane_header;
 pub(crate) mod picker;
+pub(crate) mod command_failure;
 pub(crate) mod plugin_failure;
 pub mod provenance;
 #[cfg(test)]

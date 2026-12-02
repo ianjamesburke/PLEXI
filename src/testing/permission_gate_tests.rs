@@ -159,7 +159,7 @@ fn socket_call_provider(
         target_pane,
         input,
     );
-    serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+    serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
 }
 
 fn socket_call_reply(
@@ -169,10 +169,8 @@ fn socket_call_reply(
     (plugin_id, tool): (&str, &str),
     target_pane: Option<u64>,
     input: serde_json::Value,
-) -> PathBuf {
-    let reply = h
-        .workspace_root()
-        .join(format!("socket-{}.json", uuid::Uuid::new_v4()));
+) -> String {
+    let reply = crate::testing::reply::expect("socket");
     let request = HostRequest::CallPluginTool {
         wait_approved: false,
         plugin_id: plugin_id.to_string(),
@@ -180,31 +178,26 @@ fn socket_call_reply(
         input_json: input.to_string(),
         call_credential: credential.map(str::to_string),
         target_pane_id: target_pane,
-        response_file: Some(reply.to_string_lossy().to_string()),
+        response_file: Some(reply.clone()),
     };
     let line = serde_json::to_string(&request).unwrap();
     let mut ack = Vec::new();
     crate::app::handle_socket_line(&line, &h.ipc_tx, Some(ancestry), &mut ack);
     pump_until(h, |_| {
-        reply.is_file()
-            && std::fs::metadata(&reply)
-                .map(|meta| meta.len() > 0)
-                .unwrap_or(false)
+        crate::testing::reply::answered(&reply)
     });
     reply
 }
 
-fn assistant_begin(h: &mut HostHarness, assistant: u64, input: &serde_json::Value) -> PathBuf {
-    let reply = h
-        .workspace_root()
-        .join(format!("assistant-{}.json", uuid::Uuid::new_v4()));
+fn assistant_begin(h: &mut HostHarness, assistant: u64, input: &serde_json::Value) -> String {
+    let reply = crate::testing::reply::expect("assistant");
     h.assistant_mut(assistant)
         .queue_scripted_tool("chess.play", &input.to_string());
     View::submit_external_turn(
         h.assistant_mut(assistant),
         "play the move".to_string(),
         format!("req-{}", uuid::Uuid::new_v4()),
-        reply.display().to_string(),
+        reply.clone(),
         crate::app::view_trait::ExternalTurnOpts {
             conversation_id: None,
             join_desktop: true,
@@ -236,39 +229,54 @@ fn assistant_pending(h: &mut HostHarness, assistant: u64) -> String {
 fn assistant_resolve(
     h: &mut HostHarness,
     assistant: u64,
-    reply: &Path,
+    reply: &str,
     choice: crate::assistant::model::PermissionChoice,
 ) -> serde_json::Value {
+    // The external turn's one reply is the `waiting_for_permission` ack; the
+    // outcome is read afterwards by turn id, as `plexi assistant send
+    // --status-for` does.
+    pump_until(h, |_| crate::testing::reply::answered(reply));
+    let ack = crate::testing::reply::json(reply);
+    assert_eq!(ack["state"], "waiting_for_permission", "{ack}");
+    let turn_id = ack["turn_id"].as_str().expect("ack names its turn").to_string();
     h.assistant_mut(assistant).resolve_permission(choice);
-    pump_until(h, |_| reply_is_terminal(reply));
-    serde_json::from_str(&std::fs::read_to_string(reply).unwrap()).unwrap()
-}
-
-/// The external-turn acknowledgement writes `waiting_for_permission` as soon as the sheet opens.
-/// The same file is replaced when the turn finishes.
-fn reply_is_terminal(reply: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(reply) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("state").and_then(|state| state.as_str()) != Some("waiting_for_permission")
+    let mut settled = serde_json::Value::Null;
+    pump_until(h, |h| {
+        let status = crate::testing::reply::expect("assistant-status");
+        View::submit_external_turn(
+            h.assistant_mut(assistant),
+            String::new(),
+            format!("status-{}", uuid::Uuid::new_v4()),
+            status.clone(),
+            crate::app::view_trait::ExternalTurnOpts {
+                conversation_id: None,
+                join_desktop: true,
+                status_for: Some(turn_id.clone()),
+                client: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        let Ok(text) = crate::testing::reply::read_to_string(&status) else {
+            return false;
+        };
+        settled = serde_json::from_str(&text).unwrap();
+        settled["state"] != "waiting_for_permission"
+    });
+    settled
 }
 
 fn human_e7e5(h: &mut HostHarness, pane: u64) {
     for key in [
         "up", "up", "up", "up", "up", "enter", "down", "down", "enter",
     ] {
-        let response = h
-            .workspace_root()
-            .join(format!("key-{key}-{}.json", uuid::Uuid::new_v4()));
+        let response = crate::testing::reply::expect("key");
         h.inject_ipc(HostRequest::KeyPane {
             pane_id: pane,
             key: key.to_string(),
-            response_file: Some(response.to_string_lossy().to_string()),
+            response_file: Some(response.clone()),
         });
-        pump_until(h, |_| response.is_file());
+        pump_until(h, |_| crate::testing::reply::answered(&response));
         h.run_frames(4);
     }
 }
@@ -740,7 +748,7 @@ fn approve_and_commit(
                     crate::assistant::model::PermissionChoice::AllowOnce,
                 )
             } else {
-                serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+                serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
             }
         }
         Ingress::Mcp => {
@@ -883,7 +891,7 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
             plugin_id: Some("wait-probe".into()),
         },
     );
-    let reply = workspace.join("wait-reply.json");
+    let reply = crate::testing::reply::expect("wait-reply");
     let input = r#"{"text":"Buy groceries"}"#;
     let request: HostRequest = serde_json::from_value(serde_json::json!({
         "type":"call_plugin_tool", "plugin_id":"wait-probe", "tool":"probe.add",
@@ -896,9 +904,9 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
         let moved_root = tempfile::tempdir().unwrap();
         authority.publish_scope(moved_root.path().to_path_buf());
         h.app.handle_pane_ipc_request(origin, request);
-        pump_until(&mut h, |_| reply.is_file());
+        pump_until(&mut h, |_| crate::testing::reply::answered(&reply));
         let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         let error = body["error"].as_str().unwrap_or_default();
         assert!(error.starts_with("scope_changed: "), "{body}");
         assert!(error.ends_with("Please send the request again."), "{body}");
@@ -911,16 +919,16 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
     pump_until(&mut h, |_| !mon.host_records().pending().is_empty());
     std::thread::sleep(Duration::from_millis(50));
     assert!(
-        !reply.exists(),
+        !crate::testing::reply::answered(&reply),
         "waiting call must not return permission_required"
     );
     assert!(rx.try_recv().is_err(), "no execution before human approval");
     let WaitingCall::Approve(choice) = action else {
         let pending_id = mon.host_records().pending()[0].pending_request_id.clone();
         h.app.set_context_root(workspace, None);
-        pump_until(&mut h, |_| reply.is_file());
+        pump_until(&mut h, |_| crate::testing::reply::answered(&reply));
         let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert!(
             rx.try_recv().is_err(),
             "the republished request must not execute"
@@ -939,9 +947,9 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
     mon.approve_pending(&mon.host_records().pending()[0].pending_request_id, choice)
         .unwrap();
     if choice == ApprovalChoice::Deny {
-        pump_until(&mut h, |_| reply.is_file());
+        pump_until(&mut h, |_| crate::testing::reply::answered(&reply));
         let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert_eq!(body["error_code"], "permission_denied", "{body}");
         assert!(rx.try_recv().is_err());
         tool_dispatch::unregister(target);
@@ -959,8 +967,8 @@ fn assert_waiting_plugin_call(action: WaitingCall) {
     };
     assert_eq!(input_json, input);
     tool_dispatch::resolve_pending(&call_id, ToolCallResult::ok(r#"{"added":true}"#));
-    pump_until(&mut h, |_| reply.is_file());
-    let body: serde_json::Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+    pump_until(&mut h, |_| crate::testing::reply::answered(&reply));
+    let body: serde_json::Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
     assert_eq!(
         body["ok"],
         true,
@@ -1033,7 +1041,7 @@ fn dispatch_permit_socket_audit_and_needs_you_use_the_withheld_projection() {
             .expect("approved grant")
             .id;
 
-        let reply_file = crate::rpc::response_file("dispatch-permit-proof", "json");
+        let reply_file = crate::testing::reply::expect("dispatch-permit-proof");
         request["response_file"] = json!(reply_file);
         let line = request.to_string();
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1134,7 +1142,7 @@ fn dispatch_permit_socket_audit_and_needs_you_use_the_withheld_projection() {
             );
             assert!(in_use().is_none());
         }
-        assert!(!Path::new(&reply_file).exists());
+        assert!(!crate::testing::reply::answered(&reply_file));
         if !disconnect {
             // The continuation was read by the exact same pane incarnation at
             // its new revision. The second call starts from that revision.
@@ -1278,7 +1286,7 @@ fn all_dispatchers_require_monitor() {
 
     // A live caller: a credential is never proof its pane still exists.
     let (caller, credential, _) = terminal_caller(&mut h);
-    let reply = h.workspace_root().join("app-call-blocked.json");
+    let reply = crate::testing::reply::expect("app-call-blocked");
     h.inject_from_pane(caller, HostRequest::CallPluginTool {
         wait_approved: false,
         plugin_id: "probe".to_string(),
@@ -1286,11 +1294,11 @@ fn all_dispatchers_require_monitor() {
         input_json: args.to_string(),
         call_credential: Some(credential),
         target_pane_id: None,
-        response_file: Some(reply.to_string_lossy().to_string()),
+        response_file: Some(reply.clone()),
     });
-    pump_until(&mut h, |_| reply.is_file());
+    pump_until(&mut h, |_| crate::testing::reply::answered(&reply));
     let body: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap();
     assert_eq!(body["error_code"], "permission_required", "{body}");
 
     let (mcp_port, mcp_token) = start_mcp(&h, context_id, &workspace);
@@ -1397,7 +1405,7 @@ fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
             Some(chess),
             serde_json::json!({}),
         );
-        serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap()
+        crate::testing::reply::json(&reply)
     };
     let read_approval = state(&mut h);
     assert_eq!(read_approval["error_code"], "permission_required");
@@ -1431,7 +1439,7 @@ fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
         None,
         input.clone(),
     );
-    std::fs::remove_file(lost_reply).unwrap();
+    assert!(crate::testing::reply::take(&lost_reply).is_some());
     expect_commits(&mut h, start, op, 1);
     assert_eq!(deliveries.load(Ordering::SeqCst), 1);
     let after_move = state(&mut h);
@@ -1744,28 +1752,28 @@ fn socket_and_synthetic_resolve_are_refused() {
         Admission::Denied { code } => panic!("expected a pending ask, denied {code}"),
     };
 
-    let resolve_path = workspace.join("resolve.json");
+    let resolve_path = crate::testing::reply::expect("resolve");
     h.inject_ipc(HostRequest::ResolvePermissionRequest {
         pending_request_id: pending_id.clone(),
         choice: "always".to_string(),
-        response_file: resolve_path.to_string_lossy().to_string(),
+        response_file: resolve_path.clone(),
     });
-    pump_until(&mut h, |_| resolve_path.is_file());
-    let resolve_body = std::fs::read_to_string(&resolve_path).unwrap();
+    pump_until(&mut h, |_| crate::testing::reply::answered(&resolve_path));
+    let resolve_body = crate::testing::reply::read_to_string(&resolve_path).unwrap();
     assert!(resolve_body.contains("permission_denied"), "{resolve_body}");
     assert!(
         mon.host_records().pending_id(&pending_id).is_some(),
         "resolve leaves the pending"
     );
 
-    let key_path = workspace.join("key.json");
+    let key_path = crate::testing::reply::expect("key");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id: assistant,
         key: "enter".to_string(),
-        response_file: Some(key_path.to_string_lossy().to_string()),
+        response_file: Some(key_path.clone()),
     });
-    pump_until(&mut h, |_| key_path.is_file());
-    let key_body = std::fs::read_to_string(&key_path).unwrap();
+    pump_until(&mut h, |_| crate::testing::reply::answered(&key_path));
+    let key_body = crate::testing::reply::read_to_string(&key_path).unwrap();
     assert!(key_body.contains("permission_denied"), "{key_body}");
 
     let (win, tile) = h
@@ -1783,16 +1791,16 @@ fn socket_and_synthetic_resolve_are_refused() {
         bounds: [abs.x - 4.0, abs.y - 4.0, abs.x + 24.0, abs.y + 12.0],
         pending_request_id: pending_id.clone(),
     });
-    let click_path = workspace.join("click.json");
+    let click_path = crate::testing::reply::expect("click");
     h.inject_ipc(HostRequest::ClickPane {
         pane_id: assistant,
         x: 12.0,
         y: 8.0,
         button: Some("left".to_string()),
-        response_file: Some(click_path.to_string_lossy().to_string()),
+        response_file: Some(click_path.clone()),
     });
-    pump_until(&mut h, |_| click_path.is_file());
-    let click_body = std::fs::read_to_string(&click_path).unwrap();
+    pump_until(&mut h, |_| crate::testing::reply::answered(&click_path));
+    let click_body = crate::testing::reply::read_to_string(&click_path).unwrap();
     assert!(click_body.contains("permission_denied"), "{click_body}");
 
     assert!(
@@ -1841,13 +1849,11 @@ fn list_plugin_tools_snapshots_live_registry_for_context() {
                  plugin_id: Option<&str>,
                  context_id: Option<u64>|
      -> serde_json::Value {
-        let reply = h
-            .workspace_root()
-            .join(format!("app-tools-{}.json", uuid::Uuid::new_v4()));
+        let reply = crate::testing::reply::expect("app-tools");
         let req = HostRequest::ListPluginTools {
             plugin_id: plugin_id.map(str::to_string),
             context_id,
-            response_file: reply.to_string_lossy().to_string(),
+            response_file: reply.clone(),
         };
         let line = serde_json::to_string(&req).unwrap();
         let mut ack = Vec::new();
@@ -1860,12 +1866,9 @@ fn list_plugin_tools_snapshots_live_registry_for_context() {
             &mut ack,
         );
         pump_until(h, |_| {
-            reply.is_file()
-                && std::fs::metadata(&reply)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
+            crate::testing::reply::answered(&reply)
         });
-        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
     };
 
     let all = query(&mut h, None, None);
@@ -1960,9 +1963,7 @@ fn create_agent_approve_mints_pane_scoped_grant_and_retry_succeeds() {
 
     let call_create_agent =
         |h: &mut HostHarness, agent_name: &str, caller_pane: u64| -> serde_json::Value {
-            let reply = h
-                .workspace_root()
-                .join(format!("create-agent-{}.json", uuid::Uuid::new_v4()));
+            let reply = crate::testing::reply::expect("create-agent");
             let req = HostRequest::AgentsApi {
                 op: "create_agent".to_string(),
                 payload: serde_json::json!({
@@ -1970,19 +1971,16 @@ fn create_agent_approve_mints_pane_scoped_grant_and_retry_succeeds() {
                     "name": agent_name,
                     "grants": ["agents.ping=allow"],
                 }),
-                response_file: reply.to_string_lossy().to_string(),
+                response_file: reply.clone(),
             };
             let line = serde_json::to_string(&req).unwrap();
             let mut ack = Vec::new();
             let peer = [h.shell_pid(caller_pane)];
             crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&peer), &mut ack);
             pump_until(h, |_| {
-                reply.is_file()
-                    && std::fs::metadata(&reply)
-                        .map(|meta| meta.len() > 0)
-                        .unwrap_or(false)
+                crate::testing::reply::answered(&reply)
             });
-            serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
         };
 
     // 1. From an ungranted pane, `create_agent` with `agents.ping=allow` is denied
@@ -2105,24 +2103,19 @@ fn human_pane_creates_agent_in_own_context_and_spawned_agent_is_narrowed_by_gran
                            payload: serde_json::Value,
                            ancestry: Option<&[u32]>|
      -> serde_json::Value {
-        let reply = h
-            .workspace_root()
-            .join(format!("agents-api-{op}-{}.json", uuid::Uuid::new_v4()));
+        let reply = crate::testing::reply::expect("agents-api");
         let req = HostRequest::AgentsApi {
             op: op.to_string(),
             payload,
-            response_file: reply.to_string_lossy().to_string(),
+            response_file: reply.clone(),
         };
         let line = serde_json::to_string(&req).unwrap();
         let mut ack = Vec::new();
         crate::app::handle_socket_line(&line, &h.ipc_tx, ancestry, &mut ack);
         pump_until(h, |_| {
-            reply.is_file()
-                && std::fs::metadata(&reply)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
+            crate::testing::reply::answered(&reply)
         });
-        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
     };
 
     // 1. Human pane in context A creates agent `worker` with `agents.ping=allow`
@@ -2308,24 +2301,19 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
     .unwrap();
 
     let call_agents_api = |h: &mut HostHarness, op: &str, payload: serde_json::Value| {
-        let reply = h
-            .workspace_root()
-            .join(format!("ctx-scope-{op}-{}.json", uuid::Uuid::new_v4()));
+        let reply = crate::testing::reply::expect("ctx-scope");
         let req = HostRequest::AgentsApi {
             op: op.to_string(),
             payload,
-            response_file: reply.to_string_lossy().to_string(),
+            response_file: reply.clone(),
         };
         let line = serde_json::to_string(&req).unwrap();
         let mut ack = Vec::new();
         crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[human_pid]), &mut ack);
         pump_until(h, |_| {
-            reply.is_file()
-                && std::fs::metadata(&reply)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
+            crate::testing::reply::answered(&reply)
         });
-        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&reply).unwrap())
+        serde_json::from_str::<serde_json::Value>(&crate::testing::reply::read_to_string(&reply).unwrap())
             .unwrap()
     };
 
@@ -2527,21 +2515,19 @@ fn agent_spawned_pane_does_not_get_human_authority() {
     // 2. Agent pane spawns a plain terminal pane via `pane new` (no `agent_cmd`,
     //    only `from_pane_id: Some(agent_pane)` / peer ancestry). It must ALSO not be human-owned.
     let agent_pid = h.terminal_backend(agent_pane).child_pid();
-    let spawn_child_reply = h
-        .workspace_root()
-        .join(format!("spawn-child-{}.json", uuid::Uuid::new_v4()));
+    let spawn_child_reply = crate::testing::reply::expect("spawn-child");
     let child_line = serde_json::json!({
         "type": "spawn_pane",
         "type_id": "terminal",
         "from_pane_id": agent_pane,
-        "response_file": spawn_child_reply.to_string_lossy().to_string(),
+        "response_file": spawn_child_reply.clone(),
     })
     .to_string();
     let mut ack = Vec::new();
     crate::app::handle_socket_line(&child_line, &h.ipc_tx, Some(&[agent_pid]), &mut ack);
-    pump_until(&mut h, |_| spawn_child_reply.is_file());
+    pump_until(&mut h, |_| crate::testing::reply::answered(&spawn_child_reply));
     let child_spawn_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&spawn_child_reply).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::read_to_string(&spawn_child_reply).unwrap()).unwrap();
     let child_shell_pane = child_spawn_json["pane_id"]
         .as_u64()
         .expect("child shell pane_id");
@@ -2553,9 +2539,7 @@ fn agent_spawned_pane_does_not_get_human_authority() {
     // 3. `create_agent` from `child_shell_pane` is denied and files a `permission_request` needs-you item.
     let child_pid = h.terminal_backend(child_shell_pane).child_pid();
     let call_create_agent = |h: &mut HostHarness, name: &str, grant: &str| -> serde_json::Value {
-        let reply = h
-            .workspace_root()
-            .join(format!("agent-child-agent-{}.json", uuid::Uuid::new_v4()));
+        let reply = crate::testing::reply::expect("agent-child-agent");
         let req = HostRequest::AgentsApi {
             op: "create_agent".to_string(),
             payload: serde_json::json!({
@@ -2563,18 +2547,15 @@ fn agent_spawned_pane_does_not_get_human_authority() {
                 "name": name,
                 "grants": [grant],
             }),
-            response_file: reply.to_string_lossy().to_string(),
+            response_file: reply.clone(),
         };
         let line = serde_json::to_string(&req).unwrap();
         let mut ack = Vec::new();
         crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[child_pid]), &mut ack);
         pump_until(h, |_| {
-            reply.is_file()
-                && std::fs::metadata(&reply)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
+            crate::testing::reply::answered(&reply)
         });
-        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
     };
 
     let denied = call_create_agent(&mut h, "worker-child", "agents.ping=allow");
@@ -2631,11 +2612,10 @@ fn node_click_permissions_button(h: &mut HostHarness, pane_id: u64, label: &str)
 
 #[track_caller]
 fn click_permissions_node(h: &mut HostHarness, pane_id: u64, label: &str, node: &str) {
-    let response = h.workspace_root().join(format!("node-{label}.json"));
-    let _ = std::fs::remove_file(&response);
-    h.inject_node_click(pane_id, node, Some(response.to_string_lossy().into_owned()));
-    pump_until(h, |_| response.is_file());
-    let body = std::fs::read_to_string(&response).unwrap();
+    let response = crate::testing::reply::expect(&format!("node-{label}"));
+    h.inject_node_click(pane_id, node, Some(response.clone()));
+    pump_until(h, |_| crate::testing::reply::answered(&response));
+    let body = crate::testing::reply::read_to_string(&response).unwrap();
     assert!(body.contains("\"ok\":true"), "{label} node click: {body}");
 }
 
@@ -3295,12 +3275,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
             "{route}: overlay closed"
         );
     };
-    let respond = |h: &HostHarness, name: &str| {
-        h.workspace_root()
-            .join(format!("synthetic-{name}.json"))
-            .to_string_lossy()
-            .into_owned()
-    };
+    let respond = |name: &str| crate::testing::reply::expect(&format!("synthetic-{name}"));
     let routes: Vec<(&str, HostRequest)> = vec![
         (
             "click_pane",
@@ -3309,7 +3284,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 x: rel.x,
                 y: rel.y,
                 button: Some("left".into()),
-                response_file: Some(respond(&h, "click")),
+                response_file: Some(respond("click")),
             },
         ),
         (
@@ -3322,21 +3297,21 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 to_node: None,
                 steps: Some(1),
                 button: Some("left".into()),
-                response_file: Some(respond(&h, "drag")),
+                response_file: Some(respond("drag")),
             },
         ),
         (
             "host_key_1",
             HostRequest::HostKey {
                 key: "1".into(),
-                response_file: respond(&h, "host-key-1"),
+                response_file: respond("host-key-1"),
             },
         ),
         (
             "host_key_enter",
             HostRequest::HostKey {
                 key: "enter".into(),
-                response_file: respond(&h, "host-key-enter"),
+                response_file: respond("host-key-enter"),
             },
         ),
         (
@@ -3344,7 +3319,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
             HostRequest::KeyPane {
                 pane_id: pane,
                 key: "1".into(),
-                response_file: Some(respond(&h, "key-pane-1")),
+                response_file: Some(respond("key-pane-1")),
             },
         ),
         (
@@ -3352,7 +3327,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
             HostRequest::KeyPane {
                 pane_id: pane,
                 key: "enter".into(),
-                response_file: Some(respond(&h, "key-pane-enter")),
+                response_file: Some(respond("key-pane-enter")),
             },
         ),
         (
@@ -3361,7 +3336,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 pane_id: pane,
                 action: "permissions:allow".into(),
                 args: Vec::new(),
-                response_file: Some(respond(&h, "action-allow")),
+                response_file: Some(respond("action-allow")),
             },
         ),
         (
@@ -3370,7 +3345,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                 pane_id: pane,
                 action: "permissions:reset".into(),
                 args: Vec::new(),
-                response_file: Some(respond(&h, "action-reset")),
+                response_file: Some(respond("action-reset")),
             },
         ),
     ];
@@ -3380,7 +3355,7 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
         undecided(&h, route);
     }
     let node = permissions_button(&h, pane, "Allow").expect("Allow node behind the overlay");
-    h.inject_node_click(pane, &node, Some(respond(&h, "node")));
+    h.inject_node_click(pane, &node, Some(respond("node")));
     h.run_frames(4);
     undecided(&h, "click_pane_node");
     // Let any guest reply to the routes above land, then re-check.

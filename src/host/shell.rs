@@ -435,6 +435,13 @@ pub(crate) fn build_env_with_secrets(
         log::info!("shell::build_env: PLEXI_CHANNEL={channel}");
         env.insert("PLEXI_CHANNEL".into(), channel);
     }
+    // The same profile directory `plexi run` gives its commands, so a saved
+    // command typed into a pane reads `$PLEXI_CONFIG_DIR` either way. Agent
+    // panes drop it in `scrub_pane_env`.
+    env.insert(
+        "PLEXI_CONFIG_DIR".into(),
+        crate::config::config_dir().display().to_string(),
+    );
 
     env.insert(
         "LANG".into(),

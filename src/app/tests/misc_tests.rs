@@ -374,27 +374,25 @@ fn pane_send_explicit_operation_id_needs_a_brokered_caller() {
     let caller = h.add_focused_terminal();
     let target = h.add_focused_terminal();
     h.terminal_backend(target).enable_input_tap();
-    let profile = tempfile::tempdir().unwrap();
-    let send = |reply: &std::path::Path| plexi_protocol::HostRequest::SendToPane {
+    let send = |reply: &str| plexi_protocol::HostRequest::SendToPane {
         pane_id: target,
         text: "hello".into(),
         submit: false,
         paste: false,
-        response_file: Some(reply.to_string_lossy().into_owned()),
+        response_file: Some(reply.to_owned()),
         operation_id: Some("explicit-op".into()),
         generated_operation_id: false,
     };
-    let host_reply = profile.path().join("host");
+    let host_reply = crate::testing::reply::expect("host");
     h.inject_in_process(send(&host_reply));
-    let body: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&host_reply).unwrap()).unwrap();
+    let body = crate::testing::reply::json(&host_reply);
     assert_eq!(body["error_code"], "idempotency_unavailable", "{body}");
     assert!(h.terminal_backend(target).take_input_tap().is_empty());
 
-    let pane_reply = profile.path().join("pane");
+    let pane_reply = crate::testing::reply::expect("pane");
     h.inject_from_pane(caller, send(&pane_reply));
     h.hidden_frame();
-    assert!(!pane_reply.exists(), "the pane's send waits for a decision");
+    assert!(!crate::testing::reply::answered(&pane_reply), "the pane's send waits for a decision");
     assert_eq!(h.app.pending_send_approvals.len(), 1);
     assert!(h.terminal_backend(target).take_input_tap().is_empty());
 }
@@ -543,7 +541,7 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
         );
         if standing {
             let dispatch = |h: &mut crate::testing::HostHarness, operation: &str, name: &str| {
-                let reply = profile.path().join(name);
+                let reply = crate::testing::reply::expect(name);
                 h.inject_socket(
                     serde_json::from_value(serde_json::json!({
                         "type": "send_to_pane", "pane_id": target, "text": "hello",
@@ -556,7 +554,7 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
                     ])),
                 );
                 h.hidden_frame();
-                serde_json::from_slice::<serde_json::Value>(&std::fs::read(reply).unwrap()).unwrap()
+                crate::testing::reply::json(&reply)
             };
             let duplicate = dispatch(&mut h, "socket-liveness-test", "duplicate");
             assert_eq!(duplicate["duplicate"], true, "{duplicate}");
@@ -1080,9 +1078,7 @@ fn spawn_pane_seeds_root_in_empty_window() {
         "precondition: window boots with no focused pane"
     );
 
-    let response_file =
-        std::env::temp_dir().join(format!("plexi_test_seed_root_{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&response_file);
+    let response_file = crate::testing::reply::expect("seed-root");
 
     // Split spawn (not --window), no from_pane_id: falls into the empty-window
     // fallback branch.
@@ -1092,7 +1088,7 @@ fn spawn_pane_seeds_root_in_empty_window() {
         args: vec![],
         from_pane_id: None,
         request_id: None,
-        response_file: Some(response_file.to_string_lossy().to_string()),
+        response_file: Some(response_file.clone()),
         ephemeral: false,
         cwd: None,
         no_focus: false,
@@ -1126,7 +1122,6 @@ fn spawn_pane_seeds_root_in_empty_window() {
         probe.windows.len() > before
     };
     if !pty_available {
-        let _ = std::fs::remove_file(&response_file);
         return; // no PTY in this environment; cannot exercise terminal spawn
     }
 
@@ -1160,8 +1155,7 @@ fn spawn_pane_seeds_root_in_empty_window() {
 
     // Response file must report the id of the pane actually created.
     let raw =
-        std::fs::read_to_string(&response_file).expect("spawn_pane must write a response file");
-    let _ = std::fs::remove_file(&response_file);
+        crate::testing::reply::read_to_string(&response_file).expect("spawn_pane must write a response file");
     let json: serde_json::Value =
         serde_json::from_str(&raw).expect("response file must be valid JSON");
     assert_eq!(
@@ -1311,13 +1305,12 @@ fn running_build_identity_is_available_while_hidden_and_ignores_profile_tag() {
         "v999.0.0",
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let reply = dir.path().join("build.json");
+    let reply = crate::testing::reply::expect("build");
     h.inject_ipc(plexi_protocol::HostRequest::GetBuildInfo {
-        response_file: reply.to_string_lossy().into_owned(),
+        response_file: reply.clone(),
     });
     h.hidden_frame();
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
     assert_eq!(value["build_id"], env!("PLEXI_BUILD_ID"));
     assert_eq!(value["refusals_framed"], true);
     assert_ne!(value["tag"], "v999.0.0");

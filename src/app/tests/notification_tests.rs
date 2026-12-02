@@ -528,8 +528,7 @@ fn auto_dismiss_does_not_drop_focused_choice_prompt() {
 fn disabled_notification_writes_explicit_terminal_outcome() {
     let mut h = HostHarness::new();
     h.app.notifications_enabled = false;
-    let response = tempfile::NamedTempFile::new().expect("response file");
-    let response_path = response.path().to_string_lossy().into_owned();
+    let response_path = crate::testing::reply::expect("disabled");
     let queued = h.app.enqueue_notification(
         crate::app::notifications::NotifySource::Cli,
         PendingNotification {
@@ -543,7 +542,7 @@ fn disabled_notification_writes_explicit_terminal_outcome() {
     assert!(!queued);
     assert!(h.app.pending_notifications.is_empty());
     assert_eq!(
-        std::fs::read_to_string(response_path).expect("terminal response"),
+        crate::testing::reply::read_to_string(&response_path).expect("terminal response"),
         crate::app::notifications::NOTIFY_OUTCOME_DISABLED
     );
 }
@@ -554,8 +553,7 @@ fn disabled_notification_writes_explicit_terminal_outcome() {
 fn source_exit_resolves_interactive_prompt() {
     let mut h = HostHarness::new();
     let pane_id = h.add_test_pane();
-    let response = tempfile::NamedTempFile::new().expect("response file");
-    let response_path = response.path().to_string_lossy().into_owned();
+    let response_path = crate::testing::reply::expect("source-ended");
     h.app.pending_notifications.push(PendingNotification {
         notify_id: "source-ended-choice".into(),
         sender_pane_id: pane_id,
@@ -568,7 +566,7 @@ fn source_exit_resolves_interactive_prompt() {
 
     assert!(h.app.pending_notifications.is_empty());
     assert_eq!(
-        std::fs::read_to_string(response_path).expect("terminal response"),
+        crate::testing::reply::read_to_string(&response_path).expect("terminal response"),
         crate::app::notifications::NOTIFY_OUTCOME_SOURCE_ENDED
     );
 }
