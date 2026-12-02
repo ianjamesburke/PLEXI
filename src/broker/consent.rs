@@ -230,6 +230,15 @@ impl ConsentGuard {
         self.last_shown_pass = None;
     }
 
+    /// The person opened the surface themselves on real input (stint 1954):
+    /// nothing appeared by surprise, so it is armed at once.
+    pub(crate) fn focus_armed(&mut self, request: u64, now: Instant) {
+        log::info!("consent_guard: person-opened request {request} armed at once");
+        self.request = Some(request);
+        self.since = Some(now.checked_sub(ARM_DELAY).unwrap_or(now));
+        self.last_shown_pass = None;
+    }
+
     /// The surface no longer shows a request.
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
