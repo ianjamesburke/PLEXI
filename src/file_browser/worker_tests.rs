@@ -1,0 +1,355 @@
+//! Stint 1935: listing, paste, cut and duplicate run on workers drained in
+//! host logic, and a cut onto another volume copies, verifies, then removes.
+
+use super::jobs::{FileJob, JobKind};
+use super::{FileBrowserView, FileOperation, FileOperationClipboard};
+use crate::file_browser::ExplorerPrefs;
+use std::path::{Path, PathBuf};
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn listed_names(view: &FileBrowserView) -> Vec<String> {
+    let mut names: Vec<String> = view.entries.iter().map(|e| e.name.clone()).collect();
+    names.sort();
+    names
+}
+
+fn exdev(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+}
+
+fn mismatch(_: &Path, _: &Path) -> Result<(), String> {
+    Err("the sizes differ".to_string())
+}
+
+/// Opening and navigating never read the folder on the calling thread: the
+/// pane shows the new folder with nothing listed yet, and the entries arrive
+/// from a worker thread when host logic drains it.
+#[test]
+fn listing_never_runs_on_the_ui_thread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("top.txt"), b"x").expect("write top");
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir sub");
+    std::fs::write(sub.join("inner.txt"), b"x").expect("write inner");
+
+    let mut view = FileBrowserView::with_prefs(dir.path().to_path_buf(), &ExplorerPrefs::default());
+    assert!(
+        view.entries.is_empty(),
+        "opening read the folder synchronously"
+    );
+    assert!(view.is_loading(), "a new folder shows its loading state");
+    view.settle();
+    assert_eq!(listed_names(&view), vec!["sub", "top.txt"]);
+    let reader = view.last_listing_thread.expect("listing thread recorded");
+    assert_ne!(
+        reader,
+        std::thread::current().id(),
+        "listing ran on the UI thread"
+    );
+
+    view.navigate_into(sub.clone());
+    assert_eq!(view.cwd, sub, "the path bar moves at once");
+    assert!(
+        view.entries.is_empty(),
+        "navigate read the folder synchronously"
+    );
+    assert!(view.is_loading());
+    view.settle();
+    assert_eq!(listed_names(&view), vec!["inner.txt"]);
+    assert_ne!(
+        view.last_listing_thread.expect("listing thread recorded"),
+        std::thread::current().id()
+    );
+
+    view.navigate_up();
+    assert!(view.entries.is_empty() && view.is_loading());
+    view.settle();
+    assert_eq!(
+        view.selected_entry().map(|entry| entry.name.clone()),
+        Some("sub".to_string()),
+        "Up still selects the folder it left once the listing lands"
+    );
+}
+
+/// A listing that finishes after the Explorer moved on is dropped: the
+/// newer folder's entries are never replaced by the older folder's.
+#[test]
+fn a_late_listing_never_replaces_a_newer_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let older = dir.path().join("older");
+    let newer = dir.path().join("newer");
+    std::fs::create_dir(&older).expect("mkdir older");
+    std::fs::create_dir(&newer).expect("mkdir newer");
+    std::fs::write(older.join("old.txt"), b"x").expect("write old");
+    std::fs::write(newer.join("new.txt"), b"x").expect("write new");
+
+    let mut view = FileBrowserView::new(dir.path().to_path_buf());
+    view.navigate_into(older);
+    let late = view
+        .listing_task
+        .take_worker_for_test()
+        .expect("the older listing started at once");
+    view.navigate_into(newer.clone());
+    late.join().expect("older listing thread");
+    // The older listing's answer is waiting; draining must drop it.
+    view.settle();
+    assert_eq!(view.cwd, newer);
+    assert_eq!(listed_names(&view), vec!["new.txt"]);
+}
+
+/// Paste starts a worker and returns at once with its in-progress state; the
+/// copy runs on another thread and its result is applied when drained. A
+/// second paste while the first runs is refused with a reason.
+#[test]
+fn paste_never_runs_on_the_ui_thread() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("folder");
+    std::fs::create_dir(&folder).expect("mkdir folder");
+    for index in 0..20 {
+        std::fs::write(folder.join(format!("{index}.txt")), b"data").expect("write");
+    }
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Copy,
+        paths: vec![folder.clone()],
+    });
+
+    view.start_paste().expect("paste starts");
+    assert_eq!(view.operation_running(), Some(JobKind::Copy));
+    assert!(
+        view.status_note()
+            .is_some_and(|note| note.starts_with("Pasting")),
+        "{:?}",
+        view.status_note()
+    );
+    let refused = view.start_paste().expect_err("a second paste waits");
+    assert!(refused.contains("still running"), "{refused}");
+    let duplicate = view
+        .start_duplicate(vec![folder.clone()])
+        .expect_err("duplicate waits too");
+    assert!(duplicate.contains("still running"), "{duplicate}");
+
+    view.settle();
+    assert_eq!(view.operation_running(), None);
+    assert_ne!(
+        view.last_operation_thread
+            .expect("operation thread recorded"),
+        std::thread::current().id(),
+        "the copy ran on the UI thread"
+    );
+    assert_eq!(names_in(&dst.path().join("folder")).len(), 20);
+    assert_eq!(listed_names(&view), vec!["folder"]);
+    assert_eq!(
+        view.selected_entry().map(|entry| entry.path.clone()),
+        Some(dst.path().join("folder"))
+    );
+}
+
+/// Closing the pane while an operation runs neither crashes nor strands the
+/// worker: the thread finishes the operation and exits.
+#[test]
+fn closing_the_pane_mid_operation_lets_the_worker_finish_and_exit() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    std::fs::write(src.path().join("doc.txt"), b"mine").expect("write");
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Copy,
+        paths: vec![src.path().join("doc.txt")],
+    });
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    view.job_gate = Some(gate);
+    view.start_paste().expect("paste starts");
+    let worker = view
+        .operation_task
+        .take_worker_for_test()
+        .expect("the paste started at once");
+    drop(view);
+    open_gate.send(()).expect("the worker waits on the gate");
+    worker.join().expect("the worker exits cleanly");
+    assert_eq!(std::fs::read(dst.path().join("doc.txt")).unwrap(), b"mine");
+}
+
+/// A cut whose rename fails with EXDEV (another volume) copies the item,
+/// verifies the copy, then removes the source.
+#[test]
+fn exdev_cut_copies_verifies_then_removes() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    std::fs::write(src.path().join("doc.txt"), b"mine").expect("write doc");
+    let folder = src.path().join("proj");
+    std::fs::create_dir_all(folder.join("nested")).expect("mkdir");
+    std::fs::write(folder.join("a.txt"), b"aaa").expect("write a");
+    std::fs::write(folder.join("nested").join("b.txt"), b"bb").expect("write b");
+
+    let mut job = FileJob::paste(
+        FileOperation::Cut,
+        vec![src.path().join("doc.txt"), folder.clone()],
+        dst.path().to_path_buf(),
+    );
+    job.rename = exdev;
+    let outcome = job.run(&mut |_| {});
+
+    assert_eq!(outcome.failure, None);
+    assert_eq!(
+        outcome.created,
+        vec![dst.path().join("doc.txt"), dst.path().join("proj")]
+    );
+    assert_eq!(std::fs::read(dst.path().join("doc.txt")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read(dst.path().join("proj").join("nested").join("b.txt")).unwrap(),
+        b"bb"
+    );
+    assert!(names_in(src.path()).is_empty(), "both sources removed");
+}
+
+/// The same EXDEV cut through the Explorer's own worker: the clipboard is
+/// emptied and the moved item is listed and selected.
+#[test]
+fn exdev_cut_through_the_worker_moves_the_item() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    std::fs::write(src.path().join("doc.txt"), b"mine").expect("write doc");
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Cut,
+        paths: vec![src.path().join("doc.txt")],
+    });
+    view.rename_for_jobs = exdev;
+    let moved = view.paste_into_current_dir().expect("cut lands");
+    assert_eq!(moved, vec![dst.path().join("doc.txt")]);
+    assert!(!src.path().join("doc.txt").exists());
+    assert!(view.operation_clipboard.is_none(), "nothing left to paste");
+    assert_eq!(listed_names(&view), vec!["doc.txt"]);
+}
+
+/// A copy that fails verification is removed and the source stays where it
+/// was, still on the clipboard for a retry.
+#[test]
+fn failed_verify_leaves_source() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("proj");
+    std::fs::create_dir(&folder).expect("mkdir");
+    std::fs::write(folder.join("a.txt"), b"aaa").expect("write a");
+
+    let mut job = FileJob::paste(
+        FileOperation::Cut,
+        vec![folder.clone()],
+        dst.path().to_path_buf(),
+    );
+    job.rename = exdev;
+    job.verify = mismatch;
+    let outcome = job.run(&mut |_| {});
+
+    let failure = outcome.failure.expect("verify failed");
+    assert!(failure.contains("did not match"), "{failure}");
+    assert!(failure.contains("original is untouched"), "{failure}");
+    assert!(outcome.created.is_empty());
+    assert!(
+        outcome.done_sources.is_empty(),
+        "the source stays on the clipboard"
+    );
+    assert!(
+        names_in(dst.path()).is_empty(),
+        "the partial copy was removed"
+    );
+    assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"aaa");
+}
+
+/// The real verification catches a size change and a missing entry, and
+/// accepts an identical tree.
+#[test]
+fn verify_copy_compares_sizes_and_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let make = |name: &str, files: &[(&str, &[u8])]| -> PathBuf {
+        let root = dir.path().join(name);
+        std::fs::create_dir(&root).expect("mkdir");
+        for (file, body) in files {
+            std::fs::write(root.join(file), body).expect("write");
+        }
+        root
+    };
+    let original = make("original", &[("a.txt", b"aaa"), ("b.txt", b"bb")]);
+    let same = make("same", &[("a.txt", b"xyz"), ("b.txt", b"yy")]);
+    let shorter = make("shorter", &[("a.txt", b"aa"), ("b.txt", b"bb")]);
+    let missing = make("missing", &[("a.txt", b"aaa")]);
+
+    FileJob::verify_copy(&original, &same).expect("same sizes and names verify");
+    let size = FileJob::verify_copy(&original, &shorter).expect_err("size differs");
+    assert!(size.contains("a.txt"), "{size}");
+    let count = FileJob::verify_copy(&original, &missing).expect_err("entry missing");
+    assert!(count.contains("2") && count.contains("1"), "{count}");
+}
+
+/// A cut whose verified copy cannot remove its source reports that both now
+/// exist and drops the source from the clipboard so a retry cannot copy it
+/// a second time.
+#[cfg(unix)]
+#[test]
+fn exdev_cut_that_cannot_remove_the_source_says_both_exist() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let locked = src.path().join("locked");
+    std::fs::create_dir(&locked).expect("mkdir locked");
+    std::fs::write(locked.join("doc.txt"), b"mine").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+
+    let mut job = FileJob::paste(
+        FileOperation::Cut,
+        vec![locked.join("doc.txt")],
+        dst.path().to_path_buf(),
+    );
+    job.rename = exdev;
+    let outcome = job.run(&mut |_| {});
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let failure = outcome.failure.expect("removal failed");
+    assert!(
+        failure.contains("could not remove the original"),
+        "{failure}"
+    );
+    assert_eq!(outcome.created, vec![dst.path().join("doc.txt")]);
+    assert_eq!(outcome.done_sources, vec![locked.join("doc.txt")]);
+    assert_eq!(std::fs::read(dst.path().join("doc.txt")).unwrap(), b"mine");
+    assert!(locked.join("doc.txt").exists());
+}
+
+/// Staging a new Copy or Cut while a cut runs keeps the new staging: the
+/// finished cut only trims the clipboard it started from.
+#[test]
+fn a_cut_finishing_late_keeps_a_newer_staging() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    std::fs::write(src.path().join("doc.txt"), b"mine").expect("write");
+    std::fs::write(src.path().join("other.txt"), b"other").expect("write");
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Cut,
+        paths: vec![src.path().join("doc.txt")],
+    });
+    view.start_paste().expect("cut starts");
+    view.stage_paths(FileOperation::Copy, vec![src.path().join("other.txt")]);
+    view.settle();
+    assert_eq!(
+        view.staged_paths(),
+        Some(vec![src.path().join("other.txt")]),
+        "the newer staging survives"
+    );
+}

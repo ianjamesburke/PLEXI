@@ -2,10 +2,15 @@ mod commands;
 mod history;
 pub(crate) mod helpers;
 mod icons;
+mod jobs;
+mod listing;
 mod preview;
+mod task;
 pub mod intent;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod worker_tests;
 
 /// Re-exported so the host open resolver (`plugin::canvas_bindings`) can use the
 /// same media classification the File Explorer does (#2283).
@@ -35,7 +40,9 @@ use helpers::{
     ColumnConfig, ColumnModel, DirStats, TextPreview,
 };
 use icons::paint_entry_icon;
-use preview::PreviewTask;
+use jobs::{FileJob, JobKind, JobOutcome};
+use listing::Listing;
+use task::BackgroundTask;
 
 const DETAILS_TABLE_MIN_WIDTH: f32 = 560.0;
 const INSPECTOR_MIN_WIDTH: f32 = 920.0;
@@ -502,7 +509,22 @@ pub(crate) fn explorer_shortcut_rows() -> Vec<(&'static str, Vec<Vec<&'static st
 
 pub struct FileBrowserView {
     pub cwd: PathBuf,
+    /// `raw_entries` filtered and sorted for the preferences: the rows.
     entries: Vec<Entry>,
+    /// Every entry of `listed_dir`, as the listing worker read it.
+    raw_entries: Vec<Entry>,
+    /// The folder `raw_entries` lists. Not `cwd` while its listing loads.
+    listed_dir: Option<PathBuf>,
+    /// Reads folders off the UI thread (stint 1935); the latest request wins.
+    listing_task: BackgroundTask<PathBuf, Listing>,
+    /// Where the selection goes when the requested listing lands.
+    listing_select: Option<ListingSelect>,
+    /// Paste, cut and duplicate, one at a time, off the UI thread.
+    operation_task: BackgroundTask<FileJob, JobOutcome>,
+    /// The operation running now and its item count, for the status bar.
+    running_job: Option<(JobKind, usize)>,
+    /// What the last finished operation did, for the status bar.
+    operation_note: Option<String>,
     selected: usize,
     multi_selected: BTreeSet<PathBuf>,
     selection_anchor: Option<usize>,
@@ -518,17 +540,17 @@ pub struct FileBrowserView {
     preview_texture_path: Option<PathBuf>,
     preview_size: Option<[usize; 2]>,
     preview_error: Option<String>,
-    image_preview_task: PreviewTask<egui::ColorImage>,
+    image_preview_task: BackgroundTask<PathBuf, egui::ColorImage>,
     image_preview_ctx: Option<egui::Context>,
     // Dir preview
     dir_preview_path: Option<PathBuf>,
     dir_preview_stats: Option<DirStats>,
-    dir_preview_task: PreviewTask<DirStats>,
+    dir_preview_task: BackgroundTask<PathBuf, DirStats>,
     // Text preview
     text_preview_path: Option<PathBuf>,
     text_preview: Option<TextPreview>,
     text_preview_error: Option<String>,
-    text_preview_task: PreviewTask<TextPreview>,
+    text_preview_task: BackgroundTask<PathBuf, TextPreview>,
     inspector_open: bool,
     inspector_width: f32,
     quick_look_open: bool,
@@ -585,6 +607,33 @@ pub struct FileBrowserView {
     /// In tests: captures the last rendered status-bar geometry for alignment assertions.
     #[cfg(test)]
     pub(crate) last_status_bar_layout: Option<StatusBarLayout>,
+    /// In tests: the thread that read the last listing applied.
+    #[cfg(test)]
+    last_listing_thread: Option<std::thread::ThreadId>,
+    /// In tests: the thread that ran the last operation applied.
+    #[cfg(test)]
+    last_operation_thread: Option<std::thread::ThreadId>,
+    /// In tests: what the last operation applied returned.
+    #[cfg(test)]
+    last_operation_result: Option<Result<Vec<PathBuf>, String>>,
+    /// In tests: the rename the next operation's cut uses.
+    #[cfg(test)]
+    rename_for_jobs: fn(&Path, &Path) -> std::io::Result<()>,
+    /// In tests: holds the next operation until the test opens it.
+    #[cfg(test)]
+    job_gate: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Where the selection goes when a requested listing lands.
+enum ListingSelect {
+    /// The entry the user had selected; its row may move.
+    Keep(PathBuf),
+    /// The entry with this name: the folder the Explorer came up from.
+    Name(String),
+    /// What an operation created: the first is selected, all if several.
+    Created(Vec<PathBuf>),
+    /// A restored row.
+    Index(usize),
 }
 
 #[cfg(test)]
@@ -619,6 +668,9 @@ enum PasteStepError {
     /// Another writer took the chosen name first; nothing was written.
     NameTaken,
     Failed(String),
+    /// A cross-volume move copied and verified the item but could not
+    /// remove the original (stint 1935).
+    CopiedNotRemoved(String),
 }
 
 impl PasteStepError {
@@ -627,7 +679,7 @@ impl PasteStepError {
             Self::NameTaken => format!(
                 "Every free name was taken while pasting ({PASTE_NAME_ATTEMPTS} tried); nothing was overwritten"
             ),
-            Self::Failed(message) => message,
+            Self::Failed(message) | Self::CopiedNotRemoved(message) => message,
         }
     }
 }
@@ -774,9 +826,12 @@ fn move_to_system_trash(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 impl FileBrowserView {
+    /// An Explorer on `cwd` with its first listing applied.
     #[cfg(test)]
     pub fn new(cwd: PathBuf) -> Self {
-        Self::with_prefs(cwd, &ExplorerPrefs::default())
+        let mut app = Self::with_prefs(cwd, &ExplorerPrefs::default());
+        app.settle();
+        app
     }
 
     /// An Explorer on `cwd` showing the host's current preferences.
@@ -785,6 +840,13 @@ impl FileBrowserView {
         let mut app = Self {
             cwd,
             entries: Vec::new(),
+            raw_entries: Vec::new(),
+            listed_dir: None,
+            listing_task: BackgroundTask::new("listing", listing::list_dir),
+            listing_select: None,
+            operation_task: BackgroundTask::new("operation", FileJob::work),
+            running_job: None,
+            operation_note: None,
             selected: 0,
             multi_selected: BTreeSet::new(),
             selection_anchor: None,
@@ -800,15 +862,15 @@ impl FileBrowserView {
             preview_texture_path: None,
             preview_size: None,
             preview_error: None,
-            image_preview_task: PreviewTask::default(),
+            image_preview_task: BackgroundTask::new("preview", preview::read_image),
             image_preview_ctx: None,
             dir_preview_path: None,
             dir_preview_stats: None,
-            dir_preview_task: PreviewTask::default(),
+            dir_preview_task: BackgroundTask::new("preview", preview::read_dir),
             text_preview_path: None,
             text_preview: None,
             text_preview_error: None,
-            text_preview_task: PreviewTask::default(),
+            text_preview_task: BackgroundTask::new("preview", preview::read_text),
             inspector_open: false,
             inspector_width: INSPECTOR_DEFAULT_WIDTH,
             quick_look_open: false,
@@ -845,13 +907,18 @@ impl FileBrowserView {
             last_copied_path: None,
             #[cfg(test)]
             last_status_bar_layout: None,
+            #[cfg(test)]
+            last_listing_thread: None,
+            #[cfg(test)]
+            last_operation_thread: None,
+            #[cfg(test)]
+            last_operation_result: None,
+            #[cfg(test)]
+            rename_for_jobs: rename_no_replace,
+            #[cfg(test)]
+            job_gate: None,
         };
-        app.refresh();
-        log::info!(
-            "file_browser: initial listing populated cwd={} entries={}",
-            app.cwd.display(),
-            app.entries.len()
-        );
+        app.request_listing();
         app
     }
 
@@ -867,73 +934,164 @@ impl FileBrowserView {
         (DETAILS_HEADER_H * self.font_scale()).round()
     }
 
+    /// Re-read `cwd` on the listing worker. What is shown stays until the
+    /// new listing lands, with the same entry selected.
     fn refresh(&mut self) {
-        self.entries.clear();
-        self.listing_error = None;
         self.error = None;
-        match fs::read_dir(&self.cwd) {
-            Ok(dir) => {
-                let mut entries: Vec<Entry> = dir
-                    .filter_map(|e| {
-                        let e = e.ok()?;
-                        let name = e.file_name().to_string_lossy().to_string();
-                        let path = e.path();
-                        let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                        if name.starts_with('.') && !self.columns.prefs.show_hidden {
-                            return None;
-                        }
-                        let meta = e.metadata().ok();
-                        let size_bytes =
-                            meta.as_ref()
-                                .and_then(|m| if is_dir { None } else { Some(m.len()) });
-                        let modified = meta.as_ref().and_then(|m| m.modified().ok());
-                        let created = meta.as_ref().and_then(|m| m.created().ok());
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase());
-                        let permissions = meta
-                            .as_ref()
-                            .map(|m| {
-                                if m.permissions().readonly() {
-                                    "ro"
-                                } else {
-                                    "rw"
-                                }
-                            })
-                            .unwrap_or("?");
-                        let is_image = ext.as_deref().is_some_and(helpers::is_image_extension);
-                        Some(Entry {
-                            name,
-                            path,
-                            is_dir,
-                            is_image,
-                            size_bytes,
-                            modified,
-                            created,
-                            extension: ext,
-                            permissions: permissions.to_string(),
-                        })
-                    })
-                    .collect();
+        self.request_listing();
+    }
 
-                let prefs = &self.columns.prefs;
-                sort_entries(&mut entries, prefs.sort, prefs.folders_first);
-                self.entries = entries;
-                self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-                let live_paths = self
-                    .entries
-                    .iter()
-                    .map(|entry| entry.path.clone())
-                    .collect::<BTreeSet<_>>();
-                self.multi_selected.retain(|path| live_paths.contains(path));
+    /// `refresh`, then select `paths` (something just created) once listed.
+    fn refresh_selecting(&mut self, paths: Vec<PathBuf>) {
+        self.refresh();
+        if !paths.is_empty() {
+            self.listing_select = Some(ListingSelect::Created(paths));
+        }
+    }
+
+    fn request_listing(&mut self) {
+        log::debug!("file_browser: listing requested cwd={}", self.cwd.display());
+        self.listing_task.request(self.cwd.clone());
+    }
+
+    /// Show `dir` at once, with nothing listed until its listing lands
+    /// (the loading state), then place the selection by `select`.
+    fn show_folder(&mut self, dir: PathBuf, select: Option<ListingSelect>) {
+        log::info!(
+            "file_browser: showing '{}'; listing on the worker",
+            dir.display()
+        );
+        self.cwd = dir;
+        self.entries.clear();
+        self.raw_entries.clear();
+        self.listed_dir = None;
+        self.listing_error = None;
+        self.operation_note = None;
+        self.selected = 0;
+        self.listing_select = select;
+        self.refresh();
+    }
+
+    /// The folder shown is still being read.
+    fn is_loading(&self) -> bool {
+        self.listing_error.is_none() && self.listed_dir.as_ref() != Some(&self.cwd)
+    }
+
+    /// Drain the listing worker. True when a listing was applied.
+    fn service_listing(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let Some(answer) = self.listing_task.service(wake) else {
+            return false;
+        };
+        let listing = answer.unwrap_or_else(|error| Listing {
+            dir: self.cwd.clone(),
+            entries: Err(error),
+            #[cfg(test)]
+            read_on: std::thread::current().id(),
+        });
+        self.apply_listing(listing);
+        true
+    }
+
+    fn apply_listing(&mut self, listing: Listing) {
+        if listing.dir != self.cwd {
+            log::info!(
+                "file_browser: dropped a listing of '{}'; the Explorer shows '{}'",
+                listing.dir.display(),
+                self.cwd.display()
+            );
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.last_listing_thread = Some(listing.read_on);
+        }
+        let same_folder = self.listed_dir.as_ref() == Some(&listing.dir);
+        let keep = if same_folder {
+            self.selected_entry_or_hit().map(|entry| entry.path)
+        } else {
+            None
+        };
+        self.listed_dir = Some(listing.dir);
+        match listing.entries {
+            Ok(entries) => {
+                self.listing_error = None;
+                self.raw_entries = entries;
             }
-            Err(e) => {
-                log::info!(
-                    "file_browser: listing failed to read directory cwd={}: {e}",
-                    self.cwd.display()
-                );
-                self.listing_error = Some(format!("Cannot read directory: {e}"));
+            Err(error) => {
+                self.listing_error = Some(error);
+                self.raw_entries.clear();
+            }
+        }
+        let select = self.listing_select.take().or(keep.map(ListingSelect::Keep));
+        self.rebuild_entries(select);
+        log::info!(
+            "file_browser: listing applied cwd={} entries={}",
+            self.cwd.display(),
+            self.entries.len()
+        );
+    }
+
+    /// Filter and sort the listed entries for the preferences, refresh the
+    /// filter's results, then place the selection by `select`.
+    fn rebuild_entries(&mut self, select: Option<ListingSelect>) {
+        let scroll = self.pending_scroll;
+        let prefs = &self.columns.prefs;
+        let mut entries: Vec<Entry> = self
+            .raw_entries
+            .iter()
+            .filter(|entry| prefs.show_hidden || !entry.name.starts_with('.'))
+            .cloned()
+            .collect();
+        sort_entries(&mut entries, prefs.sort, prefs.folders_first);
+        self.entries = entries;
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        let live_paths = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<BTreeSet<_>>();
+        self.multi_selected.retain(|path| live_paths.contains(path));
+        if self.in_search {
+            // Search rows are ordered hits, not entries: pin the kept file so
+            // this rewalk and its background phases keep it selected.
+            if let Some(ListingSelect::Keep(path)) = &select {
+                self.search_pinned_path = Some(path.clone());
+            }
+            let shallow = self.shallow_walk_entries();
+            let hidden =
+                crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
+            self.search_session
+                .update_query(&self.cwd, hidden, &self.search_query, &shallow, true);
+            self.apply_search_results_update();
+        }
+        match select {
+            None => {}
+            Some(ListingSelect::Keep(path)) => {
+                if !self.in_search {
+                    self.select_path(&path);
+                }
+                // Keeping a selection never scrolls: the user may be
+                // looking elsewhere.
+                self.pending_scroll = scroll;
+            }
+            Some(ListingSelect::Name(name)) => {
+                if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+                    self.selected = index;
+                }
+            }
+            Some(ListingSelect::Created(paths)) => {
+                if let Some(first) = paths.first() {
+                    self.select_path(first);
+                }
+                if paths.len() > 1 {
+                    self.multi_selected = paths.into_iter().collect();
+                }
+            }
+            Some(ListingSelect::Index(index)) => {
+                self.selected = index.min(self.entries.len().saturating_sub(1));
             }
         }
     }
@@ -960,18 +1118,6 @@ impl FileBrowserView {
             .iter()
             .filter_map(|hit| self.entries.iter().position(|e| e.path == hit.path))
             .collect();
-    }
-
-    fn refresh_preserving_filter(&mut self) {
-        self.refresh();
-        if self.in_search {
-            let shallow = self.shallow_walk_entries();
-            let hidden =
-                crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
-            self.search_session
-                .update_query(&self.cwd, hidden, &self.search_query, &shallow, true);
-            self.apply_search_results_update();
-        }
     }
 
     /// Place the selection after the hits for the unchanged query were
@@ -1040,38 +1186,21 @@ impl FileBrowserView {
             return false;
         }
         log::info!("file_browser: preferences {:?} -> {prefs:?}", self.columns.prefs);
+        let keep = self.selected_entry_or_hit().map(|entry| entry.path);
         self.columns.prefs = prefs.clone();
-        self.refresh_keeping_selection();
+        // The listing holds hidden entries too: no read is needed.
+        self.rebuild_entries(keep.map(ListingSelect::Keep));
         true
     }
 
+    /// Something outside the Explorer changed `cwd`. Unlike `refresh`, an
+    /// error on screen stays: it may be what the change was about.
     fn refresh_after_external_change(&mut self) {
-        self.refresh_keeping_selection();
         log::info!(
-            "file_browser: listing refreshed after external change cwd={} entries={}",
-            self.cwd.display(),
-            self.entries.len()
+            "file_browser: relisting after external change cwd={}",
+            self.cwd.display()
         );
-    }
-
-    /// Refresh, keeping the selected path selected (the index alone would
-    /// drift when a row lands above it) and the filter intact. Does not
-    /// scroll: the user may be looking elsewhere.
-    fn refresh_keeping_selection(&mut self) {
-        let selected_path = self.selected_entry_or_hit().map(|entry| entry.path);
-        let scroll = self.pending_scroll;
-        if self.in_search {
-            // Search rows are ordered hits, not directory entries: pin the
-            // file so this rewalk and its background phases keep it selected.
-            self.search_pinned_path = selected_path;
-            self.refresh_preserving_filter();
-        } else {
-            self.refresh_preserving_filter();
-            if let Some(path) = selected_path {
-                self.select_path(&path);
-            }
-        }
-        self.pending_scroll = scroll;
+        self.request_listing();
     }
 
     fn navigate_into(&mut self, path: PathBuf) {
@@ -1084,9 +1213,7 @@ impl FileBrowserView {
         if path != self.cwd {
             self.history.visit(self.cwd.clone());
         }
-        self.cwd = path;
-        self.selected = 0;
-        self.refresh();
+        self.show_folder(path, None);
         self.pending_scroll = true;
         self.clear_multi_selection();
     }
@@ -1132,14 +1259,7 @@ impl FileBrowserView {
                 .insert(self.cwd.clone(), entry.name.clone());
         }
         let restore_name = self.directory_selection_memory.get(&target).cloned();
-        self.cwd = target;
-        self.selected = 0;
-        self.refresh();
-        if let Some(name) = restore_name {
-            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                self.selected = idx;
-            }
-        }
+        self.show_folder(target, restore_name.map(ListingSelect::Name));
         self.pending_scroll = true;
         self.clear_multi_selection();
     }
@@ -1187,18 +1307,11 @@ impl FileBrowserView {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string());
             self.history.visit(self.cwd.clone());
-            self.cwd = parent;
-            self.selected = 0;
-            self.refresh();
             let restore_name = self
                 .directory_selection_memory
-                .remove(&self.cwd)
+                .remove(&parent)
                 .or(leaving_name);
-            if let Some(name) = restore_name {
-                if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                    self.selected = idx;
-                }
-            }
+            self.show_folder(parent, restore_name.map(ListingSelect::Name));
             self.pending_scroll = true;
         }
     }
@@ -1557,6 +1670,7 @@ impl FileBrowserView {
                 if targets.is_empty() {
                     return Err("No items selected to move to Trash".to_string());
                 }
+                self.refuse_while_running("Move to Trash")?;
                 log::info!(
                     "file_browser: requested move to trash confirmation count={}",
                     targets.len()
@@ -1646,14 +1760,7 @@ impl FileBrowserView {
         }
         let restore_name = self.directory_selection_memory.get(&new_cwd).cloned();
         self.history.visit(self.cwd.clone());
-        self.cwd = new_cwd;
-        self.selected = 0;
-        self.refresh();
-        if let Some(name) = restore_name {
-            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                self.selected = idx;
-            }
-        }
+        self.show_folder(new_cwd, restore_name.map(ListingSelect::Name));
         self.pending_scroll = true;
     }
 
@@ -1669,7 +1776,7 @@ impl FileBrowserView {
         self.preview_error = None;
 
         self.image_preview_ctx = Some(ctx.clone());
-        self.image_preview_task.request(path);
+        self.image_preview_task.request(path.to_path_buf());
         ctx.request_repaint();
     }
 
@@ -1679,7 +1786,7 @@ impl FileBrowserView {
         }
         self.dir_preview_path = Some(path.to_path_buf());
         self.dir_preview_stats = None;
-        self.dir_preview_task.request(path);
+        self.dir_preview_task.request(path.to_path_buf());
         ctx.request_repaint();
     }
 
@@ -1690,7 +1797,7 @@ impl FileBrowserView {
         self.text_preview_path = Some(path.to_path_buf());
         self.text_preview = None;
         self.text_preview_error = None;
-        self.text_preview_task.request(path);
+        self.text_preview_task.request(path.to_path_buf());
         true
     }
 
@@ -1699,7 +1806,7 @@ impl FileBrowserView {
         wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
     ) -> bool {
         let mut changed = false;
-        if let Some(result) = self.image_preview_task.service(wake, preview::read_image) {
+        if let Some(result) = self.image_preview_task.service(wake) {
             let ctx = self.image_preview_ctx.take();
             match result {
                 Ok(image) => {
@@ -1716,11 +1823,11 @@ impl FileBrowserView {
             }
             changed = true;
         }
-        if let Some(result) = self.dir_preview_task.service(wake, preview::read_dir) {
+        if let Some(result) = self.dir_preview_task.service(wake) {
             self.dir_preview_stats = result.ok();
             changed = true;
         }
-        if let Some(result) = self.text_preview_task.service(wake, preview::read_text) {
+        if let Some(result) = self.text_preview_task.service(wake) {
             match result {
                 Ok(preview) => self.text_preview = Some(preview),
                 Err(error) => self.text_preview_error = Some(error),
@@ -1809,8 +1916,7 @@ impl FileBrowserView {
         })?;
         log::info!("file_browser: created folder '{}'", path.display());
         self.show_hidden_for(trimmed);
-        self.refresh_preserving_filter();
-        self.select_path(&path);
+        self.refresh_selecting(vec![path.clone()]);
         Ok(path)
     }
 
@@ -1838,8 +1944,7 @@ impl FileBrowserView {
             })?;
         self.show_hidden_for(trimmed);
         log::info!("file_browser: created file '{}'", path.display());
-        self.refresh_preserving_filter();
-        self.select_path(&path);
+        self.refresh_selecting(vec![path.clone()]);
         if open_in_editor {
             self.open_file(&path);
         }
@@ -1897,8 +2002,7 @@ impl FileBrowserView {
             source.display(),
             target.display()
         );
-        self.refresh_preserving_filter();
-        self.select_path(&target);
+        self.refresh_selecting(vec![target.clone()]);
         Ok(target)
     }
 
@@ -2176,7 +2280,7 @@ impl FileBrowserView {
             return Err(PasteStepError::Failed(error.message));
         }
         let err = error.message;
-        let message = match Self::remove_partial_copy(target) {
+        let message = match Self::remove_tree(target) {
             Ok(()) => {
                 log::info!(
                     "file_browser: removed partial copy '{}' after a failed paste",
@@ -2198,10 +2302,11 @@ impl FileBrowserView {
         Err(PasteStepError::Failed(message))
     }
 
-    /// Remove a partial copy this paste created. Never follows a symlink: a
-    /// copied link is removed as a link, and `remove_dir_all` does not
-    /// descend through links inside the folder.
-    fn remove_partial_copy(target: &Path) -> Result<(), String> {
+    /// Remove `target` and everything in it: a partial copy this paste
+    /// created, or the original of a verified cross-volume move. Never
+    /// follows a symlink: a link is removed as a link, and `remove_dir_all`
+    /// does not descend through links inside the folder.
+    fn remove_tree(target: &Path) -> Result<(), String> {
         let meta = fs::symlink_metadata(target).map_err(|err| err.to_string())?;
         if meta.file_type().is_dir() {
             fs::remove_dir_all(target)
@@ -2302,183 +2407,160 @@ impl FileBrowserView {
         }
     }
 
-    fn duplicate_paths(&mut self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
-        self.duplicate_paths_with(paths, &mut |_| {})
+    /// The operation running now.
+    fn operation_running(&self) -> Option<JobKind> {
+        self.running_job.map(|(kind, _)| kind)
     }
 
-    /// Copy each of `paths` beside itself under a free name, never replacing
-    /// anything, then select the copies. `target_chosen` is called after each
-    /// free name is chosen and before anything is written there, so tests can
-    /// race another writer into it (the paste's stint 1496 seam).
-    fn duplicate_paths_with(
-        &mut self,
-        paths: Vec<PathBuf>,
-        target_chosen: &mut dyn FnMut(&Path),
-    ) -> Result<Vec<PathBuf>, String> {
-        let mut created = Vec::new();
-        let mut failure = None;
-        for source in &paths {
-            let (Some(file_name), Some(parent)) = (
-                source.file_name().and_then(|name| name.to_str()),
-                source.parent(),
-            ) else {
-                continue;
-            };
-            let (stem, ext) = Self::name_parts(source, file_name);
-            let mut attempts = 0;
-            let (target, result) = loop {
-                let target = Self::duplicate_child_path(parent, stem, ext);
-                target_chosen(&target);
-                let result = Self::copy_to_new_path(source, &target);
-                attempts += 1;
-                match result {
-                    Err(PasteStepError::NameTaken) if attempts < PASTE_NAME_ATTEMPTS => {
-                        log::info!(
-                            "file_browser: '{}' was taken before the duplicate wrote it; trying the next name",
-                            target.display()
-                        );
-                    }
-                    other => break (target, other.map_err(PasteStepError::into_message)),
-                }
-            };
-            if let Err(err) = result {
-                failure = Some(err);
-                break;
-            }
-            created.push(target);
+    /// What the status bar says about operations: the one running, or what
+    /// the last one did.
+    fn status_note(&self) -> Option<String> {
+        match self.running_job {
+            Some((kind, count)) => Some(format!(
+                "{} {}\u{2026}",
+                kind.running(),
+                crate::ui::text::format_count_plural(count, "item", "items")
+            )),
+            None => self.operation_note.clone(),
         }
+    }
+
+    /// One file operation runs at a time: `title` waits for it.
+    fn refuse_while_running(&self, title: &str) -> Result<(), String> {
+        match self.running_job {
+            Some((kind, _)) => {
+                log::info!("file_browser: {title} refused while {kind:?} runs");
+                Err(format!(
+                    "{title} is unavailable: {}.",
+                    commands::OPERATION_RUNNING
+                ))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Paste what Copy or Cut staged into `cwd`, on the operation worker.
+    /// Returns at once; the status bar shows it running until it lands.
+    fn start_paste(&mut self) -> Result<(), String> {
+        let Some(clipboard) = self.operation_clipboard.clone() else {
+            return Ok(());
+        };
+        self.refuse_while_running("Paste")?;
+        let job = FileJob::paste(clipboard.operation, clipboard.paths, self.cwd.clone());
+        self.start_job(job);
+        Ok(())
+    }
+
+    /// Copy each of `paths` beside itself under a free name, on the
+    /// operation worker; the copies are selected when it lands.
+    fn start_duplicate(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.refuse_while_running("Duplicate")?;
+        self.start_job(FileJob::duplicate(paths, self.cwd.clone()));
+        Ok(())
+    }
+
+    fn start_job(&mut self, job: FileJob) {
+        let job = self.prepare_job(job);
         log::info!(
-            "file_browser: duplicated {} of {} path(s){}",
-            created.len(),
-            paths.len(),
-            if failure.is_some() {
-                " before a failure"
-            } else {
-                ""
-            }
+            "file_browser: {:?} started items={} folder='{}'",
+            job.kind,
+            job.sources.len(),
+            job.folder.display()
         );
-        for path in &created {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                self.show_hidden_for(name);
+        self.error = None;
+        self.operation_note = None;
+        self.running_job = Some((job.kind, job.sources.len()));
+        self.operation_task.request(job);
+    }
+
+    #[cfg(not(test))]
+    fn prepare_job(&mut self, job: FileJob) -> FileJob {
+        job
+    }
+
+    #[cfg(test)]
+    fn prepare_job(&mut self, mut job: FileJob) -> FileJob {
+        job.rename = self.rename_for_jobs;
+        job.gate = self.job_gate.take();
+        job
+    }
+
+    /// Drain the operation worker. True when an operation finished.
+    fn service_operation(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let Some(answer) = self.operation_task.service(wake) else {
+            return false;
+        };
+        let result = match answer {
+            Ok(outcome) => self.apply_job_outcome(outcome),
+            Err(error) => {
+                self.running_job = None;
+                Err(format!(
+                    "{error}. The operation may have finished in part; check the folder."
+                ))
+            }
+        };
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        #[cfg(test)]
+        {
+            self.last_operation_result = Some(result);
+        }
+        true
+    }
+
+    /// Show what a finished operation did: the clipboard loses what moved,
+    /// the folder is relisted with the new items selected, and a failure
+    /// names what was already done.
+    fn apply_job_outcome(&mut self, outcome: JobOutcome) -> Result<Vec<PathBuf>, String> {
+        #[cfg(test)]
+        {
+            self.last_operation_thread = Some(outcome.ran_on);
+        }
+        let JobOutcome {
+            kind,
+            folder,
+            sources,
+            created,
+            done_sources,
+            failure,
+            ..
+        } = outcome;
+        self.running_job = None;
+        if kind == JobKind::Cut {
+            self.trim_clipboard_after_cut(&sources, &done_sources);
+        }
+        if kind == JobKind::Duplicate {
+            for path in &created {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    self.show_hidden_for(name);
+                }
             }
         }
-        self.refresh_preserving_filter();
-        self.clear_multi_selection();
-        if let Some(first) = created.first() {
-            self.select_path(first);
-            if created.len() > 1 {
-                self.multi_selected = created.iter().cloned().collect();
-            }
+        if folder == self.cwd {
+            let select = if kind == JobKind::Duplicate {
+                self.clear_multi_selection();
+                created.clone()
+            } else {
+                created.first().cloned().into_iter().collect()
+            };
+            self.refresh_selecting(select);
         }
-        match failure {
+        let result = match failure {
             None => Ok(created),
             Some(err) if created.is_empty() => Err(err),
-            Some(err) => Err(format!(
+            Some(err) if kind == JobKind::Duplicate => Err(format!(
                 "{}. Already duplicated {} of {}.",
                 err.trim_end_matches('.'),
                 created.len(),
-                paths.len()
+                sources.len()
             )),
-        }
-    }
-
-    fn paste_into_current_dir(&mut self) -> Result<Vec<PathBuf>, String> {
-        self.paste_into_current_dir_with(&mut |_| {})
-    }
-
-    /// `paste_into_current_dir`, with `target_chosen` called after each free
-    /// name is chosen and before anything is written there. Tests use it to
-    /// race another writer into that name (stint 1496).
-    fn paste_into_current_dir_with(
-        &mut self,
-        target_chosen: &mut dyn FnMut(&Path),
-    ) -> Result<Vec<PathBuf>, String> {
-        let Some(clipboard) = self.operation_clipboard.clone() else {
-            return Ok(Vec::new());
-        };
-        for source in &clipboard.paths {
-            Self::ensure_not_pasting_into_itself(source, &self.cwd)?;
-        }
-        let mut created = Vec::new();
-        let mut moved = Vec::new();
-        let mut failure = None;
-        for source in &clipboard.paths {
-            let Some(file_name) = source.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let (stem, ext) = Self::name_parts(source, file_name);
-            // Every write below is exclusive: if another writer takes the
-            // chosen name first, nothing is replaced and the next free name
-            // is tried (stint 1496).
-            let mut attempts = 0;
-            let (target, result) = loop {
-                let target = Self::unique_child_path(&self.cwd, stem, ext);
-                target_chosen(&target);
-                let result = match clipboard.operation {
-                    FileOperation::Copy => Self::copy_to_new_path(source, &target),
-                    FileOperation::Cut => match rename_no_replace(source, &target) {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            Err(PasteStepError::NameTaken)
-                        }
-                        Err(err) => Err(PasteStepError::Failed(format!(
-                            "Unable to move '{}' to '{}': {err}",
-                            source.display(),
-                            target.display()
-                        ))),
-                    },
-                };
-                attempts += 1;
-                match result {
-                    Err(PasteStepError::NameTaken) if attempts < PASTE_NAME_ATTEMPTS => {
-                        log::info!(
-                            "file_browser: '{}' was taken before the paste wrote it; trying the next name",
-                            target.display()
-                        );
-                    }
-                    other => break (target, other.map_err(PasteStepError::into_message)),
-                }
-            };
-            if let Err(err) = result {
-                failure = Some(err);
-                break;
-            }
-            if clipboard.operation == FileOperation::Cut {
-                moved.push(source.clone());
-            }
-            created.push(target);
-        }
-        if clipboard.operation == FileOperation::Cut {
-            // Keep only the sources that did not move, so a retry after a
-            // failure does not reach for paths that already moved.
-            let remaining: Vec<PathBuf> = clipboard
-                .paths
-                .iter()
-                .filter(|path| !moved.contains(path))
-                .cloned()
-                .collect();
-            self.operation_clipboard = (!remaining.is_empty()).then_some(FileOperationClipboard {
-                operation: FileOperation::Cut,
-                paths: remaining,
-            });
-        }
-        log::info!(
-            "file_browser: pasted {} path(s) into '{}'{}",
-            created.len(),
-            self.cwd.display(),
-            if failure.is_some() {
-                " before a failure"
-            } else {
-                ""
-            }
-        );
-        self.refresh_preserving_filter();
-        if let Some(path) = created.first() {
-            self.select_path(path);
-        }
-        match failure {
-            None => Ok(created),
-            Some(err) if created.is_empty() => Err(err),
             Some(err) => {
                 let names: Vec<String> = created
                     .iter()
@@ -2490,6 +2572,108 @@ impl FileBrowserView {
                     err.trim_end_matches('.'),
                     names.join(", ")
                 ))
+            }
+        };
+        self.operation_note = result.as_ref().ok().map(|created| {
+            format!(
+                "{} {}",
+                kind.finished(),
+                crate::ui::text::format_count_plural(created.len(), "item", "items")
+            )
+        });
+        result
+    }
+
+    /// After a cut, keep only the sources that did not move, so a retry does
+    /// not reach for paths that already moved. A Copy or Cut staged while
+    /// the cut ran is the user's newer choice and stays as it is.
+    fn trim_clipboard_after_cut(&mut self, sources: &[PathBuf], done: &[PathBuf]) {
+        let unchanged = self.operation_clipboard.as_ref().is_some_and(|clipboard| {
+            clipboard.operation == FileOperation::Cut && clipboard.paths == sources
+        });
+        if !unchanged {
+            log::info!("file_browser: a new Copy or Cut was staged during the move; keeping it");
+            return;
+        }
+        let remaining: Vec<PathBuf> = sources
+            .iter()
+            .filter(|path| !done.contains(path))
+            .cloned()
+            .collect();
+        self.operation_clipboard = (!remaining.is_empty()).then_some(FileOperationClipboard {
+            operation: FileOperation::Cut,
+            paths: remaining,
+        });
+    }
+
+    /// Paste through the production worker and wait for its result.
+    #[cfg(test)]
+    fn paste_into_current_dir(&mut self) -> Result<Vec<PathBuf>, String> {
+        self.last_operation_result = None;
+        self.start_paste()?;
+        self.settle();
+        self.last_operation_result.take().unwrap_or(Ok(Vec::new()))
+    }
+
+    /// Duplicate through the production worker and wait for its result.
+    #[cfg(test)]
+    fn duplicate_paths(&mut self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        self.last_operation_result = None;
+        self.start_duplicate(paths)?;
+        self.settle();
+        self.last_operation_result.take().unwrap_or(Ok(Vec::new()))
+    }
+
+    /// `paste_into_current_dir` with the production job run on this thread,
+    /// so `target_chosen` can race another writer into each chosen name
+    /// before it is written (stint 1496).
+    #[cfg(test)]
+    fn paste_into_current_dir_with(
+        &mut self,
+        target_chosen: &mut dyn FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        let Some(clipboard) = self.operation_clipboard.clone() else {
+            return Ok(Vec::new());
+        };
+        self.refuse_while_running("Paste")?;
+        let job = self.prepare_job(FileJob::paste(
+            clipboard.operation,
+            clipboard.paths,
+            self.cwd.clone(),
+        ));
+        let result = self.apply_job_outcome(job.run(target_chosen));
+        self.settle();
+        result
+    }
+
+    /// `duplicate_paths` with the production job run on this thread; see
+    /// `paste_into_current_dir_with`.
+    #[cfg(test)]
+    fn duplicate_paths_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_chosen: &mut dyn FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        self.refuse_while_running("Duplicate")?;
+        let job = self.prepare_job(FileJob::duplicate(paths, self.cwd.clone()));
+        let result = self.apply_job_outcome(job.run(target_chosen));
+        self.settle();
+        result
+    }
+
+    /// Drain the listing and operation workers until neither has work,
+    /// blocking on each answer instead of sleeping.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) {
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
+            std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
+        loop {
+            self.service_operation(&wake);
+            self.service_listing(&wake);
+            let waited_operation = self.operation_task.wait();
+            let waited_listing = self.listing_task.wait();
+            if !waited_operation && !waited_listing {
+                return;
             }
         }
     }
@@ -2505,6 +2689,10 @@ impl FileBrowserView {
         if paths.is_empty() {
             return;
         }
+        if let Err(err) = self.refuse_while_running("Move to Trash") {
+            self.error = Some(err);
+            return;
+        }
         log::info!(
             "file_browser: requested move to trash confirmation count={}",
             paths.len()
@@ -2516,6 +2704,7 @@ impl FileBrowserView {
         let Some(operation) = self.pending_operation.take() else {
             return Ok(());
         };
+        self.refuse_while_running("Move to Trash")?;
         match operation {
             PendingFileOperation::MoveToTrash { paths } => {
                 move_to_system_trash(&paths)?;
@@ -2527,7 +2716,7 @@ impl FileBrowserView {
                 }
             }
         }
-        self.refresh_preserving_filter();
+        self.refresh();
         self.clear_multi_selection();
         Ok(())
     }
@@ -4094,6 +4283,13 @@ impl FileBrowserView {
                     },
                 );
                 let item_count_resp = ui.label(count_job);
+                if let Some(note) = self.status_note() {
+                    ui.label(
+                        egui::RichText::new(format!("\u{00b7} {note}"))
+                            .size(style::TEXT_HINT)
+                            .color(colors.text_dim),
+                    );
+                }
                 if show_inspector {
                     ui.label(
                         egui::RichText::new("\u{00b7} inspector visible")
@@ -4204,16 +4400,10 @@ impl FileBrowserView {
     }
 }
 
-impl View for FileBrowserView {
-    fn service_external(
-        &mut self,
-        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
-    ) -> bool {
-        let mut changed = self.search_session.service_external(wake);
-        if changed && self.in_search {
-            self.apply_search_results_update();
-        }
-        changed |= self.service_previews(wake);
+impl FileBrowserView {
+    /// Arm the watch on `cwd` (again when `cwd` moved), and relist when it
+    /// reports a change.
+    fn service_watch(&mut self, wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>) -> bool {
         if self.watch.as_ref().map(|(dir, _)| dir) != Some(&self.cwd) {
             self.watch = None;
             match crate::host::path_watch::PathWatch::new(
@@ -4226,21 +4416,36 @@ impl View for FileBrowserView {
                     log::info!("file_browser: watcher armed for cwd={}", self.cwd.display());
                     self.watch = Some((self.cwd.clone(), watch));
                 }
-                Err(e) => {
-                    log::warn!("file_browser: cannot watch {}: {e}", self.cwd.display());
-                    return changed;
-                }
+                Err(e) => log::warn!("file_browser: cannot watch {}: {e}", self.cwd.display()),
             }
-            return changed;
+            return false;
         }
         match &self.watch {
             Some((_, watch)) if watch.take_changed() => {
                 self.search_session.invalidate_cache();
                 self.refresh_after_external_change();
-                changed = true;
+                true
             }
-            _ => {}
+            _ => false,
         }
+    }
+}
+
+impl View for FileBrowserView {
+    fn service_external(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let mut changed = self.search_session.service_external(wake);
+        if changed && self.in_search {
+            self.apply_search_results_update();
+        }
+        changed |= self.service_previews(wake);
+        // An operation that lands requests a listing, and so may the
+        // watcher: both before the listing drain, so it starts this pass.
+        changed |= self.service_operation(wake);
+        changed |= self.service_watch(wake);
+        changed |= self.service_listing(wake);
         changed
     }
 
@@ -4323,6 +4528,17 @@ impl View for FileBrowserView {
                             ui.colored_label(
                                 colors.text_dim,
                                 egui::RichText::new(err).size(self.font_size),
+                            );
+                        },
+                    );
+                } else if self.is_loading() && self.entries.is_empty() && !self.in_search {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.colored_label(
+                                colors.text_dim,
+                                egui::RichText::new("Loading\u{2026}").size(self.font_size),
                             );
                         },
                     );
@@ -4713,7 +4929,7 @@ impl View for FileBrowserView {
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::Paste)) => {
-                if let Err(err) = self.paste_into_current_dir() {
+                if let Err(err) = self.start_paste() {
                     self.error = Some(err);
                 }
                 KeyDisposition::Consumed
@@ -4816,15 +5032,17 @@ impl View for FileBrowserView {
     }
 
     fn restore_state(&mut self, state: &serde_json::Value) {
-        if let Some(cwd) = state["cwd"].as_str() {
-            let path = PathBuf::from(cwd);
-            if path.is_dir() {
-                self.cwd = path;
-                self.refresh();
+        let select = state["selected"]
+            .as_u64()
+            .map(|sel| ListingSelect::Index(sel as usize));
+        match state["cwd"].as_str().map(PathBuf::from) {
+            Some(path) if path.is_dir() => self.show_folder(path, select),
+            _ if self.is_loading() => self.listing_select = select.or(self.listing_select.take()),
+            _ => {
+                if let Some(ListingSelect::Index(sel)) = select {
+                    self.selected = sel.min(self.entries.len().saturating_sub(1));
+                }
             }
-        }
-        if let Some(sel) = state["selected"].as_u64() {
-            self.selected = (sel as usize).min(self.entries.len().saturating_sub(1));
         }
         self.columns.restore_layout(&state["columns"]);
         if let Some(size) = state["font_size"].as_f64() {
@@ -5382,7 +5600,7 @@ mod tests {
             column: ColumnId::Name,
             direction: SortDirection::Asc,
         };
-        app.refresh();
+        app.rebuild_entries(None);
         (app, dir)
     }
 
@@ -5595,6 +5813,7 @@ mod tests {
         let (mut app, dir) = make_three_file_plugin();
 
         let consumed = run_handle_key(&mut app, ctrl_key(Key::D));
+        app.settle();
 
         assert!(consumed);
         assert!(dir.path().join("alpha copy.txt").exists());
@@ -5659,7 +5878,9 @@ mod tests {
         let root = dir.path().to_path_buf();
         app.select_path(&root.join("c"));
         app.navigate_into(root.join("c"));
+        app.settle();
         assert!(app.go_back());
+        app.settle();
         assert_eq!(app.selected_paths(), [root.join("c")]);
     }
 
@@ -5727,6 +5948,7 @@ mod tests {
         app.open_rename_modal();
         app.rename_buffer = "renamed.txt".to_string();
         app.confirm_rename_modal();
+        app.settle();
 
         assert!(!dir.path().join("alpha.txt").exists());
         assert!(dir.path().join("renamed.txt").exists());
@@ -5885,6 +6107,7 @@ mod tests {
             direction: SortDirection::Asc,
         };
         app.refresh();
+        app.settle();
 
         assert_eq!(app.entries.len(), 3);
         assert!(
@@ -5908,6 +6131,7 @@ mod tests {
         // Toggle show_hidden
         app.columns.prefs.show_hidden = true;
         app.refresh();
+        app.settle();
         assert_eq!(app.entries.len(), 4);
         assert!(app.entries.iter().any(|e| e.name == ".hidden.txt"));
     }
@@ -6335,6 +6559,7 @@ mod tests {
 
         // Trigger refresh
         app.refresh_after_external_change();
+        app.settle();
         assert!(
             app.entries.is_empty(),
             "entries must be cleared when directory is deleted"
@@ -6712,7 +6937,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_preserving_filter_rebuilds_search_indices_after_sort_change() {
+    fn relisting_rebuilds_search_indices_after_sort_change() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("aaa.txt"), b"a").expect("write a");
         std::fs::write(dir.path().join("bbb.txt"), b"b").expect("write b");
@@ -6722,6 +6947,7 @@ mod tests {
             direction: SortDirection::Asc,
         };
         app.refresh();
+        app.settle();
         app.in_search = true;
         app.search_query = "b".to_string();
         app.refilter();
@@ -6734,7 +6960,8 @@ mod tests {
             column: ColumnId::Name,
             direction: SortDirection::Desc,
         };
-        app.refresh_preserving_filter();
+        app.refresh();
+        app.settle();
 
         assert_eq!(
             app.selected_entry().map(|entry| entry.name.as_str()),
@@ -6925,6 +7152,7 @@ mod tests {
         // add a second file so there's something to move to
         std::fs::write(app.cwd.join("other.txt"), b"x").expect("write");
         app.refresh();
+        app.settle();
         app.in_search = true;
         app.refilter();
         assert!(
@@ -6988,6 +7216,7 @@ mod tests {
             )],
         );
         assert!(consumed_paste, "Cmd+V must work in an empty directory");
+        empty_plugin.settle();
         assert!(empty_dir.path().join("alpha.txt").exists());
 
         let (mut empty_app2, empty_dir2) = make_empty_dir_plugin();
@@ -8136,6 +8365,7 @@ mod tests {
             open_in_editor: true,
         })
         .expect("CreateFile intent must execute cleanly");
+        app.settle();
 
         let expected_path = dir.path().join("hello.rs");
         assert!(expected_path.is_file(), "hello.rs must be created in cwd");
@@ -8272,6 +8502,7 @@ mod tests {
                 key_event(Key::Enter, Modifiers::default()),
             ],
         );
+        app.settle();
         assert!(!app.in_palette);
         assert!(dir.path().join("design_docs").is_dir());
         assert_eq!(

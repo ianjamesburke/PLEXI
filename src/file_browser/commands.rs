@@ -288,6 +288,8 @@ const SELECT_ONE: &str = "Select one item to rename";
 const COPY_FIRST: &str = "Copy or cut an item first";
 const NO_EARLIER_FOLDER: &str = "No earlier folder";
 const NO_LATER_FOLDER: &str = "No later folder";
+/// One paste, cut or duplicate runs at a time (stint 1935).
+pub(super) const OPERATION_RUNNING: &str = "a paste, move or duplicate is still running";
 
 pub(super) const DUPLICATE: &str = "explorer/duplicate";
 pub(super) const BACK: &str = "explorer/back";
@@ -313,6 +315,10 @@ impl FileBrowserView {
             Some(SELECT_ONE)
         } else if verb == Verb::Paste && self.operation_clipboard.is_none() {
             Some(COPY_FIRST)
+        } else if matches!(verb, Verb::Paste | Verb::Duplicate | Verb::MoveToTrash)
+            && self.operation_running().is_some()
+        {
+            Some(OPERATION_RUNNING)
         } else if verb == Verb::Back && !self.can_go_back() {
             Some(NO_EARLIER_FOLDER)
         } else if verb == Verb::Forward && !self.can_go_forward() {
@@ -392,16 +398,8 @@ impl FileBrowserView {
         match command.verb {
             Verb::Copy => self.stage_paths(FileOperation::Copy, paths),
             Verb::Cut => self.stage_paths(FileOperation::Cut, paths),
-            Verb::Paste => {
-                if let Err(err) = self.paste_into_current_dir() {
-                    self.error = Some(err);
-                }
-            }
-            Verb::Duplicate => {
-                if let Err(err) = self.duplicate_paths(paths) {
-                    self.error = Some(err);
-                }
-            }
+            Verb::Paste => self.start_paste()?,
+            Verb::Duplicate => self.start_duplicate(paths)?,
             Verb::Back => {
                 self.go_back();
             }
@@ -455,7 +453,12 @@ impl FileBrowserView {
             log::error!("file_browser: key bound to unknown command {id}");
             return;
         };
-        if self.command_unavailable(command.verb, &scope).is_some() {
+        if let Some(reason) = self.command_unavailable(command.verb, &scope) {
+            // Nothing to act on is silent; waiting on a running operation
+            // is said, so the key does not look broken.
+            if reason == OPERATION_RUNNING {
+                self.error = Some(format!("{} is unavailable: {reason}.", command.title));
+            }
             return;
         }
         if let Err(err) = self.run_explorer_command(id, &scope) {
