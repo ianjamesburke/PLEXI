@@ -714,8 +714,10 @@ fn copy_file(
             from.path.display()
         ),
     }
-    // Created with the source's mode from the start, so a private file is
-    // never readable by others while it copies (the umask still applies).
+    // Created with the source's mode, narrowed by the umask, then given
+    // exactly the source's bits before any byte is written: a private file is
+    // never readable by others while it copies, and the copy never has more
+    // permission than its source (stint 1510).
     let mode = metadata.permissions().mode() & 0o7777;
     let mut output = to
         .dir
@@ -726,5 +728,8 @@ fn copy_file(
         Identity::of(&output.metadata().map_err(copy_error)?),
         false,
     ));
+    output
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(copy_error)?;
     (bytes.contents)(&mut input, &mut output).map_err(copy_error)
 }

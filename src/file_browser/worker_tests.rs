@@ -536,3 +536,57 @@ fn exdev_cut_removes_only_what_it_copied_from_the_source() {
     assert!(failure.contains("not part of the copy"), "{failure}");
     assert_eq!(names_in(&src.path().join("proj")), vec!["new.txt"]);
 }
+
+/// The byte copy for the mode test: the new file must already carry the
+/// source's exact permission bits when its bytes start, whatever the umask.
+fn check_mode_then_copy(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let wanted = input.metadata()?.permissions().mode() & 0o7777;
+    let mode = output.metadata()?.permissions().mode() & 0o7777;
+    if mode != wanted {
+        return Err(std::io::Error::other(format!(
+            "created with mode {mode:o}; the source has {wanted:o}"
+        )));
+    }
+    super::copy::copy_contents(input, output)
+}
+
+/// A pasted file has exactly the source's permission bits from the moment
+/// it exists, so a private file is never readable by others while it copies,
+/// and a read-only source still copies. Under `umask 077` a create that let
+/// the umask narrow the mode fails here (stint 1510).
+#[test]
+fn exclusive_copy_creates_the_file_with_the_source_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let sources = [("secret.txt", 0o640), ("readonly.txt", 0o444)];
+    for (name, mode) in sources {
+        let path = src.path().join(name);
+        std::fs::write(&path, name.as_bytes()).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Copy,
+        paths: sources
+            .iter()
+            .map(|(name, _)| src.path().join(name))
+            .collect(),
+    });
+    view.bytes_for_jobs = super::copy::ByteCopy {
+        clone: super::copy::no_clone,
+        contents: check_mode_then_copy,
+    };
+    view.paste_into_current_dir()
+        .expect("copy with the mode checked at create");
+    for (name, mode) in sources {
+        let copy = dst.path().join(name);
+        assert_eq!(std::fs::read(&copy).unwrap(), name.as_bytes());
+        let got = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(got, mode, "{name}");
+    }
+}

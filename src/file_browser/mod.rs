@@ -604,6 +604,9 @@ pub struct FileBrowserView {
     /// In tests: the rename the next operation's cut uses.
     #[cfg(test)]
     rename_for_jobs: fn(&Path, &Path) -> std::io::Result<()>,
+    /// In tests: how the next operation copies a file's bytes.
+    #[cfg(test)]
+    bytes_for_jobs: copy::ByteCopy,
     /// In tests: holds the next operation until the test opens it.
     #[cfg(test)]
     job_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -894,6 +897,8 @@ impl FileBrowserView {
             last_operation_result: None,
             #[cfg(test)]
             rename_for_jobs: rename_no_replace,
+            #[cfg(test)]
+            bytes_for_jobs: copy::ByteCopy::PRODUCTION,
             #[cfg(test)]
             job_gate: None,
         };
@@ -2030,6 +2035,7 @@ impl FileBrowserView {
     #[cfg(test)]
     fn prepare_job(&mut self, mut job: FileJob) -> FileJob {
         job.rename = self.rename_for_jobs;
+        job.bytes = self.bytes_for_jobs;
         job.gate = self.job_gate.take();
         job
     }
@@ -7039,37 +7045,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    /// The new file has the source's mode from the moment it exists, so a
-    /// private file is never readable by others while it copies.
-    #[cfg(unix)]
-    #[test]
-    fn exclusive_copy_creates_the_file_with_the_source_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        fn check_mode_then_copy(
-            input: &mut fs::File,
-            output: &mut fs::File,
-        ) -> std::io::Result<()> {
-            let mode = output.metadata()?.permissions().mode() & 0o777;
-            if mode != 0o600 {
-                return Err(std::io::Error::other(format!("created with mode {mode:o}")));
-            }
-            copy::copy_contents(input, output)
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("secret.txt");
-        std::fs::write(&source, b"private").expect("write");
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let target = dir.path().join("copy.txt");
-        let bytes = copy::ByteCopy {
-            clone: copy::no_clone,
-            contents: check_mode_then_copy,
-        };
-        copy::copy_to_new_path(bytes, &source, &target)
-            .ok()
-            .expect("copy with the mode checked at create");
-        assert_eq!(std::fs::read(&target).unwrap(), b"private");
     }
 
     /// Like `fs::copy`, a source that is not a regular file is refused before
