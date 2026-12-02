@@ -1544,14 +1544,46 @@ fn file_browser_header_stays_pinned_when_end_scrolls_a_long_folder() {
         (crumb, search)
     };
     let (crumb_before, search_before) = header_rects(&mut h);
+    // The selected entry's name: the first row before End, the last after.
+    let selected_name = |h: &mut PlexiUiHarness| {
+        h.with_app_mut(|app| {
+            let fb = app.windows[app.active_window]
+                .panes
+                .values_mut()
+                .find_map(|p| {
+                    let ViewRuntime::Builtin(b) = &mut p.as_view_mut()?.runtime else {
+                        return None;
+                    };
+                    b.as_any_mut()
+                        .downcast_mut::<crate::file_browser::FileBrowserView>()
+                })
+                .expect("FileBrowserView pane");
+            let paths = fb.selected_paths();
+            assert_eq!(paths.len(), 1, "one row is selected");
+            paths[0].file_name().expect("file name").to_string_lossy().into_owned()
+        })
+    };
+    let painted = |h: &mut PlexiUiHarness, name: &str| {
+        h.harness().output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == name)
+        })
+    };
+    let first_name = selected_name(&mut h);
+    assert!(painted(&mut h, &first_name), "the first row starts on screen");
 
     h.harness().key_press(egui::Key::End);
     h.run_steps(4);
 
-    let last_row_painted = h.harness().output().shapes.iter().any(|shape| {
-        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("file_299"))
-    });
-    assert!(last_row_painted, "End must scroll the list to the last row");
+    let last_name = selected_name(&mut h);
+    assert_ne!(last_name, first_name, "End selects the last row");
+    assert!(
+        painted(&mut h, &last_name),
+        "End must scroll the list to the last row"
+    );
+    assert!(
+        !painted(&mut h, &first_name),
+        "the first row has scrolled off after End"
+    );
     let (crumb_after, search_after) = header_rects(&mut h);
     for (name, before, after) in [
         ("breadcrumb", crumb_before, crumb_after),
