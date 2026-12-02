@@ -1628,3 +1628,16 @@ fn screenshot_file_browser_search_field_at_large_font() {
     h.save_screenshot(&evidence_png!())
         .expect("render scaled search field");
 }
+
+/// Stint 1966 visual review: at 200 pt the footer hints drop whole instead of
+/// clipping at the pane edge.
+#[test]
+fn screenshot_explorer_footer_at_200_pt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("alpha.txt"), b"x").expect("write fixture");
+    let mut h = PlexiUiHarness::new_sized(200.0, 560.0);
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(3);
+    h.save_screenshot(&evidence_png!())
+        .expect("footer screenshot");
+}

@@ -3998,24 +3998,31 @@ impl FileBrowserView {
                         + style::SPACE_MD * groups.len().saturating_sub(1) as f32;
                     total + style::SPACE_XL <= rem
                 };
+                // With too little room for even one group, none is drawn:
+                // a hint is whole or absent, never clipped.
                 let mut start = 0;
-                while start < all.len() - 1 && !fits(&all[start..]) {
+                while start < all.len() && !fits(&all[start..]) {
                     start += 1;
                 }
-                let hint_resp = HintBar::new(&all[start..])
-                    .inline_status_bar()
-                    .show_measured(ui, colors);
+                let (chip_rects, label_rects) = if start < all.len() {
+                    let shown = HintBar::new(&all[start..])
+                        .inline_status_bar()
+                        .show_measured(ui, colors);
+                    (shown.chip_rects, shown.label_rects)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 #[cfg(test)]
                 {
                     self.last_status_bar_layout = Some(StatusBarLayout {
                         row_rect,
                         item_count_rect: item_count_resp.rect,
-                        chip_rects: hint_resp.chip_rects,
-                        label_rects: hint_resp.label_rects,
+                        chip_rects,
+                        label_rects,
                     });
                 }
                 #[cfg(not(test))]
-                let _ = (item_count_resp, hint_resp);
+                let _ = (item_count_resp, chip_rects, label_rects);
             },
         );
     }
@@ -7872,6 +7879,61 @@ mod tests {
                 last_label.max.x,
                 layout.row_rect.max.x,
             );
+        }
+    }
+
+    /// Stint 1966: footer hints fit or drop whole. At no width from 200 pt up
+    /// does a chip or label cross the row's right edge or the item count.
+    #[test]
+    fn status_bar_hints_fit_or_drop_whole_down_to_200_pt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("alpha.rs"), b"fn main() {}\n").expect("write alpha.rs");
+
+        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
+        let ctx = egui::Context::default();
+        crate::ui::theme::setup_fonts(&ctx);
+
+        for search in [false, true] {
+            for width in (200..=330).map(|w| w as f32) {
+                let mut app = FileBrowserView::new(dir.path().to_path_buf());
+                app.in_search = search;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 520.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        let render_ctx = ViewRenderContext {
+                            colors: &colors,
+                            pane_id: 1,
+                            synthetic_input: false,
+                        };
+                        app.ui(ui, &render_ctx);
+                    });
+                });
+                let layout = app.last_status_bar_layout.as_ref().expect("status bar");
+                let tag = format!("search={search} width={width}");
+                for rect in layout.chip_rects.iter().chain(&layout.label_rects) {
+                    assert!(
+                        rect.max.x <= layout.row_rect.max.x + 0.5,
+                        "{tag}: hint {rect:?} crosses the row's right edge {:?}",
+                        layout.row_rect
+                    );
+                    assert!(
+                        rect.min.x >= layout.item_count_rect.max.x,
+                        "{tag}: hint {rect:?} overlaps the item count {:?}",
+                        layout.item_count_rect
+                    );
+                }
+                assert_eq!(
+                    layout.chip_rects.is_empty(),
+                    layout.label_rects.is_empty(),
+                    "{tag}: a hint is whole or absent"
+                );
+            }
         }
     }
 
