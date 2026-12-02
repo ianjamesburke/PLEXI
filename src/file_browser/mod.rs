@@ -571,6 +571,9 @@ pub struct FileBrowserView {
     /// selected wherever it ranks; without it the selection follows the top
     /// result. A query change clears it.
     search_pinned_path: Option<PathBuf>,
+    /// The name the pane carried before `cwd` moved, until the host takes it
+    /// (`View::take_renamed_from`).
+    renamed_from: Option<String>,
     /// Watch on `cwd`, armed lazily from `service_external` and re-armed when
     /// `cwd` moves, so files an agent creates, deletes or renames show up.
     watch: Option<(PathBuf, crate::host::path_watch::PathWatch)>,
@@ -868,6 +871,7 @@ impl FileBrowserView {
             search_indices: Vec::new(),
             search_session: crate::search::SearchSession::new(),
             search_focus_pending: false,
+            renamed_from: None,
             search_pinned_path: None,
             watch: None,
             #[cfg(test)]
@@ -930,6 +934,9 @@ impl FileBrowserView {
             "file_browser: showing '{}'; listing on the worker",
             dir.display()
         );
+        if dir != self.cwd && self.renamed_from.is_none() {
+            self.renamed_from = Some(self.display_name());
+        }
         self.cwd = dir;
         self.entries.clear();
         self.raw_entries.clear();
@@ -4054,6 +4061,10 @@ impl View for FileBrowserView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/".to_string())
+    }
+
+    fn take_renamed_from(&mut self) -> Option<String> {
+        self.renamed_from.take()
     }
 
     #[cfg(test)]
@@ -7987,6 +7998,38 @@ mod tests {
         );
         h.run_frames(2);
         (h, parent, root)
+    }
+
+    /// The pane and window title follow the Explorer's folder after it
+    /// navigates (stint 1965 item 6); a name the person gave the pane stays.
+    #[test]
+    fn explorer_title_follows_its_folder_unless_renamed() {
+        let (mut h, parent, root) = context_root_fixture();
+        let (explorer, _) = explorer_in_harness(&mut h);
+        h.run_frames(1);
+        let title = |h: &crate::testing::HostHarness| h.app.last_sent_window_title.clone().unwrap();
+        assert!(title(&h).ends_with("— sub"), "{}", title(&h));
+
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        h.run_frames(1);
+        assert!(title(&h).ends_with("— root"), "{}", title(&h));
+        let view = |h: &crate::testing::HostHarness| {
+            h.app.windows[0].panes[&explorer].as_view().unwrap().name.clone()
+        };
+        assert_eq!(view(&h), "root");
+
+        h.inject_ipc(plexi_protocol::HostRequest::SetPaneTitle {
+            pane_id: explorer,
+            name: "Mine".into(),
+        });
+        h.run_frames(1);
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        h.run_frames(1);
+        assert_eq!(view(&h), "Mine", "a person's name for the pane stays");
+        assert!(title(&h).ends_with("— Mine"), "{}", title(&h));
     }
 
     /// Explorer opens are judged against the context root, not the folder

@@ -4438,6 +4438,7 @@ impl eframe::App for PlexiApp {
         // `service_view_commands`. Only the modal-render follow-up stays here,
         // because `early_modal_cmds` is produced by this pass's overlay draw.
         self.sync_plugin_cwd();
+        self.sync_view_names();
 
         // Dispatch any DeliverNotifyAction commands the early modal render
         // produced. Routes back to the originating pane as NotifyAction events.

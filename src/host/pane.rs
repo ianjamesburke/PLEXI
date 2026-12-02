@@ -3154,6 +3154,14 @@ impl ViewRuntime {
         }
     }
 
+    /// See [`crate::app::view_trait::View::take_renamed_from`].
+    pub fn take_renamed_from(&mut self) -> Option<String> {
+        match self {
+            ViewRuntime::Builtin(app) => app.take_renamed_from(),
+            ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,
+        }
+    }
+
     /// Notify the plugin that its pane was renamed. See [`App::on_pane_renamed`].
     pub fn on_pane_renamed(&mut self, name: &str) {
         match self {

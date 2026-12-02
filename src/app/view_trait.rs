@@ -517,6 +517,13 @@ pub trait View: Send {
     /// the new name into the note's frontmatter `title`.
     fn on_pane_renamed(&mut self, _name: &str) {}
 
+    /// The `display_name` this view had before its own name changed (the
+    /// Explorer moving to another folder), once per change. The host then
+    /// renames a pane that still carries that name.
+    fn take_renamed_from(&mut self) -> Option<String> {
+        None
+    }
+
     /// The note this plugin currently has open, if any. The command palette
     /// lists notes that are open in a pane, so it asks every builtin plugin
     /// rather than scanning the notes dir. Plugins that are not note editors —
