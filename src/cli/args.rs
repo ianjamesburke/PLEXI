@@ -1933,12 +1933,18 @@ association, then a plugin that declares its type, then the built-in media
 players, then the text editor for text. The new pane opens right of the calling
 pane unless a placement flag says otherwise.
 
+A file that does not exist is an error (not_found). In a terminal, `plexi open`
+first asks whether to create it; --create skips the question and opens the
+missing file as a new empty document in the text editor. Nothing is written
+until you save, and the parent directory must already exist.
+
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
 error_code such as not_found, no_handler or stale_caller.
 
 Example: plexi open README.md
-Example: plexi file open docs --down --no-focus";
+Example: plexi file open docs --down --no-focus
+Example: plexi open --create notes/today.md";
 
 #[derive(Subcommand)]
 pub enum FileCmd {
@@ -1980,6 +1986,10 @@ pub struct FileOpenArgs {
     /// Open without moving focus
     #[arg(long)]
     pub no_focus: bool,
+    /// Open a missing file as a new document without asking; it is written on
+    /// first save. The parent directory must exist.
+    #[arg(long)]
+    pub create: bool,
 }
 
 impl FileOpenArgs {

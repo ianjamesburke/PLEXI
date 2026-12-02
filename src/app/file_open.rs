@@ -72,6 +72,8 @@ pub(crate) enum MatchedBy {
     Media,
     Extension,
     Content,
+    /// A missing file opened as a new document at the caller's request.
+    Created,
 }
 
 impl MatchedBy {
@@ -83,6 +85,7 @@ impl MatchedBy {
             Self::Media => "media",
             Self::Extension => "extension",
             Self::Content => "content",
+            Self::Created => "created",
         }
     }
 }
@@ -194,13 +197,24 @@ impl FileOpenError {
     }
 }
 
+/// The target one open resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTarget {
+    pub(crate) path: PathBuf,
+    /// The file does not exist yet and the caller asked to create it.
+    pub(crate) creating: bool,
+}
+
 /// Resolve the caller's literal `path` once, against `cwd`, to the canonical
 /// target. A missing file or a link to a missing target is an error here,
-/// before any handler is chosen.
+/// before any handler is chosen. With `create`, a missing file whose parent
+/// directory exists resolves to that parent's canonical path plus the file
+/// name; nothing is written.
 pub(crate) fn resolve_open_target(
     path: &str,
     cwd: Option<&Path>,
-) -> Result<PathBuf, FileOpenError> {
+    create: bool,
+) -> Result<ResolvedTarget, FileOpenError> {
     if path.is_empty() {
         return Err(FileOpenError::EmptyPath);
     }
@@ -218,6 +232,9 @@ pub(crate) fn resolve_open_target(
             return Err(FileOpenError::DanglingLink { path: joined });
         }
         Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            return resolve_new_file(joined);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(FileOpenError::NotFound { path: joined });
         }
@@ -228,9 +245,51 @@ pub(crate) fn resolve_open_target(
             })
         }
     }
-    std::fs::canonicalize(&joined).map_err(|error| FileOpenError::Unreadable {
-        path: joined,
-        reason: error.to_string(),
+    std::fs::canonicalize(&joined)
+        .map(|path| ResolvedTarget {
+            path,
+            creating: false,
+        })
+        .map_err(|error| FileOpenError::Unreadable {
+            path: joined,
+            reason: error.to_string(),
+        })
+}
+
+/// The canonical path of a file that does not exist yet: its parent must be
+/// an existing directory.
+fn resolve_new_file(joined: PathBuf) -> Result<ResolvedTarget, FileOpenError> {
+    let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
+        return Err(FileOpenError::NotFound { path: joined });
+    };
+    let parent = match std::fs::canonicalize(parent) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(FileOpenError::NotFound {
+                path: parent.to_path_buf(),
+            })
+        }
+        Err(error) => {
+            return Err(FileOpenError::Unreadable {
+                path: parent.to_path_buf(),
+                reason: error.to_string(),
+            })
+        }
+    };
+    if !parent.is_dir() {
+        return Err(FileOpenError::Unreadable {
+            path: parent,
+            reason: "the parent is not a directory".to_string(),
+        });
+    }
+    let path = parent.join(name);
+    log::info!(
+        "{OPERATION_ID}: create requested for missing {}; opens as a new document",
+        path.display()
+    );
+    Ok(ResolvedTarget {
+        path,
+        creating: true,
     })
 }
 
@@ -321,6 +380,9 @@ pub(crate) struct OpenRequest {
     /// A text editor already holds the target: opening focuses it, so its
     /// body is not read.
     pub(crate) editor_open: bool,
+    /// The target is a file that does not exist yet: it opens in the text
+    /// editor as a new document, with nothing to classify.
+    pub(crate) creating: bool,
 }
 
 /// Everything opening a target reads from disk, gathered by
@@ -349,15 +411,24 @@ fn prepare_open_for(request: OpenRequest, allow_manifest_fallback: bool) -> Prep
         mut associations,
         cwd,
         editor_open,
+        creating,
     } = request;
-    let classified = classify_open_target(&target, &associations);
+    let classified = if creating {
+        Ok(Classified {
+            handler: OpenHandler::TextEditor,
+            matched_by: MatchedBy::Created,
+        })
+    } else {
+        classify_open_target(&target, &associations)
+    };
     // The cascade without the manifest handler, read now so a failed
     // manifest launch needs no second trip to the disk.
-    let fallback = if allow_manifest_fallback && associations.manifest_handler.take().is_some() {
-        Some(classify_open_target(&target, &associations))
-    } else {
-        None
-    };
+    let fallback =
+        if allow_manifest_fallback && !creating && associations.manifest_handler.take().is_some() {
+            Some(classify_open_target(&target, &associations))
+        } else {
+            None
+        };
     let mut prepared = PreparedOpen {
         target,
         cwd,
@@ -536,6 +607,7 @@ pub(super) struct FileOpenRequest<'a> {
     pub(super) from_pane_id: Option<u64>,
     pub(super) placement: Option<OpenPlacement>,
     pub(super) no_focus: bool,
+    pub(super) create: bool,
 }
 
 struct CliOpen {
@@ -544,6 +616,7 @@ struct CliOpen {
     from_pane_id: Option<PaneId>,
     placement: Option<OpenPlacement>,
     no_focus: bool,
+    create: bool,
     caller: &'static str,
     anchor: PaneId,
     context_id: u64,
@@ -556,7 +629,7 @@ enum OpenSource {
 }
 
 enum OpenStage {
-    Resolved(PathBuf),
+    Resolved(ResolvedTarget),
     ArtifactDirectory(PathBuf),
     ArtifactDenied,
     Prepared(Box<PreparedOpen>),
@@ -630,6 +703,7 @@ impl PlexiApp {
             from_pane_id: request.from_pane_id,
             placement: request.placement,
             no_focus: request.no_focus,
+            create: request.create,
             caller: origin.class(),
             anchor,
             context_id,
@@ -637,8 +711,9 @@ impl PlexiApp {
         };
         let path = cli.path.clone();
         let cwd = cli.cwd.clone();
+        let create = cli.create;
         self.start_file_open_task(OpenSource::Cli(cli), move || {
-            resolve_open_target(&path, cwd.as_deref()).map(OpenStage::Resolved)
+            resolve_open_target(&path, cwd.as_deref(), create).map(OpenStage::Resolved)
         });
     }
 
@@ -713,7 +788,10 @@ impl PlexiApp {
             if target.is_dir() {
                 Ok(OpenStage::ArtifactDirectory(target))
             } else {
-                Ok(OpenStage::Resolved(target))
+                Ok(OpenStage::Resolved(ResolvedTarget {
+                    path: target,
+                    creating: false,
+                }))
             }
         });
     }
@@ -804,7 +882,11 @@ impl PlexiApp {
                 );
                 self.ctx.request_repaint();
             }
-            (source, OpenStage::Resolved(target)) => {
+            (source, OpenStage::Resolved(resolved)) => {
+                let ResolvedTarget {
+                    path: target,
+                    creating,
+                } = resolved;
                 let request = match &source {
                     OpenSource::Artifact { sender, path } => {
                         log::info!("OpenArtifact: path={path:?} target={target:?} mode=OpenInPane");
@@ -816,7 +898,7 @@ impl PlexiApp {
                         );
                         self.open_request(*sender, &target)
                     }
-                    OpenSource::Cli(cli) => match self.cli_open_request(cli, target) {
+                    OpenSource::Cli(cli) => match self.cli_open_request(cli, target, creating) {
                         Ok(request) => Some(request),
                         Err(error) => {
                             cli.reply(Err(error));
@@ -898,6 +980,7 @@ impl PlexiApp {
         &mut self,
         cli: &CliOpen,
         target: PathBuf,
+        creating: bool,
     ) -> Result<OpenRequest, FileOpenError> {
         self.validate_cli_anchor(cli)?;
         let root = self
@@ -916,6 +999,7 @@ impl PlexiApp {
                 .file_open_editor_in_context(context_id, &target)
                 .is_some(),
             target,
+            creating,
         })
     }
 
@@ -951,6 +1035,7 @@ impl PlexiApp {
             *anchor,
             *placement,
             *no_focus,
+            matched_by == MatchedBy::Created,
             text.map(|read| (cwd, read)),
         )?;
         let focused = delivered
@@ -962,11 +1047,12 @@ impl PlexiApp {
             _ => "external",
         };
         log::info!(
-            "{OPERATION_ID}: status={} path={path:?} target={} handler={} matched_by={} \
+            "{OPERATION_ID}: status={} path={path:?} target={} creating={} handler={} matched_by={} \
              context_id={context_id} anchor={anchor} caller={} placement={placement_name} \
              pane_id={:?} focused={focused}",
             delivered.status,
             target.display(),
+            matched_by == MatchedBy::Created,
             handler.id(),
             matched_by.as_str(),
             caller,
@@ -1013,6 +1099,7 @@ impl PlexiApp {
         anchor: PaneId,
         placement: Option<OpenPlacement>,
         no_focus: bool,
+        creating: bool,
         text: Option<(PathBuf, crate::pane_ops::create::TextEditorRead)>,
     ) -> Result<Delivered, FileOpenError> {
         // Every handler gets a fresh instance carrying the target: a plugin's
@@ -1060,12 +1147,15 @@ impl PlexiApp {
         // One writable buffer per file and context.
         if *handler == OpenHandler::TextEditor {
             if let Some(existing_pane_id) = self.file_open_editor_in_context(context_id, target) {
-                // A buffer that never loaded this file is not the file.
+                // A buffer that never loaded this file is not the file, unless
+                // the caller is creating it: an unsaved new document is then
+                // exactly what is wanted.
                 if let Some(Err(reason)) = self
                     .find_pane_in_any_window(existing_pane_id)
                     .and_then(|(window, _)| self.windows[window].panes.get(&existing_pane_id))
                     .and_then(|pane| pane.as_view())
                     .and_then(|view| view.runtime.document_load())
+                    .filter(|_| !creating)
                 {
                     return Err(FileOpenError::LoadFailed {
                         path: target.to_path_buf(),
@@ -1152,7 +1242,7 @@ impl PlexiApp {
                             "the plugin is missing capabilities it requires".to_string(),
                         ))
                     }
-                    Some((_, Some(Err(reason)))) => {
+                    Some((_, Some(Err(reason)))) if !creating => {
                         // The pane opened on an empty buffer, not the file.
                         self.close_pane_by_id(predicted);
                         Err(FileOpenError::LoadFailed {
@@ -1250,8 +1340,13 @@ mod tests {
 
     #[test]
     fn real_justfile_opens_in_the_editor_by_content() {
-        let target = resolve_open_target("justfile", Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-            .expect("justfile resolves");
+        let target = resolve_open_target(
+            "justfile",
+            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            false,
+        )
+        .expect("justfile resolves")
+        .path;
         assert_eq!(target, repo_file("justfile").canonicalize().unwrap());
         assert_eq!(
             classify_open_target(&target, &none()).unwrap(),
@@ -1264,8 +1359,13 @@ mod tests {
 
     #[test]
     fn real_readme_opens_in_the_editor_by_extension() {
-        let target =
-            resolve_open_target("README.md", Some(Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
+        let target = resolve_open_target(
+            "README.md",
+            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            false,
+        )
+        .unwrap()
+        .path;
         assert_eq!(
             classify_open_target(&target, &none()).unwrap(),
             Classified {
@@ -1282,12 +1382,16 @@ mod tests {
         std::fs::write(dir.path().join("README.md"), "root").unwrap();
         std::fs::write(dir.path().join("docs/README.md"), "docs").unwrap();
         let docs = dir.path().join("docs");
-        let target = resolve_open_target("README.md", Some(&docs)).unwrap();
+        let target = resolve_open_target("README.md", Some(&docs), false)
+            .unwrap()
+            .path;
         assert_eq!(target, docs.join("README.md").canonicalize().unwrap());
         // An absolute path ignores the cwd.
         let absolute = dir.path().join("README.md");
         assert_eq!(
-            resolve_open_target(absolute.to_str().unwrap(), Some(&docs)).unwrap(),
+            resolve_open_target(absolute.to_str().unwrap(), Some(&docs), false)
+                .unwrap()
+                .path,
             absolute.canonicalize().unwrap()
         );
     }
@@ -1296,7 +1400,9 @@ mod tests {
     fn a_leading_dash_name_is_a_literal_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("-notes.txt"), "x").unwrap();
-        let target = resolve_open_target("-notes.txt", Some(dir.path())).unwrap();
+        let target = resolve_open_target("-notes.txt", Some(dir.path()), false)
+            .unwrap()
+            .path;
         assert_eq!(target.file_name().unwrap(), "-notes.txt");
     }
 
@@ -1304,24 +1410,86 @@ mod tests {
     fn unresolvable_paths_are_typed_errors() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            resolve_open_target("", Some(dir.path()))
+            resolve_open_target("", Some(dir.path()), false)
                 .unwrap_err()
                 .code(),
             "invalid_path"
         );
         assert_eq!(
-            resolve_open_target("missing.md", Some(dir.path()))
+            resolve_open_target("missing.md", Some(dir.path()), false)
                 .unwrap_err()
                 .code(),
             "not_found"
         );
         assert_eq!(
-            resolve_open_target("README.md", None).unwrap_err().code(),
+            resolve_open_target("README.md", None, false)
+                .unwrap_err()
+                .code(),
             "cwd_unavailable"
         );
         std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link")).unwrap();
         assert_eq!(
-            resolve_open_target("link", Some(dir.path()))
+            resolve_open_target("link", Some(dir.path()), false)
+                .unwrap_err()
+                .code(),
+            "dangling_link"
+        );
+    }
+
+    #[test]
+    fn create_resolves_a_missing_file_under_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let resolved = resolve_open_target("new.md", Some(&root), true).unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedTarget {
+                path: root.join("new.md"),
+                creating: true
+            }
+        );
+        assert!(!root.join("new.md").exists(), "resolving never writes");
+        // A relative parent with `..` resolves to the canonical parent.
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let resolved = resolve_open_target("sub/../sub/n.txt", Some(&root), true).unwrap();
+        assert_eq!(resolved.path, root.join("sub/n.txt"));
+    }
+
+    #[test]
+    fn create_on_an_existing_file_is_a_normal_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("here.md"), "x").unwrap();
+        let resolved = resolve_open_target("here.md", Some(dir.path()), true).unwrap();
+        assert!(!resolved.creating);
+        assert_eq!(
+            resolved.path,
+            dir.path().join("here.md").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn create_under_a_missing_or_file_parent_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let error = resolve_open_target("nope/new.md", Some(&root), true).unwrap_err();
+        assert_eq!(error.code(), "not_found");
+        assert_eq!(
+            error,
+            FileOpenError::NotFound {
+                path: root.join("nope")
+            }
+        );
+        std::fs::write(root.join("file"), "x").unwrap();
+        assert_eq!(
+            resolve_open_target("file/new.md", Some(&root), true)
+                .unwrap_err()
+                .code(),
+            "unreadable"
+        );
+        // A dangling link is not a missing file to create through.
+        std::os::unix::fs::symlink(root.join("gone"), root.join("link")).unwrap();
+        assert_eq!(
+            resolve_open_target("link", Some(&root), true)
                 .unwrap_err()
                 .code(),
             "dangling_link"

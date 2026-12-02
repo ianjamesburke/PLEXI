@@ -397,6 +397,7 @@ impl PlexiApp {
             associations: self.open_associations(context_id, target),
             cwd: self.launch_cwd(context_id, None),
             editor_open: self.find_open_text_editor_pane_any_window(target).is_some(),
+            creating: false,
         })
     }
 

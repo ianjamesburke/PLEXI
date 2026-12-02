@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use egui_tiles::{Container, LinearDir, Tile};
 
-use crate::host::pane::ViewRuntime;
 use crate::broker::caller::{AncestryEnd, PeerHop, PeerWitness};
-use plexi_protocol::{HostRequest, OpenPlacement};
-use plexi_host_model::model::PaneId;
+use crate::host::pane::ViewRuntime;
 use crate::testing::HostHarness;
+use plexi_host_model::model::PaneId;
+use plexi_protocol::{HostRequest, OpenPlacement};
 
 /// A harness with one terminal (the caller) and its pid.
 fn caller() -> (HostHarness, PaneId, u32) {
@@ -26,6 +26,7 @@ struct Open<'a> {
     from: Option<u64>,
     placement: Option<OpenPlacement>,
     no_focus: bool,
+    create: bool,
 }
 
 impl<'a> Open<'a> {
@@ -37,6 +38,7 @@ impl<'a> Open<'a> {
             from: None,
             placement: None,
             no_focus: false,
+            create: false,
         }
     }
 
@@ -56,6 +58,7 @@ impl<'a> Open<'a> {
             from_pane_id: self.from,
             placement: self.placement,
             no_focus: self.no_focus,
+            create: self.create,
             response_file: token.to_string_lossy().into_owned(),
         };
         let line = serde_json::to_string(&request).unwrap();
@@ -79,7 +82,10 @@ impl<'a> Open<'a> {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("file.open receipt: {error}"),
             }
-            assert!(std::time::Instant::now() < deadline, "file.open never replied");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "file.open never replied"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -197,12 +203,18 @@ fn cli_large_file_open_reads_off_the_host_thread() {
     let threads = crate::app::file_open::prepared_on::threads(&doc);
     assert!(!threads.is_empty(), "the target was classified");
     assert!(
-        threads.iter().all(|thread| *thread != std::thread::current().id()),
+        threads
+            .iter()
+            .all(|thread| *thread != std::thread::current().id()),
         "CLI classified the target on the host thread: {threads:?}"
     );
     let readers = crate::app::file_open::prepared_on::body_reads(&doc);
     assert_eq!(readers.len(), 1, "the editor body was read once");
-    assert_ne!(readers[0], std::thread::current().id(), "the body read ran on the host thread");
+    assert_ne!(
+        readers[0],
+        std::thread::current().id(),
+        "the body read ran on the host thread"
+    );
 }
 
 #[test]
@@ -233,6 +245,40 @@ fn a_file_named_like_a_view_opens_the_file_never_the_view() {
     let reply = Open::new("agents", &root, caller).send(&mut h, &[pid]);
     assert_eq!(reply["error_code"], "not_found", "{reply}");
     assert_eq!(pane_count(&h), before, "a missing file launches nothing");
+}
+
+#[test]
+fn create_opens_a_missing_file_as_a_new_unsaved_document() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let new = root.join("new.md");
+
+    let reply = Open {
+        create: true,
+        ..Open::new("new.md", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    assert_eq!(reply["status"], "opened", "{reply}");
+    assert_eq!(reply["handler"], "text-editor", "{reply}");
+    assert_eq!(reply["matched_by"], "created", "{reply}");
+    assert_eq!(reply["path"], new.display().to_string(), "{reply}");
+    let pane = reply["pane_id"].as_u64().expect("pane id");
+    assert_eq!(editor_buffer(&mut h, pane).1, "");
+    assert!(!new.exists(), "opening never touches the disk");
+
+    // Without the flag a missing file is still refused, and a missing parent
+    // is refused even with it.
+    let before = pane_count(&h);
+    let reply = Open::new("other.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    let reply = Open {
+        create: true,
+        ..Open::new("nodir/x.md", &root, caller)
+    }
+    .send(&mut h, &[pid]);
+    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert_eq!(pane_count(&h), before);
+    assert!(!root.join("other.md").exists() && !root.join("nodir").exists());
 }
 
 #[test]
@@ -1016,6 +1062,7 @@ fn external_from<'a>(path: &'a str, cwd: &Path, from: PaneId) -> Open<'a> {
         cwd: Some(cwd.to_path_buf()),
         path,
         no_focus: false,
+        create: false,
     }
 }
 
@@ -1302,7 +1349,10 @@ fn a_builtin_placement_failure_reaches_file_open_with_its_reason() {
             ..Open::new("note.txt", &root, caller)
         }
         .send(&mut h, &[pid]);
-        assert_eq!(reply["error_code"], "handler_unavailable", "{placement:?}: {reply}");
+        assert_eq!(
+            reply["error_code"], "handler_unavailable",
+            "{placement:?}: {reply}"
+        );
         assert!(
             reply["error"].as_str().unwrap_or("").contains("core-only"),
             "{placement:?}: the reason is the launcher's: {reply}"
