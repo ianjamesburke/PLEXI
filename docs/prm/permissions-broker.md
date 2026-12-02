@@ -20,18 +20,18 @@ This document restores the path referenced by `src/broker/mod.rs` and replaces t
 
 The inventory was checked against source commit `750eaa9677f8dca233175af149234431d8f4ad5f`. This is source evidence, not installed or measured runtime evidence. The relevant product direction is [NORTH_STAR.md](../../NORTH_STAR.md), particularly the V1 progression and commandments on commands, authority and ownership. The release owner's `TRUTH.md` places the plugin platform after the 0.4.4 patch snapshot; this design does not pull automatic ask reveal into that patch.
 
-The supplied audits are local design evidence in the main checkout's git-ignored task store. Their recommendations are incorporated here; they are not prerequisites a plugin author must locate:
+The audits named below were local design evidence and are not kept. Their recommendations are incorporated here:
 
 | Input | Decision carried into this contract |
 |---|---|
-| `.stint/runs/design-20261109/asks-ux-audit.md`, sections on operation state, typed cards and common projection; stint 1140 | One source-owned attention projection, host-owned consent cards, correlated operation status, atomic orphan cancellation and verified history. The inbox plugin presents requests; it cannot manufacture approvals. |
-| `.stint/runs/design-20261109/context-roots-audit.md`, proposed per-app binding | Separate owning context, package directory, working folder and state address. Add explicit Open in folder and inspectable bindings. Shell `cd` proposes a folder; it never retargets a running plugin instance. |
-| `.stint/runs/design-20261109/ui-layout-safety.md`, contract and migration; stint 1207 | Publish safe rows, action toasts, headers and surface color roles through both public transports. Reuse the host kit after its API settles; do not copy unmerged symbols from the 1202/1206/1203/1204/1205 lane. |
+| Asks UX audit of 2026-11-09, sections on operation state, typed cards and common projection; stint 1140 | One source-owned attention projection, host-owned consent cards, correlated operation status, atomic orphan cancellation and verified history. The inbox plugin presents requests; it cannot manufacture approvals. |
+| Context roots audit of 2026-11-09, proposed per-app binding | Separate owning context, package directory, working folder and state address. Add explicit Open in folder and inspectable bindings. Shell `cd` proposes a folder; it never retargets a running plugin instance. |
+| UI layout safety audit of 2026-11-09, contract and migration; stint 1207 | Publish safe rows, action toasts, headers and surface color roles through both public transports. Reuse the host kit after its API settles; do not copy unmerged symbols from the 1202/1206/1203/1204/1205 lane. |
 | Stint 1201 | Plugin undo contributions join host history through validated inverse operations. Text undo retains first refusal. Undo of a running pane's move is possible; revival of an exited process is not. |
 | Stint 1183; stint 0896 and `.stint/plans/HIDE-PARK-CONSULT.md` | Adopt layout/lifetime separation and attention on failure. The newer back burner ruling replaces the consult's hide/unhide naming, aliases and restore-to-slot requirement. |
 | Stints 1151 and 1175 | Use the shared command registry and existing typed CLI operation admission. Do not build a second dispatcher or an unrestricted shell escape. |
 | Stints 0788 and 1179 | Keep secrets out of agent environments, preserve trusted host consent, and preserve channel-owned secret namespaces. Plain user documents remain channel-neutral. |
-| `.stint/runs/design-20261109/naming-plugins-apps-views.md`, option A and naming rules; `.stint/runs/codex-lanes-20261109/briefs/astra-1182-revision-1.md`, Ian's rulings dated 2026-11-10 | Adopt plugin/view naming and the clean public rename. The later placement ruling broadens the audit's pane-only view definition: every view works in every supported slot. A panel is its host presentation, not a second rendering model. Add two-mode AI, concrete secret flows and the public developer test kit. Keep the name back burner. |
+| Naming audit of plugins, apps and views of 2026-11-09, option A and naming rules; Ian's rulings dated 2026-11-10 | Adopt plugin/view naming and the clean public rename. The later placement ruling broadens the audit's pane-only view definition: every view works in every supported slot. A panel is its host presentation, not a second rendering model. Add two-mode AI, concrete secret flows and the public developer test kit. Keep the name back burner. |
 
 Load-bearing choices:
 

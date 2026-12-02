@@ -2,7 +2,7 @@
 //! (`consent::CONSENT_CAPABILITIES`) are ordinary broker requests. Each use is admitted by `PermissionMonitor` from
 //! its grant store; an ask is a broker pending row the pane's prompt renders,
 //! and a key press on that prompt settles exactly that row. One test per
-//! finding of the Codex review (`.stint/runs/codex-3228/REPORT.md`).
+//! finding of the Codex review of PR 3228.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

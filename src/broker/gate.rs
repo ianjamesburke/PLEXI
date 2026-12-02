@@ -1006,7 +1006,7 @@ impl Drop for OutstandingToolUse {
 
 /// The exact question the broker allowed, under the posture it was decided
 /// with. A permit carries it to its effect, where [`PermissionMonitor::commit`]
-/// asks it again (stint 1716, `.stint/runs/codex-3306/design.md`).
+/// asks it again (stint 1716).
 #[derive(Clone, Debug)]
 pub(crate) struct Approved {
     request: PermissionRequest,

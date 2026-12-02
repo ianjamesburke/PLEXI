@@ -1,5 +1,5 @@
 //! Who sent a request: the one typed caller every handler receives
-//! (stint 1285, `.stint/runs/design-1285/NOTE-2.md`).
+//! (stint 1285).
 //!
 //! The command socket learns its peer from the kernel at accept time
 //! ([`PeerWitness`]). The host thread classifies that witness once per

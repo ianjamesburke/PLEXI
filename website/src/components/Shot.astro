@@ -2,8 +2,7 @@
 /**
  * Framed product image with a caption.
  * With `src`: shows the real capture. Without it: an honest placeholder that says
- * what the capture will show. Every placeholder is listed in
- * .stint/runs/website-1112/IMAGES-NEEDED.md with the state to stage and the capture command.
+ * what the capture will show.
  */
 interface Props { src?: string; alt?: string; caption: string; pending?: string; ratio?: string }
 const { src, alt = '', caption, pending = '', ratio = '16 / 10' } = Astro.props;
