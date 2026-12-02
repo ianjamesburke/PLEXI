@@ -1366,11 +1366,15 @@ impl FileBrowserView {
         });
     }
 
-    /// Whether Esc has anything left to do: a multi-selection to clear, or a
-    /// folder above that it may go up to. At the context root with nothing
+    /// Whether Esc has anything left to do: a layer to peel (filter, Quick
+    /// Look, dialog, multi-selection), or a folder above that it may go up to. At the context root with nothing
     /// to peel it does nothing, and the footer does not promise otherwise.
     fn escape_hint_offered(&self) -> bool {
-        !self.at_context_root || !self.multi_selected.is_empty()
+        !self.at_context_root
+            || self.in_search
+            || self.quick_look_open
+            || self.dialog_open()
+            || !self.multi_selected.is_empty()
     }
 
     fn navigate_up(&mut self) {
@@ -8139,6 +8143,30 @@ mod tests {
             .multi_selected
             .insert(root.join("sub"));
         assert!(explorer_in_harness(&mut h).1.escape_hint_offered());
+    }
+
+    /// At the root the Esc hint stays while Esc has a layer to peel, and
+    /// Esc peels the filter without leaving the root.
+    #[test]
+    fn esc_at_the_context_root_still_peels_a_filter_and_quick_look() {
+        let (mut h, _, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        type_frame(&mut h, "oth");
+        h.run_frames(2);
+        {
+            let b = explorer_in_harness(&mut h).1;
+            assert!(b.in_search && b.escape_hint_offered());
+        }
+        tap_esc(&mut h);
+        let b = explorer_in_harness(&mut h).1;
+        assert!(!b.in_search, "Esc clears the filter");
+        assert_eq!(b.cwd, root, "and stays at the root");
+        assert!(!b.escape_hint_offered(), "nothing left to peel");
+
+        b.quick_look_open = true;
+        assert!(b.escape_hint_offered(), "Quick Look is a layer");
     }
 
     fn release_key(h: &mut crate::testing::HostHarness, key: Key) {
