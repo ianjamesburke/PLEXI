@@ -95,10 +95,7 @@ fn overflowing_picker() -> PickerState<()> {
             pinned: false,
             unavailable: None,
             attention: None,
-            inline_preview: Some(PreviewBody::Text {
-                text: text.clone(),
-                truncated: false,
-            }),
+            inline_preview: Some(PreviewBody::plain_text(text.clone(), false)),
             actions: Vec::new(),
             usage: None,
             modified: None,

@@ -13,12 +13,13 @@ use egui::{Color32, Event, ImeEvent, Key, Modifiers, Rect, Sense, Ui, Vec2};
 
 use super::commands::{Document, EditorCommand, Movement};
 use super::cursor::Cursor;
-use super::highlight::{SpanProvider, TokenKind};
+use super::highlight::SpanProvider;
 use super::layout::{DisplayLayout, LineLayout};
 use super::mode::EditorMode;
 use super::movement::line_text;
 use super::preview::{is_bare_http_url, LinkTarget, MarkdownLayoutCache, MdStyle};
 use super::view::{Reveal, ViewState};
+use plexi_host_model::highlight::TokenKind;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

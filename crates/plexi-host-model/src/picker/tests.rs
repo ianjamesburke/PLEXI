@@ -735,10 +735,7 @@ fn preview_for_a_moved_selection_is_dropped() {
         body: PreviewBody::Note("late".into()),
     });
     assert_eq!(state.preview(), Some(&PreviewStatus::Loading));
-    let body = PreviewBody::Text {
-        text: "b".into(),
-        truncated: false,
-    };
+    let body = PreviewBody::plain_text("b".into(), false);
     state.apply(PickerCommand::Preview {
         row: b,
         body: body.clone(),

@@ -260,6 +260,19 @@ pub enum PreviewRef {
     Unsupported(&'static str),
 }
 
+impl PreviewBody {
+    /// Text with no syntax color.
+    #[must_use]
+    pub fn plain_text(text: String, truncated: bool) -> Self {
+        Self::Text {
+            text,
+            truncated,
+            language: None,
+            spans: Vec::new(),
+        }
+    }
+}
+
 /// A loaded preview. An image's pixels stay with the host that uploaded
 /// them; the reducer keeps only what it needs to lay them out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +280,10 @@ pub enum PreviewBody {
     Text {
         text: String,
         truncated: bool,
+        /// The syntax the worker highlighted with; `None` is plain text.
+        language: Option<&'static str>,
+        /// Spans per `\n`-split line of `text`; empty is plain.
+        spans: Vec<Vec<crate::highlight::HighlightSpan>>,
     },
     Image {
         width: u32,

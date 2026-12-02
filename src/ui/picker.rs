@@ -432,7 +432,12 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                 PreviewStatus::Ready(PreviewBody::Note(note)) => {
                     crate::ui::typography::caption(ui, note.as_str(), colors);
                 }
-                PreviewStatus::Ready(PreviewBody::Text { text, truncated }) => {
+                PreviewStatus::Ready(PreviewBody::Text {
+                    text,
+                    truncated,
+                    spans,
+                    ..
+                }) => {
                     let content_width = scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("picker_preview")
@@ -440,14 +445,15 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(content_width);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text)
-                                        .font(egui::FontId::monospace(style::TEXT_HINT))
-                                        .color(colors.text_primary),
-                                )
-                                .wrap(),
+                            let job = crate::ui::syntax::layout_job(
+                                text,
+                                spans,
+                                &egui::FontId::monospace(style::TEXT_HINT),
+                                colors,
+                                colors.bg_active,
+                                false,
                             );
+                            ui.add(egui::Label::new(job).wrap());
                             if *truncated {
                                 crate::ui::typography::caption(ui, "truncated", colors);
                             }
