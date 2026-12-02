@@ -1,6 +1,6 @@
 //! The folders an Explorer has visited, for Back and Forward (stint 1939).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The most folders Back remembers; the oldest are dropped past it.
 const MAX_BACK: usize = 200;
@@ -38,6 +38,17 @@ impl FolderHistory {
         Some(target)
     }
 
+    /// Drops from Back every folder that no longer `exists`, so Back lands on
+    /// the nearest earlier one that does.
+    pub(super) fn drop_gone_back(&mut self, exists: impl Fn(&Path) -> bool) {
+        retain_existing(&mut self.back, exists);
+    }
+
+    /// Drops from Forward every folder that no longer `exists`.
+    pub(super) fn drop_gone_forward(&mut self, exists: impl Fn(&Path) -> bool) {
+        retain_existing(&mut self.forward, exists);
+    }
+
     pub(super) fn can_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -45,6 +56,19 @@ impl FolderHistory {
     pub(super) fn can_forward(&self) -> bool {
         !self.forward.is_empty()
     }
+}
+
+fn retain_existing(stack: &mut Vec<PathBuf>, exists: impl Fn(&Path) -> bool) {
+    stack.retain(|folder| {
+        let present = exists(folder);
+        if !present {
+            log::info!(
+                "file_browser: history drops '{}', which no longer exists",
+                folder.display()
+            );
+        }
+        present
+    });
 }
 
 #[cfg(test)]
@@ -74,6 +98,20 @@ mod tests {
         assert_eq!(history.forward("/a".into()), Some("/b".into()));
         assert_eq!(history.forward("/b".into()), Some("/c".into()));
         assert_eq!(history.forward("/c".into()), None);
+    }
+
+    #[test]
+    fn dropping_gone_folders_leaves_the_nearest_existing_one_next() {
+        let mut history = FolderHistory::default();
+        for folder in ["/a", "/gone", "/b", "/gone/2"] {
+            history.visit(folder.into());
+        }
+        let exists = |path: &Path| !path.starts_with("/gone");
+        history.drop_gone_back(exists);
+        assert_eq!(history.back("/c".into()), Some("/b".into()));
+        assert_eq!(history.back("/b".into()), Some("/a".into()));
+        history.drop_gone_forward(|_| false);
+        assert!(!history.can_forward());
     }
 
     #[test]

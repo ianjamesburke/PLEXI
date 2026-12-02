@@ -1247,6 +1247,7 @@ impl FileBrowserView {
 
     /// Return to the folder visited before this one. False when there is none.
     fn go_back(&mut self) -> bool {
+        self.history.drop_gone_back(Path::is_dir);
         let Some(target) = self.history.back(self.cwd.clone()) else {
             return false;
         };
@@ -1257,6 +1258,7 @@ impl FileBrowserView {
 
     /// Return to the folder Back left. False when there is none.
     fn go_forward(&mut self) -> bool {
+        self.history.drop_gone_forward(Path::is_dir);
         let Some(target) = self.history.forward(self.cwd.clone()) else {
             return false;
         };
@@ -5523,6 +5525,64 @@ mod tests {
         assert_eq!(app.cwd, root.join("a"));
         assert!(!app.can_go_forward());
         assert!(!app.go_forward());
+    }
+
+    /// Stint 1966: Back skips a folder that was deleted since the visit and
+    /// lands on the nearest earlier one that exists, with no error state.
+    #[test]
+    fn back_skips_a_visited_folder_that_no_longer_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.navigate_into(root.join("a/b"));
+        app.navigate_into(root.join("c"));
+        std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
+
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.listing_error.is_none(), "{:?}", app.listing_error);
+        assert!(app.error.is_none(), "{:?}", app.error);
+
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("c"), "Forward does not revisit a/b");
+    }
+
+    #[test]
+    fn forward_skips_a_folder_that_no_longer_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.navigate_into(root.join("a/b"));
+        app.navigate_into(root.join("c"));
+        for _ in 0..3 {
+            assert!(app.go_back());
+        }
+        assert_eq!(app.cwd, root);
+        std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
+
+        assert!(app.go_forward());
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("c"), "Forward steps over the deleted a/b");
+        assert!(app.listing_error.is_none(), "{:?}", app.listing_error);
+    }
+
+    #[test]
+    fn back_over_only_deleted_folders_lands_on_one_that_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.navigate_into(root.join("a/b"));
+        std::fs::remove_dir(root.join("a/b")).expect("delete cwd");
+        std::fs::remove_dir(root.join("a")).ok();
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root, "lands on the nearest existing folder");
+        assert!(app.listing_error.is_none());
+        assert!(!app.can_go_back());
     }
 
     #[test]
