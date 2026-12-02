@@ -2,15 +2,18 @@
 
 > **Plexi — the last app you'll ever need.**
 
-This is the compass, not a plan. Read it before filing issues, implementing features, or making architectural decisions.
+This is the compass, a north start. Use it to guide decisions regarding the general direction of the Plexi.
 
 ---
 
-## The One-Liner
-
 **The last app you'll ever need.** Not because it does everything today. Because you never outgrow it. You grow it.
 
-Plexi is a mini-OS, not an app: a tiling, terminal-native personal computing environment where capability-gated plugins, agents, and terminals share one inheritable place. You install it once and build your working environment on top of it for the rest of your life. Software has the ownership relationship backwards — you subscribe to tools you can't modify, storing data you can't inspect, that vanish when you stop paying. Plexi is the opposite bet: an environment you own completely, the way you own a book. And it is built for human + AI collaboration from the ground up — a garden both participants tend, growing interfaces that fit the person using them — not a chat window bolted onto software that was never built to reason about itself.
+Plexi is not a SaaS you subscribe to, it's an OOS PC operating system/work environment you own and continue to customize.
+
+It's for people who are ready for a highly customizable PC experience but might not be ready to move to linux from mac or windows.
+
+Plexi is a mini-OS: a tiling, terminal-native personal computing environment where plugins, agents, and terminals share one UI/UX language.
+You install it once and build your working environment on top of it for the rest of your life. Software has the ownership relationship backwards — you subscribe to tools you can't modify, storing data you can't inspect, that vanish when you stop paying. Plexi is the opposite bet: an environment you own completely, the way you own a book. And it is built for human + AI collaboration from the ground up — a garden both participants tend, growing interfaces that fit the person using them — not a chat window bolted onto software that was never built to reason about itself.
 
 ---
 
