@@ -212,6 +212,51 @@ pub(crate) fn paint_table_row_background(
     ui.painter().rect_filled(rect, style::RADIUS_MD, fill);
 }
 
+/// `count` equal rows laid out as one allocation, so a list costs in
+/// proportion to the rows on screen however long it is. Rows sit where
+/// consecutive `allocate_exact_size` calls would put them: one row height
+/// apart plus the ui's item spacing.
+pub(crate) struct VirtualRows {
+    top: f32,
+    left: f32,
+    width: f32,
+    row_h: f32,
+    pitch: f32,
+    /// The rows that intersect the clip rect.
+    pub(crate) visible: std::ops::Range<usize>,
+}
+
+impl VirtualRows {
+    pub(crate) fn allocate(ui: &mut egui::Ui, row_h: f32, count: usize) -> Self {
+        let pitch = row_h + ui.spacing().item_spacing.y;
+        let width = ui.available_width();
+        let height = if count == 0 {
+            0.0
+        } else {
+            pitch * (count - 1) as f32 + row_h
+        };
+        let (_, block) = ui.allocate_space(egui::vec2(width, height));
+        let clip = ui.clip_rect();
+        let first = ((clip.top() - block.top()) / pitch).floor().max(0.0) as usize;
+        let end = ((clip.bottom() - block.top()) / pitch).ceil().max(0.0) as usize;
+        Self {
+            top: block.top(),
+            left: block.left(),
+            width,
+            row_h,
+            pitch,
+            visible: first.min(count)..end.min(count),
+        }
+    }
+
+    pub(crate) fn row_rect(&self, index: usize) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(self.left, self.top + self.pitch * index as f32),
+            egui::vec2(self.width, self.row_h),
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListRowPips {
     pub count: usize,
@@ -892,13 +937,19 @@ pub fn paint_selection(painter: &egui::Painter, row_rect: egui::Rect, colors: &C
 /// input is safe across the re-run — `Context::run` hands `RawInput::take()`
 /// to each pass, so key events fire exactly once.
 pub(crate) fn scroll_row_into_view(ui: &egui::Ui, row: &egui::Response, selection_changed: bool) {
+    scroll_rect_into_view(ui, row.rect, selection_changed);
+}
+
+/// `scroll_row_into_view` for a row known by its rect, such as a
+/// `VirtualRows` row that is off screen and so was never laid out.
+pub(crate) fn scroll_rect_into_view(ui: &egui::Ui, row: egui::Rect, selection_changed: bool) {
     if !selection_changed {
         return;
     }
-    if ui.clip_rect().contains_rect(row.rect) {
+    if ui.clip_rect().contains_rect(row) {
         return; // already fully visible — no scroll, no extra pass
     }
-    row.scroll_to_me(None);
+    ui.scroll_to_rect(row, None);
     ui.ctx().request_discard("keyboard list scroll");
 }
 
@@ -1393,6 +1444,57 @@ mod tests {
             });
         });
         visible
+    }
+
+    /// `VirtualRows` puts every row where one allocation per row would, and
+    /// reports only the rows inside the scroll viewport as visible.
+    #[test]
+    fn virtual_rows_match_per_row_allocation_and_report_the_viewport() {
+        let ctx = egui::Context::default();
+        let row_h = 24.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut per_row = Vec::new();
+            ui.scope(|ui| {
+                for _ in 0..50 {
+                    per_row.push(
+                        ui.allocate_exact_size(egui::vec2(100.0, row_h), egui::Sense::hover())
+                            .0,
+                    );
+                }
+            });
+            let after_per_row = ui.cursor().top();
+            let virtual_block = ui.scope(|ui| {
+                ui.set_width(100.0);
+                let top = ui.cursor().top();
+                let rows = VirtualRows::allocate(ui, row_h, 50);
+                (top, rows.row_rect(0), rows.row_rect(49), ui.cursor().top())
+            });
+            let (top, first, last, end) = virtual_block.inner;
+            let offset = top - per_row[0].top();
+            assert_eq!(
+                first.translate(egui::vec2(0.0, -offset)).top(),
+                per_row[0].top()
+            );
+            assert_eq!(
+                last.translate(egui::vec2(0.0, -offset)).top(),
+                per_row[49].top()
+            );
+            assert_eq!(first.height(), row_h);
+            assert_eq!(end - top, after_per_row - per_row[0].top());
+
+            egui::ScrollArea::vertical()
+                .id_salt("virtual_rows")
+                .max_height(10.0 * row_h)
+                .vertical_scroll_offset(1_000.0 * (row_h + ui.spacing().item_spacing.y))
+                .show(ui, |ui| {
+                    let rows = VirtualRows::allocate(ui, row_h, 100_000);
+                    assert!(rows.visible.start <= 1_000 && rows.visible.end > 1_000);
+                    assert!(rows.visible.len() <= 12, "visible {:?}", rows.visible);
+                    for index in [rows.visible.start, rows.visible.end - 1] {
+                        assert!(rows.row_rect(index).intersects(ui.clip_rect()));
+                    }
+                });
+        });
     }
 
     #[test]

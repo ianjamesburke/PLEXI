@@ -138,6 +138,12 @@ impl<R: Send + 'static, T: Send + 'static> BackgroundTask<R, T> {
         true
     }
 
+    /// Nothing requested and nothing running.
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.requested.is_none() && self.loading.is_none()
+    }
+
     /// The thread of the job started last.
     #[cfg(test)]
     pub(super) fn take_worker_for_test(&mut self) -> Option<std::thread::JoinHandle<()>> {

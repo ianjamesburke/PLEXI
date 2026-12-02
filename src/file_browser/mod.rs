@@ -4,6 +4,8 @@ pub(crate) mod helpers;
 mod icons;
 mod jobs;
 mod listing;
+#[cfg(test)]
+mod perf_tests;
 mod preview;
 mod task;
 #[cfg(test)]
@@ -1063,12 +1065,14 @@ impl FileBrowserView {
         sort_entries(&mut entries, prefs.sort, prefs.folders_first);
         self.entries = entries;
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-        let live_paths = self
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<BTreeSet<_>>();
-        self.multi_selected.retain(|path| live_paths.contains(path));
+        if !self.multi_selected.is_empty() {
+            let live_paths = self
+                .entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<BTreeSet<_>>();
+            self.multi_selected.retain(|path| live_paths.contains(path));
+        }
         if self.in_search {
             // Search rows are ordered hits, not entries: pin the kept file so
             // this rewalk and its background phases keep it selected.
@@ -1410,21 +1414,24 @@ impl FileBrowserView {
         }
     }
 
+    /// The selection's entry indices in row order. Walks the rows only for a
+    /// multi-selection; a single selection is one lookup.
     fn selected_visible_entry_indices(&self) -> Vec<usize> {
-        let mut indices = self
-            .visible_entry_indices()
-            .into_iter()
-            .filter(|idx| {
-                self.entries
-                    .get(*idx)
-                    .map(|entry| self.multi_selected.contains(&entry.path))
-                    .unwrap_or(false)
-            })
-            .collect::<Vec<_>>();
+        let mut indices = Vec::new();
+        if !self.multi_selected.is_empty() {
+            indices = self
+                .visible_entry_indices()
+                .into_iter()
+                .filter(|idx| {
+                    self.entries
+                        .get(*idx)
+                        .map(|entry| self.multi_selected.contains(&entry.path))
+                        .unwrap_or(false)
+                })
+                .collect();
+        }
         if indices.is_empty() {
-            if let Some(actual_idx) = self.visible_entry_indices().get(self.selected).copied() {
-                indices.push(actual_idx);
-            }
+            indices.extend(self.visible_entry_index(self.selected));
         }
         indices
     }
@@ -1479,7 +1486,7 @@ impl FileBrowserView {
     }
 
     fn toggle_selection(&mut self, visible_idx: usize) {
-        let Some(actual_idx) = self.visible_entry_indices().get(visible_idx).copied() else {
+        let Some(actual_idx) = self.visible_entry_index(visible_idx) else {
             return;
         };
         let Some(path) = self.entries.get(actual_idx).map(|entry| entry.path.clone()) else {
@@ -2620,6 +2627,15 @@ impl FileBrowserView {
         }
     }
 
+    /// The entry index of row `visible_idx`.
+    fn visible_entry_index(&self, visible_idx: usize) -> Option<usize> {
+        if self.in_search {
+            self.search_indices.get(visible_idx).copied()
+        } else {
+            (visible_idx < self.entries.len()).then_some(visible_idx)
+        }
+    }
+
     fn visible_entry_indices(&self) -> Vec<usize> {
         if self.in_search {
             self.search_indices.clone()
@@ -2706,6 +2722,27 @@ impl FileBrowserView {
         egui::pos2(button.right() - style::ACTIONS_MENU_W, button.bottom())
     }
 
+    fn row_id(ui: &egui::Ui, index: usize) -> egui::Id {
+        ui.id().with(("file-browser-row", index))
+    }
+
+    /// Record where the selected row is, on screen or not, and scroll it into
+    /// view when the selection just moved.
+    fn place_selected_row(
+        &mut self,
+        ui: &egui::Ui,
+        rows: &list::VirtualRows,
+        count: usize,
+        should_scroll: bool,
+    ) {
+        if self.selected >= count {
+            return;
+        }
+        let rect = rows.row_rect(self.selected);
+        self.selected_row_rect = Some(rect);
+        list::scroll_rect_into_view(ui, rect, should_scroll);
+    }
+
     fn draw_details_table(
         &mut self,
         ui: &mut egui::Ui,
@@ -2719,8 +2756,8 @@ impl FileBrowserView {
         let row_h = self.row_height();
         let mut navigate_to = None;
         if self.in_search {
-            let hits = self.search_session.hits().to_vec();
-            if hits.is_empty() {
+            let hit_count = self.search_session.hits().len();
+            if hit_count == 0 {
                 let empty_msg = if self.search_session.is_scanning() {
                     "Scanning workspace\u{2026}"
                 } else {
@@ -2733,17 +2770,14 @@ impl FileBrowserView {
                 );
                 return None;
             }
-            for (idx, hit) in hits.iter().enumerate() {
+            let rows = list::VirtualRows::allocate(ui, row_h, hit_count);
+            self.place_selected_row(ui, &rows, hit_count, should_scroll);
+            let shown = self.search_session.hits()[rows.visible.clone()].to_vec();
+            for (idx, hit) in rows.visible.clone().zip(&shown) {
                 let entry = Self::entry_from_search_hit(hit);
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), row_h),
-                    egui::Sense::click(),
-                );
+                let rect = rows.row_rect(idx);
+                let response = ui.interact(rect, Self::row_id(ui, idx), egui::Sense::click());
                 let selected = self.selected == idx;
-                if selected {
-                    crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
-                    self.selected_row_rect = Some(rect);
-                }
                 list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
                 self.paint_search_hit_cells(ui, colors, rect, hit, &entry, selected);
@@ -2762,17 +2796,14 @@ impl FileBrowserView {
             }
             return navigate_to;
         }
-        for (idx, actual_idx) in self.visible_entry_indices().into_iter().enumerate() {
-            let entry = self.entries[actual_idx].clone();
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), row_h),
-                egui::Sense::click(),
-            );
+        // Browsing: row `idx` is `entries[idx]` (search rows are hits, above).
+        let rows = list::VirtualRows::allocate(ui, row_h, self.entries.len());
+        self.place_selected_row(ui, &rows, self.entries.len(), should_scroll);
+        for idx in rows.visible.clone() {
+            let entry = self.entries[idx].clone();
+            let rect = rows.row_rect(idx);
+            let response = ui.interact(rect, Self::row_id(ui, idx), egui::Sense::click());
             let selected = self.is_entry_selected(idx, &entry);
-            if self.selected == idx {
-                crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
-                self.selected_row_rect = Some(rect);
-            }
             list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
             self.paint_details_cells(ui, colors, rect, &entry, selected);
