@@ -355,3 +355,51 @@ fn screenshot_actions_button_menu_shows_every_row_when_there_is_room() {
         assert!(whole, "{title:?} must be on screen, unclipped");
     }
 }
+
+/// Stint 1966: in a window too short for the full Actions menu it scrolls;
+/// Down reaches the last row, and the selected row is always painted whole.
+#[test]
+fn actions_menu_scrolls_to_keep_the_selected_row_in_view_in_a_short_window() {
+    let scale = 1.3;
+    let mut h = PlexiUiHarness::new_sized_scaled(1168.0 * scale, 330.0 * scale, scale);
+    let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(pane).unwrap();
+    h.run_steps(2);
+    h.harness().get_by_label("Actions \u{2304}").click();
+    h.run_steps(4);
+    let titles: Vec<String> = h.with_app(|app| {
+        app.actions_menu
+            .as_ref()
+            .expect("the Actions button opened the menu")
+            .entries
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect()
+    });
+    let screen = h.harness().ctx.content_rect();
+    let painted_whole = |h: &mut PlexiUiHarness, title: &str| {
+        h.harness().output().shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text)
+                if text.galley.text() == title
+                    && clipped.clip_rect.contains_rect(text.visual_bounding_rect())
+                    && screen.contains_rect(clipped.clip_rect))
+        })
+    };
+    let mut reached_last = false;
+    for _ in 0..titles.len() + 2 {
+        press(&mut h, egui::Key::ArrowDown);
+        let selected = h.with_app(|app| {
+            let menu = app.actions_menu.as_ref()?;
+            Some(menu.entries[menu.cursor?].title.clone())
+        });
+        let selected = selected.expect("a row is selected");
+        assert!(
+            painted_whole(&mut h, &selected),
+            "selected row {selected:?} must be painted whole inside the menu"
+        );
+        reached_last |= selected == "Move to Trash";
+    }
+    assert!(reached_last, "Down must reach Move to Trash: {titles:?}");
+    h.save_screenshot(&evidence_png!())
+        .expect("render the scrolled Actions menu");
+}

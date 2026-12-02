@@ -168,7 +168,7 @@ fn list(
                                     .inner;
                                 listed.rows.push(response.rect());
                                 if selected {
-                                    response.scroll_into_view(ui, false);
+                                    keep_selected_in_view(ui, area_id, index, response.rect());
                                 }
                                 if response.row_hovered() {
                                     listed.pointer_row = Some(index);
@@ -190,6 +190,19 @@ fn list(
     listed
 }
 
+/// Scrolls the list's viewport to the selected row `index` once per change of
+/// selection, never again while the person scrolls on their own. The row counts
+/// as handled only when it is fully inside the viewport, so a frame that could
+/// not scroll (a sizing pass, a discarded pass) is retried on the next.
+fn keep_selected_in_view(ui: &egui::Ui, area_id: egui::Id, index: usize, row: egui::Rect) {
+    let key = area_id.with("scrolled_to");
+    let changed = ui.ctx().data(|data| data.get_temp::<usize>(key)) != Some(index);
+    crate::ui::list::scroll_rect_into_view(ui, row, changed);
+    if ui.clip_rect().contains_rect(row) {
+        ui.ctx().data_mut(|data| data.insert_temp(key, index));
+    }
+}
+
 /// Whether the list `id` must be measured again this frame: it was not
 /// shown last frame, or it shows other rows than it did.
 fn needs_sizing_pass(ctx: &egui::Context, id: egui::Id, rows: &[Row<'_>]) -> bool {
@@ -209,6 +222,8 @@ fn needs_sizing_pass(ctx: &egui::Context, id: egui::Id, rows: &[Row<'_>]) -> boo
     });
     let resize = !shown || !same_rows;
     if resize {
+        // A list that opens or changes rows scrolls to its selection afresh.
+        ctx.data_mut(|data| data.remove::<usize>(id.with("scrolled_to")));
         log::debug!("actions_menu: measuring {id:?} for {} rows", rows.len());
     }
     resize
