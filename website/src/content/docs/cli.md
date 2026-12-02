@@ -306,6 +306,8 @@ Resolution and precedence rules:
 
 Multi-step commands (`steps = [...]`) execute each Plexi CLI invocation or shell snippet sequentially, substituting `$1`, `$2`, … and `$@` from extra arguments, and stop at the first failing step with `step <i>/<n> failed: <cmd> (exit <code>)`.
 
+Arguments: optional `args = [...]` names `$1`..`$N` in order (`Argument N` per position the steps read when absent; naming fewer than the steps read is a parse error). The command palette collects them in fields before running; `--json` adds `args` when non-empty.
+
 Example: plexi run dev Example: plexi run play Example: plexi run --json
 
 | Flag / Arg | Type | Required | Description |
