@@ -2377,20 +2377,38 @@ impl PlexiApp {
         let mut modal_rect = egui::Rect::NOTHING;
         // Escape is a picker key routed in order; the shell reports only the
         // scrim's click-away.
+        let form = picker.form().map(|form| form.focused() + 1 < form.labels().len());
         let dismissed = ModalShell::centered("command_palette")
             .own_scroll()
             .width(width)
             .show(ctx, &colors, |ui| {
+                let surface = crate::ui::focus::SurfaceKey::Overlay(
+                    crate::app::input_owner::OverlaySurface::Layer(
+                        crate::app::FocusKind::CommandPalette,
+                    ),
+                );
+                if let Some(more_fields) = form {
+                    let id = palette_field_id();
+                    crate::ui::picker::form(ui, picker, draft, id, surface, &colors);
+                    ui.add_space(style::SPACE_MD);
+                    let enter = if more_fields { "next field" } else { "run" };
+                    HintBar::new(&[
+                        HintGroup::new(&["\u{21b5}"], enter),
+                        HintGroup::alternatives(
+                            &[&["\u{2318}", "j"], &["\u{2318}", "k"]],
+                            "fields",
+                        ),
+                        HintGroup::new(&["esc"], "back"),
+                    ])
+                    .show(ui, &colors);
+                    return;
+                }
                 let stop = crate::ui::picker::field(
                     ui,
                     picker,
                     draft,
                     palette_field_id(),
-                    crate::ui::focus::SurfaceKey::Overlay(
-                        crate::app::input_owner::OverlaySurface::Layer(
-                            crate::app::FocusKind::CommandPalette,
-                        ),
-                    ),
+                    surface,
                     &colors,
                 );
                 ui.add_space(style::SPACE_SM);
