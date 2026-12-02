@@ -141,7 +141,7 @@ impl Drop for PreviewLoader {
 
 /// The extensions the preview colors, each naming a bundled syntax.
 const HIGHLIGHT_EXTENSIONS: &[&str] = &[
-    "rs", "py", "md", "markdown", "yaml", "yml", "json", "sh", "bash", "zsh",
+    "rs", "py", "md", "markdown", "yaml", "yml", "json", "toml", "sh", "bash", "zsh",
 ];
 
 /// The syntax name and per-line spans for `text` read from `path`: plain
@@ -365,6 +365,7 @@ mod tests {
             ("a.yaml", "k: v\n", "YAML"),
             ("a.yml", "k: v\n", "YAML"),
             ("a.json", "{\"k\": [1, true]}\n", "JSON"),
+            ("a.toml", "[package]\nname = \"x\" # c\n", "TOML"),
             ("a.sh", "echo \"hi\" # c\n", "Bourne Again Shell (bash)"),
             (
                 "a.bash",

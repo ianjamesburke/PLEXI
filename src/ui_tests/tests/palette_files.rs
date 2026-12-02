@@ -215,6 +215,11 @@ fn palette_files_preview_colors_source_files() {
             "{\n  \"name\": \"sample\",\n  \"count\": 2,\n  \"ok\": true,\n  \"items\": [\"one\", null]\n}\n",
         ),
         (
+            "sample.toml",
+            "TOML",
+            "# Plexi manifest\n[package]\nname = \"plexi\"\nversion = \"2.1.0\"\nedition = 2021\npublish = false\n\n[dependencies]\nsyntect = { version = \"5\", features = [\"default-fancy\"] }\n",
+        ),
+        (
             "sample.sh",
             "Bourne Again Shell (bash)",
             "#!/bin/bash\n# a comment\nset -euo pipefail\nname=\"sample\"\nfor f in *.txt; do\n  echo \"$name: $f\" | wc -l\ndone\n",

@@ -15,7 +15,9 @@
 use std::sync::OnceLock;
 
 use plexi_host_model::highlight::{HighlightSpan, TokenKind};
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{
+    ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+};
 
 use super::buffer::TextBuffer;
 use super::movement::line_text;
@@ -28,9 +30,25 @@ pub trait SpanProvider {
     fn line_spans(&mut self, buffer: &TextBuffer, line: usize, revision: u64) -> &[HighlightSpan];
 }
 
+/// syntect's default pack has no TOML. Pinned grammar: jasonwilliams/
+/// sublime_toml_highlighting at f5a57e8b, MIT (notice in
+/// `syntaxes/LICENSE-sublime-toml-highlighting`).
+const TOML_GRAMMAR: &str = include_str!("syntaxes/TOML.sublime-syntax");
+
+/// The bundled defaults plus the embedded TOML grammar, built once.
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SET.get_or_init(|| {
+        let mut builder: SyntaxSetBuilder = SyntaxSet::load_defaults_newlines().into_builder();
+        match SyntaxDefinition::load_from_str(TOML_GRAMMAR, true, None) {
+            Ok(toml) => {
+                builder.add(toml);
+                log::info!("editor: embedded TOML grammar loaded into the syntax set");
+            }
+            Err(e) => log::error!("editor: embedded TOML grammar failed to load: {e}"),
+        }
+        builder.build()
+    })
 }
 
 /// Syntect-backed [`SpanProvider`] with a revision-keyed per-line cache.
@@ -413,5 +431,24 @@ mod tests {
         for (i, line) in lines.iter().enumerate() {
             assert_eq!(line.as_slice(), h.line_spans(&buf, i, 0), "line {i}");
         }
+    }
+
+    #[test]
+    fn toml_resolves_and_classifies_a_cargo_manifest() {
+        assert_eq!(syntax_name("toml"), Some("TOML"));
+        assert!(SyntaxHighlighter::new("toml").is_some());
+        let text = "# manifest\n[package]\nname = \"plexi\"\nversion = 2\nedition = true\n";
+        let lines = highlight_text(text, "toml");
+        assert_eq!(lines.len(), 6);
+        let kind = |line: usize, needle: &str| {
+            let source = text.split('\n').nth(line).unwrap();
+            kinds_at(&lines[line], source, needle)
+        };
+        assert_eq!(kind(0, "# manifest"), TokenKind::Comment);
+        assert_eq!(kind(1, "package"), TokenKind::Type);
+        assert_eq!(kind(2, "\"plexi\""), TokenKind::String);
+        assert_eq!(kind(3, "2"), TokenKind::Number);
+        assert_eq!(kind(4, "true"), TokenKind::Number);
+        assert_ne!(kind(2, "name"), TokenKind::Plain);
     }
 }

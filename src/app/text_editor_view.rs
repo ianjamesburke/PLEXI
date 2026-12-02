@@ -4544,6 +4544,12 @@ mod tests {
             }
         );
         assert_eq!(
+            detect_mode(&p("/x/Cargo.toml"), false),
+            EditorMode::Code {
+                language: "toml".into()
+            }
+        );
+        assert_eq!(
             detect_mode(&p("/x/notes.txt"), false),
             EditorMode::PlainText
         );
