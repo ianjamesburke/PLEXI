@@ -219,8 +219,9 @@ enum KeyMods {
     Ctrl,
     /// No modifier held.
     Bare,
-    /// Anything but Cmd.
-    NoCmd,
+    /// Shift or Alt, never Cmd or Ctrl (Ctrl+Enter and Ctrl+arrows are the
+    /// host's and macOS's).
+    NoCmdOrCtrl,
     /// Any modifiers.
     Any,
 }
@@ -304,7 +305,7 @@ impl ExplorerKey {
             mods => {
                 let mods_ok = match mods {
                     KeyMods::Bare => !held.any(),
-                    KeyMods::NoCmd => !held.command,
+                    KeyMods::NoCmdOrCtrl => !held.command && !held.ctrl,
                     _ => true,
                 };
                 mods_ok
@@ -337,7 +338,7 @@ impl ExplorerKey {
                 }
             }
             KeyMods::Ctrl => chips.push("ctrl"),
-            KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => {}
+            KeyMods::Bare | KeyMods::NoCmdOrCtrl | KeyMods::Any => {}
         }
         chips.push(key_chip(self.key));
         chips
@@ -373,7 +374,7 @@ const fn cmd(shift: bool) -> KeyMods {
 pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
     use FileBrowserAction as A;
     use KeyMode::{Always, Browsing, Typing};
-    use KeyMods::{Any, Bare, Ctrl, NoCmd};
+    use KeyMods::{Any, Bare, Ctrl, NoCmdOrCtrl};
     &[
         ExplorerKey::new(
             A::ToggleHidden,
@@ -444,12 +445,18 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ExplorerKey::new(A::SelectLast, egui::Key::End, Any, Always, "Last item").repeating(),
         ExplorerKey::new(A::PageDown, egui::Key::PageDown, Any, Always, "Page down").repeating(),
         ExplorerKey::new(A::PageUp, egui::Key::PageUp, Any, Always, "Page up").repeating(),
-        ExplorerKey::new(A::Activate, egui::Key::Enter, NoCmd, Always, "Open"),
-        ExplorerKey::new(A::Activate, egui::Key::ArrowRight, NoCmd, Browsing, "Open"),
+        ExplorerKey::new(A::Activate, egui::Key::Enter, NoCmdOrCtrl, Always, "Open"),
+        ExplorerKey::new(
+            A::Activate,
+            egui::Key::ArrowRight,
+            NoCmdOrCtrl,
+            Browsing,
+            "Open",
+        ),
         ExplorerKey::new(
             A::NavigateUp,
             egui::Key::ArrowLeft,
-            NoCmd,
+            NoCmdOrCtrl,
             Browsing,
             "Up a folder",
         ),
@@ -4693,8 +4700,36 @@ mod tests {
                 ctrl: true,
                 ..Default::default()
             },
-            KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => Modifiers::default(),
+            KeyMods::Bare | KeyMods::NoCmdOrCtrl | KeyMods::Any => Modifiers::default(),
         }
+    }
+
+    /// Ctrl+Enter is the host's open-a-link chord, and Ctrl+arrows belong to
+    /// macOS; the Explorer's open and up-a-folder rows must not take them
+    /// (stint 1965 item 3). Shift still activates.
+    #[test]
+    fn ctrl_does_not_activate_or_navigate_through_the_explorer_key_table() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for key in [Key::Enter, Key::ArrowRight, Key::ArrowLeft] {
+            for typing in [false, true] {
+                let got = classify_events(vec![key_event(key, ctrl)], ctrl, typing);
+                assert!(
+                    !matches!(
+                        got,
+                        Some(FileBrowserAction::Activate | FileBrowserAction::NavigateUp)
+                    ),
+                    "Ctrl+{key:?} (typing={typing}) classified as {got:?}"
+                );
+            }
+        }
+        let shift = Modifiers::SHIFT;
+        assert_eq!(
+            classify_events(vec![key_event(Key::Enter, shift)], shift, false),
+            Some(FileBrowserAction::Activate)
+        );
     }
 
     /// Stint 1555: the shortcuts sheet is read from EXPLORER_KEYS, and

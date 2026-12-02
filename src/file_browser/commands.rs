@@ -405,7 +405,7 @@ fn chord(action: &FileBrowserAction) -> Option<(egui::Modifiers, egui::Key)> {
         KeyMods::Cmd { shift: false } => egui::Modifiers::COMMAND,
         KeyMods::Cmd { shift: true } => egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
         KeyMods::Ctrl => egui::Modifiers::CTRL,
-        KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => egui::Modifiers::NONE,
+        KeyMods::Bare | KeyMods::NoCmdOrCtrl | KeyMods::Any => egui::Modifiers::NONE,
     };
     Some((modifiers, row.key))
 }
