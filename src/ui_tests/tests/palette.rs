@@ -2246,6 +2246,37 @@ fn screenshot_plugin_error_toast() {
         .expect("plugin error toast copied state");
 }
 
+/// The failure toast a palette-launched saved command raises when its first
+/// step fails: the `worktree` command run with a branch name git rejects.
+#[test]
+fn screenshot_command_failure_toast() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h);
+    let dir = root.join(crate::config::workspace_channel_dir());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("commands.toml"),
+        "[commands.worktree]\nargs = [\"branch\"]\nsteps = [\"pane new --worktree $1 -n $1\", \"pane focus $1\"]\n",
+    )
+    .unwrap();
+    add_focused_pane(&mut h);
+    h.with_app_mut(|app| {
+        app.queue_user_command_with_args("worktree", None, vec!["pee poo".into()]);
+    });
+    h.run_steps(3);
+    for label in [
+        "\u{201c}worktree\u{201d} failed at step 1/2",
+        "pane new --worktree 'pee poo' -n 'pee poo'",
+        "'pee poo' is not a valid branch name: it contains a space.",
+    ] {
+        assert_eq!(h.harness().query_all_by_label(label).count(), 1, "{label}");
+    }
+    h.save_screenshot(&evidence_png!()).expect("command failure toast");
+    h.harness().get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert_eq!(h.harness().query_all_by_label("Copy error").count(), 0, "dismissed");
+}
+
 fn open_python_spell_view(h: &mut PlexiUiHarness) -> PaneId {
     let pane = h.with_app_mut(|app| {
         app.launch_view_by_id_with_layout(SPELL_PLUGIN, Some("split_v".into()), &[], None)

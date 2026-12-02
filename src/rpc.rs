@@ -145,6 +145,8 @@ type InProcessMap = Mutex<HashMap<String, InProcessSlot>>;
 
 struct InProcessSlot {
     reply: Option<Vec<u8>>,
+    /// Answered once already: like a socket stream, a slot takes one reply.
+    answered: bool,
     on_reply: Box<dyn Fn() + Send>,
 }
 
@@ -173,6 +175,7 @@ impl InProcessReply {
                 token.clone(),
                 InProcessSlot {
                     reply: None,
+                    answered: false,
                     on_reply: Box::new(on_reply),
                 },
             );
@@ -193,18 +196,16 @@ impl InProcessReply {
             .and_then(|slot| slot.reply.take())
     }
 
-    /// Store `body` for `token` if an in-process caller registered it.
+    /// Store `body` for `token` if an in-process caller registered it and
+    /// has not been answered.
     fn deliver(token: &str, body: &[u8]) -> bool {
         let mut guard = in_process_replies()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = guard.get_mut(token) else {
+        let Some(slot) = guard.get_mut(token).filter(|slot| !slot.answered) else {
             return false;
         };
-        if slot.reply.is_some() {
-            log::warn!("rpc: second reply for one in-process request; keeping the first");
-            return false;
-        }
+        slot.answered = true;
         slot.reply = Some(body.to_vec());
         // The callback may take other locks; never run it under this one.
         let on_reply = std::mem::replace(&mut slot.on_reply, Box::new(|| {}));
@@ -832,6 +833,7 @@ mod tests {
         assert!(write_response(reply.token(), b"{\"ok\":true}"));
         assert!(!write_response(reply.token(), b"second"), "one reply per request");
         assert_eq!(reply.take().as_deref(), Some(&b"{\"ok\":true}"[..]));
+        assert!(!write_response(reply.token(), b"late"), "taking the reply does not reopen the slot");
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         let err = InProcessReply::open("in-process-err", || {});
         assert!(write_response(&format!("{}.err", err.token()), b"{}"));

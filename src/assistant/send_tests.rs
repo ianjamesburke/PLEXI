@@ -346,15 +346,9 @@ fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
         outcome["error"].as_str().unwrap_or("").contains("denied"),
         "{outcome}"
     );
-    // The first write was the fast ack. The finished turn overwrites that
-    // file so a reader waiting on it sees the outcome.
-    let after = pump_until_terminal(&token);
-    assert_eq!(after["state"], "failed");
-    assert!(
-        after["error"].as_str().unwrap_or("").contains("denied"),
-        "{after}"
-    );
-    assert!(after.get("reply").is_none());
+    assert!(outcome.get("reply").is_none());
+    // The turn's one reply was the ack; the outcome is read by turn id only.
+    assert_eq!(crate::testing::reply::json(&token)["state"], "waiting_for_permission");
     let assistant = h.assistant_mut(pane);
     assert!(
         assistant
@@ -372,24 +366,6 @@ fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
         side.iter().any(|turn| turn.text.contains("denied by user")),
         "the deny row belongs in the phone conversation: {side:?}"
     );
-}
-
-fn pump_until_terminal(token: &str) -> serde_json::Value {
-    let started = Instant::now();
-    loop {
-        if let Ok(body) = crate::testing::reply::read_to_string(token) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-                if value["state"] != "waiting_for_permission" {
-                    return value;
-                }
-            }
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "phone reply stayed on the fast approval ack"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
 }
 
 fn poll_until_settled(h: &mut HostHarness, turn_id: &str) -> serde_json::Value {

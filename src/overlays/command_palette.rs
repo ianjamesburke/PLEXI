@@ -2839,6 +2839,17 @@ impl PlexiApp {
         name: &str,
         scope: Option<crate::cli::UserCommandScope>,
     ) {
+        self.queue_user_command_with_args(name, scope, Vec::new());
+    }
+
+    /// Queue `name` as the palette does once its argument fields are filled.
+    #[cfg(test)]
+    pub(crate) fn queue_user_command_with_args(
+        &mut self,
+        name: &str,
+        scope: Option<crate::cli::UserCommandScope>,
+        args: Vec<String>,
+    ) {
         let mut invocation = self.palette_invocation();
         if invocation.commands_workspace.is_none() {
             invocation.commands_workspace = self.commands_workspace_root_at_focus();
@@ -2848,7 +2859,7 @@ impl PlexiApp {
             scope,
             &invocation,
             InputOrigin::Human,
-            Vec::new(),
+            args,
         );
     }
 
@@ -4216,15 +4227,8 @@ default = true
                 ),
             ]),
         );
-        let mut invocation = h.app.palette_invocation();
-        invocation.commands_workspace = h.app.commands_workspace_root_at_focus();
-        h.app.queue_registered_user_command(
-            "worktree".into(),
-            None,
-            &invocation,
-            InputOrigin::Human,
-            vec![branch.into()],
-        );
+        h.app
+            .queue_user_command_with_args("worktree", None, vec![branch.into()]);
         h.app.drain_pending_user_commands();
     }
 

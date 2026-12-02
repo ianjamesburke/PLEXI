@@ -232,21 +232,38 @@ fn assistant_resolve(
     reply: &str,
     choice: crate::assistant::model::PermissionChoice,
 ) -> serde_json::Value {
+    // The external turn's one reply is the `waiting_for_permission` ack; the
+    // outcome is read afterwards by turn id, as `plexi assistant send
+    // --status-for` does.
+    pump_until(h, |_| crate::testing::reply::answered(reply));
+    let ack = crate::testing::reply::json(reply);
+    assert_eq!(ack["state"], "waiting_for_permission", "{ack}");
+    let turn_id = ack["turn_id"].as_str().expect("ack names its turn").to_string();
     h.assistant_mut(assistant).resolve_permission(choice);
-    pump_until(h, |_| reply_is_terminal(reply));
-    serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap()
-}
-
-/// The external-turn acknowledgement writes `waiting_for_permission` as soon as the sheet opens.
-/// The same file is replaced when the turn finishes.
-fn reply_is_terminal(reply: &str) -> bool {
-    let Ok(text) = crate::testing::reply::read_to_string(&reply) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("state").and_then(|state| state.as_str()) != Some("waiting_for_permission")
+    let mut settled = serde_json::Value::Null;
+    pump_until(h, |h| {
+        let status = crate::testing::reply::expect("assistant-status");
+        View::submit_external_turn(
+            h.assistant_mut(assistant),
+            String::new(),
+            format!("status-{}", uuid::Uuid::new_v4()),
+            status.clone(),
+            crate::app::view_trait::ExternalTurnOpts {
+                conversation_id: None,
+                join_desktop: true,
+                status_for: Some(turn_id.clone()),
+                client: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        let Ok(text) = crate::testing::reply::read_to_string(&status) else {
+            return false;
+        };
+        settled = serde_json::from_str(&text).unwrap();
+        settled["state"] != "waiting_for_permission"
+    });
+    settled
 }
 
 fn human_e7e5(h: &mut HostHarness, pane: u64) {

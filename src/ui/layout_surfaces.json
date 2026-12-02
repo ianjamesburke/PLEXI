@@ -433,6 +433,15 @@
       ]
     },
     {
+      "id": "src/ui/command_failure.rs",
+      "fixture": {
+        "file": "src/ui_tests/tests/palette.rs",
+        "test": "screenshot_command_failure_toast"
+      },
+      "states": "A palette-launched saved command failed at a step; sticky until dismissed",
+      "minimum": "Name the failed step, the command as it ran and the reason above whole dismiss and copy controls in ToastShell"
+    },
+    {
       "id": "src/ui/plugin_failure.rs",
       "fixture": {
         "file": "src/ui_tests/tests/plugin_views.rs",
