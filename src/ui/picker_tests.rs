@@ -129,7 +129,7 @@ fn halves_pass(ctx: &egui::Context, state: &PickerState<()>, colors: &Colors) ->
             });
             ui.vertical(|ui| {
                 ui.set_width(400.0);
-                preview(ui, state, None, 300.0, colors);
+                preview(ui, state, None, 300.0, crate::ui::theme::FONT_SIZE, colors);
             });
         });
     });
@@ -169,4 +169,17 @@ fn picker_scrollbar_gutter_is_reserved_before_content_is_measured() {
         first.1, settled.1,
         "the preview text rewrapped after the first frame"
     );
+}
+
+/// Stint 1942: the preview paints at the terminals' font and size, for a
+/// non-default config value too.
+#[test]
+fn preview_font_is_the_terminal_font_at_the_config_size() {
+    for size in [crate::ui::theme::FONT_SIZE, 17.5] {
+        assert_eq!(
+            preview_font(size),
+            crate::ui::theme::terminal_font(size).font_type()
+        );
+        assert_eq!(preview_font(size).size, size);
+    }
 }

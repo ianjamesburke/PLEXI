@@ -2397,7 +2397,14 @@ impl PlexiApp {
                         });
                         ui.scope_builder(column("palette_preview_half"), |ui| {
                             ui.set_width(preview_width);
-                            crate::ui::picker::preview(ui, picker, image, max_list_h, &colors);
+                            crate::ui::picker::preview(
+                                ui,
+                                picker,
+                                image,
+                                max_list_h,
+                                self.default_font_size,
+                                &colors,
+                            );
                         });
                     });
                 } else {
