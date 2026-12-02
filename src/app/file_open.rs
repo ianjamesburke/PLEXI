@@ -1110,17 +1110,14 @@ impl PlexiApp {
             context_id,
             anchor,
             placement,
-            no_focus,
             path,
             caller,
             ..
         } = cli;
         let delivered = self.deliver_file_open(
+            cli,
             &target,
             &handler,
-            *anchor,
-            *placement,
-            *no_focus,
             matched_by == MatchedBy::Created,
             text.map(|read| (cwd, read)),
         )?;
@@ -1180,14 +1177,18 @@ impl PlexiApp {
 
     fn deliver_file_open(
         &mut self,
+        cli: &CliOpen,
         target: &Path,
         handler: &OpenHandler,
-        anchor: PaneId,
-        placement: Option<OpenPlacement>,
-        no_focus: bool,
         creating: bool,
         text: Option<(PathBuf, crate::pane_ops::create::TextEditorRead)>,
     ) -> Result<Delivered, FileOpenError> {
+        let CliOpen {
+            anchor,
+            placement,
+            no_focus,
+            ..
+        } = *cli;
         // Every handler gets a fresh instance carrying the target: a plugin's
         // `[launch] on_launch` reuse cannot deliver arguments to a running
         // instance, so honoring it here would report a file that never opened.
