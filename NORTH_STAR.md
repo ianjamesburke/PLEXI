@@ -31,6 +31,8 @@ Evaluate every proposed feature against these commandments before adding it to t
 
     Opening the palette preserves the invoking pane and selection. Pane commands act on selected panes when a selection exists, otherwise on the focused pane, and show which targets they will affect. CLI and agent entry points share command behavior and retain their capability checks; discoverability never grants authority.
 
+    **Ctrl+Enter is the keyboard right-click.** On a selected item it opens the same menu a right-click would: that item's commands, with their shortcuts. Terminals and text being edited keep the key.
+
 4. **Every Plexi feature is reachable through the Plexi CLI.** 99% of commands are run by agents. The CLI is the product — the primary interface for humans and agents alike, never a developer escape hatch. If a feature isn't in the CLI, it doesn't exist for the agent.
 
 5. **`--help` covers the entire surface.** An agent — or a person whose first terminal was last month — can learn all of Plexi without leaving it. Help text explains what, why, and what it connects to. It is load-bearing: agents discover capabilities by reading it.
