@@ -270,6 +270,7 @@ fn file_row(hit: FileHit) -> PickerRow {
         usage: hit.usage,
         modified: hit.modified,
         preview: Some(hit.preview),
+        fields: Vec::new(),
     }
 }
 
@@ -366,8 +367,10 @@ impl PaletteEntry {
         let score = self.score(query);
         let mut unavailable = None;
         let mut pips = None;
+        let mut fields = Vec::new();
         let (title, secondary, chips): (String, String, Vec<&'static str>) = match self {
             PaletteEntry::Command(entry, chips) => {
+                fields = entry.fields;
                 let description = entry.description;
                 let secondary = match shortcut {
                     Some(shortcut) => format!("{description} · {shortcut}"),
@@ -422,6 +425,7 @@ impl PaletteEntry {
             usage: None,
             modified: None,
             preview: None,
+            fields,
         };
         (row, pips)
     }
@@ -478,6 +482,16 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The `plexi run` line a shell runs for a saved command, with its arguments
+/// after `--`.
+fn plexi_run_line(name: &str, args: &[String]) -> String {
+    std::iter::once(format!("plexi run {}", shell_single_quote(name)))
+        .chain((!args.is_empty()).then(|| "--".to_owned()))
+        .chain(args.iter().map(|arg| shell_single_quote(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Saved command execution is serviced by logic, preserving step order and
 /// failure handling while keeping admission I/O out of UI dispatch.
 #[derive(Clone)]
@@ -492,6 +506,8 @@ pub(crate) struct PendingUserCommand {
     caller: Option<u64>,
     /// The input that ran it: who its agent launches act for.
     input: InputOrigin,
+    /// `$1`..`$N` for its steps, collected by the palette's fields.
+    pub(super) args: Vec<String>,
 }
 
 #[cfg(test)]
@@ -883,6 +899,7 @@ impl PlexiApp {
             } else {
                 None
             },
+            args: Vec::new(),
         }
     }
 
@@ -1271,15 +1288,16 @@ impl PlexiApp {
     /// so no source I/O runs on the draw path. `Activate` comes before
     /// `Closed`; the row runs after the close, with focus synchronized once.
     pub(crate) fn apply_palette_command(&mut self, command: PickerCommand<crate::host::context::PaneCwd>) {
-        let was_showing_actions = self
+        let field_owner = self
             .host
             .picker(PickerId::Palette)
-            .is_some_and(|picker| picker.showing_actions());
+            .map(|picker| picker.field_owner());
         let effects = self
             .host
             .apply(HostAction::Picker(PickerId::Palette, command));
         if let Some(picker) = self.host.picker(PickerId::Palette) {
-            if picker.is_open() && picker.showing_actions() != was_showing_actions {
+            // The one text field now edits something else: show its text.
+            if picker.is_open() && Some(picker.field_owner()) != field_owner {
                 self.palette_input.draft = picker.field_text().to_owned();
             }
         }
@@ -1639,6 +1657,7 @@ impl PlexiApp {
                 usage: None,
                 modified: None,
                 preview: None,
+                fields: Vec::new(),
             })
             .collect();
         if generation == current {
@@ -2358,20 +2377,38 @@ impl PlexiApp {
         let mut modal_rect = egui::Rect::NOTHING;
         // Escape is a picker key routed in order; the shell reports only the
         // scrim's click-away.
+        let form = picker.form().map(|form| form.focused() + 1 < form.labels().len());
         let dismissed = ModalShell::centered("command_palette")
             .own_scroll()
             .width(width)
             .show(ctx, &colors, |ui| {
+                let surface = crate::ui::focus::SurfaceKey::Overlay(
+                    crate::app::input_owner::OverlaySurface::Layer(
+                        crate::app::FocusKind::CommandPalette,
+                    ),
+                );
+                if let Some(more_fields) = form {
+                    let id = palette_field_id();
+                    crate::ui::picker::form(ui, picker, draft, id, surface, &colors);
+                    ui.add_space(style::SPACE_MD);
+                    let enter = if more_fields { "next field" } else { "run" };
+                    HintBar::new(&[
+                        HintGroup::new(&["\u{21b5}"], enter),
+                        HintGroup::alternatives(
+                            &[&["\u{2318}", "j"], &["\u{2318}", "k"]],
+                            "fields",
+                        ),
+                        HintGroup::new(&["esc"], "back"),
+                    ])
+                    .show(ui, &colors);
+                    return;
+                }
                 let stop = crate::ui::picker::field(
                     ui,
                     picker,
                     draft,
                     palette_field_id(),
-                    crate::ui::focus::SurfaceKey::Overlay(
-                        crate::app::input_owner::OverlaySurface::Layer(
-                            crate::app::FocusKind::CommandPalette,
-                        ),
-                    ),
+                    surface,
                     &colors,
                 );
                 ui.add_space(style::SPACE_SM);
@@ -2804,7 +2841,13 @@ impl PlexiApp {
         if invocation.commands_workspace.is_none() {
             invocation.commands_workspace = self.commands_workspace_root_at_focus();
         }
-        self.queue_registered_user_command(name.into(), scope, &invocation, InputOrigin::Human);
+        self.queue_registered_user_command(
+            name.into(),
+            scope,
+            &invocation,
+            InputOrigin::Human,
+            Vec::new(),
+        );
     }
 
     /// Queue the existing step runner with the shared dispatcher's captured target.
@@ -2814,6 +2857,7 @@ impl PlexiApp {
         expected_scope: Option<crate::cli::UserCommandScope>,
         invocation: &PaletteInvocation,
         input: InputOrigin,
+        args: Vec<String>,
     ) {
         let focus = invocation.focus;
         let source_tile = self
@@ -2834,6 +2878,7 @@ impl PlexiApp {
             source_tile,
             caller: focus.pane_id,
             input,
+            args,
         });
         self.ctx.request_repaint();
     }
@@ -2963,9 +3008,9 @@ impl PlexiApp {
                 vec![run_line.clone()]
             } else {
                 let shell_cmd = if cmd.secrets.is_empty() {
-                    crate::cli::substitute_step_args(run_line, &[])
+                    crate::cli::substitute_step_args(run_line, &command.args)
                 } else {
-                    format!("plexi run {}", shell_single_quote(name))
+                    plexi_run_line(name, &command.args)
                 };
                 let focused = self.dispatch_single_line_user_command(
                     command,
@@ -2978,7 +3023,7 @@ impl PlexiApp {
                 return true;
             }
         } else {
-            let shell_cmd = format!("plexi run {}", shell_single_quote(name));
+            let shell_cmd = plexi_run_line(name, &command.args);
             let focused = self.dispatch_single_line_user_command(
                 command,
                 &shell_cmd,
@@ -2991,9 +3036,10 @@ impl PlexiApp {
         };
 
         log::info!(
-            "user_command: running '{}' ({} step(s)) in {:?} (invoker_pane={:?})",
+            "user_command: running '{}' ({} step(s), {} arg(s)) in {:?} (invoker_pane={:?})",
             name,
             steps.len(),
+            command.args.len(),
             ws_root,
             invoker_pane_id
         );
@@ -3924,6 +3970,7 @@ mod tests {
                 name: name.to_string().into(),
                 description: description.to_string().into(),
                 search_text: search_text.to_string().into(),
+                fields: Vec::new(),
             },
             vec![chip],
         )

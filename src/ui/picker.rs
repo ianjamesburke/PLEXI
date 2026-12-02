@@ -227,6 +227,50 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
     stop
 }
 
+/// The fields of the row Enter moved into, under the kept query. The focused
+/// field is the picker's one text field (`id`), so editing and input order
+/// stay the field's; the others show their values and take no focus.
+pub(crate) fn form<C: Clone + Eq + std::fmt::Debug>(
+    ui: &mut egui::Ui,
+    state: &PickerState<C>,
+    draft: &mut String,
+    id: egui::Id,
+    surface: crate::ui::focus::SurfaceKey,
+    colors: &Colors,
+) {
+    let Some(form) = state.form() else {
+        return;
+    };
+    let shown = |ui: &mut egui::Ui, salt: egui::Id, hint: &str, value: &str| {
+        let mut value = value.to_owned();
+        ui.add_enabled_ui(false, |ui| {
+            TextField::singleline(salt, hint).show(ui, &mut value, colors);
+        });
+    };
+    let placeholder = state.active_stop().placeholder;
+    shown(ui, id.with("kept_query"), placeholder, state.query());
+    if let Some(row) = state.selected_row() {
+        ui.add_space(style::SPACE_MD);
+        crate::ui::typography::body_strong(ui, row.title.as_str(), colors);
+        if !row.secondary.is_empty() {
+            crate::ui::typography::caption(ui, row.secondary.as_str(), colors);
+        }
+    }
+    for (index, (label, value)) in form.labels().iter().zip(form.values()).enumerate() {
+        ui.add_space(style::SPACE_SM);
+        crate::ui::typography::caption_strong(ui, label.as_str(), colors);
+        if index == form.focused() {
+            TextField::singleline(id, label.as_str())
+                .surface(surface)
+                .log_name("command_palette")
+                .show(ui, draft, colors);
+        } else {
+            shown(ui, id.with(("field", index)), label.as_str(), value);
+        }
+    }
+    crate::ui::focus::register_focus_trap(ui.ctx(), surface, &[id]);
+}
+
 /// What the person did to the drawn rows this pass.
 #[derive(Debug, Default)]
 pub(crate) struct RowsResponse {

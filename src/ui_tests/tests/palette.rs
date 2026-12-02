@@ -677,6 +677,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Workspace,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
             crate::cli::ResolvedUserCommand {
                 name: "test".to_string(),
@@ -687,6 +688,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Workspace,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
             crate::cli::ResolvedUserCommand {
                 name: "deploy".to_string(),
@@ -697,6 +699,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Global,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
         ];
         app.open_command_palette("build");
@@ -722,6 +725,94 @@ fn screenshot_command_palette_user_commands() {
     assert!(painted_texts(&mut h).iter().any(|(_, text)| text == "run"));
     h.save_screenshot(&evidence_png!()).expect("render failed");
     println!("Screenshot saved to {}", evidence_png!());
+}
+
+/// Stint 1393: Enter on a saved command with arguments shows its fields
+/// under the kept query; the focused field takes the typing.
+#[test]
+fn screenshot_command_palette_argument_fields() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    add_focused_pane(&mut h);
+    let command = |name: &str, description: &str, args: &[&str]| crate::cli::ResolvedUserCommand {
+        name: name.to_string(),
+        run: None,
+        steps: vec!["true".to_string()],
+        on_load: Vec::new(),
+        description: Some(description.to_string()),
+        scope: crate::cli::UserCommandScope::Workspace,
+        secrets: Vec::new(),
+        split: false,
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+    };
+    h.with_app_mut(|app| {
+        app.palette_commands = vec![
+            command(
+                "worktree",
+                "Create a worktree and open it in a new pane",
+                &["branch"],
+            ),
+            command(
+                "release-notes",
+                "Draft notes between two tags",
+                &["from tag", "to tag"],
+            ),
+        ];
+        app.open_command_palette("worktree");
+    });
+    h.run_steps(3);
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.harness()
+        .event(egui::Event::Text("feature/1393-demo".into()));
+    h.run_steps(3);
+    h.with_app(|app| {
+        let picker = app
+            .host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .unwrap();
+        let form = picker.form().expect("Enter moved into the fields");
+        assert_eq!(form.labels(), ["branch"]);
+        assert_eq!(form.values(), ["feature/1393-demo"]);
+        assert_eq!(picker.query(), "worktree");
+    });
+    let texts = painted_texts(&mut h);
+    for label in ["branch", "worktree", "run", "back"] {
+        assert!(
+            texts.iter().any(|(_, text)| text == label),
+            "{label:?} painted, got {texts:?}"
+        );
+    }
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+
+    h.with_app_mut(|app| {
+        app.close_command_palette();
+        app.open_command_palette("release");
+    });
+    h.run_steps(3);
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.harness().event(egui::Event::Text("v0.6.5".into()));
+    h.run_steps(2);
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.harness().event(egui::Event::Text("v0.6".into()));
+    h.run_steps(3);
+    h.with_app(|app| {
+        let picker = app
+            .host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .unwrap();
+        let form = picker.form().expect("second field focused");
+        assert_eq!(form.focused(), 1);
+        assert_eq!(form.values(), ["v0.6.5", "v0.6"]);
+    });
+    h.save_screenshot(&evidence_png!("_two_fields"))
+        .expect("render failed");
+    println!(
+        "Screenshots saved to {} and {}",
+        evidence_png!(),
+        evidence_png!("_two_fields")
+    );
 }
 
 #[test]

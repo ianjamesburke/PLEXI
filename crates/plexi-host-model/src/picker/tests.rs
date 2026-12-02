@@ -58,6 +58,7 @@ fn row(source: &str, id: &str, group_rank: u32, score: Option<i64>) -> PickerRow
         usage: None,
         modified: None,
         preview: None,
+        fields: Vec::new(),
     }
 }
 
@@ -986,4 +987,116 @@ fn pending_enter_runs_on_a_capped_answer() {
         coverage: Coverage::Capped,
     });
     assert_eq!(activated(&effects), ["a"]);
+}
+
+fn with_fields(id: &str, labels: &[&str]) -> PickerRow {
+    PickerRow {
+        fields: labels.iter().map(|label| label.to_string()).collect(),
+        ..row("commands", id, 0, None)
+    }
+}
+
+fn form_values(state: &PickerState<()>) -> Vec<String> {
+    state.form().expect("form open").values().to_vec()
+}
+
+/// Stint 1393: Enter on a row with fields moves into them; nothing runs.
+#[test]
+fn enter_on_a_row_with_fields_opens_its_form() {
+    let (mut state, _) = opened(THREE_STOPS);
+    state.apply(PickerCommand::QueryEdited("wt".into()));
+    answer(&mut state, vec![with_fields("wt", &["branch"])]);
+    let effects = state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    assert!(effects.is_empty(), "no Activate, no Closed: {effects:?}");
+    assert!(state.is_open());
+    let form = state.form().expect("form");
+    assert_eq!(form.labels(), ["branch"]);
+    assert_eq!(form.focused(), 0);
+    assert_eq!(state.field_owner(), FieldOwner::Argument(0));
+    assert_eq!(state.query(), "wt");
+}
+
+/// Field edits never touch the query; Enter walks the fields and the last
+/// Enter activates once with the values as arguments, then closes.
+#[test]
+fn form_collects_values_and_last_enter_activates_with_them() {
+    let (mut state, _) = opened(THREE_STOPS);
+    state.apply(PickerCommand::QueryEdited("cp".into()));
+    answer(&mut state, vec![with_fields("cp", &["from", "to"])]);
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    let requery = state.apply(PickerCommand::QueryEdited("a.txt".into()));
+    assert!(requery.is_empty(), "a field edit is not a query");
+    assert_eq!(state.query(), "cp");
+    assert!(state
+        .apply(PickerCommand::Accept(None, ActivationInput::default()))
+        .is_empty());
+    assert_eq!(state.form().unwrap().focused(), 1);
+    assert_eq!(state.field_text(), "");
+    state.apply(PickerCommand::QueryEdited("b.txt".into()));
+    assert_eq!(form_values(&state), ["a.txt", "b.txt"]);
+    let effects = state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    match effects.as_slice() {
+        [PickerEffect::Activate {
+            row, action, input, ..
+        }, PickerEffect::Closed] => {
+            assert_eq!(row.stable_id(), "cp");
+            assert_eq!(*action, "run");
+            assert_eq!(input.args, ["a.txt", "b.txt"]);
+        }
+        other => panic!("expected Activate then Closed, got {other:?}"),
+    }
+    assert!(!state.is_open());
+    assert!(state.form().is_none());
+}
+
+/// Esc leaves the form with the query and selection kept; a second Esc
+/// dismisses. Arrows and Tab move between fields; stops never switch.
+#[test]
+fn back_leaves_the_form_and_keeps_the_query() {
+    let (mut state, _) = opened(THREE_STOPS);
+    state.apply(PickerCommand::QueryEdited("cp".into()));
+    answer(
+        &mut state,
+        vec![
+            row("commands", "other", 0, None),
+            with_fields("cp", &["from", "to"]),
+        ],
+    );
+    state.apply(PickerCommand::Move(Step::Down));
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    state.apply(PickerCommand::NextStop);
+    assert_eq!(
+        state.active_stop().id,
+        "commands",
+        "Tab never switches stop in a form"
+    );
+    assert_eq!(
+        state.form().unwrap().focused(),
+        1,
+        "Tab moves to the next field"
+    );
+    state.apply(PickerCommand::Move(Step::Up));
+    assert_eq!(state.form().unwrap().focused(), 0);
+    assert!(state.apply(PickerCommand::Back).is_empty());
+    assert!(state.is_open());
+    assert!(state.form().is_none());
+    assert_eq!(state.query(), "cp");
+    assert_eq!(selected(&state), Some("commands:cp"));
+    assert_eq!(state.field_owner(), FieldOwner::Query);
+    assert_eq!(state.apply(PickerCommand::Back), vec![PickerEffect::Closed]);
+}
+
+/// A row that leaves the answer takes its form with it; Enter then runs
+/// nothing.
+#[test]
+fn form_closes_when_its_row_disappears() {
+    let (mut state, _) = opened(THREE_STOPS);
+    answer(&mut state, vec![with_fields("cp", &["from"])]);
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    assert!(state.form().is_some());
+    answer(&mut state, vec![row("commands", "other", 0, None)]);
+    assert!(state.form().is_none());
+    assert!(
+        activated(&state.apply(PickerCommand::Accept(None, ActivationInput::default()))).is_empty()
+    );
 }

@@ -720,3 +720,283 @@ fn command_palette_opening_splits_the_delivery_at_its_chord() {
         "only the text before Cmd+P reached the terminal"
     );
 }
+
+/// Stint 1393: a saved command whose steps take `$1` collects it in a field
+/// under the query. Enter on the row moves into the field instead of running
+/// the command with an empty argument; Enter on the last field runs it.
+#[test]
+fn command_palette_saved_command_collects_its_argument_before_running() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("greeted");
+    h.write_saved_command_fixture(
+        "greet",
+        toml::Table::from_iter([(
+            "steps".into(),
+            vec![format!("printf %s $1 > '{}'", out.display())].into(),
+        )]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("greet".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(3);
+    assert!(
+        palette_test_log::take_activations().is_empty(),
+        "Enter on a command with an argument must not run it"
+    );
+    assert!(
+        h.app.command_palette_open(),
+        "the palette stays open on its field"
+    );
+    let picker = h
+        .app
+        .host
+        .picker(PickerId::Palette)
+        .expect("palette picker");
+    let form = picker
+        .form()
+        .expect("Enter moved into the command's fields");
+    assert_eq!(form.labels(), ["Argument 1"]);
+    assert_eq!(picker.query(), "greet", "the query is kept");
+
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada Lovelace".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Enter on the last field runs and closes"
+    );
+    let start = std::time::Instant::now();
+    while !out.exists() || h.app.user_command_runs.len() > 0 {
+        assert!(
+            start.elapsed() < crate::testing::load_aware_timeout(std::time::Duration::from_secs(5)),
+            "the command never ran"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "Ada Lovelace");
+}
+
+/// A single-line `run =` command gets the field value as `$1` too.
+#[test]
+fn command_palette_run_line_receives_its_field_value() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    h.write_saved_command_fixture(
+        "echoarg",
+        toml::Table::from_iter([
+            (
+                "run".into(),
+                format!("printf '%s|' $1 > '{}'", out.display()).into(),
+            ),
+            ("args".into(), vec!["branch".to_string()].into()),
+        ]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("echoarg".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("feature/x".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    let start = std::time::Instant::now();
+    while std::fs::read_to_string(&out).map_or(true, |text| !text.contains('|')) {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(15)),
+            "the run line never wrote its output"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "feature/x|");
+}
+
+/// Stint 1393: named fields come from `args`, Enter walks them in order, and
+/// Esc steps back to the results with the query kept.
+#[test]
+fn command_palette_argument_fields_step_forward_and_back() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    h.write_saved_command_fixture(
+        "pair",
+        toml::Table::from_iter([
+            ("steps".into(), vec!["true $1 $2".to_string()].into()),
+            (
+                "args".into(),
+                vec!["first".to_string(), "second".to_string()].into(),
+            ),
+        ]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("pair".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("one".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    {
+        let picker = h
+            .app
+            .host
+            .picker(PickerId::Palette)
+            .expect("palette picker");
+        let form = picker.form().expect("fields stay open until the last one");
+        assert_eq!(form.labels(), ["first", "second"]);
+        assert_eq!(form.values(), ["one", ""]);
+        assert_eq!(form.focused(), 1, "Enter moved to the next field");
+    }
+    deliver(&mut h, vec![press(Key::Escape, Modifiers::NONE)]);
+    h.run_frames(2);
+    assert!(
+        h.app.command_palette_open(),
+        "Esc steps back, it does not dismiss"
+    );
+    let picker = h
+        .app
+        .host
+        .picker(PickerId::Palette)
+        .expect("palette picker");
+    assert!(picker.form().is_none(), "Esc left the fields");
+    assert_eq!(picker.query(), "pair", "the query is kept");
+    assert!(palette_test_log::take_activations().is_empty());
+}
+
+/// The PLEXI workspace's `worktree` command (stint 1393): one field, the
+/// branch; it ends with the new worktree's pane focused. A saved command's
+/// `pane new` keeps focus on the invoking pane, so the last step focuses the
+/// new pane by the name the first step gave it.
+const WORKTREE_COMMAND: &str = r#"
+[commands.worktree]
+description = "Create a wtp worktree from this checkout and open it in a new pane"
+args = ["branch"]
+steps = ["pane new --worktree $1 -n $1", "pane focus $1"]
+"#;
+
+/// Stint 1393: the `worktree` command run from the palette creates the
+/// worktree, opens it in a new pane named for the branch, and leaves that
+/// pane focused.
+#[test]
+fn command_palette_worktree_command_ends_on_the_new_worktree_pane() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let repo = h.workspace_root().to_path_buf();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "alpha"]);
+    git(&["config", "user.email", "test@plexiapp.com"]);
+    git(&["config", "user.name", "Plexi Test"]);
+    // Worktrees land inside the test's own directory, as PLEXI's do.
+    std::fs::write(
+        repo.join(".wtp.yml"),
+        "version: \"1.0\"\ndefaults:\n  base_dir: worktrees\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".gitignore"), "worktrees/\n.plexi*/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    let commands = repo
+        .join(crate::config::workspace_channel_dir())
+        .join("commands.toml");
+    std::fs::create_dir_all(commands.parent().unwrap()).unwrap();
+    std::fs::write(&commands, WORKTREE_COMMAND).unwrap();
+    h.run_frames(2);
+
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("worktree".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("feature/1393-poc".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() || !h.app.pending_user_commands.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(60)),
+            "the worktree command never finished"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.run_frames(2);
+    let worktree = repo.join("worktrees").join("feature/1393-poc");
+    assert!(worktree.is_dir(), "wtp created {}", worktree.display());
+    let focused = h.app.focused_pane_id().expect("a pane is focused");
+    assert_ne!(focused, pane, "focus left the invoking pane");
+    let managed = h
+        .app
+        .pane_worktrees
+        .get(&focused)
+        .expect("the focused pane owns the new worktree");
+    assert_eq!(managed.branch, "feature/1393-poc");
+    let window = &h.app.windows[h.app.active_window];
+    let terminal = window.panes[&focused]
+        .as_terminal()
+        .expect("a terminal pane");
+    assert_eq!(
+        terminal.display_name(),
+        Some("feature/1393-poc"),
+        "named for the branch"
+    );
+}

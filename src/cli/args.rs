@@ -378,6 +378,14 @@ pub enum Commands {
     /// sequentially, substituting `$1`, `$2`, … and `$@` from extra arguments, and stop at the
     /// first failing step with `step <i>/<n> failed: <cmd> (exit <code>)`.
     ///
+    /// Arguments: optional `args = [...]` names `$1`..`$N` in order (`Argument N` per position the
+    /// steps read when absent; naming fewer than the steps read is a parse error). The command
+    /// palette collects them in fields before running; `--json` adds `args` when non-empty.
+    /// A global script gets fields through an entry of another name, for example
+    /// `new-wt = { run = "plexi run wt -- $1", args = ["branch"] }`. A multi-step
+    /// example: `worktree = { args = ["branch"],
+    /// steps = ["pane new --worktree $1 -n $1", "pane focus $1"] }`.
+    ///
     /// Example: plexi run dev
     /// Example: plexi run play
     /// Example: plexi run --json
