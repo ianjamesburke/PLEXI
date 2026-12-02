@@ -1455,3 +1455,38 @@ fn screenshot_file_browser_narrow_toolbar_keeps_its_actions() {
         }
     }
 }
+
+/// Visual review (stint 1965 item 6): after the Explorer goes up a folder,
+/// the title names the folder it shows, not the one it opened in.
+#[test]
+fn screenshot_file_browser_title_follows_navigation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path().join("parent-folder");
+    let launch = parent.join("launch-folder");
+    std::fs::create_dir_all(&launch).expect("fixture folders");
+    let mut h = PlexiUiHarness::new_sized(900.0, 520.0);
+    h.with_app_mut(|app| app.sidebar_visible = false);
+    h.open_file_browser(launch);
+    h.run_steps(3);
+    let painted = |h: &mut PlexiUiHarness, label: &str| {
+        h.harness().output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().ends_with(label))
+        })
+    };
+    assert!(painted(&mut h, "\u{2014} launch-folder"));
+    h.harness().key_press(egui::Key::ArrowLeft);
+    for _ in 0..40 {
+        h.step();
+        if painted(&mut h, "\u{2014} parent-folder") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    h.save_screenshot(&evidence_png!())
+        .expect("render the title after navigating");
+    assert!(
+        painted(&mut h, "\u{2014} parent-folder"),
+        "the title names the folder shown"
+    );
+}
