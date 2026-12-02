@@ -793,9 +793,11 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Moves `paths` to the user's real Trash, so Finder's Put Back and Empty
-/// Trash see them. `NSFileManager` is chosen over the crate's Finder default
-/// because it needs no Automation permission prompt.
+/// Moves `paths` to the user's real Trash, where Empty Trash sees them.
+/// `NSFileManager` is chosen over the crate's Finder default because it
+/// needs no Automation permission prompt. The trash crate documents that
+/// this method does not show Finder's Put Back on some systems (a macOS
+/// bug), so an item is restored by dragging it out of the Trash.
 fn move_to_system_trash(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let context = {
