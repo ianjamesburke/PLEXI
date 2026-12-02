@@ -292,10 +292,14 @@
         {
           "file": "src/ui_tests/tests/actions_menu.rs",
           "test": "screenshot_actions_menu_on_explorer_row"
+        },
+        {
+          "file": "src/ui_tests/tests/actions_submenu.rs",
+          "test": "screenshot_sort_by_submenu"
         }
       ],
-      "states": "Explorer row menu from Ctrl+Enter; highlighted, enabled and disabled-with-reason rows; 520 and 1168 wide",
-      "minimum": "ACTIONS_MENU_W capped to the window; ListRow rows with right-aligned chords; uses the room below its anchor, else moves up; longer lists scroll"
+      "states": "Explorer row menu from Ctrl+Enter; highlighted, enabled and disabled-with-reason rows; open Sort by submenu to the right, flipped left and at the narrow width; 520 and 1168 wide",
+      "minimum": "ACTIONS_MENU_W capped to the window; ListRow rows with right-aligned chords; uses the room below its anchor, else moves up; longer lists scroll; a group's submenu (ACTIONS_SUBMENU_W) opens beside the menu without moving it, flips left, and stays on screen"
     },
     {
       "id": "src/ui/activity.rs",

@@ -3943,6 +3943,9 @@ mod tests {
                 chord: None,
                 unavailable: None,
                 menu_name: None,
+                group: None,
+                mark: None,
+                on_selection: false,
             },
             vec![chip],
         )

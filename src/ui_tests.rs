@@ -1562,5 +1562,6 @@ mod tests {
     mod update_status;
     mod view_commands;
     mod actions_menu;
+    mod actions_submenu;
     mod explorer_menus;
 }

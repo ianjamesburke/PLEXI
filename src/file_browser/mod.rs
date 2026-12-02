@@ -2444,15 +2444,15 @@ impl FileBrowserView {
         None
     }
 
-    /// Ask the host for the row menu at the right-clicked point.
-    fn request_actions_menu(&mut self, response: &egui::Response) {
+    /// Ask the host for the menu of `set` at the right-clicked point.
+    fn request_actions_menu(&mut self, response: &egui::Response, set: ViewCommandSet) {
         let at = response
             .interact_pointer_pos()
             .unwrap_or_else(|| response.rect.left_bottom());
         self.pending_cmds.push(ViewCommand::ShowActions {
             pane_id: None,
             at,
-            set: ViewCommandSet::Selection,
+            set,
         });
     }
 
@@ -2509,7 +2509,7 @@ impl FileBrowserView {
                 }
                 if response.secondary_clicked() {
                     self.set_single_selection(idx);
-                    self.request_actions_menu(&response);
+                    self.request_actions_menu(&response, ViewCommandSet::Selection);
                 }
                 if response.double_clicked() {
                     self.set_single_selection(idx);
@@ -2548,7 +2548,19 @@ impl FileBrowserView {
                 if !selected {
                     self.set_single_selection(idx);
                 }
-                self.request_actions_menu(&response);
+                self.request_actions_menu(&response, ViewCommandSet::Selection);
+            }
+        }
+        // Right-click below the last row opens the Actions menu: nothing
+        // there is a selection, and Sort by is one click away.
+        let rest = ui.available_height();
+        if rest > 0.0 {
+            let (_, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), rest),
+                egui::Sense::click(),
+            );
+            if response.secondary_clicked() {
+                self.request_actions_menu(&response, ViewCommandSet::All);
             }
         }
         navigate_to

@@ -20,6 +20,22 @@ pub(crate) struct DiscoveredCommand {
     /// the longer `name` to read apart from host commands ("Rename" for
     /// "Rename file").
     pub menu_name: Option<Cow<'static, str>>,
+    /// The submenu a view's own menus fold this command into; the palette
+    /// still lists it on its own.
+    pub group: Option<&'static str>,
+    /// The state a menu row shows beside the title.
+    pub mark: Option<CommandMark>,
+    /// Acts on the selected items; a menu lists the commands that do not
+    /// (the folder's) before those that do.
+    pub on_selection: bool,
+}
+
+/// The state of a command that is on, such as the active sort, shown as a
+/// check mark and the direction it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandMark {
+    Ascending,
+    Descending,
 }
 
 impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
@@ -32,6 +48,9 @@ impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
             chord: None,
             unavailable: None,
             menu_name: None,
+            group: None,
+            mark: None,
+            on_selection: false,
         }
     }
 }
@@ -52,6 +71,9 @@ impl DiscoveredCommand {
             chord: None,
             unavailable: None,
             menu_name: None,
+            group: None,
+            mark: None,
+            on_selection: false,
         })
     }
 
@@ -76,6 +98,9 @@ impl DiscoveredCommand {
             chord: None,
             unavailable: None,
             menu_name: None,
+            group: None,
+            mark: None,
+            on_selection: false,
         }
     }
 }
@@ -152,8 +177,14 @@ pub(crate) struct ViewCommandOffer {
     pub title: &'static str,
     /// The label in the view's own menus.
     pub menu_title: &'static str,
-    /// Acts on the selected items, so the item menu lists it.
+    /// Acts on the selected items.
     pub on_selection: bool,
+    /// The item menu lists it: the selection's commands, and any folder
+    /// command a view wants at hand there.
+    pub in_row_menu: bool,
+    /// The submenu a view's menus fold it into.
+    pub group: Option<&'static str>,
+    pub mark: Option<CommandMark>,
     pub description: &'static str,
     pub search_text: &'static str,
     pub chord: Option<(egui::Modifiers, egui::Key)>,
@@ -183,7 +214,7 @@ pub(crate) fn builtin_view_commands(
     } = commands;
     offers
         .into_iter()
-        .filter(|offer| set == ViewCommandSet::All || offer.on_selection)
+        .filter(|offer| set == ViewCommandSet::All || offer.in_row_menu)
         .map(|offer| DiscoveredCommand {
             action: Action::RunViewCommand(ViewCommandTarget {
                 command: offer.id.to_owned(),
@@ -201,6 +232,9 @@ pub(crate) fn builtin_view_commands(
             chord: offer.chord,
             unavailable: offer.unavailable,
             menu_name: (offer.menu_title != offer.title).then_some(offer.menu_title.into()),
+            group: offer.group,
+            mark: offer.mark,
+            on_selection: offer.on_selection,
         })
         .collect()
 }
@@ -236,6 +270,9 @@ pub(crate) fn plugin_view_commands(
             chord: None,
             unavailable: None,
             menu_name: None,
+            group: None,
+            mark: None,
+            on_selection: false,
         })
 }
 

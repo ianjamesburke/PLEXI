@@ -4,10 +4,10 @@
 //! the Explorer has since moved to another folder.
 
 use super::{
-    helpers::ColumnId, FileBrowserAction, FileBrowserView, FileExplorerIntent, FileOperation,
-    KeyMods, EXPLORER_KEYS,
+    helpers::{ColumnId, SortDirection},
+    FileBrowserAction, FileBrowserView, FileExplorerIntent, FileOperation, KeyMods, EXPLORER_KEYS,
 };
-use crate::host::keys::{ViewCommandOffer, ViewCommandScope, ViewCommands};
+use crate::host::keys::{CommandMark, ViewCommandOffer, ViewCommandScope, ViewCommands};
 
 /// What an Explorer command does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,12 @@ impl Verb {
             Self::Paste | Self::ToggleHidden | Self::SortBy(_) => false,
         }
     }
+
+    /// The row menu lists it: the selection's commands, and the sort
+    /// choices, which sit at the bottom of every Explorer menu.
+    fn in_row_menu(self) -> bool {
+        self.on_selection() || matches!(self, Self::SortBy(_))
+    }
 }
 
 struct ExplorerCommand {
@@ -68,6 +74,9 @@ struct ExplorerCommand {
     description: &'static str,
     search_text: &'static str,
     verb: Verb,
+    /// The submenu the Explorer's own menus fold it into; Cmd+P lists it
+    /// on its own under `title`.
+    group: Option<&'static str>,
 }
 
 const fn command(
@@ -84,12 +93,20 @@ const fn command(
         description,
         search_text,
         verb,
+        group: None,
     }
 }
 
 impl ExplorerCommand {
     const fn in_menus_as(self, menu_title: &'static str) -> Self {
         Self { menu_title, ..self }
+    }
+
+    const fn in_group(self, group: &'static str) -> Self {
+        Self {
+            group: Some(group),
+            ..self
+        }
     }
 }
 
@@ -175,49 +192,63 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "Sort by name; again to reverse",
         "explorer files sort order by name",
         Verb::SortBy(ColumnId::Name),
-    ),
+    )
+    .in_menus_as("Name")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-kind",
         "Sort by Kind",
         "Sort by kind; again to reverse",
         "explorer files sort order by kind type",
         Verb::SortBy(ColumnId::Kind),
-    ),
+    )
+    .in_menus_as("Kind")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-size",
         "Sort by Size",
         "Sort by size; again to reverse",
         "explorer files sort order by size",
         Verb::SortBy(ColumnId::Size),
-    ),
+    )
+    .in_menus_as("Size")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-modified",
         "Sort by Date Modified",
         "Sort by date modified; again to reverse",
         "explorer files sort order by date modified newest",
         Verb::SortBy(ColumnId::Modified),
-    ),
+    )
+    .in_menus_as("Date Modified")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-created",
         "Sort by Date Created",
         "Sort by date created; again to reverse",
         "explorer files sort order by date created",
         Verb::SortBy(ColumnId::Created),
-    ),
+    )
+    .in_menus_as("Date Created")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-extension",
         "Sort by Extension",
         "Sort by extension; again to reverse",
         "explorer files sort order by extension",
         Verb::SortBy(ColumnId::Extension),
-    ),
+    )
+    .in_menus_as("Extension")
+    .in_group("Sort by"),
     command(
         "explorer/sort-by-permissions",
         "Sort by Permissions",
         "Sort by permissions; again to reverse",
         "explorer files sort order by permissions",
         Verb::SortBy(ColumnId::Permissions),
-    ),
+    )
+    .in_menus_as("Permissions")
+    .in_group("Sort by"),
 ];
 
 const SELECT_FIRST: &str = "Select an item first";
@@ -248,6 +279,18 @@ impl FileBrowserView {
         }
     }
 
+    /// Whether `verb` is the sort now in effect, and which way it runs.
+    fn command_mark(&self, verb: Verb) -> Option<CommandMark> {
+        let sort = self.columns.prefs.sort;
+        match verb {
+            Verb::SortBy(column) if column == sort.column => Some(match sort.direction {
+                SortDirection::Asc => CommandMark::Ascending,
+                SortDirection::Desc => CommandMark::Descending,
+            }),
+            _ => None,
+        }
+    }
+
     pub(super) fn explorer_commands(&self) -> ViewCommands {
         let scope = ViewCommandScope {
             folder: self.cwd.clone(),
@@ -260,6 +303,9 @@ impl FileBrowserView {
                 title: command.title,
                 menu_title: command.menu_title,
                 on_selection: command.verb.on_selection(),
+                in_row_menu: command.verb.in_row_menu(),
+                group: command.group,
+                mark: self.command_mark(command.verb),
                 description: command.description,
                 search_text: command.search_text,
                 chord: command.verb.key_action().as_ref().and_then(chord),

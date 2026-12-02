@@ -196,7 +196,7 @@ pub(crate) use command_registry::commands;
 #[path = "command_discovery.rs"]
 mod command_discovery;
 pub(crate) use command_discovery::{
-    builtin_view_commands, discover_commands, plugin_view_commands, DiscoveredCommand,
+    builtin_view_commands, discover_commands, plugin_view_commands, CommandMark, DiscoveredCommand,
     ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandSet, ViewCommandTarget,
     ViewCommands,
 };

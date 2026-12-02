@@ -749,7 +749,6 @@ impl ListRowResponse {
         self.trailing.as_ref()
     }
 
-    #[cfg(test)]
     pub(crate) fn rect(&self) -> egui::Rect {
         self.row.rect
     }

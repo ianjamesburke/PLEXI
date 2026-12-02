@@ -37,6 +37,16 @@ const FOLDER_ONLY: &[&str] = &[
     "explorer/sort-by-permissions",
 ];
 
+/// The Actions menu in `EXPLORER_COMMANDS` order with the folder's commands
+/// first (stint 1959).
+fn actions_order() -> Vec<String> {
+    FOLDER_ONLY
+        .iter()
+        .chain(ROW_MENU)
+        .map(|id| id.to_string())
+        .collect()
+}
+
 /// An Explorer over a fresh folder holding `names` (uniquely prefixed so a
 /// copy left in the real Trash is never mistaken for this run's), focused,
 /// with the first entry selected.
@@ -194,10 +204,12 @@ fn explorer_menu_and_palette_invoke_the_same_command_id() {
 fn actions_lists_its_commands_in_an_empty_folder() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
     let (_dir, _files, pane) = explorer_with(&mut h, &[]);
-    let expected = all_ids(&mut h, pane);
-    for id in ROW_MENU.iter().chain(FOLDER_ONLY) {
-        assert!(expected.iter().any(|listed| listed == id), "{id} missing");
-    }
+    let mut in_palette = all_ids(&mut h, pane);
+    let mut expected = actions_order();
+    in_palette.sort();
+    expected.sort();
+    assert_eq!(in_palette, expected, "the Actions menu lists every command");
+    let expected = actions_order();
 
     let logs = crate::testing::test_log::capture();
     click_actions_button(&mut h);
@@ -222,16 +234,21 @@ fn actions_lists_its_commands_in_an_empty_folder() {
     );
 }
 
-/// The row menu (Ctrl+Enter or right-click on a row) lists only the
-/// commands that act on the selection; the Actions button and Cmd+P keep
-/// the folder-level ones.
+/// The row menu (Ctrl+Enter or right-click on a row) lists the commands
+/// that act on the selection and the Sort choices; the Actions button and
+/// Cmd+P keep the other folder-level ones.
 #[test]
 fn row_menu_lists_only_selection_commands() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
     let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
     h.focus_pane(pane).unwrap();
     h.run_steps(2);
-    let row: Vec<String> = ROW_MENU.iter().map(|id| id.to_string()).collect();
+    // The selection's commands, then the Sort choices at the bottom.
+    let row: Vec<String> = ROW_MENU
+        .iter()
+        .chain(&FOLDER_ONLY[2..])
+        .map(|id| id.to_string())
+        .collect();
 
     ctrl_enter(&mut h);
     assert_eq!(menu_ids(&mut h), Some(row.clone()));
@@ -246,11 +263,10 @@ fn row_menu_lists_only_selection_commands() {
     for id in ROW_MENU.iter().chain(FOLDER_ONLY) {
         assert!(actions.iter().any(|listed| listed == id), "{id} missing");
     }
-    assert_eq!(
-        actions,
-        all_ids(&mut h, pane),
-        "Actions lists what Cmd+P lists"
-    );
+    let (mut listed, mut palette) = (actions, all_ids(&mut h, pane));
+    listed.sort();
+    palette.sort();
+    assert_eq!(listed, palette, "Actions lists what Cmd+P lists");
 }
 
 /// Right-click on an unselected row targets that row; on a row of the
@@ -608,7 +624,7 @@ fn screenshot_explorer_actions_and_row_menus() {
         let (_dir, _files, _pane) = explorer_with(&mut h, &[]);
         assert!(h.harness().query_by_label("Actions \u{2304}").is_some());
         click_actions_button(&mut h);
-        assert!(h.harness().query_by_label("Sort by Name").is_some());
+        assert!(h.harness().query_by_label("Sort by").is_some());
         h.save_screenshot(&evidence_png!(format!("_actions_{suffix}")))
             .expect("render failed");
 
@@ -617,7 +633,7 @@ fn screenshot_explorer_actions_and_row_menus() {
         let at = selected_row_center(&mut h, pane);
         right_click(&mut h, at);
         assert!(h.harness().query_by_label("Move to Trash").is_some());
-        assert!(h.harness().query_by_label("Sort by Name").is_none());
+        assert!(h.harness().query_by_label("Sort by").is_some());
         h.save_screenshot(&evidence_png!(format!("_row_{suffix}")))
             .expect("render failed");
     }
