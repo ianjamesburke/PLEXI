@@ -8,7 +8,7 @@
 use crate::ui::bounded::{self, Presentation, Slot};
 use crate::ui::focus::{claim_text_surface, register_default_text_surface, SurfaceKey};
 use crate::ui::style;
-use crate::ui::text_field::TextField;
+use crate::ui::text_field::{field_height_at, TextField};
 use crate::ui::theme::Colors;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, FontId, Id, Layout, Pos2, Rect, Sense, Stroke, Ui};
@@ -114,7 +114,9 @@ impl<'a> SearchBar<'a> {
             })
             .ceil()
         };
-        let row_h = (self.font_size + 12.0).max(24.0);
+        let row_h = (self.font_size + 12.0)
+            .max(24.0)
+            .max(field_height_at(ui, self.font_size));
         let (bounds, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::hover());
 
@@ -543,6 +545,61 @@ mod tests {
         };
         assert_eq!(query_font_size(12.0), 12.0);
         assert_eq!(query_font_size(20.0), 20.0);
+    }
+
+    /// The empty-field placeholder follows the bar's font size and sits on the
+    /// field's vertical centre, so a scaled UI never leaves it small and
+    /// top-aligned in a tall field (stint 1905).
+    #[test]
+    fn search_bar_placeholder_follows_pane_font_size_and_centres() {
+        let host = crate::testing::HostHarness::new();
+        let colors = host.app.colors;
+        let placeholder = |font_size: f32| {
+            let mut output = None;
+            let mut field_rect = egui::Rect::NOTHING;
+            for frame in 0..2 {
+                let mut query = String::new();
+                output = Some(host.app.ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(frame as f64),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show_inside(ui, |ui| {
+                            field_rect = ui
+                                .scope(|ui| {
+                                    SearchBar::new("placeholder_font_test", "Search files")
+                                        .font_size(font_size)
+                                        .show(ui, &mut query, &colors);
+                                })
+                                .response
+                                .rect;
+                        });
+                    },
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Search files" => {
+                        let size = t.galley.job.sections[0].format.font_id.size;
+                        let centre = t.pos.y + t.galley.size().y / 2.0;
+                        Some((size, centre - field_rect.center().y))
+                    }
+                    _ => None,
+                })
+                .expect("placeholder text")
+        };
+        for font_size in [12.0, 20.0, 32.0] {
+            let (size, offset) = placeholder(font_size);
+            assert_eq!(size, font_size, "placeholder font size");
+            assert!(
+                offset.abs() <= 1.5,
+                "placeholder centre off by {offset} at {font_size}"
+            );
+        }
     }
 }
 

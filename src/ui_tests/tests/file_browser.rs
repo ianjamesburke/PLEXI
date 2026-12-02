@@ -1490,3 +1490,109 @@ fn screenshot_file_browser_title_follows_navigation() {
         "the title names the folder shown"
     );
 }
+
+/// Stint 1905: End in a long folder scrolls the list to the last row while the
+/// breadcrumb and the search bar stay where they were, inside the pane.
+#[test]
+fn file_browser_header_stays_pinned_when_end_scrolls_a_long_folder() {
+    use egui_kittest::kittest::Queryable;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("long-folder");
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    for i in 0..300 {
+        std::fs::write(root.join(format!("file_{i:03}.txt")), b"x").expect("write file");
+    }
+
+    let mut h = PlexiUiHarness::new_sized_ppp(640.0, 480.0, 2.0);
+    let root_clone = root.clone();
+    h.with_app_mut(|app| {
+        app.sidebar_visible = false;
+        app.set_context_root(root_clone.clone(), None);
+        app.open_builtin_view_pane(
+            Box::new(crate::file_browser::FileBrowserView::new(
+                root_clone.clone(),
+            )),
+            PluginPermissions::builtin(),
+            root_clone,
+            None,
+            None,
+            None,
+        );
+    });
+    h.run_steps(3);
+
+    let pane_id = h
+        .with_app(|app| app.windows[app.active_window].panes.keys().copied().next())
+        .expect("opened pane id");
+    let pane_rect = h.with_app(|app| {
+        let window = &app.windows[app.active_window];
+        let tile_id = window
+            .tree
+            .tiles
+            .iter()
+            .find_map(|(tile_id, tile)| {
+                matches!(tile, egui_tiles::Tile::Pane(id) if *id == pane_id).then_some(tile_id)
+            })
+            .expect("pane tile");
+        window.tree.tiles.rect(*tile_id).expect("painted pane rect")
+    });
+
+    let header_rects = |h: &mut PlexiUiHarness| {
+        let crumb = h.harness().get_by_label("long-folder").rect() / 2.0;
+        let search = h.harness().get_by_label("Search files and contents…").rect() / 2.0;
+        (crumb, search)
+    };
+    let (crumb_before, search_before) = header_rects(&mut h);
+
+    h.harness().key_press(egui::Key::End);
+    h.run_steps(4);
+
+    let last_row_painted = h.harness().output().shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("file_299"))
+    });
+    assert!(last_row_painted, "End must scroll the list to the last row");
+    let (crumb_after, search_after) = header_rects(&mut h);
+    for (name, before, after) in [
+        ("breadcrumb", crumb_before, crumb_after),
+        ("search bar", search_before, search_after),
+    ] {
+        assert_eq!(before, after, "{name} must not move when the list scrolls");
+        assert!(
+            pane_rect.contains_rect(after),
+            "{name} {after:?} must stay inside the pane {pane_rect:?}"
+        );
+    }
+}
+
+/// Stint 1905 review shot: at a large pane font size the search placeholder
+/// grows with the field and sits on its vertical centre.
+#[test]
+fn screenshot_file_browser_search_field_at_large_font() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("scaled-search");
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    std::fs::write(root.join("alpha.rs"), b"fn alpha() {}\n").expect("write alpha");
+
+    let mut h = PlexiUiHarness::new_sized_ppp(640.0, 400.0, 2.0);
+    let root_clone = root.clone();
+    h.with_app_mut(|app| {
+        app.sidebar_visible = false;
+        app.set_context_root(root_clone.clone(), None);
+        app.open_builtin_view_pane(
+            Box::new(crate::file_browser::FileBrowserView::new(
+                root_clone.clone(),
+            )),
+            PluginPermissions::builtin(),
+            root_clone,
+            None,
+            None,
+            None,
+        );
+    });
+    h.run_steps(3);
+    h.with_app_mut(|app| app.adjust_focused_pane_font_size(10.0));
+    h.run_steps(4);
+    h.save_screenshot(&evidence_png!())
+        .expect("render scaled search field");
+}
