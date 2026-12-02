@@ -1,4 +1,5 @@
 mod commands;
+mod copy;
 mod history;
 pub(crate) mod helpers;
 mod icons;
@@ -1880,311 +1881,10 @@ impl FileBrowserView {
         );
     }
 
-    /// Copy `source` to `target`. A symlink is copied as a link, never
-    /// followed, so a link back to an ancestor cannot make the copy recurse.
-    /// Copy `source` to `target`. `created` is set once `target` itself
-    /// exists because this call made it, so a failure further down knows
-    /// whether there is a partial copy of its own to remove.
-    ///
-    /// Every create is exclusive (stint 1496): a folder with `create_dir`, a
-    /// link with `symlink`, a file with `create_new`. None replaces, truncates
-    /// or follows anything already at `target`; a name taken in the meantime
-    /// fails with `AlreadyExists`.
-    fn copy_path_recursive(
-        source: &Path,
-        target: &Path,
-        created: &mut bool,
-    ) -> Result<(), CopyError> {
-        let file_type = fs::symlink_metadata(source)
-            .map_err(|err| CopyError::new(format!("Unable to read '{}'", source.display()), err))?
-            .file_type();
-        if file_type.is_symlink() {
-            Self::copy_symlink(source, target)?;
-            *created = true;
-        } else if file_type.is_dir() {
-            fs::create_dir(target).map_err(|err| {
-                CopyError::new(
-                    format!("Unable to create copied folder '{}'", target.display()),
-                    err,
-                )
-            })?;
-            *created = true;
-            let entries = fs::read_dir(source).map_err(|err| {
-                CopyError::new(format!("Unable to read folder '{}'", source.display()), err)
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|err| {
-                    CopyError::new("Unable to read folder entry".to_string(), err)
-                })?;
-                Self::copy_path_recursive(
-                    &entry.path(),
-                    &target.join(entry.file_name()),
-                    &mut false,
-                )?;
-            }
-            // Last, once its entries are written: each one moves the
-            // folder's time. Files keep theirs through clone or fcopyfile.
-            Self::copy_folder_times(source, target)?;
-        } else {
-            Self::copy_file_new(source, target, created)?;
-        }
-        Ok(())
-    }
-
-    /// Give the copied folder `target` the modification and access times of
-    /// `source`.
-    fn copy_folder_times(source: &Path, target: &Path) -> Result<(), CopyError> {
-        let metadata = fs::symlink_metadata(source)
-            .map_err(|err| CopyError::new(format!("Unable to read '{}'", source.display()), err))?;
-        let mut times = fs::FileTimes::new();
-        if let Ok(modified) = metadata.modified() {
-            times = times.set_modified(modified);
-        }
-        if let Ok(accessed) = metadata.accessed() {
-            times = times.set_accessed(accessed);
-        }
-        fs::File::open(target)
-            .and_then(|folder| folder.set_times(times))
-            .map_err(|err| {
-                CopyError::new(
-                    format!(
-                        "Unable to set the times of copied folder '{}'",
-                        target.display()
-                    ),
-                    err,
-                )
-            })
-    }
-
-    /// Copy a file's bytes into a file this call creates with `create_new`,
-    /// so nothing already at `target` (a file, or a symlink to one) is ever
-    /// opened. `created` is set as soon as `target` exists.
-    fn copy_file_new(source: &Path, target: &Path, created: &mut bool) -> Result<(), CopyError> {
-        #[cfg(target_os = "macos")]
-        match Self::clone_file_new(source, target) {
-            Ok(()) => {
-                *created = true;
-                return Ok(());
-            }
-            Err(error) if error.kind == std::io::ErrorKind::AlreadyExists => return Err(error),
-            // Not clonable here (another volume, not APFS, not a regular
-            // file): copy into an exclusively created file instead. Never
-            // `fs::copy`, whose fallback opens an existing target and
-            // truncates it.
-            Err(error) => log::debug!(
-                "file_browser: clone unavailable, copying: {}",
-                error.message
-            ),
-        }
-        Self::copy_file_new_with(source, target, created, Self::copy_file_contents)
-    }
-
-    /// An APFS clone of `source` at `target`, as `fs::copy` makes one. Like
-    /// every create here it is exclusive: `fclonefileat` fails with `EEXIST`
-    /// when anything (a symlink included) is at `target`.
-    #[cfg(target_os = "macos")]
-    fn clone_file_new(source: &Path, target: &Path) -> Result<(), CopyError> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let clone_error = |err| {
-            CopyError::new(
-                format!(
-                    "Unable to clone '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        };
-        let input = Self::open_regular_file(source).map_err(clone_error)?;
-        let to = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|err| {
-            clone_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
-        })?;
-        // SAFETY: the descriptor is open for the call and `to` is a valid
-        // NUL-terminated path; flags 0 asks for a plain clone.
-        let status =
-            unsafe { libc::fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, to.as_ptr(), 0) };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(clone_error(std::io::Error::last_os_error()))
-        }
-    }
-
-    /// Open `source` for reading, refusing anything but a regular file, as
-    /// `fs::copy` does.
-    fn open_regular_file(source: &Path) -> std::io::Result<fs::File> {
-        let input = fs::File::open(source)?;
-        if !input.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the source is not a regular file",
-            ));
-        }
-        Ok(input)
-    }
-
-    /// `copy_file_new` with the byte copy supplied, so a test can fail it
-    /// after `target` exists.
-    fn copy_file_new_with(
-        source: &Path,
-        target: &Path,
-        created: &mut bool,
-        copy_contents: fn(&mut fs::File, &mut fs::File) -> std::io::Result<()>,
-    ) -> Result<(), CopyError> {
-        let copy_error = |err| {
-            CopyError::new(
-                format!(
-                    "Unable to copy '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        };
-        let mut input = Self::open_regular_file(source).map_err(copy_error)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // Created with the source's mode from the start, so a private file is
-        // never readable by others while it copies (the umask still applies).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mode = input.metadata().map_err(copy_error)?.permissions().mode();
-            options.mode(mode & 0o7777);
-        }
-        let mut output = options.open(target).map_err(copy_error)?;
-        *created = true;
-        copy_contents(&mut input, &mut output).map_err(copy_error)
-    }
-
-    /// Data and metadata, as `fs::copy` copies them, between open files.
-    #[cfg(target_os = "macos")]
-    fn copy_file_contents(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: both descriptors are open for the duration of the call and
-        // owned by `input` and `output`; a null state asks fcopyfile for none.
-        let status = unsafe {
-            libc::fcopyfile(
-                input.as_raw_fd(),
-                output.as_raw_fd(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_DATA | libc::COPYFILE_METADATA,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-
-    /// Data and permissions, as `fs::copy` copies them, between open files.
-    #[cfg(not(target_os = "macos"))]
-    fn copy_file_contents(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-        std::io::copy(input, output)?;
-        output.set_permissions(input.metadata()?.permissions())
-    }
-
-    /// A single-file paste: `copy_path_recursive`'s file step with
-    /// `copy_to_new_path`'s cleanup.
+    /// The production copy chain on one item, for tests.
     #[cfg(test)]
-    fn copy_file_to_new_path(
-        source: &Path,
-        target: &Path,
-        copy_contents: fn(&mut fs::File, &mut fs::File) -> std::io::Result<()>,
-    ) -> Result<(), String> {
-        let mut created = false;
-        let result = Self::copy_file_new_with(source, target, &mut created, copy_contents);
-        Self::finish_copy(target, created, result).map_err(PasteStepError::into_message)
-    }
-
-    /// Copy `source` to `target`, a path no entry held when the paste chose
-    /// it. If the copy fails after creating `target`, remove that partial
-    /// copy (and only it) and say so in the error (stint 1468).
-    fn copy_to_new_path(source: &Path, target: &Path) -> Result<(), PasteStepError> {
-        let mut created = false;
-        let result = Self::copy_path_recursive(source, target, &mut created);
-        Self::finish_copy(target, created, result)
-    }
-
-    /// Turn a copy's outcome into the paste's: a name another writer took
-    /// first is `NameTaken` (nothing was written), and a failure after this
-    /// copy created `target` removes that partial copy and says so.
-    fn finish_copy(
-        target: &Path,
-        created: bool,
-        result: Result<(), CopyError>,
-    ) -> Result<(), PasteStepError> {
-        let Err(error) = result else {
-            return Ok(());
-        };
-        if !created {
-            if error.kind == std::io::ErrorKind::AlreadyExists {
-                return Err(PasteStepError::NameTaken);
-            }
-            return Err(PasteStepError::Failed(error.message));
-        }
-        let err = error.message;
-        let message = match Self::remove_tree(target) {
-            Ok(()) => {
-                log::info!(
-                    "file_browser: removed partial copy '{}' after a failed paste",
-                    target.display()
-                );
-                format!("{err}. Removed the partial copy '{}'.", target.display())
-            }
-            Err(remove_err) => {
-                log::error!(
-                    "file_browser: could not remove partial copy '{}': {remove_err}",
-                    target.display()
-                );
-                format!(
-                    "{err}. The partial copy '{}' could not be removed: {remove_err}",
-                    target.display()
-                )
-            }
-        };
-        Err(PasteStepError::Failed(message))
-    }
-
-    /// Remove `target` and everything in it: a partial copy this paste
-    /// created, or the original of a verified cross-volume move. Never
-    /// follows a symlink: a link is removed as a link, and `remove_dir_all`
-    /// does not descend through links inside the folder.
-    fn remove_tree(target: &Path) -> Result<(), String> {
-        let meta = fs::symlink_metadata(target).map_err(|err| err.to_string())?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(target)
-        } else {
-            fs::remove_file(target)
-        }
-        .map_err(|err| err.to_string())
-    }
-
-    /// Recreate the symlink at `source` as `target`, pointing at the same path.
-    fn copy_symlink(source: &Path, target: &Path) -> Result<(), CopyError> {
-        let link = fs::read_link(source).map_err(|err| {
-            CopyError::new(format!("Unable to read link '{}'", source.display()), err)
-        })?;
-        #[cfg(unix)]
-        let result = std::os::unix::fs::symlink(&link, target);
-        #[cfg(windows)]
-        let result = if source.is_dir() {
-            std::os::windows::fs::symlink_dir(&link, target)
-        } else {
-            std::os::windows::fs::symlink_file(&link, target)
-        };
-        result.map_err(|err| {
-            CopyError::new(
-                format!(
-                    "Unable to copy link '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        })
+    fn copy_to_new_path(source: &Path, target: &Path) -> Result<copy::Copied, PasteStepError> {
+        copy::copy_to_new_path(copy::ByteCopy::PRODUCTION, source, target)
     }
 
     /// Refuse to paste a folder into itself or one of its descendants. Copying
@@ -7355,14 +7055,19 @@ mod tests {
             if mode != 0o600 {
                 return Err(std::io::Error::other(format!("created with mode {mode:o}")));
             }
-            FileBrowserView::copy_file_contents(input, output)
+            copy::copy_contents(input, output)
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("secret.txt");
         std::fs::write(&source, b"private").expect("write");
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
         let target = dir.path().join("copy.txt");
-        FileBrowserView::copy_file_to_new_path(&source, &target, check_mode_then_copy)
+        let bytes = copy::ByteCopy {
+            clone: copy::no_clone,
+            contents: check_mode_then_copy,
+        };
+        copy::copy_to_new_path(bytes, &source, &target)
+            .ok()
             .expect("copy with the mode checked at create");
         assert_eq!(std::fs::read(&target).unwrap(), b"private");
     }
@@ -7374,16 +7079,16 @@ mod tests {
     fn copy_refuses_a_source_that_is_not_a_regular_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("copy");
-        let mut created = false;
-        let err = FileBrowserView::copy_file_new(Path::new("/dev/null"), &target, &mut created)
-            .err()
-            .expect("a device is not a regular file");
+        let Err(PasteStepError::Failed(message)) =
+            FileBrowserView::copy_to_new_path(Path::new("/dev/null"), &target)
+        else {
+            panic!("a device is not a regular file");
+        };
+        assert!(message.contains("not a regular file"), "{message}");
         assert!(
-            err.message.contains("not a regular file"),
-            "{}",
-            err.message
+            !message.contains("partial copy"),
+            "refused before anything was created: {message}"
         );
-        assert!(!created);
         assert!(!target.exists());
     }
 
@@ -7438,8 +7143,14 @@ mod tests {
         let source = dir.path().join("source.txt");
         std::fs::write(&source, b"the whole file").expect("write source");
         let target = dir.path().join("copy.txt");
-        let err = FileBrowserView::copy_file_to_new_path(&source, &target, half_then_fail)
-            .expect_err("the byte copy fails part way");
+        let bytes = copy::ByteCopy {
+            clone: copy::no_clone,
+            contents: half_then_fail,
+        };
+        let Err(PasteStepError::Failed(err)) = copy::copy_to_new_path(bytes, &source, &target)
+        else {
+            panic!("the byte copy fails part way");
+        };
         assert!(!target.exists(), "no partial file is left behind");
         assert!(err.contains("Removed the partial copy"), "{err}");
     }

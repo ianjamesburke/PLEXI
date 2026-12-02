@@ -5,6 +5,7 @@
 //! 1496 and 1506: exclusive creates, the next free name when one is taken,
 //! and a failed copy removes only what it created.
 
+use super::copy::{self, ByteCopy};
 use super::{
     rename_no_replace, FileBrowserView, FileOperation, PasteStepError, PASTE_NAME_ATTEMPTS,
 };
@@ -59,6 +60,9 @@ pub(super) struct FileJob {
     pub(super) rename: fn(&Path, &Path) -> std::io::Result<()>,
     /// Checks a cross-volume copy before its original is removed.
     pub(super) verify: fn(&Path, &Path) -> Result<(), String>,
+    /// In tests: how a file's bytes are copied, to fail it part way.
+    #[cfg(test)]
+    pub(super) bytes: ByteCopy,
     /// Holds the job until the test opens it.
     #[cfg(test)]
     pub(super) gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -99,6 +103,8 @@ impl FileJob {
             folder,
             rename: rename_no_replace,
             verify: Self::verify_copy,
+            #[cfg(test)]
+            bytes: ByteCopy::PRODUCTION,
             #[cfg(test)]
             gate: None,
         }
@@ -177,7 +183,7 @@ impl FileJob {
                 target_chosen(&target);
                 let result = match self.kind {
                     JobKind::Copy | JobKind::Duplicate => {
-                        FileBrowserView::copy_to_new_path(source, &target)
+                        copy::copy_to_new_path(self.bytes(), source, &target).map(drop)
                     }
                     JobKind::Cut => self.move_to(source, &target),
                 };
@@ -211,6 +217,15 @@ impl FileJob {
         Ok(())
     }
 
+    /// How a file's bytes are copied: always the production copy outside
+    /// tests.
+    fn bytes(&self) -> ByteCopy {
+        #[cfg(test)]
+        return self.bytes;
+        #[cfg(not(test))]
+        ByteCopy::PRODUCTION
+    }
+
     /// Move `source` to the free name `target`: a no-replace rename, or on
     /// another volume a copy, a verify, then removing the original.
     fn move_to(&self, source: &Path, target: &Path) -> Result<(), PasteStepError> {
@@ -240,9 +255,9 @@ impl FileJob {
             source.display(),
             target.display()
         );
-        FileBrowserView::copy_to_new_path(source, target)?;
+        let copied = copy::copy_to_new_path(self.bytes(), source, target)?;
         if let Err(why) = (self.verify)(source, target) {
-            let removed = FileBrowserView::remove_tree(target);
+            let removed = copied.remove_copy();
             log::warn!(
                 "file_browser: copy '{}' of '{}' failed verification ({why}); removing it: {removed:?}",
                 target.display(),
@@ -258,7 +273,9 @@ impl FileJob {
                 target.display()
             )));
         }
-        FileBrowserView::remove_tree(source).map_err(|err| {
+        // Only what was copied, and only while the original's name still
+        // holds the item copied (stint 1510).
+        copied.remove_original().map_err(|err| {
             log::error!(
                 "file_browser: verified copy '{}' made, but removing the original '{}' failed: {err}",
                 target.display(),

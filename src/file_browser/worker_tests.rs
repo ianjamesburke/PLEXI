@@ -391,3 +391,148 @@ fn a_cut_finishing_late_keeps_a_newer_staging() {
         "the newer staging survives"
     );
 }
+
+// ── Stint 1510: removal and creates go by identity, not by name ────────────
+
+/// The path an open file has now, as macOS reports it (`F_GETPATH`).
+fn path_of(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the descriptor is open and `buffer` holds PATH_MAX bytes.
+    let status = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    assert_eq!(status, 0, "F_GETPATH: {}", std::io::Error::last_os_error());
+    let end = buffer.iter().position(|&byte| byte == 0).expect("NUL");
+    PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end]))
+}
+
+/// The byte copy for the swap test. The first file it fills swaps the
+/// folder being copied into for another folder holding a user's file, as a
+/// rename by another app would; the next file fails, as a full disk would.
+fn swap_folder_then_fail(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+) -> std::io::Result<()> {
+    let path = path_of(output);
+    let folder = path.parent().expect("folder");
+    let moved = folder.with_file_name("moved");
+    if moved.exists() {
+        return Err(std::io::Error::other("disk full"));
+    }
+    std::fs::rename(folder, &moved)?;
+    std::fs::create_dir(folder)?;
+    std::fs::write(folder.join("keep.txt"), b"theirs")?;
+    std::io::copy(input, output).map(drop)
+}
+
+/// A folder copy whose new folder is swapped for another mid-copy writes
+/// nothing into the swapped-in folder, and its cleanup removes only what the
+/// copy made: the user's folder and file at that name survive.
+#[test]
+fn folder_swapped_mid_copy_gets_no_stray_file_and_survives_cleanup() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("proj");
+    std::fs::create_dir(&folder).expect("mkdir");
+    std::fs::write(folder.join("a.txt"), b"aaa").expect("write a");
+    std::fs::write(folder.join("b.txt"), b"bbb").expect("write b");
+
+    let mut job = FileJob::paste(
+        FileOperation::Copy,
+        vec![folder.clone()],
+        dst.path().to_path_buf(),
+    );
+    job.bytes = super::copy::ByteCopy {
+        clone: super::copy::no_clone,
+        contents: swap_folder_then_fail,
+    };
+    let outcome = FileJob::work(job).expect("the job runs");
+
+    let failure = outcome.failure.expect("the second file fails");
+    assert!(failure.contains("disk full"), "{failure}");
+    assert_eq!(names_in(dst.path()), vec!["moved", "proj"]);
+    assert_eq!(
+        names_in(&dst.path().join("proj")),
+        vec!["keep.txt"],
+        "no stray file in the swapped-in folder, and its file survives"
+    );
+    assert_eq!(
+        std::fs::read(dst.path().join("proj").join("keep.txt")).unwrap(),
+        b"theirs"
+    );
+    assert!(
+        names_in(&dst.path().join("moved")).is_empty(),
+        "what the copy made inside its own folder is removed: {failure}"
+    );
+    assert!(failure.contains("left in place"), "{failure}");
+    assert_eq!(
+        names_in(&folder),
+        vec!["a.txt", "b.txt"],
+        "source untouched"
+    );
+}
+
+/// Verification that swaps the original for another folder before it is
+/// removed, as a rename by another app would.
+fn swap_source_then_pass(source: &Path, _: &Path) -> Result<(), String> {
+    std::fs::rename(source, source.with_file_name("moved")).map_err(|e| e.to_string())?;
+    std::fs::create_dir(source).map_err(|e| e.to_string())?;
+    std::fs::write(source.join("keep.txt"), b"theirs").map_err(|e| e.to_string())
+}
+
+/// Verification that adds a file to the original after it was copied.
+fn add_to_source_then_pass(source: &Path, _: &Path) -> Result<(), String> {
+    std::fs::write(source.join("new.txt"), b"new").map_err(|e| e.to_string())
+}
+
+fn exdev_cut_of_proj(
+    verify: fn(&Path, &Path) -> Result<(), String>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    super::jobs::JobOutcome,
+) {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("proj");
+    std::fs::create_dir(&folder).expect("mkdir");
+    std::fs::write(folder.join("a.txt"), b"aaa").expect("write a");
+    let mut job = FileJob::paste(FileOperation::Cut, vec![folder], dst.path().to_path_buf());
+    job.rename = exdev;
+    job.verify = verify;
+    let outcome = FileJob::work(job).expect("the job runs");
+    (src, dst, outcome)
+}
+
+/// A cross-volume cut never removes a source that is no longer the item it
+/// copied: the folder now at the original's name is left as it is.
+#[test]
+fn exdev_cut_never_removes_a_source_swapped_after_the_copy() {
+    let (src, dst, outcome) = exdev_cut_of_proj(swap_source_then_pass);
+    let failure = outcome.failure.expect("the original is not removed");
+    assert!(
+        failure.contains("could not remove the original"),
+        "{failure}"
+    );
+    assert!(failure.contains("left in place"), "{failure}");
+    assert_eq!(names_in(&src.path().join("proj")), vec!["keep.txt"]);
+    assert_eq!(names_in(&src.path().join("moved")), vec!["a.txt"]);
+    assert_eq!(
+        std::fs::read(dst.path().join("proj").join("a.txt")).unwrap(),
+        b"aaa"
+    );
+}
+
+/// A cross-volume cut removes only what it copied from the original: a file
+/// that appeared in the folder after the copy is kept, with the folder.
+#[test]
+fn exdev_cut_removes_only_what_it_copied_from_the_source() {
+    let (src, _dst, outcome) = exdev_cut_of_proj(add_to_source_then_pass);
+    let failure = outcome.failure.expect("the folder is not empty");
+    assert!(
+        failure.contains("could not remove the original"),
+        "{failure}"
+    );
+    assert!(failure.contains("not part of the copy"), "{failure}");
+    assert_eq!(names_in(&src.path().join("proj")), vec!["new.txt"]);
+}
