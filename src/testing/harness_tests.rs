@@ -26940,7 +26940,7 @@ fn agent_mesh_gate_config_enable_without_restart_starts_agent() {
     let mut h = HostHarness::new();
     let fx = AgentFocusFixture::new();
     drop(crate::release::set_test_experiments(&[]));
-    let mut spawn = |h: &mut HostHarness| {
+    let spawn = |h: &mut HostHarness| {
         let request = fx.spawn();
         let response = agent_spawn_reply(&request);
         h.app
