@@ -1,7 +1,7 @@
 use crate::host::context::WindowMenuAction;
 use crate::ui::button;
 use crate::ui::list::ListDropdownHeader;
-use crate::ui::sidebar_row::{PaneDots, SidebarAction, SidebarRow};
+use crate::ui::sidebar_row::{PaneDots, PanePip, SidebarAction, SidebarRow};
 use crate::workspace::router::ContextMove;
 use egui::{Align, Layout, Rect, RichText, Stroke};
 use egui_tiles::Tile;
@@ -84,6 +84,28 @@ impl PlexiApp {
                 dots: self.sidebar_pane_dots(context.context_id, index == self.router.active_idx()),
             }
         }).collect()
+    }
+
+    /// Hover label for a pane pip: the same names the close dialog shows.
+    fn sidebar_pane_label(&self, ctx_id: u64, pane_id: u64) -> String {
+        let pane = self
+            .windows
+            .iter()
+            .filter(|window| window.context_id == ctx_id)
+            .find_map(|window| window.panes.get(&pane_id));
+        match pane {
+            Some(crate::host::pane::Pane::Terminal(t)) => {
+                t.display_name().unwrap_or("Terminal").to_string()
+            }
+            Some(crate::host::pane::Pane::View(v)) if v.name.is_empty() => {
+                v.runtime.display_name()
+            }
+            Some(crate::host::pane::Pane::View(v)) => v.name.clone(),
+            Some(crate::host::pane::Pane::Portal(p)) => {
+                self.context_name_for(p.target_context_id)
+            }
+            None => format!("pane {pane_id}"),
+        }
     }
 
     /// Sidebar pane dots retain the window and pane that context activation
@@ -231,7 +253,15 @@ impl PlexiApp {
             (is_active_context && ancestry.len() > 1).then_some(focused_idx).flatten()
         });
         let focused_idx = if child.is_some() { None } else { focused_idx };
+        let panes = pane_ids
+            .iter()
+            .map(|&id| PanePip {
+                id,
+                name: self.sidebar_pane_label(ctx_id, id),
+            })
+            .collect();
         Some(PaneDots {
+            panes,
             route_idx,
             count: pane_ids.len(),
             focused_idx,
@@ -404,6 +434,7 @@ impl PlexiApp {
         let num_contexts = self.router.len();
         let mut clicked_workspace: Option<usize> = None;
         let mut ancestor_navigation = None;
+        let mut pane_jump: Option<u64> = None;
         let mut delete_context: Option<usize> = None;
         let mut menu_action: Option<(usize, WindowMenuAction)> = None;
         let mut active_rects: Vec<Rect> = Vec::with_capacity(num_contexts);
@@ -566,6 +597,9 @@ impl PlexiApp {
                             SidebarAction::Rename => {
                                 menu_action = Some((i, WindowMenuAction::Rename));
                             }
+                            SidebarAction::PaneJump(pane) => {
+                                pane_jump = Some(pane);
+                            }
                             SidebarAction::Activate => {
                                 log::debug!(
                                     "sidebar: activate ctx={i} active={}",
@@ -650,6 +684,10 @@ impl PlexiApp {
                                 }
                                 SidebarAction::DragEnd => {
                                     drag_released = true;
+                                }
+                                SidebarAction::PaneJump(pane) => {
+                                    unpark_context = Some(i);
+                                    pane_jump = Some(pane);
                                 }
                                 SidebarAction::Activate => {
                                     unpark_context = Some(i);
@@ -792,7 +830,13 @@ impl PlexiApp {
             self.drag_context = None;
         }
 
-        if let Some(i) = unpark_context {
+        if let Some(pane) = pane_jump {
+            if let Some(i) = unpark_context.take() {
+                self.unpark_context(i);
+            }
+            let found = self.pane_navigate(pane);
+            log::info!("sidebar: pip jump pane={pane} found={found}");
+        } else if let Some(i) = unpark_context {
             self.unpark_context(i);
         } else if let Some((i, action)) = menu_action {
             match action {

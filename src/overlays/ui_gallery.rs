@@ -196,6 +196,7 @@ fn gallery_sidebar_row(
         subtitle: Some(data.command.to_owned()),
         draggable: false,
         pane_dots: Some(crate::ui::sidebar_row::PaneDots {
+            panes: vec![],
             route_idx: None,
             count: data.pips,
             focused_idx: Some(0),
