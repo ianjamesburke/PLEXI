@@ -299,6 +299,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     // loads, the old rows have no selection and the reveal waits for one.
     let reveal = last_reveal != Some(state.reveal_epoch());
     let stamp = state.rows_stamp();
+    let content_width = scroll_content_width(ui);
     egui::ScrollArea::vertical()
         // animated(false): required by scroll_row_into_view — see src/ui/list.rs.
         .animated(false)
@@ -307,8 +308,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
         .min_scrolled_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // available_width: the scroll area reserves a scrollbar gutter.
-            ui.set_width(ui.available_width());
+            ui.set_width(content_width);
             let mut group: Option<&str> = None;
             for row in state.rows() {
                 if group != Some(row.group) {
@@ -378,6 +378,16 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     out
 }
 
+/// The width a vertical scroll area placed here gives its content once its
+/// scrollbar gutter is taken. egui reserves the gutter only after a frame
+/// has measured the content as overflowing, so content laid out at
+/// `available_width` inside the area rewraps a frame after it loads. The
+/// picker lays its content out at this width from the first frame, whether
+/// or not the bar ever shows.
+fn scroll_content_width(ui: &egui::Ui) -> f32 {
+    ui.available_width() - ui.spacing().scroll.allocated_width()
+}
+
 /// Shown below an answer whose source stopped at a limit.
 const CAPPED_TEXT: &str = "Index limit reached; some files may be missing";
 
@@ -423,12 +433,13 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                     crate::ui::typography::caption(ui, note.as_str(), colors);
                 }
                 PreviewStatus::Ready(PreviewBody::Text { text, truncated }) => {
+                    let content_width = scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("picker_preview")
                         .max_height(inner_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width(content_width);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(text)
@@ -474,6 +485,7 @@ fn actions<C: Clone + Eq + std::fmt::Debug>(
     let stamp = state.rows_stamp();
     let reveal_id = ui.id().with("picker_action_reveal");
     let reveal = ui.ctx().data(|d| d.get_temp::<u64>(reveal_id)) != Some(state.reveal_epoch());
+    let content_width = scroll_content_width(ui);
     egui::ScrollArea::vertical()
         .animated(false)
         .id_salt("picker_actions")
@@ -481,7 +493,7 @@ fn actions<C: Clone + Eq + std::fmt::Debug>(
         .min_scrolled_height(max_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(content_width);
             let actions = state.visible_actions();
             if actions.is_empty() {
                 crate::ui::typography::caption(ui, "No matching actions", colors);
