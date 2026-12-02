@@ -41,9 +41,53 @@ pub fn text_snapped(
     rect
 }
 
+/// Paint a single icon glyph with its drawn pixels centered on `center`.
+/// Icon-font glyphs carry uneven side bearings, so centering the advance box
+/// (as `text_snapped` does) leaves the ink off-center. Returns the ink rect.
+pub fn glyph_ink_centered(
+    painter: &Painter,
+    center: Pos2,
+    glyph: char,
+    font_id: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = painter.layout_no_wrap(glyph.to_string(), font_id, color);
+    let min = (center - galley.mesh_bounds.center().to_vec2())
+        .round_to_pixels(painter.pixels_per_point());
+    painter.galley(min, galley.clone(), color);
+    galley.mesh_bounds.translate(min.to_vec2())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The painted ink of an icon glyph is centered on the requested point,
+    /// within a pixel, where the advance box alone is not.
+    #[test]
+    fn glyph_ink_is_centered_on_the_requested_point() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::setup_fonts(&ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let target = egui::pos2(100.0, 50.0);
+            for glyph in ['\u{ea85}', '\u{ea7b}', '\u{eb01}', '\u{ea83}'] {
+                let ink = glyph_ink_centered(
+                    ui.painter(),
+                    target,
+                    glyph,
+                    FontId::proportional(20.0),
+                    Color32::WHITE,
+                );
+                assert!(ink.width() > 1.0, "{glyph:?} drew no ink: {ink:?}");
+                let off = ink.center() - target;
+                assert!(
+                    off.x.abs() <= 0.5 && off.y.abs() <= 0.5,
+                    "{glyph:?} ink center {:?} vs {target:?}",
+                    ink.center()
+                );
+            }
+        });
+    }
 
     /// Every anchor lands the galley origin on the physical pixel grid, at
     /// integer and HiDPI scales.

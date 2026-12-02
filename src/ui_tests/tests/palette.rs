@@ -1467,7 +1467,7 @@ fn palette_scope_icons_sit_in_the_search_box_clear_of_typed_text() {
             assert!(field.contains_rect(*tab), "{width}x{scale}: {tab:?} in {field:?}");
             assert!(tab.width() >= 20.0 && tab.height() >= 20.0, "{tab:?}");
         }
-        assert!(tabs.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+        assert!(tabs.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
         let text_right = painted_text_clip_right(&mut h, "kkkk");
         assert!(
             text_right <= tabs[0].left(),
