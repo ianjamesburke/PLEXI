@@ -362,29 +362,28 @@ mod tests {
 mod integration_tests {
     use super::*;
     fn host_request(h: &mut crate::testing::HostHarness, op: &str, pid: u32) -> Value {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reply.json");
+        let path = crate::testing::reply::expect("reply");
         h.inject_socket(
             plexi_protocol::HostRequest::ResourceLease {
                 op: op.into(),
                 name: Some("lanes".into()),
                 max: Some(1),
                 holder_pid: pid,
-                response_file: path.to_string_lossy().into_owned(),
+                response_file: path.clone(),
             },
             Some(crate::broker::caller::PeerWitness::for_live_pids(&[pid])),
         );
         h.hidden_frame();
         let deadline = std::time::Instant::now()
             + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
-        while !path.exists() {
+        while !crate::testing::reply::answered(&path) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "lease worker did not reply"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        serde_json::from_str(&crate::testing::reply::text(&path)).unwrap()
     }
 
     #[test]
@@ -457,34 +456,33 @@ mod integration_tests {
     #[test]
     fn leases_hidden_host_dispatch_and_owner_identity() {
         let mut harness = crate::testing::HostHarness::new();
-        let dir = tempfile::tempdir().unwrap();
-        let reply = dir.path().join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
         harness.inject_socket(plexi_protocol::HostRequest::ResourceLease {
             op: "acquire".into(),
             name: Some("lanes".into()),
             max: Some(1),
             holder_pid: std::process::id(),
-            response_file: reply.to_string_lossy().into_owned(),
+            response_file: reply.clone(),
         }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[1])));
         harness.hidden_frame();
-        let body: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert_eq!(body["error_code"], "permission_denied");
+        let reply = crate::testing::reply::expect("release");
         harness.inject_socket(plexi_protocol::HostRequest::ResourceLease {
             op: "release".into(),
             name: None,
             max: None,
             holder_pid: std::process::id(),
-            response_file: reply.to_string_lossy().into_owned(),
+            response_file: reply.clone(),
         }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[std::process::id()])));
-        std::fs::remove_file(&reply).unwrap();
         harness.hidden_frame();
         let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
         let start = std::time::Instant::now();
-        while !reply.exists() {
+        while !crate::testing::reply::answered(&reply) {
             assert!(start.elapsed() < timeout, "off-paint lease reply timed out");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let body: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert_eq!(body["status"], "released");
     }
 

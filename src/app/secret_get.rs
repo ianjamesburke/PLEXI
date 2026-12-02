@@ -1154,12 +1154,12 @@ mod list_tests {
             panic!("the fixture must be a classified pane");
         };
         pane.visible_pane = u64::MAX;
-        let token = crate::rpc::response_file("rootless-secret-list", "json");
+        let token = crate::testing::reply::expect("rootless-secret-list");
         secrets::take_test_store_calls();
         h.app.serve_cwd_secret_list(&h.workspace_root(), false, &origin, &token);
         assert_eq!(secrets::take_test_store_calls(), 0);
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(token).unwrap()).unwrap();
+            crate::testing::reply::json(&token);
         assert_eq!(reply["error_code"], "permission_denied");
         assert!(reply["error"].as_str().unwrap().contains("no resolvable context root"));
         assert!(reply.get("entries").is_none());
@@ -1489,14 +1489,14 @@ mod list_tests {
             );
         }
         // The listener overwrites forged ancestry before dispatch, including while hidden.
-        let reply_file = crate::rpc::response_file("forged-secret-list", "json");
+        let reply_file = crate::testing::reply::expect("forged-secret-list");
         let line = serde_json::json!({
             "type":"pane_secret_list", "context":context, "response_file":reply_file,
         }).to_string();
         crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[]), &mut Vec::new());
         h.hidden_frame();
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply_file).unwrap()).unwrap();
+            crate::testing::reply::json(&reply_file);
         assert_eq!(reply["error_code"], "permission_denied");
         let restricted = crate::broker::pane_authority::PaneAuthority::for_test(
             pane,
@@ -2050,7 +2050,7 @@ mod list_tests {
         );
 
         // `pane send` from a denied worker is refused before reaching the target pane.
-        let send_resp = crate::rpc::response_file("pane-send-denied", "json");
+        let send_resp = crate::testing::reply::expect("pane-send-denied");
         let send_req = plexi_protocol::HostRequest::SendToPane {
             pane_id: target_pane,
             text: "echo hi".into(),
@@ -2064,7 +2064,7 @@ mod list_tests {
         crate::app::handle_socket_line(&send_line, &h.ipc_tx, Some(&[denied_pid]), &mut Vec::new());
         h.hidden_frame();
         let send_reply: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(send_resp).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&send_resp).unwrap()).unwrap();
         assert!(
             send_reply["error"]
                 .as_str()
@@ -2153,7 +2153,7 @@ mod list_tests {
         // 2. Missing-snapshot fallback on SendToPane must also enter the broker
         //    (Decision::Ask) instead of bypassing the gate: a worker with no
         //    snapshotted posture is still agent-owned, not human-owned.
-        let send_resp = crate::rpc::response_file("pane-send-fallback", "json");
+        let send_resp = crate::testing::reply::expect("pane-send-fallback");
         let send_req = plexi_protocol::HostRequest::SendToPane {
             pane_id: target_pane,
             text: "fallback message".into(),
@@ -2167,7 +2167,7 @@ mod list_tests {
         crate::app::handle_socket_line(&send_line, &h.ipc_tx, Some(&[worker_pid]), &mut Vec::new());
         h.hidden_frame();
         assert!(
-            !std::path::Path::new(&send_resp).exists(),
+            !crate::testing::reply::answered(&send_resp),
             "missing-snapshot SendToPane must park on an approval instead of proceeding un-gated"
         );
         let send_pending = monitor
@@ -2186,7 +2186,7 @@ mod list_tests {
             .unwrap();
         h.hidden_frame();
         let send_reply: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&send_resp).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&send_resp).unwrap()).unwrap();
         assert_eq!(
             send_reply["ok"], true,
             "approved missing-snapshot send must deliver: {send_reply}"
@@ -2499,7 +2499,7 @@ mod list_tests {
             "human-owned pane must have no posture snapshot"
         );
 
-        let send_resp = crate::rpc::response_file("pane-send-human", "json");
+        let send_resp = crate::testing::reply::expect("pane-send-human");
         let send_req = plexi_protocol::HostRequest::SendToPane {
             pane_id: human_pane,
             text: "human message".into(),
@@ -2513,7 +2513,7 @@ mod list_tests {
         crate::app::handle_socket_line(&send_line, &h.ipc_tx, Some(&[human_pid]), &mut Vec::new());
         h.hidden_frame();
         assert!(
-            !std::path::Path::new(&send_resp).exists(),
+            !crate::testing::reply::answered(&send_resp),
             "the send waits for a decision instead of being written"
         );
         let monitor =

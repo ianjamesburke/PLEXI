@@ -696,20 +696,19 @@ fn keyed_list_node_click_selects_and_enter_activates() {
             })
         };
         let reference = row(&h).r#ref.expect("keyed row has a ref");
-        let response_dir = tempfile::tempdir().expect("node click response directory");
-        let response = response_dir.path().join("click.json");
         let click = |h: &mut PlexiUiHarness| -> serde_json::Value {
+            let response = crate::testing::reply::expect("node-click");
             h.with_app_mut(|app| {
                 app.handle_pane_ipc_request(
                     crate::broker::caller::RequestOrigin::HostSystem,
                     HostRequest::ClickPaneNode {
                         pane_id: pane,
                         node_ref: reference.clone(),
-                        response_file: Some(response.to_string_lossy().into_owned()),
+                        response_file: Some(response.clone()),
                     },
                 );
             });
-            serde_json::from_reader(std::fs::File::open(&response).unwrap()).unwrap()
+            crate::testing::reply::json(&response)
         };
 
         h.harness().key_press(egui::Key::S);

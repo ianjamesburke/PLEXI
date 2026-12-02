@@ -2407,11 +2407,11 @@ mod tests {
             .child_pid();
         let wake = std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
         let (mailbox, rx) = crate::app::ui_mailbox::UiMailbox::channel(wake, "launch-plan-test");
-        let response = h.workspace_root().join("unverified-spawn.json");
+        let response = crate::testing::reply::expect("unverified-spawn");
         let line = |extra: &str| {
             format!(
                 r#"{{"type":"spawn_pane","type_id":"terminal","layout":"split_h","from_pane_id":{agent},"response_file":"{}"{extra}}}"#,
-                response.display()
+                response
             )
         };
         let profile = h.profile_dir().to_path_buf();
@@ -2437,7 +2437,7 @@ mod tests {
         let before = h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
         h.app.service_pane_ipc_message(unverified);
         let reply: Value =
-            serde_json::from_str(&std::fs::read_to_string(&response).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&response).unwrap()).unwrap();
         assert!(
             reply["error"]
                 .as_str()
@@ -3710,9 +3710,7 @@ mod tests {
         );
 
         for (type_id, path) in [("file_browser", None), ("", Some(h.workspace_root()))] {
-            let reply = h
-                .workspace_root()
-                .join(format!("unverified-{type_id}.json"));
+            let reply = crate::testing::reply::expect(&format!("unverified-{type_id}"));
             let mut request: HostRequest = serde_json::from_value(json!({
                 "type": "spawn_pane",
                 "type_id": type_id,
@@ -3727,7 +3725,7 @@ mod tests {
             h.inject_socket(request, None);
             h.hidden_frame();
             let body: Value =
-                serde_json::from_str(&std::fs::read_to_string(&reply).expect("a reply")).unwrap();
+                serde_json::from_str(&crate::testing::reply::read_to_string(&reply).expect("a reply")).unwrap();
             assert!(
                 body["error"]
                     .as_str()
@@ -4019,7 +4017,7 @@ mod tests {
 
 
         );
-        let response = root.join("handoff-successor.json");
+        let response = crate::testing::reply::expect("handoff-successor");
         h.app
             .start_agent_tool_call(AgentCallRequest {
                 role: "writer",
@@ -4030,11 +4028,11 @@ mod tests {
                 worktree: None,
                 asynchronous: false,
                 handoff: true,
-                response_file: response.to_str().unwrap(),
+                response_file: response.as_str(),
             })
             .unwrap();
         let reply: Value =
-            serde_json::from_str(&std::fs::read_to_string(&response).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&response).unwrap()).unwrap();
         let successor = reply["successor_pane_id"]
             .as_u64()
             .expect("reply names successor");
@@ -4171,12 +4169,12 @@ mod tests {
             let unrelated = app.host.alloc_pane_id();
             assert_ne!(unrelated, 0);
         });
-        let response = root.join("handoff-successor.json");
+        let response = crate::testing::reply::expect("handoff-successor");
         h.app
-            .start_agent_tool_call(request(&h.origin_from_pane(caller), &token, response.to_str().unwrap()))
+            .start_agent_tool_call(request(&h.origin_from_pane(caller), &token, response.as_str()))
             .expect("handoff succeeds");
         let reply: Value =
-            serde_json::from_str(&std::fs::read_to_string(&response).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&response).unwrap()).unwrap();
         assert_eq!(reply["successor_pane_id"], json!(reserved));
         assert_eq!(reply["result"]["successor_pane_id"], json!(reserved));
         let committed = h
@@ -5063,19 +5061,19 @@ mod tests {
             closed_at: 0,
         };
         crate::workspace::append_agent_history_to(h.profile_dir(), &record).unwrap();
-        let reply_file = h.workspace_root().join("reopen-1632.json");
+        let reply_file = crate::testing::reply::expect("reopen-1632");
         // A captured peer that is no pane.
         h.inject_socket(
             HostRequest::AgentReopen {
                 query: record.run_id.clone(),
                 subcontext: None,
-                response_file: reply_file.to_string_lossy().into_owned(),
+                response_file: reply_file.clone(),
             },
             Some(crate::broker::caller::PeerWitness::capture(std::process::id())),
         );
         h.hidden_frame();
         let reply: Value =
-            serde_json::from_str(&std::fs::read_to_string(&reply_file).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply_file).unwrap()).unwrap();
         let reopened = reply["pane_id"]
             .as_u64()
             .unwrap_or_else(|| panic!("{reply}"));
@@ -5324,7 +5322,7 @@ mod tests {
         // A brokered call over the socket from the sealed shell's process.
         let context = secret_context(&mut h, other.path());
         let pid = pid_of(&mut h, shell);
-        let response_file = crate::rpc::response_file("grant-1632-sealed", "json");
+        let response_file = crate::testing::reply::expect("grant-1632-sealed");
         let line = serde_json::to_string(&HostRequest::PaneSecretList {
             context,
             response_file: response_file.clone(),
@@ -5332,7 +5330,7 @@ mod tests {
         .unwrap();
         crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[pid]), &mut Vec::new());
         h.hidden_frame();
-        let body = std::fs::read_to_string(response_file).unwrap();
+        let body = crate::testing::reply::read_to_string(&response_file).unwrap();
         assert!(
             body.contains(reason),
             "the refusal names the reason: {body}"

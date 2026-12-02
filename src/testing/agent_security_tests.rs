@@ -690,21 +690,21 @@ fn raw_set_permission_socket_line_writes_no_grant() {
     let callers: [Option<&[u32]>; 3] = [Some(&[pane_pid]), Some(&[]), None];
     let mut acks = Vec::new();
     for (i, ancestry) in callers.into_iter().enumerate() {
-        let reply = root.join(format!("set-permission-{i}.json"));
+        let reply = crate::testing::reply::expect(&format!("set-permission-{i}"));
         let line = serde_json::json!({
             "type": "set_permission",
             "plugin_id": "chess",
             "workspace": root.to_string_lossy(),
             "capability": "permissions.manage",
             "state": "green",
-            "response_file": reply.to_string_lossy(),
+            "response_file": reply,
         })
         .to_string();
         let mut ack = Vec::new();
         crate::app::handle_socket_line(&line, &h.ipc_tx, ancestry, &mut ack);
         h.run_frames(2);
         assert!(
-            !reply.exists(),
+            !crate::testing::reply::answered(&reply),
             "caller {i}: the set handler ran and replied"
         );
         acks.push(ack);

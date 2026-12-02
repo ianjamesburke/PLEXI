@@ -3560,7 +3560,7 @@ fn context_sub_assigns_distinct_default_pane_names() {
     let mut h = crate::testing::HostHarness::new();
     let parent_id = h.app.router.active().context_id;
     let root = tempfile::tempdir().expect("squad root");
-    let resp_path = root.path().join("sub-resp.json");
+    let resp_path = crate::testing::reply::expect("sub-resp");
 
     let req: plexi_protocol::HostRequest = serde_json::from_value(serde_json::json!({
         "type": "create_sub_context",
@@ -3568,14 +3568,14 @@ fn context_sub_assigns_distinct_default_pane_names() {
         "root": root.path(),
         "parent_context_id": parent_id,
         "panes": [null, null, null],
-        "response_file": resp_path.to_string_lossy(),
+        "response_file": resp_path,
     }))
     .expect("payload must deserialize");
     h.inject_in_process(req);
     h.app.drain_pane_cmd_channel();
 
     let resp: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&resp_path).expect("response file"))
+        serde_json::from_str(&crate::testing::reply::read_to_string(&resp_path).expect("response file"))
             .expect("valid json");
     let child_ctx_id = resp["context_id"].as_u64().expect("context_id");
     let pane_ids: Vec<u64> = resp["panes"]
@@ -4071,16 +4071,12 @@ fn registry_watcher_covers_an_inactive_contexts_root_and_rescans_it_alone() {
 /// wrote to its `response_file`.
 fn ipc_json_reply(
     h: &mut crate::testing::HostHarness,
-    dir: &std::path::Path,
     make: impl FnOnce(String) -> plexi_protocol::HostRequest,
 ) -> serde_json::Value {
-    let response_file = dir
-        .join(format!("reply-{}.json", uuid::Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned();
+    let response_file = crate::testing::reply::expect("ipc-json");
     h.inject_ipc(make(response_file.clone()));
     h.app.drain_pane_cmd_channel();
-    let content = std::fs::read_to_string(&response_file).expect("host must write a reply");
+    let content = crate::testing::reply::read_to_string(&response_file).expect("host must write a reply");
     serde_json::from_str(&content).expect("reply must be JSON")
 }
 
@@ -4091,12 +4087,11 @@ fn ipc_json_reply(
 #[test]
 fn get_pane_info_reports_host_context_after_push() {
     let mut h = crate::testing::HostHarness::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
     let _anchor = h.add_test_pane();
     let pushed = h.add_test_pane();
     let parent_id = h.app.router.active().context_id;
 
-    let before = ipc_json_reply(&mut h, tmp.path(), |rf| {
+    let before = ipc_json_reply(&mut h, |rf| {
         plexi_protocol::HostRequest::GetPaneInfo {
             pane_id: pushed,
             response_file: rf,
@@ -4130,7 +4125,7 @@ fn get_pane_info_reports_host_context_after_push() {
         )
         .description = Some("probe".to_string());
 
-    let after = ipc_json_reply(&mut h, tmp.path(), |rf| {
+    let after = ipc_json_reply(&mut h, |rf| {
         plexi_protocol::HostRequest::GetPaneInfo {
             pane_id: pushed,
             response_file: rf,
@@ -4151,11 +4146,10 @@ fn get_pane_info_reports_host_context_after_push() {
 #[test]
 fn zoom_into_unknown_context_replies_error_and_does_not_move() {
     let mut h = crate::testing::HostHarness::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
     let active_before = h.app.router.active().context_id;
     let depth_before = h.app.router.current_depth();
 
-    let reply = ipc_json_reply(&mut h, tmp.path(), |rf| {
+    let reply = ipc_json_reply(&mut h, |rf| {
         plexi_protocol::HostRequest::ZoomIntoContext {
             context_id: 999_999,
             response_file: Some(rf),
@@ -4174,7 +4168,6 @@ fn zoom_into_unknown_context_replies_error_and_does_not_move() {
 #[test]
 fn zoom_into_live_context_replies_context_id() {
     let mut h = crate::testing::HostHarness::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
     let _anchor = h.add_test_pane();
     let pushed = h.add_test_pane();
     let parent_id = h.app.router.active().context_id;
@@ -4200,7 +4193,7 @@ fn zoom_into_live_context_replies_context_id() {
         .expect("child context")
         .context_id;
 
-    let reply = ipc_json_reply(&mut h, tmp.path(), |rf| {
+    let reply = ipc_json_reply(&mut h, |rf| {
         plexi_protocol::HostRequest::ZoomIntoContext {
             context_id: child_id,
             response_file: Some(rf),
@@ -4511,11 +4504,10 @@ fn host_key_ipc_drives_numbered_context_switch_without_pane_input() {
     h.app.windows[second_window].navigate_to(second_tile);
     h.app.switch_workspace(0);
 
-    let response_dir = tempfile::tempdir().expect("response directory");
-    let response_file = response_dir.path().join("host-key.json");
+    let response_file = crate::testing::reply::expect("host-key");
     h.inject_ipc(plexi_protocol::HostRequest::HostKey {
         key: "cmd+2".to_string(),
-        response_file: response_file.to_string_lossy().into_owned(),
+        response_file: response_file.clone(),
     });
     h.frame(egui::RawInput::default());
 
@@ -4527,7 +4519,7 @@ fn host_key_ipc_drives_numbered_context_switch_without_pane_input() {
         crate::app::input_owner::InputOwner::Pane(_second_pane)
     );
     assert_ne!(h.app.active_focused_pane_id(), Some(pane));
-    let response = std::fs::read_to_string(response_file).expect("host key response");
+    let response = crate::testing::reply::read_to_string(&response_file).expect("host key response");
     assert_eq!(response, r#"{"ok":true}"#);
 }
 
@@ -4621,15 +4613,14 @@ fn context_target_request(
     h: &mut crate::testing::HostHarness,
     mut payload: serde_json::Value,
 ) -> Option<serde_json::Value> {
-    let file = h.profile_dir().join("context-target-reply.json");
-    let _ = std::fs::remove_file(&file);
+    let file = crate::testing::reply::expect("context-target-reply");
     payload["response_file"] = serde_json::json!(file);
     let request = serde_json::from_value(payload.clone()).unwrap_or_else(|_| {
         payload.as_object_mut().unwrap().remove("response_file");
         serde_json::from_value(payload).unwrap()
     });
     h.inject_in_process(request);
-    std::fs::read_to_string(file)
+    crate::testing::reply::read_to_string(&file)
         .ok()
         .map(|s| serde_json::from_str(&s).unwrap())
 }
@@ -4791,7 +4782,7 @@ fn context_targets_invalid_view_context_never_spawns_in_active() {
     let mut h = crate::testing::HostHarness::new();
     h.add_test_pane();
     let count = h.app.windows[0].panes.len();
-    let file = h.profile_dir().join("context-target-reply.json");
+    let file = crate::testing::reply::expect("context-target-reply");
     let request: plexi_protocol::HostRequest = serde_json::from_value(serde_json::json!({
         "type": "spawn_pane", "type_id": "agents", "target_context": u64::MAX, "args": [],
         "response_file": file,
@@ -4799,7 +4790,7 @@ fn context_targets_invalid_view_context_never_spawns_in_active() {
     .unwrap();
     h.inject_in_process(request);
     let reply: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(h.app.windows[0].panes.len(), count);
     assert!(
         reply["error"].as_str().unwrap().contains("not found"),

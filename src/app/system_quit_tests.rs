@@ -53,14 +53,14 @@ fn open_editor(h: &mut HostHarness, path: &Path) -> PaneId {
     pane
 }
 
-fn inject_host_stop(h: &HostHarness, reply: &Path) {
+fn inject_host_stop(h: &HostHarness, reply: &str) {
     h.inject_ipc(plexi_protocol::HostRequest::Shutdown {
-        response_file: Some(reply.to_str().unwrap().to_owned()),
+        response_file: Some(reply.to_owned()),
     });
 }
 
-fn read_stop_reply(path: &Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+fn read_stop_reply(token: &str) -> serde_json::Value {
+    crate::testing::reply::json(token)
 }
 
 #[test]
@@ -68,8 +68,8 @@ fn host_stop_preserves_unsaved_editor_text() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
     let document = root.path().join("document.txt");
-    let reply_path = root.path().join("host-stop.json");
-    let duplicate_reply = root.path().join("host-stop-duplicate.json");
+    let reply_path = crate::testing::reply::expect("host-stop");
+    let duplicate_reply = crate::testing::reply::expect("host-stop-duplicate");
     let mut h = HostHarness::from_profile_dir(&profile);
     let pane = open_unsaved_editor(&mut h, &document);
     assert!(h.text_editor_mut(pane).open_buffer().dirty);
@@ -109,7 +109,7 @@ fn host_stop_preserves_unsaved_editor_text() {
 
         h.press_key(egui::Key::S, egui::Modifiers::COMMAND);
         assert_eq!(std::fs::read_to_string(document).unwrap(), "unsaved edits");
-        inject_host_stop(&h, &root.path().join("host-stop-after-save.json"));
+        inject_host_stop(&h, &crate::testing::reply::expect("host-stop-after-save"));
         h.hidden_frame();
         assert_eq!(h.app.quit_coordinator.reason(), Some(ExitReason::HostStop));
         assert!(h.app.quit_coordinator.is_active());
@@ -121,9 +121,9 @@ fn restart_shutdown_refusal_names_every_unsaved_editor() {
     let (root, document, mut h, first) = unsaved_editor();
     let notes = root.path().join("notes.txt");
     let second = open_unsaved_editor(&mut h, &notes);
-    let reply_path = root.path().join("restart-stop.json");
+    let reply_path = crate::testing::reply::expect("restart-stop");
     h.inject_ipc(plexi_protocol::HostRequest::ShutdownForRestart {
-        response_file: reply_path.to_str().unwrap().to_owned(),
+        response_file: reply_path.clone(),
     });
     h.hidden_frame();
 
@@ -146,7 +146,7 @@ fn host_stop_refuses_an_edit_made_during_workspace_save_retry() {
     let workspace = crate::workspace::workspace_path_in(h.profile_dir());
     std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
     std::fs::write(&workspace, b"invalid workspace").unwrap();
-    let reply_path = h.profile_dir().join("host-stop.json");
+    let reply_path = crate::testing::reply::expect("host-stop");
     inject_host_stop(&h, &reply_path);
     h.hidden_frame();
     assert!(h.app.quit_coordinator.retry_pending());
@@ -180,7 +180,7 @@ fn host_stop_refuses_an_edit_made_during_workspace_save_retry() {
 fn accept_restart(h: &mut HostHarness) -> std::os::unix::net::UnixStream {
     use std::io::{BufRead as _, BufReader, Write as _};
     let timeout = crate::testing::load_aware_timeout(Duration::from_secs(2));
-    let token = crate::rpc::response_file_in(h.profile_dir(), "restart-handoff", "json");
+    let token = crate::testing::reply::expect("restart-handoff");
     let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
     client.set_read_timeout(Some(timeout)).unwrap();
     assert!(crate::rpc::ReplyRegistry::register(token.clone(), server));

@@ -295,6 +295,8 @@ pub struct PlexiApp {
     pub(crate) plugin_notice: Option<(String, std::time::Instant)>,
     pub(crate) plugin_failure_toasts:
         std::collections::BTreeMap<String, crate::ui::plugin_failure::PluginFailureToast>,
+    /// Failed palette-launched saved commands, shown until dismissed.
+    pub(crate) command_failure_toasts: crate::ui::command_failure::CommandFailureToasts,
     pub(crate) ui_gallery_normal_buf: String,
     pub(crate) ui_gallery_focused_buf: String,
     pub(crate) quit_coordinator: quit_state::QuitCoordinator,
@@ -1977,6 +1979,7 @@ impl PlexiApp {
                     show_ui_gallery: false,
                     plugin_notice: None,
                     plugin_failure_toasts: Default::default(),
+                    command_failure_toasts: Default::default(),
                     ui_gallery_normal_buf: "workspace/search".to_string(),
                     ui_gallery_focused_buf: "Focused field".to_string(),
                     quit_coordinator: quit_state::QuitCoordinator::default(),
@@ -2269,6 +2272,7 @@ impl PlexiApp {
             show_ui_gallery: false,
             plugin_notice: None,
             plugin_failure_toasts: Default::default(),
+            command_failure_toasts: Default::default(),
             ui_gallery_normal_buf: "workspace/search".to_string(),
             ui_gallery_focused_buf: "Focused field".to_string(),
             quit_coordinator: quit_state::QuitCoordinator::default(),
@@ -3267,6 +3271,7 @@ impl PlexiApp {
             show_ui_gallery: false,
             plugin_notice: None,
             plugin_failure_toasts: Default::default(),
+            command_failure_toasts: Default::default(),
             ui_gallery_normal_buf: "workspace/search".to_string(),
             ui_gallery_focused_buf: "Focused field".to_string(),
             quit_coordinator: quit_state::QuitCoordinator::default(),

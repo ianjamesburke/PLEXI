@@ -949,7 +949,7 @@ pub(crate) mod secret_set_tests {
                 Err("auth_failed"),
             ),
             (r#"{"status":"value"}"#, Err("invalid secret reply")),
-            ("", Err("could not read response file: empty host reply")),
+            ("", Err("could not read the reply: empty host reply")),
         ] {
             BUNDLE_RESPONSE.set(Some(Box::new(move |wire| {
                 assert_eq!(

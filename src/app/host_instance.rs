@@ -518,8 +518,7 @@ mod tests {
     #[test]
     fn a_show_request_restores_the_window_during_hidden_logic() {
         let mut h = crate::testing::HostHarness::new();
-        let reply_dir = tempfile::tempdir().unwrap();
-        let reply = reply_dir.path().join("show.json");
+        let reply = crate::testing::reply::expect("show");
         let request = serde_json::from_value(serde_json::json!({
             "type": "show_host", "response_file": reply,
         }))
@@ -547,7 +546,7 @@ mod tests {
             "{commands:?}"
         );
         let response: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert_eq!(response["ok"], true);
     }
 

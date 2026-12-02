@@ -2,10 +2,7 @@
 //! the chat `agent open` would return to and starts an empty one; the archive
 //! still reopens from history, and every chat of the agent shares its memory.
 
-use super::harness_tests::{
-    pane_total, read_json_response, researcher_history_record, seed_pi_session, temp_response,
-    terminal_role, AgentFocusFixture,
-};
+use super::harness_tests::{pane_total, researcher_history_record, seed_pi_session, terminal_role, AgentFocusFixture};
 #[cfg(unix)]
 use super::harness_tests::{assert_claude_memory_command, use_inert_agent_shell};
 use super::*;
@@ -40,7 +37,7 @@ fn start_agent(h: &mut HostHarness, fx: &AgentFocusFixture, name: &str, caller: 
     #[cfg(unix)]
     let _shell = use_inert_agent_shell(fx.home.path());
     let mut payload = payload;
-    payload["response_file"] = serde_json::json!(temp_response(fx.home.path(), "agent-start"));
+    payload["response_file"] = serde_json::json!(crate::testing::reply::expect("agent-start"));
     let req = serde_json::from_value(payload).unwrap();
     let HostRequest::AgentSpawn { response_file, .. } = &req else {
         panic!("expected AgentSpawn");
@@ -48,7 +45,7 @@ fn start_agent(h: &mut HostHarness, fx: &AgentFocusFixture, name: &str, caller: 
     let reply = response_file.clone();
     h.inject_from_pane(caller, req);
     h.run_frames(2);
-    read_json_response(&reply)["pane_id"]
+    crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("started pane")
 }
@@ -190,7 +187,7 @@ fn archived_chat_reopens_from_history() {
     let (_, archived) = new_chat(&mut h, &fx, caller);
     let run_id = archived.expect("archived");
 
-    let reply = temp_response(fx.home.path(), "agent-reopen");
+    let reply = crate::testing::reply::expect("agent-reopen");
     h.inject_in_process(HostRequest::AgentReopen {
         query: run_id.clone(),
         subcontext: None,
@@ -198,7 +195,7 @@ fn archived_chat_reopens_from_history() {
     });
     h.run_frames(2);
 
-    let reply = read_json_response(&reply);
+    let reply = crate::testing::reply::json(&reply);
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["run_id"], run_id.as_str());
     let reopened = reply["pane_id"].as_u64().expect("reopened pane");
@@ -647,15 +644,14 @@ fn bound_path(argv: &[String]) -> std::path::PathBuf {
 #[cfg(unix)]
 fn cli_launch(
     h: &mut HostHarness,
-    fx: &AgentFocusFixture,
     caller: PaneId,
     mut payload: serde_json::Value,
 ) -> PaneId {
-    let response = temp_response(fx.home.path(), "memory-admission");
+    let response = crate::testing::reply::expect("memory-admission");
     payload["response_file"] = serde_json::json!(response);
     h.inject_from_pane(caller, serde_json::from_value(payload).unwrap());
     h.run_frames(2);
-    let reply = read_json_response(&response);
+    let reply = crate::testing::reply::json(&response);
     assert_eq!(reply["ok"], true, "{reply}");
     reply["pane_id"].as_u64().unwrap()
 }
@@ -722,7 +718,7 @@ fn admission_builds_claude_argv_and_identity_from_the_same_definition() {
     ] {
         let mut request = payload.clone();
         request["cwd"] = serde_json::json!(cwd);
-        let pane_id = cli_launch(&mut h, &fx, caller, request);
+        let pane_id = cli_launch(&mut h, caller, request);
         let argv = captured_argv(fx.home.path(), pane_id);
         assert!(argv.iter().any(|arg| arg.contains(prompt)), "{argv:?}");
         let root = cwd.canonicalize().unwrap();
@@ -773,7 +769,6 @@ fn admission_raw_claude_command_cannot_attest_named_memory() {
     write_agent(&fx, "researcher", "claude");
     let pane_id = cli_launch(
         &mut h,
-        &fx,
         caller,
         serde_json::json!({
             "type": "agent_spawn", "role": "researcher", "harness": "claude",
@@ -814,7 +809,7 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
         &fx.stops(),
     )
     .unwrap();
-    let ephemeral = cli_launch(&mut h, &fx, caller, payload);
+    let ephemeral = cli_launch(&mut h, caller, payload);
     let argv = captured_argv(fx.home.path(), ephemeral);
     assert!(
         argv.iter().all(|arg| !arg.contains("autoMemoryDirectory")),
@@ -904,14 +899,12 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     write_agent(&fx, "researcher", "claude");
     let eager = cli_launch(
         &mut h,
-        &fx,
         caller,
         crate::cli::agent::agent_start_payload("researcher", &fx.proj_dir, None, &fx.stops())
             .unwrap(),
     );
     let standby = cli_launch(
         &mut h,
-        &fx,
         caller,
         crate::cli::agent::agent_spawn_payload(
             "researcher",
@@ -1170,7 +1163,7 @@ fn start_walker(h: &mut HostHarness, fx: &AgentFocusFixture, sid: &str) -> (Pane
     let caller = h.add_focused_terminal();
     let payload =
         crate::cli::agent::agent_start_payload("walker", &fx.proj_dir, None, &fx.stops()).unwrap();
-    let pane = cli_launch(h, fx, caller, payload);
+    let pane = cli_launch(h, caller, payload);
     let started = captured_argv(fx.home.path(), pane);
     terminal_mut(h, pane).agent_session_id = Some(sid.into());
     (pane, started)
@@ -1250,7 +1243,7 @@ fn a_standby_agent_wakes_with_its_launch_flags() {
             &fx.stops(),
         )
         .unwrap();
-        let pane = cli_launch(&mut h, &fx, caller, payload);
+        let pane = cli_launch(&mut h, caller, payload);
         let mut expected = captured_argv(fx.home.path(), pane);
         terminal_mut(&mut h, pane).agent_session_id = Some("sess-1891".into());
         assert!(h.app.save_workspace_now());
@@ -1406,7 +1399,6 @@ fn a_chat_not_composed_from_a_role_gains_nothing_on_any_resume() {
         write_agent(&fx, "walker", harness);
         let raw = cli_launch(
             &mut h,
-            &fx,
             caller,
             serde_json::json!({
                 "type": "agent_spawn", "role": "walker", "harness": harness,

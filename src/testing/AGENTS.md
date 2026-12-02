@@ -18,6 +18,7 @@ Test infrastructure for the Plexi host. `HostHarness` (headless egui test harnes
 - Follow [TESTING.md — The Gate](TESTING.md#the-gate) before pushing.
 - Every `HostHarness::new()` creates a fresh tempdir for profile isolation. Tests never touch `$HOME`.
 - PTY-dependent tests are tagged `#[ignore = "requires-pty"]`.
+- A request a test injects gets its reply through `testing::reply` slots; the host answers tests and production callers on one path (contract in `src/cli/AGENTS.md`). A slot takes one reply, like a socket stream, so each request needs its own token.
 
 ## Traps
 

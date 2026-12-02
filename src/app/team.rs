@@ -55,8 +55,8 @@ mod tests {
     #[test]
     fn team_timeout_keeps_members_and_revokes_runs_with_failed_report() {
         let (mut h, workspace) = scripted_fixture();
-        let reply = workspace.join("timeout.json");
-        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("timeout");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let run_ids = h.app.team_runs[0].run_ids.clone();
         let state_dir = h.profile_dir().to_path_buf();
         let panes: Vec<_> = h.app.team_runs[0].members.iter().map(|(p, _)| *p).collect();
@@ -68,7 +68,7 @@ mod tests {
         h.app.team_runs[0].deadline = std::time::Instant::now();
         h.hidden_frame();
         let response: Value =
-            serde_json::from_str(&std::fs::read_to_string(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap();
         assert_eq!(response["ok"], false);
         assert!(workspace.join("out/RESULT.md").exists());
         assert!(h.app.team_runs.is_empty());
@@ -93,13 +93,13 @@ mod tests {
     #[test]
     fn clean_unreported_member_degrades_quorum_and_keeps_its_output_as_diagnostics() {
         let (mut h, workspace) = scripted_fixture();
-        let reply = workspace.join("reply.json");
-        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("reply");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let panes: Vec<_> = h.app.team_runs[0].members.iter().map(|(p, _)| *p).collect();
         for (i, pane) in panes.iter().take(2).enumerate() {
             h.inject_ipc(serde_json::from_value(json!({"type":"agent_done","pane_id":pane,
                 "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":format!("Valid ballot {i}")}).to_string(),
-                "response_file":workspace.join(format!("done-{i}.json"))})).unwrap());
+                "response_file":crate::testing::reply::expect(&format!("done-{i}"))})).unwrap());
         }
         h.hidden_frame();
         h.inject_ipc(serde_json::from_value(json!({"type":"set_agent_state","pane_id":panes[2],"state":"exited_unreported","agent":"script",
@@ -108,7 +108,7 @@ mod tests {
         let worker = h.app.windows.iter().find_map(|window| window.panes.get(&panes[2])).unwrap();
         assert_eq!(worker.agent().unwrap().state, plexi_protocol::AgentState::ExitedUnreported);
         let response: Value =
-            serde_json::from_str(&std::fs::read_to_string(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap();
         assert_eq!(response["status"], "PARTIAL");
         assert!(h.app.pane_results[&panes[2]].committed.is_none());
         assert_eq!(
@@ -122,8 +122,8 @@ mod tests {
     #[test]
     fn clean_unreported_schema_fallback_is_not_presented_as_valid() {
         let (mut h, workspace) = scripted_fixture();
-        let reply = workspace.join("reply.json");
-        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("reply");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let pane = h.app.team_runs[0].members[0].0;
         h.app
             .pane_results
@@ -151,21 +151,21 @@ mod tests {
             let raw = std::fs::read_to_string(&path).unwrap();
             std::fs::write(path, format!("quorum = {quorum}\n{raw}")).unwrap();
         }
-        let reply = workspace.join("reply.json");
-        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("reply");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let root = h.app.team_runs[0].root_pane;
         let panes: Vec<_> = h.app.team_runs[0].members.iter().map(|(p, _)| *p).collect();
+        let waits: Vec<String> = (0..panes.len())
+            .map(|i| crate::testing::reply::expect(&format!("wait-{i}")))
+            .collect();
         for (i, pane) in panes.iter().enumerate() {
             if i >= valid {
-                h.app.park_agent_tool_wait(
-                    *pane,
-                    workspace.join(format!("wait-{i}.json")).to_str().unwrap(),
-                );
+                h.app.park_agent_tool_wait(*pane, &waits[i]);
             }
             let request = if i < valid {
                 json!({"type":"agent_done", "pane_id":pane,
                     "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":format!("Valid ballot {i}")}).to_string(),
-                    "response_file":workspace.join(format!("done-{i}.json"))})
+                    "response_file":crate::testing::reply::expect(&format!("done-{i}"))})
             } else {
                 json!({"type":"set_agent_state","pane_id":pane,"state":"failed","agent":"script",
                     "event":"HarnessExit","detail":format!("harness exited with code {i} without agent done")})
@@ -178,7 +178,7 @@ mod tests {
             "terminal failures must not wait for the deadline"
         );
         let response: Value =
-            serde_json::from_str(&std::fs::read_to_string(reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap();
         assert_eq!(response["status"], status);
         let fleet = h.app.agents_view(plexi_protocol::FleetFilter::All);
         for (i, pane) in panes.iter().enumerate().skip(valid) {
@@ -200,10 +200,7 @@ mod tests {
                 .unwrap();
             assert_eq!(row.display_state, crate::agent::fleet::DisplayState::Failed);
             assert!(row.tail.as_ref().unwrap().contains("harness exited"));
-            let wait: Value = serde_json::from_str(
-                &std::fs::read_to_string(workspace.join(format!("wait-{i}.json"))).unwrap(),
-            )
-            .unwrap();
+            let wait = crate::testing::reply::json(&waits[i]);
             assert_eq!(wait["status"], "failed");
         }
         let report = std::fs::read_to_string(workspace.join("out/RESULT.md")).unwrap();
@@ -221,12 +218,12 @@ mod tests {
     #[test]
     fn accepted_ballot_survives_late_harness_exit() {
         let (mut h, workspace) = scripted_fixture();
-        let reply = workspace.join("reply.json");
-        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.to_str().unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("reply");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let pane = h.app.team_runs[0].members[0].0;
         h.inject_ipc(serde_json::from_value(json!({"type":"agent_done","pane_id":pane,
             "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":"Accepted"}).to_string(),
-            "response_file":workspace.join("done.json")})).unwrap());
+            "response_file":crate::testing::reply::expect("done")})).unwrap());
         h.hidden_frame();
         h.inject_ipc(serde_json::from_value(json!({"type":"set_agent_state","pane_id":pane,"state":"failed","agent":"script","event":"HarnessExit","detail":"harness exited with code 0 without agent done"})).unwrap());
         h.hidden_frame();
@@ -251,12 +248,12 @@ mod tests {
     fn team_preserves_existing_result_and_refuses_caller_grant_widening() {
         let (mut h, workspace) = scripted_fixture();
         std::fs::write(workspace.join("RESULT.md"), "keep me").unwrap();
-        let reply = workspace.join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
         let request =
             json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace});
         assert!(h
             .app
-            .start_team(&request, &team_caller(), reply.to_str().unwrap())
+            .start_team(&request, &team_caller(), reply.as_str())
             .unwrap_err()
             .contains("already exists"));
         assert_eq!(
@@ -273,7 +270,7 @@ mod tests {
         let request = json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("other")});
         assert!(h
             .app
-            .start_team(&request, &bare_pane_caller(caller), reply.to_str().unwrap())
+            .start_team(&request, &bare_pane_caller(caller), reply.as_str())
             .is_err());
         assert!(h.app.team_runs.is_empty());
     }
@@ -300,7 +297,7 @@ mod tests {
             toml::to_string(&team).unwrap(),
         )
         .unwrap();
-        let reply = profile.join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
         h.app
             .start_team(
                 &json!({
@@ -308,7 +305,7 @@ mod tests {
                     "global_scope": true, "timeout": 60
                 }),
                 &team_caller(),
-                reply.to_str().unwrap())
+                reply.as_str())
             .unwrap();
         let out = &h.app.team_runs[0].out;
         // The run canonicalizes its state dir (/var -> /private/var on macOS).
@@ -326,7 +323,7 @@ mod tests {
         .unwrap();
         h.add_test_pane();
         let workspace = h.workspace_root();
-        let reply = workspace.join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
 
         h.app
             .start_team(
@@ -335,7 +332,7 @@ mod tests {
                     "global_scope": true,
                 }),
                 &team_caller(),
-                reply.to_str().unwrap())
+                reply.as_str())
             .unwrap();
 
         assert_eq!(h.app.team_runs.len(), 1);
@@ -358,7 +355,7 @@ mod tests {
             toml::to_string(&crate::agent::team::builtin()).unwrap(),
         )
         .unwrap();
-        let reply = profile.join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
 
         h.app
             .start_team(
@@ -367,7 +364,7 @@ mod tests {
                     "global_scope": true,
                 }),
                 &team_caller(),
-                reply.to_str().unwrap())
+                reply.as_str())
             .unwrap();
 
         assert_eq!(h.app.team_runs.len(), 1);
@@ -422,7 +419,7 @@ mod tests {
     #[test]
     fn legacy_team_request_uses_its_workspace_definition() {
         let (mut h, workspace) = scripted_fixture();
-        let reply = workspace.join("reply.json");
+        let reply = crate::testing::reply::expect("reply");
 
         h.app
             .start_team(
@@ -431,7 +428,7 @@ mod tests {
                     "out": workspace.join("out"),
                 }),
                 &team_caller(),
-                reply.to_str().unwrap())
+                reply.as_str())
             .unwrap();
 
         assert_eq!(h.app.team_runs.len(), 1);
@@ -458,7 +455,7 @@ mod tests {
         }
         std::fs::write(dir.join("test-team.toml"), toml::to_string(&team).unwrap()).unwrap();
         let out = workspace.join("result");
-        let reply = workspace.join("team-reply.json");
+        let reply = crate::testing::reply::expect("team-reply");
         h.inject_from_pane(
             shell,
             serde_json::from_value(json!({
@@ -471,7 +468,7 @@ mod tests {
         );
         h.hidden_frame();
         assert!(
-            !reply.exists(),
+            !crate::testing::reply::answered(&reply),
             "team run must park until all members finish"
         );
         let fleet = h.app.agents_view(plexi_protocol::FleetFilter::All);
@@ -481,31 +478,31 @@ mod tests {
             .find(|t| t.rows.len() == 3)
             .expect("three members under one task");
         let members: Vec<_> = task.rows.iter().map(|r| r.pane_id).collect();
-        let invalid_reply = workspace.join("invalid.json");
+        let invalid_reply = crate::testing::reply::expect("invalid");
         h.inject_ipc(serde_json::from_value(json!({"type":"agent_done","pane_id":members[0],
             "result":json!({"ranking":["Proceed","Proceed","Defer"],"rationale":"duplicate"}).to_string(),
             "response_file":invalid_reply})).unwrap());
         h.hidden_frame();
         let invalid: Value =
-            serde_json::from_str(&std::fs::read_to_string(invalid_reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&invalid_reply).unwrap()).unwrap();
         assert_eq!(invalid["ok"], false);
-        assert!(!reply.exists());
+        assert!(!crate::testing::reply::answered(&reply));
         for (i, pane) in members.iter().enumerate() {
             let mut ranking = team.options.clone();
             ranking.rotate_left(i);
             h.inject_ipc(serde_json::from_value(json!({
                 "type":"agent_done", "pane_id":pane,
                 "result":json!({"ranking":ranking,"rationale":format!("Reason {i}")}).to_string(),
-                "response_file":workspace.join(format!("done-{i}.json"))
+                "response_file":crate::testing::reply::expect(&format!("done-{i}"))
             })).unwrap());
             h.hidden_frame();
             if i < 2 {
-                assert!(!reply.exists());
+                assert!(!crate::testing::reply::answered(&reply));
             }
         }
         h.hidden_frame();
         let response: Value =
-            serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&reply).unwrap()).unwrap();
         assert_eq!(response["ok"], true, "{response}");
         let result = std::fs::read_to_string(out.join("RESULT.md")).unwrap();
         for i in 0..3 {
