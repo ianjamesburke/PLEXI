@@ -1341,7 +1341,7 @@ pub(crate) fn paint_portal_minimap(
             // Activity dot — top-left of the pane, mirroring the title-bar
             // dot on real panes. Vertically centered on the title line so it
             // reads as part of the title row, with matching left padding.
-            const ACTIVITY_DOT_R: f32 = crate::ui::sidebar_row::PANE_DOT_RADIUS;
+            const ACTIVITY_DOT_R: f32 = 4.0;
             const ACTIVITY_DOT_PAD: f32 = 5.0;
             let title_font_size: f32 = if cell.width() > 80.0 { 11.0 } else { 9.0 };
             let activity_dot = pane.activity.as_ref().filter(|_| cell.width() > 14.0);
