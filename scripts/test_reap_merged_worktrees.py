@@ -150,12 +150,77 @@ class Reap(unittest.TestCase):
     def test_unrecognized_ignored_content_is_kept_and_named(self):
         path = self.merged_worktree('feature/5-ignored')
         self.ignored_file(path, '.stint/tasks/1.md')
+        self.ignored_file(path, '.stint/runs/logs/build.log')
         self.ignored_file(path, 'notes/key.secret')
         self.ignored_file(path, 'target/debug/out')
         out = self.reap()
         self.assertIn('KEEP  feature/5-ignored', out)
-        self.assertIn('          .stint/\n          notes/\n', out)
+        self.assertIn('          .stint/tasks/\n          notes/\n', out)
         self.assertNotIn('target/', out)
+        self.assertNotIn('.stint/runs', out)
+        self.assertEqual(self.removal_targets(), [])
+
+    def test_run_output_and_the_stint_lock_never_keep_a_lane(self):
+        path = self.merged_worktree('feature/8-runs')
+        self.ignored_file(path, '.stint/runs/logs/pr-install-1.log')
+        self.ignored_file(path, '.stint/runs/8-design.md')
+        (path / '.stint/writer.lock').write_text('')
+        out = self.reap()
+        self.assertIn('reap  feature/8-runs', out)
+        self.assertEqual(self.removal_targets(), [str(path)])
+
+    def test_python_caches_and_environments_never_keep_a_lane(self):
+        self.tracked_dirs('plugins/dev/demo', 'sdk/python')
+        path = self.merged_worktree('feature/11-caches')
+        self.exclude('__pycache__/\n.venv/\n.pytest_cache/\n.mypy_cache/\n')
+        for cache in ('.pytest_cache/v', '.mypy_cache/v', '.venv/pyvenv.cfg', 'plugins/__pycache__/a.pyc',
+                      'plugins/dev/demo/.venv/pyvenv.cfg', 'sdk/python/.pytest_cache/v', 'scripts/__pycache__/a.pyc'):
+            self.ignored_file(path, cache)
+        out = self.reap()
+        self.assertIn('reap  feature/11-caches', out)
+        self.assertEqual(self.removal_targets(), [str(path)])
+
+    def test_cache_name_outside_the_known_roots_is_kept(self):
+        self.tracked_dirs('notes')
+        path = self.merged_worktree('feature/12-stray')
+        self.exclude('.venv/\n')
+        self.ignored_file(path, 'notes/.venv/only-copy')
+        out = self.reap()
+        self.assertIn('KEEP  feature/12-stray', out)
+        self.assertIn('          notes/.venv/\n', out)
+        self.assertEqual(self.removal_targets(), [])
+
+    def tracked_dirs(self, *directories):
+        """Git reports a directory with no tracked file as one ignored entry; the real tree tracks these."""
+        for directory in directories:
+            (self.repo / directory).mkdir(parents=True)
+            (self.repo / directory / 'tracked.txt').write_text('tracked')
+        self.git(self.repo, 'add', '.')
+        self.git(self.repo, 'commit', '-q', '-m', 'tracked directories')
+
+    def exclude(self, patterns):
+        path = self.repo / '.git/info/exclude'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(patterns)
+
+    def test_stint_writer_journal_is_kept(self):
+        path = self.merged_worktree('feature/9-journal')
+        self.ignored_file(path, '.stint/runs/logs/build.log')
+        self.ignored_file(path, '.stint/writer-journal.json')
+        out = self.reap()
+        self.assertIn('KEEP  feature/9-journal', out)
+        self.assertIn('          .stint/writer-journal.json\n', out)
+        self.assertEqual(self.removal_targets(), [])
+
+    def test_symlinked_run_directory_is_kept(self):
+        path = self.merged_worktree('feature/10-linked')
+        outside = self.repo.parent / 'outside-runs'
+        outside.mkdir()
+        (path / '.stint').mkdir()
+        (path / '.stint/runs').symlink_to(outside)
+        out = self.reap()
+        self.assertIn('KEEP  feature/10-linked', out)
+        self.assertIn('          .stint/runs\n', out)
         self.assertEqual(self.removal_targets(), [])
 
     def test_only_generated_artifacts_is_removed(self):
