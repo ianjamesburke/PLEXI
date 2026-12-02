@@ -55,10 +55,9 @@ const PATH_MIN_W: f32 = 48.0;
 /// Gap between the last capsule and the "+N" overflow count.
 const PIP_TEXT_GAP: f32 = style::SPACE_SM;
 
-/// Status-pip radius. Shared with the portal minimap so activity dots are the
-/// same size everywhere they appear (sidebar rows + portal previews).
-pub(crate) const PANE_DOT_RADIUS: f32 = 4.0;
-const PANE_DOT_SPACING: f32 = 16.0;
+/// Status-pip radius. Sized as a click target: each pip jumps to its pane.
+const PANE_DOT_RADIUS: f32 = 7.0;
+const PANE_DOT_SPACING: f32 = 24.0;
 const PANE_DOT_MAX: usize = 8;
 /// Air between the dots and the capsule's stroke, on each axis.
 const WINDOW_GROUP_PAD_X: f32 = 7.0;
@@ -706,7 +705,11 @@ fn sense_pips(
             );
             let hit = ui.interact(rect, id.with(("pip", pane.id)), Sense::click());
             hit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &pane.name)
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Go to pane {}", pane.name),
+                )
             });
             let hit = hit.on_hover_text(&pane.name);
             input.hovered |= hit.hovered();
@@ -1322,7 +1325,7 @@ mod tests {
             focused_idx: Some(PANE_DOT_MAX),
             ..test_dots(PANE_DOT_MAX + 1, one_window(PANE_DOT_MAX + 1))
         };
-        let layout = PipLayout::measure(&dots, 200.0).expect("nine panes render pips");
+        let layout = PipLayout::measure(&dots, 400.0).expect("nine panes render pips");
         assert_eq!(layout.overflow, Some(1));
         assert!(layout.dot_center_x(PANE_DOT_MAX).is_none());
 

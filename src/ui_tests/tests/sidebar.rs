@@ -963,12 +963,12 @@ fn sidebar_pane_pips_jump_to_their_pane() {
     h.run_steps(3);
 
     // Active context: pip 3 focuses the third pane.
-    let rect = h.harness().get_by_label("plexi-3").rect();
+    let rect = h.harness().get_by_label("Go to pane plexi-3").rect();
     click_at(&mut h, rect.center());
     h.with_app(|app| assert_eq!(app.focused_pane_id(), Some(active_panes[2])));
 
     // Non-active context: pip 2 switches context and focuses its second pane.
-    let rect = h.harness().get_by_label("narrator-2").rect();
+    let rect = h.harness().get_by_label("Go to pane narrator-2").rect();
     click_at(&mut h, rect.center());
     h.with_app(|app| {
         assert_eq!(app.router.active_idx(), other_idx, "context switched");
@@ -1011,15 +1011,15 @@ fn screenshot_sidebar_pane_pip_hover_names_pane() {
     name_window_panes(&mut h, other_window, "narrator");
     h.run_steps(3);
 
-    let pip = h.harness().get_by_label("narrator-2").rect();
+    let pip = h.harness().get_by_label("Go to pane narrator-2").rect();
     h.harness()
         .input_mut()
         .events
         .push(egui::Event::PointerMoved(pip.center()));
     h.run_steps(8);
     assert!(
-        h.harness().query_all_by_label("narrator-2").count() >= 1,
-        "pip stays rendered under hover"
+        h.harness().query_by_label("narrator-2").is_some(),
+        "hover tooltip names the pane"
     );
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
