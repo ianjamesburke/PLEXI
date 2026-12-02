@@ -447,8 +447,10 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                     ..
                 }) => {
                     let content_width = scroll_content_width(ui);
+                    // Salted by the selected row so each file keeps its own scroll offset.
+                    let scroll_salt = format!("picker_preview:{:?}", state.selected());
                     egui::ScrollArea::vertical()
-                        .id_salt("picker_preview")
+                        .id_salt(scroll_salt)
                         .max_height(inner_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
