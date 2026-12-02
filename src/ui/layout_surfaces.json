@@ -26,7 +26,7 @@
       "minimum": "Host ToastShell wraps explanation above the named Dismiss action; narrow matrix scene coverage"
     },
     {
-      "id": "src/app/plugin_commands.rs::draw_plugin_failure_toasts",
+      "id": "src/app/view_commands.rs::draw_plugin_failure_toasts",
       "fixture": {
         "file": "src/ui_tests/tests/palette.rs",
         "test": "screenshot_plugin_error_toast"

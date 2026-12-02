@@ -1560,4 +1560,5 @@ mod tests {
     mod titlebar;
     mod toasts;
     mod update_status;
+    mod view_commands;
 }

@@ -136,9 +136,10 @@ pub enum Action {
     /// Run a user-authored command from `commands.toml` (bound via `[keys]` `"<chord>" = "run:<name>"`).
     /// A discovered row also carries the scope of the definition it displayed.
     RunUserCommand(String, Option<UserCommandScope>),
-    /// Run a plugin's `[[contributes.commands]]` handler on the live view that
-    /// offered it. Discovery captures the view; dispatch revalidates it.
-    RunPluginCommand(PluginCommandTarget),
+    /// Run a view's command (a plugin manifest handler or a built-in view's
+    /// command) on the live view that offered it. Discovery captures the
+    /// view; dispatch revalidates it.
+    RunViewCommand(ViewCommandTarget),
 }
 
 const fn cmd() -> egui::Modifiers {
@@ -189,7 +190,8 @@ pub(crate) use command_registry::commands;
 #[path = "command_discovery.rs"]
 mod command_discovery;
 pub(crate) use command_discovery::{
-    discover_commands, plugin_view_commands, DiscoveredCommand, PluginCommandTarget,
+    builtin_view_commands, discover_commands, plugin_view_commands, DiscoveredCommand,
+    ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandTarget, ViewCommands,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,7 +377,7 @@ impl Action {
         match self {
             Self::LaunchApp(id, _) => Some(format!("view/{id}")),
             Self::RunUserCommand(name, _) => Some(format!("run/{name}")),
-            Self::RunPluginCommand(target) => Some(format!("plugin/{}", target.command)),
+            Self::RunViewCommand(target) => Some(target.command_id()),
             _ => None,
         }
     }
@@ -1040,13 +1042,15 @@ mod tests {
         let dynamic = [
             Action::LaunchApp("sample".into(), RegistrySource::Global),
             Action::RunUserCommand("sample".into(), Some(UserCommandScope::Global)),
-            Action::RunPluginCommand(PluginCommandTarget {
+            Action::RunViewCommand(ViewCommandTarget {
                 command: "sample".into(),
-                handler: "sample".into(),
-                plugin: "sample".into(),
-                plugin_name: "Sample".into(),
                 pane_id: 1,
                 incarnation: Default::default(),
+                kind: ViewCommandKind::Plugin {
+                    handler: "sample".into(),
+                    plugin: "sample".into(),
+                    plugin_name: "Sample".into(),
+                },
             }),
         ];
         assert!(dynamic

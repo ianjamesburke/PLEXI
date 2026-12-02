@@ -2061,17 +2061,17 @@ fn closed_plugin_palette_command_toast() -> PlexiUiHarness {
     h.with_app_mut(|app| {
         let context = app.windows[app.active_window].context_id;
         let target = app
-            .context_plugin_commands(context, Some(pane))
+            .context_view_commands(context, Some(pane))
             .into_iter()
             .find_map(|entry| match entry.action {
-                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                Action::RunViewCommand(target) if target.command == "palette-spell.check" => {
                     Some(target)
                 }
                 _ => None,
             })
             .expect("the palette captured this command while the plugin was open");
         app.close_pane_by_id(pane);
-        app.run_plugin_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human);
     });
     h.run_steps(2);
     assert_eq!(
@@ -2394,17 +2394,17 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
     h.with_app_mut(|app| {
         let context = app.windows[app.active_window].context_id;
         let mut target = app
-            .context_plugin_commands(context, Some(pane))
+            .context_view_commands(context, Some(pane))
             .into_iter()
             .find_map(|entry| match entry.action {
-                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                Action::RunViewCommand(target) if target.command == "palette-spell.check" => {
                     Some(target)
                 }
                 _ => None,
             })
             .expect("discovered command");
         target.command = "palette-spell.missing".into();
-        app.run_plugin_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human);
     });
     assert!(logs.lines().iter().any(|line| {
         line.contains("palette-spell.missing") && line.contains("manifest does not declare")

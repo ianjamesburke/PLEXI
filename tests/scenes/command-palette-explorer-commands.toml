@@ -1,0 +1,35 @@
+# Stint 1937: while an Explorer invokes Cmd+P, its no-input actions are listed
+# as commands (with their Explorer chords, reviewed in the PNG). Dispatch to the
+# captured Explorer and the refusal after it closes are asserted in Rust
+# (`src/ui_tests/tests/view_commands.rs`).
+size = [1168.0, 720.0]
+
+[[steps]]
+open = { kind = "builtin", id = "file_browser", cwd = "tests/fixtures/file-browser-tree", as = "files" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+key = { target = "host", value = "cmd+p" }
+
+[[steps]]
+run_steps = 2
+
+[[steps]]
+text = { target = "host", value = "explorer" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+assert_label = { target = "host", label = "Copy Path" }
+
+[[steps]]
+assert_label = { target = "host", label = "Move to Trash" }
+
+[[steps]]
+assert_label = { target = "host", label = "Reveal in Finder" }
+
+[[steps]]
+shot = "command-palette-explorer-commands.png"

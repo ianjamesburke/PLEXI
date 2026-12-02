@@ -11,6 +11,11 @@ pub(crate) struct DiscoveredCommand {
     pub name: Cow<'static, str>,
     pub description: Cow<'static, str>,
     pub search_text: Cow<'static, str>,
+    /// The chord a view binds this command to, for commands the host
+    /// keybindings do not own (a view's own keys).
+    pub chord: Option<(egui::Modifiers, egui::Key)>,
+    /// Why the captured target cannot run it; the row stays searchable.
+    pub unavailable: Option<&'static str>,
 }
 
 impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
@@ -20,6 +25,8 @@ impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
             name: entry.name.into(),
             description: entry.description.into(),
             search_text: entry.search_text.into(),
+            chord: None,
+            unavailable: None,
         }
     }
 }
@@ -37,6 +44,8 @@ impl DiscoveredCommand {
             search_text: format!("{} {} {}", manifest.name, manifest.id, manifest.description)
                 .to_lowercase()
                 .into(),
+            chord: None,
+            unavailable: None,
         })
     }
 
@@ -58,19 +67,109 @@ impl DiscoveredCommand {
                 .to_lowercase()
                 .into(),
             description: description.into(),
+            chord: None,
+            unavailable: None,
         }
     }
 }
 
-/// A manifest command bound to the open view that will run its handler.
+/// A command bound to the open view that will run it: captured when a
+/// palette or menu opens, carried into dispatch and revalidated there, so a
+/// closed or replaced view refuses instead of retargeting (stint 1937).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginCommandTarget {
+pub struct ViewCommandTarget {
+    /// The command id within its owner: a manifest command id, or a built-in
+    /// view's id such as `explorer/copy`.
     pub(crate) command: String,
-    pub(crate) handler: String,
-    pub(crate) plugin: String,
-    pub(crate) plugin_name: String,
     pub(crate) pane_id: u64,
     pub(crate) incarnation: ViewIncarnation,
+    pub(crate) kind: ViewCommandKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ViewCommandKind {
+    /// A plugin's `[[contributes.commands]]` handler.
+    Plugin {
+        handler: String,
+        plugin: String,
+        plugin_name: String,
+    },
+    /// A built-in view's command, with what it acts on.
+    Builtin {
+        /// The view's name in a refusal: "its Explorer closed".
+        owner: &'static str,
+        title: &'static str,
+        scope: ViewCommandScope,
+    },
+}
+
+impl ViewCommandTarget {
+    /// The registry id: `plugin/<manifest id>` or the built-in id itself.
+    pub(crate) fn command_id(&self) -> String {
+        match self.kind {
+            ViewCommandKind::Plugin { .. } => format!("plugin/{}", self.command),
+            ViewCommandKind::Builtin { .. } => self.command.clone(),
+        }
+    }
+}
+
+/// What a built-in view's command acts on, captured with the command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewCommandScope {
+    pub(crate) folder: std::path::PathBuf,
+    pub(crate) selection: Vec<std::path::PathBuf>,
+}
+
+/// One command a built-in view offers for its current state.
+pub(crate) struct ViewCommandOffer {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub search_text: &'static str,
+    pub chord: Option<(egui::Modifiers, egui::Key)>,
+    pub unavailable: Option<&'static str>,
+}
+
+/// A built-in view's commands for its current state.
+pub(crate) struct ViewCommands {
+    /// The view's name for a person: "Explorer".
+    pub owner: &'static str,
+    pub scope: ViewCommandScope,
+    pub offers: Vec<ViewCommandOffer>,
+}
+
+/// The commands a built-in view offers, bound to that view and the scope
+/// it reported.
+pub(crate) fn builtin_view_commands(
+    commands: ViewCommands,
+    pane_id: u64,
+    incarnation: ViewIncarnation,
+) -> Vec<DiscoveredCommand> {
+    let ViewCommands {
+        owner,
+        scope,
+        offers,
+    } = commands;
+    offers
+        .into_iter()
+        .map(|offer| DiscoveredCommand {
+            action: Action::RunViewCommand(ViewCommandTarget {
+                command: offer.id.to_owned(),
+                pane_id,
+                incarnation,
+                kind: ViewCommandKind::Builtin {
+                    owner,
+                    title: offer.title,
+                    scope: scope.clone(),
+                },
+            }),
+            name: offer.title.into(),
+            description: offer.description.into(),
+            search_text: offer.search_text.into(),
+            chord: offer.chord,
+            unavailable: offer.unavailable,
+        })
+        .collect()
 }
 
 /// The manifest commands `plugin` offers through its open view `pane_id`.
@@ -86,19 +185,23 @@ pub(crate) fn plugin_view_commands(
         .commands
         .iter()
         .map(move |command| DiscoveredCommand {
-            action: Action::RunPluginCommand(PluginCommandTarget {
+            action: Action::RunViewCommand(ViewCommandTarget {
                 command: command.id.clone(),
-                handler: command.handler.clone(),
-                plugin: owner.id.clone(),
-                plugin_name: owner.name.clone(),
                 pane_id,
                 incarnation,
+                kind: ViewCommandKind::Plugin {
+                    handler: command.handler.clone(),
+                    plugin: owner.id.clone(),
+                    plugin_name: owner.name.clone(),
+                },
             }),
             name: command.id.clone().into(),
             description: owner.name.clone().into(),
             search_text: format!("{} {} {}", command.id, owner.name, owner.id)
                 .to_lowercase()
                 .into(),
+            chord: None,
+            unavailable: None,
         })
 }
 

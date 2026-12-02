@@ -106,7 +106,7 @@ impl CommandRowId {
                 }
             }
             CommandRowId::Command(PaletteCommand::RunUserCommand(..))
-            | CommandRowId::Command(PaletteCommand::RunPluginCommand(..))
+            | CommandRowId::Command(PaletteCommand::RunViewCommand(..))
             | CommandRowId::UpdateReady(_) => RowAction {
                 id: "run",
                 label: "run",
@@ -222,8 +222,8 @@ pub(crate) struct PaletteAnswer {
 #[derive(Default)]
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
-    /// Plugin commands and their view instances captured by the first Commands answer.
-    plugin_commands: Option<Vec<DiscoveredCommand>>,
+    /// View commands and the view instances (and selections) captured by the first Commands answer.
+    view_commands: Option<Vec<DiscoveredCommand>>,
     queued_binding_edit: Option<PaletteCommand>,
     pub(crate) files: Option<FileIndex>,
     /// The context root this session's Files stop lists, fixed at its first
@@ -369,6 +369,8 @@ impl PaletteEntry {
         let (title, secondary, chips): (String, String, Vec<&'static str>) = match self {
             PaletteEntry::Command(entry, chips) => {
                 let description = entry.description;
+                unavailable = entry.unavailable;
+                let shortcut = shortcut.or_else(|| entry.chord.map(shortcut_label));
                 let secondary = match shortcut {
                     Some(shortcut) => format!("{description} · {shortcut}"),
                     None => description.into_owned(),
@@ -1146,9 +1148,9 @@ impl PlexiApp {
             .or(home.as_deref())
             .unwrap_or(std::path::Path::new("/"));
 
-        if self.palette_sources.plugin_commands.is_none() {
+        if self.palette_sources.view_commands.is_none() {
             let invoking = self.palette_sources.invocation.as_ref().map(|i| i.focus);
-            self.palette_sources.plugin_commands = Some(self.context_plugin_commands(
+            self.palette_sources.view_commands = Some(self.context_view_commands(
                 invoking.map_or(active_ctx_id, |focus| focus.context_id),
                 invoking.and_then(|focus| focus.pane_id),
             ));
@@ -1158,7 +1160,7 @@ impl PlexiApp {
             focused_workspace_root.as_deref(),
             &self.palette_commands,
         )
-        .chain(self.palette_sources.plugin_commands.iter().flatten().cloned());
+        .chain(self.palette_sources.view_commands.iter().flatten().cloned());
         // A ready build has a pinned, versioned row. An explicit search can
         // still explain why the restart command is unavailable before then.
         let show_restart = !query.is_empty() && self.update_status.ready().is_none();
@@ -1213,7 +1215,9 @@ impl PlexiApp {
                 .and_then(|command| self.palette_shortcut(command));
             let (mut row, row_pips) = entry.into_row(&query, shortcut);
             if let CommandRowId::Command(command) = &target {
-                row.unavailable = self.registered_command_unavailable(command);
+                row.unavailable = self
+                    .registered_command_unavailable(command)
+                    .or(row.unavailable);
                 if let Some(entry) = command.palette_entry() {
                     let target_label = match entry.target {
                         CommandTarget::Pane => invoking_pane_label.as_deref(),
@@ -1244,7 +1248,7 @@ impl PlexiApp {
     /// the open-time caches (`palette_workspace_root`, notes, user commands)
     /// first.
     pub(crate) fn open_command_palette(&mut self, query: &str) {
-        self.palette_sources.plugin_commands = None;
+        self.palette_sources.view_commands = None;
         self.palette_sources.invocation = Some(self.palette_invocation());
         // Usage history loads in the background on the first open.
         self.palette_sources
@@ -1343,7 +1347,7 @@ impl PlexiApp {
                     self.palette_input.reset("");
                     self.palette_answer = None;
                     let sources = &mut self.palette_sources;
-                    sources.plugin_commands = None;
+                    sources.view_commands = None;
                     sources.root = None;
                     invocation = sources.invocation.take();
                     sources.asked = None;
@@ -2447,6 +2451,14 @@ impl PlexiApp {
     ) {
         match target {
             PaletteTarget::Command(id) => {
+                // A view command whose view is gone refuses by its own name
+                // before the invocation check would refuse generically.
+                if let CommandRowId::Command(PaletteCommand::RunViewCommand(target)) = &id {
+                    if !self.view_command_target_live(target) {
+                        self.run_view_command(target.clone(), input.origin);
+                        return;
+                    }
+                }
                 if id.registered_command().is_some_and(|command| {
                     invocation.is_none_or(|invocation| {
                         !self.revalidate_palette_invocation(&command.command_id(), invocation)
@@ -3917,6 +3929,8 @@ mod tests {
                 name: name.to_string().into(),
                 description: description.to_string().into(),
                 search_text: search_text.to_string().into(),
+                chord: None,
+                unavailable: None,
             },
             vec![chip],
         )

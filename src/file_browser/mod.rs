@@ -1,3 +1,4 @@
+mod commands;
 pub(crate) mod helpers;
 mod icons;
 mod preview;
@@ -1818,6 +1819,10 @@ impl FileBrowserView {
 
     fn copy_selected(&mut self, operation: FileOperation) {
         let paths = self.selected_paths();
+        self.stage_paths(operation, paths);
+    }
+
+    fn stage_paths(&mut self, operation: FileOperation, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -2262,6 +2267,12 @@ impl FileBrowserView {
 
     fn request_move_selected_to_trash(&mut self) {
         let paths = self.selected_paths();
+        self.request_move_to_trash(paths);
+    }
+
+    /// Open the Move to Trash confirmation for `paths`: the one path for the
+    /// key and the registry command.
+    fn request_move_to_trash(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -2301,6 +2312,10 @@ impl FileBrowserView {
 
     fn copy_selected_path(&mut self) {
         let paths = self.selected_paths();
+        self.copy_paths(&paths);
+    }
+
+    fn copy_paths(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
@@ -3820,6 +3835,15 @@ impl FileBrowserView {
         self.columns.prefs.show_hidden
     }
 
+    /// The paths an open Move to Trash confirmation would trash.
+    #[cfg(test)]
+    pub(crate) fn pending_trash_paths(&self) -> Option<Vec<PathBuf>> {
+        match &self.pending_operation {
+            Some(PendingFileOperation::MoveToTrash { paths }) => Some(paths.clone()),
+            None => None,
+        }
+    }
+
     /// Queue the same `OpenArtifact` a user activation (Enter / double-click)
     /// queues. The host stamps `sender_pane_id` when it drains the command.
     #[cfg(test)]
@@ -4335,6 +4359,18 @@ impl View for FileBrowserView {
 
     fn take_pending_commands(&mut self) -> Vec<ViewCommand> {
         std::mem::take(&mut self.pending_cmds)
+    }
+
+    fn commands(&self) -> Option<crate::host::keys::ViewCommands> {
+        Some(self.explorer_commands())
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+    ) -> Result<(), String> {
+        self.run_explorer_command(id, scope)
     }
 
     fn apply_explorer_prefs(&mut self, prefs: &ExplorerPrefs) {

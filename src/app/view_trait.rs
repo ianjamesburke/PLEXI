@@ -558,6 +558,23 @@ pub trait View: Send {
         false
     }
 
+    /// The registry commands this view offers for its current state, with
+    /// the scope they act on (stint 1937). Captured when a palette or menu
+    /// opens; `run_command` receives that scope back.
+    fn commands(&self) -> Option<crate::host::keys::ViewCommands> {
+        None
+    }
+
+    /// Run one of [`Self::commands`] on the scope captured with it. Refuses,
+    /// naming the command and why, when that scope no longer holds.
+    fn run_command(
+        &mut self,
+        id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+    ) -> Result<(), String> {
+        Err(format!("{id} is not a command of this view."))
+    }
+
     /// Concrete-type access for host tests that assert on plugin-internal state
     /// through `ViewRuntime::Builtin`'s `dyn App`. Test-only: the sole consumer
     /// is `HostHarness` (`src/testing/`), which is `#[cfg(test)]`.
