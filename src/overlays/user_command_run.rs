@@ -369,21 +369,14 @@ impl UserCommandRun {
                 }
                 continue;
             }
-            match crate::cli::prepare_step(
+            let (rendered, parsed) = crate::cli::prepare_step(
                 &frame.steps[frame.next],
                 frame.next + 1,
                 total,
                 &self.command.args,
-            ) {
-                Ok((rendered, parsed)) => {
-                    frame.current = Some(rendered.clone());
-                    return Next::Start(rendered, parsed);
-                }
-                Err(refused) => match self.end_frame(refused) {
-                    Ok(done) => return Next::Finished(done),
-                    Err(parent) => exit = Some(parent),
-                },
-            }
+            );
+            frame.current = Some(rendered.clone());
+            return Next::Start(rendered, parsed);
         }
     }
 
