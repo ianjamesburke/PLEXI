@@ -720,3 +720,135 @@ fn command_palette_opening_splits_the_delivery_at_its_chord() {
         "only the text before Cmd+P reached the terminal"
     );
 }
+
+/// Stint 1393: a saved command whose steps take `$1` collects it in a field
+/// under the query. Enter on the row moves into the field instead of running
+/// the command with an empty argument; Enter on the last field runs it.
+#[test]
+fn command_palette_saved_command_collects_its_argument_before_running() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("greeted");
+    h.write_saved_command_fixture(
+        "greet",
+        toml::Table::from_iter([(
+            "steps".into(),
+            vec![format!("printf %s $1 > '{}'", out.display())].into(),
+        )]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("greet".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(3);
+    assert!(
+        palette_test_log::take_activations().is_empty(),
+        "Enter on a command with an argument must not run it"
+    );
+    assert!(
+        h.app.command_palette_open(),
+        "the palette stays open on its field"
+    );
+    let picker = h
+        .app
+        .host
+        .picker(PickerId::Palette)
+        .expect("palette picker");
+    let form = picker
+        .form()
+        .expect("Enter moved into the command's fields");
+    assert_eq!(form.labels(), ["Argument 1"]);
+    assert_eq!(picker.query(), "greet", "the query is kept");
+
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada Lovelace".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Enter on the last field runs and closes"
+    );
+    let start = std::time::Instant::now();
+    while !out.exists() || h.app.user_command_runs.len() > 0 {
+        assert!(
+            start.elapsed() < crate::testing::load_aware_timeout(std::time::Duration::from_secs(5)),
+            "the command never ran"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "Ada Lovelace");
+}
+
+/// Stint 1393: named fields come from `args`, Enter walks them in order, and
+/// Esc steps back to the results with the query kept.
+#[test]
+fn command_palette_argument_fields_step_forward_and_back() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    h.write_saved_command_fixture(
+        "pair",
+        toml::Table::from_iter([
+            ("steps".into(), vec!["true $1 $2".to_string()].into()),
+            (
+                "args".into(),
+                vec!["first".to_string(), "second".to_string()].into(),
+            ),
+        ]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("pair".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("one".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    {
+        let picker = h
+            .app
+            .host
+            .picker(PickerId::Palette)
+            .expect("palette picker");
+        let form = picker.form().expect("fields stay open until the last one");
+        assert_eq!(form.labels(), ["first", "second"]);
+        assert_eq!(form.values(), ["one", ""]);
+        assert_eq!(form.focused(), 1, "Enter moved to the next field");
+    }
+    deliver(&mut h, vec![press(Key::Escape, Modifiers::NONE)]);
+    h.run_frames(2);
+    assert!(
+        h.app.command_palette_open(),
+        "Esc steps back, it does not dismiss"
+    );
+    let picker = h
+        .app
+        .host
+        .picker(PickerId::Palette)
+        .expect("palette picker");
+    assert!(picker.form().is_none(), "Esc left the fields");
+    assert_eq!(picker.query(), "pair", "the query is kept");
+    assert!(palette_test_log::take_activations().is_empty());
+}

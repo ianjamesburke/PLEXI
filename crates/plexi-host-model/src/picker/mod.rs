@@ -19,6 +19,8 @@
 //!   commands before it left. An Enter waiting on its query's answer is
 //!   frozen once and runs at most once.
 //! - Actions never run here.
+//! - A row with fields collects them before it activates: Enter moves into
+//!   them, field edits never touch the query, and Back returns to the rows.
 //! - A preview answer for a row that is no longer selected is dropped.
 //! - An answer is cut to its best `MAX_SOURCE_ROWS` rows after ranking.
 
@@ -248,6 +250,9 @@ pub struct PickerRow {
     pub preview: Option<PreviewRef>,
     /// Ready content from the source's snapshot, refreshed even when selection stays on this row.
     pub inline_preview: Option<PreviewBody>,
+    /// Labels of the arguments Enter collects, in order, before the row's
+    /// first action runs with them. Empty runs at once.
+    pub fields: Vec<String>,
 }
 
 /// A row's preview reference: the kind its source loads. The painter draws
@@ -326,6 +331,9 @@ pub enum InputOrigin {
 pub struct ActivationInput<C> {
     pub origin: InputOrigin,
     pub pane_root: Option<C>,
+    /// The row's field values, in field order. Filled by the reducer when a
+    /// form completes; empty for a row without fields.
+    pub args: Vec<String>,
 }
 
 impl<C> Default for ActivationInput<C> {
@@ -333,6 +341,7 @@ impl<C> Default for ActivationInput<C> {
         Self {
             origin: InputOrigin::default(),
             pane_root: None,
+            args: Vec::new(),
         }
     }
 }
@@ -343,6 +352,8 @@ impl<C> std::fmt::Debug for ActivationInput<C> {
             .debug_struct("ActivationInput")
             .field("origin", &self.origin)
             .field("has_pane_root", &self.pane_root.is_some())
+            // Values are the person's input: counted, never logged.
+            .field("args", &self.args.len())
             .finish()
     }
 }
@@ -462,6 +473,43 @@ struct ActionsStep {
     opening: u64,
 }
 
+/// What the one text field edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldOwner {
+    Query,
+    ActionFilter,
+    /// The form field at this index.
+    Argument(usize),
+}
+
+/// The fields of the row Enter moved into, collected before it activates.
+#[derive(Debug, Clone)]
+pub struct PickerForm {
+    key: RowKey,
+    action: &'static str,
+    labels: Vec<String>,
+    values: Vec<String>,
+    focused: usize,
+}
+
+impl PickerForm {
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    pub fn focused(&self) -> usize {
+        self.focused
+    }
+
+    fn step(&mut self, step: Step) {
+        self.focused = clamped(self.focused, step, self.labels.len());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PickerState<C> {
     stops: &'static [Stop],
@@ -469,6 +517,7 @@ pub struct PickerState<C> {
     open: bool,
     query: String,
     actions: Option<ActionsStep>,
+    form: Option<PickerForm>,
     /// Selection at Cmd+Enter, kept until the current query settles.
     pending_actions: Option<Selection>,
     /// The presented rows. While a new query loads they are the previous
@@ -502,6 +551,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             open: false,
             query: String::new(),
             actions: None,
+            form: None,
             pending_actions: None,
             rows: Vec::new(),
             rows_stamp: Stamp {
@@ -544,10 +594,24 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.actions.as_ref().map(|step| step.opening)
     }
 
+    pub fn form(&self) -> Option<&PickerForm> {
+        self.form.as_ref()
+    }
+
+    pub fn field_owner(&self) -> FieldOwner {
+        match (&self.form, &self.actions) {
+            (Some(form), _) => FieldOwner::Argument(form.focused),
+            (None, Some(_)) => FieldOwner::ActionFilter,
+            (None, None) => FieldOwner::Query,
+        }
+    }
+
     pub fn field_text(&self) -> &str {
-        self.actions
-            .as_ref()
-            .map_or(&self.query, |step| &step.filter)
+        match (&self.form, &self.actions) {
+            (Some(form), _) => &form.values[form.focused],
+            (None, Some(step)) => &step.filter,
+            (None, None) => &self.query,
+        }
     }
 
     pub fn selected_row(&self) -> Option<&PickerRow> {
@@ -690,6 +754,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 self.active = index;
                 self.query = query;
                 self.actions = None;
+                self.form = None;
                 self.rows.clear();
                 self.coverage = None;
                 self.reveal += 1;
@@ -697,6 +762,16 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 vec![self.requery()]
             }
             PickerCommand::Close => self.close(),
+            PickerCommand::NextStop | PickerCommand::PrevStop if self.form.is_some() => {
+                let step = match command {
+                    PickerCommand::NextStop => Step::Down,
+                    _ => Step::Up,
+                };
+                if let Some(form) = &mut self.form {
+                    form.step(step);
+                }
+                Vec::new()
+            }
             PickerCommand::NextStop => self.switch_stop((self.active + 1) % self.stops.len()),
             PickerCommand::PrevStop => {
                 self.switch_stop((self.active + self.stops.len() - 1) % self.stops.len())
@@ -710,6 +785,11 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 self.show_actions();
                 Vec::new()
             }
+            PickerCommand::Back if self.form.take().is_some() => {
+                log::info!("picker: left the fields, query kept");
+                self.reveal += 1;
+                Vec::new()
+            }
             PickerCommand::Back => {
                 let was_waiting = self.pending_actions.take().is_some();
                 if self.actions.take().is_some() || was_waiting {
@@ -721,6 +801,10 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 }
             }
             PickerCommand::QueryEdited(text) => {
+                if let Some(form) = &mut self.form {
+                    form.values[form.focused] = text;
+                    return Vec::new();
+                }
                 if let Some(step) = &mut self.actions {
                     if step.filter != text {
                         step.filter = text;
@@ -740,7 +824,9 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 vec![self.requery()]
             }
             PickerCommand::Move(step) => {
-                if self.showing_actions() {
+                if let Some(form) = &mut self.form {
+                    form.step(step);
+                } else if self.showing_actions() {
                     self.move_action_selection(step);
                 } else if self.open {
                     self.move_selection(step);
@@ -753,6 +839,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 }
                 Vec::new()
             }
+            PickerCommand::Accept(_, input) if self.form.is_some() => self.accept_field(input),
             PickerCommand::Accept(Some(action), input) => self.accept_action(action, input),
             PickerCommand::Accept(None, input) => {
                 if self.showing_actions() {
@@ -815,6 +902,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.open = false;
         self.query.clear();
         self.actions = None;
+        self.form = None;
         self.pending_actions = None;
         self.rows.clear();
         self.coverage = None;
@@ -832,6 +920,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
     fn switch_stop(&mut self, index: usize) -> Vec<PickerEffect<C>> {
         if !self.open
             || self.showing_actions()
+            || self.form.is_some()
             || self.pending_actions.is_some()
             || index == self.active
         {
@@ -865,7 +954,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
     }
 
     fn result_hit(&self, hit: Hit) -> Option<RowKey> {
-        if self.showing_actions() {
+        if self.showing_actions() || self.form.is_some() {
             return None;
         }
         self.current_hit(hit)
@@ -931,6 +1020,19 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.reconcile_selection();
         if self.selected().is_none() {
             self.actions = None;
+        }
+        let form_row = self.form.as_ref().and_then(|form| {
+            self.rows
+                .iter()
+                .find(|row| row.key == form.key && row.unavailable.is_none())
+        });
+        if self.form.is_some()
+            && form_row.is_none_or(|row| {
+                row.fields.len() != self.form.as_ref().map_or(0, |form| form.labels.len())
+            })
+        {
+            log::info!("picker: the row with open fields changed; fields closed");
+            self.form = None;
         }
         if done {
             if let Some(selection) = self.pending_actions.take() {
@@ -1022,6 +1124,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
     fn show_actions(&mut self) {
         if !self.open
             || self.showing_actions()
+            || self.form.is_some()
             || self.pending.is_some()
             || self.pending_actions.is_some()
         {
@@ -1126,8 +1229,65 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         Vec::new()
     }
 
-    /// Activate an action by id, or the row's first action for Enter.
+    /// Enter in a form: the next field, or activate with every value.
+    fn accept_field(&mut self, mut input: ActivationInput<C>) -> Vec<PickerEffect<C>> {
+        let Some(form) = &mut self.form else {
+            return Vec::new();
+        };
+        if form.focused + 1 < form.labels.len() {
+            form.focused += 1;
+            return Vec::new();
+        }
+        let Some(form) = self.form.take() else {
+            return Vec::new();
+        };
+        input.args = form.values;
+        log::info!(
+            "picker: fields complete on source '{}' ({} value(s))",
+            form.key.source(),
+            input.args.len()
+        );
+        self.fire(&form.key, Some(form.action), input)
+    }
+
+    /// Activate an action by id, or the row's first action for Enter. Enter
+    /// on a row with fields moves into them instead.
     fn activate(
+        &mut self,
+        key: &RowKey,
+        action: Option<&'static str>,
+        input: ActivationInput<C>,
+    ) -> Vec<PickerEffect<C>> {
+        let first = self
+            .rows
+            .iter()
+            .find(|row| row.key == *key)
+            .filter(|row| row.unavailable.is_none() && !row.fields.is_empty())
+            .and_then(|row| Some((row.actions.first()?.id, row.fields.clone())));
+        if let Some((first, labels)) = first {
+            if action.is_none_or(|id| id == first) {
+                log::info!(
+                    "picker: collecting {} field(s) on source '{}'",
+                    labels.len(),
+                    key.source()
+                );
+                self.selection = Selection::Key(key.clone());
+                self.actions = None;
+                self.reveal += 1;
+                self.form = Some(PickerForm {
+                    key: key.clone(),
+                    action: first,
+                    values: vec![String::new(); labels.len()],
+                    labels,
+                    focused: 0,
+                });
+                return Vec::new();
+            }
+        }
+        self.fire(key, action, input)
+    }
+
+    fn fire(
         &mut self,
         key: &RowKey,
         action: Option<&'static str>,

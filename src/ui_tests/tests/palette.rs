@@ -677,6 +677,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Workspace,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
             crate::cli::ResolvedUserCommand {
                 name: "test".to_string(),
@@ -687,6 +688,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Workspace,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
             crate::cli::ResolvedUserCommand {
                 name: "deploy".to_string(),
@@ -697,6 +699,7 @@ fn screenshot_command_palette_user_commands() {
                 scope: crate::cli::UserCommandScope::Global,
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
         ];
         app.open_command_palette("build");

@@ -11,6 +11,8 @@ pub(crate) struct DiscoveredCommand {
     pub name: Cow<'static, str>,
     pub description: Cow<'static, str>,
     pub search_text: Cow<'static, str>,
+    /// Labels of the arguments the palette collects before running it.
+    pub fields: Vec<String>,
 }
 
 impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
@@ -20,6 +22,7 @@ impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
             name: entry.name.into(),
             description: entry.description.into(),
             search_text: entry.search_text.into(),
+            fields: Vec::new(),
         }
     }
 }
@@ -37,6 +40,7 @@ impl DiscoveredCommand {
             search_text: format!("{} {} {}", manifest.name, manifest.id, manifest.description)
                 .to_lowercase()
                 .into(),
+            fields: Vec::new(),
         })
     }
 
@@ -58,6 +62,7 @@ impl DiscoveredCommand {
                 .to_lowercase()
                 .into(),
             description: description.into(),
+            fields: command.args.clone(),
         }
     }
 }
@@ -99,6 +104,7 @@ pub(crate) fn plugin_view_commands(
             search_text: format!("{} {} {}", command.id, owner.name, owner.id)
                 .to_lowercase()
                 .into(),
+            fields: Vec::new(),
         })
 }
 

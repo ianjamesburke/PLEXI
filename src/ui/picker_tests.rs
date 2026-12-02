@@ -103,6 +103,7 @@ fn overflowing_picker() -> PickerState<()> {
             usage: None,
             modified: None,
             preview: Some(plexi_host_model::picker::PreviewRef::Text),
+            fields: Vec::new(),
         })
         .collect();
     let generation = state.generation();

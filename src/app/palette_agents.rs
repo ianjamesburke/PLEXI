@@ -148,6 +148,7 @@ impl AgentEntry {
                 attention: None,
                 preview: None,
                 inline_preview: Some(PreviewBody::Note("No preview".to_owned())),
+                fields: Vec::new(),
                 usage: None,
                 modified: None,
             },
