@@ -368,7 +368,15 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
                 .expect("a refusal is shown")
         })
     };
-    h.with_app_mut(|app| assert!(app.open_decision_overlay_for_ask(&id)));
+    // The host raised it: an injected frame opens it, so the delay stands.
+    h.with_app_mut(|app| {
+        app.synthetic_input_frame = true;
+        assert!(app.open_decision_overlay_for_ask(&id));
+        app.synthetic_input_frame = false;
+    });
+    h.run_steps(3);
+    h.save_screenshot(&crate::ui_tests::evidence_png!("_unarmed"))
+        .unwrap();
     let waiting = refusal(&mut h, false);
     assert_eq!(waiting, "Wait a moment, then press again.");
     h.run_steps(3);
@@ -380,6 +388,9 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
     h.save_screenshot(&crate::ui_tests::evidence_png!())
         .unwrap();
     h.with_app_mut(|app| app.arm_decision_overlay_for_test());
+    h.run_steps(3);
+    h.save_screenshot(&crate::ui_tests::evidence_png!("_armed"))
+        .unwrap();
     assert_eq!(
         refusal(&mut h, true),
         "Ignored: only the person at the desktop can do this.",

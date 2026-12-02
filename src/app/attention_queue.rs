@@ -1571,10 +1571,16 @@ impl PlexiApp {
         if bar.category != QueueCategory::Notice && bar.pane_id != 0 {
             self.jump_to_pane_at_columns(bar.pane_id);
         }
-        self.attention_queue.decision_guard.focus(
-            crate::broker::consent::consent_request_key(&bar.id),
-            std::time::Instant::now(),
-        );
+        // The person opening the overlay on real input is the evidence that
+        // nothing appeared by surprise (stint 1954); one the host raises, or
+        // any open on an injected frame, keeps the arm delay.
+        let request = crate::broker::consent::consent_request_key(&bar.id);
+        let now = std::time::Instant::now();
+        if self.synthetic_input_frame {
+            self.attention_queue.decision_guard.focus(request, now);
+        } else {
+            self.attention_queue.decision_guard.focus_armed(request, now);
+        }
         let mut overlay = DecisionOverlayState::from_bar(&bar);
         if let QueueSource::BrokerPending { request_id } = &bar.source {
             if PermissionMonitor::loaded(&crate::config::config_dir())
@@ -3010,7 +3016,16 @@ impl PlexiApp {
                                 }
                                 ui.add_space(style::SPACE_MD);
 
-                                // Options and grouped-question controls
+                                // Options and grouped-question controls. Until the
+                                // arm delay passes, rows are dimmed and take no click.
+                                let now = Instant::now();
+                                let armed = self.attention_queue.decision_guard.input(now, false).armed;
+                                if !armed {
+                                    ctx.request_repaint_after(
+                                        self.attention_queue.decision_guard.remaining(now)
+                                            + Duration::from_millis(50),
+                                    );
+                                }
                                 for (idx, opt) in overlay.options.iter().enumerate() {
                                     let is_sel = idx == overlay.selected_idx;
                                     let fill = if is_sel {
@@ -3031,6 +3046,9 @@ impl PlexiApp {
                                         .inner_margin(egui::Margin::symmetric(12, 9))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
+                                            if !armed {
+                                                ui.set_opacity(0.45);
+                                            }
                                             if let Some(group) = &overlay.grouped {
                                                 let (question, draft) = group.current();
                                                 if let Some(choice) = question.options.get(idx) {
@@ -3079,7 +3097,7 @@ impl PlexiApp {
                                         bounds: [rect.min.x, rect.min.y, rect.max.x, rect.max.y],
                                         pending_request_id: overlay.ask_id.clone(),
                                     });
-                                    if resp.clicked_by(egui::PointerButton::Primary) {
+                                    if armed && resp.clicked_by(egui::PointerButton::Primary) {
                                         picked_option = Some(idx);
                                     }
                                     if opt.key == "other" {
@@ -3702,8 +3720,17 @@ mod tests {
             f
         }
 
-        /// The overlay as a person first sees it, inside the arm delay.
+        /// The overlay the host raised on its own, inside the arm delay.
         fn just_opened() -> Self {
+            Self::opened(true)
+        }
+
+        /// The overlay the person opened themselves with real input.
+        fn person_opened() -> Self {
+            Self::opened(false)
+        }
+
+        fn opened(host_raised: bool) -> Self {
             let mut h = HostHarness::new();
             let pane_id = h.add_focused_terminal();
             let root = tempfile::tempdir().unwrap();
@@ -3726,7 +3753,9 @@ mod tests {
                 panic!("expected a pending approval, got {first:?}");
             };
             h.app.sync_attention_queue();
+            h.app.synthetic_input_frame = host_raised;
             assert!(h.app.open_decision_overlay_for_ask(&pending_id));
+            h.app.synthetic_input_frame = false;
             h.run_frames(2);
             let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
             assert!(
@@ -4219,6 +4248,31 @@ mod tests {
         let mut f = BrokerDecision::new();
         f.physical_key(egui::Key::Num1);
         f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
+    }
+
+    #[test]
+    fn person_opened_overlay_takes_the_first_physical_input() {
+        let mut f = BrokerDecision::person_opened();
+        f.physical_key(egui::Key::Num1);
+        f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
+    }
+
+    #[test]
+    fn synthetic_open_then_physical_pick_is_held_until_armed() {
+        let mut f = BrokerDecision::just_opened();
+        f.physical_key(egui::Key::Num1);
+        f.assert_undecided("physical pick on a host-raised overlay inside the arm delay");
+        f.release_keys();
+        f.h.app.arm_decision_overlay_for_test();
+        f.physical_key(egui::Key::Num1);
+        f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
+    }
+
+    #[test]
+    fn person_opened_overlay_still_refuses_a_synthetic_pick() {
+        let mut f = BrokerDecision::person_opened();
+        f.synthetic_barrage(0, egui::Key::Num1);
+        f.assert_undecided("synthetic pick on a person-opened overlay");
     }
 
     #[test]
