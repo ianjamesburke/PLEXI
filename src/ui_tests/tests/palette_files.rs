@@ -209,6 +209,16 @@ fn palette_files_preview_colors_source_files() {
             "YAML",
             "# a comment\nname: sample\nitems:\n  - one\n  - 2\nnested:\n  key: \"value\"\n",
         ),
+        (
+            "sample.json",
+            "JSON",
+            "{\n  \"name\": \"sample\",\n  \"count\": 2,\n  \"ok\": true,\n  \"items\": [\"one\", null]\n}\n",
+        ),
+        (
+            "sample.sh",
+            "Bourne Again Shell (bash)",
+            "#!/bin/bash\n# a comment\nset -euo pipefail\nname=\"sample\"\nfor f in *.txt; do\n  echo \"$name: $f\" | wc -l\ndone\n",
+        ),
     ];
     for (name, _, body) in sources {
         std::fs::write(root.join(name), body).expect("fixture source");

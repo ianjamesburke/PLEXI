@@ -140,7 +140,9 @@ impl Drop for PreviewLoader {
 }
 
 /// The extensions the preview colors, each naming a bundled syntax.
-const HIGHLIGHT_EXTENSIONS: &[&str] = &["rs", "py", "md", "markdown", "yaml", "yml"];
+const HIGHLIGHT_EXTENSIONS: &[&str] = &[
+    "rs", "py", "md", "markdown", "yaml", "yml", "json", "sh", "bash", "zsh",
+];
 
 /// The syntax name and per-line spans for `text` read from `path`: plain
 /// (`None`, no spans) for any other extension. Runs on the worker thread.
@@ -361,6 +363,15 @@ mod tests {
             ("a.py", "def f():\n    pass\n", "Python"),
             ("a.md", "# Title\n", "Markdown"),
             ("a.yaml", "k: v\n", "YAML"),
+            ("a.yml", "k: v\n", "YAML"),
+            ("a.json", "{\"k\": [1, true]}\n", "JSON"),
+            ("a.sh", "echo \"hi\" # c\n", "Bourne Again Shell (bash)"),
+            (
+                "a.bash",
+                "if true; then ls; fi\n",
+                "Bourne Again Shell (bash)",
+            ),
+            ("a.zsh", "echo $HOME\n", "Bourne Again Shell (bash)"),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, body).expect("write");
