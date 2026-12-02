@@ -3057,6 +3057,13 @@ impl ViewRuntime {
         }
     }
 
+    /// Show a built-in view the root of its context ([`View::show_context_root`]).
+    pub(crate) fn show_context_root(&mut self, root: Option<&std::path::Path>) {
+        if let ViewRuntime::Builtin(app) = self {
+            app.show_context_root(root);
+        }
+    }
+
     pub(crate) fn sync_change_set(&mut self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.sync_change_set(),

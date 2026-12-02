@@ -493,6 +493,11 @@ pub trait View: Send {
     /// Show the host's current Explorer preferences. Only the Explorer does.
     fn apply_explorer_prefs(&mut self, _prefs: &crate::file_browser::ExplorerPrefs) {}
 
+    /// Show the root of the context this view lives in, given again whenever
+    /// it changes or the view moves to another context. Only the Explorer
+    /// uses it, to stop Esc at the root.
+    fn show_context_root(&mut self, _root: Option<&std::path::Path>) {}
+
     /// The plugin's current internal font size in points, if supported.
     #[cfg(test)]
     fn font_size(&self) -> Option<f32> {

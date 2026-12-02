@@ -1284,7 +1284,10 @@ fn screenshot_explorer_right_split_beside_terminal_and_editor() {
             .expect("Cmd+E opened the Explorer")
     });
     assert_eq!(panes(&mut h), 2, "terminal plus Explorer, side by side");
-    assert!(h.host_has_label("back"), "the footer reads Esc back");
+    assert!(
+        !h.host_has_label("back"),
+        "at the context root the footer offers no Esc hint"
+    );
     h.save_screenshot(&evidence_png!("_terminal_and_explorer"))
         .expect("split screenshot");
 

@@ -580,6 +580,13 @@ pub struct FileBrowserView {
     /// The name the pane carried before `cwd` moved, until the host takes it
     /// (`View::take_renamed_from`).
     renamed_from: Option<String>,
+    /// The context root the host last showed (`View::show_context_root`),
+    /// as given. Never read from launch: the host re-shows it when it moves.
+    context_root: Option<PathBuf>,
+    /// Whether `cwd` is the context root once both are canonical, so a
+    /// symlinked path to the root counts. Kept in step by `show_folder` and
+    /// `show_context_root`, the only places either side changes.
+    at_context_root: bool,
     /// Watch on `cwd`, armed lazily from `service_external` and re-armed when
     /// `cwd` moves, so files an agent creates, deletes or renames show up.
     watch: Option<(PathBuf, crate::host::path_watch::PathWatch)>,
@@ -883,6 +890,8 @@ impl FileBrowserView {
             search_session: crate::search::SearchSession::new(),
             search_focus_pending: false,
             renamed_from: None,
+            context_root: None,
+            at_context_root: false,
             search_pinned_path: None,
             watch: None,
             #[cfg(test)]
@@ -951,6 +960,7 @@ impl FileBrowserView {
             self.renamed_from = Some(self.display_name());
         }
         self.cwd = dir;
+        self.refresh_at_context_root();
         self.entries.clear();
         self.raw_entries.clear();
         self.listed_dir = None;
@@ -1347,6 +1357,20 @@ impl FileBrowserView {
             self.pending_search_open = Some(path.to_string_lossy().into_owned());
         }
         self.open_file(path);
+    }
+
+    fn refresh_at_context_root(&mut self) {
+        self.at_context_root = self.context_root.as_deref().is_some_and(|root| {
+            crate::platform::path::canonical_or_self(root)
+                == crate::platform::path::canonical_or_self(&self.cwd)
+        });
+    }
+
+    /// Whether Esc has anything left to do: a multi-selection to clear, or a
+    /// folder above that it may go up to. At the context root with nothing
+    /// to peel it does nothing, and the footer does not promise otherwise.
+    fn escape_hint_offered(&self) -> bool {
+        !self.at_context_root || !self.multi_selected.is_empty()
     }
 
     fn navigate_up(&mut self) {
@@ -3685,8 +3709,10 @@ impl FileBrowserView {
                     HintGroup::new(&["Enter"], "open"),
                     HintGroup::new(&["\u{2191}", "\u{2193}"], "navigate"),
                 ];
+                let escape_offered = self.escape_hint_offered();
                 let browsing_hints = BROWSING_HINTS
                     .iter()
+                    .filter(|(action, _)| escape_offered || *action != FileBrowserAction::Escape)
                     .filter_map(|(action, label)| {
                         let row = EXPLORER_KEYS.iter().find(|row| row.action == *action)?;
                         Some((row.chips(), *label))
@@ -4112,17 +4138,23 @@ impl View for FileBrowserView {
         match (mode, action) {
             // Escape steps back one layer per press: dialogs and Quick Look
             // are handled above; then the filter, then a
-            // multi-selection, then up one folder. It never closes the pane.
+            // multi-selection, then up one folder, except at the context root,
+            // where it stays (stint 1934). It never closes the pane.
             (Mode::Search, Some(FileBrowserAction::Escape)) => {
                 self.exit_search();
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::Escape)) => {
-                if self.multi_selected.is_empty() {
-                    self.navigate_up();
-                } else {
+                if !self.multi_selected.is_empty() {
                     self.clear_multi_selection();
                     log::info!("file_browser: Esc cleared the multi-selection");
+                } else if self.at_context_root {
+                    log::info!(
+                        "file_browser: Esc stays at the context root '{}'",
+                        self.cwd.display()
+                    );
+                } else {
+                    self.navigate_up();
                 }
                 KeyDisposition::Consumed
             }
@@ -4350,6 +4382,15 @@ impl View for FileBrowserView {
 
     fn apply_explorer_prefs(&mut self, prefs: &ExplorerPrefs) {
         self.show_prefs(prefs);
+    }
+
+    fn show_context_root(&mut self, root: Option<&Path>) {
+        if root == self.context_root.as_deref() {
+            return;
+        }
+        log::info!("file_browser: context root is now {root:?}");
+        self.context_root = root.map(Path::to_path_buf);
+        self.refresh_at_context_root();
     }
 
     fn artifact_guard_finished(&mut self, path: &str, mode: ArtifactOpenMode, allowed: bool) {
@@ -7983,6 +8024,121 @@ mod tests {
         assert_eq!(browser.cwd, parent);
         assert_eq!(browser.selected, row);
         assert_painted_open_refusal(&h, [&outside, &root.join("sub")]);
+    }
+
+    /// One Esc press: egui reads a second press of a held key as a repeat,
+    /// so the key is released first.
+    fn tap_esc(h: &mut crate::testing::HostHarness) {
+        release_key(h, Key::Escape);
+        h.press_key(Key::Escape, Modifiers::NONE).run_frames(3);
+    }
+
+    fn explorer_cwd(h: &mut crate::testing::HostHarness) -> PathBuf {
+        explorer_in_harness(h).1.cwd.clone()
+    }
+
+    /// Esc stops at the context root (stint 1934): from one level below it
+    /// lands on the root, and the next Esc stays put and closes nothing.
+    #[test]
+    fn esc_goes_up_to_the_context_root_and_stops_there() {
+        let (mut h, _, root) = context_root_fixture();
+        let panes = h.pane_count();
+
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        tap_esc(&mut h);
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), root, "Esc at the root stays");
+        assert_eq!(h.pane_count(), panes, "Esc at the root closes nothing");
+    }
+
+    /// The stop applies only at the root itself: above it Esc keeps going up.
+    #[test]
+    fn esc_above_the_context_root_still_goes_up() {
+        let (mut h, parent, _) = context_root_fixture();
+        explorer_in_harness(&mut h).1.navigate_into(parent.clone());
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+
+        tap_esc(&mut h);
+        let above = parent.parent().unwrap().to_path_buf();
+        frames_until(&mut h, |b| b.cwd == above && !b.is_loading());
+    }
+
+    /// Every other way up and out still crosses the root: Left, and a
+    /// folder chosen outright (the breadcrumb and Go to Folder both use it).
+    #[test]
+    fn left_and_chosen_folders_can_still_leave_the_context_root() {
+        let (mut h, parent, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+
+        explorer_in_harness(&mut h).1.navigate_into(root.join("other"));
+        frames_until(&mut h, |b| b.cwd == root.join("other") && !b.is_loading());
+        explorer_in_harness(&mut h).1.navigate_into(parent.clone());
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+    }
+
+    /// A symlinked path to the root is the root.
+    #[test]
+    fn esc_at_a_symlink_to_the_context_root_stays() {
+        let mut h = crate::testing::HostHarness::new();
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let root = parent.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let link = parent.join("link-to-root");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        h.app.set_context_root(root, None);
+        h.app.open_builtin_view_pane(
+            Box::new(FileBrowserView::new(link.clone())),
+            crate::app::permissions::PluginPermissions::builtin(),
+            link.clone(),
+            None,
+            None,
+            None,
+        );
+        h.run_frames(2);
+
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), link, "the link is the root");
+    }
+
+    /// The root is not snapshotted at launch: a root set while the Explorer
+    /// is open moves where Esc stops.
+    #[test]
+    fn esc_follows_a_context_root_set_while_the_explorer_is_open() {
+        let (mut h, parent, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        h.app.set_context_root(parent.clone(), None);
+        h.run_frames(2);
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), parent, "the new root stops Esc");
+    }
+
+    /// The footer offers Esc "back" only while Esc would do something.
+    #[test]
+    fn footer_drops_the_esc_hint_at_the_context_root() {
+        let (mut h, _, root) = context_root_fixture();
+        assert!(explorer_in_harness(&mut h).1.escape_hint_offered());
+
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        assert!(!explorer_in_harness(&mut h).1.escape_hint_offered());
+
+        // A multi-selection is a layer Esc still peels.
+        explorer_in_harness(&mut h)
+            .1
+            .multi_selected
+            .insert(root.join("sub"));
+        assert!(explorer_in_harness(&mut h).1.escape_hint_offered());
     }
 
     fn release_key(h: &mut crate::testing::HostHarness, key: Key) {

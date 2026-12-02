@@ -27,7 +27,7 @@ The Explorer closes only with the close-pane command. `Escape` never closes it.
 | Quick Look selected item | `Space` |
 | Step back | `Escape` |
 
-`Escape` steps back one layer per press: a dialog or Quick Look, then the filter, then a multi-selection, then up one folder. `Backspace` does not change folder. While you type a filter it deletes a character.
+`Escape` steps back one layer per press: a dialog or Quick Look, then the filter, then a multi-selection, then up one folder. Esc stops at your context root: there it does nothing, and the footer no longer shows the back hint. The breadcrumb, Go to Folder and `Left` can still take you above the root, and Esc keeps going up from there. `Backspace` does not change folder. While you type a filter it deletes a character.
 
 Opening a file hands it to Plexi's file handlers: your `[file_handlers]` config, then the views that declare the file type, then the media players, then the macOS default app. The file opens beside the Explorer, in the Explorer's own window. A file outside the context is refused.
 
