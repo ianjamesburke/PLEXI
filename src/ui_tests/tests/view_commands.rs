@@ -316,3 +316,44 @@ fn screenshot_palette_lists_explorer_commands() {
     assert!(h.harness().query_by_label("Move to Trash").is_some());
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
+
+/// Focus leaving the invoking Explorer before Enter refuses the command
+/// (stint 1965 item 2): the refusal names the command and is painted, like
+/// the closed-Explorer refusal, and neither Explorer runs it.
+#[test]
+fn explorer_palette_command_refusal_after_focus_moves_is_visible_and_named() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_b_dir, _b_file, b) = open_explorer(&mut h, "bravo.txt");
+    let (_a_dir, _a_file, a) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(a).unwrap();
+    h.run_steps(2);
+
+    open_palette_with_query(&mut h, "copy path");
+    assert_eq!(
+        h.with_app(|app| app.palette_selected_key()).as_deref(),
+        Some(COPY_PATH_ROW)
+    );
+    h.focus_pane(b).unwrap();
+    h.run_steps(2);
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+
+    let expected = "Copy Path is unavailable: the pane, window, context or selection changed. Reopen the command palette to try again.";
+    let hint = h.with_app(|app| {
+        app.attention_queue
+            .transient_hint
+            .as_ref()
+            .map(|(hint, _)| hint.clone())
+    });
+    assert_eq!(hint.as_deref(), Some(expected));
+    let painted = h.harness().output().shapes.iter().any(
+        |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected),
+    );
+    assert!(painted, "the refusal must be on screen");
+    for pane in [a, b] {
+        assert_eq!(
+            h.with_app_mut(|app| explorer(app, pane).last_copied_path.clone()),
+            None
+        );
+    }
+}

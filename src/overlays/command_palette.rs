@@ -2687,7 +2687,7 @@ impl PlexiApp {
                 }
                 if id.registered_command().is_some_and(|command| {
                     invocation.is_none_or(|invocation| {
-                        !self.revalidate_palette_invocation(&command.command_id(), invocation)
+                        !self.revalidate_palette_invocation(command, invocation)
                     })
                 }) {
                     return;
@@ -2701,7 +2701,7 @@ impl PlexiApp {
                 let Some(invocation) = invocation else {
                     return;
                 };
-                if self.revalidate_palette_invocation(&command.command_id(), invocation) {
+                if self.revalidate_palette_invocation(&command, invocation) {
                     log::info!("palette: queued binding edit id={}", command.command_id());
                     self.palette_sources.queued_binding_edit = Some(command);
                     self.ctx.request_repaint();
@@ -2719,7 +2719,7 @@ impl PlexiApp {
                 let Some(invocation) = invocation else {
                     return;
                 };
-                if self.revalidate_palette_invocation("file.open", invocation) {
+                if self.check_palette_invocation("file.open", "Open File", invocation) {
                     log::info!("palette: queued file.open pane={:?}", invocation.focus.pane_id);
                     self.palette_sources.queued_opens.push((path, invocation.clone()));
                     self.ctx.request_repaint();
@@ -2730,7 +2730,19 @@ impl PlexiApp {
 
     fn revalidate_palette_invocation(
         &mut self,
+        command: &PaletteCommand,
+        invocation: &PaletteInvocation,
+    ) -> bool {
+        self.check_palette_invocation(&command.command_id(), &command.display_name(), invocation)
+    }
+
+    /// True when the pane, window, context and selection the palette was
+    /// opened on are still current. Otherwise refuses `name` visibly, as a
+    /// closed target refuses.
+    fn check_palette_invocation(
+        &mut self,
         id: &str,
+        name: &str,
         invocation: &PaletteInvocation,
     ) -> bool {
         if invocation.focus == self.command_focus()
@@ -2747,7 +2759,9 @@ impl PlexiApp {
         let id = crate::host::guest_text::shown(id);
         log::info!("command: rejected id={id} context={context_id} window={window_id} pane={pane_id:?} reason=invoking target changed");
         self.attention_queue.transient_hint = Some((
-            "The pane, window, context or selection changed. Reopen the command palette to try again.".into(),
+            format!(
+                "{name} is unavailable: the pane, window, context or selection changed. Reopen the command palette to try again."
+            ),
             std::time::Instant::now(),
         ));
         false
@@ -2995,7 +3009,11 @@ impl PlexiApp {
         invocation: &PaletteInvocation,
     ) {
         let command_id = format!("view/{}", crate::host::guest_text::shown(id));
-        if !self.revalidate_palette_invocation(&command_id, invocation) {
+        if !self.check_palette_invocation(
+            &command_id,
+            crate::host::guest_text::shown(id).as_ref(),
+            invocation,
+        ) {
             return;
         }
         if let Err(reason) = self.launch_discovered_app(

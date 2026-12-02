@@ -369,6 +369,18 @@ impl Action {
         })
     }
 
+    /// What a person calls this command in a refusal: a built-in view
+    /// command's title, the registry name, or else its command id.
+    pub(crate) fn display_name(&self) -> std::borrow::Cow<'static, str> {
+        if let Self::RunViewCommand(target) = self {
+            if let ViewCommandKind::Builtin { title, .. } = &target.kind {
+                return (*title).into();
+            }
+        }
+        self.command_label()
+            .map_or_else(|| self.command_id(), std::borrow::Cow::Borrowed)
+    }
+
     pub(crate) fn command_id(&self) -> std::borrow::Cow<'static, str> {
         if let Some(id) = self.dynamic_command_id() {
             return id.into();
