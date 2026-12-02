@@ -1903,10 +1903,38 @@ impl FileBrowserView {
                     &mut false,
                 )?;
             }
+            // Last, once its entries are written: each one moves the
+            // folder's time. Files keep theirs through clone or fcopyfile.
+            Self::copy_folder_times(source, target)?;
         } else {
             Self::copy_file_new(source, target, created)?;
         }
         Ok(())
+    }
+
+    /// Give the copied folder `target` the modification and access times of
+    /// `source`.
+    fn copy_folder_times(source: &Path, target: &Path) -> Result<(), CopyError> {
+        let metadata = fs::symlink_metadata(source)
+            .map_err(|err| CopyError::new(format!("Unable to read '{}'", source.display()), err))?;
+        let mut times = fs::FileTimes::new();
+        if let Ok(modified) = metadata.modified() {
+            times = times.set_modified(modified);
+        }
+        if let Ok(accessed) = metadata.accessed() {
+            times = times.set_accessed(accessed);
+        }
+        fs::File::open(target)
+            .and_then(|folder| folder.set_times(times))
+            .map_err(|err| {
+                CopyError::new(
+                    format!(
+                        "Unable to set the times of copied folder '{}'",
+                        target.display()
+                    ),
+                    err,
+                )
+            })
     }
 
     /// Copy a file's bytes into a file this call creates with `create_new`,

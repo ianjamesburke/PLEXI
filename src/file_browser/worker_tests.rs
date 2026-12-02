@@ -218,6 +218,44 @@ fn exdev_cut_copies_verifies_then_removes() {
     assert!(names_in(src.path()).is_empty(), "both sources removed");
 }
 
+/// An EXDEV cut of a nested folder keeps every folder's modification time,
+/// as it keeps the files' (stint 1965 item 7).
+#[test]
+fn exdev_cut_keeps_every_folders_modification_time() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("proj");
+    let folders = ["", "nested", "nested/deeper", "empty"];
+    for rel in folders {
+        std::fs::create_dir_all(folder.join(rel)).expect("mkdir");
+    }
+    std::fs::write(folder.join("nested/deeper/c.txt"), b"c").expect("write c");
+    // Distinct old times, set deepest first so writing a child cannot move a
+    // parent's time afterwards.
+    let mut expected = Vec::new();
+    for (i, rel) in folders.iter().enumerate().rev() {
+        let when = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_000_000_000 + 86_400 * i as u64);
+        std::fs::File::open(folder.join(rel))
+            .and_then(|dir| dir.set_modified(when))
+            .expect("set folder time");
+        expected.push((*rel, when));
+    }
+
+    let mut job = FileJob::paste(FileOperation::Cut, vec![folder], dst.path().to_path_buf());
+    job.rename = exdev;
+    let outcome = job.run(&mut |_| {});
+
+    assert_eq!(outcome.failure, None);
+    for (rel, when) in expected {
+        let moved = dst.path().join("proj").join(rel);
+        let got = std::fs::metadata(&moved)
+            .and_then(|m| m.modified())
+            .expect("moved folder time");
+        assert_eq!(got, when, "folder '{rel}' lost its modification time");
+    }
+}
+
 /// The same EXDEV cut through the Explorer's own worker: the clipboard is
 /// emptied and the moved item is listed and selected.
 #[test]
