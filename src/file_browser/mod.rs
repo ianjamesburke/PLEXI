@@ -59,6 +59,9 @@ const INSPECTOR_SPLITTER_W: f32 = 7.0;
 const QUICK_LOOK_TEXT_LINES: usize = 24;
 const VIEW_LABEL: &str = "View \u{2304}";
 const ACTIONS_LABEL: &str = "Actions \u{2304}";
+/// Characters of the current folder's name the breadcrumb keeps before the
+/// View and Actions menus move to their own row.
+const BREADCRUMB_MIN_CHARS: usize = 8;
 /// Codicons `arrow-left` and `arrow-right` from the bundled Nerd Font.
 const BACK_GLYPH: &str = "\u{ea9b}";
 const FORWARD_GLYPH: &str = "\u{ea9c}";
@@ -3565,10 +3568,6 @@ impl FileBrowserView {
             .collect()
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy controls await kit replacements"
-    )]
     fn draw_toolbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -3576,55 +3575,16 @@ impl FileBrowserView {
     ) {
         let mut navigate_target: Option<PathBuf> = None;
         let font_size = self.font_size;
-        let font_id = egui::FontId::monospace(font_size);
-
-        let toolbar_button = |label| {
-            crate::ui::button::KitButton::new(label, colors)
-                .kind(crate::ui::button::ButtonKind::Secondary)
-                .size(crate::ui::button::ButtonSize::Sm)
-        };
+        // Required actions first: Back and Forward on the left, View and
+        // Actions on the right, each at its natural width; the breadcrumb
+        // gets only the width between them. When that leaves the breadcrumb
+        // too little, View and Actions move to a row of their own (stint
+        // 1965).
+        let menus_w = toolbar_menu_button(VIEW_LABEL, colors).natural_width(ui)
+            + toolbar_menu_button(ACTIONS_LABEL, colors).natural_width(ui)
+            + ui.spacing().item_spacing.x * 2.0;
+        let mut menus_on_own_row = false;
         ui.horizontal(|ui| {
-            let arrows_reserve = (toolbar_button(BACK_GLYPH).natural_width(ui)
-                + toolbar_button(FORWARD_GLYPH).natural_width(ui))
-                + style::SPACE_MD;
-            let buttons_reserve = toolbar_button(VIEW_LABEL).natural_width(ui)
-                + toolbar_button(ACTIONS_LABEL).natural_width(ui)
-                + arrows_reserve
-                + style::SPACE_MD;
-            let max_breadcrumb_w = (ui.available_width() - buttons_reserve).max(48.0);
-            let segments = Self::breadcrumb_segments(&self.cwd);
-
-            let measure = |ui: &egui::Ui, s: &str| -> f32 {
-                ui.fonts_mut(|f| {
-                    f.layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x
-                })
-            };
-            let sep_w = measure(ui, "/") + style::SPACE_XS * 2.0;
-            let ellipsis_w = measure(ui, "\u{2026}") + sep_w;
-
-            let mut start = 0usize;
-            while start + 1 < segments.len() {
-                let prefix_w = if start > 0 { ellipsis_w } else { 0.0 };
-                let segs_w: f32 = segments[start..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (label, _))| {
-                        let w = measure(ui, label) + style::SPACE_XS * 2.0;
-                        if i > 0 && segments[start + i - 1].0 != "/" {
-                            w + sep_w
-                        } else {
-                            w
-                        }
-                    })
-                    .sum();
-                if prefix_w + segs_w <= max_breadcrumb_w {
-                    break;
-                }
-                start += 1;
-            }
-
             for (glyph, name, id, enabled, keys) in [
                 (
                     BACK_GLYPH,
@@ -3658,104 +3618,27 @@ impl FileBrowserView {
                     self.run_key_command(id);
                 }
             }
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if start > 0 {
-                ui.label(
-                    egui::RichText::new("\u{2026}")
-                        .size(font_size)
-                        .monospace()
-                        .color(colors.text_dim),
-                );
-                ui.label(
-                    egui::RichText::new("/")
-                        .size(font_size)
-                        .monospace()
-                        .color(colors.text_dim),
-                );
-            }
 
-            let visible_slice = &segments[start..];
-            for (idx, (label, seg_path)) in visible_slice.iter().enumerate() {
-                let is_last = idx + 1 == visible_slice.len();
-                if idx > 0 && visible_slice[idx - 1].0 != "/" {
-                    ui.label(
-                        egui::RichText::new("/")
-                            .size(font_size)
-                            .monospace()
-                            .color(colors.text_dim),
-                    );
-                }
-                let display_label = if visible_slice.len() == 1 {
-                    crate::ui::text::elide(
-                        ui,
-                        label,
-                        font_id.clone(),
-                        max_breadcrumb_w,
-                        crate::ui::text::Side::Leading,
-                    )
-                } else {
-                    label.clone()
-                };
-                let btn = breadcrumb_segment(ui, &display_label, is_last, font_size, colors);
-                if btn.clicked() {
-                    navigate_target = Some(seg_path.clone());
-                }
+            menus_on_own_row =
+                ui.available_width() < menus_w + self.breadcrumb_min_width(ui, colors);
+            if menus_on_own_row {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                navigate_target = self.draw_breadcrumb(ui, colors);
+                return;
             }
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Hand-rolled expansion of `ui.menu_button` (egui's
-                // `stationary_menu_impl`): a kit button toggles the popup.
-                let bar_id = ui.id().with("view_menu");
-                let menu_button = ui.add(toolbar_button(VIEW_LABEL));
-                let set_open = menu_button
-                    .clicked()
-                    .then_some(egui::SetOpenCommand::Toggle);
-                egui::Popup::menu(&menu_button)
-                    .id(bar_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .open_memory(set_open)
-                    .show(|ui| {
-                        let mut folders_first = self.columns.prefs.folders_first;
-                        if ui.checkbox(&mut folders_first, "Folders first").changed() {
-                            self.change_prefs(|prefs| prefs.folders_first = folders_first);
-                        }
-                        let mut show_hidden = self.columns.prefs.show_hidden;
-                        if ui.checkbox(&mut show_hidden, "Show hidden files").changed() {
-                            self.change_prefs(|prefs| prefs.show_hidden = show_hidden);
-                        }
-                        let mut inspector = self.inspector_open;
-                        if ui.checkbox(&mut inspector, "Inspector").changed() {
-                            self.toggle_inspector();
-                        }
-                        ui.separator();
-                        for id in [
-                            ColumnId::Kind,
-                            ColumnId::Size,
-                            ColumnId::Modified,
-                            ColumnId::Created,
-                            ColumnId::Extension,
-                            ColumnId::Permissions,
-                        ] {
-                            let mut visible = self.columns.prefs.columns.contains(&id);
-                            if ui.checkbox(&mut visible, id.label()).changed() {
-                                self.change_prefs(|prefs| prefs.set_column_visible(id, visible));
-                            }
-                        }
-                    });
-                // Every Explorer command in the host actions menu (stint
-                // 1938), there even in an empty folder.
-                let actions_button = ui.add(toolbar_button(ACTIONS_LABEL));
-                self.actions_button_rect = Some(actions_button.rect);
-                if actions_button.clicked() {
-                    log::info!("file_browser: Actions button pressed");
-                    self.pending_cmds.push(ViewCommand::ShowActions {
-                        pane_id: None,
-                        at: Self::actions_button_anchor(actions_button.rect),
-                        set: ViewCommandSet::All,
-                    });
-                }
+                self.draw_toolbar_menus(ui, colors);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    navigate_target = self.draw_breadcrumb(ui, colors);
+                });
             });
         });
+        if menus_on_own_row {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                self.draw_toolbar_menus(ui, colors);
+            });
+        }
 
         if let Some(target) = navigate_target {
             if self.in_search {
@@ -3763,6 +3646,186 @@ impl FileBrowserView {
             }
             self.navigate_into(target);
         }
+    }
+
+    /// The View and Actions menu buttons, laid out right to left.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy controls await kit replacements"
+    )]
+    fn draw_toolbar_menus(&mut self, ui: &mut egui::Ui, colors: &Colors) {
+        // Hand-rolled expansion of `ui.menu_button` (egui's
+        // `stationary_menu_impl`): a kit button toggles the popup.
+        let bar_id = ui.id().with("view_menu");
+        let menu_button = ui.add(toolbar_menu_button(VIEW_LABEL, colors));
+        let set_open = menu_button
+            .clicked()
+            .then_some(egui::SetOpenCommand::Toggle);
+        egui::Popup::menu(&menu_button)
+            .id(bar_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .open_memory(set_open)
+            .show(|ui| {
+                let mut folders_first = self.columns.prefs.folders_first;
+                if ui.checkbox(&mut folders_first, "Folders first").changed() {
+                    self.change_prefs(|prefs| prefs.folders_first = folders_first);
+                }
+                let mut show_hidden = self.columns.prefs.show_hidden;
+                if ui.checkbox(&mut show_hidden, "Show hidden files").changed() {
+                    self.change_prefs(|prefs| prefs.show_hidden = show_hidden);
+                }
+                let mut inspector = self.inspector_open;
+                if ui.checkbox(&mut inspector, "Inspector").changed() {
+                    self.toggle_inspector();
+                }
+                ui.separator();
+                for id in [
+                    ColumnId::Kind,
+                    ColumnId::Size,
+                    ColumnId::Modified,
+                    ColumnId::Created,
+                    ColumnId::Extension,
+                    ColumnId::Permissions,
+                ] {
+                    let mut visible = self.columns.prefs.columns.contains(&id);
+                    if ui.checkbox(&mut visible, id.label()).changed() {
+                        self.change_prefs(|prefs| prefs.set_column_visible(id, visible));
+                    }
+                }
+            });
+        // Every Explorer command in the host actions menu (stint
+        // 1938), there even in an empty folder.
+        let actions_button = ui.add(toolbar_menu_button(ACTIONS_LABEL, colors));
+        self.actions_button_rect = Some(actions_button.rect);
+        if actions_button.clicked() {
+            log::info!("file_browser: Actions button pressed");
+            self.pending_cmds.push(ViewCommand::ShowActions {
+                pane_id: None,
+                at: Self::actions_button_anchor(actions_button.rect),
+                set: ViewCommandSet::All,
+            });
+        }
+    }
+
+    /// The least width the breadcrumb is laid out in beside the menus: an
+    /// ellipsis and the current folder's name, or a short front-elided part
+    /// of a long name.
+    fn breadcrumb_min_width(&self, ui: &egui::Ui, colors: &Colors) -> f32 {
+        let label = self
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".to_string());
+        let short: String = label.chars().rev().take(BREADCRUMB_MIN_CHARS).collect();
+        let short: String = short.chars().rev().collect();
+        let shown = if short.len() < label.len() {
+            format!("\u{2026}{short}")
+        } else {
+            label
+        };
+        let gap = ui.spacing().item_spacing.x;
+        breadcrumb_button(&format!("\u{2026}/{shown}"), true, self.font_size, colors)
+            .natural_width(ui)
+            + gap * 3.0
+    }
+
+    /// The folder path as clickable segments in exactly `ui`'s width: the
+    /// leading segments drop behind an ellipsis first, then the current
+    /// folder's name elides from the front, then nothing is shown. Returns
+    /// the folder of a clicked segment.
+    fn draw_breadcrumb(&self, ui: &mut egui::Ui, colors: &Colors) -> Option<PathBuf> {
+        let font_size = self.font_size;
+        let font_id = egui::FontId::monospace(font_size);
+        let budget = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let segments = Self::breadcrumb_segments(&self.cwd);
+        let text_w = |ui: &egui::Ui, s: &str| -> f32 {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            })
+        };
+        let segment_w = |ui: &egui::Ui, label: &str| {
+            breadcrumb_button(label, false, font_size, colors).natural_width(ui) + gap
+        };
+        let sep_w = text_w(ui, "/") + gap;
+        let ellipsis_w = text_w(ui, "\u{2026}") + gap + sep_w;
+        let needs_sep = |i: usize| i > 0 && segments[i - 1].0 != "/";
+
+        let mut start = 0usize;
+        while start + 1 < segments.len() {
+            let prefix_w = if start > 0 { ellipsis_w } else { 0.0 };
+            let segs_w: f32 = (start..segments.len())
+                .map(|i| {
+                    let sep = if i > start && needs_sep(i) {
+                        sep_w
+                    } else {
+                        0.0
+                    };
+                    segment_w(ui, &segments[i].0) + sep
+                })
+                .sum();
+            if prefix_w + segs_w <= budget {
+                break;
+            }
+            start += 1;
+        }
+        // Only the current folder is left: elide its name from the front to
+        // the room after the ellipsis, or to the whole room without one.
+        let mut last_label = None;
+        let mut show_prefix = start > 0;
+        if let Some((label, _)) = segments.last() {
+            let padding = segment_w(ui, label) - text_w(ui, label);
+            let mut room = budget - padding - if show_prefix { ellipsis_w } else { 0.0 };
+            if show_prefix && room < text_w(ui, "\u{2026}x") {
+                show_prefix = false;
+                room = budget - padding;
+            }
+            if room < text_w(ui, "\u{2026}x") {
+                return None;
+            }
+            if text_w(ui, label) > room {
+                last_label = Some(crate::ui::text::elide(
+                    ui,
+                    label,
+                    font_id.clone(),
+                    room,
+                    crate::ui::text::Side::Leading,
+                ));
+            }
+        }
+
+        let dim = |ui: &mut egui::Ui, text: &str| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(font_size)
+                    .monospace()
+                    .color(colors.text_dim),
+            );
+        };
+        if show_prefix {
+            dim(ui, "\u{2026}");
+            dim(ui, "/");
+        }
+        let mut clicked = None;
+        let last = segments.len().saturating_sub(1);
+        for (i, (label, path)) in segments.iter().enumerate().skip(start) {
+            if i > start && needs_sep(i) {
+                dim(ui, "/");
+            }
+            let label = match (&last_label, i == last) {
+                (Some(elided), true) => elided.as_str(),
+                _ => label.as_str(),
+            };
+            if ui
+                .add(breadcrumb_button(label, i == last, font_size, colors))
+                .clicked()
+            {
+                clicked = Some(path.clone());
+            }
+        }
+        clicked
     }
 
     fn draw_search_bar(
@@ -4601,26 +4664,32 @@ impl View for FileBrowserView {
 /// One breadcrumb segment: a compact Ghost kit button in monospace at the
 /// browser font size. The current (last) segment is emphasised with the accent
 /// colour, the others use the primary text colour.
-fn breadcrumb_segment(
-    ui: &mut egui::Ui,
-    label: &str,
+fn toolbar_menu_button<'a>(
+    label: &'a str,
+    colors: &crate::ui::theme::Colors,
+) -> crate::ui::button::KitButton<'a> {
+    crate::ui::button::KitButton::new(label, colors)
+        .kind(crate::ui::button::ButtonKind::Secondary)
+        .size(crate::ui::button::ButtonSize::Sm)
+}
+
+fn breadcrumb_button<'a>(
+    label: &'a str,
     is_last: bool,
     font_size: f32,
     colors: &crate::ui::theme::Colors,
-) -> egui::Response {
+) -> crate::ui::button::KitButton<'a> {
     let text_color = if is_last {
         colors.accent
     } else {
         colors.text_primary
     };
-    ui.add(
-        crate::ui::button::KitButton::new(label, colors)
-            .kind(crate::ui::button::ButtonKind::Ghost)
-            .compact()
-            .text_size(font_size)
-            .monospace()
-            .text_color(text_color),
-    )
+    crate::ui::button::KitButton::new(label, colors)
+        .kind(crate::ui::button::ButtonKind::Ghost)
+        .compact()
+        .text_size(font_size)
+        .monospace()
+        .text_color(text_color)
 }
 
 #[cfg(test)]
@@ -4643,7 +4712,7 @@ mod tests {
                     },
                     |ui| {
                         egui::CentralPanel::default().show_inside(ui, |ui| {
-                            breadcrumb_segment(ui, label, is_last, 19.0, &colors);
+                            ui.add(breadcrumb_button(label, is_last, 19.0, &colors));
                         });
                     },
                 ));

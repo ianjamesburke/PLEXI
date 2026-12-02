@@ -1421,3 +1421,37 @@ fn screenshot_file_browser_paste_in_progress() {
     h.save_screenshot(&evidence_png!("-done"))
         .expect("render the finished paste");
 }
+
+/// A narrow Explorer keeps its toolbar actions whole (stint 1965 item 4):
+/// Back, Forward, View and Actions are required, so each label paints
+/// unclipped and the breadcrumb takes only the width left.
+#[test]
+fn screenshot_file_browser_narrow_toolbar_keeps_its_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir
+        .path()
+        .join("a-rather-long-parent-folder")
+        .join("another-long-folder")
+        .join("work");
+    std::fs::create_dir_all(&folder).expect("fixture folder");
+    std::fs::write(folder.join("readme.md"), b"# r\n").expect("fixture file");
+
+    for (width, tag) in [(260.0, "_260"), (200.0, "_200")] {
+        let mut h = PlexiUiHarness::new_sized(width, 520.0);
+        h.with_app_mut(|app| app.sidebar_visible = false);
+        h.open_file_browser(folder.clone());
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(tag))
+            .expect("render narrow Explorer toolbar");
+        for label in ["Actions \u{2304}", "View \u{2304}"] {
+            let whole = h.harness().output().shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && clipped
+                            .clip_rect
+                            .contains_rect(text.visual_bounding_rect()))
+            });
+            assert!(whole, "{tag}: {label:?} must paint whole, unclipped");
+        }
+    }
+}
