@@ -115,7 +115,13 @@ pub(crate) enum FileOpenError {
     )]
     CwdUnavailable { path: String },
     #[error("{} does not exist", path.display())]
-    NotFound { path: PathBuf },
+    NotFound {
+        path: PathBuf,
+        /// `file.open` with `create` would open it as a new document.
+        can_create: bool,
+    },
+    #[error("{} names a directory, and create opens files only", path.display())]
+    NotAFilePath { path: PathBuf },
     #[error("{} is a symbolic link to a missing target", path.display())]
     DanglingLink { path: PathBuf },
     #[error("cannot read {}: {reason}", path.display())]
@@ -124,8 +130,12 @@ pub(crate) enum FileOpenError {
     NoHandler { path: PathBuf, reason: String },
     #[error("{} is not a regular file or directory; it is never opened or read", path.display())]
     SpecialFile { path: PathBuf },
-    #[error("{} is outside the calling pane's authority (root {})", path.display(), root.display())]
-    OutsideAuthority { path: PathBuf, root: PathBuf },
+    #[error("{} {denial} (root {})", path.display(), root.display())]
+    OutsideAuthority {
+        path: PathBuf,
+        root: PathBuf,
+        denial: super::ScopeDenial,
+    },
     #[error("{} cannot be passed to {handler}: the path is not valid UTF-8", path.display())]
     UnrepresentablePath { path: PathBuf, handler: String },
     #[error("{handler} could not load {}: {reason}", path.display())]
@@ -161,6 +171,7 @@ impl FileOpenError {
             Self::EmptyPath => "invalid_path",
             Self::CwdUnavailable { .. } => "cwd_unavailable",
             Self::NotFound { .. } => "not_found",
+            Self::NotAFilePath { .. } => "invalid_path",
             Self::DanglingLink { .. } => "dangling_link",
             Self::Unreadable { .. } => "unreadable",
             Self::NoHandler { .. } => "no_handler",
@@ -191,30 +202,69 @@ impl FileOpenError {
                 pane: Some(existing_pane_id),
                 ..
             } => reply["pane_id"] = serde_json::json!(existing_pane_id),
+            Self::NotFound {
+                can_create: true, ..
+            } => reply["can_create"] = serde_json::json!(true),
             _ => {}
         }
         reply
     }
 }
 
-/// The target one open resolved to.
+/// What the caller's literal path names on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedTarget {
-    pub(crate) path: PathBuf,
-    /// The file does not exist yet and the caller asked to create it.
-    pub(crate) creating: bool,
+pub(crate) enum Located {
+    /// The canonical path of something that exists.
+    Existing(PathBuf),
+    Missing(MissingTarget),
 }
 
-/// Resolve the caller's literal `path` once, against `cwd`, to the canonical
-/// target. A missing file or a link to a missing target is an error here,
-/// before any handler is chosen. With `create`, a missing file whose parent
-/// directory exists resolves to that parent's canonical path plus the file
-/// name; nothing is written.
-pub(crate) fn resolve_open_target(
-    path: &str,
-    cwd: Option<&Path>,
-    create: bool,
-) -> Result<ResolvedTarget, FileOpenError> {
+/// A path that does not exist. Authority is checked on `path` before the
+/// caller learns anything about the disk, so an out-of-scope open answers
+/// `outside_authority` whether or not the file is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingTarget {
+    /// The deepest existing ancestor, canonical, plus the missing components.
+    pub(crate) path: PathBuf,
+    /// The directory that would hold the file exists.
+    parent_is_dir: bool,
+    /// The caller wrote the path with a trailing separator: it names a
+    /// directory, never a file.
+    dir_shaped: bool,
+}
+
+impl MissingTarget {
+    /// The refusal for this path as it is, without creating it.
+    pub(crate) fn not_found(&self) -> FileOpenError {
+        FileOpenError::NotFound {
+            path: self.path.clone(),
+            can_create: self.parent_is_dir && !self.dir_shaped,
+        }
+    }
+
+    /// The path to open as a new document, or why it cannot be one. Nothing
+    /// is written.
+    pub(crate) fn creatable(&self) -> Result<&Path, FileOpenError> {
+        if self.dir_shaped {
+            return Err(FileOpenError::NotAFilePath {
+                path: self.path.clone(),
+            });
+        }
+        if !self.parent_is_dir {
+            return Err(FileOpenError::NotFound {
+                path: self.path.parent().unwrap_or(&self.path).to_path_buf(),
+                can_create: false,
+            });
+        }
+        Ok(&self.path)
+    }
+}
+
+/// Resolve the caller's literal `path` once, against `cwd`. Existing paths
+/// come back canonical; a missing one comes back as [`Located::Missing`] for
+/// the host to authorize before it answers. A link to a missing target is an
+/// error here, before any handler is chosen.
+pub(crate) fn locate_open_target(path: &str, cwd: Option<&Path>) -> Result<Located, FileOpenError> {
     if path.is_empty() {
         return Err(FileOpenError::EmptyPath);
     }
@@ -232,11 +282,11 @@ pub(crate) fn resolve_open_target(
             return Err(FileOpenError::DanglingLink { path: joined });
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-            return resolve_new_file(joined);
-        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FileOpenError::NotFound { path: joined });
+            return Ok(Located::Missing(missing_target(
+                &joined,
+                path.ends_with(std::path::MAIN_SEPARATOR),
+            )));
         }
         Err(error) => {
             return Err(FileOpenError::Unreadable {
@@ -246,51 +296,50 @@ pub(crate) fn resolve_open_target(
         }
     }
     std::fs::canonicalize(&joined)
-        .map(|path| ResolvedTarget {
-            path,
-            creating: false,
-        })
+        .map(Located::Existing)
         .map_err(|error| FileOpenError::Unreadable {
             path: joined,
             reason: error.to_string(),
         })
 }
 
-/// The canonical path of a file that does not exist yet: its parent must be
-/// an existing directory.
-fn resolve_new_file(joined: PathBuf) -> Result<ResolvedTarget, FileOpenError> {
-    let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
-        return Err(FileOpenError::NotFound { path: joined });
-    };
-    let parent = match std::fs::canonicalize(parent) {
-        Ok(parent) => parent,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FileOpenError::NotFound {
-                path: parent.to_path_buf(),
-            })
+/// `joined` as far as it exists, canonical, then the rest of its components
+/// with `.` and `..` folded lexically (a directory that does not exist has
+/// no links to follow).
+fn missing_target(joined: &Path, dir_shaped: bool) -> MissingTarget {
+    let (existing, canonical) = joined
+        .ancestors()
+        .find_map(|ancestor| {
+            std::fs::canonicalize(ancestor)
+                .ok()
+                .map(|canonical| (ancestor, canonical))
+        })
+        .unwrap_or((Path::new(""), PathBuf::new()));
+    let mut path = canonical;
+    let mut missing = 0usize;
+    for component in joined.strip_prefix(existing).unwrap_or(joined).components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if missing > 0 => {
+                path.pop();
+                missing -= 1;
+            }
+            Component::ParentDir => {
+                path.pop();
+            }
+            other => {
+                path.push(other);
+                missing += 1;
+            }
         }
-        Err(error) => {
-            return Err(FileOpenError::Unreadable {
-                path: parent.to_path_buf(),
-                reason: error.to_string(),
-            })
-        }
-    };
-    if !parent.is_dir() {
-        return Err(FileOpenError::Unreadable {
-            path: parent,
-            reason: "the parent is not a directory".to_string(),
-        });
     }
-    let path = parent.join(name);
-    log::info!(
-        "{OPERATION_ID}: create requested for missing {}; opens as a new document",
-        path.display()
-    );
-    Ok(ResolvedTarget {
+    let parent_is_dir = missing == 1 && path.parent().is_some_and(Path::is_dir);
+    MissingTarget {
         path,
-        creating: true,
-    })
+        parent_is_dir,
+        dir_shaped,
+    }
 }
 
 fn lowercase_extension(target: &Path) -> String {
@@ -320,6 +369,7 @@ pub(crate) fn classify_open_target(
         if error.kind() == std::io::ErrorKind::NotFound {
             FileOpenError::NotFound {
                 path: target.to_path_buf(),
+                can_create: false,
             }
         } else {
             FileOpenError::Unreadable {
@@ -629,7 +679,9 @@ enum OpenSource {
 }
 
 enum OpenStage {
-    Resolved(ResolvedTarget),
+    Resolved(PathBuf),
+    /// The path does not exist. Only a CLI open produces it.
+    Missing(MissingTarget),
     ArtifactDirectory(PathBuf),
     ArtifactDenied,
     Prepared(Box<PreparedOpen>),
@@ -711,9 +763,11 @@ impl PlexiApp {
         };
         let path = cli.path.clone();
         let cwd = cli.cwd.clone();
-        let create = cli.create;
         self.start_file_open_task(OpenSource::Cli(cli), move || {
-            resolve_open_target(&path, cwd.as_deref(), create).map(OpenStage::Resolved)
+            locate_open_target(&path, cwd.as_deref()).map(|located| match located {
+                Located::Existing(path) => OpenStage::Resolved(path),
+                Located::Missing(missing) => OpenStage::Missing(missing),
+            })
         });
     }
 
@@ -788,10 +842,7 @@ impl PlexiApp {
             if target.is_dir() {
                 Ok(OpenStage::ArtifactDirectory(target))
             } else {
-                Ok(OpenStage::Resolved(ResolvedTarget {
-                    path: target,
-                    creating: false,
-                }))
+                Ok(OpenStage::Resolved(target))
             }
         });
     }
@@ -882,11 +933,7 @@ impl PlexiApp {
                 );
                 self.ctx.request_repaint();
             }
-            (source, OpenStage::Resolved(resolved)) => {
-                let ResolvedTarget {
-                    path: target,
-                    creating,
-                } = resolved;
+            (source, OpenStage::Resolved(target)) => {
                 let request = match &source {
                     OpenSource::Artifact { sender, path } => {
                         log::info!("OpenArtifact: path={path:?} target={target:?} mode=OpenInPane");
@@ -898,7 +945,7 @@ impl PlexiApp {
                         );
                         self.open_request(*sender, &target)
                     }
-                    OpenSource::Cli(cli) => match self.cli_open_request(cli, target, creating) {
+                    OpenSource::Cli(cli) => match self.cli_open_request(cli, target) {
                         Ok(request) => Some(request),
                         Err(error) => {
                             cli.reply(Err(error));
@@ -935,6 +982,42 @@ impl PlexiApp {
                     OpenSource::Cli(cli) => cli.reply(self.finish_cli_file_open(&cli, prepared)),
                 }
                 self.ctx.request_repaint();
+            }
+            (OpenSource::Cli(cli), OpenStage::Missing(missing)) => {
+                // Authority first: an out-of-scope path learns nothing about
+                // the disk, not even that it is missing.
+                let mut request = match self.cli_open_request(&cli, missing.path.clone()) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        cli.reply(Err(error));
+                        return;
+                    }
+                };
+                // A live editor on the path is an unsaved new document:
+                // opening it again reuses it.
+                let held = self
+                    .file_open_editor_in_context(cli.context_id, &missing.path)
+                    .is_some();
+                if !held {
+                    let creatable = if cli.create {
+                        missing.creatable().map(|_| ())
+                    } else {
+                        Err(missing.not_found())
+                    };
+                    if let Err(error) = creatable {
+                        cli.reply(Err(error));
+                        return;
+                    }
+                }
+                request.creating = true;
+                self.start_file_open_task(OpenSource::Cli(cli), move || {
+                    Ok(OpenStage::Prepared(Box::new(prepare_open_for(
+                        request, false,
+                    ))))
+                });
+            }
+            (OpenSource::Artifact { sender, path }, OpenStage::Missing(_)) => {
+                log::warn!("OpenArtifact: pane {sender} got a missing-file stage for {path:?}");
             }
             (OpenSource::Cli(cli), OpenStage::ArtifactDenied | OpenStage::ArtifactDirectory(_)) => {
                 let path = PathBuf::from(&cli.path);
@@ -980,7 +1063,6 @@ impl PlexiApp {
         &mut self,
         cli: &CliOpen,
         target: PathBuf,
-        creating: bool,
     ) -> Result<OpenRequest, FileOpenError> {
         self.validate_cli_anchor(cli)?;
         let root = self
@@ -988,8 +1070,12 @@ impl PlexiApp {
             .ok_or(FileOpenError::AnchorNotFound { pane: cli.anchor })?;
         // The receipt names the target, so it must have an exact string form.
         handler_arg(&target, "the receipt")?;
-        if !self.scope_may_access(&root, &target) {
-            return Err(FileOpenError::OutsideAuthority { root, path: target });
+        if let Some(denial) = self.scope_denial(&root, &target) {
+            return Err(FileOpenError::OutsideAuthority {
+                root,
+                path: target,
+                denial,
+            });
         }
         let context_id = cli.context_id;
         Ok(OpenRequest {
@@ -999,7 +1085,7 @@ impl PlexiApp {
                 .file_open_editor_in_context(context_id, &target)
                 .is_some(),
             target,
-            creating,
+            creating: false,
         })
     }
 
@@ -1149,13 +1235,13 @@ impl PlexiApp {
             if let Some(existing_pane_id) = self.file_open_editor_in_context(context_id, target) {
                 // A buffer that never loaded this file is not the file, unless
                 // the caller is creating it: an unsaved new document is then
-                // exactly what is wanted.
-                if let Some(Err(reason)) = self
+                // exactly what is wanted. A real load error never is.
+                if let Some(reason) = self
                     .find_pane_in_any_window(existing_pane_id)
                     .and_then(|(window, _)| self.windows[window].panes.get(&existing_pane_id))
                     .and_then(|pane| pane.as_view())
                     .and_then(|view| view.runtime.document_load())
-                    .filter(|_| !creating)
+                    .and_then(|load| load.refusal(creating))
                 {
                     return Err(FileOpenError::LoadFailed {
                         path: target.to_path_buf(),
@@ -1233,7 +1319,14 @@ impl PlexiApp {
                     .panes
                     .get(&predicted)
                     .and_then(|pane| pane.as_view())
-                    .map(|view| (view.runtime.type_id(), view.runtime.document_load()));
+                    .map(|view| {
+                        (
+                            view.runtime.type_id(),
+                            view.runtime
+                                .document_load()
+                                .and_then(|load| load.refusal(creating)),
+                        )
+                    });
                 match view {
                     Some(("launch_failed", _)) => {
                         // A capability preflight failed; the tile holds no file.
@@ -1242,7 +1335,7 @@ impl PlexiApp {
                             "the plugin is missing capabilities it requires".to_string(),
                         ))
                     }
-                    Some((_, Some(Err(reason)))) if !creating => {
+                    Some((_, Some(reason))) => {
                         // The pane opened on an empty buffer, not the file.
                         self.close_pane_by_id(predicted);
                         Err(FileOpenError::LoadFailed {
@@ -1329,6 +1422,31 @@ impl PlexiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A located path settled the way the host settles it, minus authority.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Resolved {
+        path: PathBuf,
+        creating: bool,
+    }
+
+    fn resolve_open_target(
+        path: &str,
+        cwd: Option<&Path>,
+        create: bool,
+    ) -> Result<Resolved, FileOpenError> {
+        match locate_open_target(path, cwd)? {
+            Located::Existing(path) => Ok(Resolved {
+                path,
+                creating: false,
+            }),
+            Located::Missing(missing) if create => Ok(Resolved {
+                path: missing.creatable()?.to_path_buf(),
+                creating: true,
+            }),
+            Located::Missing(missing) => Err(missing.not_found()),
+        }
+    }
 
     fn repo_file(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
@@ -1443,7 +1561,7 @@ mod tests {
         let resolved = resolve_open_target("new.md", Some(&root), true).unwrap();
         assert_eq!(
             resolved,
-            ResolvedTarget {
+            Resolved {
                 path: root.join("new.md"),
                 creating: true
             }
@@ -1476,7 +1594,8 @@ mod tests {
         assert_eq!(
             error,
             FileOpenError::NotFound {
-                path: root.join("nope")
+                path: root.join("nope"),
+                can_create: false
             }
         );
         std::fs::write(root.join("file"), "x").unwrap();
@@ -1494,6 +1613,38 @@ mod tests {
                 .code(),
             "dangling_link"
         );
+    }
+
+    #[test]
+    fn a_missing_file_says_whether_create_would_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let can_create = |path: &str| match resolve_open_target(path, Some(&root), false) {
+            Err(FileOpenError::NotFound { can_create, .. }) => can_create,
+            other => panic!("{path}: {other:?}"),
+        };
+        assert!(can_create("new.md"));
+        assert!(!can_create("nope/new.md"));
+        assert!(!can_create("newdir/"));
+        assert_eq!(
+            resolve_open_target("newdir/", Some(&root), true)
+                .unwrap_err()
+                .code(),
+            "invalid_path"
+        );
+    }
+
+    #[test]
+    fn a_missing_path_folds_dot_dot_after_the_existing_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let Located::Missing(missing) =
+            locate_open_target("nope/../deeper/../new.md", Some(&root)).unwrap()
+        else {
+            panic!("missing")
+        };
+        assert_eq!(missing.path, root.join("new.md"));
+        assert_eq!(missing.creatable().unwrap(), root.join("new.md"));
     }
 
     #[test]

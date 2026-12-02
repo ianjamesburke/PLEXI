@@ -91,10 +91,7 @@ pub fn file_open_cli(args: &FileOpenArgs, from_pane_id: Option<u64>, mode: Outpu
     };
     let reply = match reply {
         super::reply::HostReply::Refused(refusal)
-            if !args.create
-                && refusal.code.as_deref() == Some("not_found")
-                && std::io::stdin().is_terminal()
-                && std::io::stderr().is_terminal()
+            if offers_create(args, &refusal, interactive())
                 && confirm_create(
                     &args.path,
                     &mut std::io::stdin().lock(),
@@ -114,6 +111,20 @@ pub fn file_open_cli(args: &FileOpenArgs, from_pane_id: Option<u64>, mode: Outpu
         reply => reply,
     };
     print_outcome(&outcome(reply, mode))
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Whether a refusal is worth a "Create it?" question: the host said the
+/// file is missing and creating it would work, a person is at the terminal,
+/// and `--create` was not already tried.
+fn offers_create(args: &FileOpenArgs, refusal: &super::reply::Refusal, interactive: bool) -> bool {
+    interactive
+        && !args.create
+        && refusal.code.as_deref() == Some("not_found")
+        && refusal.fields["can_create"] == true
 }
 
 /// Send one `file.open` request and decode the host's reply.
@@ -259,6 +270,27 @@ mod tests {
         assert!(wire(&parse(&["plexi", "open", "new.md"]).unwrap())
             .get("create")
             .is_none());
+    }
+
+    #[test]
+    fn only_a_creatable_not_found_at_a_terminal_is_offered_creation() {
+        use super::super::reply::HostReply;
+        let refusal = |body: &str| match HostReply::decode(Ok(body.to_owned())) {
+            HostReply::Refused(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        let creatable = refusal(
+            r#"{"error":"/w/x does not exist","error_code":"not_found","can_create":true}"#,
+        );
+        let missing_parent = refusal(r#"{"error":"/w/d does not exist","error_code":"not_found"}"#);
+        let outside = refusal(r#"{"error":"x","error_code":"outside_authority"}"#);
+        let plain = parse(&["plexi", "open", "x"]).unwrap();
+        let flagged = parse(&["plexi", "open", "--create", "x"]).unwrap();
+        assert!(offers_create(&plain, &creatable, true));
+        assert!(!offers_create(&plain, &creatable, false), "no terminal");
+        assert!(!offers_create(&flagged, &creatable, true), "already tried");
+        assert!(!offers_create(&plain, &missing_parent, true));
+        assert!(!offers_create(&plain, &outside, true));
     }
 
     #[test]
