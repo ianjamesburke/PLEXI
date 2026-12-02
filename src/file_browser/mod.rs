@@ -4061,7 +4061,7 @@ impl View for FileBrowserView {
                 ui.add_space(style::SPACE_XS);
                 let outside_folder = self
                     .open_outside_folder
-                    .then_some("The selected file is outside this folder");
+                    .then_some("The selected file is outside this context");
                 for notice in [outside_folder, self.error.as_deref()].into_iter().flatten() {
                     ui.colored_label(
                         colors.warning,
@@ -7799,6 +7799,8 @@ mod tests {
     /// A File Explorer pane in a real host, settled until it owns input.
     fn explorer_harness(dir: &Path) -> crate::testing::HostHarness {
         let mut h = crate::testing::HostHarness::new();
+        // Explorer opens are judged against the context root.
+        h.app.set_context_root(dir.to_path_buf(), None);
         h.app.open_builtin_view_pane(
             Box::new(FileBrowserView::new(dir.to_path_buf())),
             crate::app::permissions::PluginPermissions::builtin(),
@@ -7830,13 +7832,15 @@ mod tests {
     #[test]
     fn search_enter_refusal_keeps_query_row_and_folder_and_hides_paths() {
         let mut h = crate::testing::HostHarness::new();
-        let context_root = h.workspace_root().canonicalize().unwrap();
-        let launch_dir = context_root.join("launch-dir");
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let launch_dir = parent.join("launch-dir");
         fs::create_dir(&launch_dir).unwrap();
         for name in ["match-a.md", "match-b.md"] {
-            fs::write(context_root.join(name), "outside the launch folder").unwrap();
+            fs::write(parent.join(name), "outside the context").unwrap();
         }
-        h.app.set_context_root(context_root.clone(), None);
+        // The context is the launch folder, so the matches above it are
+        // outside the context (opens are judged against the context root).
+        h.app.set_context_root(launch_dir.clone(), None);
         h.app.open_builtin_view_pane(
             Box::new(FileBrowserView::new(launch_dir.clone())),
             crate::app::permissions::PluginPermissions::builtin(),
@@ -7849,7 +7853,7 @@ mod tests {
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
         type_frame(&mut h, "match-");
         let (pane, browser) = explorer_in_harness(&mut h);
-        assert_eq!(browser.cwd, context_root);
+        assert_eq!(browser.cwd, parent);
         assert_eq!(browser.search_query, "match-");
         assert_eq!(browser.search_session.hits().len(), 2);
         h.press_key(Key::ArrowDown, Modifiers::NONE);
@@ -7872,7 +7876,7 @@ mod tests {
         let (_, browser) = explorer_in_harness(&mut h);
         assert!(browser.in_search, "refusal must leave search active");
         assert_eq!(browser.search_query, "match-");
-        assert_eq!(browser.cwd, context_root);
+        assert_eq!(browser.cwd, parent);
         assert_eq!(browser.selected, row);
         assert_eq!(browser.selected_search_hit().unwrap().path, selected);
         assert_painted_open_refusal(&h, [&selected, &launch_dir]);
@@ -7898,9 +7902,140 @@ mod tests {
         assert_painted_open_refusal(&h, [&resolved, &folder]);
     }
 
+    /// `parent/root/{sub,other/readme.md}` plus `parent/outside-note.md`,
+    /// with the context rooted at `root` and an Explorer launched in `sub`.
+    fn context_root_fixture() -> (crate::testing::HostHarness, PathBuf, PathBuf) {
+        let mut h = crate::testing::HostHarness::new();
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let root = parent.join("root");
+        let launch_dir = root.join("sub");
+        fs::create_dir_all(&launch_dir).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other").join("readme.md"), "inside the context").unwrap();
+        fs::write(parent.join("outside-note.md"), "outside the context").unwrap();
+        h.app.set_context_root(root.clone(), None);
+        h.app.open_builtin_view_pane(
+            Box::new(FileBrowserView::new(launch_dir.clone())),
+            crate::app::permissions::PluginPermissions::builtin(),
+            launch_dir,
+            None,
+            None,
+            None,
+        );
+        h.run_frames(2);
+        (h, parent, root)
+    }
+
+    /// Explorer opens are judged against the context root, not the folder
+    /// the Explorer was launched in (stint 1965 item 1): navigated above its
+    /// launch folder, the Explorer opens a sibling file inside the context.
+    #[test]
+    fn explorer_above_its_launch_folder_opens_a_file_inside_the_context() {
+        let (mut h, _, root) = context_root_fixture();
+        let sibling = root.join("other").join("readme.md");
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        type_frame(&mut h, "readme");
+        frames_until(&mut h, |b| {
+            b.selected_search_hit()
+                .is_some_and(|hit| hit.path == sibling)
+        });
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+
+        let editor = h
+            .app
+            .windows
+            .iter()
+            .flat_map(|w| w.panes.iter())
+            .find_map(|(id, pane)| {
+                (pane.as_view()?.runtime.type_id() == "text-editor").then_some(*id)
+            })
+            .expect("a file inside the context root opens from above the launch folder");
+        let buffer = h.text_editor_mut(editor).open_buffer();
+        assert_eq!(Path::new(&buffer.path), sibling);
+        assert_eq!(buffer.text, "inside the context");
+    }
+
+    /// Above the context root the Explorer still refuses, says the file is
+    /// outside the context, and keeps query, row and folder.
+    #[test]
+    fn explorer_above_the_context_root_refuses_with_the_context_reason() {
+        let (mut h, parent, root) = context_root_fixture();
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        // egui reads a second press of a held key as a repeat.
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        type_frame(&mut h, "outside-note");
+        let outside = parent.join("outside-note.md");
+        frames_until(&mut h, |b| {
+            !b.search_session.is_scanning()
+                && b.selected_search_hit()
+                    .is_some_and(|hit| hit.path == outside)
+        });
+        let row = explorer_in_harness(&mut h).1.selected;
+        let before = h.pane_count();
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+
+        assert_eq!(
+            h.pane_count(),
+            before,
+            "a file outside the context is refused"
+        );
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert!(browser.in_search, "refusal must leave search active");
+        assert_eq!(browser.search_query, "outside-note");
+        assert_eq!(browser.cwd, parent);
+        assert_eq!(browser.selected, row);
+        assert_painted_open_refusal(&h, [&outside, &root.join("sub")]);
+    }
+
+    fn release_key(h: &mut crate::testing::HostHarness, key: Key) {
+        h.frame(RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+    }
+
+    /// Run host frames until the Explorer satisfies `done`; listing and
+    /// deep search answer from workers.
+    fn frames_until(h: &mut crate::testing::HostHarness, done: impl Fn(&FileBrowserView) -> bool) {
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
+        while !done(explorer_in_harness(h).1) {
+            if std::time::Instant::now() >= deadline {
+                let b = explorer_in_harness(h).1;
+                panic!(
+                    "Explorer did not settle: cwd={:?} loading={} query={:?} hit={:?}",
+                    b.cwd,
+                    b.is_loading(),
+                    b.search_query,
+                    b.selected_search_hit().map(|hit| hit.path.clone())
+                );
+            }
+            h.run_frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn assert_painted_open_refusal(h: &crate::testing::HostHarness, paths: [&Path; 2]) {
         let output = h.last_full_output.as_ref().unwrap();
-        let reason = "The selected file is outside this folder";
+        let reason = "The selected file is outside this context";
         let mut painted_reason = false;
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape {

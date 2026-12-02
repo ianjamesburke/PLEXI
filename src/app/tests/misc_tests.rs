@@ -756,6 +756,7 @@ fn explorer_media_viewer_close_returns_focus_and_preserves_selection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let selected_path = dir.path().join("photo.png");
     std::fs::write(&selected_path, b"not decoded in this test").expect("write image");
+    app.set_context_root(dir.path().to_path_buf(), None);
 
     let browser: Box<dyn crate::app::view_trait::View> = Box::new(
         crate::file_browser::FileBrowserView::new(dir.path().to_path_buf()),

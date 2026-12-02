@@ -689,6 +689,58 @@ fn open_artifact_opens_the_canonical_file_it_checked() {
     assert_eq!(path, root.join("a/x.md").canonicalize().unwrap());
 }
 
+/// An Explorer open runs `file.open`'s context rules (stint 1965 item 1): a
+/// file under a nested context is refused like `plexi open` refuses it, and
+/// the context's own files open.
+#[test]
+fn explorer_open_artifact_refuses_a_nested_context_like_plexi_open() {
+    let mut h = HostHarness::new();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("n.md"), "nested").unwrap();
+    std::fs::write(root.join("ok.md"), "ok").unwrap();
+    h.app.router.push(crate::host::context::Context {
+        name: "Nested".into(),
+        root: nested.clone(),
+        description: None,
+        context_id: h.app.windows[0].context_id + 2_000,
+        parent_id: None,
+        depth: 1,
+        parked: false,
+    });
+    h.app.open_builtin_view_pane(
+        Box::new(crate::file_browser::FileBrowserView::new(root.clone())),
+        crate::app::permissions::PluginPermissions::builtin(),
+        root.clone(),
+        None,
+        None,
+        None,
+    );
+    let explorer = h.app.windows[0]
+        .panes
+        .iter()
+        .find_map(|(id, pane)| (pane.as_view()?.runtime.type_id() == "file_browser").then_some(*id))
+        .expect("explorer");
+
+    let before = pane_count(&h);
+    h.app.dispatch_open_artifact(
+        explorer,
+        nested.join("n.md").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+    );
+    h.app.wait_for_file_opens_for_test();
+    assert_eq!(pane_count(&h), before, "a nested context's file is refused");
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root.join("ok.md").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+    );
+    h.app.wait_for_file_opens_for_test();
+    assert_eq!(pane_count(&h), before + 1, "the context's own file opens");
+}
+
 /// Finding 2: the canonical target must be inside the calling pane's
 /// authority before anything reads it.
 #[test]

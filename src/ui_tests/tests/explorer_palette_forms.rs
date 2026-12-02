@@ -21,6 +21,7 @@ fn explorer_in_tree(
     let nested = root.join("nested");
     std::fs::create_dir_all(nested.join("deeper")).expect("fixture folders");
     std::fs::write(nested.join("a.txt"), b"a").expect("fixture file");
+    h.with_app_mut(|app| app.set_context_root(root.clone(), None));
     let before: Vec<u64> = h.with_app(|app| {
         app.windows[app.active_window]
             .panes

@@ -11838,6 +11838,7 @@ fn explorer_enter_opens_text_file_in_text_editor_split() {
     let doc = tmp.path().join("readme.md");
     std::fs::write(&doc, "# hello").expect("seed doc");
     let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
     h.app.open_builtin_view_pane(
         Box::new(crate::file_browser::FileBrowserView::new(
             tmp.path().to_path_buf(),
@@ -11878,6 +11879,7 @@ fn explorer_open_deduplicates_already_open_text_editor_pane() {
     let doc = tmp.path().join("readme.md");
     std::fs::write(&doc, "# hello").expect("seed doc");
     let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
     h.app.open_builtin_view_pane(
         Box::new(crate::file_browser::FileBrowserView::new(
             tmp.path().to_path_buf(),
@@ -11948,6 +11950,7 @@ fn explorer_open_anchors_text_editor_on_the_requesting_pane() {
     let contents = "A large Explorer document.\n".repeat(36_000);
     std::fs::write(&doc, &contents).expect("seed doc");
     let mut h = HostHarness::new();
+    h.app.set_context_root(tmp.path().to_path_buf(), None);
     h.app.open_builtin_view_pane(
         Box::new(crate::file_browser::FileBrowserView::new(
             tmp.path().to_path_buf(),

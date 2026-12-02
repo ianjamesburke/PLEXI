@@ -283,17 +283,14 @@ impl PlexiApp {
         path: String,
         mode: ArtifactOpenMode,
     ) {
-        // The sender may live in any window, not only the active one.
-        let workspace_root = self
-            .find_pane_in_any_window(sender_pane_id)
-            .and_then(|(window, _)| self.windows[window].panes.get(&sender_pane_id))
-            .and_then(|p| p.as_view())
-            .map(|a| a.workspace_root.clone());
+        let scope = self.artifact_scope(sender_pane_id);
         if mode == ArtifactOpenMode::OpenInPane {
-            self.queue_artifact_file_open(sender_pane_id, path, workspace_root);
+            self.queue_artifact_file_open(sender_pane_id, path, scope);
             return;
         }
-        let Some(target) = resolve_artifact_target(sender_pane_id, &path, workspace_root.as_deref()) else {
+        let Some(target) = resolve_artifact_target(sender_pane_id, &path, scope.as_ref())
+            .filter(|target| self.artifact_scope_admits(sender_pane_id, scope.as_ref(), target))
+        else {
             self.report_artifact_guard_to_explorer(sender_pane_id, &path, mode, false);
             return;
         };
@@ -308,6 +305,46 @@ impl PlexiApp {
             }
         }
         self.report_artifact_guard_to_explorer(sender_pane_id, &path, mode, true);
+    }
+
+    /// What an `OpenArtifact` from `sender_pane_id` is judged against. A
+    /// builtin view (the Explorer) acts for the person in its context, so it
+    /// gets the context authority `file.open` gives `plexi open`, wherever it
+    /// was launched or has navigated. A plugin view stays inside its own
+    /// workspace root. `None` when the sender is no view pane.
+    pub(super) fn artifact_scope(&self, sender_pane_id: PaneId) -> Option<ArtifactScope> {
+        // The sender may live in any window, not only the active one.
+        let view = self
+            .find_pane_in_any_window(sender_pane_id)
+            .and_then(|(window, _)| self.windows[window].panes.get(&sender_pane_id))
+            .and_then(|p| p.as_view())?;
+        if matches!(view.runtime, crate::host::pane::ViewRuntime::Builtin(_)) {
+            return self
+                .pane_context_authority_root(sender_pane_id)
+                .map(ArtifactScope::Context);
+        }
+        Some(ArtifactScope::Workspace(view.workspace_root.clone()))
+    }
+
+    /// The context rules `resolve_artifact_target`'s containment does not
+    /// cover (nested workspaces, folder secrets), applied to a canonical
+    /// `target` for a context-judged sender, the same check `file.open` runs.
+    pub(super) fn artifact_scope_admits(
+        &self,
+        sender_pane_id: PaneId,
+        scope: Option<&ArtifactScope>,
+        target: &std::path::Path,
+    ) -> bool {
+        let Some(ArtifactScope::Context(root)) = scope else {
+            return true;
+        };
+        let Some(denial) = self.scope_denial(root, target) else {
+            return true;
+        };
+        log::info!(
+            "OpenArtifact: pane {sender_pane_id} refused — {target:?} {denial} (context root {root:?})"
+        );
+        false
     }
 
     pub(super) fn report_artifact_guard_to_explorer(
@@ -738,48 +775,67 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
     }
 }
 
+/// The root an `OpenArtifact` sender's paths must stay inside.
+#[derive(Debug, Clone)]
+pub(super) enum ArtifactScope {
+    /// The sender's canonical context authority root, plus `file.open`'s
+    /// nested-scope rules.
+    Context(std::path::PathBuf),
+    /// A plugin view's own workspace root.
+    Workspace(std::path::PathBuf),
+}
+
+impl ArtifactScope {
+    pub(super) fn root(&self) -> &std::path::Path {
+        match self {
+            Self::Context(root) | Self::Workspace(root) => root,
+        }
+    }
+}
+
 pub(super) fn resolve_artifact_target(
     sender_pane_id: PaneId,
     path: &str,
-    workspace_root: Option<&std::path::Path>,
+    scope: Option<&ArtifactScope>,
 ) -> Option<std::path::PathBuf> {
-    // Two gates, both must pass:
+    // Gates by scope:
     //   1. Lexical (normalize_path collapses ".." without I/O) — a cheap
-    //      first reject for obvious `../` traversal.
+    //      first reject for obvious `../` traversal. Workspace scope only: a
+    //      context root is canonical, and an Explorer path may name the same
+    //      folder through an alias (`/var` for `/private/var`), so a lexical
+    //      prefix test would refuse a file inside the context.
     //   2. Canonical (resolves symlinks via the filesystem) — a symlink that
-    //      lives inside the workspace but points outside passes the lexical
+    //      lives inside the root but points outside passes the lexical
     //      check, so `open` would follow it out of the sandbox (#2242). The
     //      canonical gate rejects targets whose *real* path escapes the root.
     // The canonical path the second gate checked is the only one any mode
     // opens, so check and use name the same file.
-    let target = match workspace_root {
-        Some(root) => {
-            let p = std::path::Path::new(path);
-            let absolute = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.join(p)
-            };
-            if !normalize_path(&absolute).starts_with(root) {
-                log::warn!(
-                    "OpenArtifact: pane {sender_pane_id} rejected — path {path:?} outside \
-                     workspace {root:?}"
-                );
-                return None;
-            }
-            let checked = canonicalize_existing_prefix(&absolute);
-            if !within_canonical_root(root, &checked) {
-                log::warn!(
-                    "OpenArtifact: pane {sender_pane_id} rejected — {path:?} resolves to \
-                     {checked:?} outside workspace {root:?}"
-                );
-                return None;
-            }
-            checked
-        }
-        None => std::path::PathBuf::from(path),
+    let Some(scope) = scope else {
+        return Some(std::path::PathBuf::from(path));
     };
-    Some(target)
+    let root = scope.root();
+    let p = std::path::Path::new(path);
+    let absolute = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
+    if matches!(scope, ArtifactScope::Workspace(_)) && !normalize_path(&absolute).starts_with(root)
+    {
+        log::warn!(
+            "OpenArtifact: pane {sender_pane_id} rejected — path {path:?} outside root {root:?}"
+        );
+        return None;
+    }
+    let checked = canonicalize_existing_prefix(&absolute);
+    if !within_canonical_root(root, &checked) {
+        log::warn!(
+            "OpenArtifact: pane {sender_pane_id} rejected — {path:?} resolves to {checked:?} \
+             outside root {root:?}"
+        );
+        return None;
+    }
+    Some(checked)
 }
 
 /// True when an already-canonical `checked` path stays inside the

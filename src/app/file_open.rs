@@ -674,7 +674,12 @@ struct CliOpen {
 }
 
 enum OpenSource {
-    Artifact { sender: PaneId, path: String },
+    Artifact {
+        sender: PaneId,
+        path: String,
+        /// What the sender's paths are judged against, fixed at dispatch.
+        scope: Option<super::canvas_bindings::ArtifactScope>,
+    },
     Cli(CliOpen),
 }
 
@@ -828,14 +833,20 @@ impl PlexiApp {
         &mut self,
         sender: PaneId,
         path: String,
-        workspace_root: Option<PathBuf>,
+        scope: Option<super::canvas_bindings::ArtifactScope>,
     ) {
         let literal = path.clone();
-        self.start_file_open_task(OpenSource::Artifact { sender, path }, move || {
+        let checked_scope = scope.clone();
+        let source = OpenSource::Artifact {
+            sender,
+            path,
+            scope,
+        };
+        self.start_file_open_task(source, move || {
             let Some(target) = super::canvas_bindings::resolve_artifact_target(
                 sender,
                 &literal,
-                workspace_root.as_deref(),
+                checked_scope.as_ref(),
             ) else {
                 return Ok(OpenStage::ArtifactDenied);
             };
@@ -902,7 +913,7 @@ impl PlexiApp {
 
     fn fail_file_open_task(&mut self, source: OpenSource, reason: String) {
         match source {
-            OpenSource::Artifact { sender, path } => {
+            OpenSource::Artifact { sender, path, .. } => {
                 log::warn!("OpenArtifact: pane {sender} could not prepare {path:?}: {reason}");
             }
             OpenSource::Cli(cli) => {
@@ -914,7 +925,7 @@ impl PlexiApp {
 
     fn finish_file_open_stage(&mut self, source: OpenSource, stage: OpenStage) {
         match (source, stage) {
-            (OpenSource::Artifact { sender, path }, OpenStage::ArtifactDenied) => {
+            (OpenSource::Artifact { sender, path, .. }, OpenStage::ArtifactDenied) => {
                 self.report_artifact_guard_to_explorer(
                     sender,
                     &path,
@@ -922,7 +933,24 @@ impl PlexiApp {
                     false,
                 );
             }
-            (OpenSource::Artifact { sender, path }, OpenStage::ArtifactDirectory(target)) => {
+            (
+                OpenSource::Artifact {
+                    sender,
+                    path,
+                    scope,
+                },
+                OpenStage::ArtifactDirectory(target),
+            ) => {
+                let allowed = self.artifact_scope_admits(sender, scope.as_ref(), &target);
+                if !allowed {
+                    self.report_artifact_guard_to_explorer(
+                        sender,
+                        &path,
+                        ArtifactOpenMode::OpenInPane,
+                        false,
+                    );
+                    return;
+                }
                 log::info!("OpenArtifact: path={path:?} target={target:?} mode=OpenInPane");
                 self.open_file_browser_at(target);
                 self.report_artifact_guard_to_explorer(
@@ -935,7 +963,21 @@ impl PlexiApp {
             }
             (source, OpenStage::Resolved(target)) => {
                 let request = match &source {
-                    OpenSource::Artifact { sender, path } => {
+                    OpenSource::Artifact {
+                        sender,
+                        path,
+                        scope,
+                    } => {
+                        let allowed = self.artifact_scope_admits(*sender, scope.as_ref(), &target);
+                        if !allowed {
+                            self.report_artifact_guard_to_explorer(
+                                *sender,
+                                path,
+                                ArtifactOpenMode::OpenInPane,
+                                false,
+                            );
+                            return;
+                        }
                         log::info!("OpenArtifact: path={path:?} target={target:?} mode=OpenInPane");
                         self.report_artifact_guard_to_explorer(
                             *sender,
@@ -1016,7 +1058,7 @@ impl PlexiApp {
                     ))))
                 });
             }
-            (OpenSource::Artifact { sender, path }, OpenStage::Missing(_)) => {
+            (OpenSource::Artifact { sender, path, .. }, OpenStage::Missing(_)) => {
                 log::warn!("OpenArtifact: pane {sender} got a missing-file stage for {path:?}");
             }
             (OpenSource::Cli(cli), OpenStage::ArtifactDenied | OpenStage::ArtifactDirectory(_)) => {
