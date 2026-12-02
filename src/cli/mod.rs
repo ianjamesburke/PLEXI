@@ -280,6 +280,9 @@ pub const COMMANDS_TEMPLATE: &str = "\
 # [commands.worktree]
 # args = [\"branch\"]
 # steps = [\"pane new --worktree $1 -n $1\", \"pane focus $1\"]
+#
+# Give a global script (scripts/wt) palette fields with an entry of another name:
+# new-wt = { run = \"plexi run wt -- $1\", args = [\"branch\"] }
 
 [commands]
 ";

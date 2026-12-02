@@ -791,6 +791,54 @@ fn command_palette_saved_command_collects_its_argument_before_running() {
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "Ada Lovelace");
 }
 
+/// A single-line `run =` command gets the field value as `$1` too.
+#[test]
+fn command_palette_run_line_receives_its_field_value() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    h.write_saved_command_fixture(
+        "echoarg",
+        toml::Table::from_iter([
+            (
+                "run".into(),
+                format!("printf '%s|' $1 > '{}'", out.display()).into(),
+            ),
+            ("args".into(), vec!["branch".to_string()].into()),
+        ]),
+    );
+    h.run_frames(2);
+    open_palette(&mut h);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("echoarg".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("feature/x".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    let start = std::time::Instant::now();
+    while std::fs::read_to_string(&out).map_or(true, |text| !text.contains('|')) {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(15)),
+            "the run line never wrote its output"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "feature/x|");
+}
+
 /// Stint 1393: named fields come from `args`, Enter walks them in order, and
 /// Esc steps back to the results with the query kept.
 #[test]
