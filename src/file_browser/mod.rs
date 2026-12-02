@@ -8285,6 +8285,103 @@ mod tests {
         assert!(!explorer_in_harness(&mut h).1.in_search);
     }
 
+    /// Stint 1966: a query typed key by key lands in the focused filter field,
+    /// and Enter from that field opens the selected file beside the Explorer.
+    fn explorer_with_readme_and_real() -> (tempfile::TempDir, PathBuf, crate::testing::HostHarness)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        fs::write(folder.join("README.md"), "readme text").unwrap();
+        fs::write(folder.join("real.md"), "real text").unwrap();
+        fs::write(folder.join("other.txt"), "x").unwrap();
+        let h = explorer_harness(&folder);
+        (dir, folder, h)
+    }
+
+    fn opened_editor_path(h: &mut crate::testing::HostHarness) -> Option<String> {
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+        let editor = h.app.windows[0].panes.iter().find_map(|(id, pane)| {
+            (pane.as_view()?.runtime.type_id() == "text-editor").then_some(*id)
+        })?;
+        Some(h.text_editor_mut(editor).open_buffer().path.clone())
+    }
+
+    #[test]
+    fn enter_in_the_focused_filter_field_opens_the_selected_file() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        for key in [Key::R, Key::E, Key::A] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        let (pane_id, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "rea");
+        let first = browser.selected_search_hit().unwrap().path.clone();
+        assert!(
+            crate::app::input_owner::focused_pane_text_surface(&h.app.ctx, pane_id),
+            "the filter field must hold focus while typing"
+        );
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), first);
+    }
+
+    #[test]
+    fn down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        for key in [Key::R, Key::E] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        h.press_key(Key::ArrowDown, Modifiers::NONE).run_frames(1);
+        let (_, browser) = explorer_in_harness(&mut h);
+        let second = browser.selected_search_hit().unwrap().path.clone();
+        assert_eq!(browser.selected, 1, "Down must move to the second hit");
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), second);
+    }
+
+    /// `plexi pane key <id> <key>` for each key, a frame after each.
+    fn pane_keys(h: &mut crate::testing::HostHarness, pane_id: u64, keys: &[&str]) {
+        for key in keys {
+            h.inject_ipc(plexi_protocol::HostRequest::KeyPane {
+                pane_id,
+                key: (*key).into(),
+                response_file: None,
+            });
+            h.run_frames(2);
+        }
+    }
+
+    /// Stint 1966: `pane key enter` takes the same route a physical Enter
+    /// does while the filter field holds focus, so the file opens.
+    #[test]
+    fn pane_key_enter_in_the_focused_filter_field_opens_the_selected_file() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        let (pane_id, _) = explorer_in_harness(&mut h);
+        pane_keys(&mut h, pane_id, &["r", "e", "a"]);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "rea");
+        let first = browser.selected_search_hit().unwrap().path.clone();
+        pane_keys(&mut h, pane_id, &["enter"]);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), first);
+    }
+
+    #[test]
+    fn pane_key_down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        let (pane_id, _) = explorer_in_harness(&mut h);
+        pane_keys(&mut h, pane_id, &["r", "e", "down"]);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.selected, 1, "Down must move to the second hit");
+        let second = browser.selected_search_hit().unwrap().path.clone();
+        pane_keys(&mut h, pane_id, &["enter"]);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), second);
+    }
+
     /// The egui id `draw_search_bar` gives the search TextEdit.
     fn explorer_search_input_id(pane_id: u64) -> egui::Id {
         egui::Id::new(("file_browser_search", pane_id))
