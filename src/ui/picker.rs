@@ -399,13 +399,21 @@ fn line(ui: &mut egui::Ui, text: &str, colors: &Colors) {
     });
 }
 
+/// The font a text preview paints in: the terminals' monospace face at the
+/// global `font_size` (never a pane's zoom).
+fn preview_font(font_size: f32) -> egui::FontId {
+    crate::ui::theme::terminal_font(font_size).font_type()
+}
+
 /// The selected row's preview, filling the half it is given. `image` is the
-/// uploaded texture of the selected row, when it has one.
+/// uploaded texture of the selected row, when it has one. `font_size` is the
+/// global config font size.
 pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
     ui: &mut egui::Ui,
     state: &PickerState<C>,
     image: Option<&egui::TextureHandle>,
     height: f32,
+    font_size: f32,
     colors: &Colors,
 ) {
     let Some(status) = state.preview() else {
@@ -432,7 +440,12 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                 PreviewStatus::Ready(PreviewBody::Note(note)) => {
                     crate::ui::typography::caption(ui, note.as_str(), colors);
                 }
-                PreviewStatus::Ready(PreviewBody::Text { text, truncated }) => {
+                PreviewStatus::Ready(PreviewBody::Text {
+                    text,
+                    truncated,
+                    spans,
+                    ..
+                }) => {
                     let content_width = scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("picker_preview")
@@ -440,14 +453,15 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(content_width);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text)
-                                        .font(egui::FontId::monospace(style::TEXT_HINT))
-                                        .color(colors.text_primary),
-                                )
-                                .wrap(),
+                            let job = crate::ui::syntax::layout_job(
+                                text,
+                                spans,
+                                &preview_font(font_size),
+                                colors,
+                                colors.bg_active,
+                                false,
                             );
+                            ui.add(egui::Label::new(job).wrap());
                             if *truncated {
                                 crate::ui::typography::caption(ui, "truncated", colors);
                             }

@@ -13,6 +13,7 @@ use crate::editor::widget::{CodeTheme, EditorWidget, ImageCache, MarkdownTheme};
 use crate::editor::{movement, Document, EditorCommand, EditorMode, SyntaxHighlighter, ViewState};
 use crate::host::editor_positions::EditorPosition;
 use crate::ui::dialog::{UnsavedChangesChoice, UnsavedChangesDialog};
+use plexi_host_model::highlight::TokenKind;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -2854,16 +2855,17 @@ impl View for TextEditorView {
         if self.mode.is_code() {
             // Syntect styles map onto host design tokens — never a syntect
             // theme's raw colors.
+            let token = |kind| crate::ui::syntax::token_color(kind, colors, colors.terminal_bg);
             widget = widget.code_theme(CodeTheme {
                 gutter_text: colors.text_dim,
                 current_line_bg: colors.bg_hover.gamma_multiply(0.55),
-                keyword: colors.accent,
-                string: colors.success,
-                comment: colors.text_dim,
-                number: colors.warning,
-                ty: colors.warning,
-                function: colors.text_primary,
-                punctuation: colors.text_section,
+                keyword: token(TokenKind::Keyword),
+                string: token(TokenKind::String),
+                comment: token(TokenKind::Comment),
+                number: token(TokenKind::Number),
+                ty: token(TokenKind::Type),
+                function: token(TokenKind::Function),
+                punctuation: token(TokenKind::Punctuation),
             });
             if let Some(highlighter) = &mut self.highlighter {
                 widget = widget.span_provider(highlighter);

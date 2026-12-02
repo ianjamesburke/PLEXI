@@ -182,3 +182,61 @@ fn palette_files_capped_walk_shows_truncation_notice() {
         assert!(!has_label(&mut h, CAPPED));
     }
 }
+
+/// Stint 1942: the Files stop's preview colors Rust, Python, Markdown and
+/// YAML; the worker names the language.
+#[test]
+fn palette_files_preview_colors_source_files() {
+    let (mut h, root) = harness_at(1168.0);
+    let sources = [
+        (
+            "sample.rs",
+            "Rust",
+            "//! A sample.\nuse std::fmt;\n\n/// Adds two numbers.\nfn add(a: i32, b: i32) -> i32 {\n    let label = \"sum\"; // note\n    println!(\"{label}: {}\", a + b);\n    a + b\n}\n",
+        ),
+        (
+            "sample.py",
+            "Python",
+            "\"\"\"A sample.\"\"\"\nimport os\n\n\ndef add(a: int, b: int) -> int:\n    label = \"sum\"  # note\n    print(f\"{label}: {a + b}\", os.sep)\n    return a + b\n",
+        ),
+        (
+            "sample.md",
+            "Markdown",
+            "# Sample\n\nSome *emphasis* and `code`.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n",
+        ),
+        (
+            "sample.yaml",
+            "YAML",
+            "# a comment\nname: sample\nitems:\n  - one\n  - 2\nnested:\n  key: \"value\"\n",
+        ),
+        (
+            "sample.json",
+            "JSON",
+            "{\n  \"name\": \"sample\",\n  \"count\": 2,\n  \"ok\": true,\n  \"items\": [\"one\", null]\n}\n",
+        ),
+        (
+            "sample.sh",
+            "Bourne Again Shell (bash)",
+            "#!/bin/bash\n# a comment\nset -euo pipefail\nname=\"sample\"\nfor f in *.txt; do\n  echo \"$name: $f\" | wc -l\ndone\n",
+        ),
+    ];
+    for (name, _, body) in sources {
+        std::fs::write(root.join(name), body).expect("fixture source");
+    }
+    open_files_stop(&mut h);
+    wait_for_index(&mut h);
+    for (name, language, _) in sources {
+        h.with_app_mut(|app| app.set_palette_query(name));
+        wait_for(&mut h, "the source file's highlighted preview", |app| {
+            app.host.picker(PickerId::Palette).is_some_and(|picker| {
+                matches!(
+                    picker.preview(),
+                    Some(PreviewStatus::Ready(PreviewBody::Text { language: Some(got), .. }))
+                        if *got == language
+                )
+            })
+        });
+        h.save_screenshot(&evidence_png!(name.replace('.', "_")))
+            .expect("render failed");
+    }
+}
