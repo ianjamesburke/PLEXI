@@ -634,6 +634,12 @@ fn second_context(h: &mut HostHarness) -> (tempfile::TempDir, PaneId) {
 
 /// Register a plugin in the caller context's registry from a real manifest.
 fn install_plugin(h: &mut HostHarness, id: &str, extra: &str) -> tempfile::TempDir {
+    let root = h.app.router.get(0).root.clone();
+    install_plugin_at(h, &root, id, extra)
+}
+
+/// Like [`install_plugin`], registered for the context rooted at `root`.
+fn install_plugin_at(h: &mut HostHarness, root: &Path, id: &str, extra: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let global = tmp.path().join("global-apps");
     let dir = global.join(id);
@@ -649,9 +655,69 @@ fn install_plugin(h: &mut HostHarness, id: &str, extra: &str) -> tempfile::TempD
     let registry = crate::app::registry::PluginRegistry::load_with_global(tmp.path(), &global);
     assert!(registry.get(id).is_some(), "{id} loads");
     h.trust_plugin_folder(&global);
-    let root = h.app.router.get(0).root.clone();
-    h.app.registries.set_view_for_test(&root, registry);
+    h.app.registries.set_view_for_test(root, registry);
     tmp
+}
+
+/// Panes of `type_id` per window.
+fn views_per_window(h: &HostHarness, type_id: &str) -> Vec<usize> {
+    h.app
+        .windows
+        .iter()
+        .map(|w| {
+            w.panes
+                .values()
+                .filter(|p| p.as_view().is_some_and(|v| v.runtime.type_id() == type_id))
+                .count()
+        })
+        .collect()
+}
+
+/// Stint 1672: a directory opened from an Explorer in a background window
+/// lands a browser in that Explorer's window, not the active one.
+#[test]
+fn explorer_directory_open_lands_in_the_requesters_window() {
+    let mut h = HostHarness::new();
+    let (root_b, explorer) = second_context(&mut h);
+    std::fs::create_dir(root_b.path().join("sub")).unwrap();
+    assert_eq!(h.app.active_window, 0);
+    let before = views_per_window(&h, "file_browser");
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root_b.path().join("sub").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+    );
+    h.app.wait_for_file_opens_for_test();
+
+    let after = views_per_window(&h, "file_browser");
+    assert_eq!(after[1], before[1] + 1, "the new browser is in window B");
+    assert_eq!(after[0], before[0], "the active window gained nothing");
+    assert_eq!(h.app.active_window, 0, "the active window is untouched");
+}
+
+/// Stint 1672: a plugin handler opened from an Explorer in a background
+/// window lands in that Explorer's window, not the active one.
+#[test]
+fn explorer_plugin_handler_open_lands_in_the_requesters_window() {
+    let mut h = HostHarness::new();
+    let (root_b, explorer) = second_context(&mut h);
+    let _plugin = install_plugin_at(&mut h, root_b.path(), "image-viewer", "");
+    std::fs::write(root_b.path().join("a.png"), b"png").unwrap();
+    assert_eq!(h.app.active_window, 0);
+    let before: Vec<usize> = h.app.windows.iter().map(|w| w.panes.len()).collect();
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root_b.path().join("a.png").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+    );
+    h.app.wait_for_file_opens_for_test();
+
+    let after: Vec<usize> = h.app.windows.iter().map(|w| w.panes.len()).collect();
+    assert_eq!(after[1], before[1] + 1, "the viewer is in window B");
+    assert_eq!(after[0], before[0], "the active window gained nothing");
+    assert_eq!(h.app.active_window, 0, "the active window is untouched");
 }
 
 /// Finding 1: OpenArtifact authorizes the canonical path and opens exactly

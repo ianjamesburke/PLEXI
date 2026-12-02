@@ -384,11 +384,16 @@ impl PlexiApp {
         }
     }
 
-    /// Internal: open the file browser plugin rooted at `cwd`.
-    /// Mirror of `open_file_browser` but driven by an explicit path
-    /// instead of the focused-pane cwd, since OpenArtifact specifies the
-    /// directory it wants browsed.
+    /// Test helper: open the file browser rooted at `cwd` in the active window.
+    #[cfg(test)]
     pub(crate) fn open_file_browser_at(&mut self, cwd: std::path::PathBuf) {
+        self.open_file_browser_in(self.active_window, cwd);
+    }
+
+    /// Open the file browser rooted at `cwd` in `window`, whatever is active.
+    /// OpenArtifact specifies the directory it wants browsed, not the
+    /// focused-pane cwd.
+    pub(super) fn open_file_browser_in(&mut self, window: usize, cwd: std::path::PathBuf) {
         if self.plugin_blocked("file_browser") {
             return;
         }
@@ -397,7 +402,9 @@ impl PlexiApp {
             crate::file_browser::FileBrowserView::with_prefs(cwd.clone(), &self.explorer_prefs),
         );
         let perms = crate::app::permissions::PluginPermissions::builtin();
-        self.open_builtin_view_pane(
+        log::info!("open: directory {cwd:?} → file_browser in window {window}");
+        self.open_builtin_view_pane_in(
+            window,
             app,
             perms,
             cwd,
@@ -498,7 +505,10 @@ impl PlexiApp {
                     log::info!("open: {target:?} → OS default ({matched_by})");
                     let _logged = shell_open(target, false);
                 }
-                OpenHandler::Explorer => self.open_file_browser_at(target.to_path_buf()),
+                OpenHandler::Explorer => {
+                    let window = self.launch_window_beside(sender_pane_id);
+                    self.open_file_browser_in(window, target.to_path_buf());
+                }
                 OpenHandler::TextEditor => {
                     let Some(path) = arg("text-editor") else {
                         return;
@@ -514,7 +524,8 @@ impl PlexiApp {
                     let Some(path) = arg(&id) else {
                         return;
                     };
-                    if self.at_anchor(sender_pane_id, |app| app.launch_view_with_path(&id, &path)) {
+                    let window = self.launch_window_beside(sender_pane_id);
+                    if self.launch_view_with_path(window, &id, &path) {
                         log::info!("open: '{path}' → plugin '{id}' ({matched_by})");
                     } else if chosen.matched_by == MatchedBy::Manifest {
                         if let Some(next) = fallback.take() {
@@ -578,43 +589,45 @@ impl PlexiApp {
         // Built directly, so no `on_launch` dedup can swap in an editor on
         // another file: opening a specific file must always load THAT file.
         let app = crate::pane_ops::create::text_editor_from_read(path.into(), read);
-        let placed = self.at_anchor(anchor_pane_id, |host| {
-            host.open_built_text_editor(host.active_window, Some("split_h".to_string()), app, cwd)
-        });
+        let window = self.launch_window_beside(anchor_pane_id);
+        let placed = self.open_built_text_editor(window, Some("split_h".to_string()), app, cwd);
         if let Err(e) = placed {
             log::warn!("open: text-editor launch for '{path}' failed — {e}; OS fallback");
             let _logged = shell_open(std::path::Path::new(path), false);
         }
     }
 
-    /// Run a launch from `anchor_pane_id`: its window becomes the launch
-    /// target and its tile the split point, whatever is focused now; the
-    /// active window is restored afterwards. A missing anchor launches in
-    /// the active window.
-    fn at_anchor<R>(&mut self, anchor_pane_id: PaneId, launch: impl FnOnce(&mut Self) -> R) -> R {
-        let original_active_window = self.active_window;
+    /// The window a launch requested by `anchor_pane_id` lands in, with the
+    /// anchor's tile made that window's split point, whatever is focused now.
+    /// The active window is never touched. A missing anchor answers the
+    /// active window.
+    pub(super) fn launch_window_beside(&mut self, anchor_pane_id: PaneId) -> usize {
         match self.find_pane_in_any_window(anchor_pane_id) {
-            Some((win_idx, tile)) => {
-                self.active_window = win_idx;
-                self.set_window_focused_pane(win_idx, tile);
+            Some((window, tile)) => {
+                self.set_window_focused_pane(window, tile);
+                window
             }
             None => {
-                log::warn!("open: anchor pane {anchor_pane_id} not found — using active window")
+                log::warn!("open: anchor pane {anchor_pane_id} not found — using active window");
+                self.active_window
             }
         }
-        let launched = launch(self);
-        self.active_window = original_active_window;
-        launched
     }
 
     /// Launch plugin `id` with `path` as its sole arg, using the plugin's natural
     /// placement (`None` layout → manifest `[launch] placement` → `overlay`).
     /// Returns `true` on a successful launch; `false` when the plugin is not
     /// available, so the resolver can fall through to the OS opener.
-    fn launch_view_with_path(&mut self, id: &str, path: &str) -> bool {
+    fn launch_view_with_path(&mut self, window: usize, id: &str, path: &str) -> bool {
         let layout = matches!(id, "image-viewer" | "video-player" | "audio-player")
             .then(|| "split_h".to_string());
-        match self.launch_view_by_id_with_layout(id, layout, &[path.to_string()], None) {
+        let options = crate::pane_ops::create::IdViewLaunchOptions {
+            target_win: window,
+            bypass_on_launch: false,
+            follow_file_browser_cwd: true,
+        };
+        match self.launch_view_by_id_with_layout_at(options, id, layout, &[path.to_string()], None)
+        {
             Ok(_) => true,
             Err(e) => {
                 log::warn!("open: launch of plugin '{id}' for '{path}' failed — {e}");

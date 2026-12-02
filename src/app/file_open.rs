@@ -952,7 +952,8 @@ impl PlexiApp {
                     return;
                 }
                 log::info!("OpenArtifact: path={path:?} target={target:?} mode=OpenInPane");
-                self.open_file_browser_at(target);
+                let window = self.launch_window_beside(sender);
+                self.open_file_browser_in(window, target);
                 self.report_artifact_guard_to_explorer(
                     sender,
                     &path,

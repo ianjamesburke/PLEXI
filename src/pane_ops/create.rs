@@ -2009,9 +2009,32 @@ impl PlexiApp {
         hint: Option<&str>,
         share: Option<f32>,
     ) {
+        self.open_builtin_view_pane_in(
+            self.active_window,
+            app,
+            permissions,
+            workspace_root,
+            group,
+            hint,
+            share,
+        );
+    }
+
+    /// [`Self::open_builtin_view_pane`] placed in `window`, not the active one.
+    #[expect(clippy::too_many_arguments, reason = "mirrors open_builtin_view_pane plus the window")]
+    pub(crate) fn open_builtin_view_pane_in(
+        &mut self,
+        window: usize,
+        app: Box<dyn View>,
+        permissions: crate::app::permissions::PluginPermissions,
+        workspace_root: PathBuf,
+        group: Option<String>,
+        hint: Option<&str>,
+        share: Option<f32>,
+    ) {
         if let Err(reason) = self.open_builtin_view_pane_at(
             BuiltinPlacement {
-                window: self.active_window,
+                window,
                 hint,
                 share,
             },
