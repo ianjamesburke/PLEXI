@@ -14,8 +14,8 @@ The Explorer is where a person and an agent operate files through Plexi instead 
 | Go into a folder, back out | Enter goes in, Esc goes back one layer (dialog, Quick Look, filter, multi-selection, then up a folder) | 1934 |
 | Back and Forward through visited folders | Go Back and Go Forward, Ctrl+[ and Ctrl+] | 1939 Explorer: Duplicate, and back and forward through visited folders |
 | Go to Folder | Asks for a path in the palette; Tab completes | 1394 Explorer v1: slash bar and intent parsers deleted |
-| Open a file | Enter opens it; Open With Default App sends it to its macOS app; opens land in the active window | 1937 Commands can target the focused view; 1672 Explorer directory and plugin opens land in the active window |
-| Find by name | Typing filters the list; Enter in the filter opens the match | 1904 Explorer: typed letters filter and view preferences are remembered (done); 1966 Explorer: Enter opens from the filter field |
+| Open a file | Enter opens it; Open With Default App sends it to its macOS app. An open lands beside the Explorer that asked, in that Explorer's own window, whichever window is active. A file outside the context is refused, and the message says so | 1937 Commands can target the focused view: Explorer's no-input actions in Cmd+P; 1672 Explorer directory and plugin opens land in the active window, not the requester's; 1965 Explorer overhaul: fix the independent tester's findings on PR 3485 |
+| Find by name | Typing searches file names and file contents under the folder; Enter in the filter opens the match | 1904 Explorer: typed letters filter and view preferences are remembered (done); 1966 Explorer: Enter opens from the filter field |
 | Sort, show hidden, choose columns | Sort commands, Show / Hide Hidden Files, Folders on Top, columns; one setting for every Explorer | 1904; 1959 Actions menu submenus |
 | Quick Look | Space, or the Quick Look command | 1937 |
 | New Folder, new file | New Folder and New File ask for a name in the palette; a taken name is refused | 1394 |

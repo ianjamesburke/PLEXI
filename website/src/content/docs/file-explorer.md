@@ -4,13 +4,13 @@ description: Browse your filesystem without leaving Plexi.
 order: 8
 ---
 
-The file explorer is a built-in overlay for browsing and opening files from any Plexi context. Open it with `⌘E` from a terminal pane.
-
-The layout adapts to the pane width. Narrow splits use a compact list, medium and wide panes switch to a details table, and wide panes can show an explicit inspector with preview metadata for the selected item. Press `Space` for Quick Look in any width.
+The file explorer is a built-in pane for browsing and operating on files from any Plexi context. Open it with `⌘E`.
 
 ## Opening the File Explorer
 
-Press `⌘E` from any focused terminal pane. The overlay opens over your current layout. A fresh Explorer starts at the invoking terminal’s current working directory, including changes made with `cd`. When no live terminal directory is available, it falls back to the context root, then your home directory. Reopening an existing Explorer preserves its navigation state.
+Press `⌘E`. A context has one Explorer. If it has none, one opens as a split to the right of the focused pane. If it has one, `⌘E` focuses it. A new Explorer starts at the focused terminal's current working directory, including changes made with `cd`. When there is no live terminal directory, it starts at the context root, then your home directory.
+
+The Explorer closes only with the close-pane command. `Escape` never closes it.
 
 ## Navigation
 
@@ -19,13 +19,17 @@ Press `⌘E` from any focused terminal pane. The overlay opens over your current
 | Move down | `j` or `↓` |
 | Move up | `k` or `↑` |
 | Open file / enter directory | `Enter` or `→` |
-| Go up one directory | `Backspace` or `←` |
+| Go up one directory | `←` |
+| Back to the previous folder | `Ctrl+[` |
+| Forward again | `Ctrl+]` |
 | Filter by name | Type, or `⌘F` |
 | Show or hide hidden files | `⌘⇧.` |
 | Quick Look selected item | `Space` |
-| Close | `Escape` |
+| Step back | `Escape` |
 
-Files open in the focused terminal pane. Directories are entered in place, and the overlay stays open until you press `Escape`.
+`Escape` steps back one layer per press: a dialog or Quick Look, then the filter, then a multi-selection, then up one folder. `Backspace` does not change folder. While you type a filter it deletes a character.
+
+Opening a file hands it to Plexi's file handlers: your `[file_handlers]` config, then the views that declare the file type, then the media players, then the macOS default app. The file opens beside the Explorer, in the Explorer's own window. A file outside the context is refused.
 
 ## Selection And File Operations
 
@@ -39,37 +43,44 @@ Use `Shift+↑` and `Shift+↓` to extend the current selection, or `⌘A` to se
 | Copy selected items | `⌘C` |
 | Cut selected items | `⌘X` |
 | Paste into current folder | `⌘V` |
+| Duplicate selected items | `Ctrl+D` |
 | Move selected items to trash | `⌘Backspace` |
 
-More commands are in `⌘P` while the Explorer is focused, in the Actions menu at the top of the Explorer, and on a right-click or `Ctrl+Enter` on an item.
+Every command is also in `⌘P` while the Explorer is focused, in the Actions button at the top of the Explorer, and in the menu on a right-click. `Ctrl+Enter` opens the same menu for the selected item, the way a right-click does. In a terminal, `Ctrl+Enter` still goes to the terminal.
 
 | Command | Action |
 |---------|--------|
 | New File | Asks for a name, creates the file in the current folder and opens it. A name with no extension gets `.md`. A name that is taken is refused and nothing changes. |
 | New Folder | Asks for a name and creates the folder in the current folder. |
-| Go to Folder | Asks for a path. `Tab` completes folder names; `~` and relative paths work. |
+| Go to Folder | Asks for a path. `Tab` completes folder names. |
+| Duplicate | Copies the selected items beside themselves as "name copy". |
+| Go Back, Go Forward | Move through the folders you visited. |
 | Reveal in Finder | Show the selected items in Finder. |
 | Open With Default App | Open the selected items in their default macOS apps. |
-| Sort by | Sort the list by a column; again to reverse. |
+| Sort by | A submenu of the columns. Choose one again to reverse. |
 | Folders on Top | Keep folders above files, or sort them in with files. |
 | cd Terminal Here | Change the terminal the Explorer opened beside to this folder. |
 
-Moving items to trash opens a confirmation modal before changing the filesystem. File operations log success and failure details to the Plexi log.
+Copy, cut, paste and duplicate never overwrite a file. When a name is taken, the new item gets the next free name.
+
+Moving items to the Trash asks first. The items go to the real macOS Trash and Empty Trash removes them. Finder may not offer Put Back for them. To restore one, drag it out of the Trash.
+
+File operations log success and failure details to the Plexi log.
 
 ## Search
 
-Start typing to filter. `j` and `k` move the selection until the filter has text, so press `⌘F` first for a name that starts with one of them. Press `Escape` to exit search and return to normal navigation, or `Enter` to open the highlighted match.
+Start typing to search file names and file contents under the current folder. `j` and `k` move the selection until the filter has text, so press `⌘F` first for a name that starts with one of them. Press `Enter` to open the highlighted match. Press `Escape` to leave the filter.
 
 ## Details Columns
 
-Medium and wide panes show a details table. Click a column header to sort by that metadata, click the same header again to reverse direction, drag the header sideways to reorder columns, and drag the right edge of a header to resize it.
+The Explorer lists files in a details table. Click a column header to sort by it, and click it again to reverse. Drag a header sideways to reorder columns, and drag the right edge of a header to resize it.
 
-The toolbar can show or hide metadata columns for kind, size, modified time, creation time, extension, permissions, and tags. The folders-on-top toggle keeps directories grouped above files. Column widths and order persist with the pane.
+The View menu shows or hides the Kind, Size, Modified, Created, Extension and Permissions columns, and toggles Folders first and Show hidden files.
 
 Hidden files, folders first, sort order and visible columns are one setting for every Explorer. A change in one shows in the others, and new Explorers and later launches keep it. They are stored under `[explorer]` in the [config](/docs/config).
 
 ## Inspector And Quick Look
 
-Turn the inspector on in the View menu when the pane is wide enough. Drag the divider to resize it. The inspector shows image previews, text previews for common plain-text and source files, folder counts, and generic metadata.
+Turn the inspector on in the View menu. It shows when the pane is wide enough. Drag the divider to resize it. The inspector shows image previews, text previews for common plain-text and source files, folder information, and generic metadata for anything else.
 
-Press `Space` to open Quick Look for the selected item without changing directory or opening a separate app. Press `Space` or `Escape` to dismiss it. Audio and video files still open through the existing Plexi media-player handoff when activated with `Enter`.
+Press `Space` to open Quick Look for the selected item without changing directory or opening a separate app. Press `Space` or `Escape` to dismiss it, or `Enter` to open the item. Audio and video files open in the Plexi media player when you press `Enter`.
