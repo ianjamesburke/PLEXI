@@ -1,6 +1,17 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.7] — 2026-12-02
+
+### Changes
+- feat(palette): saved commands collect arguments in inline fields (#3488)
+- TOML syntax color in the preview and editor (#3491)
+- Syntax color in the palette file preview (#3484)
+- plexi open on a missing file offers to create it (#3489)
+- fix(attention): a person-opened decision overlay is armed at once (#3490)
+- Sidebar pane pips jump to their pane (#3487)
+- fix(attention): a main prompt ends a stopped subagent's permission prompt (#3486)
+- fix(ui): scope icon padding in the search field (#3483)
 ## [0.6.6] — 2026-12-02
 
 ### Changes
