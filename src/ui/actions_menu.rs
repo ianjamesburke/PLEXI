@@ -124,11 +124,16 @@ fn list(
         .iter()
         .max_by_key(|text| text.chars().count())
         .map_or("", String::as_str);
-    let area = egui::Area::new(egui::Id::new(id))
+    let area_id = egui::Id::new(id);
+    let area = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
         .fixed_pos(at)
         // An area's default size caps its content; give it the full budget.
         .default_size(egui::vec2(width, max_height + 2.0 * style::SPACE_XS))
+        // egui keeps an area's size between showings and caps the content
+        // to it, so a list opened after a shorter one would be cut to that
+        // height. Measure afresh whenever this list opens or its rows change.
+        .sizing_pass(needs_sizing_pass(ctx, area_id, rows))
         .constrain_to(screen)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -183,6 +188,30 @@ fn list(
         });
     listed.rect = area.response.rect;
     listed
+}
+
+/// Whether the list `id` must be measured again this frame: it was not
+/// shown last frame, or it shows other rows than it did.
+fn needs_sizing_pass(ctx: &egui::Context, id: egui::Id, rows: &[Row<'_>]) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for row in rows {
+        (row.title, row.chord, row.unavailable, row.submenu).hash(&mut hasher);
+    }
+    let rows_key = hasher.finish();
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let shown = ctx.memory(|memory| memory.areas().visible_last_frame(&layer));
+    let key = id.with("rows");
+    let same_rows = ctx.data_mut(|data| {
+        let last = data.get_temp::<u64>(key);
+        data.insert_temp(key, rows_key);
+        last == Some(rows_key)
+    });
+    let resize = !shown || !same_rows;
+    if resize {
+        log::debug!("actions_menu: measuring {id:?} for {} rows", rows.len());
+    }
+    resize
 }
 
 pub(crate) fn show(

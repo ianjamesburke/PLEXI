@@ -315,3 +315,43 @@ fn screenshot_actions_menu_on_explorer_row() {
             .expect("render failed");
     }
 }
+
+/// The Actions button's full menu shows every row when the screen has room
+/// below it (stint 1965 item 5), also after the shorter row menu was open:
+/// it is not cut to the size an earlier menu had.
+#[test]
+fn screenshot_actions_button_menu_shows_every_row_when_there_is_room() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 900.0);
+    let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(pane).unwrap();
+    h.run_steps(2);
+    ctrl_enter(&mut h);
+    assert!(menu_ids(&mut h).is_some(), "the row menu opened");
+    press(&mut h, egui::Key::Escape);
+    assert_eq!(menu_ids(&mut h), None);
+    h.harness().get_by_label("Actions \u{2304}").click();
+    h.run_steps(4);
+    let titles: Vec<String> = h.with_app(|app| {
+        app.actions_menu
+            .as_ref()
+            .expect("the Actions button opened the menu")
+            .entries
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect()
+    });
+    assert!(
+        titles.len() > 8,
+        "the full menu has more than 8 rows: {titles:?}"
+    );
+    h.save_screenshot(&evidence_png!())
+        .expect("render the Actions menu");
+    for title in &titles {
+        let whole = h.harness().output().shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text)
+                if text.galley.text() == title
+                    && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))
+        });
+        assert!(whole, "{title:?} must be on screen, unclipped");
+    }
+}
