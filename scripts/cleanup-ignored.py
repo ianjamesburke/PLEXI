@@ -11,10 +11,11 @@ GENERATED_DIRS = {('target',), ('assets', 'python')}
 # lane root or anywhere under these directories.
 CACHE_NAMES = {'__pycache__', '.venv', '.pytest_cache', '.mypy_cache'}
 CACHE_ROOTS = {'plugins', 'sdk', 'scripts'}
-# Lane scratch that dies with the lane: run output (command logs, agent notes)
-# and the stint CLI's empty lock. Tasks and a writer journal are not scratch.
+# Lane scratch that dies with the lane: run output (command logs, agent notes),
+# the stint CLI's empty lock and the lane's local Codex settings, which agent
+# tooling writes. Tasks and a writer journal are not scratch.
 SCRATCH_DIRS = {(STINT, 'runs')}
-SCRATCH_FILES = {(STINT, 'writer.lock')}
+SCRATCH_FILES = {(STINT, 'writer.lock'), ('.codex', 'config.toml')}
 
 
 def disposable(root: Path, entry: str) -> bool:

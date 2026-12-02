@@ -161,10 +161,13 @@ class Reap(unittest.TestCase):
         self.assertEqual(self.removal_targets(), [])
 
     def test_run_output_and_the_stint_lock_never_keep_a_lane(self):
+        self.tracked_dirs('.codex')
         path = self.merged_worktree('feature/8-runs')
         self.ignored_file(path, '.stint/runs/logs/pr-install-1.log')
         self.ignored_file(path, '.stint/runs/8-design.md')
         (path / '.stint/writer.lock').write_text('')
+        self.exclude('.codex/config.toml\n')
+        self.ignored_file(path, '.codex/config.toml')
         out = self.reap()
         self.assertIn('reap  feature/8-runs', out)
         self.assertEqual(self.removal_targets(), [str(path)])
