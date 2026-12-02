@@ -556,14 +556,19 @@ fn check_mode_then_copy(
 
 /// A pasted file has exactly the source's permission bits from the moment
 /// it exists, so a private file is never readable by others while it copies,
-/// and a read-only source still copies. Under `umask 077` a create that let
-/// the umask narrow the mode fails here (stint 1510).
+/// and a read-only source still copies. A create that let the umask narrow
+/// the mode fails here: 0o666 under the default umask 022, every source
+/// under umask 077 (stint 1510).
 #[test]
 fn exclusive_copy_creates_the_file_with_the_source_mode() {
     use std::os::unix::fs::PermissionsExt;
     let src = tempfile::tempdir().expect("src");
     let dst = tempfile::tempdir().expect("dst");
-    let sources = [("secret.txt", 0o640), ("readonly.txt", 0o444)];
+    let sources = [
+        ("secret.txt", 0o640),
+        ("readonly.txt", 0o444),
+        ("shared.txt", 0o666),
+    ];
     for (name, mode) in sources {
         let path = src.path().join(name);
         std::fs::write(&path, name.as_bytes()).expect("write");
