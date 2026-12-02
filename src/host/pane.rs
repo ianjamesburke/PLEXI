@@ -2631,10 +2631,11 @@ impl ViewRuntime {
         }
     }
 
-    /// Where the actions menu opens for the keyboard route.
-    pub fn actions_anchor(&self) -> Option<egui::Pos2> {
+    /// Where the actions menu opens for the keyboard route, and which
+    /// commands it lists.
+    pub fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, crate::host::keys::ViewCommandSet)> {
         match self {
-            ViewRuntime::Builtin(app) => app.actions_anchor(),
+            ViewRuntime::Builtin(app) => app.keyboard_actions_menu(),
             ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,
         }
     }

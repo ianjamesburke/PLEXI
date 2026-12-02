@@ -906,10 +906,11 @@ impl PlexiApp {
                 ViewCommand::ShowActions {
                     pane_id: Some(pane_id),
                     at,
+                    set,
                 } => self.open_actions_menu(
                     pane_id,
                     crate::app::actions_menu::MenuRoute::Pointer,
-                    Some(at),
+                    Some((at, set)),
                 ),
                 ViewCommand::ShowActions { pane_id: None, .. } => {
                     log::warn!("actions_menu: right-click request missing source pane")
@@ -1481,10 +1482,11 @@ impl PlexiApp {
                             pane_id: Some(pane_id),
                         });
                     }
-                    ViewCommand::ShowActions { at, .. } => {
+                    ViewCommand::ShowActions { at, set, .. } => {
                         deferred.push(ViewCommand::ShowActions {
                             pane_id: Some(pane_id),
                             at,
+                            set,
                         });
                     }
                     ViewCommand::Fleet(_)

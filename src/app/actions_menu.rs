@@ -8,7 +8,7 @@
 //! to them as before (`PlexiApp::show_actions_exempt`).
 
 use super::{FocusKind, PlexiApp};
-use crate::host::keys::{Action, DiscoveredCommand, ViewCommandKind};
+use crate::host::keys::{Action, DiscoveredCommand, ViewCommandKind, ViewCommandSet};
 use plexi_host_model::picker::InputOrigin;
 
 /// How the menu was asked for, for the trace.
@@ -44,7 +44,7 @@ impl MenuEntry {
     fn new(command: DiscoveredCommand) -> Self {
         Self {
             command_id: command.action.command_id().into_owned(),
-            title: command.name.into_owned(),
+            title: command.menu_name.unwrap_or(command.name).into_owned(),
             chord: command.chord.map(crate::ui::shortcuts::egui_chord_label),
             unavailable: command.unavailable,
             action: command.action,
@@ -99,13 +99,14 @@ impl PlexiApp {
             || ctx.egui_wants_keyboard_input()
     }
 
-    /// Open the menu for the view in `pane_id`. `anchor` is the clicked
-    /// point; the keyboard route asks the view where its selection is.
+    /// Open the menu for the view in `pane_id`. `at` is the clicked point
+    /// and the commands the clicked control lists; the keyboard route asks
+    /// the view where its selection is and which menu that means.
     pub(crate) fn open_actions_menu(
         &mut self,
         pane_id: u64,
         route: MenuRoute,
-        anchor: Option<egui::Pos2>,
+        at: Option<(egui::Pos2, ViewCommandSet)>,
     ) {
         if let Some(top) = self.focus_stack.top() {
             log::info!(
@@ -124,17 +125,17 @@ impl PlexiApp {
         };
         let kind = view.manifest_id.clone();
         let name = view.name.clone();
-        let anchor = anchor
-            .or_else(|| view.runtime.actions_anchor())
-            .or_else(|| {
-                self.visible_pane_rect(pane_id).map(|rect| {
+        let (anchor, set) = at
+            .or_else(|| view.runtime.keyboard_actions_menu())
+            .unwrap_or_else(|| {
+                let corner = self.visible_pane_rect(pane_id).map(|rect| {
                     rect.left_top()
                         + egui::vec2(crate::ui::style::SPACE_MD, crate::ui::style::SPACE_MD)
-                })
-            })
-            .unwrap_or_default();
+                });
+                (corner.unwrap_or_default(), ViewCommandSet::All)
+            });
         let entries: Vec<_> = self
-            .pane_view_commands(pane_id)
+            .pane_view_commands(pane_id, set)
             .into_iter()
             .map(MenuEntry::new)
             .collect();
@@ -156,8 +157,9 @@ impl PlexiApp {
         };
         menu.step(true);
         log::info!(
-            "actions_menu: opened view={kind} pane={pane_id} route={} commands={}",
+            "actions_menu: opened view={kind} pane={pane_id} route={} set={} commands={}",
             route.name(),
+            set.name(),
             menu.entries.len()
         );
         self.actions_menu = Some(menu);

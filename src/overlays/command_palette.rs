@@ -1155,19 +1155,30 @@ impl PlexiApp {
                 invoking.and_then(|focus| focus.pane_id),
             ));
         }
-        let registered = discover_commands(
+        let host_commands: Vec<_> = discover_commands(
             self.registries.view_for_root(rescan_cwd),
             focused_workspace_root.as_deref(),
             &self.palette_commands,
         )
-        .chain(self.palette_sources.view_commands.iter().flatten().cloned());
+        .collect();
+        let view_commands = self.palette_sources.view_commands.iter().flatten().cloned();
+        // Ranking is stable, so insertion order breaks ties. With a query the
+        // invoking view's commands lead, so an equal match for what the
+        // person is looking at comes first: `rename` in an Explorer lists
+        // Rename file above Rename pane (stint 1938). The empty palette keeps
+        // the host's commands first.
+        let registered: Vec<_> = if query.is_empty() {
+            host_commands.into_iter().chain(view_commands).collect()
+        } else {
+            view_commands.chain(host_commands).collect()
+        };
         // A ready build has a pinned, versioned row. An explicit search can
         // still explain why the restart command is unavailable before then.
         let show_restart = !query.is_empty() && self.update_status.ready().is_none();
         let missing_workspace_config =
             self.palette_config_workspace_root.is_some() && !self.palette_workspace_config_exists;
 
-        entries.extend(registered.filter_map(|mut entry| {
+        entries.extend(registered.into_iter().filter_map(|mut entry| {
             if entry.action == PaletteCommand::RestartToUpdate && !show_restart {
                 return None;
             }
@@ -3931,6 +3942,7 @@ mod tests {
                 search_text: search_text.to_string().into(),
                 chord: None,
                 unavailable: None,
+                menu_name: None,
             },
             vec![chip],
         )

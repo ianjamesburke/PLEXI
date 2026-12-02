@@ -56,7 +56,7 @@ pub(super) fn open_explorer(
     (dir, file, pane)
 }
 
-fn open_palette_with_query(h: &mut PlexiUiHarness, query: &str) {
+pub(super) fn open_palette_with_query(h: &mut PlexiUiHarness, query: &str) {
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
     h.run_steps(2);
@@ -79,7 +79,7 @@ fn copy_path_target(
     app: &mut crate::app::PlexiApp,
     pane: u64,
 ) -> crate::host::keys::ViewCommandTarget {
-    app.pane_view_commands(pane)
+    app.pane_view_commands(pane, crate::host::keys::ViewCommandSet::All)
         .into_iter()
         .find_map(|command| match command.action {
             Action::RunViewCommand(target) if target.command == "explorer/copy-path" => {

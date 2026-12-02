@@ -503,7 +503,7 @@ fn typed_query_after_scrolling_shows_the_selected_row() {
 // ── Real terminals (carried from #3297) ────────────────────────────────────
 
 /// Prints READY, then reads and discards input.
-const PLAIN: &str = "printf 'READY\\n'; exec cat >/dev/null";
+pub(super) const PLAIN: &str = "printf 'READY\\n'; exec cat >/dev/null";
 /// Asks for X10/normal mouse reports first.
 const MOUSE: &str = "printf '\\033[?1000hREADY\\n'; exec cat >/dev/null";
 /// Leaves several screens of scrollback.
@@ -522,7 +522,7 @@ fn install(h: &mut PlexiUiHarness, pane: PaneId, content: Pane) {
     });
 }
 
-fn add_terminal(h: &mut PlexiUiHarness, script: &str) -> PaneId {
+pub(super) fn add_terminal(h: &mut PlexiUiHarness, script: &str) -> PaneId {
     let (pane, terminal) = h.with_app_mut(|app| {
         let pane = app.host.alloc_pane_id();
         let terminal = TerminalPane::fixture(

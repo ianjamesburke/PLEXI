@@ -197,7 +197,8 @@ pub(crate) use command_registry::commands;
 mod command_discovery;
 pub(crate) use command_discovery::{
     builtin_view_commands, discover_commands, plugin_view_commands, DiscoveredCommand,
-    ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandTarget, ViewCommands,
+    ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandSet, ViewCommandTarget,
+    ViewCommands,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

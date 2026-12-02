@@ -40,6 +40,8 @@ pub enum ViewCommand {
     ShowActions {
         pane_id: Option<u64>,
         at: egui::Pos2,
+        /// The item menu or the view's whole Actions menu (stint 1938).
+        set: crate::host::keys::ViewCommandSet,
     },
     /// The person changed the shared Explorer preferences in one Explorer.
     SetExplorerPrefs(crate::file_browser::ExplorerPrefs),
@@ -582,10 +584,12 @@ pub trait View: Send {
         Err(format!("{id} is not a command of this view."))
     }
 
-    /// Where the actions menu opens for the keyboard route (stint 1940): the
-    /// selected item's on-screen position. `None` opens it at the pane's
-    /// top-left corner.
-    fn actions_anchor(&self) -> Option<egui::Pos2> {
+    /// Where the actions menu opens for the keyboard route, and which of
+    /// the view's commands it lists: at the selected item with the commands
+    /// that act on it (stint 1940), or, with nothing selected, the view's
+    /// whole menu at its Actions control (stint 1938). `None` opens every
+    /// command at the pane's top-left corner.
+    fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, crate::host::keys::ViewCommandSet)> {
         None
     }
 

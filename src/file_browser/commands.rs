@@ -18,6 +18,8 @@ enum Verb {
     CopyPath,
     MoveToTrash,
     RevealInFinder,
+    OpenWithDefault,
+    Rename,
     ToggleHidden,
     SortBy(ColumnId),
     QuickLook,
@@ -35,26 +37,34 @@ impl Verb {
             Self::MoveToTrash => FileBrowserAction::MoveToTrash,
             Self::ToggleHidden => FileBrowserAction::ToggleHidden,
             Self::QuickLook => FileBrowserAction::ToggleQuickLook,
-            Self::RevealInFinder | Self::SortBy(_) => return None,
+            Self::Rename => FileBrowserAction::Rename,
+            Self::RevealInFinder | Self::OpenWithDefault | Self::SortBy(_) => return None,
         })
     }
 
-    fn needs_selection(self) -> bool {
-        matches!(
-            self,
+    /// Acts on the selected items, so the row menu lists it; the rest act
+    /// on the folder and are in the Actions menu and Cmd+P only.
+    fn on_selection(self) -> bool {
+        match self {
             Self::Copy
-                | Self::Cut
-                | Self::CopyPath
-                | Self::MoveToTrash
-                | Self::RevealInFinder
-                | Self::QuickLook
-        )
+            | Self::Cut
+            | Self::CopyPath
+            | Self::MoveToTrash
+            | Self::RevealInFinder
+            | Self::OpenWithDefault
+            | Self::Rename
+            | Self::QuickLook => true,
+            Self::Paste | Self::ToggleHidden | Self::SortBy(_) => false,
+        }
     }
 }
 
 struct ExplorerCommand {
     id: &'static str,
+    /// The Cmd+P title.
     title: &'static str,
+    /// The label in the Explorer's own menus; the title unless set.
+    menu_title: &'static str,
     description: &'static str,
     search_text: &'static str,
     verb: Verb,
@@ -70,13 +80,21 @@ const fn command(
     ExplorerCommand {
         id,
         title,
+        menu_title: title,
         description,
         search_text,
         verb,
     }
 }
 
-/// Every Explorer command, in palette order.
+impl ExplorerCommand {
+    const fn in_menus_as(self, menu_title: &'static str) -> Self {
+        Self { menu_title, ..self }
+    }
+}
+
+/// Every Explorer command, in palette and menu order: the selection's
+/// commands, then the folder's.
 const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
     command(
         "explorer/copy",
@@ -106,12 +124,22 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "explorer files copy path clipboard location",
         Verb::CopyPath,
     ),
+    // "Rename file" reads apart from the host's Rename pane and Rename
+    // context in Cmd+P; the Explorer's own menus say "Rename".
     command(
-        "explorer/move-to-trash",
-        "Move to Trash",
-        "Move the selected items to the Trash after confirming",
-        "explorer files move to trash delete remove bin",
-        Verb::MoveToTrash,
+        "explorer/rename",
+        "Rename file",
+        "Rename the selected item",
+        "rename file rename folder explorer files name",
+        Verb::Rename,
+    )
+    .in_menus_as("Rename"),
+    command(
+        "explorer/open-with-default",
+        "Open With Default App",
+        "Open the selected items in their default macOS apps",
+        "explorer files open with default app external",
+        Verb::OpenWithDefault,
     ),
     command(
         "explorer/reveal-in-finder",
@@ -119,6 +147,20 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "Show the selected items in Finder",
         "explorer files reveal in finder show locate",
         Verb::RevealInFinder,
+    ),
+    command(
+        "explorer/quick-look",
+        "Quick Look",
+        "Preview the selected item",
+        "explorer files quick look preview peek",
+        Verb::QuickLook,
+    ),
+    command(
+        "explorer/move-to-trash",
+        "Move to Trash",
+        "Move the selected items to the Trash after confirming",
+        "explorer files move to trash delete remove bin",
+        Verb::MoveToTrash,
     ),
     command(
         "explorer/toggle-hidden",
@@ -176,16 +218,10 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "explorer files sort order by permissions",
         Verb::SortBy(ColumnId::Permissions),
     ),
-    command(
-        "explorer/quick-look",
-        "Quick Look",
-        "Preview the selected item",
-        "explorer files quick look preview peek",
-        Verb::QuickLook,
-    ),
 ];
 
 const SELECT_FIRST: &str = "Select an item first";
+const SELECT_ONE: &str = "Select one item to rename";
 const COPY_FIRST: &str = "Copy or cut an item first";
 
 /// The chord of `action`'s first `EXPLORER_KEYS` row.
@@ -201,8 +237,10 @@ fn chord(action: &FileBrowserAction) -> Option<(egui::Modifiers, egui::Key)> {
 
 impl FileBrowserView {
     fn command_unavailable(&self, verb: Verb, scope: &ViewCommandScope) -> Option<&'static str> {
-        if verb.needs_selection() && scope.selection.is_empty() {
+        if verb.on_selection() && scope.selection.is_empty() {
             Some(SELECT_FIRST)
+        } else if verb == Verb::Rename && scope.selection.len() > 1 {
+            Some(SELECT_ONE)
         } else if verb == Verb::Paste && self.operation_clipboard.is_none() {
             Some(COPY_FIRST)
         } else {
@@ -220,6 +258,8 @@ impl FileBrowserView {
             .map(|command| ViewCommandOffer {
                 id: command.id,
                 title: command.title,
+                menu_title: command.menu_title,
+                on_selection: command.verb.on_selection(),
                 description: command.description,
                 search_text: command.search_text,
                 chord: command.verb.key_action().as_ref().and_then(chord),
@@ -275,6 +315,16 @@ impl FileBrowserView {
                     self.execute_intent(FileExplorerIntent::Reveal { path })?;
                 }
             }
+            Verb::OpenWithDefault => {
+                for path in paths {
+                    self.execute_intent(FileExplorerIntent::OpenWithDefault { path })?;
+                }
+            }
+            Verb::Rename => {
+                let target = paths.first().cloned().unwrap_or_default();
+                self.select_captured(title, &target)?;
+                self.open_rename_modal();
+            }
             Verb::ToggleHidden => {
                 self.change_prefs(|prefs| prefs.show_hidden = !prefs.show_hidden);
             }
@@ -285,17 +335,78 @@ impl FileBrowserView {
                     Some(path) if paths.contains(&path) => path,
                     _ => paths.first().cloned().unwrap_or_default(),
                 };
-                self.select_path(&target);
-                if self.selected_entry().map(|entry| &entry.path) != Some(&target) {
-                    return Err(format!(
-                        "{title} is unavailable: {} is no longer in this folder.",
-                        target.display()
-                    ));
-                }
+                self.select_captured(title, &target)?;
                 self.dismiss_quick_look();
                 self.toggle_quick_look();
             }
         }
         Ok(())
+    }
+
+    /// Make the captured `target` the selected entry for a command that
+    /// acts on the selected entry, refusing when it left the folder.
+    fn select_captured(&mut self, title: &str, target: &std::path::Path) -> Result<(), String> {
+        self.select_path(target);
+        if self.selected_entry().map(|entry| entry.path.as_path()) != Some(target) {
+            return Err(format!(
+                "{title} is unavailable: {} is no longer in this folder.",
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::view_trait::View;
+    use plexi_protocol::ArtifactOpenMode;
+
+    /// The `(path, mode)` of every `OpenArtifact` the view queued.
+    fn opened(view: &mut FileBrowserView) -> Vec<(String, ArtifactOpenMode)> {
+        view.take_pending_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::app::view_trait::ViewCommand::OpenArtifact { path, mode, .. } => {
+                    Some((path, mode))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Stint 1938 (absorbs 1781): with several entries selected, Reveal in
+    /// Finder and Open With Default act on each, not only the primary one.
+    #[test]
+    fn reveal_and_open_with_default_act_on_every_selected_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["alpha.txt", "bravo.txt", "charlie.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+        }
+        let mut view = FileBrowserView::new(dir.path().to_path_buf());
+        view.refresh();
+        view.select_all_visible();
+        let scope = view.explorer_commands().scope;
+        assert_eq!(scope.selection.len(), 3);
+
+        for (id, mode) in [
+            (
+                "explorer/reveal-in-finder",
+                ArtifactOpenMode::RevealInFinder,
+            ),
+            (
+                "explorer/open-with-default",
+                ArtifactOpenMode::OpenWithDefault,
+            ),
+        ] {
+            view.run_explorer_command(id, &scope).expect(id);
+            let expected: Vec<_> = scope
+                .selection
+                .iter()
+                .map(|path| (path.to_string_lossy().to_string(), mode))
+                .collect();
+            assert_eq!(opened(&mut view), expected, "{id}");
+        }
     }
 }

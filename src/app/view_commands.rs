@@ -9,7 +9,7 @@
 use super::PlexiApp;
 use crate::host::keys::{
     builtin_view_commands, plugin_view_commands, DiscoveredCommand, ViewCommandKind,
-    ViewCommandTarget,
+    ViewCommandSet, ViewCommandTarget,
 };
 use crate::host::pane::{ViewPane, ViewRuntime};
 use crate::host::wasm_python::OutboundEventError;
@@ -33,7 +33,7 @@ impl PlexiApp {
             if let Some(view) = self.view_pane(pane) {
                 seen.insert(view.manifest_id.clone());
             }
-            commands = self.pane_view_commands(pane);
+            commands = self.pane_view_commands(pane, ViewCommandSet::All);
         }
         let mut views: Vec<_> = self
             .windows
@@ -62,15 +62,23 @@ impl PlexiApp {
         commands
     }
 
-    /// Every command the view in `pane_id` offers, bound to that view and its
-    /// current selection: what a menu opened on that view lists. Each entry
-    /// carries its title, chord and any unavailability reason; dispatch its
-    /// `action` to run it.
-    pub(crate) fn pane_view_commands(&mut self, pane_id: u64) -> Vec<DiscoveredCommand> {
+    /// The commands in `set` the view in `pane_id` offers, bound to that
+    /// view and its current selection: what a menu opened on that view
+    /// lists. Each entry carries its title, chord and any unavailability
+    /// reason; dispatch its `action` to run it. A plugin's manifest commands
+    /// declare no selection, so only `All` lists them.
+    pub(crate) fn pane_view_commands(
+        &mut self,
+        pane_id: u64,
+        set: ViewCommandSet,
+    ) -> Vec<DiscoveredCommand> {
         let Some(view) = self.view_pane(pane_id) else {
             return Vec::new();
         };
-        let mut commands = builtin_commands(view);
+        let mut commands = builtin_commands(view, set);
+        if set == ViewCommandSet::Selection {
+            return commands;
+        }
         let (incarnation, plugin_id, root) = (
             view.incarnation,
             view.manifest_id.clone(),
@@ -178,14 +186,14 @@ impl PlexiApp {
     }
 }
 
-/// A built-in view's commands, bound to it.
-fn builtin_commands(view: &ViewPane) -> Vec<DiscoveredCommand> {
+/// A built-in view's commands in `set`, bound to it.
+fn builtin_commands(view: &ViewPane, set: ViewCommandSet) -> Vec<DiscoveredCommand> {
     let ViewRuntime::Builtin(runtime) = &view.runtime else {
         return Vec::new();
     };
     runtime
         .commands()
-        .map(|commands| builtin_view_commands(commands, view.id, view.incarnation))
+        .map(|commands| builtin_view_commands(commands, view.id, view.incarnation, set))
         .unwrap_or_default()
 }
 

@@ -6,23 +6,23 @@ use super::view_commands::{explorer, open_explorer};
 use super::*;
 use crate::app::FocusKind;
 
-fn ctrl_enter(h: &mut PlexiUiHarness) {
+pub(super) fn ctrl_enter(h: &mut PlexiUiHarness) {
     h.harness()
         .key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
     h.run_steps(3);
 }
 
-fn press(h: &mut PlexiUiHarness, key: egui::Key) {
+pub(super) fn press(h: &mut PlexiUiHarness, key: egui::Key) {
     h.harness().key_press(key);
     h.run_steps(3);
 }
 
-fn menu_ids(h: &mut PlexiUiHarness) -> Option<Vec<String>> {
+pub(super) fn menu_ids(h: &mut PlexiUiHarness) -> Option<Vec<String>> {
     h.with_app(|app| app.actions_menu.as_ref().map(|menu| menu.command_ids()))
 }
 
 /// Right-click at `at` through the real pointer path.
-fn right_click(h: &mut PlexiUiHarness, at: egui::Pos2) {
+pub(super) fn right_click(h: &mut PlexiUiHarness, at: egui::Pos2) {
     let input = h.harness().input_mut();
     input.events.push(egui::Event::PointerMoved(at));
     for pressed in [true, false] {
@@ -36,9 +36,9 @@ fn right_click(h: &mut PlexiUiHarness, at: egui::Pos2) {
     h.run_steps(3);
 }
 
-fn selected_row_center(h: &mut PlexiUiHarness, pane: u64) -> egui::Pos2 {
+pub(super) fn selected_row_center(h: &mut PlexiUiHarness, pane: u64) -> egui::Pos2 {
     h.with_app_mut(|app| {
-        let anchor = crate::app::view_trait::View::actions_anchor(explorer(app, pane))
+        let (anchor, _) = crate::app::view_trait::View::keyboard_actions_menu(explorer(app, pane))
             .expect("the selected row was drawn");
         // The anchor sits on the row's bottom edge; aim inside the row.
         anchor - egui::vec2(0.0, crate::ui::style::SPACE_SM)
@@ -54,7 +54,7 @@ fn ctrl_enter_and_right_click_open_the_same_menu() {
     h.focus_pane(pane).unwrap();
     h.run_steps(2);
     let expected: Vec<String> = h.with_app_mut(|app| {
-        app.pane_view_commands(pane)
+        app.pane_view_commands(pane, crate::host::keys::ViewCommandSet::Selection)
             .iter()
             .map(|command| command.action.command_id().into_owned())
             .collect()
@@ -110,7 +110,7 @@ fn down_then_enter_runs_the_highlighted_command_on_the_captured_target() {
     assert_eq!(
         cursor_id(&mut h).as_deref(),
         Some("explorer/copy-path"),
-        "Paste is disabled (nothing copied) and is skipped"
+        "Paste acts on the folder, so the row menu does not list it"
     );
 
     let logs = crate::testing::test_log::capture();

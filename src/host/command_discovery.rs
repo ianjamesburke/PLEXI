@@ -16,6 +16,10 @@ pub(crate) struct DiscoveredCommand {
     pub chord: Option<(egui::Modifiers, egui::Key)>,
     /// Why the captured target cannot run it; the row stays searchable.
     pub unavailable: Option<&'static str>,
+    /// The shorter label a view's own menu shows, where the palette needs
+    /// the longer `name` to read apart from host commands ("Rename" for
+    /// "Rename file").
+    pub menu_name: Option<Cow<'static, str>>,
 }
 
 impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
@@ -27,6 +31,7 @@ impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
             search_text: entry.search_text.into(),
             chord: None,
             unavailable: None,
+            menu_name: None,
         }
     }
 }
@@ -46,6 +51,7 @@ impl DiscoveredCommand {
                 .into(),
             chord: None,
             unavailable: None,
+            menu_name: None,
         })
     }
 
@@ -69,6 +75,7 @@ impl DiscoveredCommand {
             description: description.into(),
             chord: None,
             unavailable: None,
+            menu_name: None,
         }
     }
 }
@@ -120,10 +127,33 @@ pub struct ViewCommandScope {
     pub(crate) selection: Vec<std::path::PathBuf>,
 }
 
+/// Which of a view's commands a list wants (stint 1938).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewCommandSet {
+    /// Every command: Cmd+P and a view's Actions menu.
+    All,
+    /// Only those that act on the selected items: the menu on an item.
+    Selection,
+}
+
+impl ViewCommandSet {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Selection => "selection",
+        }
+    }
+}
+
 /// One command a built-in view offers for its current state.
 pub(crate) struct ViewCommandOffer {
     pub id: &'static str,
+    /// The palette title.
     pub title: &'static str,
+    /// The label in the view's own menus.
+    pub menu_title: &'static str,
+    /// Acts on the selected items, so the item menu lists it.
+    pub on_selection: bool,
     pub description: &'static str,
     pub search_text: &'static str,
     pub chord: Option<(egui::Modifiers, egui::Key)>,
@@ -138,12 +168,13 @@ pub(crate) struct ViewCommands {
     pub offers: Vec<ViewCommandOffer>,
 }
 
-/// The commands a built-in view offers, bound to that view and the scope
-/// it reported.
+/// The commands in `set` a built-in view offers, bound to that view and the
+/// scope it reported.
 pub(crate) fn builtin_view_commands(
     commands: ViewCommands,
     pane_id: u64,
     incarnation: ViewIncarnation,
+    set: ViewCommandSet,
 ) -> Vec<DiscoveredCommand> {
     let ViewCommands {
         owner,
@@ -152,6 +183,7 @@ pub(crate) fn builtin_view_commands(
     } = commands;
     offers
         .into_iter()
+        .filter(|offer| set == ViewCommandSet::All || offer.on_selection)
         .map(|offer| DiscoveredCommand {
             action: Action::RunViewCommand(ViewCommandTarget {
                 command: offer.id.to_owned(),
@@ -168,6 +200,7 @@ pub(crate) fn builtin_view_commands(
             search_text: offer.search_text.into(),
             chord: offer.chord,
             unavailable: offer.unavailable,
+            menu_name: (offer.menu_title != offer.title).then_some(offer.menu_title.into()),
         })
         .collect()
 }
@@ -202,6 +235,7 @@ pub(crate) fn plugin_view_commands(
                 .into(),
             chord: None,
             unavailable: None,
+            menu_name: None,
         })
 }
 

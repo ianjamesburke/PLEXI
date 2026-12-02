@@ -14,6 +14,7 @@ pub use intent::{
 };
 
 use crate::app::view_trait::{View, ViewCommand, ViewRenderContext};
+use crate::host::keys::ViewCommandSet;
 use plexi_protocol::ArtifactOpenMode;
 use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::list;
@@ -51,6 +52,8 @@ const INSPECTOR_MIN_PANEL_WIDTH: f32 = 220.0;
 const INSPECTOR_SPLITTER_W: f32 = 7.0;
 const QUICK_LOOK_TEXT_LINES: usize = 24;
 const PALETTE_MAX_VISIBLE_CANDIDATES: usize = 5;
+const VIEW_LABEL: &str = "View \u{2304}";
+const ACTIONS_LABEL: &str = "Actions \u{2304}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -493,6 +496,9 @@ pub struct FileBrowserView {
     /// Where the selected row was last drawn: the actions menu's keyboard
     /// anchor (stint 1940).
     selected_row_rect: Option<egui::Rect>,
+    /// Where the toolbar's Actions button was last drawn: the keyboard
+    /// anchor with nothing selected (stint 1938).
+    actions_button_rect: Option<egui::Rect>,
     /// Remembers which entry was selected when leaving a directory,
     /// so navigating back restores the selection.
     directory_selection_memory: std::collections::HashMap<PathBuf, String>,
@@ -764,6 +770,7 @@ impl FileBrowserView {
             pending_cmds: Vec::new(),
             pending_scroll: false,
             selected_row_rect: None,
+            actions_button_rect: None,
             directory_selection_memory: std::collections::HashMap::new(),
             in_search: false,
             pending_search_open: None,
@@ -2437,12 +2444,22 @@ impl FileBrowserView {
         None
     }
 
-    /// Ask the host for the actions menu at the right-clicked point.
+    /// Ask the host for the row menu at the right-clicked point.
     fn request_actions_menu(&mut self, response: &egui::Response) {
         let at = response
             .interact_pointer_pos()
             .unwrap_or_else(|| response.rect.left_bottom());
-        self.pending_cmds.push(ViewCommand::ShowActions { pane_id: None, at });
+        self.pending_cmds.push(ViewCommand::ShowActions {
+            pane_id: None,
+            at,
+            set: ViewCommandSet::Selection,
+        });
+    }
+
+    /// Where the Actions menu opens under the toolbar button: right-aligned
+    /// to it, so it stays over this pane.
+    fn actions_button_anchor(button: egui::Rect) -> egui::Pos2 {
+        egui::pos2(button.right() - style::ACTIONS_MENU_W, button.bottom())
     }
 
     fn draw_details_table(
@@ -3308,9 +3325,16 @@ impl FileBrowserView {
         let font_size = self.font_size;
         let font_id = egui::FontId::monospace(font_size);
 
+        let toolbar_button = |label| {
+            crate::ui::button::KitButton::new(label, colors)
+                .kind(crate::ui::button::ButtonKind::Secondary)
+                .size(crate::ui::button::ButtonSize::Sm)
+        };
         ui.horizontal(|ui| {
-            let view_reserve = 72.0 * self.font_scale();
-            let max_breadcrumb_w = (ui.available_width() - view_reserve).max(48.0);
+            let buttons_reserve = toolbar_button(VIEW_LABEL).natural_width(ui)
+                + toolbar_button(ACTIONS_LABEL).natural_width(ui)
+                + style::SPACE_MD;
+            let max_breadcrumb_w = (ui.available_width() - buttons_reserve).max(48.0);
             let segments = Self::breadcrumb_segments(&self.cwd);
 
             let measure = |ui: &egui::Ui, s: &str| -> f32 {
@@ -3392,11 +3416,7 @@ impl FileBrowserView {
                 // Hand-rolled expansion of `ui.menu_button` (egui's
                 // `stationary_menu_impl`): a kit button toggles the popup.
                 let bar_id = ui.id().with("view_menu");
-                let menu_button = ui.add(
-                    crate::ui::button::KitButton::new("View \u{2304}", colors)
-                        .kind(crate::ui::button::ButtonKind::Secondary)
-                        .size(crate::ui::button::ButtonSize::Sm),
-                );
+                let menu_button = ui.add(toolbar_button(VIEW_LABEL));
                 let set_open = menu_button
                     .clicked()
                     .then_some(egui::SetOpenCommand::Toggle);
@@ -3432,6 +3452,18 @@ impl FileBrowserView {
                             }
                         }
                     });
+                // Every Explorer command in the host actions menu (stint
+                // 1938), there even in an empty folder.
+                let actions_button = ui.add(toolbar_button(ACTIONS_LABEL));
+                self.actions_button_rect = Some(actions_button.rect);
+                if actions_button.clicked() {
+                    log::info!("file_browser: Actions button pressed");
+                    self.pending_cmds.push(ViewCommand::ShowActions {
+                        pane_id: None,
+                        at: Self::actions_button_anchor(actions_button.rect),
+                        set: ViewCommandSet::All,
+                    });
+                }
             });
         });
 
@@ -3869,6 +3901,20 @@ impl FileBrowserView {
             Some(PendingFileOperation::MoveToTrash { paths }) => Some(paths.clone()),
             None => None,
         }
+    }
+
+    /// The entry an open Rename dialog renames.
+    #[cfg(test)]
+    pub(crate) fn rename_target(&self) -> Option<PathBuf> {
+        self.rename_path.clone()
+    }
+
+    /// The paths a Copy or Cut staged for Paste.
+    #[cfg(test)]
+    pub(crate) fn staged_paths(&self) -> Option<Vec<PathBuf>> {
+        self.operation_clipboard
+            .as_ref()
+            .map(|clipboard| clipboard.paths.clone())
     }
 
     /// Queue the same `OpenArtifact` a user activation (Enter / double-click)
@@ -4392,10 +4438,16 @@ impl View for FileBrowserView {
         Some(self.explorer_commands())
     }
 
-    fn actions_anchor(&self) -> Option<egui::Pos2> {
-        self.selected_row_rect.map(|rect| {
-            egui::pos2(rect.left() + crate::ui::style::SPACE_XL, rect.bottom())
-        })
+    fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, ViewCommandSet)> {
+        match self.selected_row_rect {
+            Some(rect) => Some((
+                egui::pos2(rect.left() + style::SPACE_XL, rect.bottom()),
+                ViewCommandSet::Selection,
+            )),
+            None => self
+                .actions_button_rect
+                .map(|button| (Self::actions_button_anchor(button), ViewCommandSet::All)),
+        }
     }
 
     fn run_command(
