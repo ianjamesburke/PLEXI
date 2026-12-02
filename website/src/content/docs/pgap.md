@@ -930,6 +930,7 @@ Open one file or directory in the Plexi surface that handles it (`plexi file ope
 
 | Field | Type | Required |
 |-------|------|----------|
+| `create` | `boolean` | no |
 | `cwd` | `string?` | no |
 | `from_pane_id` | `integer?` | no |
 | `no_focus` | `boolean` | no |

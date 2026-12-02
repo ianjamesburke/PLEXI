@@ -3,9 +3,11 @@
 //! (`docs/palette-picker.md`, Preview). No egui types: an image arrives as
 //! pixels and the host uploads its texture in `App::logic`.
 
+use crate::editor::highlight::{highlight_text, syntax_name};
 use crate::file_browser::helpers::{
     decode_image_preview, is_image_extension, read_text_preview, TextPreviewError,
 };
+use plexi_host_model::highlight::HighlightSpan;
 use plexi_host_model::picker::{PreviewBody, PreviewRef, RowKey};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -137,6 +139,33 @@ impl Drop for PreviewLoader {
     }
 }
 
+/// The extensions the preview colors, each naming a bundled syntax.
+const HIGHLIGHT_EXTENSIONS: &[&str] = &[
+    "rs", "py", "md", "markdown", "yaml", "yml", "json", "toml", "sh", "bash", "zsh",
+];
+
+/// The syntax name and per-line spans for `text` read from `path`: plain
+/// (`None`, no spans) for any other extension. Runs on the worker thread.
+fn highlight(path: &Path, text: &str) -> (Option<&'static str>, Vec<Vec<HighlightSpan>>) {
+    let Some(extension) = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| HIGHLIGHT_EXTENSIONS.contains(&ext.as_str()))
+    else {
+        return (None, Vec::new());
+    };
+    let Some(language) = syntax_name(&extension) else {
+        log::warn!("palette preview: no bundled syntax for '.{extension}'; showing plain text");
+        return (None, Vec::new());
+    };
+    log::info!(
+        "palette preview: highlighting '{}' as {language}",
+        path.display()
+    );
+    (Some(language), highlight_text(text, &extension))
+}
+
 fn load(request: Request) -> LoadedPreview {
     let Request { row, path, kind } = request;
     let failed = |error: &dyn std::fmt::Display| {
@@ -148,13 +177,18 @@ fn load(request: Request) -> LoadedPreview {
     };
     let (body, pixels) = match kind {
         PreviewRef::Text => match read_text_preview(&path) {
-            Ok(text) => (
-                PreviewBody::Text {
-                    text: text.body,
-                    truncated: text.truncated,
-                },
-                None,
-            ),
+            Ok(text) => {
+                let (language, spans) = highlight(&path, &text.body);
+                (
+                    PreviewBody::Text {
+                        text: text.body,
+                        truncated: text.truncated,
+                        language,
+                        spans,
+                    },
+                    None,
+                )
+            }
             Err(TextPreviewError::Binary) => (PreviewBody::Note("Binary file".to_owned()), None),
             Err(TextPreviewError::Io(error)) => (failed(&error), None),
         },
@@ -226,13 +260,15 @@ mod tests {
         loader.load(RowKey::new("files", "notes"), text, PreviewRef::Text);
         let done = wait(&mut loader);
         assert_ne!(done.read_on, ui_thread, "text read on the calling thread");
-        assert_eq!(
-            done.body,
+        match &done.body {
             PreviewBody::Text {
-                text: "# Title\nbody".to_owned(),
-                truncated: false
+                text, truncated, ..
+            } => {
+                assert_eq!(text, "# Title\nbody");
+                assert!(!truncated);
             }
-        );
+            other => panic!("expected text, got {other:?}"),
+        }
 
         loader.load(RowKey::new("files", "dot"), picture, PreviewRef::Image);
         let done = wait(&mut loader);
@@ -316,5 +352,72 @@ mod tests {
             late[0].body,
             PreviewBody::Note("Preview timed out".to_owned())
         );
+    }
+
+    #[test]
+    fn source_files_arrive_with_language_and_spans_from_the_worker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut loader = loader();
+        for (name, body, language) in [
+            ("a.rs", "fn main() {}\n", "Rust"),
+            ("a.py", "def f():\n    pass\n", "Python"),
+            ("a.md", "# Title\n", "Markdown"),
+            ("a.yaml", "k: v\n", "YAML"),
+            ("a.yml", "k: v\n", "YAML"),
+            ("a.json", "{\"k\": [1, true]}\n", "JSON"),
+            ("a.toml", "[package]\nname = \"x\" # c\n", "TOML"),
+            ("a.sh", "echo \"hi\" # c\n", "Bourne Again Shell (bash)"),
+            (
+                "a.bash",
+                "if true; then ls; fi\n",
+                "Bourne Again Shell (bash)",
+            ),
+            ("a.zsh", "echo $HOME\n", "Bourne Again Shell (bash)"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write");
+            loader.load(RowKey::new("files", name), path, PreviewRef::Text);
+            let done = wait(&mut loader);
+            assert_ne!(done.read_on, thread::current().id());
+            match done.body {
+                PreviewBody::Text {
+                    language: got,
+                    spans,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(got, Some(language), "{name}");
+                    assert_eq!(spans.len(), text.split('\n').count(), "{name}");
+                    assert!(spans.iter().any(|line| !line.is_empty()), "{name}");
+                }
+                other => panic!("{name}: expected text, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn other_extensions_and_long_lines_stay_plain() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut loader = loader();
+        let txt = dir.path().join("a.txt");
+        std::fs::write(&txt, "fn main() {}").expect("write");
+        loader.load(RowKey::new("files", "txt"), txt, PreviewRef::Text);
+        assert_eq!(
+            wait(&mut loader).body,
+            PreviewBody::plain_text("fn main() {}".to_owned(), false)
+        );
+
+        let long = dir.path().join("long.rs");
+        std::fs::write(&long, "x".repeat(3000)).expect("write");
+        loader.load(RowKey::new("files", "long"), long, PreviewRef::Text);
+        match wait(&mut loader).body {
+            PreviewBody::Text {
+                language, spans, ..
+            } => {
+                assert_eq!(language, Some("Rust"));
+                assert!(spans.iter().all(Vec::is_empty), "long line is plain");
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
     }
 }

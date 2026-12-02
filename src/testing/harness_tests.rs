@@ -27304,6 +27304,7 @@ fn reopening_an_open_text_file_reads_no_body() {
             associations: Default::default(),
             cwd: dir.path().to_path_buf(),
             editor_open,
+            creating: false,
         })
     };
     assert!(prepare(false).text.is_some(), "a new editor needs the body");

@@ -151,7 +151,21 @@ impl<'a> ModalShell<'a> {
                 });
         }
 
-        egui::Area::new(self.id.with("overlay"))
+        // An anchored Area places itself from the size it had last frame, so
+        // a modal that changes width (a palette stop that gains a preview)
+        // would draw one frame off-center, spilling toward the side it grew.
+        // Re-run the frame so the anchor sees the new width.
+        let border = style::hairline_border(colors.border);
+        let overlay_id = self.id.with("overlay");
+        let frame_width = content_width + 2.0 * (f32::from(style::MODAL_PADDING_H) + border.width);
+        if self.width > 0.0 {
+            let remembered = ctx.memory(|m| m.area_rect(overlay_id));
+            if remembered.is_some_and(|rect| (rect.width() - frame_width).abs() > 0.5) {
+                ctx.request_discard("modal width changed");
+            }
+        }
+
+        egui::Area::new(overlay_id)
             .anchor(self.anchor, self.offset)
             .order(self.order)
             .fade_in(false)
@@ -165,7 +179,7 @@ impl<'a> ModalShell<'a> {
                 }
                 egui::Frame::new()
                     .fill(colors.bg_sidebar)
-                    .stroke(style::hairline_border(colors.border))
+                    .stroke(border)
                     .corner_radius(style::RADIUS_LG)
                     .shadow(style::elevation_shadow())
                     .inner_margin(egui::Margin::symmetric(
@@ -275,4 +289,48 @@ fn within_width<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui
 
 pub(crate) struct ModalResponse {
     pub(crate) dismissed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One real frame: `Context::run` is a single frame, so a pass the modal
+    /// asks to discard is the only second look it gets. Returns the body's
+    /// rect as drawn by the pass that was kept.
+    fn frame(ctx: &egui::Context, screen: egui::Rect, width: f32) -> egui::Rect {
+        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
+        let mut body = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ModalShell::centered("test_modal")
+                .own_scroll()
+                .width(width)
+                .show(ctx, &colors, |ui| {
+                    ui.set_height(100.0);
+                    ui.set_width(ui.available_width());
+                    body = ui.min_rect();
+                });
+        });
+        body
+    }
+
+    /// A modal that changes width on a later frame is centered on that
+    /// frame, not anchored by the width it had before and spilling right.
+    #[test]
+    fn a_modal_that_widens_is_centered_on_its_first_wide_frame() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0));
+        for _ in 0..3 {
+            frame(&ctx, screen, style::MODAL_WIDTH_PALETTE);
+        }
+        let widened = frame(&ctx, screen, style::MODAL_WIDTH_PALETTE_PREVIEW);
+        assert!(
+            (widened.center().x - screen.center().x).abs() < 1.0,
+            "the widened modal is off-center on its first frame: {widened:?}"
+        );
+    }
 }

@@ -1298,6 +1298,10 @@ pub enum HostRequest {
         placement: Option<OpenPlacement>,
         #[serde(default, skip_serializing_if = "is_false")]
         no_focus: bool,
+        /// Open a missing file as a new, empty text-editor document. The file
+        /// is written on first save. Its parent directory must exist.
+        #[serde(default, skip_serializing_if = "is_false")]
+        create: bool,
         response_file: String,
     },
     /// List items waiting on the human. The host expires due items first.

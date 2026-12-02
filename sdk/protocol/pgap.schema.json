@@ -3164,6 +3164,10 @@
           "additionalProperties": false,
           "description": "Open one file or directory in the Plexi surface that handles it\n(`plexi file open`, `plexi open`). The host resolves a relative `path`\nonce against `cwd`, classifies the target, places the handler beside\nthe anchor pane and answers with one receipt.",
           "properties": {
+            "create": {
+              "description": "Open a missing file as a new, empty text-editor document. The file\nis written on first save. Its parent directory must exist.",
+              "type": "boolean"
+            },
             "cwd": {
               "description": "Working directory of the invoking process. Absent when the CLI\ncould not read it; a relative `path` is then an error.",
               "type": [

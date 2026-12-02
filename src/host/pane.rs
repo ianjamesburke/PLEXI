@@ -3066,7 +3066,7 @@ impl ViewRuntime {
 
     /// Whether a built-in view loaded its document ([`View::document_load`]).
     /// Process plugins report load problems themselves.
-    pub(crate) fn document_load(&self) -> Option<Result<(), String>> {
+    pub(crate) fn document_load(&self) -> Option<crate::app::view_trait::DocumentLoad> {
         match self {
             ViewRuntime::Builtin(app) => app.document_load(),
             ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,

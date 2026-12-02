@@ -227,6 +227,50 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
     stop
 }
 
+/// The fields of the row Enter moved into, under the kept query. The focused
+/// field is the picker's one text field (`id`), so editing and input order
+/// stay the field's; the others show their values and take no focus.
+pub(crate) fn form<C: Clone + Eq + std::fmt::Debug>(
+    ui: &mut egui::Ui,
+    state: &PickerState<C>,
+    draft: &mut String,
+    id: egui::Id,
+    surface: crate::ui::focus::SurfaceKey,
+    colors: &Colors,
+) {
+    let Some(form) = state.form() else {
+        return;
+    };
+    let shown = |ui: &mut egui::Ui, salt: egui::Id, hint: &str, value: &str| {
+        let mut value = value.to_owned();
+        ui.add_enabled_ui(false, |ui| {
+            TextField::singleline(salt, hint).show(ui, &mut value, colors);
+        });
+    };
+    let placeholder = state.active_stop().placeholder;
+    shown(ui, id.with("kept_query"), placeholder, state.query());
+    if let Some(row) = state.selected_row() {
+        ui.add_space(style::SPACE_MD);
+        crate::ui::typography::body_strong(ui, row.title.as_str(), colors);
+        if !row.secondary.is_empty() {
+            crate::ui::typography::caption(ui, row.secondary.as_str(), colors);
+        }
+    }
+    for (index, (label, value)) in form.labels().iter().zip(form.values()).enumerate() {
+        ui.add_space(style::SPACE_SM);
+        crate::ui::typography::caption_strong(ui, label.as_str(), colors);
+        if index == form.focused() {
+            TextField::singleline(id, label.as_str())
+                .surface(surface)
+                .log_name("command_palette")
+                .show(ui, draft, colors);
+        } else {
+            shown(ui, id.with(("field", index)), label.as_str(), value);
+        }
+    }
+    crate::ui::focus::register_focus_trap(ui.ctx(), surface, &[id]);
+}
+
 /// What the person did to the drawn rows this pass.
 #[derive(Debug, Default)]
 pub(crate) struct RowsResponse {
@@ -299,6 +343,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     // loads, the old rows have no selection and the reveal waits for one.
     let reveal = last_reveal != Some(state.reveal_epoch());
     let stamp = state.rows_stamp();
+    let content_width = scroll_content_width(ui);
     egui::ScrollArea::vertical()
         // animated(false): required by scroll_row_into_view — see src/ui/list.rs.
         .animated(false)
@@ -307,8 +352,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
         .min_scrolled_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // available_width: the scroll area reserves a scrollbar gutter.
-            ui.set_width(ui.available_width());
+            ui.set_width(content_width);
             let mut group: Option<&str> = None;
             for row in state.rows() {
                 if group != Some(row.group) {
@@ -378,6 +422,16 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     out
 }
 
+/// The width a vertical scroll area placed here gives its content once its
+/// scrollbar gutter is taken. egui reserves the gutter only after a frame
+/// has measured the content as overflowing, so content laid out at
+/// `available_width` inside the area rewraps a frame after it loads. The
+/// picker lays its content out at this width from the first frame, whether
+/// or not the bar ever shows.
+fn scroll_content_width(ui: &egui::Ui) -> f32 {
+    ui.available_width() - ui.spacing().scroll.allocated_width()
+}
+
 /// Shown below an answer whose source stopped at a limit.
 const CAPPED_TEXT: &str = "Index limit reached; some files may be missing";
 
@@ -389,13 +443,21 @@ fn line(ui: &mut egui::Ui, text: &str, colors: &Colors) {
     });
 }
 
+/// The font a text preview paints in: the terminals' monospace face at the
+/// global `font_size` (never a pane's zoom).
+fn preview_font(font_size: f32) -> egui::FontId {
+    crate::ui::theme::terminal_font(font_size).font_type()
+}
+
 /// The selected row's preview, filling the half it is given. `image` is the
-/// uploaded texture of the selected row, when it has one.
+/// uploaded texture of the selected row, when it has one. `font_size` is the
+/// global config font size.
 pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
     ui: &mut egui::Ui,
     state: &PickerState<C>,
     image: Option<&egui::TextureHandle>,
     height: f32,
+    font_size: f32,
     colors: &Colors,
 ) {
     let Some(status) = state.preview() else {
@@ -422,21 +484,30 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                 PreviewStatus::Ready(PreviewBody::Note(note)) => {
                     crate::ui::typography::caption(ui, note.as_str(), colors);
                 }
-                PreviewStatus::Ready(PreviewBody::Text { text, truncated }) => {
+                PreviewStatus::Ready(PreviewBody::Text {
+                    text,
+                    truncated,
+                    spans,
+                    ..
+                }) => {
+                    let content_width = scroll_content_width(ui);
+                    // Salted by the selected row so each file keeps its own scroll offset.
+                    let scroll_salt = format!("picker_preview:{:?}", state.selected());
                     egui::ScrollArea::vertical()
-                        .id_salt("picker_preview")
+                        .id_salt(scroll_salt)
                         .max_height(inner_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text)
-                                        .font(egui::FontId::monospace(style::TEXT_HINT))
-                                        .color(colors.text_primary),
-                                )
-                                .wrap(),
+                            ui.set_width(content_width);
+                            let job = crate::ui::syntax::layout_job(
+                                text,
+                                spans,
+                                &preview_font(font_size),
+                                colors,
+                                colors.bg_active,
+                                false,
                             );
+                            ui.add(egui::Label::new(job).wrap());
                             if *truncated {
                                 crate::ui::typography::caption(ui, "truncated", colors);
                             }
@@ -474,6 +545,7 @@ fn actions<C: Clone + Eq + std::fmt::Debug>(
     let stamp = state.rows_stamp();
     let reveal_id = ui.id().with("picker_action_reveal");
     let reveal = ui.ctx().data(|d| d.get_temp::<u64>(reveal_id)) != Some(state.reveal_epoch());
+    let content_width = scroll_content_width(ui);
     egui::ScrollArea::vertical()
         .animated(false)
         .id_salt("picker_actions")
@@ -481,7 +553,7 @@ fn actions<C: Clone + Eq + std::fmt::Debug>(
         .min_scrolled_height(max_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(content_width);
             let actions = state.visible_actions();
             if actions.is_empty() {
                 crate::ui::typography::caption(ui, "No matching actions", colors);

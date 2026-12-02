@@ -10,8 +10,8 @@ use super::layout_report::Capture;
 use super::provenance::{ProvenanceKind, paint_provenance_icon};
 use super::{style, text_field, theme::Colors};
 use egui::{
-    Align2, Color32, CursorIcon, Painter, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
-    accesskit, pos2, vec2,
+    Color32, CursorIcon, Painter, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, accesskit,
+    pos2, vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +39,16 @@ pub(crate) struct ScopeSwitcher<'a> {
     active: usize,
 }
 
-/// Gap between icons, and the icon's inset from the field's right edge.
+/// Gap between icons.
 const GAP: f32 = style::SPACE_XS;
-const INSET: f32 = style::SPACE_XS / 2.0;
+/// Space between the icon cells and the field border above and below.
+const INSET_Y: f32 = 3.0;
+/// Space between the last cell and the field's right edge. Larger than
+/// `INSET_Y` because glyphs sit inset in their cells and the field end is
+/// rounded; the ink then clears the border by about as much as it does above.
+const INSET_X: f32 = 6.0;
 /// The glyph's share of its icon cell.
-const GLYPH_FRACTION: f32 = 0.62;
+const GLYPH_FRACTION: f32 = 0.72;
 /// Font size of a glyph icon, per point of its glyph box.
 const GLYPH_FONT_SIZE_FRACTION: f32 = 1.2;
 
@@ -66,7 +71,7 @@ impl<'a> ScopeSwitcher<'a> {
     }
 
     fn side(ui: &Ui) -> f32 {
-        text_field::field_height(ui) - INSET * 2.0
+        text_field::field_height(ui) - INSET_Y * 2.0
     }
 
     fn strip_width(&self, ui: &Ui) -> f32 {
@@ -77,7 +82,7 @@ impl<'a> ScopeSwitcher<'a> {
     /// How far from the field's right edge its text must stop, so typed text
     /// never runs under the icons. Pass it to `TextField::end_inset`.
     pub(crate) fn end_inset(&self, ui: &Ui) -> f32 {
-        INSET + self.strip_width(ui) + style::SPACE_SM
+        INSET_X + self.strip_width(ui) + style::SPACE_SM
     }
 
     /// Paint the icons inside `field`, the rect the search box drew. Returns
@@ -87,7 +92,7 @@ impl<'a> ScopeSwitcher<'a> {
         let side = Self::side(ui);
         let strip = Rect::from_min_size(
             pos2(
-                field.right() - INSET - self.strip_width(ui),
+                field.right() - INSET_X - self.strip_width(ui),
                 field.center().y - side / 2.0,
             ),
             vec2(self.strip_width(ui), side),
@@ -109,9 +114,12 @@ impl<'a> ScopeSwitcher<'a> {
                         pos2(strip.left() + (side + GAP) * index as f32, strip.top()),
                         vec2(side, side),
                     );
+                    // The click target tiles the strip and fills the field's
+                    // height, so the inset highlight stays a comfortable target.
+                    let hit = cell.expand2(vec2(GAP / 2.0, INSET_Y));
                     let response = ui
                         .interact(
-                            cell,
+                            hit,
                             ui.id().with(("scope", index)),
                             Sense::CLICK | Sense::DRAG,
                         )
@@ -183,10 +191,9 @@ fn glyph(icon: ScopeIcon) -> Option<char> {
 fn paint_icon(painter: &Painter, rect: Rect, icon: ScopeIcon, color: Color32) {
     match glyph(icon) {
         Some(glyph) => {
-            super::snap::text_snapped(
+            super::snap::glyph_ink_centered(
                 painter,
                 rect.center(),
-                Align2::CENTER_CENTER,
                 glyph,
                 egui::FontId::proportional(GLYPH_FONT_SIZE_FRACTION * rect.height()),
                 color,

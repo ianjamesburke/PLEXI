@@ -97,6 +97,34 @@ pub(crate) fn is_finished_script_session(session: &crate::workspace::SavedAgentS
         )
 }
 
+/// Why a pane's authority does not reach a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScopeDenial {
+    /// The path is not under the pane's root.
+    OutsideRoot,
+    /// The path belongs to a workspace nested under the pane's root: another
+    /// context, a workspace config or an agents directory is rooted there.
+    NestedWorkspace(std::path::PathBuf),
+    /// A folder secret bound below the pane's root isolates the path.
+    FolderSecret,
+}
+
+impl std::fmt::Display for ScopeDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutsideRoot => f.write_str("is outside the calling pane's authority"),
+            Self::NestedWorkspace(root) => write!(
+                f,
+                "belongs to the nested workspace {}, outside the calling pane's authority",
+                root.display()
+            ),
+            Self::FolderSecret => f.write_str(
+                "is under a folder with its own secrets, outside the calling pane's authority",
+            ),
+        }
+    }
+}
+
 /// Check 4 of [`PlexiApp::scope_may_access`]: a folder secret bound below
 /// `pane_root` and above `target_path` isolates that subtree. Reads the
 /// indexed bindings. Secret inventory scans the store on its worker instead.
@@ -2644,8 +2672,21 @@ impl PlexiApp {
         pane_root: &std::path::Path,
         target_path: &std::path::Path,
     ) -> bool {
-        self.scope_may_access_by_config(pane_root, target_path)
-            && !nested_folder_secret_shadows(pane_root, target_path)
+        self.scope_denial(pane_root, target_path).is_none()
+    }
+
+    /// Why [`Self::scope_may_access`] refuses `target_path`, or `None` when
+    /// the pane reaches it.
+    pub(crate) fn scope_denial(
+        &self,
+        pane_root: &std::path::Path,
+        target_path: &std::path::Path,
+    ) -> Option<ScopeDenial> {
+        self.scope_denial_by_config(pane_root, target_path)
+            .or_else(|| {
+                nested_folder_secret_shadows(pane_root, target_path)
+                    .then_some(ScopeDenial::FolderSecret)
+            })
     }
 
     /// [`Self::scope_may_access`] without the folder-secret check, which
@@ -2655,40 +2696,52 @@ impl PlexiApp {
         pane_root: &std::path::Path,
         target_path: &std::path::Path,
     ) -> bool {
+        self.scope_denial_by_config(pane_root, target_path)
+            .is_none()
+    }
+
+    fn scope_denial_by_config(
+        &self,
+        pane_root: &std::path::Path,
+        target_path: &std::path::Path,
+    ) -> Option<ScopeDenial> {
         let target_canon = crate::platform::path::canonical_or_self(target_path);
         if !target_canon.starts_with(pane_root) {
-            return false;
+            return Some(ScopeDenial::OutsideRoot);
         }
         if target_canon == pane_root {
-            return true;
+            return None;
         }
         // Check 1: another context in the router is rooted at a deeper
         // directory under `pane_root` that contains `target_canon`.
-        let shadowed_by_nested_context = self.router.iter().any(|ctx| {
+        let nested_context = self.router.iter().find_map(|ctx| {
             let ctx_root = crate::platform::path::canonical_or_self(&ctx.root);
-            ctx_root != pane_root
+            (ctx_root != pane_root
                 && ctx_root.starts_with(pane_root)
-                && target_canon.starts_with(&ctx_root)
+                && target_canon.starts_with(&ctx_root))
+            .then_some(ctx_root)
         });
-        if shadowed_by_nested_context {
-            return false;
+        if let Some(root) = nested_context {
+            return Some(ScopeDenial::NestedWorkspace(root));
         }
         // Check 2: workspace config resolution on disk resolves `target_canon`
         // to a nested workspace root different from `pane_root`.
         if let Some(ws) = crate::app::registry::resolve_workspace_root(&target_canon) {
-            if crate::platform::path::canonical_or_self(&ws) != pane_root {
-                return false;
+            let ws = crate::platform::path::canonical_or_self(&ws);
+            if ws != pane_root {
+                return Some(ScopeDenial::NestedWorkspace(ws));
             }
         }
         // Check 3: agent lookup root at a nested path.
         if let Some(agent_ws) =
             crate::app::registry::resolve_agent_lookup_workspace_root(&target_canon)
         {
-            if crate::platform::path::canonical_or_self(&agent_ws) != pane_root {
-                return false;
+            let agent_ws = crate::platform::path::canonical_or_self(&agent_ws);
+            if agent_ws != pane_root {
+                return Some(ScopeDenial::NestedWorkspace(agent_ws));
             }
         }
-        true
+        None
     }
 
     /// Resolve the host-established `ScopeOrigin` for a live pane: the
@@ -5127,7 +5180,13 @@ impl PlexiApp {
                 self.run_registered_app(&id, source, invocation);
             }
             Action::RunUserCommand(name, scope) => {
-                self.queue_registered_user_command(name, scope, invocation, input.origin);
+                self.queue_registered_user_command(
+                    name,
+                    scope,
+                    invocation,
+                    input.origin,
+                    input.args,
+                );
             }
             Action::RunViewCommand(target) => self.run_view_command(target, input.origin),
         }

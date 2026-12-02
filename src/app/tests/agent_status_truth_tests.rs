@@ -551,7 +551,6 @@ fn a_subagents_prompt_outlives_the_main_agents_turn() {
             ("PostToolUse", None, "rm notes.txt"),
             ("PostToolBatch", None, "rm notes.txt"),
             ("Stop", None, ""),
-            ("UserPromptSubmit", None, ""),
             ("SubagentStop", Some("b2"), ""),
         ] {
             claude(&mut h, pane, event, agent_id, command);
@@ -561,6 +560,19 @@ fn a_subagents_prompt_outlives_the_main_agents_turn() {
         assert!(open_prompts(&h).is_empty(), "{end}");
         assert_eq!(listed(&mut h, pane), "working", "{end}");
     }
+}
+
+/// Claude takes no typed prompt while a permission dialog has focus, so the
+/// main agent's next prompt proves a stopped subagent's dialog is gone.
+#[test]
+fn a_main_prompt_ends_a_stopped_subagents_permission_prompt() {
+    let mut h = HostHarness::new();
+    let (pane, id) = prompting_claude(&mut h, Some("a1"));
+    assert_prompt_open(&mut h, pane, &id, "before the new prompt");
+    claude(&mut h, pane, "UserPromptSubmit", None, "");
+    assert!(open_prompts(&h).is_empty());
+    assert!(!in_needs_you(&mut h, &id));
+    assert_eq!(listed(&mut h, pane), "working");
 }
 
 /// A child of an agent files no row for the person. Its prompt still holds,

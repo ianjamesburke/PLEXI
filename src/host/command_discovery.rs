@@ -28,6 +28,8 @@ pub(crate) struct DiscoveredCommand {
     /// Acts on the selected items; a menu lists the commands that do not
     /// (the folder's) before those that do.
     pub on_selection: bool,
+    /// Labels of the arguments the palette collects before running it.
+    pub fields: Vec<String>,
 }
 
 /// The state of a command that is on, such as the active sort, shown as a
@@ -51,6 +53,7 @@ impl From<&'static PaletteCommandEntry> for DiscoveredCommand {
             group: None,
             mark: None,
             on_selection: false,
+            fields: Vec::new(),
         }
     }
 }
@@ -74,6 +77,7 @@ impl DiscoveredCommand {
             group: None,
             mark: None,
             on_selection: false,
+            fields: Vec::new(),
         })
     }
 
@@ -101,6 +105,7 @@ impl DiscoveredCommand {
             group: None,
             mark: None,
             on_selection: false,
+            fields: command.args.clone(),
         }
     }
 }
@@ -235,6 +240,7 @@ pub(crate) fn builtin_view_commands(
             group: offer.group,
             mark: offer.mark,
             on_selection: offer.on_selection,
+            fields: Vec::new(),
         })
         .collect()
 }
@@ -273,6 +279,7 @@ pub(crate) fn plugin_view_commands(
             group: None,
             mark: None,
             on_selection: false,
+            fields: Vec::new(),
         })
 }
 

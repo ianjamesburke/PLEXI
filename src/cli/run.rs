@@ -57,16 +57,24 @@ fn shell_escape_step_arg(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-/// Substitute `$1`..`$9`, `${1}`..`${9}`, and `$@` in a step string when
-/// `extra_args` are provided (or when `$1`..`$9` / `$@` appear outside single
-/// quotes). Environment references such as `$HOME` or `$PLEXI_CONFIG_DIR` are
-/// left untouched.
-pub fn substitute_step_args(step: &str, extra_args: &[String]) -> String {
+/// A positional reference in a step: `$N` / `${N}` (0-based index) or `$@`.
+#[derive(Clone, Copy)]
+enum ArgRef {
+    Index(usize),
+    All,
+}
+
+/// Walk `step`, replacing each positional reference outside single quotes
+/// with `replace(reference, in_double_quotes)`. Everything else, including
+/// environment references such as `$HOME`, is copied unchanged.
+fn walk_step_args(step: &str, mut replace: impl FnMut(ArgRef, bool) -> String) -> String {
     let mut out = String::with_capacity(step.len());
     let chars: Vec<char> = step.chars().collect();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let digit_index =
+        |c: char| (c.is_ascii_digit() && c != '0').then(|| (c as usize) - ('1' as usize));
 
     while i < chars.len() {
         let ch = chars[i];
@@ -91,42 +99,18 @@ pub fn substitute_step_args(step: &str, extra_args: &[String]) -> String {
         if ch == '$' && !in_single && i + 1 < chars.len() {
             let next = chars[i + 1];
             if next == '@' {
-                if in_double {
-                    out.push_str(&extra_args.join(" "));
-                } else {
-                    let joined = extra_args
-                        .iter()
-                        .map(|a| shell_escape_step_arg(a))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    out.push_str(&joined);
-                }
+                out.push_str(&replace(ArgRef::All, in_double));
                 i += 2;
                 continue;
             }
-            if next.is_ascii_digit() && next != '0' {
-                let idx = (next as usize) - ('1' as usize);
-                if let Some(arg) = extra_args.get(idx) {
-                    if in_double {
-                        out.push_str(arg);
-                    } else {
-                        out.push_str(&shell_escape_step_arg(arg));
-                    }
-                }
+            if let Some(idx) = digit_index(next) {
+                out.push_str(&replace(ArgRef::Index(idx), in_double));
                 i += 2;
                 continue;
             }
             if next == '{' && i + 3 < chars.len() && chars[i + 3] == '}' {
-                let digit = chars[i + 2];
-                if digit.is_ascii_digit() && digit != '0' {
-                    let idx = (digit as usize) - ('1' as usize);
-                    if let Some(arg) = extra_args.get(idx) {
-                        if in_double {
-                            out.push_str(arg);
-                        } else {
-                            out.push_str(&shell_escape_step_arg(arg));
-                        }
-                    }
+                if let Some(idx) = digit_index(chars[i + 2]) {
+                    out.push_str(&replace(ArgRef::Index(idx), in_double));
                     i += 4;
                     continue;
                 }
@@ -136,6 +120,45 @@ pub fn substitute_step_args(step: &str, extra_args: &[String]) -> String {
         i += 1;
     }
     out
+}
+
+/// Substitute `$1`..`$9`, `${1}`..`${9}`, and `$@` in a step string when
+/// `extra_args` are provided (or when `$1`..`$9` / `$@` appear outside single
+/// quotes). Environment references such as `$HOME` or `$PLEXI_CONFIG_DIR` are
+/// left untouched.
+pub fn substitute_step_args(step: &str, extra_args: &[String]) -> String {
+    let quote = |arg: &String, in_double: bool| {
+        if in_double {
+            arg.clone()
+        } else {
+            shell_escape_step_arg(arg)
+        }
+    };
+    walk_step_args(step, |reference, in_double| match reference {
+        ArgRef::All if in_double => extra_args.join(" "),
+        ArgRef::All => extra_args
+            .iter()
+            .map(|a| shell_escape_step_arg(a))
+            .collect::<Vec<_>>()
+            .join(" "),
+        ArgRef::Index(idx) => extra_args
+            .get(idx)
+            .map(|arg| quote(arg, in_double))
+            .unwrap_or_default(),
+    })
+}
+
+/// How many positional arguments `step` reads: the highest `$N` / `${N}` it
+/// references outside single quotes. `$@` takes any number, so it adds none.
+pub(crate) fn positional_arg_count(step: &str) -> usize {
+    let mut count = 0;
+    walk_step_args(step, |reference, _| {
+        if let ArgRef::Index(idx) = reference {
+            count = count.max(idx + 1);
+        }
+        String::new()
+    });
+    count
 }
 
 fn strip_matching_outer_quotes(s: &str) -> String {
@@ -1428,6 +1451,42 @@ global_only = { run = "echo global-only", secrets = ["GLOBAL_SECRET"] }
         );
     }
 
+    /// Stint 1393: the palette's fields are the declared `args`, or one per
+    /// `$N` the command reads; declared names must cover every `$N`.
+    #[test]
+    fn parse_commands_toml_args_name_the_fields_and_cover_every_position() {
+        let parsed: PlexiCommands = toml::from_str(
+            r#"
+[commands]
+plain = "echo hi $HOME"
+derived = { steps = ["echo $2", "echo $1"], on_load = "pane name $3" }
+named = { run = "cp $1 $2", args = ["from", "to"] }
+"#,
+        )
+        .expect("valid commands");
+        let labels = |name: &str| parsed.commands[name].arg_labels();
+        assert!(labels("plain").is_empty());
+        assert_eq!(
+            labels("derived"),
+            ["Argument 1", "Argument 2", "Argument 3"]
+        );
+        assert_eq!(labels("named"), ["from", "to"]);
+
+        for (bad, why) in [
+            (
+                r#"short = { run = "cp $1 $2", args = ["from"] }"#,
+                "name every argument",
+            ),
+            (r#"blank = { run = "echo $1", args = [" "] }"#, "empty name"),
+        ] {
+            let err = toml::from_str::<PlexiCommands>(&format!("[commands]\n{bad}\n"))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn parse_commands_toml_accepts_steps_and_rejects_run_plus_steps_or_empty_steps() {
         let valid = r#"
@@ -1524,6 +1583,14 @@ steps = []
             super::substitute_step_args("echo $1 $3", &args),
             "echo alpha "
         );
+    }
+
+    #[test]
+    fn positional_arg_count_reads_the_highest_reference_outside_single_quotes() {
+        assert_eq!(super::positional_arg_count("echo hi $HOME"), 0);
+        assert_eq!(super::positional_arg_count("echo $1 \"${3}\" $@"), 3);
+        assert_eq!(super::positional_arg_count("echo '$2' $1"), 1);
+        assert_eq!(super::positional_arg_count("echo \\$2"), 0);
     }
 
     #[test]

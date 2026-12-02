@@ -1,4 +1,4 @@
-use crate::ui::{style, syntax::SyntaxHighlighter, theme::Colors};
+use crate::ui::{style, syntax::layout_job, theme::Colors};
 
 pub(crate) struct ReadOnlyCodeViewer<'a> {
     id: egui::Id,
@@ -30,14 +30,17 @@ impl<'a> ReadOnlyCodeViewer<'a> {
     }
 
     pub(crate) fn show(self, ui: &mut egui::Ui, colors: &Colors) -> egui::Response {
-        let code = if self.line_numbers {
-            numbered_code(self.code)
-        } else {
-            self.code.to_string()
-        };
-        let language = self.language;
         let id = self.id;
         let max_height = self.max_height.unwrap_or(220.0);
+        let spans = crate::editor::highlight::highlight_text(self.code, self.language);
+        let job = layout_job(
+            self.code,
+            &spans,
+            &egui::TextStyle::Monospace.resolve(ui.style()),
+            colors,
+            colors.bg_active,
+            self.line_numbers,
+        );
 
         egui::Frame::new()
             .fill(colors.bg_active)
@@ -49,44 +52,9 @@ impl<'a> ReadOnlyCodeViewer<'a> {
                     .id_salt(id)
                     .max_height(max_height)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let job = SyntaxHighlighter::highlight(
-                            ui.ctx(),
-                            ui.style(),
-                            &code,
-                            language,
-                            colors,
-                        );
-                        ui.add(egui::Label::new(job).selectable(true))
-                    })
+                    .show(ui, |ui| ui.add(egui::Label::new(job).selectable(true)))
                     .inner
             })
             .response
-    }
-}
-
-fn numbered_code(code: &str) -> String {
-    let line_count = code.lines().count().max(1);
-    let width = line_count.to_string().len();
-    let mut out = String::with_capacity(code.len() + line_count * (width + 3));
-    for (idx, line) in code.lines().enumerate() {
-        use std::fmt::Write as _;
-        let _ = writeln!(&mut out, "{:>width$}  {line}", idx + 1, width = width);
-    }
-    if code.ends_with('\n') {
-        out
-    } else {
-        out.trim_end_matches('\n').to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::numbered_code;
-
-    #[test]
-    fn numbered_code_aligns_line_numbers() {
-        let numbered = numbered_code("one\ntwo\nthree");
-        assert_eq!(numbered, "1  one\n2  two\n3  three");
     }
 }

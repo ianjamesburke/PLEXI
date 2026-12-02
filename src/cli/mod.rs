@@ -75,6 +75,25 @@ impl CommandEntry {
             CommandEntry::Full(d) => d.split,
         }
     }
+
+    /// The command's argument fields, in `$1`..`$N` order: the declared
+    /// `args` names, or `Argument N` for each position the steps read.
+    pub fn arg_labels(&self) -> Vec<String> {
+        match self {
+            CommandEntry::Full(d) if !d.args.is_empty() => d.args.clone(),
+            _ => (1..=self.positional_arg_count())
+                .map(|n| format!("Argument {n}"))
+                .collect(),
+        }
+    }
+
+    fn positional_arg_count(&self) -> usize {
+        std::iter::once(self.run())
+            .chain(self.on_load().iter().map(String::as_str))
+            .map(run::positional_arg_count)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +104,8 @@ pub struct CommandDef {
     pub description: Option<String>,
     pub secrets: Vec<String>,
     pub split: bool,
+    /// Names of the `$1`..`$N` arguments, in order. Empty when undeclared.
+    pub args: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +135,8 @@ struct RawCommandDef {
     secrets: Vec<String>,
     #[serde(default)]
     split: bool,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for CommandEntry {
@@ -127,6 +150,9 @@ impl<'de> Deserialize<'de> for CommandEntry {
             toml::Value::Table(_) => {
                 let raw: RawCommandDef = value.try_into().map_err(serde::de::Error::custom)?;
                 let on_load = raw.on_load.map(StringOrVec::into_vec).unwrap_or_default();
+                if raw.args.iter().any(|name| name.trim().is_empty()) {
+                    return Err(serde::de::Error::custom("`args` cannot contain an empty name"));
+                }
                 if on_load.iter().any(|step| step.trim().is_empty()) {
                     return Err(serde::de::Error::custom(
                         "`on_load` cannot contain an empty step",
@@ -139,13 +165,14 @@ impl<'de> Deserialize<'de> for CommandEntry {
                     (None, None) => Err(serde::de::Error::custom(
                         "command entry must specify `run` or `steps`",
                     )),
-                    (Some(run), None) => Ok(CommandEntry::Full(CommandDef {
+                    (Some(run), None) => checked_args(CommandEntry::Full(CommandDef {
                         run,
                         steps: Vec::new(),
                         on_load,
                         description: raw.description,
                         secrets: raw.secrets,
                         split: raw.split,
+                        args: raw.args,
                     })),
                     (None, Some(steps)) => {
                         if steps.is_empty() {
@@ -157,13 +184,14 @@ impl<'de> Deserialize<'de> for CommandEntry {
                             ));
                         }
                         let run = steps.join(" && ");
-                        Ok(CommandEntry::Full(CommandDef {
+                        checked_args(CommandEntry::Full(CommandDef {
                             run,
                             steps,
                             on_load,
                             description: raw.description,
                             secrets: raw.secrets,
                             split: raw.split,
+                            args: raw.args,
                         }))
                     }
                 }
@@ -173,6 +201,21 @@ impl<'de> Deserialize<'de> for CommandEntry {
             )),
         }
     }
+}
+
+/// Declared `args` must name every position the steps read, so the fields
+/// the palette shows and the arguments the steps use never disagree.
+fn checked_args<E: serde::de::Error>(entry: CommandEntry) -> Result<CommandEntry, E> {
+    if let CommandEntry::Full(def) = &entry {
+        let used = entry.positional_arg_count();
+        if !def.args.is_empty() && def.args.len() < used {
+            return Err(E::custom(format!(
+                "`args` names {} argument(s) but the steps read ${used}; name every argument",
+                def.args.len()
+            )));
+        }
+    }
+    Ok(entry)
 }
 
 /// List executable files in a scripts directory.
@@ -231,6 +274,15 @@ pub const COMMANDS_TEMPLATE: &str = "\
 #   \"pane new --right -- mixer\",
 #   \"pane new --down -- nooise --mute\",
 # ]
+#
+# Arguments: steps read `$1`..`$N`. Cmd+P asks for each in a field named by
+# `args` before it runs; `plexi run <name> -- <values>` passes them directly:
+# [commands.worktree]
+# args = [\"branch\"]
+# steps = [\"pane new --worktree $1 -n $1\", \"pane focus $1\"]
+#
+# Give a global script (scripts/wt) palette fields with an entry of another name:
+# new-wt = { run = \"plexi run wt -- $1\", args = [\"branch\"] }
 
 [commands]
 ";
@@ -337,6 +389,9 @@ pub struct ResolvedUserCommand {
     pub secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split: bool,
+    /// Argument field labels for `$1`..`$N`, in order (`CommandEntry::arg_labels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 /// Resolve merged global + workspace user commands, returning an error string if
@@ -366,6 +421,7 @@ pub fn resolve_user_commands_checked(
                 on_load: Vec::new(),
                 secrets: Vec::new(),
                 split: false,
+                args: Vec::new(),
             },
         );
     }
@@ -388,6 +444,7 @@ pub fn resolve_user_commands_checked(
                         on_load: entry.on_load().to_vec(),
                         secrets: merged_secret_names(&config, entry),
                         split: entry.split(),
+                        args: entry.arg_labels(),
                     },
                 );
             }
@@ -419,6 +476,7 @@ pub fn resolve_user_commands_checked(
                                 on_load: entry.on_load().to_vec(),
                                 secrets: merged_secret_names(&config, entry),
                                 split: entry.split(),
+                                args: entry.arg_labels(),
                             },
                         );
                     }

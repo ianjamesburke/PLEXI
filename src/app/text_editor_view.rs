@@ -7,12 +7,13 @@
 //! autosave, save errors, the find/replace bar, focus routing, and host
 //! command surface.
 
-use crate::app::view_trait::{KeyDisposition, View, ViewCommand, ViewRenderContext};
+use crate::app::view_trait::{DocumentLoad, KeyDisposition, View, ViewCommand, ViewRenderContext};
 use crate::editor::preview::{self, LinkKind, LinkTarget, MarkdownLayoutCache};
 use crate::editor::widget::{CodeTheme, EditorWidget, ImageCache, MarkdownTheme};
 use crate::editor::{movement, Document, EditorCommand, EditorMode, SyntaxHighlighter, ViewState};
 use crate::host::editor_positions::EditorPosition;
 use crate::ui::dialog::{UnsavedChangesChoice, UnsavedChangesDialog};
+use plexi_host_model::highlight::TokenKind;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -602,6 +603,13 @@ impl TextEditorView {
             .apply(EditorCommand::ExtendTo(crate::editor::Cursor::new(
                 head.0, head.1,
             )));
+    }
+
+    /// Replace the buffer with `text` and press Cmd+S.
+    #[cfg(test)]
+    pub(crate) fn test_save(&mut self, text: &str) {
+        self.test_set_unsaved(text);
+        self.explicit_save();
     }
 
     #[cfg(test)]
@@ -2426,13 +2434,12 @@ impl View for TextEditorView {
         Some(self.open_buffer())
     }
 
-    fn document_load(&self) -> Option<Result<(), String>> {
+    fn document_load(&self) -> Option<DocumentLoad> {
         Some(match (&self.load_error, self.disk_hash) {
-            (Some(error), _) => Err(error.clone()),
-            (None, Some(_)) => Ok(()),
-            // A missing file opens as an empty new document: right for a new
-            // note, but not a load of an existing file.
-            (None, None) => Err("the file was not on disk when the editor read it".to_string()),
+            (Some(error), _) => DocumentLoad::Failed(error.clone()),
+            (None, Some(_)) => DocumentLoad::Loaded,
+            // A missing file opens as an empty new document.
+            (None, None) => DocumentLoad::New,
         })
     }
 
@@ -2848,16 +2855,17 @@ impl View for TextEditorView {
         if self.mode.is_code() {
             // Syntect styles map onto host design tokens — never a syntect
             // theme's raw colors.
+            let token = |kind| crate::ui::syntax::token_color(kind, colors, colors.terminal_bg);
             widget = widget.code_theme(CodeTheme {
                 gutter_text: colors.text_dim,
                 current_line_bg: colors.bg_hover.gamma_multiply(0.55),
-                keyword: colors.accent,
-                string: colors.success,
-                comment: colors.text_dim,
-                number: colors.warning,
-                ty: colors.warning,
-                function: colors.text_primary,
-                punctuation: colors.text_section,
+                keyword: token(TokenKind::Keyword),
+                string: token(TokenKind::String),
+                comment: token(TokenKind::Comment),
+                number: token(TokenKind::Number),
+                ty: token(TokenKind::Type),
+                function: token(TokenKind::Function),
+                punctuation: token(TokenKind::Punctuation),
             });
             if let Some(highlighter) = &mut self.highlighter {
                 widget = widget.span_provider(highlighter);
@@ -4533,6 +4541,12 @@ mod tests {
             detect_mode(&p("/x/script.PY"), false),
             EditorMode::Code {
                 language: "py".into()
+            }
+        );
+        assert_eq!(
+            detect_mode(&p("/x/Cargo.toml"), false),
+            EditorMode::Code {
+                language: "toml".into()
             }
         );
         assert_eq!(

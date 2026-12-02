@@ -148,6 +148,7 @@ impl AgentEntry {
                 attention: None,
                 preview: None,
                 inline_preview: Some(PreviewBody::Note("No preview".to_owned())),
+                fields: Vec::new(),
                 usage: None,
                 modified: None,
             },
@@ -206,10 +207,7 @@ impl AgentEntry {
             tail
         };
         if let Some(text) = preview {
-            entry.row.inline_preview = Some(PreviewBody::Text {
-                text,
-                truncated: false,
-            });
+            entry.row.inline_preview = Some(PreviewBody::plain_text(text, false));
         }
         if waiting_on_you && agent.ask_id.is_some() {
             entry.row.actions.push(ANSWER);

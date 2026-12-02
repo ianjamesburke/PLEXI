@@ -119,6 +119,9 @@ impl PlexiApp {
         };
         let agent_id = hook.and_then(|hook| hook.agent_id.clone());
         let call = hook.and_then(|hook| hook.call.clone());
+        if matches!(event, Some("PermissionRequest" | "SubagentStop")) {
+            log::info!("agents: pane_id={pane_id} event={event:?} agent_id={agent_id:?}");
+        }
         if event == Some("PermissionRequest") {
             if let Some(call) = call {
                 t.open_prompts.push(crate::host::pane::OpenPrompt {
@@ -149,6 +152,11 @@ impl PlexiApp {
             }
             Some("PreToolUse") => {}
             Some("SessionEnd") | None => t.open_prompts.clear(),
+            // Claude takes no typed prompt while a permission dialog has
+            // focus: the main agent's next prompt means no dialog is on
+            // screen, whichever agent filed it (a stopped subagent sends no
+            // SubagentStop of its own).
+            Some("UserPromptSubmit") if agent_id.is_none() => t.open_prompts.clear(),
             Some(_) => t.open_prompts.retain(|p| p.agent_id != agent_id),
         }
         let ended = before - t.open_prompts.len();

@@ -905,3 +905,121 @@ fn screenshot_sidebar_x_end_at_default_width() {
     h.save_screenshot(&evidence_png!())
         .expect("220-point sidebar render");
 }
+
+/// Rename every view pane in `window_index` to `<prefix>-<n>` (reading order
+/// of creation) so each pip's hover label is unique, returning the pane ids.
+fn name_window_panes(h: &mut PlexiUiHarness, window_index: usize, prefix: &str) -> Vec<u64> {
+    h.with_app_mut(|app| {
+        let win = &mut app.windows[window_index];
+        let mut ids: Vec<u64> = win.panes.keys().copied().collect();
+        ids.sort_unstable();
+        for (n, id) in ids.iter().enumerate() {
+            if let Some(Pane::View(view)) = win.panes.get_mut(id) {
+                view.name = format!("{prefix}-{}", n + 1);
+            }
+        }
+        ids
+    })
+}
+
+fn click_at(h: &mut PlexiUiHarness, pos: egui::Pos2) {
+    for pressed in [true, false] {
+        h.harness().input_mut().events.extend([
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// Stint 1922: a pip jumps to its pane. Pip N of a non-active context focuses
+/// that context's Nth pane, a pip in the active context focuses that pane, and
+/// the "+N" overflow counter does nothing.
+#[test]
+fn sidebar_pane_pips_jump_to_their_pane() {
+    let mut h = PlexiUiHarness::new_sized(1100.0, 700.0);
+    h.step();
+    h.with_app_mut(|app| {
+        app.sidebar_visible = true;
+        let idx = app.router.active_idx();
+        app.router.get_mut(idx).name = "PLEXI Workspace".to_string().into();
+    });
+    let active_window = h.with_app(|app| app.active_window);
+    fill_window_with_panes(&mut h, active_window, 3);
+    let active_panes = name_window_panes(&mut h, active_window, "plexi");
+
+    let (other_idx, _, other_window) = push_sidebar_context(&mut h, "narrator", "/projects/narrator");
+    fill_window_with_panes(&mut h, other_window, 4);
+    let other_panes = name_window_panes(&mut h, other_window, "narrator");
+
+    let (_, _, big_window) = push_sidebar_context(&mut h, "big", "/projects/big");
+    fill_window_with_panes(&mut h, big_window, 11);
+    h.run_steps(3);
+
+    // Active context: pip 3 focuses the third pane.
+    let rect = h.harness().get_by_label("Go to pane plexi-3").rect();
+    click_at(&mut h, rect.center());
+    h.with_app(|app| assert_eq!(app.focused_pane_id(), Some(active_panes[2])));
+
+    // Non-active context: pip 2 switches context and focuses its second pane.
+    let rect = h.harness().get_by_label("Go to pane narrator-2").rect();
+    click_at(&mut h, rect.center());
+    h.with_app(|app| {
+        assert_eq!(app.router.active_idx(), other_idx, "context switched");
+        assert_eq!(app.focused_pane_id(), Some(other_panes[1]));
+    });
+
+    // Overflow counter: the folded panes have no sensed pip, so "+N" cannot
+    // jump anywhere, while a visible pip of the same row is sensed.
+    let big_idx = h.with_app(|app| app.router.len() - 1);
+    let big_panes = name_window_panes(&mut h, big_window, "big");
+    let row_id = egui::Id::new(("ctx", big_idx));
+    let pip_response = |h: &mut PlexiUiHarness, pane: u64| {
+        h.harness()
+            .ctx
+            .read_response(row_id.with(("pip", pane)))
+    };
+    assert!(pip_response(&mut h, big_panes[0]).is_some(), "visible pip is sensed");
+    assert!(
+        pip_response(&mut h, *big_panes.last().unwrap()).is_none(),
+        "overflowed pane must not be a click target"
+    );
+}
+
+/// Stint 1922: hovering a pip names its pane.
+#[test]
+fn screenshot_sidebar_pane_pip_hover_names_pane() {
+    let mut h = PlexiUiHarness::new_sized(1100.0, 700.0);
+    h.step();
+    h.with_app_mut(|app| {
+        app.sidebar_visible = true;
+        let idx = app.router.active_idx();
+        app.router.get_mut(idx).name = "PLEXI Workspace".to_string().into();
+        app.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    });
+    let active_window = h.with_app(|app| app.active_window);
+    fill_window_with_panes(&mut h, active_window, 3);
+    name_window_panes(&mut h, active_window, "plexi");
+    let (_, _, other_window) = push_sidebar_context(&mut h, "narrator", "/projects/narrator");
+    fill_window_with_panes(&mut h, other_window, 4);
+    name_window_panes(&mut h, other_window, "narrator");
+    h.run_steps(3);
+
+    let pip = h.harness().get_by_label("Go to pane narrator-2").rect();
+    h.harness()
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pip.center()));
+    h.run_steps(8);
+    assert!(
+        h.harness().query_by_label("narrator-2").is_some(),
+        "hover tooltip names the pane"
+    );
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}

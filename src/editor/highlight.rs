@@ -14,32 +14,13 @@
 
 use std::sync::OnceLock;
 
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use plexi_host_model::highlight::{HighlightSpan, TokenKind};
+use syntect::parsing::{
+    ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+};
 
 use super::buffer::TextBuffer;
 use super::movement::line_text;
-
-/// Semantic token classes the widget can map onto theme colors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenKind {
-    Plain,
-    Keyword,
-    String,
-    Comment,
-    Number,
-    Type,
-    Function,
-    Punctuation,
-}
-
-/// One highlighted region: byte offsets into the line's text (always on
-/// char boundaries — syntect offsets are valid UTF-8 boundaries).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighlightSpan {
-    pub start: usize,
-    pub end: usize,
-    pub kind: TokenKind,
-}
 
 /// Anything that can produce highlight spans for a line at a document
 /// revision. The widget's plain-text fallback is simply "no provider".
@@ -49,9 +30,25 @@ pub trait SpanProvider {
     fn line_spans(&mut self, buffer: &TextBuffer, line: usize, revision: u64) -> &[HighlightSpan];
 }
 
+/// syntect's default pack has no TOML. Pinned grammar: jasonwilliams/
+/// sublime_toml_highlighting at f5a57e8b, MIT (notice in
+/// `syntaxes/LICENSE-sublime-toml-highlighting`).
+const TOML_GRAMMAR: &str = include_str!("syntaxes/TOML.sublime-syntax");
+
+/// The bundled defaults plus the embedded TOML grammar, built once.
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SET.get_or_init(|| {
+        let mut builder: SyntaxSetBuilder = SyntaxSet::load_defaults_newlines().into_builder();
+        match SyntaxDefinition::load_from_str(TOML_GRAMMAR, true, None) {
+            Ok(toml) => {
+                builder.add(toml);
+                log::info!("editor: embedded TOML grammar loaded into the syntax set");
+            }
+            Err(e) => log::error!("editor: embedded TOML grammar failed to load: {e}"),
+        }
+        builder.build()
+    })
 }
 
 /// Syntect-backed [`SpanProvider`] with a revision-keyed per-line cache.
@@ -76,7 +73,7 @@ impl SyntaxHighlighter {
     /// has no match — callers fall back to plain spans.
     #[must_use]
     pub fn new(language: &str) -> Option<Self> {
-        let syntax = syntax_set().find_syntax_by_token(language)?;
+        let syntax = find_syntax(language)?;
         log::info!(
             "editor: syntax highlighter ready for language {language:?} -> {}",
             syntax.name
@@ -117,53 +114,103 @@ impl SyntaxHighlighter {
     fn advance(&mut self, buffer: &TextBuffer) {
         let line = self.lines.len();
         let source = line_text(buffer, line);
-        // `load_defaults_newlines` grammars expect the trailing newline.
-        let text = format!("{source}\n");
-        let content_len = text.len().saturating_sub(1);
         let mut state = self.states[line].clone();
         let mut stack = self.stacks[line].clone();
-        let mut spans = Vec::new();
-        match state.parse_line(&text, syntax_set()) {
-            Ok(ops) => {
-                let mut prev = 0usize;
-                for (offset, op) in ops {
-                    let offset = offset.min(content_len);
-                    if offset > prev {
-                        spans.push(HighlightSpan {
-                            start: prev,
-                            end: offset,
-                            kind: kind_of(&stack),
-                        });
-                        prev = offset;
-                    }
-                    if let Err(e) = stack.apply(&op) {
-                        log::error!("editor: highlight scope apply failed on line {line}: {e}");
-                    }
-                }
-                if content_len > prev {
-                    spans.push(HighlightSpan {
-                        start: prev,
-                        end: content_len,
-                        kind: kind_of(&stack),
-                    });
-                }
-            }
-            Err(e) => {
-                log::error!("editor: highlight parse failed on line {line}: {e}");
-                if content_len > 0 {
-                    spans.push(HighlightSpan {
-                        start: 0,
-                        end: content_len,
-                        kind: TokenKind::Plain,
-                    });
-                }
-            }
-        }
+        let spans = parse_line(&mut state, &mut stack, &source, line);
         self.states.push(state);
         self.stacks.push(stack);
         self.lines.push(spans);
         self.texts.push(source);
     }
+}
+
+/// Parses one line (without its newline), advancing `state` and `stack`, and
+/// returns spans contiguous over the line.
+fn parse_line(
+    state: &mut ParseState,
+    stack: &mut ScopeStack,
+    source: &str,
+    line: usize,
+) -> Vec<HighlightSpan> {
+    // `load_defaults_newlines` grammars expect the trailing newline.
+    let text = format!("{source}\n");
+    let content_len = text.len().saturating_sub(1);
+    let mut spans = Vec::new();
+    match state.parse_line(&text, syntax_set()) {
+        Ok(ops) => {
+            let mut prev = 0usize;
+            for (offset, op) in ops {
+                let offset = offset.min(content_len);
+                if offset > prev {
+                    spans.push(HighlightSpan {
+                        start: prev,
+                        end: offset,
+                        kind: kind_of(stack),
+                    });
+                    prev = offset;
+                }
+                if let Err(e) = stack.apply(&op) {
+                    log::error!("editor: highlight scope apply failed on line {line}: {e}");
+                }
+            }
+            if content_len > prev {
+                spans.push(HighlightSpan {
+                    start: prev,
+                    end: content_len,
+                    kind: kind_of(stack),
+                });
+            }
+        }
+        Err(e) => {
+            log::error!("editor: highlight parse failed on line {line}: {e}");
+            if content_len > 0 {
+                spans.push(HighlightSpan {
+                    start: 0,
+                    end: content_len,
+                    kind: TokenKind::Plain,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// A line longer than this (bytes) stays plain in [`highlight_text`]: one
+/// minified line must not stall the worker.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 2048;
+
+/// Highlights a whole string for read-only views. Spans per `\n`-split line
+/// of `text`, each contiguous over its line; a line over
+/// [`MAX_HIGHLIGHT_LINE_BYTES`] gets no spans (plain). Empty when `language`
+/// (an extension token or syntax name) is not in the bundled syntax set.
+#[must_use]
+pub fn highlight_text(text: &str, language: &str) -> Vec<Vec<HighlightSpan>> {
+    let Some(syntax) = find_syntax(language) else {
+        return Vec::new();
+    };
+    let mut state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    text.split('\n')
+        .enumerate()
+        .map(|(line, source)| {
+            if source.len() > MAX_HIGHLIGHT_LINE_BYTES {
+                Vec::new()
+            } else {
+                parse_line(&mut state, &mut stack, source, line)
+            }
+        })
+        .collect()
+}
+
+/// The bundled syntax a token (extension or name) resolves to.
+fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
+    syntax_set().find_syntax_by_token(language)
+}
+
+/// The bundled syntax's display name for a token, e.g. `"rs"` -> `"Rust"`.
+#[must_use]
+pub fn syntax_name(language: &str) -> Option<&'static str> {
+    find_syntax(language).map(|syntax| syntax.name.as_str())
 }
 
 impl SpanProvider for SyntaxHighlighter {
@@ -334,5 +381,74 @@ mod tests {
         let buf = buffer("fn a() {}\n\nfn b() {}");
         let mut h = SyntaxHighlighter::new("rs").unwrap();
         assert!(h.line_spans(&buf, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn bundled_syntaxes_cover_the_preview_languages() {
+        for (token, name) in [
+            ("rs", "Rust"),
+            ("py", "Python"),
+            ("md", "Markdown"),
+            ("yaml", "YAML"),
+        ] {
+            assert_eq!(syntax_name(token), Some(name), "{token}");
+        }
+    }
+
+    #[test]
+    fn highlight_text_returns_spans_for_each_preview_language() {
+        for (token, text, needle, kind) in [
+            ("rs", "fn main() {}\nlet x = 1;", "fn", TokenKind::Keyword),
+            ("py", "def f():\n    return 1", "def", TokenKind::Keyword),
+            ("md", "# Title\nbody", "# Title", TokenKind::Plain),
+            ("yaml", "key: \"v\"\nn: 1", "\"v\"", TokenKind::String),
+        ] {
+            let lines = highlight_text(text, token);
+            assert_eq!(lines.len(), text.split('\n').count(), "{token}");
+            assert!(lines.iter().all(|l| !l.is_empty()), "{token}: {lines:?}");
+            if token != "md" {
+                assert_eq!(kinds_at(&lines[0], text, needle), kind, "{token}");
+            }
+        }
+        assert!(highlight_text("x", "definitely-not-a-language").is_empty());
+    }
+
+    #[test]
+    fn over_long_lines_stay_plain_without_stalling_following_lines() {
+        let long = "a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        let text = format!("{long}\nfn ok() {{}}");
+        let lines = highlight_text(&text, "rs");
+        assert!(lines[0].is_empty(), "long line is plain");
+        assert_eq!(kinds_at(&lines[1], "fn ok() {}", "fn"), TokenKind::Keyword);
+    }
+
+    #[test]
+    fn highlight_text_matches_the_editor_provider() {
+        let text = "/* a\nb */ fn x() {}";
+        let lines = highlight_text(text, "rs");
+        let buf = buffer(text);
+        let mut h = SyntaxHighlighter::new("rs").unwrap();
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(line.as_slice(), h.line_spans(&buf, i, 0), "line {i}");
+        }
+    }
+
+    #[test]
+    fn toml_resolves_and_classifies_a_cargo_manifest() {
+        assert_eq!(syntax_name("toml"), Some("TOML"));
+        assert!(SyntaxHighlighter::new("toml").is_some());
+        let text = "# manifest\n[package]\nname = \"plexi\"\nversion = 2\nedition = true\n";
+        let lines = highlight_text(text, "toml");
+        assert_eq!(lines.len(), 6);
+        let kind = |line: usize, needle: &str| {
+            let source = text.split('\n').nth(line).unwrap();
+            kinds_at(&lines[line], source, needle)
+        };
+        assert_eq!(kind(0, "# manifest"), TokenKind::Comment);
+        assert_eq!(kind(1, "package"), TokenKind::Type);
+        assert_eq!(kind(2, "\"plexi\""), TokenKind::String);
+        assert_eq!(kind(3, "2"), TokenKind::Number);
+        assert_eq!(kind(4, "true"), TokenKind::Number);
+        assert_ne!(kind(2, "name"), TokenKind::Plain);
     }
 }

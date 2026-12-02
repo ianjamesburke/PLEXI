@@ -508,6 +508,9 @@
     },
     {
       "id": "src/ui/sidebar_row.rs",
+      "fixture": {"file": "src/ui_tests/tests/sidebar.rs", "test": "sidebar_pane_pips_jump_to_their_pane"},
+      "states": "Pips in the active and a non-active context, and a context with an overflow counter",
+      "minimum": "Each visible pip has its own hit cell that focuses its pane. The overflow counter senses nothing.",
       "gap": "Unresolved: sidebar_row has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
     {

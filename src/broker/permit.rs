@@ -1,6 +1,5 @@
 //! Broker-minted permits: the proof a protected host effect requires
-//! (stint 1716; `.stint/runs/design-1285/DESIGN.md` section 3 and
-//! `.stint/runs/codex-3306/design.md`).
+//! (stints 1285 and 1716).
 //!
 //! The host classifies a transport into a pane incarnation or an unbound
 //! principal. Only [`mint_pane`] and [`mint_unbound`] make a [`Permit`], and

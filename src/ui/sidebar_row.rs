@@ -55,10 +55,9 @@ const PATH_MIN_W: f32 = 48.0;
 /// Gap between the last capsule and the "+N" overflow count.
 const PIP_TEXT_GAP: f32 = style::SPACE_SM;
 
-/// Status-pip radius. Shared with the portal minimap so activity dots are the
-/// same size everywhere they appear (sidebar rows + portal previews).
-pub(crate) const PANE_DOT_RADIUS: f32 = 4.0;
-const PANE_DOT_SPACING: f32 = 16.0;
+/// Status-pip radius. Sized as a click target: each pip jumps to its pane.
+const PANE_DOT_RADIUS: f32 = 7.0;
+const PANE_DOT_SPACING: f32 = 24.0;
 const PANE_DOT_MAX: usize = 8;
 /// Air between the dots and the capsule's stroke, on each axis.
 const WINDOW_GROUP_PAD_X: f32 = 7.0;
@@ -116,9 +115,20 @@ pub enum SidebarAction {
     Delete,
     DragStart,
     DragEnd,
+    /// A pane pip was clicked: navigate to this pane id.
+    PaneJump(u64),
+}
+
+/// The pane behind one pip: its id for navigation, its name for hover.
+pub struct PanePip {
+    pub id: u64,
+    pub name: String,
 }
 
 pub struct PaneDots {
+    /// Pane behind each pip (parallel to dot index). Empty when the caller
+    /// has no panes to jump to; the pips are then paint only.
+    pub panes: Vec<PanePip>,
     /// Route portal (or current leaf focus), retained individually through overflow.
     pub route_idx: Option<usize>,
     pub count: usize,
@@ -666,6 +676,51 @@ fn paint_pips(
     }
 }
 
+/// Result of sensing one pip strip.
+#[derive(Default)]
+struct PipInput {
+    clicked: Option<u64>,
+    hovered: bool,
+}
+
+/// Sense a click per visible pip. The overflow counter is never sensed.
+/// Registered after the row's own response, so a pip wins the pointer over it.
+fn sense_pips(
+    ui: &egui::Ui,
+    id: Id,
+    dots: &PaneDots,
+    origin: Pos2,
+    layout: &PipLayout,
+) -> PipInput {
+    let mut input = PipInput::default();
+    for group in &layout.groups {
+        for &dot_i in &group.indices {
+            let (Some(pane), Some(local_cx)) = (dots.panes.get(dot_i), layout.dot_center_x(dot_i))
+            else {
+                continue;
+            };
+            let rect = Rect::from_center_size(
+                Pos2::new(origin.x + local_cx, origin.y),
+                Vec2::new(PANE_DOT_SPACING, layout.height),
+            );
+            let hit = ui.interact(rect, id.with(("pip", pane.id)), Sense::click());
+            hit.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Go to pane {}", pane.name),
+                )
+            });
+            let hit = hit.on_hover_text(&pane.name);
+            input.hovered |= hit.hovered();
+            if hit.clicked() {
+                input.clicked = Some(pane.id);
+            }
+        }
+    }
+    input
+}
+
 impl SidebarRow {
     pub fn show(
         self,
@@ -697,7 +752,20 @@ impl SidebarRow {
                 &self.ctx_name,
             )
         });
-        let hovered = response.hovered();
+        let mut pip_input = PipInput::default();
+        for (index, (origin, layout)) in geom.levels.iter().enumerate() {
+            if let (Some(dots), Some(layout)) = (&self.ancestry[index + 1].dots, layout) {
+                let input = sense_pips(ui, id.with(("level", index)), dots, *origin, layout);
+                pip_input.hovered |= input.hovered;
+                pip_input.clicked = pip_input.clicked.or(input.clicked);
+            }
+        }
+        if let (Some(dots), Some((origin, layout))) = (&self.pane_dots, &geom.pips) {
+            let input = sense_pips(ui, id, dots, *origin, layout);
+            pip_input.hovered |= input.hovered;
+            pip_input.clicked = pip_input.clicked.or(input.clicked);
+        }
+        let hovered = response.hovered() || pip_input.hovered;
 
         // --- Background ---------------------------------------------------
         // A 4pt horizontal inset gives the pill breathing room from the
@@ -897,7 +965,7 @@ impl SidebarRow {
         if in_close {
             response.clone().on_hover_text("Delete context");
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        } else if breadcrumb_hovered {
+        } else if breadcrumb_hovered || pip_input.hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         } else {
             let content = Rect::from_min_max(
@@ -919,6 +987,8 @@ impl SidebarRow {
 
         let action = if let Some(action) = ancestor_action {
             action
+        } else if let Some(pane) = pip_input.clicked {
+            SidebarAction::PaneJump(pane)
         } else if self.draggable && response.double_clicked() {
             SidebarAction::Rename
         } else if self.draggable && response.drag_started() {
@@ -985,6 +1055,7 @@ mod tests {
 
     fn test_dots(pane_count: usize, windows: Vec<PaneDotWindow>) -> PaneDots {
         PaneDots {
+            panes: Vec::new(),
             route_idx: None,
             count: pane_count,
             focused_idx: Some(0),
@@ -1254,7 +1325,7 @@ mod tests {
             focused_idx: Some(PANE_DOT_MAX),
             ..test_dots(PANE_DOT_MAX + 1, one_window(PANE_DOT_MAX + 1))
         };
-        let layout = PipLayout::measure(&dots, 200.0).expect("nine panes render pips");
+        let layout = PipLayout::measure(&dots, 400.0).expect("nine panes render pips");
         assert_eq!(layout.overflow, Some(1));
         assert!(layout.dot_center_x(PANE_DOT_MAX).is_none());
 
