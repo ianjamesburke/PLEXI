@@ -274,6 +274,12 @@ pub const COMMANDS_TEMPLATE: &str = "\
 #   \"pane new --right -- mixer\",
 #   \"pane new --down -- nooise --mute\",
 # ]
+#
+# Arguments: steps read `$1`..`$N`. Cmd+P asks for each in a field named by
+# `args` before it runs; `plexi run <name> -- <values>` passes them directly:
+# [commands.worktree]
+# args = [\"branch\"]
+# steps = [\"pane new --worktree $1 -n $1\", \"pane focus $1\"]
 
 [commands]
 ";

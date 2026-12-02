@@ -1451,6 +1451,42 @@ global_only = { run = "echo global-only", secrets = ["GLOBAL_SECRET"] }
         );
     }
 
+    /// Stint 1393: the palette's fields are the declared `args`, or one per
+    /// `$N` the command reads; declared names must cover every `$N`.
+    #[test]
+    fn parse_commands_toml_args_name_the_fields_and_cover_every_position() {
+        let parsed: PlexiCommands = toml::from_str(
+            r#"
+[commands]
+plain = "echo hi $HOME"
+derived = { steps = ["echo $2", "echo $1"], on_load = "pane name $3" }
+named = { run = "cp $1 $2", args = ["from", "to"] }
+"#,
+        )
+        .expect("valid commands");
+        let labels = |name: &str| parsed.commands[name].arg_labels();
+        assert!(labels("plain").is_empty());
+        assert_eq!(
+            labels("derived"),
+            ["Argument 1", "Argument 2", "Argument 3"]
+        );
+        assert_eq!(labels("named"), ["from", "to"]);
+
+        for (bad, why) in [
+            (
+                r#"short = { run = "cp $1 $2", args = ["from"] }"#,
+                "name every argument",
+            ),
+            (r#"blank = { run = "echo $1", args = [" "] }"#, "empty name"),
+        ] {
+            let err = toml::from_str::<PlexiCommands>(&format!("[commands]\n{bad}\n"))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn parse_commands_toml_accepts_steps_and_rejects_run_plus_steps_or_empty_steps() {
         let valid = r#"
