@@ -738,3 +738,34 @@ fn deep_copy_out_of_descriptors_child() {
         );
     }
 }
+
+/// A deep folder copy holds at most one descriptor per level, as the copy
+/// before stint 1510 did, so a deep tree copies within a GUI app's default
+/// open-file limit (stint 1510).
+#[test]
+fn deep_copy_holds_one_descriptor_per_level() {
+    run_low_fd_child("file_browser::worker_tests::deep_copy_holds_one_descriptor_per_level_child");
+}
+
+#[test]
+#[ignore = "lowers the open-file limit; run by deep_copy_holds_one_descriptor_per_level"]
+fn deep_copy_holds_one_descriptor_per_level_child() {
+    if std::env::var_os(LOW_FD_CHILD).is_none() {
+        return;
+    }
+    const DEPTH: u64 = 60;
+    let src = tempfile::tempdir().expect("src");
+    let mut deepest = src.path().join("proj");
+    for _ in 0..DEPTH {
+        deepest.push("d");
+    }
+    std::fs::create_dir_all(&deepest).expect("mkdir");
+    std::fs::write(deepest.join("leaf.txt"), b"leaf").expect("write leaf");
+    let (dst, failure) = paste_with_descriptor_limit(src.path(), open_descriptors() + DEPTH + 12);
+    assert_eq!(failure, None);
+    let mut copied = dst.path().join("proj");
+    for _ in 0..DEPTH {
+        copied.push("d");
+    }
+    assert_eq!(std::fs::read(copied.join("leaf.txt")).unwrap(), b"leaf");
+}

@@ -113,6 +113,17 @@ impl Dir {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// The folder at the relative `path` beneath this one, refusing a link
+    /// anywhere along it.
+    fn open_beneath(&self, path: &Path) -> io::Result<Self> {
+        self.open_at(
+            path.as_os_str(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
+            0,
+        )
+        .map(Self)
+    }
+
     fn open_dir(&self, name: &OsStr) -> io::Result<Self> {
         self.open_at(name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
             .map(Self)
@@ -582,71 +593,175 @@ fn copy_item(
             made.push(Entry::new(to.name, made_identity, false));
             Ok(())
         }
-        Kind::Folder => copy_folder(bytes, from, to, read, made, roots),
+        // Only the copy's top folder comes here; the folders inside it are
+        // copied by `copy_folder`, which lets go of their handles.
+        Kind::Folder => {
+            let source = from.dir.open_dir(from.name).map_err(read_error)?;
+            let read_children =
+                push_folder(read, from.name, source.identity().map_err(read_error)?);
+            let top = &*roots.source.insert(source);
+            let target = &*roots.target.insert(make_folder(to, made)?);
+            let made_children = last_children(made);
+            let source = SourceFolder {
+                top,
+                beneath: PathBuf::new(),
+                identity,
+                handle: None,
+            };
+            copy_folder(
+                bytes,
+                source,
+                from.path,
+                target,
+                to.path,
+                read_children,
+                made_children,
+            )
+        }
         Kind::File | Kind::Other => copy_file(bytes, from, to, kind, read, made),
     }
 }
 
-fn copy_folder(
-    bytes: ByteCopy,
-    from: Side,
-    to: Side,
-    read: &mut Vec<Entry>,
-    made: &mut Vec<Entry>,
-    roots: &mut Roots,
-) -> Result<(), CopyError> {
-    let read_error = |err| {
-        CopyError::new(
-            format!("Unable to read folder '{}'", from.path.display()),
-            err,
-        )
-    };
+/// A folder being copied from. Its handle is let go while one of its
+/// subfolders copies, so a copy holds one descriptor per level, on the
+/// target side. It is opened again from the copy's top folder by a path in
+/// which no link is followed (`O_NOFOLLOW_ANY`), and refused unless it is
+/// still the folder that was copied from.
+struct SourceFolder<'a> {
+    top: &'a Dir,
+    /// This folder's path beneath `top`; empty for `top` itself.
+    beneath: PathBuf,
+    identity: Identity,
+    handle: Option<Dir>,
+}
+
+impl SourceFolder<'_> {
+    fn dir(&mut self) -> io::Result<&Dir> {
+        if self.beneath.as_os_str().is_empty() {
+            return Ok(self.top);
+        }
+        if self.handle.is_none() {
+            let dir = self.top.open_beneath(&self.beneath)?;
+            if dir.identity()? != self.identity {
+                return Err(io::Error::other(
+                    "the folder was replaced while it was being copied",
+                ));
+            }
+            self.handle = Some(dir);
+        }
+        self.handle
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the folder could not be opened again"))
+    }
+}
+
+/// Make the new folder `to` and open it. It is recorded in `made` before
+/// anything that can fail for want of a descriptor (`fstatat` takes none),
+/// so cleanup always knows it.
+fn make_folder(to: Side, made: &mut Vec<Entry>) -> Result<Dir, CopyError> {
     let create_error = |err| {
         CopyError::new(
             format!("Unable to create copied folder '{}'", to.path.display()),
             err,
         )
     };
-    let source = from.dir.open_dir(from.name).map_err(read_error)?;
-    let read_children = push_folder(read, from.name, source.identity().map_err(read_error)?);
-    let source = roots.source.insert(source);
     to.dir.create_dir(to.name).map_err(create_error)?;
-    // Recorded before anything that can fail for want of a descriptor
-    // (`fstatat` takes none), so cleanup always knows the new folder.
     let (identity, _) = to.dir.stat(to.name).map_err(create_error)?;
-    let made_children = push_folder(made, to.name, identity);
+    made.push(Entry::new(to.name, identity, true));
     let target = to.dir.open_dir(to.name).map_err(create_error)?;
     if target.identity().map_err(create_error)? != identity {
         return Err(create_error(io::Error::other(
             "the new folder was replaced before it could be opened",
         )));
     }
-    let target = roots.target.insert(target);
-    for name in source.names().map_err(read_error)? {
-        copy_item(
-            bytes,
-            Side {
-                dir: source,
-                name: &name,
-                path: &from.path.join(&name),
-            },
+    Ok(target)
+}
+
+/// Copy what the folder `source` holds into the new folder `target`, then
+/// give `target` the source's times.
+fn copy_folder(
+    bytes: ByteCopy,
+    mut source: SourceFolder,
+    from: &Path,
+    target: &Dir,
+    to: &Path,
+    read: &mut Vec<Entry>,
+    made: &mut Vec<Entry>,
+) -> Result<(), CopyError> {
+    let read_error =
+        |err| CopyError::new(format!("Unable to read folder '{}'", from.display()), err);
+    let metadata = source
+        .dir()
+        .and_then(|dir| dir.metadata())
+        .map_err(read_error)?;
+    let names = source
+        .dir()
+        .and_then(|dir| dir.names())
+        .map_err(read_error)?;
+    for name in names {
+        let (from, to) = (from.join(&name), to.join(&name));
+        let child_error = |err| CopyError::new(format!("Unable to read '{}'", from.display()), err);
+        let dir = source.dir().map_err(read_error)?;
+        let (identity, kind) = dir.stat(&name).map_err(child_error)?;
+        if kind != Kind::Folder {
+            copy_item(
+                bytes,
+                Side {
+                    dir,
+                    name: &name,
+                    path: &from,
+                },
+                Side {
+                    dir: target,
+                    name: &name,
+                    path: &to,
+                },
+                read,
+                made,
+                &mut Roots::default(),
+            )?;
+            continue;
+        }
+        let opened = dir.open_dir(&name).map_err(child_error)?;
+        if opened.identity().map_err(child_error)? != identity {
+            return Err(child_error(io::Error::other(
+                "the folder was replaced while it was being copied",
+            )));
+        }
+        let read_children = push_folder(read, &name, identity);
+        // Let go of this folder while the subfolder copies.
+        source.handle = None;
+        let child_target = make_folder(
             Side {
                 dir: target,
                 name: &name,
-                path: &to.path.join(&name),
+                path: &to,
             },
+            made,
+        )?;
+        let child = SourceFolder {
+            top: source.top,
+            beneath: source.beneath.join(&name),
+            identity,
+            handle: Some(opened),
+        };
+        copy_folder(
+            bytes,
+            child,
+            &from,
+            &child_target,
+            &to,
             read_children,
-            made_children,
-            &mut Roots::default(),
+            last_children(made),
         )?;
     }
     // Last, once its entries are written: each one moves the folder's time.
     // Files keep theirs through clone or fcopyfile.
-    copy_folder_times(source, target).map_err(|err| {
+    copy_folder_times(&metadata, target).map_err(|err| {
         CopyError::new(
             format!(
                 "Unable to set the times of copied folder '{}'",
-                to.path.display()
+                to.display()
             ),
             err,
         )
@@ -661,18 +776,22 @@ fn push_folder<'a>(
     identity: Identity,
 ) -> &'a mut Vec<Entry> {
     list.push(Entry::new(name, identity, true));
+    last_children(list)
+}
+
+/// The child list of the folder recorded last in `list`.
+fn last_children(list: &mut [Entry]) -> &mut Vec<Entry> {
     let index = list.len() - 1;
     list[index].children.get_or_insert_with(Vec::new)
 }
 
 /// Give the copied folder the modification and access times of its source.
-fn copy_folder_times(source: &Dir, target: &Dir) -> io::Result<()> {
-    let metadata = source.metadata()?;
+fn copy_folder_times(source: &fs::Metadata, target: &Dir) -> io::Result<()> {
     let mut times = fs::FileTimes::new();
-    if let Ok(modified) = metadata.modified() {
+    if let Ok(modified) = source.modified() {
         times = times.set_modified(modified);
     }
-    if let Ok(accessed) = metadata.accessed() {
+    if let Ok(accessed) = source.accessed() {
         times = times.set_accessed(accessed);
     }
     File::from(target.0.try_clone()?).set_times(times)
