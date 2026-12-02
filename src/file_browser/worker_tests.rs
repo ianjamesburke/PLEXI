@@ -769,3 +769,144 @@ fn deep_copy_holds_one_descriptor_per_level_child() {
     }
     assert_eq!(std::fs::read(copied.join("leaf.txt")).unwrap(), b"leaf");
 }
+
+/// One entry of a tree, as the comparison below sees it.
+#[derive(Debug, PartialEq, Eq)]
+enum Node {
+    Folder,
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+/// Every entry under `root` by its path beneath it, links read as links.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Node> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Node>) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            let rel = path.strip_prefix(root).expect("beneath").to_path_buf();
+            let kind = std::fs::symlink_metadata(&path).expect("lstat").file_type();
+            if kind.is_symlink() {
+                out.insert(rel, Node::Link(std::fs::read_link(&path).expect("link")));
+            } else if kind.is_dir() {
+                out.insert(rel, Node::Folder);
+                walk(root, &path, out);
+            } else {
+                out.insert(rel, Node::File(std::fs::read(&path).expect("read")));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Build `shape` under `root`: "x/" is a folder, "x->t" a link to `t`,
+/// anything else a file holding its own path.
+fn build(root: &Path, shape: &[&str]) {
+    std::fs::create_dir_all(root).expect("mkdir root");
+    for spec in shape {
+        if let Some(folder) = spec.strip_suffix('/') {
+            std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+        } else if let Some((link, target)) = spec.split_once("->") {
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+            std::os::unix::fs::symlink(target, link).expect("symlink");
+        } else {
+            let file = root.join(spec);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(file, spec.as_bytes()).expect("write");
+        }
+    }
+}
+
+/// Copy, then cut across volumes (EXDEV), the folder `X` built from `shape`;
+/// each lands as an entry-by-entry match of the source.
+fn assert_copies_and_moves(shape: &[&str]) {
+    for operation in [FileOperation::Copy, FileOperation::Cut] {
+        let src = tempfile::tempdir().expect("src");
+        let dst = tempfile::tempdir().expect("dst");
+        let folder = src.path().join("X");
+        build(&folder, shape);
+        let before = tree(&folder);
+        let mut job = FileJob::paste(operation, vec![folder.clone()], dst.path().to_path_buf());
+        job.rename = exdev;
+        let outcome = FileJob::work(job).expect("the job runs");
+        assert_eq!(outcome.failure, None, "{operation:?} {shape:?}");
+        assert_eq!(
+            tree(&dst.path().join("X")),
+            before,
+            "{operation:?} {shape:?}"
+        );
+        match operation {
+            FileOperation::Copy => assert_eq!(tree(&folder), before, "source untouched"),
+            FileOperation::Cut => assert!(!folder.exists(), "{shape:?}: the original stays"),
+        }
+    }
+}
+
+/// A folder holding a deep subfolder and then a sibling folder copies: the
+/// tester's X/a/{b1/c, b2} (stint 1510).
+#[test]
+fn folder_with_a_sibling_after_a_deep_subfolder_copies() {
+    assert_copies_and_moves(&["a/b1/c/", "a/b2/"]);
+}
+
+/// Varied tree shapes, up to six deep, with files, empty folders, links and
+/// siblings after deep subfolders, copy and move entry by entry (stint 1510).
+#[test]
+fn varied_tree_shapes_copy_and_move_entry_by_entry() {
+    let shapes: &[&[&str]] = &[
+        &[
+            "a/b1/c/d/e/f.txt",
+            "a/b1/x.txt",
+            "a/b2/y.txt",
+            "a/z.txt",
+            "top.txt",
+        ],
+        &["e1/", "e2/e3/", "a/b/c/d/e/f/"],
+        &[
+            "top.txt",
+            "a/up->../top.txt",
+            "a/b/dangling->nowhere",
+            "a/b/c/",
+            "a/sib/",
+            "self->.",
+        ],
+        &[
+            "a/b/c/d/e/f/g.txt",
+            "a/b/c/d/e2/",
+            "a/b/c/d2/h.txt",
+            "a/b/c2/",
+            "a/b2/i.txt",
+            "a2/",
+        ],
+    ];
+    for shape in shapes {
+        assert_copies_and_moves(shape);
+    }
+    // Seeded random shapes: the same trees on every run.
+    let mut seed: u64 = 0x1510;
+    let mut next = |bound: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % bound
+    };
+    for _ in 0..24 {
+        let mut specs = Vec::new();
+        for index in 0..(4 + next(16)) {
+            let depth = next(6);
+            let mut path = String::new();
+            for _ in 0..depth {
+                path.push_str(["a/", "b/", "c/"][next(3) as usize]);
+            }
+            specs.push(match next(4) {
+                0 => format!("{path}f{index}/"),
+                1 => format!("{path}l{index}->t{}", next(3)),
+                _ => format!("{path}f{index}.txt"),
+            });
+        }
+        let shape: Vec<&str> = specs.iter().map(String::as_str).collect();
+        assert_copies_and_moves(&shape);
+    }
+}

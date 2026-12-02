@@ -97,15 +97,23 @@ impl Dir {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    /// `openat` relative to this folder, never following a link at `name`.
+    /// `openat` relative to this folder, never following a link at `name`:
+    /// `O_NOFOLLOW` unless the caller passes `O_NOFOLLOW_ANY`, which already
+    /// refuses a link anywhere in the path, the last part included. macOS
+    /// refuses the two together with `EINVAL` (measured, stint 1510).
     fn open_at(&self, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+        let no_follow = if flags & libc::O_NOFOLLOW_ANY != 0 {
+            0
+        } else {
+            libc::O_NOFOLLOW
+        };
         let name = c_string(name)?;
         // SAFETY: the descriptor is open and `name` is NUL-terminated.
         let fd = check(unsafe {
             libc::openat(
                 self.0.as_raw_fd(),
                 name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                flags | no_follow | libc::O_CLOEXEC,
                 libc::c_uint::from(mode),
             )
         })?;
