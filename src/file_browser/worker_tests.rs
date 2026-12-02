@@ -638,3 +638,103 @@ fn single_file_copy_failing_mid_write_removes_its_partial_file() {
     assert!(err.contains("Removed the partial copy"), "{err}");
     assert_eq!(std::fs::read(&source).unwrap(), b"the whole file");
 }
+
+/// Lets a low-descriptor test run: it lowers the process's open-file limit,
+/// so it runs only alone, in a child process its parent test starts.
+const LOW_FD_CHILD: &str = "PLEXI_TEST_LOW_FD_CHILD";
+
+/// Run the ignored test `name` alone in a child process of this test binary.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: reruns this test binary for one test, waited on with output()"
+)]
+fn run_low_fd_child(name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            name,
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LOW_FD_CHILD, "1")
+        .output()
+        .expect("run the child test");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+}
+
+/// How many descriptors this process has open.
+fn open_descriptors() -> u64 {
+    std::fs::read_dir("/dev/fd").expect("/dev/fd").count() as u64
+}
+
+/// Paste `proj` from `src` with the open-file limit `limit` for the length of
+/// the job.
+fn paste_with_descriptor_limit(src: &Path, limit: u64) -> (tempfile::TempDir, Option<String>) {
+    let dst = tempfile::tempdir().expect("dst");
+    let job = FileJob::paste(
+        FileOperation::Copy,
+        vec![src.join("proj")],
+        dst.path().to_path_buf(),
+    );
+    let mut saved = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `saved` is a writable rlimit.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) },
+        0
+    );
+    let lowered = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: saved.rlim_max,
+    };
+    // SAFETY: both point at valid rlimits.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+    let outcome = FileJob::work(job).expect("the job runs");
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+    (dst, outcome.failure)
+}
+
+/// A deep folder copy that runs out of descriptors part way removes
+/// everything it made: no new folder is left untracked between its create
+/// and the step that records it (stint 1510).
+#[test]
+fn deep_copy_out_of_descriptors_cleans_up_everything_it_made() {
+    run_low_fd_child("file_browser::worker_tests::deep_copy_out_of_descriptors_child");
+}
+
+#[test]
+#[ignore = "lowers the open-file limit; run by deep_copy_out_of_descriptors_cleans_up_everything_it_made"]
+fn deep_copy_out_of_descriptors_child() {
+    if std::env::var_os(LOW_FD_CHILD).is_none() {
+        return;
+    }
+    let src = tempfile::tempdir().expect("src");
+    let mut deepest = src.path().join("proj");
+    for _ in 0..60 {
+        deepest.push("d");
+    }
+    std::fs::create_dir_all(&deepest).expect("mkdir");
+    std::fs::write(deepest.join("leaf.txt"), b"leaf").expect("write leaf");
+    // Every limit from a handful of spare descriptors up, so the copy runs
+    // out at each step of a folder's create in turn.
+    let base = open_descriptors();
+    for spare in 4..16 {
+        let (dst, failure) = paste_with_descriptor_limit(src.path(), base + spare);
+        let failure = failure.expect("the copy runs out of descriptors");
+        assert!(
+            names_in(dst.path()).is_empty(),
+            "{spare} spare: the copy left part of itself: {failure}"
+        );
+    }
+}

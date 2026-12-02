@@ -51,6 +51,24 @@ struct Identity {
 }
 
 impl Identity {
+    fn of_stat(stat: &libc::stat) -> (Self, Kind) {
+        let kind = match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => Kind::Folder,
+            libc::S_IFREG => Kind::File,
+            libc::S_IFLNK => Kind::Link,
+            _ => Kind::Other,
+        };
+        // As `MetadataExt::dev` widens it.
+        let dev = stat.st_dev as u64;
+        (
+            Self {
+                dev,
+                ino: stat.st_ino,
+            },
+            kind,
+        )
+    }
+
     fn of(metadata: &fs::Metadata) -> Self {
         Self {
             dev: metadata.dev(),
@@ -164,30 +182,21 @@ impl Dir {
             )
         })?;
         // SAFETY: `fstatat` succeeded, so it filled `stat`.
-        let stat = unsafe { stat.assume_init() };
-        let kind = match stat.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => Kind::Folder,
-            libc::S_IFREG => Kind::File,
-            libc::S_IFLNK => Kind::Link,
-            _ => Kind::Other,
-        };
-        // As `MetadataExt::dev` widens it.
-        let dev = stat.st_dev as u64;
-        Ok((
-            Identity {
-                dev,
-                ino: stat.st_ino,
-            },
-            kind,
-        ))
+        Ok(Identity::of_stat(&unsafe { stat.assume_init() }))
     }
 
     fn metadata(&self) -> io::Result<fs::Metadata> {
         File::from(self.0.try_clone()?).metadata()
     }
 
+    /// This folder's identity, read from its own descriptor: no new
+    /// descriptor is needed, so it cannot fail for want of one.
     fn identity(&self) -> io::Result<Identity> {
-        self.metadata().map(|metadata| Identity::of(&metadata))
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the descriptor is open and `stat` is writable.
+        check(unsafe { libc::fstat(self.0.as_raw_fd(), stat.as_mut_ptr()) })?;
+        // SAFETY: `fstat` succeeded, so it filled `stat`.
+        Ok(Identity::of_stat(&unsafe { stat.assume_init() }).0)
     }
 
     /// The names this folder holds, `.` and `..` left out.
@@ -602,8 +611,16 @@ fn copy_folder(
     let read_children = push_folder(read, from.name, source.identity().map_err(read_error)?);
     let source = roots.source.insert(source);
     to.dir.create_dir(to.name).map_err(create_error)?;
+    // Recorded before anything that can fail for want of a descriptor
+    // (`fstatat` takes none), so cleanup always knows the new folder.
+    let (identity, _) = to.dir.stat(to.name).map_err(create_error)?;
+    let made_children = push_folder(made, to.name, identity);
     let target = to.dir.open_dir(to.name).map_err(create_error)?;
-    let made_children = push_folder(made, to.name, target.identity().map_err(create_error)?);
+    if target.identity().map_err(create_error)? != identity {
+        return Err(create_error(io::Error::other(
+            "the new folder was replaced before it could be opened",
+        )));
+    }
     let target = roots.target.insert(target);
     for name in source.names().map_err(read_error)? {
         copy_item(
