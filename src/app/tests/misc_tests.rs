@@ -1367,15 +1367,24 @@ fn file_browser_fresh_open_tracks_terminal_cd() {
         );
         h.app.open_file_browser();
         h.run_frames(3);
-        // Overlay replacement retains the invoking terminal slot. The harness
-        // seed is also a FileBrowser runtime, so never pick an arbitrary runtime.
-        let browser = h.app.windows[0].panes[&terminal].as_view().unwrap();
-        assert_eq!(browser.manifest_id, "file_browser");
+        // The Explorer opens as its own split pane beside the terminal. The
+        // harness seed is also a FileBrowser runtime, so match the manifest.
+        let (explorer, browser) = h.app.windows[0]
+            .panes
+            .iter()
+            .find_map(|(id, pane)| {
+                pane.as_view()
+                    .filter(|v| v.manifest_id == "file_browser")
+                    .map(|v| (*id, v))
+            })
+            .expect("Explorer pane");
+        assert_ne!(explorer, terminal, "a split, not an overlay");
         assert_eq!(
             browser.workspace_root.canonicalize().unwrap(),
             directory.canonicalize().unwrap()
         );
-        h.app.open_file_browser(); // focused Explorer toggles closed, restoring the terminal
+        // Closing is the host's close-pane command; the next Cmd+E opens fresh.
+        h.app.close_pane_by_id(explorer);
         h.focus_pane(terminal);
     }
 }

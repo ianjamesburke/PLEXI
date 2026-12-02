@@ -4,6 +4,8 @@ pub(crate) mod helpers;
 mod icons;
 mod preview;
 pub mod intent;
+#[cfg(test)]
+mod split_tests;
 
 /// Re-exported so the host open resolver (`plugin::canvas_bindings`) can use the
 /// same media classification the File Explorer does (#2283).
@@ -183,8 +185,8 @@ fn ctrl_key_pressed_no_repeat(
 
 // text_entry_active (search or palette) gates the bare keys so that
 // j/k/slash/space fall through to AppendText instead of firing navigation or
-// action commands while the user is typing a query. Arrow keys, Enter, Escape,
-// and Backspace always work.
+// action commands while the user is typing a query. Arrow keys, Enter and
+// Escape always work; Backspace only edits typed text.
 fn classify_key(
     input: &crate::app::input_router::PlexiInput,
     text_entry_active: bool,
@@ -226,8 +228,8 @@ enum KeyMods {
 
 /// When a row applies. While typing (search or palette), bare keys fall
 /// through to the query instead of firing navigation or actions; arrows,
-/// Enter, Escape and Backspace always work. While browsing, every letter
-/// except j and k starts the filter.
+/// Enter and Escape always work. While browsing, every letter except j and k
+/// starts the filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyMode {
     Always,
@@ -413,7 +415,7 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             Browsing,
             "Move to Trash",
         ),
-        ExplorerKey::new(A::Escape, egui::Key::Escape, Any, Always, "Cancel / close"),
+        ExplorerKey::new(A::Escape, egui::Key::Escape, Any, Always, "Back"),
         ExplorerKey::new(
             A::TabComplete,
             egui::Key::Tab,
@@ -425,8 +427,8 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             A::Backspace,
             egui::Key::Backspace,
             Any,
-            Always,
-            "Up a folder (in search: delete character)",
+            Typing,
+            "Delete character",
         ),
         ExplorerKey::new(
             A::SelectNext,
@@ -482,7 +484,7 @@ const BROWSING_HINTS: &[(FileBrowserAction, &str)] = &[
     (FileBrowserAction::EnterPaletteSlash, "actions"),
     (FileBrowserAction::ToggleQuickLook, "quick look"),
     (FileBrowserAction::Activate, "open"),
-    (FileBrowserAction::Escape, "close"),
+    (FileBrowserAction::Escape, "back"),
 ];
 
 /// The Explorer's keys for the shortcuts sheet, one entry per label in table
@@ -4188,6 +4190,18 @@ impl FileBrowserView {
     pub(crate) fn request_open_for_test(&mut self, path: &Path) {
         self.open_file(path);
     }
+
+    /// Select the listed entry named `name`; false when none is listed.
+    #[cfg(test)]
+    pub(crate) fn select_entry_named_for_test(&mut self, name: &str) -> bool {
+        match self.entries.iter().position(|e| e.name == name) {
+            Some(index) => {
+                self.set_single_selection(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 impl View for FileBrowserView {
@@ -4442,6 +4456,25 @@ impl View for FileBrowserView {
             return KeyDisposition::Passthrough;
         }
 
+        // Esc steps back one layer per press. A held Esc's repeats do
+        // nothing, and are claimed so they never reach the host's close-view
+        // fallback: the Explorer split closes only through close-pane.
+        if action.is_none()
+            && input.events().iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            })
+        {
+            return KeyDisposition::Consumed;
+        }
+
         if self.quick_look_open {
             match action {
                 Some(FileBrowserAction::Escape) | Some(FileBrowserAction::ToggleQuickLook) => {
@@ -4524,13 +4557,20 @@ impl View for FileBrowserView {
                 KeyDisposition::Consumed
             }
             (Mode::Palette, _) => KeyDisposition::Consumed,
-            // Escape: closes browser in normal mode, exits search in search mode
+            // Escape steps back one layer per press: dialogs, Quick Look and
+            // the slash bar are handled above; then the filter, then a
+            // multi-selection, then up one folder. It never closes the pane.
             (Mode::Search, Some(FileBrowserAction::Escape)) => {
                 self.exit_search();
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::Escape)) => {
-                self.should_close = true;
+                if self.multi_selected.is_empty() {
+                    self.navigate_up();
+                } else {
+                    self.clear_multi_selection();
+                    log::info!("file_browser: Esc cleared the multi-selection");
+                }
                 KeyDisposition::Consumed
             }
             (Mode::Normal | Mode::Search, Some(FileBrowserAction::ToggleHidden)) => {
@@ -4542,14 +4582,9 @@ impl View for FileBrowserView {
                 self.navigate_up();
                 KeyDisposition::Consumed
             }
-            // Backspace: delete char in search, navigate up elsewhere
             (Mode::Search, Some(FileBrowserAction::Backspace)) => {
                 self.search_query.pop();
                 self.refilter();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::Backspace)) => {
-                self.navigate_up();
                 KeyDisposition::Consumed
             }
             // Search mode actions
@@ -5168,15 +5203,14 @@ mod tests {
     // The empty-dir guard previously swallowed Escape, H, and ← without acting.
 
     #[test]
-    fn empty_dir_escape_closes() {
+    fn empty_dir_escape_goes_up() {
         let (mut app, _dir) = make_empty_dir_plugin();
         assert!(app.entries.is_empty());
+        let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
         let consumed = run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(consumed, "Escape must be consumed in empty dir");
-        assert!(
-            app.should_close,
-            "Escape must set should_close in empty dir"
-        );
+        assert_eq!(app.cwd, parent, "Escape goes up one folder in empty dir");
+        assert!(!app.should_close, "Escape never closes the Explorer");
     }
 
     #[test]
@@ -5192,15 +5226,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_dir_backspace_navigates_up() {
+    fn empty_dir_backspace_stays_put() {
         let (mut app, _dir) = make_empty_dir_plugin();
-        let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
-        let consumed = run_handle_key(
+        let cwd = app.cwd.clone();
+        run_handle_key(
             &mut app,
             vec![key_event(Key::Backspace, Modifiers::default())],
         );
-        assert!(consumed);
-        assert_eq!(app.cwd, parent);
+        assert_eq!(app.cwd, cwd, "Backspace only edits filter text");
     }
 
     #[test]
@@ -5216,10 +5249,11 @@ mod tests {
     // ── Normal mode smoke tests ───────────────────────────────────────────────
 
     #[test]
-    fn normal_mode_escape_closes() {
-        let (mut app, _dir) = make_populated_dir_plugin();
+    fn normal_mode_escape_goes_up_and_never_closes() {
+        let (mut app, dir) = make_populated_dir_plugin();
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
-        assert!(app.should_close);
+        assert_eq!(Some(app.cwd.as_path()), dir.path().parent());
+        assert!(!app.should_close);
     }
 
     #[test]

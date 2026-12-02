@@ -546,7 +546,8 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
         for gone in ["sort", "inspector", "cd terminal"] {
             assert!(!paints(&mut h, gone), "{tag}: footer hint {gone:?}");
         }
-        assert!(paints(&mut h, "close"), "{tag}: the footer keeps Esc close");
+        assert!(paints(&mut h, "back"), "{tag}: the footer reads Esc back");
+        assert!(!paints(&mut h, "close"), "{tag}: no Esc close hint");
         h.save_screenshot(&evidence_png!(format!("_{tag}_browsing")))
             .expect("browsing screenshot");
 
@@ -1372,4 +1373,74 @@ fn screenshot_file_browser_new_file_prompt() {
     assert!(h.host_has_label("Create file: <name> — type filename and press Enter"));
     h.save_screenshot(&evidence_png!())
         .expect("render file_browser filename prompt");
+}
+
+/// Stint 1934: Cmd+E from a terminal opens the Explorer as a right split
+/// beside it; Enter on a file opens the editor beside the Explorer, which
+/// stays; the browsing footer reads "Esc back".
+#[test]
+fn screenshot_explorer_right_split_beside_terminal_and_editor() {
+    let panes = |h: &mut PlexiUiHarness| {
+        h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())
+    };
+    let mut h = PlexiUiHarness::new_sized(1400.0, 760.0);
+    let root = h.workspace_root().canonicalize().expect("canonical root");
+    std::fs::create_dir(root.join("src")).expect("mkdir");
+    for (name, body) in [
+        ("README.md", "# Workbench\n\nNotes for the walkthrough.\n"),
+        ("notes.txt", "x"),
+    ] {
+        std::fs::write(root.join(name), body).expect("write fixture");
+    }
+    let seeded = h.with_app_mut(|app| {
+        app.set_context_root(root.clone(), None);
+        let context = app.pane_context_env_for_window(0);
+        let launch = app.desktop_terminal_launch(context, Some(root.clone()), None);
+        app.seed_window_root_pane(0, launch)
+    });
+    assert!(seeded.is_some(), "a terminal pane must start");
+    h.run_steps(5);
+
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::E);
+    h.run_steps(4);
+    let explorer = h.with_app(|app| {
+        app.windows[app.active_window]
+            .panes
+            .iter()
+            .find(|(_, pane)| {
+                pane.as_view()
+                    .is_some_and(|v| v.manifest_id == "file_browser")
+            })
+            .map(|(id, _)| *id)
+            .expect("Cmd+E opened the Explorer")
+    });
+    assert_eq!(panes(&mut h), 2, "terminal plus Explorer, side by side");
+    assert!(h.host_has_label("back"), "the footer reads Esc back");
+    h.save_screenshot(&evidence_png!("_terminal_and_explorer"))
+        .expect("split screenshot");
+
+    let readme = h.with_app_mut(|app| {
+        let view = app.windows[app.active_window]
+            .panes
+            .get_mut(&explorer)
+            .and_then(|p| p.as_view_mut())
+            .expect("Explorer pane");
+        let crate::host::pane::ViewRuntime::Builtin(b) = &mut view.runtime else {
+            panic!("builtin Explorer");
+        };
+        let browser = b
+            .as_any_mut()
+            .downcast_mut::<crate::file_browser::FileBrowserView>()
+            .expect("FileBrowserView");
+        browser.select_entry_named_for_test("README.md")
+    });
+    assert!(readme, "README.md is listed");
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.with_app_mut(|app| app.wait_for_file_opens_for_test());
+    h.run_steps(4);
+    assert_eq!(panes(&mut h), 3, "the editor opens and the Explorer stays");
+    h.save_screenshot(&evidence_png!("_editor_beside_explorer"))
+        .expect("editor screenshot");
 }

@@ -1532,10 +1532,16 @@ fn palette_scope_switcher_preserves_focus_and_query() {
     wait_for_palette(&mut h, "Commands results restored", |app| {
         app.palette_selected_key().as_deref() == Some("commands:cmd/toggle_shortcuts")
     });
+    // The Explorer behind the palette also shows an "Esc back" hint.
+    let backs = h.harness().query_all_by_label("back").count();
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
-    h.harness().get_by_label("back");
+    assert_eq!(
+        h.harness().query_all_by_label("back").count(),
+        backs + 1,
+        "the actions list shows its back hint"
+    );
     assert!(h.harness().query_by_label("Scope").is_none());
 }
 
