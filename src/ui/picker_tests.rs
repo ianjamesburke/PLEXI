@@ -183,3 +183,68 @@ fn preview_font_is_the_terminal_font_at_the_config_size() {
         assert_eq!(preview_font(size).size, size);
     }
 }
+
+/// One bare pass of the preview alone: how far down the screen the preview
+/// text starts.
+fn preview_text_y(ctx: &egui::Context, state: &PickerState<()>, events: Vec<egui::Event>) -> f32 {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        events,
+        ..Default::default()
+    };
+    let colors = Colors::from_config(&crate::config::ThemeConfig::default());
+    let output = ctx.run_ui(input, |ui| {
+        preview(ui, state, None, 300.0, crate::ui::theme::FONT_SIZE, &colors);
+    });
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with(PREVIEW_MARKER) => {
+                Some(text.pos.y)
+            }
+            _ => None,
+        })
+        .expect("the preview text was painted")
+}
+
+/// Stint 1943: scrolling one file's preview does not move another's, and
+/// coming back finds the first where it was left.
+#[test]
+fn picker_preview_scroll_offset_belongs_to_the_selected_row() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::setup_fonts(&ctx);
+    let mut state = overflowing_picker();
+    let settle = |state: &PickerState<()>| {
+        let mut y = 0.0;
+        for _ in 0..60 {
+            y = preview_text_y(&ctx, state, Vec::new());
+        }
+        y
+    };
+    let top = settle(&state);
+    preview_text_y(
+        &ctx,
+        &state,
+        vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 100.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let scrolled = settle(&state);
+    assert!(scrolled < top, "the first preview did not scroll");
+    state.apply(PickerCommand::Move(Step::Down));
+    assert_eq!(
+        settle(&state),
+        top,
+        "the next file did not start at its top"
+    );
+    state.apply(PickerCommand::Move(Step::Up));
+    assert_eq!(settle(&state), scrolled, "the first file lost its offset");
+}
