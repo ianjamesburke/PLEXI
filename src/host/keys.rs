@@ -38,6 +38,9 @@ pub enum Action {
     Quit,
     ToggleSidebar,
     ToggleShortcuts,
+    /// Open the actions menu for the focused view's selection: the keyboard
+    /// right-click (stint 1940). Bound to Ctrl+Enter.
+    ShowActions,
     OpenChangelog,
     ToggleZoom,
     ToggleCommandPalette,
@@ -144,6 +147,9 @@ pub enum Action {
 
 const fn cmd() -> egui::Modifiers {
     egui::Modifiers::COMMAND
+}
+const fn ctrl() -> egui::Modifiers {
+    egui::Modifiers::CTRL
 }
 const fn cmd_shift() -> egui::Modifiers {
     egui::Modifiers {

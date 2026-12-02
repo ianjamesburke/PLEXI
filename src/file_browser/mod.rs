@@ -490,6 +490,9 @@ pub struct FileBrowserView {
     pending_cmds: Vec<ViewCommand>,
     /// When true, the next draw_list pass will scroll the selected row into view.
     pending_scroll: bool,
+    /// Where the selected row was last drawn: the actions menu's keyboard
+    /// anchor (stint 1940).
+    selected_row_rect: Option<egui::Rect>,
     /// Remembers which entry was selected when leaving a directory,
     /// so navigating back restores the selection.
     directory_selection_memory: std::collections::HashMap<PathBuf, String>,
@@ -760,6 +763,7 @@ impl FileBrowserView {
             rename_session: crate::ui::text_field::OpenSession::new(),
             pending_cmds: Vec::new(),
             pending_scroll: false,
+            selected_row_rect: None,
             directory_selection_memory: std::collections::HashMap::new(),
             in_search: false,
             pending_search_open: None,
@@ -1156,7 +1160,7 @@ impl FileBrowserView {
         indices
     }
 
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
         if self.in_search {
             self.selected_search_hit()
                 .map(|hit| vec![hit.path.clone()])
@@ -2433,6 +2437,14 @@ impl FileBrowserView {
         None
     }
 
+    /// Ask the host for the actions menu at the right-clicked point.
+    fn request_actions_menu(&mut self, response: &egui::Response) {
+        let at = response
+            .interact_pointer_pos()
+            .unwrap_or_else(|| response.rect.left_bottom());
+        self.pending_cmds.push(ViewCommand::ShowActions { pane_id: None, at });
+    }
+
     fn draw_details_table(
         &mut self,
         ui: &mut egui::Ui,
@@ -2440,6 +2452,7 @@ impl FileBrowserView {
     ) -> Option<(PathBuf, bool)> {
         let should_scroll = self.pending_scroll;
         self.pending_scroll = false;
+        self.selected_row_rect = None;
         self.draw_details_header(ui, colors);
 
         let row_h = self.row_height();
@@ -2468,6 +2481,7 @@ impl FileBrowserView {
                 let selected = self.selected == idx;
                 if selected {
                     crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
+                    self.selected_row_rect = Some(rect);
                 }
                 list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
@@ -2475,6 +2489,10 @@ impl FileBrowserView {
 
                 if response.clicked() {
                     self.set_single_selection(idx);
+                }
+                if response.secondary_clicked() {
+                    self.set_single_selection(idx);
+                    self.request_actions_menu(&response);
                 }
                 if response.double_clicked() {
                     self.set_single_selection(idx);
@@ -2492,6 +2510,7 @@ impl FileBrowserView {
             let selected = self.is_entry_selected(idx, &entry);
             if self.selected == idx {
                 crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
+                self.selected_row_rect = Some(rect);
             }
             list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
@@ -2505,6 +2524,14 @@ impl FileBrowserView {
                 response.double_clicked(),
             ) {
                 navigate_to = Some(target);
+            }
+            if response.secondary_clicked() {
+                // Right-click on a selected row keeps the selection; on
+                // another row it targets that row.
+                if !selected {
+                    self.set_single_selection(idx);
+                }
+                self.request_actions_menu(&response);
             }
         }
         navigate_to
@@ -4363,6 +4390,12 @@ impl View for FileBrowserView {
 
     fn commands(&self) -> Option<crate::host::keys::ViewCommands> {
         Some(self.explorer_commands())
+    }
+
+    fn actions_anchor(&self) -> Option<egui::Pos2> {
+        self.selected_row_rect.map(|rect| {
+            egui::pos2(rect.left() + crate::ui::style::SPACE_XL, rect.bottom())
+        })
     }
 
     fn run_command(

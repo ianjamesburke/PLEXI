@@ -9,7 +9,7 @@ use plexi_host_model::picker::InputOrigin;
 
 const COPY_PATH_ROW: &str = "commands:explorer/copy-path";
 
-fn explorer(
+pub(super) fn explorer(
     app: &mut crate::app::PlexiApp,
     pane: u64,
 ) -> &mut crate::file_browser::FileBrowserView {
@@ -29,7 +29,7 @@ fn explorer(
 }
 
 /// A folder holding one file, and an Explorer over it with that file selected.
-fn open_explorer(
+pub(super) fn open_explorer(
     h: &mut PlexiUiHarness,
     name: &str,
 ) -> (tempfile::TempDir, std::path::PathBuf, u64) {

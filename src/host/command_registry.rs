@@ -22,6 +22,8 @@ macro_rules! commands {
             Show("Review notifications", "Open or close the attention queue list", "review notifications notification attention queue alerts inbox pending", Host, None; 22);
         zoom_in []: default (cmd(), egui::Key::Enter) => Action::ZoomIn, Global, true, true;
             Show("Wrap selection or enter pane", "Wrap selected panes, enter a portal, or toggle pane zoom", "wrap selection group subcontext zoom enter", Window, None; 44);
+        show_actions []: default (ctrl(), egui::Key::Enter) => Action::ShowActions, Normal, true, true;
+            Except("Show actions", "Opens on the focused view's selection; the palette already lists that view's commands.");
         context_zoom_out []: default (cmd(), egui::Key::Escape) => Action::ContextZoomOut, Global, true, true;
             Show("Go to parent context", "Close the open overlay, else return to the parent context", "parent context zoom out back", Context, None; 37);
         close_context []: default (cmd_shift(), egui::Key::W) => Action::CloseContext, Global, true, true;

@@ -1378,7 +1378,7 @@ fn palette_keyboard_shortcuts_row_paints_chord_symbol() {
 
 /// Root the active context in the harness's own workspace, so the Files
 /// stop walks a tempdir rather than the system temp dir.
-fn root_context_in_workspace(h: &mut PlexiUiHarness) -> std::path::PathBuf {
+pub(super) fn root_context_in_workspace(h: &mut PlexiUiHarness) -> std::path::PathBuf {
     let root = h.workspace_root().to_path_buf();
     h.with_app_mut(|app| {
         let idx = app.router.active_idx();
@@ -1843,7 +1843,7 @@ const CLOSED_SPELL_COMMAND_MESSAGE: &str =
     "This command is unavailable because the plugin view was closed. Reopen the view and try again.";
 
 /// Install a workspace plugin that contributes one manifest command.
-fn install_spell_plugin(root: &std::path::Path) {
+pub(super) fn install_spell_plugin(root: &std::path::Path) {
     let plugin = crate::app::registry::workspace_plugins_dir(root).join(SPELL_PLUGIN);
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -1910,6 +1910,16 @@ fn open_spell_view(
     std::sync::Arc<std::sync::Mutex<Vec<plexi_protocol::PlexiEvent>>>,
 ) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pane_id = open_spell_view_with(h, root, Box::new(PluginCommandRecorder(events.clone())));
+    (pane_id, events)
+}
+
+/// Open `view` as a spell plugin view beside the root and focus it.
+pub(super) fn open_spell_view_with(
+    h: &mut PlexiUiHarness,
+    root: &std::path::Path,
+    view: Box<dyn crate::app::view_trait::View>,
+) -> PaneId {
     let pane_id = h.with_app_mut(|app| {
         let pane_id = app.host.alloc_pane_id();
         let win = &mut app.windows[app.active_window];
@@ -1920,7 +1930,7 @@ fn open_spell_view(
                     incarnation: Default::default(),
                     pip_status: None,
                     id: pane_id,
-                    runtime: ViewRuntime::Builtin(Box::new(PluginCommandRecorder(events.clone()))),
+                    runtime: ViewRuntime::Builtin(view),
                     workspace_root: root.to_path_buf(),
                     permissions: PluginPermissions::builtin(),
                     manifest_id: SPELL_PLUGIN.to_string(),
@@ -1941,7 +1951,7 @@ fn open_spell_view(
         pane_id
     });
     h.step();
-    (pane_id, events)
+    pane_id
 }
 
 fn spell_actions(

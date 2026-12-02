@@ -88,7 +88,7 @@ impl PlexiApp {
             .is_some_and(|view| view.incarnation == target.incarnation)
     }
 
-    fn view_pane(&self, pane_id: u64) -> Option<&ViewPane> {
+    pub(super) fn view_pane(&self, pane_id: u64) -> Option<&ViewPane> {
         self.windows
             .iter()
             .find_map(|window| window.panes.get(&pane_id))

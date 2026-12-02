@@ -903,6 +903,17 @@ impl PlexiApp {
                     }
                 }
                 ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
+                ViewCommand::ShowActions {
+                    pane_id: Some(pane_id),
+                    at,
+                } => self.open_actions_menu(
+                    pane_id,
+                    crate::app::actions_menu::MenuRoute::Pointer,
+                    Some(at),
+                ),
+                ViewCommand::ShowActions { pane_id: None, .. } => {
+                    log::warn!("actions_menu: right-click request missing source pane")
+                }
                 // Capability-gated pane read/control request from a PGAP plugin
                 // (stint 0013/0014). routing.rs already checked panes.read /
                 // panes.control; execute it through the same handler CLI
@@ -1468,6 +1479,12 @@ impl PlexiApp {
                         deferred.push(ViewCommand::ExposeTools {
                             tools,
                             pane_id: Some(pane_id),
+                        });
+                    }
+                    ViewCommand::ShowActions { at, .. } => {
+                        deferred.push(ViewCommand::ShowActions {
+                            pane_id: Some(pane_id),
+                            at,
                         });
                     }
                     ViewCommand::Fleet(_)

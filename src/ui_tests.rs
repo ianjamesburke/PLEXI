@@ -1561,4 +1561,5 @@ mod tests {
     mod toasts;
     mod update_status;
     mod view_commands;
+    mod actions_menu;
 }

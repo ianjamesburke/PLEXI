@@ -2631,6 +2631,14 @@ impl ViewRuntime {
         }
     }
 
+    /// Where the actions menu opens for the keyboard route.
+    pub fn actions_anchor(&self) -> Option<egui::Pos2> {
+        match self {
+            ViewRuntime::Builtin(app) => app.actions_anchor(),
+            ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,
+        }
+    }
+
     pub fn captures_editor_shortcuts(&self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.captures_editor_shortcuts(),

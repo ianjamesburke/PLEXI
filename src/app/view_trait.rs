@@ -35,6 +35,12 @@ pub struct ViewEmitter {
 /// Commands a plugin can issue back to the system.
 pub enum ViewCommand {
     Fleet(crate::app::agents_view::FleetAction),
+    /// A right-click on an item asks for the host actions menu at `at`
+    /// (stint 1940). The host stamps the pane when it drains the command.
+    ShowActions {
+        pane_id: Option<u64>,
+        at: egui::Pos2,
+    },
     /// The person changed the shared Explorer preferences in one Explorer.
     SetExplorerPrefs(crate::file_browser::ExplorerPrefs),
     /// A capability-gated effect returned by a WASM component. The plugin model
@@ -271,6 +277,7 @@ impl ViewCommand {
     pub(crate) fn verb(&self) -> &'static str {
         match self {
             Self::Fleet(_) => "Fleet",
+            Self::ShowActions { .. } => "ShowActions",
             Self::SetExplorerPrefs(_) => "SetExplorerPrefs",
             Self::WasmHostEffect { .. } => "WasmHostEffect",
             Self::ExposeTools { .. } => "ExposeTools",
@@ -573,6 +580,13 @@ pub trait View: Send {
         _scope: &crate::host::keys::ViewCommandScope,
     ) -> Result<(), String> {
         Err(format!("{id} is not a command of this view."))
+    }
+
+    /// Where the actions menu opens for the keyboard route (stint 1940): the
+    /// selected item's on-screen position. `None` opens it at the pane's
+    /// top-left corner.
+    fn actions_anchor(&self) -> Option<egui::Pos2> {
+        None
     }
 
     /// Concrete-type access for host tests that assert on plugin-internal state

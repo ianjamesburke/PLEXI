@@ -2,6 +2,14 @@
   "contract": "Internal host surfaces only; external plugin and arbitrary canvas composition require explicit conformance. A gap is not a passing layout assertion.",
   "surfaces": [
     {
+      "id": "src/app/actions_menu.rs::draw_actions_menu",
+      "fixture": {
+        "file": "tests/scenes/actions-menu-explorer.toml"
+      },
+      "states": "Explorer row menu from Ctrl+Enter, wide and narrow",
+      "minimum": "Delegates geometry to src/ui/actions_menu.rs"
+    },
+    {
       "id": "src/app/attention_queue.rs::draw_attention_queue_and_decision_overlay",
       "gap": "Unresolved: attention_queue has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
@@ -274,6 +282,20 @@
     {
       "id": "src/render/view_pane.rs",
       "gap": "Unresolved: view_pane has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
+    },
+    {
+      "id": "src/ui/actions_menu.rs",
+      "fixture": {
+        "file": "tests/scenes/actions-menu-explorer.toml"
+      },
+      "additional_fixtures": [
+        {
+          "file": "src/ui_tests/tests/actions_menu.rs",
+          "test": "screenshot_actions_menu_on_explorer_row"
+        }
+      ],
+      "states": "Explorer row menu from Ctrl+Enter; highlighted, enabled and disabled-with-reason rows; 520 and 1168 wide",
+      "minimum": "ACTIONS_MENU_W capped to the window; ListRow rows with right-aligned chords; uses the room below its anchor, else moves up; longer lists scroll"
     },
     {
       "id": "src/ui/activity.rs",

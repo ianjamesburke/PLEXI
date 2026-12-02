@@ -1,4 +1,5 @@
 pub mod account;
+pub(crate) mod actions_menu;
 pub(crate) mod agent_open;
 mod agent_tools;
 pub mod agents_dashboard_view;
@@ -260,6 +261,8 @@ pub struct PlexiApp {
     pub(crate) active_window: usize,
     pub(crate) sidebar_visible: bool,
     pub(crate) show_shortcuts: bool,
+    /// The open actions menu and its captured target (stint 1940).
+    pub(crate) actions_menu: Option<actions_menu::ActionsMenu>,
     pub(crate) show_changelog: bool,
     pub(crate) show_ui_gallery: bool,
     /// The core-only refusal notice and when it was raised. It expires after
@@ -1945,6 +1948,7 @@ impl PlexiApp {
                     active_window: restored.active_window,
                     sidebar_visible: restored.sidebar_visible,
                     show_shortcuts: false,
+                    actions_menu: None,
                     show_changelog: false,
                     show_ui_gallery: false,
                     plugin_notice: None,
@@ -2237,6 +2241,7 @@ impl PlexiApp {
             active_window: 0,
             sidebar_visible: true,
             show_shortcuts: false,
+            actions_menu: None,
             show_changelog: false,
             show_ui_gallery: false,
             plugin_notice: None,
@@ -3210,6 +3215,7 @@ impl PlexiApp {
             active_window: 0,
             sidebar_visible: false,
             show_shortcuts: false,
+            actions_menu: None,
             show_changelog: false,
             show_ui_gallery: false,
             plugin_notice: None,
@@ -4248,6 +4254,7 @@ impl eframe::App for PlexiApp {
                 self.sync_command_palette_focus();
                 self.sync_rename_pane_focus();
                 self.sync_shortcuts_focus();
+                self.sync_actions_menu_focus();
                 self.sync_context_rename_focus();
                 self.sync_text_input_focus();
                 self.sync_capability_modal_focus();
@@ -4283,10 +4290,14 @@ impl eframe::App for PlexiApp {
         let has_selection = self.host
             .pane_selection(self.windows[self.active_window].window_id)
             .is_some();
-        let filtered_bindings = (skip_toggle_shortcuts || tool_children || has_selection).then(|| {
+        // Ctrl+Enter reaches a terminal's program, an editor or a text field
+        // being edited instead of opening the actions menu (stint 1940).
+        let skip_show_actions = self.show_actions_exempt(ctx);
+        let filtered_bindings = (skip_toggle_shortcuts || skip_show_actions || tool_children || has_selection).then(|| {
             let mut table: Vec<_> = self.binding_table
                 .iter()
                 .filter(|entry| !skip_toggle_shortcuts || entry.action != Action::ToggleShortcuts)
+                .filter(|entry| !skip_show_actions || entry.action != Action::ShowActions)
                 .cloned()
                 .collect();
             if tool_children {
@@ -4855,6 +4866,14 @@ impl PlexiApp {
                 self.show_shortcuts = !self.show_shortcuts;
                 self.sync_shortcuts_focus();
             }
+            Action::ShowActions => match pane_id {
+                Some(pane) => self.open_actions_menu(
+                    pane,
+                    actions_menu::MenuRoute::Keyboard,
+                    None,
+                ),
+                None => log::info!("actions_menu: not opened reason=no focused pane"),
+            },
             Action::OpenChangelog => {
                 if !self.show_changelog {
                     self.toggle_changelog();

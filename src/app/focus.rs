@@ -87,6 +87,9 @@ pub(crate) enum FocusKind {
     /// Keyboard shortcuts sheet (Cmd+/). A focus layer so Esc reaches it
     /// before the focused pane can consume the key (stint 1261).
     Shortcuts,
+    /// The actions menu on a view's selection (stint 1940): Up, Down, Enter
+    /// and Esc are its own until it closes.
+    ActionsMenu,
     /// The Attention Queue list or its Decision Overlay. Not a modal owner:
     /// its keys are routed after host chords, by the queue's own handlers,
     /// while it is the top (stint 1391).
@@ -113,6 +116,7 @@ impl FocusKind {
             Self::NotesPicker => "NotesPicker",
             Self::Changelog => "Changelog",
             Self::Shortcuts => "Shortcuts",
+            Self::ActionsMenu => "ActionsMenu",
             Self::AttentionQueue => "AttentionQueue",
         }
     }
@@ -139,6 +143,7 @@ impl FocusKind {
             Self::NotesPicker => &NotesPickerOwner,
             Self::Changelog => &ChangelogOwner,
             Self::Shortcuts => &ShortcutsOwner,
+            Self::ActionsMenu => &ActionsMenuOwner,
             Self::AttentionQueue => return None,
         })
     }
@@ -214,6 +219,7 @@ focus_owner_tokens! {
     UnsavedChanges => UnsavedChangesOwner { key: unsaved_changes_handle_key, draw: draw_unsaved_changes },
     Changelog => ChangelogOwner { key: changelog_handle_key, draw: draw_changelog_overlay },
     Shortcuts => ShortcutsOwner { key: shortcuts_handle_key, draw: draw_shortcuts_overlay },
+    ActionsMenu => ActionsMenuOwner { key: actions_menu_handle_key, draw: draw_actions_menu },
     ApprovalBanner => ApprovalBannerOwner { key: approval_handle_key, draw: approval_focus_draw },
     ConfirmClose => ConfirmCloseOwner { key: confirm_close_handle_key, draw: draw_confirm_close },
     RenamePane => RenamePaneOwner { key: rename_pane_handle_key, draw: draw_rename_pane_overlay },

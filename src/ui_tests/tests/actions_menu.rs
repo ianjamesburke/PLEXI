@@ -1,0 +1,317 @@
+//! Stint 1940: Ctrl+Enter is the keyboard right-click. Both open one
+//! host-drawn actions menu of the view's registry commands, bound to the view
+//! and selection captured when it opened; Up, Down, Enter and Esc drive it.
+
+use super::view_commands::{explorer, open_explorer};
+use super::*;
+use crate::app::FocusKind;
+
+fn ctrl_enter(h: &mut PlexiUiHarness) {
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(3);
+}
+
+fn press(h: &mut PlexiUiHarness, key: egui::Key) {
+    h.harness().key_press(key);
+    h.run_steps(3);
+}
+
+fn menu_ids(h: &mut PlexiUiHarness) -> Option<Vec<String>> {
+    h.with_app(|app| app.actions_menu.as_ref().map(|menu| menu.command_ids()))
+}
+
+/// Right-click at `at` through the real pointer path.
+fn right_click(h: &mut PlexiUiHarness, at: egui::Pos2) {
+    let input = h.harness().input_mut();
+    input.events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        input.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+}
+
+fn selected_row_center(h: &mut PlexiUiHarness, pane: u64) -> egui::Pos2 {
+    h.with_app_mut(|app| {
+        let anchor = crate::app::view_trait::View::actions_anchor(explorer(app, pane))
+            .expect("the selected row was drawn");
+        // The anchor sits on the row's bottom edge; aim inside the row.
+        anchor - egui::vec2(0.0, crate::ui::style::SPACE_SM)
+    })
+}
+
+/// Ctrl+Enter and right-click on the same selected row open the same menu
+/// with the same command ids, every one a registry id from stint 1937.
+#[test]
+fn ctrl_enter_and_right_click_open_the_same_menu() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(pane).unwrap();
+    h.run_steps(2);
+    let expected: Vec<String> = h.with_app_mut(|app| {
+        app.pane_view_commands(pane)
+            .iter()
+            .map(|command| command.action.command_id().into_owned())
+            .collect()
+    });
+
+    let logs = crate::testing::test_log::capture();
+    ctrl_enter(&mut h);
+    assert_eq!(menu_ids(&mut h).as_ref(), Some(&expected));
+    assert_eq!(
+        h.with_app(|app| app.focus_stack.top()),
+        Some(FocusKind::ActionsMenu)
+    );
+    assert!(
+        h.harness().query_by_label("Move to Trash").is_some(),
+        "the menu is drawn"
+    );
+    assert!(logs.lines().iter().any(|line| line
+        .contains("actions_menu: opened view=file_browser")
+        && line.contains("route=keyboard")));
+    press(&mut h, egui::Key::Escape);
+    assert_eq!(menu_ids(&mut h), None);
+
+    let at = selected_row_center(&mut h, pane);
+    right_click(&mut h, at);
+    assert_eq!(menu_ids(&mut h).as_ref(), Some(&expected));
+    assert!(logs
+        .lines()
+        .iter()
+        .any(|line| line.contains("actions_menu: opened") && line.contains("route=pointer")));
+}
+
+/// Down moves past disabled rows; Enter runs the highlighted command on the
+/// Explorer captured when the menu opened, even after focus moved away.
+#[test]
+fn down_then_enter_runs_the_highlighted_command_on_the_captured_target() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_a_dir, a_file, a) = open_explorer(&mut h, "alpha.txt");
+    let (_b_dir, _b_file, b) = open_explorer(&mut h, "bravo.txt");
+    h.focus_pane(a).unwrap();
+    h.run_steps(2);
+
+    ctrl_enter(&mut h);
+    let cursor_id = |h: &mut PlexiUiHarness| {
+        h.with_app(|app| {
+            let menu = app.actions_menu.as_ref()?;
+            Some(menu.entries[menu.cursor?].command_id.clone())
+        })
+    };
+    assert_eq!(cursor_id(&mut h).as_deref(), Some("explorer/copy"));
+    press(&mut h, egui::Key::ArrowDown);
+    assert_eq!(cursor_id(&mut h).as_deref(), Some("explorer/cut"));
+    press(&mut h, egui::Key::ArrowDown);
+    assert_eq!(
+        cursor_id(&mut h).as_deref(),
+        Some("explorer/copy-path"),
+        "Paste is disabled (nothing copied) and is skipped"
+    );
+
+    let logs = crate::testing::test_log::capture();
+    h.focus_pane(b).unwrap();
+    press(&mut h, egui::Key::Enter);
+    let copied = |h: &mut PlexiUiHarness, pane| {
+        h.with_app_mut(|app| explorer(app, pane).last_copied_path.clone())
+    };
+    assert_eq!(copied(&mut h, a), Some(a_file.display().to_string()));
+    assert_eq!(
+        copied(&mut h, b),
+        None,
+        "no retarget to the focused Explorer"
+    );
+    assert_eq!(menu_ids(&mut h), None, "running a command closes the menu");
+    assert!(logs.lines().iter().any(|line| line
+        .contains("actions_menu: run id=explorer/copy-path")
+        && line.contains(&format!("pane={a}"))));
+}
+
+/// Esc closes the menu and hands input back to the Explorer with its
+/// focus and selection as they were; the keys the menu took never moved
+/// the Explorer's selection.
+#[test]
+fn esc_restores_focus_and_selection() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+    }
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(3);
+    let pane = h.with_app(|app| app.active_focused_pane_id().expect("focused Explorer"));
+    let selection =
+        |h: &mut PlexiUiHarness| h.with_app_mut(|app| explorer(app, pane).selected_paths());
+    let before = selection(&mut h);
+    assert_eq!(before.len(), 1);
+
+    ctrl_enter(&mut h);
+    press(&mut h, egui::Key::ArrowDown);
+    press(&mut h, egui::Key::ArrowDown);
+    press(&mut h, egui::Key::Escape);
+    assert_eq!(menu_ids(&mut h), None);
+    assert_eq!(h.with_app(|app| app.focus_stack.top()), None);
+    assert_eq!(h.with_app(|app| app.active_focused_pane_id()), Some(pane));
+    assert_eq!(
+        selection(&mut h),
+        before,
+        "the menu's keys never reached the list"
+    );
+
+    // Input is the Explorer's again: Down now moves its selection.
+    press(&mut h, egui::Key::ArrowDown);
+    assert_ne!(selection(&mut h), before);
+}
+
+/// Closing the menu's target before Enter refuses by name; nothing runs.
+#[test]
+fn closing_the_target_before_enter_is_a_named_refusal() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_b_dir, _b_file, b) = open_explorer(&mut h, "bravo.txt");
+    let (_a_dir, _a_file, a) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(a).unwrap();
+    h.run_steps(2);
+
+    ctrl_enter(&mut h);
+    press(&mut h, egui::Key::ArrowDown);
+    press(&mut h, egui::Key::ArrowDown);
+    assert!(menu_ids(&mut h).is_some());
+    h.with_app_mut(|app| app.close_pane_by_id(a));
+    h.run_steps(2);
+    press(&mut h, egui::Key::Enter);
+    let hint = h.with_app(|app| {
+        app.attention_queue
+            .transient_hint
+            .as_ref()
+            .map(|(hint, _)| hint.clone())
+    });
+    assert_eq!(
+        hint.as_deref(),
+        Some("Copy Path is unavailable: its Explorer closed.")
+    );
+    assert_eq!(
+        h.with_app_mut(|app| explorer(app, b).last_copied_path.clone()),
+        None,
+        "the other Explorer ran nothing"
+    );
+}
+
+/// A view that records every key it receives.
+struct KeyRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl crate::app::view_trait::View for KeyRecorder {
+    fn type_id(&self) -> &'static str {
+        "key-recorder"
+    }
+
+    fn display_name(&self) -> String {
+        "Palette Spell".to_string()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn ui(&mut self, _ui: &mut egui::Ui, _ctx: &crate::app::view_trait::ViewRenderContext<'_>) {}
+
+    fn handle_key(
+        &mut self,
+        input: &crate::app::input_router::PlexiInput,
+    ) -> crate::app::view_trait::KeyDisposition {
+        let mut seen = self.0.lock().expect("recorded keys");
+        for event in input.events() {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                seen.push(format!("{modifiers:?}+{key:?}"));
+            }
+        }
+        crate::app::view_trait::KeyDisposition::Passthrough
+    }
+
+    fn queue_outbound_event(&mut self, event: plexi_protocol::PlexiEvent) {
+        if let plexi_protocol::PlexiEvent::Action { action, .. } = event {
+            self.0
+                .lock()
+                .expect("recorded keys")
+                .push(format!("action:{action}"));
+        }
+    }
+}
+
+/// A plugin view gets the menu from its manifest commands with no plugin
+/// code, never sees Ctrl+Enter itself, and Enter runs the manifest handler.
+#[test]
+fn plugin_view_gets_the_menu_from_its_manifest_commands() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = super::palette::root_context_in_workspace(&mut h)
+        .canonicalize()
+        .unwrap();
+    super::palette::install_spell_plugin(&root);
+    add_focused_pane(&mut h);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pane =
+        super::palette::open_spell_view_with(&mut h, &root, Box::new(KeyRecorder(seen.clone())));
+    h.run_steps(2);
+
+    ctrl_enter(&mut h);
+    assert_eq!(
+        menu_ids(&mut h),
+        Some(vec!["plugin/palette-spell.check".to_string()])
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|key| !key.ends_with("+Enter")),
+        "the host owns Ctrl+Enter in a plugin view: {:?}",
+        seen.lock().unwrap()
+    );
+    press(&mut h, egui::Key::Enter);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .contains(&"action:check_document".to_string()),
+        "Enter ran the manifest handler on pane {pane}: {:?}",
+        seen.lock().unwrap()
+    );
+}
+
+/// Ctrl+Enter is host-reserved: a `[keys]` binding of it is a named error.
+#[test]
+fn ctrl_enter_is_reserved_against_user_bindings() {
+    let bindings = crate::host::keys::build_key_bindings(None);
+    let keys =
+        std::collections::HashMap::from([("ctrl+enter".to_string(), "run:deploy".to_string())]);
+    let errors = crate::host::keys::validate_user_keys(&keys, &bindings);
+    assert_eq!(
+        errors,
+        vec![
+            "[keys] `ctrl+enter` (\"run:deploy\") conflicts with reserved shortcut `show_actions`"
+        ]
+    );
+}
+
+/// Visual review: the menu on an Explorer row, wide and narrow.
+#[test]
+fn screenshot_actions_menu_on_explorer_row() {
+    for (width, suffix) in [(1168.0, "_normal"), (520.0, "_narrow")] {
+        let mut h = PlexiUiHarness::new_sized(width, 720.0);
+        let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
+        h.focus_pane(pane).unwrap();
+        h.run_steps(2);
+        ctrl_enter(&mut h);
+        press(&mut h, egui::Key::ArrowDown);
+        assert!(h.harness().query_by_label("Copy Path").is_some());
+        h.save_screenshot(&evidence_png!(suffix))
+            .expect("render failed");
+    }
+}

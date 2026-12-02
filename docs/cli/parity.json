@@ -207,6 +207,9 @@
   "ToggleShortcuts": {
     "ui-only": "Displays the keyboard reference overlay; agents use CLI help."
   },
+  "ShowActions": {
+    "ui-only": "Opens a menu of the focused view's commands; agents run those command ids directly."
+  },
   "OpenChangelog": {
     "ui-only": "Opens the changelog overlay; release notes are available in CHANGELOG.md."
   },
