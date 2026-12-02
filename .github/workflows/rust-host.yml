@@ -73,7 +73,9 @@ jobs:
         # test is skipped by name: the perf gates and profile_ workloads need a
         # quiet machine (profile_ also needs PLEXI_UI_PROFILE=1),
         # scene_single takes PLEXI_SCENE, the logger test needs an isolated
-        # process, and the CPython bundle test needs a local bundle. A new
+        # process, the CPython bundle test needs a local bundle, the Explorer's
+        # low-descriptor children run only under their parent test, and the
+        # disk_image_ tests attach disk images with hdiutil. A new
         # ignored test not on this list runs here and fails loudly.
         run: |
           env -u PLEXI_CHANNEL -u PLEXI_CONTEXT_ROOT -u PLEXI_CONTEXT_ID \
@@ -83,7 +85,10 @@ jobs:
               --skip ui_tests::tests::terminal::profile_ \
               --skip scenes::tests::scene_single \
               --skip app::registry::manifest_contract::tests::schema2_rejections_emit_info_with_plugin_field_and_reason \
-              --skip host::wasm_python::tests::real_cpython_bundle_resolves_but_is_abi_blocked
+              --skip host::wasm_python::tests::real_cpython_bundle_resolves_but_is_abi_blocked \
+              --skip file_browser::worker_tests::deep_copy_out_of_descriptors_child \
+              --skip file_browser::worker_tests::deep_copy_holds_one_descriptor_per_level_child \
+              --skip file_browser::worker_tests::disk_image_
 
       - name: Test egui_term
         # deps/egui_term is a path dependency, not a workspace member, so
