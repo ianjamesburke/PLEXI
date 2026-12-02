@@ -910,3 +910,128 @@ fn varied_tree_shapes_copy_and_move_entry_by_entry() {
         assert_copies_and_moves(&shape);
     }
 }
+
+/// "café.txt" precomposed (NFC), as most apps write it.
+const CAFE_NFC: &str = "caf\u{e9}.txt";
+/// The same name decomposed (NFD), as exFAT and FAT32 return it (measured,
+/// stint 1510).
+const CAFE_NFD: &str = "cafe\u{301}.txt";
+
+/// A copy whose volume hands a name back in another Unicode normalization
+/// form verifies: the names are the same name. A genuinely different name
+/// still fails (stint 1510).
+#[test]
+fn verify_copy_matches_names_that_differ_only_by_unicode_normalization() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let make = |folder: &str, name: &str| -> PathBuf {
+        let root = dir.path().join(folder);
+        std::fs::create_dir(&root).expect("mkdir");
+        std::fs::write(root.join(name), b"x").expect("write");
+        root
+    };
+    let original = make("original", CAFE_NFC);
+    let decomposed = make("decomposed", CAFE_NFD);
+    let different = make("different", "cafe.txt");
+    FileJob::verify_copy(&original, &decomposed).expect("the same name in another form");
+    let err = FileJob::verify_copy(&original, &different).expect_err("a different name");
+    assert!(err.contains("different names"), "{err}");
+}
+
+/// Two source names that differ only by normalization are never paired with
+/// one copy: a copy holding one of them fails, naming both (stint 1510).
+#[test]
+fn verify_copy_never_merges_two_source_names_that_differ_only_by_normalization() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    let wanted: BTreeSet<OsString> = [CAFE_NFC, CAFE_NFD]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let found: BTreeSet<OsString> = [CAFE_NFD].into_iter().map(OsString::from).collect();
+    let err = FileJob::pair_names(Path::new("/x"), &wanted, &found).expect_err("collapsed");
+    assert!(err.contains("Unicode normalization"), "{err}");
+    let both: BTreeSet<OsString> = wanted.clone();
+    let pairs = FileJob::pair_names(Path::new("/x"), &wanted, &both).expect("kept apart");
+    assert!(
+        pairs.iter().all(|(source, copy)| source == copy),
+        "{pairs:?}"
+    );
+}
+
+/// An exFAT disk image attached in a temp folder, detached on drop.
+struct ExfatImage {
+    _dir: tempfile::TempDir,
+    mount: PathBuf,
+}
+
+impl ExfatImage {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: hdiutil makes and attaches a disposable disk image"
+    )]
+    fn attach() -> Self {
+        let dir = tempfile::tempdir().expect("image dir");
+        let (image, mount) = (dir.path().join("p.dmg"), dir.path().join("mnt"));
+        for args in [
+            vec![
+                "create", "-size", "16m", "-fs", "ExFAT", "-volname", "P1510", "-quiet",
+            ],
+            vec!["attach", "-nobrowse", "-quiet", "-mountpoint"],
+        ] {
+            let mut command = std::process::Command::new("hdiutil");
+            command.args(&args);
+            match args[0] {
+                "create" => command.arg("-o").arg(&image),
+                _ => command.arg(&mount).arg(&image),
+            };
+            assert!(
+                command.status().expect("hdiutil").success(),
+                "hdiutil {args:?}"
+            );
+        }
+        Self { _dir: dir, mount }
+    }
+}
+
+impl Drop for ExfatImage {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: detaches the disposable disk image"
+    )]
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
+    }
+}
+
+/// A real cut from APFS onto exFAT of precomposed accented names, which the
+/// volume hands back decomposed, verifies and moves (stint 1510).
+#[test]
+#[ignore = "disk-image: attaches an exFAT image with hdiutil"]
+fn disk_image_exfat_cut_moves_accented_names() {
+    let image = ExfatImage::attach();
+    let src = tempfile::tempdir().expect("src");
+    build(
+        &src.path().join("X"),
+        &[
+            CAFE_NFC,
+            "dossier \u{e9}t\u{e9}/\u{fc}n\u{ef}c\u{f8}d\u{e9}.txt",
+        ],
+    );
+    let before = tree(&src.path().join("X"));
+    let job = FileJob::paste(
+        FileOperation::Cut,
+        vec![src.path().join("X")],
+        image.mount.clone(),
+    );
+    let outcome = FileJob::work(job).expect("the job runs");
+    assert_eq!(outcome.failure, None);
+    assert!(!src.path().join("X").exists(), "the original moved");
+    assert_eq!(tree(&image.mount.join("X")).len(), before.len());
+    assert_eq!(
+        std::fs::read(image.mount.join("X").join(CAFE_NFD)).unwrap(),
+        CAFE_NFC.as_bytes()
+    );
+}

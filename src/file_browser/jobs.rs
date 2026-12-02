@@ -9,7 +9,9 @@ use super::copy::{self, ByteCopy};
 use super::{
     rename_no_replace, FileBrowserView, FileOperation, PasteStepError, PASTE_NAME_ATTEMPTS,
 };
-use std::collections::BTreeSet;
+use objc2_foundation::NSString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -320,7 +322,7 @@ impl FileJob {
             if !copy.is_dir() {
                 return Err(format!("'{}' is not a folder", target.display()));
             }
-            let names = |path: &Path| -> Result<BTreeSet<std::ffi::OsString>, String> {
+            let names = |path: &Path| -> Result<BTreeSet<OsString>, String> {
                 fs::read_dir(path)
                     .and_then(|entries| {
                         entries
@@ -330,22 +332,8 @@ impl FileJob {
                     .map_err(|err| format!("cannot read folder '{}': {err}", path.display()))
             };
             let (wanted, found) = (names(source)?, names(target)?);
-            if wanted.len() != found.len() {
-                return Err(format!(
-                    "folder '{}' has {} entries; the copy has {}",
-                    source.display(),
-                    wanted.len(),
-                    found.len()
-                ));
-            }
-            if wanted != found {
-                return Err(format!(
-                    "folder '{}' and its copy hold different names",
-                    source.display()
-                ));
-            }
-            for name in &wanted {
-                Self::verify_copy(&source.join(name), &target.join(name))?;
+            for (name, copied) in Self::pair_names(source, &wanted, &found)? {
+                Self::verify_copy(&source.join(name), &target.join(copied))?;
             }
         } else {
             let size = metadata(source)?.len();
@@ -359,5 +347,82 @@ impl FileJob {
             }
         }
         Ok(())
+    }
+
+    /// Pair each name in the folder `source` (`wanted`) with its copy's name
+    /// (`found`): the same bytes, or else the same name in another Unicode
+    /// normalization form, as exFAT and FAT32 hand back a precomposed name
+    /// decomposed (measured, stint 1510). The pairing is one to one, so two
+    /// source names that differ only by normalization are never merged.
+    pub(super) fn pair_names<'a>(
+        source: &Path,
+        wanted: &'a BTreeSet<OsString>,
+        found: &'a BTreeSet<OsString>,
+    ) -> Result<Vec<(&'a OsString, &'a OsString)>, String> {
+        if wanted.len() != found.len() {
+            let twins = by_normalization(wanted.iter())
+                .into_values()
+                .find(|names| names.len() > 1)
+                .map(|names| {
+                    format!(
+                        "; '{}' and '{}' differ only by Unicode normalization, which the copy's volume does not keep apart",
+                        names[0].to_string_lossy(),
+                        names[1].to_string_lossy()
+                    )
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "folder '{}' has {} entries; the copy has {}{twins}",
+                source.display(),
+                wanted.len(),
+                found.len()
+            ));
+        }
+        let different = || {
+            format!(
+                "folder '{}' and its copy hold different names",
+                source.display()
+            )
+        };
+        let mut pairs: Vec<_> = wanted
+            .intersection(found)
+            .map(|name| (name, name))
+            .collect();
+        let mut copies = by_normalization(found.difference(wanted));
+        for (key, names) in by_normalization(wanted.difference(found)) {
+            match (names.as_slice(), copies.remove(&key).as_deref()) {
+                ([name], Some([copied])) => pairs.push((*name, *copied)),
+                _ => return Err(different()),
+            }
+        }
+        if !copies.is_empty() {
+            return Err(different());
+        }
+        Ok(pairs)
+    }
+}
+
+/// `names` grouped by their Unicode normalization form C.
+fn by_normalization<'a>(
+    names: impl Iterator<Item = &'a OsString>,
+) -> BTreeMap<OsString, Vec<&'a OsString>> {
+    let mut groups: BTreeMap<OsString, Vec<&'a OsString>> = BTreeMap::new();
+    for name in names {
+        groups.entry(normalized(name)).or_default().push(name);
+    }
+    groups
+}
+
+/// `name` in Unicode normalization form C, by Foundation, which the Mac's
+/// volumes normalize with; a name that is not UTF-8 is left as it is.
+fn normalized(name: &OsStr) -> OsString {
+    match name.to_str() {
+        Some(text) => objc2::rc::autoreleasepool(|_| {
+            NSString::from_str(text)
+                .precomposedStringWithCanonicalMapping()
+                .to_string()
+        })
+        .into(),
+        None => name.to_os_string(),
     }
 }
