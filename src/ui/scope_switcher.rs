@@ -10,8 +10,8 @@ use super::layout_report::Capture;
 use super::provenance::{ProvenanceKind, paint_provenance_icon};
 use super::{style, text_field, theme::Colors};
 use egui::{
-    Align2, Color32, CursorIcon, Painter, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
-    accesskit, pos2, vec2,
+    Color32, CursorIcon, Painter, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, accesskit,
+    pos2, vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,10 +191,9 @@ fn glyph(icon: ScopeIcon) -> Option<char> {
 fn paint_icon(painter: &Painter, rect: Rect, icon: ScopeIcon, color: Color32) {
     match glyph(icon) {
         Some(glyph) => {
-            super::snap::text_snapped(
+            super::snap::glyph_ink_centered(
                 painter,
                 rect.center(),
-                Align2::CENTER_CENTER,
                 glyph,
                 egui::FontId::proportional(GLYPH_FONT_SIZE_FRACTION * rect.height()),
                 color,
