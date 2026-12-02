@@ -199,6 +199,7 @@ Each value is a string like `"cmd+p"` or `"cmd+shift+w"`.
 | `focus_approval` | Focus the permission banner for a keyboard decision |
 | `toggle_attention_queue` | Open or close the attention queue list |
 | `zoom_in` | Wrap selected panes, enter a portal, or toggle pane zoom |
+| `show_actions` | Show actions |
 | `context_zoom_out` | Close the open overlay, else return to the parent context |
 | `close_context` | Close the selected context (confirmation required) |
 | `split_vertical` | Open a new terminal below |
