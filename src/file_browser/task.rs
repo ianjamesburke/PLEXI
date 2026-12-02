@@ -21,6 +21,9 @@ pub(super) struct BackgroundTask<R, T> {
     wake: Option<Arc<dyn UiWake>>,
     #[cfg(test)]
     worker: Option<std::thread::JoinHandle<()>>,
+    /// In tests: requests wait unstarted, to show the state before an answer.
+    #[cfg(test)]
+    pub(super) held: bool,
 }
 
 impl<R: Send + 'static, T: Send + 'static> BackgroundTask<R, T> {
@@ -33,6 +36,8 @@ impl<R: Send + 'static, T: Send + 'static> BackgroundTask<R, T> {
             wake: None,
             #[cfg(test)]
             worker: None,
+            #[cfg(test)]
+            held: false,
         }
     }
 
@@ -77,6 +82,10 @@ impl<R: Send + 'static, T: Send + 'static> BackgroundTask<R, T> {
     /// Start the requested job. A thread that cannot start answers with the
     /// error, drained like any other answer.
     fn start(&mut self, wake: &Arc<dyn UiWake>) {
+        #[cfg(test)]
+        if self.held {
+            return;
+        }
         let Some(request) = self.requested.take() else {
             return;
         };

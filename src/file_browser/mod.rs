@@ -4387,6 +4387,25 @@ impl FileBrowserView {
         self.open_file(path);
     }
 
+    /// Hold listings unstarted (true) or let them run (false), so a test
+    /// can show the loading state.
+    #[cfg(test)]
+    pub(crate) fn hold_listing_for_test(&mut self, held: bool) {
+        self.listing_task.held = held;
+    }
+
+    /// Hold the next operation until `gate` opens.
+    #[cfg(test)]
+    pub(crate) fn gate_next_operation_for_test(&mut self, gate: std::sync::mpsc::Receiver<()>) {
+        self.job_gate = Some(gate);
+    }
+
+    /// Stage `paths` for Paste, as Copy does.
+    #[cfg(test)]
+    pub(crate) fn stage_copy_for_test(&mut self, paths: Vec<PathBuf>) {
+        self.stage_paths(FileOperation::Copy, paths);
+    }
+
     /// Select the listed entry named `name`; false when none is listed.
     #[cfg(test)]
     pub(crate) fn select_entry_named_for_test(&mut self, name: &str) -> bool {
@@ -4520,37 +4539,27 @@ impl View for FileBrowserView {
                 let mut navigate_to: Option<(PathBuf, bool)> = None;
                 let body_height = (ui.available_height() - STATUS_BAR_H).max(0.0);
 
-                if let Some(err) = &self.listing_error.clone() {
+                let notice = match &self.listing_error {
+                    Some(err) => Some(err.as_str()),
+                    None if self.entries.is_empty() && !self.in_search => {
+                        Some(if self.is_loading() {
+                            "Loading\u{2026}"
+                        } else {
+                            "Empty directory"
+                        })
+                    }
+                    None => None,
+                };
+                if let Some(notice) = notice {
+                    let notice = egui::RichText::new(notice).size(self.font_size);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), body_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.colored_label(
-                                colors.text_dim,
-                                egui::RichText::new(err).size(self.font_size),
-                            );
-                        },
-                    );
-                } else if self.is_loading() && self.entries.is_empty() && !self.in_search {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.colored_label(
-                                colors.text_dim,
-                                egui::RichText::new("Loading\u{2026}").size(self.font_size),
-                            );
-                        },
-                    );
-                } else if self.entries.is_empty() && !self.in_search {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.colored_label(
-                                colors.text_dim,
-                                egui::RichText::new("Empty directory").size(self.font_size),
-                            );
+                            // Fill the body, so the status bar stays where the
+                            // rows end and nothing moves when they arrive.
+                            ui.set_min_size(ui.available_size());
+                            ui.colored_label(colors.text_dim, notice);
                         },
                     );
                 } else if show_inspector {

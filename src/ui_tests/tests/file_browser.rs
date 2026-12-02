@@ -1444,3 +1444,111 @@ fn screenshot_explorer_right_split_beside_terminal_and_editor() {
     h.save_screenshot(&evidence_png!("_editor_beside_explorer"))
         .expect("editor screenshot");
 }
+
+/// The Explorer view in the harness.
+fn with_explorer<R>(
+    h: &mut PlexiUiHarness,
+    f: impl FnOnce(&mut crate::file_browser::FileBrowserView) -> R,
+) -> R {
+    h.with_app_mut(|app| {
+        let view = app
+            .windows
+            .iter_mut()
+            .flat_map(|w| w.panes.values_mut())
+            .find_map(|pane| match &mut pane.as_view_mut()?.runtime {
+                crate::host::pane::ViewRuntime::Builtin(view) => {
+                    view.as_any_mut()
+                        .downcast_mut::<crate::file_browser::FileBrowserView>()
+                }
+                _ => None,
+            })
+            .expect("an Explorer pane");
+        f(view)
+    })
+}
+
+fn paints(h: &mut PlexiUiHarness, label: &str) -> bool {
+    h.harness()
+        .output()
+        .shapes
+        .iter()
+        .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+}
+
+/// Stint 1935: a folder being read shows its path at once and a loading
+/// state in place of its rows until the worker's listing lands.
+#[test]
+fn screenshot_file_browser_loading_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photos = dir.path().join("photos");
+    std::fs::create_dir(&photos).expect("mkdir photos");
+    std::fs::write(photos.join("harbour.jpg"), b"x").expect("write photo");
+    std::fs::write(dir.path().join("notes.txt"), b"x").expect("write notes");
+
+    let mut h = PlexiUiHarness::new_sized(680.0, 420.0);
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(3);
+    with_explorer(&mut h, |view| {
+        view.hold_listing_for_test(true);
+        assert!(view.select_entry_named_for_test("photos"));
+    });
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(paints(&mut h, "Loading\u{2026}"), "the loading state shows");
+    assert!(paints(&mut h, "photos"), "the path bar moved at once");
+    h.save_screenshot(&evidence_png!())
+        .expect("render the loading state");
+
+    with_explorer(&mut h, |view| {
+        view.hold_listing_for_test(false);
+        view.settle();
+    });
+    h.run_steps(2);
+    assert!(!paints(&mut h, "Loading\u{2026}"));
+    assert!(paints(&mut h, "harbour.jpg"), "the listing landed");
+}
+
+/// Stint 1935: a paste shows its progress in the status bar at once and
+/// its result when the worker finishes.
+#[test]
+fn screenshot_file_browser_paste_in_progress() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("Project Assets");
+    std::fs::create_dir(&folder).expect("mkdir folder");
+    std::fs::write(folder.join("logo.png"), b"x").expect("write logo");
+    std::fs::write(src.path().join("brief.pdf"), b"x").expect("write brief");
+    std::fs::write(dst.path().join("notes.txt"), b"x").expect("write notes");
+
+    let mut h = PlexiUiHarness::new_sized(680.0, 420.0);
+    h.open_file_browser(dst.path().to_path_buf());
+    h.run_steps(3);
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    with_explorer(&mut h, |view| {
+        view.stage_copy_for_test(vec![folder.clone(), src.path().join("brief.pdf")]);
+        view.gate_next_operation_for_test(gate);
+    });
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::V);
+    h.run_steps(3);
+    assert!(
+        paints(&mut h, "\u{00b7} Pasting 2 items\u{2026}"),
+        "the paste shows it is running"
+    );
+    h.save_screenshot(&evidence_png!())
+        .expect("render the paste in progress");
+
+    open_gate.send(()).expect("the paste waits on the gate");
+    with_explorer(&mut h, |view| view.settle());
+    h.run_steps(2);
+    assert!(
+        paints(&mut h, "\u{00b7} Pasted 2 items"),
+        "the result shows"
+    );
+    assert!(
+        paints(&mut h, "Project Assets/"),
+        "the pasted folder is listed"
+    );
+    h.save_screenshot(&evidence_png!("-done"))
+        .expect("render the finished paste");
+}
