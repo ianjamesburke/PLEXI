@@ -1045,7 +1045,6 @@ fn screenshot_visual_escalation_panes_and_portals() {
     let _experiments =
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
     let mut h = PlexiUiHarness::new_sized_ppp(1440.0, 900.0, 2.0);
-    let dir = tempfile::tempdir().expect("tempdir");
     h.step();
 
     let ws_root = h.workspace_root().to_path_buf();
@@ -1066,7 +1065,7 @@ fn screenshot_visual_escalation_panes_and_portals() {
     };
 
     let spawn_in_subctx = |h: &mut PlexiUiHarness, subctx: &str, name: &str| -> (u64, u64) {
-        let reply = dir.path().join(format!("spawn-{subctx}-{name}.json"));
+        let reply = crate::testing::reply::expect(&format!("spawn-{subctx}-{name}"));
         send_req(
             h,
             plexi_protocol::HostRequest::AgentSpawn {
@@ -1083,10 +1082,10 @@ fn screenshot_visual_escalation_panes_and_portals() {
                 result_schema: None,
                 initial_slots: vec![],
                 focus: false,
-                response_file: reply.to_string_lossy().into_owned(),
+                response_file: reply.clone(),
             },
         );
-        let raw = std::fs::read_to_string(&reply).expect("read spawn response");
+        let raw = crate::testing::reply::read_to_string(&reply).expect("read spawn response");
         let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
         (
             json["pane_id"].as_u64().expect("pane_id"),
@@ -1166,7 +1165,7 @@ fn screenshot_visual_escalation_panes_and_portals() {
     // NeedsYou, and Error terminal headers/borders are all visible alongside
     // the three PortalPane cards and the sidebar.
     let split_pane = |h: &mut PlexiUiHarness, name: &str| -> u64 {
-        let reply = dir.path().join(format!("split-{name}.json"));
+        let reply = crate::testing::reply::expect(&format!("split-{name}"));
         send_req(
             h,
             plexi_protocol::HostRequest::AgentSpawn {
@@ -1183,10 +1182,10 @@ fn screenshot_visual_escalation_panes_and_portals() {
                 result_schema: None,
                 initial_slots: vec![],
                 focus: false,
-                response_file: reply.to_string_lossy().into_owned(),
+                response_file: reply.clone(),
             },
         );
-        let raw = std::fs::read_to_string(&reply).expect("read split response");
+        let raw = crate::testing::reply::read_to_string(&reply).expect("read split response");
         let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
         json["pane_id"].as_u64().expect("pane_id")
     };
@@ -1381,7 +1380,6 @@ fn screenshot_visual_escalation_panes_and_portals() {
 #[test]
 fn screenshot_agent_waiting_on_the_person_header_and_sidebar() {
     let mut h = PlexiUiHarness::new_sized_ppp(1100.0, 640.0, 2.0);
-    let dir = tempfile::tempdir().expect("tempdir");
     h.step();
     let ws_root = h.workspace_root().to_path_buf();
     h.open_target(HarnessOpenTarget::Builtin {
@@ -1418,7 +1416,7 @@ fn screenshot_agent_waiting_on_the_person_header_and_sidebar() {
         &mut h,
         serde_json::json!({
             "type": "agent_ask", "pane_id": pane, "question": "Which plugin should I build?",
-            "response_file": dir.path().join("ask.json"),
+            "response_file": crate::testing::reply::expect("ask"),
         }),
     );
     send(&mut h, working);

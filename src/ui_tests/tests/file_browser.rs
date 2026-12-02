@@ -149,17 +149,16 @@ fn pane_key_ipc_drives_native_file_browser_handle_key() {
             .expect("file browser pane must exist after open_file_browser")
     });
 
-    let rf_dir = tempfile::tempdir().expect("tempdir");
-    let rf = rf_dir.path().join("key-response.json");
+    let rf = crate::testing::reply::expect("key-response");
     h.with_app_mut(|app| {
         app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::KeyPane {
             pane_id,
             key: "enter".to_string(),
-            response_file: Some(rf.to_string_lossy().into_owned()),
+            response_file: Some(rf.clone()),
         })
     });
 
-    let content = std::fs::read_to_string(&rf).expect("KeyPane must write a response file");
+    let content = crate::testing::reply::read_to_string(&rf).expect("KeyPane must write a response file");
     let v: serde_json::Value = serde_json::from_str(&content).expect("response must be JSON");
     assert_eq!(v["ok"], true, "response must be ok; got {content}");
     assert_eq!(

@@ -1422,7 +1422,7 @@ fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
         None,
         input.clone(),
     );
-    std::fs::remove_file(lost_reply).unwrap();
+    assert!(crate::testing::reply::take(&lost_reply).is_some());
     expect_commits(&mut h, start, op, 1);
     assert_eq!(deliveries.load(Ordering::SeqCst), 1);
     let after_move = state(&mut h);
