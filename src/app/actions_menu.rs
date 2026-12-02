@@ -42,20 +42,25 @@ pub(crate) struct MenuEntry {
     pub(crate) mark: Option<CommandMark>,
     /// A group's commands, in order; empty for a command.
     pub(crate) children: Vec<MenuEntry>,
-    /// What running it dispatches; a group has none.
-    action: Option<Action>,
+    /// What running it dispatches, with the fields it collects first; a
+    /// group has none.
+    command: Option<DiscoveredCommand>,
 }
 
 impl MenuEntry {
     fn new(command: DiscoveredCommand) -> Self {
         Self {
             command_id: command.action.command_id().into_owned(),
-            title: command.menu_name.unwrap_or(command.name).into_owned(),
+            title: command
+                .menu_name
+                .clone()
+                .unwrap_or_else(|| command.name.clone())
+                .into_owned(),
             chord: command.chord.map(crate::ui::shortcuts::egui_chord_label),
             unavailable: command.unavailable,
             mark: command.mark,
             children: Vec::new(),
-            action: Some(command.action),
+            command: Some(command),
         }
     }
 
@@ -67,12 +72,12 @@ impl MenuEntry {
             unavailable: None,
             mark: None,
             children: Vec::new(),
-            action: None,
+            command: None,
         }
     }
 
     pub(crate) fn is_group(&self) -> bool {
-        self.action.is_none()
+        self.command.is_none()
     }
 }
 
@@ -491,9 +496,10 @@ impl PlexiApp {
             }
             entry = entry.children.swap_remove(child);
         }
-        let Some(action) = entry.action else {
+        let Some(command) = entry.command else {
             return;
         };
+        let action = command.action.clone();
         let id = crate::host::guest_text::shown(&entry.command_id);
         if let Some(reason) = entry.unavailable {
             log::info!("actions_menu: refused id={id} pane={pane_id} reason={reason}");
@@ -511,6 +517,16 @@ impl PlexiApp {
                 self.ctx.request_repaint();
                 return;
             }
+        }
+        if !command.fields.is_empty() {
+            // The command collects typed input: the palette's form, on the
+            // target captured when the menu opened (stint 1394).
+            log::info!(
+                "actions_menu: form id={id} pane={pane_id} route={}",
+                menu.route.name()
+            );
+            self.open_command_palette_form(command);
+            return;
         }
         log::info!(
             "actions_menu: run id={id} pane={pane_id} route={}",

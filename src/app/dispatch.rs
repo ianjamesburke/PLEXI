@@ -1063,6 +1063,11 @@ impl PlexiApp {
                                 sender_pane_id,
                                 cwd
                             );
+                            self.attention_queue.transient_hint = Some((
+                                "No terminal to change: this view was not opened beside one."
+                                    .to_owned(),
+                                std::time::Instant::now(),
+                            ));
                         }
                     }
                 }

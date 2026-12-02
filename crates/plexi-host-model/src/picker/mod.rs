@@ -20,7 +20,10 @@
 //!   frozen once and runs at most once.
 //! - Actions never run here.
 //! - A row with fields collects them before it activates: Enter moves into
-//!   them, field edits never touch the query, and Back returns to the rows.
+//!   them, field edits never touch the query, and Back returns to the rows
+//!   (or closes a form opened on its own). The last Enter asks the row's
+//!   runner to check the values; a refusal stays in the form with its
+//!   reason, and only an accepted form activates.
 //! - A preview answer for a row that is no longer selected is dropped.
 //! - An answer is cut to its best `MAX_SOURCE_ROWS` rows after ranking.
 
@@ -250,9 +253,34 @@ pub struct PickerRow {
     pub preview: Option<PreviewRef>,
     /// Ready content from the source's snapshot, refreshed even when selection stays on this row.
     pub inline_preview: Option<PreviewBody>,
-    /// Labels of the arguments Enter collects, in order, before the row's
-    /// first action runs with them. Empty runs at once.
-    pub fields: Vec<String>,
+    /// The arguments Enter collects, in order, before the row's first
+    /// action runs with them. Empty runs at once.
+    pub fields: Vec<PickerField>,
+}
+
+/// One argument a row collects before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerField {
+    pub label: String,
+    /// Tab asks the row's runner to complete the value
+    /// (`PickerEffect::CompleteField`) instead of moving to the next field.
+    pub completes: bool,
+}
+
+impl PickerField {
+    pub fn text(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            completes: false,
+        }
+    }
+
+    pub fn completing(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            completes: true,
+        }
+    }
 }
 
 /// A row's preview reference: the kind its source loads. The painter draws
@@ -435,6 +463,22 @@ pub enum PickerCommand<C> {
         row: RowKey,
         body: PreviewBody,
     },
+    /// Open on `stop` straight into `row`'s fields, with no query: a form a
+    /// menu or key asked for. The row is the only one; Back closes.
+    OpenForm {
+        stop: &'static str,
+        row: Box<PickerRow>,
+    },
+    /// The runner's answer to `PickerEffect::CheckForm`: accepted values
+    /// activate the row; a refusal stays in the form with its reason.
+    FormChecked(Result<(), String>),
+    /// The runner's answer to `PickerEffect::CompleteField`: field `field`
+    /// becomes `to`, if it still reads `from`.
+    FieldCompleted {
+        field: usize,
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,6 +502,23 @@ pub enum PickerEffect<C> {
     LoadPreview {
         row: RowKey,
         kind: PreviewRef,
+    },
+    /// The last field's Enter: check `values` for `action` on `row` and
+    /// answer `PickerCommand::FormChecked`. Nothing runs until accepted.
+    CheckForm {
+        stamp: Stamp,
+        row: RowKey,
+        action: &'static str,
+        values: Vec<String>,
+    },
+    /// Tab in a completing field: answer `PickerCommand::FieldCompleted`
+    /// with `values[field]` completed, or nothing when there is no match.
+    CompleteField {
+        stamp: Stamp,
+        row: RowKey,
+        action: &'static str,
+        field: usize,
+        values: Vec<String>,
     },
     Closed,
 }
@@ -504,14 +565,30 @@ pub enum FieldOwner {
 pub struct PickerForm {
     key: RowKey,
     action: &'static str,
-    labels: Vec<String>,
+    fields: Vec<PickerField>,
     values: Vec<String>,
     focused: usize,
+    /// Why the runner refused the values last submitted; cleared by an edit.
+    error: Option<String>,
+    /// Opened by `OpenForm`, with no query behind it: Back closes.
+    alone: bool,
 }
 
 impl PickerForm {
-    pub fn labels(&self) -> &[String] {
-        &self.labels
+    fn new(key: RowKey, action: &'static str, fields: Vec<PickerField>, alone: bool) -> Self {
+        Self {
+            key,
+            action,
+            values: vec![String::new(); fields.len()],
+            fields,
+            focused: 0,
+            error: None,
+            alone,
+        }
+    }
+
+    pub fn fields(&self) -> &[PickerField] {
+        &self.fields
     }
 
     pub fn values(&self) -> &[String] {
@@ -522,8 +599,22 @@ impl PickerForm {
         self.focused
     }
 
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Opened on its own (a menu or key), not from a typed query.
+    pub fn alone(&self) -> bool {
+        self.alone
+    }
+
+    /// Tab completes the focused field.
+    pub fn focused_completes(&self) -> bool {
+        self.fields[self.focused].completes
+    }
+
     fn step(&mut self, step: Step) {
-        self.focused = clamped(self.focused, step, self.labels.len());
+        self.focused = clamped(self.focused, step, self.fields.len());
     }
 }
 
@@ -535,6 +626,9 @@ pub struct PickerState<C> {
     query: String,
     actions: Option<ActionsStep>,
     form: Option<PickerForm>,
+    /// The last field's Enter, waiting on `FormChecked`. An edit or Back
+    /// drops it, so a late answer activates nothing.
+    submitting: Option<ActivationInput<C>>,
     /// Selection at Cmd+Enter, kept until the current query settles.
     pending_actions: Option<Selection>,
     /// The presented rows. While a new query loads they are the previous
@@ -569,6 +663,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             query: String::new(),
             actions: None,
             form: None,
+            submitting: None,
             pending_actions: None,
             rows: Vec::new(),
             rows_stamp: Stamp {
@@ -772,6 +867,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 self.query = query;
                 self.actions = None;
                 self.form = None;
+                self.submitting = None;
                 self.rows.clear();
                 self.coverage = None;
                 self.reveal += 1;
@@ -779,6 +875,25 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 vec![self.requery()]
             }
             PickerCommand::Close => self.close(),
+            PickerCommand::OpenForm { stop, row } => self.open_form(stop, *row),
+            PickerCommand::FormChecked(result) => self.form_checked(result),
+            PickerCommand::FieldCompleted { field, from, to } => {
+                match &mut self.form {
+                    Some(form) if form.values.get(field) == Some(&from) => {
+                        log::info!("picker: field {field} completed");
+                        form.values[field] = to;
+                        form.error = None;
+                        self.submitting = None;
+                    }
+                    _ => log::debug!("picker: dropped a completion for a field since edited"),
+                }
+                Vec::new()
+            }
+            PickerCommand::NextStop
+                if self.form.as_ref().is_some_and(|f| f.focused_completes()) =>
+            {
+                self.complete_field()
+            }
             PickerCommand::NextStop | PickerCommand::PrevStop if self.form.is_some() => {
                 let step = match command {
                     PickerCommand::NextStop => Step::Down,
@@ -802,7 +917,12 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 self.show_actions();
                 Vec::new()
             }
+            PickerCommand::Back if self.form.as_ref().is_some_and(PickerForm::alone) => {
+                log::info!("picker: left a form opened on its own; closed");
+                self.close()
+            }
             PickerCommand::Back if self.form.take().is_some() => {
+                self.submitting = None;
                 log::info!("picker: left the fields, query kept");
                 self.reveal += 1;
                 Vec::new()
@@ -819,7 +939,11 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             }
             PickerCommand::QueryEdited(text) => {
                 if let Some(form) = &mut self.form {
-                    form.values[form.focused] = text;
+                    if form.values[form.focused] != text {
+                        form.values[form.focused] = text;
+                        form.error = None;
+                        self.submitting = None;
+                    }
                     return Vec::new();
                 }
                 if let Some(step) = &mut self.actions {
@@ -920,6 +1044,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         self.query.clear();
         self.actions = None;
         self.form = None;
+        self.submitting = None;
         self.pending_actions = None;
         self.rows.clear();
         self.coverage = None;
@@ -1000,6 +1125,10 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         rows: Vec<PickerRow>,
         coverage: Coverage,
     ) -> Vec<PickerEffect<C>> {
+        if self.form.as_ref().is_some_and(PickerForm::alone) {
+            log::debug!("picker: a form opened on its own takes no rows");
+            return Vec::new();
+        }
         if !self.open || generation != self.generation {
             log::debug!(
                 "picker: dropped rows of generation {generation} (current {})",
@@ -1044,12 +1173,12 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
                 .find(|row| row.key == form.key && row.unavailable.is_none())
         });
         if self.form.is_some()
-            && form_row.is_none_or(|row| {
-                row.fields.len() != self.form.as_ref().map_or(0, |form| form.labels.len())
-            })
+            && form_row
+                .is_none_or(|row| Some(&row.fields) != self.form.as_ref().map(|form| &form.fields))
         {
             log::info!("picker: the row with open fields changed; fields closed");
             self.form = None;
+            self.submitting = None;
         }
         if done {
             if let Some(selection) = self.pending_actions.take() {
@@ -1247,24 +1376,131 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
     }
 
     /// Enter in a form: the next field, or activate with every value.
-    fn accept_field(&mut self, mut input: ActivationInput<C>) -> Vec<PickerEffect<C>> {
+    /// Enter in a form: the next field, or ask the runner to check every
+    /// value. The row activates only once `FormChecked` accepts them.
+    fn accept_field(&mut self, input: ActivationInput<C>) -> Vec<PickerEffect<C>> {
         let Some(form) = &mut self.form else {
             return Vec::new();
         };
-        if form.focused + 1 < form.labels.len() {
+        if form.focused + 1 < form.fields.len() {
             form.focused += 1;
             return Vec::new();
         }
-        let Some(form) = self.form.take() else {
+        if self.submitting.is_some() {
+            log::debug!("picker: Enter ignored, the form is being checked");
+            return Vec::new();
+        }
+        form.error = None;
+        let effect = PickerEffect::CheckForm {
+            stamp: self.rows_stamp,
+            row: form.key.clone(),
+            action: form.action,
+            values: form.values.clone(),
+        };
+        log::info!(
+            "picker: checking {} value(s) on source '{}'",
+            form.values.len(),
+            form.key.source()
+        );
+        self.submitting = Some(input);
+        vec![effect]
+    }
+
+    fn form_checked(&mut self, result: Result<(), String>) -> Vec<PickerEffect<C>> {
+        let Some(mut input) = self.submitting.take() else {
+            log::debug!("picker: dropped a check for a form since edited or closed");
             return Vec::new();
         };
-        input.args = form.values;
+        match result {
+            Ok(()) => {
+                let Some(form) = self.form.take() else {
+                    return Vec::new();
+                };
+                input.args = form.values;
+                log::info!(
+                    "picker: fields complete on source '{}' ({} value(s))",
+                    form.key.source(),
+                    input.args.len()
+                );
+                self.fire(&form.key, Some(form.action), input)
+            }
+            Err(reason) => {
+                if let Some(form) = &mut self.form {
+                    log::info!(
+                        "picker: the runner refused the values on source '{}'",
+                        form.key.source()
+                    );
+                    form.error = Some(reason);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Tab in a completing field: ask the runner for its completion.
+    fn complete_field(&self) -> Vec<PickerEffect<C>> {
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        vec![PickerEffect::CompleteField {
+            stamp: self.rows_stamp,
+            row: form.key.clone(),
+            action: form.action,
+            field: form.focused,
+            values: form.values.clone(),
+        }]
+    }
+
+    /// `OpenForm`: open on `stop` with `row` as the only row and its fields
+    /// focused. No query runs while the form is open.
+    fn open_form(&mut self, stop: &'static str, row: PickerRow) -> Vec<PickerEffect<C>> {
+        let Some(index) = self.stops.iter().position(|s| s.id == stop) else {
+            log::warn!("picker: form refused, unknown stop '{stop}'");
+            return Vec::new();
+        };
+        let Some(action) = row.actions.first().map(|action| action.id) else {
+            log::warn!("picker: form refused, the row has no action");
+            return Vec::new();
+        };
+        if row.fields.is_empty() || row.unavailable.is_some() {
+            log::warn!("picker: form refused, the row has no fields or is unavailable");
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        if self.open {
+            effects.extend(self.close());
+        }
+        self.open = true;
+        self.active = index;
+        self.query.clear();
+        self.actions = None;
+        self.pending_actions = None;
+        self.pending = None;
+        self.generation += 1;
+        self.rows_stamp = Stamp {
+            generation: self.generation,
+            revision: self.next_revision,
+        };
+        self.next_revision += 1;
+        self.answered = true;
+        self.loading = false;
+        self.coverage = Some(Coverage::Complete);
+        self.selection = Selection::Key(row.key.clone());
+        self.form = Some(PickerForm::new(
+            row.key.clone(),
+            action,
+            row.fields.clone(),
+            true,
+        ));
+        self.submitting = None;
+        self.reveal += 1;
         log::info!(
-            "picker: fields complete on source '{}' ({} value(s))",
-            form.key.source(),
-            input.args.len()
+            "picker: opened on stop '{stop}' straight into {} field(s) of source '{}'",
+            row.fields.len(),
+            row.key.source()
         );
-        self.fire(&form.key, Some(form.action), input)
+        self.rows = vec![row];
+        effects
     }
 
     /// Activate an action by id, or the row's first action for Enter. Enter
@@ -1281,23 +1517,18 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             .find(|row| row.key == *key)
             .filter(|row| row.unavailable.is_none() && !row.fields.is_empty())
             .and_then(|row| Some((row.actions.first()?.id, row.fields.clone())));
-        if let Some((first, labels)) = first {
+        if let Some((first, fields)) = first {
             if action.is_none_or(|id| id == first) {
                 log::info!(
                     "picker: collecting {} field(s) on source '{}'",
-                    labels.len(),
+                    fields.len(),
                     key.source()
                 );
                 self.selection = Selection::Key(key.clone());
                 self.actions = None;
                 self.reveal += 1;
-                self.form = Some(PickerForm {
-                    key: key.clone(),
-                    action: first,
-                    values: vec![String::new(); labels.len()],
-                    labels,
-                    focused: 0,
-                });
+                self.form = Some(PickerForm::new(key.clone(), first, fields, false));
+                self.submitting = None;
                 return Vec::new();
             }
         }

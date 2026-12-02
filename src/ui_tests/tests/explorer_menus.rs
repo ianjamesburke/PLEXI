@@ -25,12 +25,12 @@ const ROW_MENU: &[&str] = &[
     "explorer/move-to-trash",
 ];
 
-/// Folder-level commands: in the Actions menu and Cmd+P, never the row menu.
-const FOLDER_ONLY: &[&str] = &[
-    "explorer/paste",
-    "explorer/back",
-    "explorer/forward",
-    "explorer/toggle-hidden",
+/// Folder-level commands the row menu also lists, after the selection's:
+/// they create beside the item (stint 1394).
+const ROW_MENU_FOLDER: &[&str] = &["explorer/new-file", "explorer/new-folder"];
+
+/// The Sort choices, at the bottom of every Explorer menu.
+const SORTS: &[&str] = &[
     "explorer/sort-by-name",
     "explorer/sort-by-kind",
     "explorer/sort-by-size",
@@ -40,11 +40,35 @@ const FOLDER_ONLY: &[&str] = &[
     "explorer/sort-by-permissions",
 ];
 
+/// Folder-level commands: in the Actions menu and Cmd+P, never the row
+/// menu (the Sort choices aside).
+const FOLDER_ONLY: &[&str] = &[
+    "explorer/paste",
+    "explorer/back",
+    "explorer/forward",
+    "explorer/go-to-folder",
+    "explorer/toggle-hidden",
+    "explorer/toggle-folders-first",
+    "explorer/cd-terminal",
+];
+
 /// The Actions menu in `EXPLORER_COMMANDS` order with the folder's commands
 /// first (stint 1959).
 fn actions_order() -> Vec<String> {
-    FOLDER_ONLY
+    let folder = [
+        "explorer/paste",
+        "explorer/back",
+        "explorer/forward",
+        "explorer/new-file",
+        "explorer/new-folder",
+        "explorer/go-to-folder",
+        "explorer/toggle-hidden",
+        "explorer/toggle-folders-first",
+        "explorer/cd-terminal",
+    ];
+    folder
         .iter()
+        .chain(SORTS)
         .chain(ROW_MENU)
         .map(|id| id.to_string())
         .collect()
@@ -83,7 +107,7 @@ fn explorer_with(
     (dir, files, pane)
 }
 
-fn click_actions_button(h: &mut PlexiUiHarness) {
+pub(super) fn click_actions_button(h: &mut PlexiUiHarness) {
     h.harness().get_by_label("Actions \u{2304}").click();
     h.run_steps(3);
 }
@@ -107,7 +131,7 @@ fn cursor_id(h: &mut PlexiUiHarness) -> Option<String> {
 
 /// With the menu open, press Down until `id` is highlighted, then Enter:
 /// real keys only.
-fn run_from_menu(h: &mut PlexiUiHarness, id: &str) {
+pub(super) fn run_from_menu(h: &mut PlexiUiHarness, id: &str) {
     for _ in 0..32 {
         if cursor_id(h).as_deref() == Some(id) {
             press(h, egui::Key::Enter);
@@ -249,7 +273,8 @@ fn row_menu_lists_only_selection_commands() {
     // The selection's commands, then the Sort choices at the bottom.
     let row: Vec<String> = ROW_MENU
         .iter()
-        .chain(&FOLDER_ONLY[4..])
+        .chain(ROW_MENU_FOLDER)
+        .chain(SORTS)
         .map(|id| id.to_string())
         .collect();
 
@@ -263,7 +288,12 @@ fn row_menu_lists_only_selection_commands() {
 
     click_actions_button(&mut h);
     let actions = menu_ids(&mut h).expect("the Actions menu");
-    for id in ROW_MENU.iter().chain(FOLDER_ONLY) {
+    for id in ROW_MENU
+        .iter()
+        .chain(FOLDER_ONLY)
+        .chain(ROW_MENU_FOLDER)
+        .chain(SORTS)
+    {
         assert!(actions.iter().any(|listed| listed == id), "{id} missing");
     }
     let (mut listed, mut palette) = (actions, all_ids(&mut h, pane));

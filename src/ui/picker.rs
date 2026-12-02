@@ -42,6 +42,9 @@ pub(crate) struct PickerInput {
     /// Keyboard input whose edit needs another field pass, in order. It
     /// precedes the next delivery and expires with the session.
     pub(crate) waiting: Vec<(egui::Event, InputOrigin)>,
+    /// The field's text was replaced (a Tab completion): the caret moves to
+    /// its end on the next draw.
+    pub(crate) caret_to_end: bool,
     /// The focus-stack opening this session's palette stands for.
     pub(crate) opening: Option<crate::host::focus_stack::OpeningId>,
     /// The pass whose input the open session owned when `App::logic` began.
@@ -70,6 +73,7 @@ impl PickerInput {
     pub(crate) fn reset(&mut self, query: &str) {
         self.draft = query.to_owned();
         self.opening = None;
+        self.caret_to_end = false;
         self.composing = false;
         self.after_draw.clear();
         self.fed.clear();
@@ -227,13 +231,14 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
     stop
 }
 
-/// The fields of the row Enter moved into, under the kept query. The focused
-/// field is the picker's one text field (`id`), so editing and input order
-/// stay the field's; the others show their values and take no focus.
+/// The fields of the row Enter moved into, under the kept query (none for a
+/// form opened on its own). The focused field is the picker's one text field
+/// (`id`), so editing and input order stay the field's; the others show their
+/// values and take no focus. A refused value's reason sits under the fields.
 pub(crate) fn form<C: Clone + Eq + std::fmt::Debug>(
     ui: &mut egui::Ui,
     state: &PickerState<C>,
-    draft: &mut String,
+    input: &mut PickerInput,
     id: egui::Id,
     surface: crate::ui::focus::SurfaceKey,
     colors: &Colors,
@@ -247,26 +252,40 @@ pub(crate) fn form<C: Clone + Eq + std::fmt::Debug>(
             TextField::singleline(salt, hint).show(ui, &mut value, colors);
         });
     };
-    let placeholder = state.active_stop().placeholder;
-    shown(ui, id.with("kept_query"), placeholder, state.query());
-    if let Some(row) = state.selected_row() {
+    if !form.alone() {
+        let placeholder = state.active_stop().placeholder;
+        shown(ui, id.with("kept_query"), placeholder, state.query());
         ui.add_space(style::SPACE_MD);
+    }
+    if let Some(row) = state.selected_row() {
         crate::ui::typography::body_strong(ui, row.title.as_str(), colors);
         if !row.secondary.is_empty() {
             crate::ui::typography::caption(ui, row.secondary.as_str(), colors);
         }
     }
-    for (index, (label, value)) in form.labels().iter().zip(form.values()).enumerate() {
+    if std::mem::take(&mut input.caret_to_end) {
+        let mut text_state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let end = egui::text::CCursor::new(input.draft.chars().count());
+        text_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+        text_state.store(ui.ctx(), id);
+    }
+    for (index, (field, value)) in form.fields().iter().zip(form.values()).enumerate() {
         ui.add_space(style::SPACE_SM);
-        crate::ui::typography::caption_strong(ui, label.as_str(), colors);
+        crate::ui::typography::caption_strong(ui, field.label.as_str(), colors);
         if index == form.focused() {
-            TextField::singleline(id, label.as_str())
+            TextField::singleline(id, field.label.as_str())
                 .surface(surface)
                 .log_name("command_palette")
-                .show(ui, draft, colors);
+                .show(ui, &mut input.draft, colors);
         } else {
-            shown(ui, id.with(("field", index)), label.as_str(), value);
+            shown(ui, id.with(("field", index)), field.label.as_str(), value);
         }
+    }
+    if let Some(reason) = form.error() {
+        ui.add_space(style::SPACE_SM);
+        crate::ui::typography::body(ui, reason, colors);
     }
     crate::ui::focus::register_focus_trap(ui.ctx(), surface, &[id]);
 }

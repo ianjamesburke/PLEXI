@@ -5188,7 +5188,7 @@ impl PlexiApp {
                     input.args,
                 );
             }
-            Action::RunViewCommand(target) => self.run_view_command(target, input.origin),
+            Action::RunViewCommand(target) => self.run_view_command(target, input.origin, input.args),
         }
     }
 

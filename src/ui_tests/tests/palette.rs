@@ -771,7 +771,13 @@ fn screenshot_command_palette_argument_fields() {
             .picker(plexi_host_model::picker::PickerId::Palette)
             .unwrap();
         let form = picker.form().expect("Enter moved into the fields");
-        assert_eq!(form.labels(), ["branch"]);
+        assert_eq!(
+            form.fields()
+                .iter()
+                .map(|field| field.label.as_str())
+                .collect::<Vec<_>>(),
+            ["branch"]
+        );
         assert_eq!(form.values(), ["feature/1393-demo"]);
         assert_eq!(picker.query(), "worktree");
     });
@@ -2178,7 +2184,7 @@ fn closed_plugin_palette_command_toast() -> PlexiUiHarness {
             })
             .expect("the palette captured this command while the plugin was open");
         app.close_pane_by_id(pane);
-        app.run_view_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human, Vec::new());
     });
     h.run_steps(2);
     assert_eq!(
@@ -2511,7 +2517,7 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
             })
             .expect("discovered command");
         target.command = "palette-spell.missing".into();
-        app.run_view_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human, Vec::new());
     });
     assert!(logs.lines().iter().any(|line| {
         line.contains("palette-spell.missing") && line.contains("manifest does not declare")

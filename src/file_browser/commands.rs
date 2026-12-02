@@ -1,13 +1,19 @@
-//! The Explorer's registry commands (stint 1937): its no-input actions as
-//! command ids, shared by Cmd+P and the menus built on them. Each is offered
-//! with the folder and selection it will act on, and refuses at dispatch when
-//! the Explorer has since moved to another folder.
+//! The Explorer's registry commands (stint 1937): its actions as command ids,
+//! shared by Cmd+P and the menus built on them. Each is offered with the
+//! folder and selection it will act on, and refuses at dispatch when the
+//! Explorer has since moved to another folder. New File, New Folder and Go
+//! to Folder take typed input in the palette's inline fields (stint 1394);
+//! their values are checked before the form closes, so a taken name or a
+//! missing folder is reported there.
 
 use super::{
     helpers::{ColumnId, SortDirection},
-    FileBrowserAction, FileBrowserView, FileExplorerIntent, FileOperation, KeyMods, EXPLORER_KEYS,
+    FileBrowserAction, FileBrowserView, FileOperation, KeyMods, EXPLORER_KEYS,
 };
 use crate::host::keys::{CommandMark, ViewCommandOffer, ViewCommandScope, ViewCommands};
+use plexi_host_model::picker::PickerField;
+use plexi_protocol::ArtifactOpenMode;
+use std::path::{Path, PathBuf};
 
 /// What an Explorer command does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +32,11 @@ enum Verb {
     ToggleHidden,
     SortBy(ColumnId),
     QuickLook,
+    NewFile,
+    NewFolder,
+    GoToFolder,
+    ToggleFoldersFirst,
+    CdTerminal,
 }
 
 impl Verb {
@@ -44,7 +55,14 @@ impl Verb {
             Self::ToggleHidden => FileBrowserAction::ToggleHidden,
             Self::QuickLook => FileBrowserAction::ToggleQuickLook,
             Self::Rename => FileBrowserAction::Rename,
-            Self::RevealInFinder | Self::OpenWithDefault | Self::SortBy(_) => return None,
+            Self::RevealInFinder
+            | Self::OpenWithDefault
+            | Self::SortBy(_)
+            | Self::NewFile
+            | Self::NewFolder
+            | Self::GoToFolder
+            | Self::ToggleFoldersFirst
+            | Self::CdTerminal => return None,
         })
     }
 
@@ -61,16 +79,66 @@ impl Verb {
             | Self::OpenWithDefault
             | Self::Rename
             | Self::QuickLook => true,
-            Self::Paste | Self::Back | Self::Forward | Self::ToggleHidden | Self::SortBy(_) => {
-                false
-            }
+            Self::Paste
+            | Self::Back
+            | Self::Forward
+            | Self::ToggleHidden
+            | Self::SortBy(_)
+            | Self::NewFile
+            | Self::NewFolder
+            | Self::GoToFolder
+            | Self::ToggleFoldersFirst
+            | Self::CdTerminal => false,
         }
     }
 
-    /// The row menu lists it: the selection's commands, and the sort
-    /// choices, which sit at the bottom of every Explorer menu.
+    /// The row menu lists it: the selection's commands, creating beside the
+    /// item, and the sort choices, which sit at the bottom of every Explorer
+    /// menu.
     fn in_row_menu(self) -> bool {
-        self.on_selection() || matches!(self, Self::SortBy(_))
+        self.on_selection() || matches!(self, Self::NewFile | Self::NewFolder | Self::SortBy(_))
+    }
+
+    /// The typed input it collects before it runs.
+    fn field(self) -> Option<CommandField> {
+        match self {
+            Self::NewFile | Self::NewFolder => Some(CommandField::Name),
+            Self::GoToFolder => Some(CommandField::Path),
+            Self::Copy
+            | Self::Cut
+            | Self::Paste
+            | Self::Duplicate
+            | Self::Back
+            | Self::Forward
+            | Self::CopyPath
+            | Self::MoveToTrash
+            | Self::RevealInFinder
+            | Self::OpenWithDefault
+            | Self::Rename
+            | Self::ToggleHidden
+            | Self::SortBy(_)
+            | Self::QuickLook
+            | Self::ToggleFoldersFirst
+            | Self::CdTerminal => None,
+        }
+    }
+}
+
+/// A command's one palette field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandField {
+    /// A new entry's name in the captured folder.
+    Name,
+    /// A folder path; Tab completes it.
+    Path,
+}
+
+impl CommandField {
+    fn picker_field(self) -> PickerField {
+        match self {
+            Self::Name => PickerField::text("Name"),
+            Self::Path => PickerField::completing("Path"),
+        }
     }
 }
 
@@ -212,11 +280,46 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         Verb::MoveToTrash,
     ),
     command(
+        "explorer/new-file",
+        "New File",
+        "Create a file in this folder and open it; no extension makes it .md",
+        "explorer files new file create touch note markdown",
+        Verb::NewFile,
+    ),
+    command(
+        "explorer/new-folder",
+        "New Folder",
+        "Create a folder in this folder",
+        "explorer files new folder create directory mkdir",
+        Verb::NewFolder,
+    ),
+    command(
+        "explorer/go-to-folder",
+        "Go to Folder",
+        "Show the folder at a typed path; Tab completes",
+        "explorer files go to folder path open directory cd navigate",
+        Verb::GoToFolder,
+    ),
+    command(
         "explorer/toggle-hidden",
         "Show / Hide Hidden Files",
         "Show or hide files whose names start with a dot",
         "explorer files show hide hidden dotfiles",
         Verb::ToggleHidden,
+    ),
+    command(
+        "explorer/toggle-folders-first",
+        "Folders on Top",
+        "Keep folders above files, or sort them in with files",
+        "explorer files folders first on top group directories",
+        Verb::ToggleFoldersFirst,
+    ),
+    command(
+        "explorer/cd-terminal",
+        "cd Terminal Here",
+        "Change the terminal this Explorer opened beside to this folder",
+        "explorer files cd terminal change directory shell here",
+        Verb::CdTerminal,
     ),
     command(
         "explorer/sort-by-name",
@@ -359,6 +462,12 @@ impl FileBrowserView {
                 search_text: command.search_text,
                 chord: command.verb.key_action().as_ref().and_then(chord),
                 unavailable: self.command_unavailable(command.verb, &scope),
+                fields: command
+                    .verb
+                    .field()
+                    .map(CommandField::picker_field)
+                    .into_iter()
+                    .collect(),
             })
             .collect();
         ViewCommands {
@@ -368,14 +477,13 @@ impl FileBrowserView {
         }
     }
 
-    /// Run `id` on the folder and selection captured with it. Keys and
-    /// commands share the operations, so Move to Trash opens the same
-    /// confirmation as Cmd+Backspace.
-    pub(super) fn run_explorer_command(
-        &mut self,
+    /// `id`'s command, refused when the Explorer moved since `scope` was
+    /// captured or the command has nothing to act on.
+    fn available_command(
+        &self,
         id: &str,
         scope: &ViewCommandScope,
-    ) -> Result<(), String> {
+    ) -> Result<&'static ExplorerCommand, String> {
         let command = EXPLORER_COMMANDS
             .iter()
             .find(|command| command.id == id)
@@ -389,6 +497,51 @@ impl FileBrowserView {
         if let Some(reason) = self.command_unavailable(command.verb, scope) {
             return Err(format!("{title} is unavailable: {reason}."));
         }
+        Ok(command)
+    }
+
+    /// Whether `run_explorer_command` would accept `args` (stint 1394): the
+    /// palette asks before its form closes, so a refusal stays there.
+    pub(super) fn check_explorer_command(
+        &self,
+        id: &str,
+        scope: &ViewCommandScope,
+        args: &[String],
+    ) -> Result<(), String> {
+        let command = self.available_command(id, scope)?;
+        if command.verb.field().is_some() {
+            typed_target(command.verb, scope, args)?;
+        }
+        Ok(())
+    }
+
+    /// Tab in `id`'s Path field: the typed path completed to the folders
+    /// that match it.
+    pub(super) fn complete_explorer_field(
+        &self,
+        id: &str,
+        scope: &ViewCommandScope,
+        field: usize,
+        values: &[String],
+    ) -> Option<String> {
+        let command = EXPLORER_COMMANDS.iter().find(|command| command.id == id)?;
+        if command.verb.field() != Some(CommandField::Path) || field != 0 {
+            return None;
+        }
+        complete_folder_path(values.first()?, &scope.folder)
+    }
+
+    /// Run `id` on the folder and selection captured with it, with the values
+    /// its field collected. Keys and commands share the operations, so Move
+    /// to Trash opens the same confirmation as Cmd+Backspace.
+    pub(super) fn run_explorer_command(
+        &mut self,
+        id: &str,
+        scope: &ViewCommandScope,
+        args: &[String],
+    ) -> Result<(), String> {
+        let command = self.available_command(id, scope)?;
+        let title = command.title;
         log::info!(
             "file_browser: command {id} folder='{}' selected={}",
             scope.folder.display(),
@@ -410,12 +563,12 @@ impl FileBrowserView {
             Verb::MoveToTrash => self.request_move_to_trash(paths),
             Verb::RevealInFinder => {
                 for path in paths {
-                    self.execute_intent(FileExplorerIntent::Reveal { path })?;
+                    self.open_artifact(&path, ArtifactOpenMode::RevealInFinder);
                 }
             }
             Verb::OpenWithDefault => {
                 for path in paths {
-                    self.execute_intent(FileExplorerIntent::OpenWithDefault { path })?;
+                    self.open_artifact(&path, ArtifactOpenMode::OpenWithDefault);
                 }
             }
             Verb::Rename => {
@@ -425,6 +578,9 @@ impl FileBrowserView {
             }
             Verb::ToggleHidden => {
                 self.change_prefs(|prefs| prefs.show_hidden = !prefs.show_hidden);
+            }
+            Verb::ToggleFoldersFirst => {
+                self.change_prefs(|prefs| prefs.folders_first = !prefs.folders_first);
             }
             Verb::SortBy(column) => self.change_prefs(|prefs| prefs.toggle_sort(column)),
             Verb::QuickLook => {
@@ -437,6 +593,35 @@ impl FileBrowserView {
                 self.dismiss_quick_look();
                 self.toggle_quick_look();
             }
+            Verb::NewFile | Verb::NewFolder => {
+                let target = typed_target(command.verb, scope, args)?;
+                let folder = command.verb == Verb::NewFolder;
+                let outcome = self.create_entry(&target, folder);
+                log::info!(
+                    "file_browser: command {id} folder='{}' outcome={}",
+                    scope.folder.display(),
+                    if outcome.is_ok() {
+                        "created"
+                    } else {
+                        "refused"
+                    }
+                );
+                outcome?;
+                if !folder {
+                    self.open_file(&target);
+                }
+            }
+            Verb::GoToFolder => {
+                let target = typed_target(command.verb, scope, args)?;
+                self.exit_search();
+                self.navigate_into(target.clone());
+                log::info!(
+                    "file_browser: command {id} folder='{}' outcome=went to '{}'",
+                    scope.folder.display(),
+                    target.display()
+                );
+            }
+            Verb::CdTerminal => self.request_terminal_cd(&scope.folder),
         }
         Ok(())
     }
@@ -461,7 +646,7 @@ impl FileBrowserView {
             }
             return;
         }
-        if let Err(err) = self.run_explorer_command(id, &scope) {
+        if let Err(err) = self.run_explorer_command(id, &scope, &[]) {
             self.error = Some(err);
         }
     }
@@ -478,6 +663,138 @@ impl FileBrowserView {
         }
         Ok(())
     }
+}
+
+/// A name typed for a new entry: one non-empty path segment. A file with
+/// no extension becomes Markdown (Ian's ruling); a dotfile name such as
+/// `.gitignore` is complete as typed.
+fn new_entry_name(verb: Verb, typed: &str) -> Result<String, String> {
+    let name = typed.trim();
+    if name.is_empty() {
+        return Err("Type a name.".to_owned());
+    }
+    if name == "." || name == ".." || name.contains('/') {
+        return Err(format!(
+            "\"{name}\" is not a name: use one name without \"/\"."
+        ));
+    }
+    let bare = Path::new(name).extension().is_none() && !name.starts_with('.');
+    Ok(if verb == Verb::NewFile && bare {
+        format!("{name}.md")
+    } else {
+        name.to_owned()
+    })
+}
+
+/// `typed` as a path: `~` is the home folder, a relative path starts at
+/// `base`.
+fn resolve_typed_path(typed: &str, base: &Path) -> PathBuf {
+    let home = || dirs::home_dir();
+    match typed {
+        "~" => home().unwrap_or_else(|| PathBuf::from(typed)),
+        _ => match (typed.strip_prefix("~/"), home()) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ if Path::new(typed).is_absolute() => PathBuf::from(typed),
+            _ => base.join(typed),
+        },
+    }
+}
+
+/// What a fielded command's value names, once checked: a free name in the
+/// captured folder for New File and New Folder (a taken name, even a
+/// dangling link's, is refused), an existing folder for Go to Folder.
+fn typed_target(verb: Verb, scope: &ViewCommandScope, args: &[String]) -> Result<PathBuf, String> {
+    let typed = args.first().map(String::as_str).unwrap_or_default();
+    match verb {
+        Verb::NewFile | Verb::NewFolder => {
+            let name = new_entry_name(verb, typed)?;
+            let path = scope.folder.join(&name);
+            if std::fs::symlink_metadata(&path).is_ok() {
+                let here = scope.folder.file_name().map_or_else(
+                    || scope.folder.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                return Err(format!("{name} already exists in {here}."));
+            }
+            Ok(path)
+        }
+        Verb::GoToFolder => {
+            let typed = typed.trim();
+            if typed.is_empty() {
+                return Err("Type a folder path.".to_owned());
+            }
+            let path = resolve_typed_path(typed, &scope.folder);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => Ok(path),
+                Ok(_) => Err(format!("{} is not a folder.", path.display())),
+                Err(err) => {
+                    log::info!(
+                        "file_browser: go to folder found nothing at '{}': {err}",
+                        path.display()
+                    );
+                    Err(format!("No folder at {}.", path.display()))
+                }
+            }
+        }
+        _ => Err("This command takes no typed input.".to_owned()),
+    }
+}
+
+/// Tab completion for a typed folder path: the folders in the typed path's
+/// folder that start with its last segment (hidden ones only for a `.`
+/// prefix), completed as far as they agree, with `/` after a single match.
+/// The typed folder part is kept as written. `None` when nothing adds.
+fn complete_folder_path(typed: &str, base: &Path) -> Option<String> {
+    if typed == "~" {
+        return Some("~/".to_owned());
+    }
+    let (dir_part, prefix) = match typed.rfind('/') {
+        Some(at) => typed.split_at(at + 1),
+        None => ("", typed),
+    };
+    let dir = if dir_part.is_empty() {
+        base.to_path_buf()
+    } else {
+        resolve_typed_path(dir_part, base)
+    };
+    let read = match std::fs::read_dir(&dir) {
+        Ok(read) => read,
+        Err(err) => {
+            log::info!(
+                "file_browser: go to folder cannot complete in '{}': {err}",
+                dir.display()
+            );
+            return None;
+        }
+    };
+    let lower = prefix.to_lowercase();
+    let mut names: Vec<String> = read
+        .filter_map(Result::ok)
+        .filter(|entry| std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| prefix.starts_with('.') || !name.starts_with('.'))
+        .filter(|name| name.to_lowercase().starts_with(&lower))
+        .collect();
+    names.sort();
+    let completed = match names.as_slice() {
+        [] => return None,
+        [only] => format!("{only}/"),
+        [first, rest @ ..] => {
+            let mut common: String = first.clone();
+            for name in rest {
+                let shared = common
+                    .chars()
+                    .zip(name.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                common = common.chars().take(shared).collect();
+            }
+            common
+        }
+    };
+    (completed.chars().count() > prefix.chars().count() || completed.ends_with('/'))
+        .then(|| format!("{dir_part}{completed}"))
+        .filter(|completion| completion != typed)
 }
 
 #[cfg(test)]
@@ -523,7 +840,7 @@ mod tests {
                 ArtifactOpenMode::OpenWithDefault,
             ),
         ] {
-            view.run_explorer_command(id, &scope).expect(id);
+            view.run_explorer_command(id, &scope, &[]).expect(id);
             let expected: Vec<_> = scope
                 .selection
                 .iter()

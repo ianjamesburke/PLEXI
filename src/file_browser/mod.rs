@@ -1327,6 +1327,31 @@ impl FileBrowserView {
         });
     }
 
+    /// Ask the host to reveal `path` in Finder or open it with its default
+    /// app.
+    fn open_artifact(&mut self, path: &Path, mode: ArtifactOpenMode) {
+        log::info!("file_browser: {mode:?} '{}'", path.display());
+        self.pending_cmds.push(ViewCommand::OpenArtifact {
+            sender_pane_id: 0, // dispatch.rs stamps the real pane_id
+            path: path.to_string_lossy().to_string(),
+            mode,
+        });
+    }
+
+    /// Change the terminal this Explorer opened beside to `folder`: the only
+    /// path that writes a `cd` into that terminal (#2145). Browsing must
+    /// never inject keystrokes there, where a coding agent may be running.
+    fn request_terminal_cd(&mut self, folder: &Path) {
+        log::info!(
+            "file_browser: explicit cd handoff to linked terminal: '{}'",
+            folder.display()
+        );
+        self.pending_cmds.push(ViewCommand::CdRequest {
+            cwd: folder.to_string_lossy().to_string(),
+            sender_pane_id: 0,
+        });
+    }
+
     fn activate_file(&mut self, path: &Path) {
         if self.in_search {
             self.pin_search_selection(self.selected);
@@ -1692,12 +1717,16 @@ impl FileBrowserView {
                 name,
                 open_in_editor,
             } => {
-                self.create_named_file(&name, open_in_editor)?;
+                let path = self.cwd.join(&name);
+                self.create_entry(&path, false)?;
+                if open_in_editor {
+                    self.open_file(&path);
+                }
                 Ok(())
             }
             FileExplorerIntent::CreateFolder { name } => {
-                self.create_named_folder(&name)?;
-                Ok(())
+                let path = self.cwd.join(&name);
+                self.create_entry(&path, true)
             }
             FileExplorerIntent::Rename { target, new_name } => {
                 self.rename_path = Some(target);
@@ -1943,52 +1972,36 @@ impl FileBrowserView {
         }
     }
 
-    fn create_named_folder(&mut self, name: &str) -> Result<PathBuf, String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
-            return Err("Folder name must be a non-empty single name".to_string());
-        }
-        let path = self.cwd.join(trimmed);
-        fs::create_dir(&path).map_err(|err| {
-            let msg = format!("Unable to create folder '{}': {err}", path.display());
+    /// Create the empty file or folder `path`, never replacing what is
+    /// there, and select it once the relisting lands.
+    fn create_entry(&mut self, path: &Path, folder: bool) -> Result<(), String> {
+        let created = if folder {
+            fs::create_dir(path)
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(drop)
+        };
+        created.map_err(|err| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let msg = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{name} already exists.")
+            } else {
+                format!("Unable to create '{}': {err}", path.display())
+            };
             log::warn!("file_browser: {msg}");
             msg
         })?;
-        log::info!("file_browser: created folder '{}'", path.display());
-        self.show_hidden_for(trimmed);
-        self.refresh_selecting(vec![path.clone()]);
-        Ok(path)
-    }
-
-    fn create_named_file(&mut self, name: &str, open_in_editor: bool) -> Result<PathBuf, String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
-            return Err("File name must be a non-empty single name".to_string());
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            self.show_hidden_for(name);
         }
-        let path = self.cwd.join(trimmed);
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| {
-                let msg = if err.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "Unable to create file '{}': a file or folder with that name already exists",
-                        path.display()
-                    )
-                } else {
-                    format!("Unable to create file '{}': {err}", path.display())
-                };
-                log::warn!("file_browser: {msg}");
-                msg
-            })?;
-        self.show_hidden_for(trimmed);
-        log::info!("file_browser: created file '{}'", path.display());
-        self.refresh_selecting(vec![path.clone()]);
-        if open_in_editor {
-            self.open_file(&path);
-        }
-        Ok(path)
+        self.refresh_selecting(vec![path.to_path_buf()]);
+        Ok(())
     }
 
     fn rename_selected(&mut self, new_name: &str) -> Result<PathBuf, String> {
@@ -4897,7 +4910,16 @@ impl View for FileBrowserView {
                 self.refilter();
                 KeyDisposition::Consumed
             }
+            // `/` cannot begin a file name, so it starts no filter; once the
+            // filter has text it types like any other character.
+            (Mode::Normal, Some(FileBrowserAction::AppendText(text)))
+                if text.trim_start_matches('/').is_empty() =>
+            {
+                log::debug!("file_browser: '/' starts no filter");
+                KeyDisposition::Consumed
+            }
             (Mode::Normal, Some(FileBrowserAction::AppendText(text))) => {
+                let text = text.trim_start_matches('/').to_owned();
                 self.enter_search();
                 self.search_query.push_str(&text);
                 self.refilter();
@@ -5035,8 +5057,28 @@ impl View for FileBrowserView {
         &mut self,
         id: &str,
         scope: &crate::host::keys::ViewCommandScope,
+        args: &[String],
     ) -> Result<(), String> {
-        self.run_explorer_command(id, scope)
+        self.run_explorer_command(id, scope, args)
+    }
+
+    fn check_command(
+        &self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.check_explorer_command(id, scope, args)
+    }
+
+    fn complete_command_field(
+        &self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+        field: usize,
+        values: &[String],
+    ) -> Option<String> {
+        self.complete_explorer_field(id, scope, field, values)
     }
 
     fn apply_explorer_prefs(&mut self, prefs: &ExplorerPrefs) {

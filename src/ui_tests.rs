@@ -1564,4 +1564,5 @@ mod tests {
     mod actions_menu;
     mod actions_submenu;
     mod explorer_menus;
+    mod explorer_palette_forms;
 }

@@ -130,7 +130,7 @@ fn explorer_palette_command_acts_on_the_explorer_focused_when_the_palette_opened
     let target = h.with_app_mut(|app| copy_path_target(app, a));
     h.focus_pane(b).unwrap();
     h.run_steps(2);
-    h.with_app_mut(|app| app.run_view_command(target, InputOrigin::Human));
+    h.with_app_mut(|app| app.run_view_command(target, InputOrigin::Human, Vec::new()));
     h.run_steps(2);
     assert_eq!(copied(&mut h, a), Some(a_file.display().to_string()));
     assert_eq!(
@@ -180,7 +180,7 @@ fn explorer_palette_command_refuses_after_its_explorer_closes() {
     h.with_app_mut(|app| {
         app.attention_queue.transient_hint = None;
         app.close_pane_by_id(c);
-        app.run_view_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human, Vec::new());
     });
     let hint = h.with_app(|app| {
         app.attention_queue

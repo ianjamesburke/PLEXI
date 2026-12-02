@@ -103,10 +103,67 @@ impl PlexiApp {
             .and_then(|pane| pane.as_view())
     }
 
-    /// Run a view command on the view captured at discovery. Refuses when
-    /// that view closed or was replaced, and refuses approval handlers from
-    /// synthetic input.
-    pub(crate) fn run_view_command(&mut self, target: ViewCommandTarget, origin: InputOrigin) {
+    /// Check a built-in view command's form values on the view captured at
+    /// discovery, without running it (stint 1394). A closed view refuses by
+    /// name; a plugin command has no form and is accepted.
+    pub(crate) fn check_view_command(
+        &self,
+        target: &ViewCommandTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        let ViewCommandKind::Builtin {
+            owner,
+            title,
+            scope,
+        } = &target.kind
+        else {
+            return Ok(());
+        };
+        match self
+            .view_pane(target.pane_id)
+            .filter(|view| view.incarnation == target.incarnation)
+            .map(|view| &view.runtime)
+        {
+            Some(ViewRuntime::Builtin(view)) => view.check_command(&target.command, scope, args),
+            _ => Err(format!(
+                "{title} is unavailable: its {owner} closed. Reopen the command palette to try again."
+            )),
+        }
+    }
+
+    /// The completion of field `field` of a built-in view command's form,
+    /// from the view captured at discovery; `None` when it closed or
+    /// nothing completes.
+    pub(crate) fn complete_view_command_field(
+        &self,
+        target: &ViewCommandTarget,
+        field: usize,
+        values: &[String],
+    ) -> Option<String> {
+        let ViewCommandKind::Builtin { scope, .. } = &target.kind else {
+            return None;
+        };
+        match &self
+            .view_pane(target.pane_id)
+            .filter(|view| view.incarnation == target.incarnation)?
+            .runtime
+        {
+            ViewRuntime::Builtin(view) => {
+                view.complete_command_field(&target.command, scope, field, values)
+            }
+            _ => None,
+        }
+    }
+
+    /// Run a view command on the view captured at discovery, with the values
+    /// its form collected. Refuses when that view closed or was replaced,
+    /// and refuses approval handlers from synthetic input.
+    pub(crate) fn run_view_command(
+        &mut self,
+        target: ViewCommandTarget,
+        origin: InputOrigin,
+        args: Vec<String>,
+    ) {
         let id = crate::host::guest_text::shown(&target.command_id());
         let pane_id = target.pane_id;
         let view = self
@@ -122,7 +179,9 @@ impl PlexiApp {
                 scope,
             } => {
                 let result = match view.map(|view| &mut view.runtime) {
-                    Some(ViewRuntime::Builtin(view)) => view.run_command(&target.command, scope),
+                    Some(ViewRuntime::Builtin(view)) => {
+                        view.run_command(&target.command, scope, &args)
+                    }
                     _ => Err(format!(
                         "{title} is unavailable: its {owner} closed. Reopen the command palette to try again."
                     )),

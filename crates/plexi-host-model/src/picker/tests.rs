@@ -991,7 +991,7 @@ fn pending_enter_runs_on_a_capped_answer() {
 
 fn with_fields(id: &str, labels: &[&str]) -> PickerRow {
     PickerRow {
-        fields: labels.iter().map(|label| label.to_string()).collect(),
+        fields: labels.iter().copied().map(PickerField::text).collect(),
         ..row("commands", id, 0, None)
     }
 }
@@ -1010,7 +1010,7 @@ fn enter_on_a_row_with_fields_opens_its_form() {
     assert!(effects.is_empty(), "no Activate, no Closed: {effects:?}");
     assert!(state.is_open());
     let form = state.form().expect("form");
-    assert_eq!(form.labels(), ["branch"]);
+    assert_eq!(form.fields(), [PickerField::text("branch")]);
     assert_eq!(form.focused(), 0);
     assert_eq!(state.field_owner(), FieldOwner::Argument(0));
     assert_eq!(state.query(), "wt");
@@ -1034,7 +1034,16 @@ fn form_collects_values_and_last_enter_activates_with_them() {
     assert_eq!(state.field_text(), "");
     state.apply(PickerCommand::QueryEdited("b.txt".into()));
     assert_eq!(form_values(&state), ["a.txt", "b.txt"]);
-    let effects = state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    let check = state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    match check.as_slice() {
+        [PickerEffect::CheckForm { row, values, .. }] => {
+            assert_eq!(row.stable_id(), "cp");
+            assert_eq!(values, &["a.txt", "b.txt"]);
+        }
+        other => panic!("the last Enter asks for a check first, got {other:?}"),
+    }
+    assert!(state.is_open(), "nothing runs before the check");
+    let effects = state.apply(PickerCommand::FormChecked(Ok(())));
     match effects.as_slice() {
         [PickerEffect::Activate {
             row, action, input, ..
@@ -1098,5 +1107,137 @@ fn form_closes_when_its_row_disappears() {
     assert!(state.form().is_none());
     assert!(
         activated(&state.apply(PickerCommand::Accept(None, ActivationInput::default()))).is_empty()
+    );
+}
+
+fn open_cp_form(state: &mut PickerState<()>) {
+    state.apply(PickerCommand::QueryEdited("cp".into()));
+    answer(state, vec![with_fields("cp", &["name"])]);
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    state.apply(PickerCommand::QueryEdited("taken".into()));
+}
+
+/// Stint 1394: a refused check keeps the form, its values and the query,
+/// with the reason; an edit clears the reason, and a later answer for an
+/// edited form activates nothing.
+#[test]
+fn refused_values_stay_in_the_form_with_the_reason() {
+    let (mut state, _) = opened(THREE_STOPS);
+    open_cp_form(&mut state);
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    let refused = state.apply(PickerCommand::FormChecked(Err(
+        "taken already exists".into()
+    )));
+    assert!(refused.is_empty(), "{refused:?}");
+    let form = state.form().expect("the form stays");
+    assert_eq!(form.error(), Some("taken already exists"));
+    assert_eq!(form_values(&state), ["taken"]);
+    assert_eq!(state.query(), "cp");
+
+    state.apply(PickerCommand::QueryEdited("free".into()));
+    assert_eq!(state.form().unwrap().error(), None, "an edit clears it");
+
+    // An Enter, then an edit before the answer: the answer is stale.
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    state.apply(PickerCommand::QueryEdited("freer".into()));
+    assert!(state.apply(PickerCommand::FormChecked(Ok(()))).is_empty());
+    assert!(state.form().is_some());
+    // A second Enter while one is checked asks once.
+    assert_eq!(
+        state
+            .apply(PickerCommand::Accept(None, ActivationInput::default()))
+            .len(),
+        1
+    );
+    assert!(state
+        .apply(PickerCommand::Accept(None, ActivationInput::default()))
+        .is_empty());
+}
+
+/// Tab in a completing field asks the runner; the answer lands only while
+/// the field still reads what it completed. A plain field's Tab steps.
+#[test]
+fn tab_in_a_completing_field_asks_for_its_completion() {
+    let (mut state, _) = opened(THREE_STOPS);
+    answer(
+        &mut state,
+        vec![PickerRow {
+            fields: vec![PickerField::completing("Path")],
+            ..row("commands", "go", 0, None)
+        }],
+    );
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    state.apply(PickerCommand::QueryEdited("ne".into()));
+    match state.apply(PickerCommand::NextStop).as_slice() {
+        [PickerEffect::CompleteField { field, values, .. }] => {
+            assert_eq!(*field, 0);
+            assert_eq!(values, &["ne"]);
+        }
+        other => panic!("expected a completion request, got {other:?}"),
+    }
+    state.apply(PickerCommand::FieldCompleted {
+        field: 0,
+        from: "ne".into(),
+        to: "nested/".into(),
+    });
+    assert_eq!(state.field_text(), "nested/");
+    state.apply(PickerCommand::FieldCompleted {
+        field: 0,
+        from: "ne".into(),
+        to: "never/".into(),
+    });
+    assert_eq!(
+        state.field_text(),
+        "nested/",
+        "a stale completion is dropped"
+    );
+}
+
+/// A menu's form: open straight into the row's fields with no query; the
+/// answers the palette keeps sending are ignored; Back closes.
+#[test]
+fn open_form_goes_straight_to_the_fields_and_back_closes() {
+    let mut state = PickerState::<()>::new(THREE_STOPS);
+    let effects = state.apply(PickerCommand::OpenForm {
+        stop: "commands",
+        row: Box::new(with_fields("mk", &["Name"])),
+    });
+    assert!(effects.is_empty(), "no query runs: {effects:?}");
+    assert!(state.is_open());
+    assert_eq!(selected(&state), Some("commands:mk"));
+    assert!(state.form().is_some_and(|form| form.alone()));
+    assert_eq!(state.field_owner(), FieldOwner::Argument(0));
+    let generation = state.generation();
+    state.apply(PickerCommand::Rows {
+        generation,
+        rows: rows(&["other"]),
+        coverage: Coverage::Complete,
+    });
+    assert!(
+        state.form().is_some(),
+        "answers do not replace the form's row"
+    );
+    state.apply(PickerCommand::QueryEdited("drafts".into()));
+    state.apply(PickerCommand::Accept(None, ActivationInput::default()));
+    assert_eq!(
+        activated(&state.apply(PickerCommand::FormChecked(Ok(())))),
+        ["mk"]
+    );
+    assert!(!state.is_open());
+
+    state.apply(PickerCommand::OpenForm {
+        stop: "commands",
+        row: Box::new(with_fields("mk", &["Name"])),
+    });
+    assert_eq!(state.apply(PickerCommand::Back), vec![PickerEffect::Closed]);
+    assert!(
+        state
+            .apply(PickerCommand::OpenForm {
+                stop: "commands",
+                row: Box::new(row("commands", "plain", 0, None)),
+            })
+            .is_empty()
+            && !state.is_open(),
+        "a row with no fields opens no form"
     );
 }

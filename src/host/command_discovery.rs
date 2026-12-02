@@ -2,6 +2,7 @@ use super::{palette_commands, Action, PaletteCommandEntry};
 use crate::app::registry::{InstalledPlugin, PluginRegistry, RegistrySource};
 use crate::cli::{ResolvedUserCommand, UserCommandScope};
 use crate::host::pane::ViewIncarnation;
+use plexi_host_model::picker::PickerField;
 use std::{borrow::Cow, path::Path};
 
 /// Search metadata paired with the action that the shared dispatcher runs.
@@ -28,8 +29,8 @@ pub(crate) struct DiscoveredCommand {
     /// Acts on the selected items; a menu lists the commands that do not
     /// (the folder's) before those that do.
     pub on_selection: bool,
-    /// Labels of the arguments the palette collects before running it.
-    pub fields: Vec<String>,
+    /// The arguments the palette collects before running it.
+    pub fields: Vec<PickerField>,
 }
 
 /// The state of a command that is on, such as the active sort, shown as a
@@ -105,7 +106,7 @@ impl DiscoveredCommand {
             group: None,
             mark: None,
             on_selection: false,
-            fields: command.args.clone(),
+            fields: command.args.iter().map(PickerField::text).collect(),
         }
     }
 }
@@ -194,6 +195,9 @@ pub(crate) struct ViewCommandOffer {
     pub search_text: &'static str,
     pub chord: Option<(egui::Modifiers, egui::Key)>,
     pub unavailable: Option<&'static str>,
+    /// The typed input it collects in the palette's fields before it runs
+    /// (stint 1394); empty runs at once.
+    pub fields: Vec<PickerField>,
 }
 
 /// A built-in view's commands for its current state.
@@ -240,7 +244,7 @@ pub(crate) fn builtin_view_commands(
             group: offer.group,
             mark: offer.mark,
             on_selection: offer.on_selection,
-            fields: Vec::new(),
+            fields: offer.fields,
         })
         .collect()
 }

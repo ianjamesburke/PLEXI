@@ -351,8 +351,8 @@ fn the_active_sort_is_marked_and_the_mark_follows() {
     );
 }
 
-/// The Actions menu lists the folder's commands (Paste, Show / Hide Hidden
-/// Files, Sort by) before the selection's; unavailable commands stay listed
+/// The Actions menu lists the folder's commands (Paste through Sort by)
+/// before the selection's; unavailable commands stay listed
 /// with their reason. Cmd+P keeps its order.
 #[test]
 fn actions_lists_folder_commands_before_selection_commands() {
@@ -366,17 +366,22 @@ fn actions_lists_folder_commands_before_selection_commands() {
     })
     .expect("an open menu");
     assert_eq!(
-        top[..5],
+        top[..10],
         [
             "Paste",
             "Back",
             "Forward",
+            "New File",
+            "New Folder",
+            "Go to Folder",
             "Show / Hide Hidden Files",
+            "Folders on Top",
+            "cd Terminal Here",
             GROUP
         ],
         "folder commands first: {top:?}"
     );
-    assert_eq!(top[5], "Copy", "then the selection's, in their order");
+    assert_eq!(top[10], "Copy", "then the selection's, in their order");
     let reason = with_menu(&mut h, |menu| menu.entries[0].unavailable).flatten();
     assert_eq!(
         reason,

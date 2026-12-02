@@ -597,14 +597,41 @@ pub trait View: Send {
         None
     }
 
-    /// Run one of [`Self::commands`] on the scope captured with it. Refuses,
-    /// naming the command and why, when that scope no longer holds.
+    /// Run one of [`Self::commands`] on the scope captured with it, with the
+    /// values its fields collected (empty for a command without fields).
+    /// Refuses, naming the command and why, when that scope or those values
+    /// no longer hold.
     fn run_command(
         &mut self,
         id: &str,
         _scope: &crate::host::keys::ViewCommandScope,
+        _args: &[String],
     ) -> Result<(), String> {
         Err(format!("{id} is not a command of this view."))
+    }
+
+    /// Whether `run_command` would accept `args` for `id` on `scope`, checked
+    /// when the palette's form is submitted so a refusal stays in the form
+    /// (stint 1394). Changes nothing.
+    fn check_command(
+        &self,
+        _id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+        _args: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The completion of field `field` of `id`'s form, given every field's
+    /// current value; `None` when nothing completes it. Reads only.
+    fn complete_command_field(
+        &self,
+        _id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+        _field: usize,
+        _values: &[String],
+    ) -> Option<String> {
+        None
     }
 
     /// Where the actions menu opens for the keyboard route, and which of
