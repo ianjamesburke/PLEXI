@@ -1035,3 +1035,66 @@ fn disk_image_exfat_cut_moves_accented_names() {
         CAFE_NFC.as_bytes()
     );
 }
+
+/// Give the link at `path` itself (not its target) the times `when`.
+fn set_link_times(path: &Path, when: std::time::SystemTime) {
+    use std::os::unix::ffi::OsStrExt;
+    let since = when
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    let time = libc::timespec {
+        tv_sec: since.as_secs() as libc::time_t,
+        tv_nsec: libc::c_long::from(since.subsec_nanos()),
+    };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+    // SAFETY: `path` is NUL-terminated and `times` holds two timespecs.
+    let status = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            [time, time].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// A copied, duplicated or moved symlink keeps the link's own modification
+/// time, as files and folders keep theirs (stint 1510).
+#[test]
+fn copied_symlink_keeps_its_own_modification_time() {
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let link_time = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .expect("link time")
+    };
+    for operation in [FileOperation::Copy, FileOperation::Cut] {
+        let src = tempfile::tempdir().expect("src");
+        let dst = tempfile::tempdir().expect("dst");
+        build(&src.path().join("X"), &["target.txt", "link->target.txt"]);
+        let top = src.path().join("top");
+        std::os::unix::fs::symlink("X/target.txt", &top).expect("top link");
+        for link in [src.path().join("X").join("link"), top.clone()] {
+            set_link_times(&link, when);
+        }
+        let mut job = FileJob::paste(
+            operation,
+            vec![src.path().join("X"), top],
+            dst.path().to_path_buf(),
+        );
+        job.rename = exdev;
+        let outcome = FileJob::work(job).expect("the job runs");
+        assert_eq!(outcome.failure, None, "{operation:?}");
+        for link in [dst.path().join("X").join("link"), dst.path().join("top")] {
+            assert_eq!(link_time(&link), when, "{operation:?} {}", link.display());
+        }
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink("nowhere", &link).expect("link");
+    set_link_times(&link, when);
+    let mut view = FileBrowserView::new(dir.path().to_path_buf());
+    let copies = view.duplicate_paths(vec![link]).expect("duplicate");
+    assert_eq!(link_time(&copies[0]), when, "duplicate");
+}

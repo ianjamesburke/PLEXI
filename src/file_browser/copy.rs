@@ -188,6 +188,11 @@ impl Dir {
 
     /// What holds `name` now, without following a link.
     fn stat(&self, name: &OsStr) -> io::Result<(Identity, Kind)> {
+        self.lstat(name).map(|stat| Identity::of_stat(&stat))
+    }
+
+    /// The status of `name`, without following a link.
+    fn lstat(&self, name: &OsStr) -> io::Result<libc::stat> {
         let name = c_string(name)?;
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: the descriptor is open, `name` is NUL-terminated and `stat`
@@ -201,7 +206,34 @@ impl Dir {
             )
         })?;
         // SAFETY: `fstatat` succeeded, so it filled `stat`.
-        Ok(Identity::of_stat(&unsafe { stat.assume_init() }))
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    /// Give `name` itself the access and modification times of `like`,
+    /// never following a link at `name`.
+    fn set_own_times(&self, name: &OsStr, like: &libc::stat) -> io::Result<()> {
+        let name = c_string(name)?;
+        let times = [
+            libc::timespec {
+                tv_sec: like.st_atime,
+                tv_nsec: like.st_atime_nsec,
+            },
+            libc::timespec {
+                tv_sec: like.st_mtime,
+                tv_nsec: like.st_mtime_nsec,
+            },
+        ];
+        // SAFETY: the descriptor is open, `name` is NUL-terminated and
+        // `times` holds the two timespecs `utimensat` reads.
+        check(unsafe {
+            libc::utimensat(
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })
+        .map(drop)
     }
 
     fn metadata(&self) -> io::Result<fs::Metadata> {
@@ -581,7 +613,8 @@ fn copy_item(
     roots: &mut Roots,
 ) -> Result<(), CopyError> {
     let read_error = |err| CopyError::new(format!("Unable to read '{}'", from.path.display()), err);
-    let (identity, kind) = from.dir.stat(from.name).map_err(read_error)?;
+    let status = from.dir.lstat(from.name).map_err(read_error)?;
+    let (identity, kind) = Identity::of_stat(&status);
     match kind {
         Kind::Link => {
             let link_error = |err| {
@@ -599,7 +632,8 @@ fn copy_item(
             read.push(Entry::new(from.name, identity, false));
             let (made_identity, _) = to.dir.stat(to.name).map_err(link_error)?;
             made.push(Entry::new(to.name, made_identity, false));
-            Ok(())
+            // The link's own times, as files and folders keep theirs.
+            to.dir.set_own_times(to.name, &status).map_err(link_error)
         }
         // Only the copy's top folder comes here; the folders inside it are
         // copied by `copy_folder`, which lets go of their handles.
