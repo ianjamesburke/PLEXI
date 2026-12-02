@@ -6,7 +6,6 @@ mod jobs;
 mod listing;
 mod preview;
 mod task;
-pub mod intent;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]
@@ -18,10 +17,6 @@ mod worker_tests;
 /// same media classification the File Explorer does (#2283).
 pub(crate) use helpers::MediaKind;
 pub use helpers::{ColumnId, Entry, ExplorerPrefs, SortDirection};
-pub use intent::{
-    parse_file_explorer_intent, rank_file_explorer_candidates, CandidateResolution,
-    FileExplorerContext, FileExplorerIntent, PaletteCandidate,
-};
 
 use crate::app::view_trait::{View, ViewCommand, ViewRenderContext};
 use crate::host::keys::ViewCommandSet;
@@ -30,7 +25,6 @@ use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::list;
 use crate::ui::overlay::ModalShell;
 use crate::ui::style;
-use crate::ui::text_field::TextField;
 use crate::ui::theme::Colors;
 use egui::{Color32, Stroke, StrokeKind};
 use std::collections::BTreeSet;
@@ -63,7 +57,6 @@ const INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
 const INSPECTOR_MIN_PANEL_WIDTH: f32 = 220.0;
 const INSPECTOR_SPLITTER_W: f32 = 7.0;
 const QUICK_LOOK_TEXT_LINES: usize = 24;
-const PALETTE_MAX_VISIBLE_CANDIDATES: usize = 5;
 const VIEW_LABEL: &str = "View \u{2304}";
 const ACTIONS_LABEL: &str = "Actions \u{2304}";
 /// Codicons `arrow-left` and `arrow-right` from the bundled Nerd Font.
@@ -74,7 +67,6 @@ const FORWARD_GLYPH: &str = "\u{ea9c}";
 enum Mode {
     Normal,
     Search,
-    Palette,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +82,6 @@ enum FileBrowserAction {
     Backspace,
     Escape,
     EnterSearch,
-    EnterPaletteSlash,
-    TabComplete,
     ToggleQuickLook,
     ToggleHidden,
     SelectAll,
@@ -192,8 +182,8 @@ fn ctrl_key_pressed_no_repeat(
     })
 }
 
-// text_entry_active (search or palette) gates the bare keys so that
-// j/k/slash/space fall through to AppendText instead of firing navigation or
+// text_entry_active (the filter has text) gates the bare keys so that
+// j/k/space fall through to AppendText instead of firing navigation or
 // action commands while the user is typing a query. Arrow keys, Enter and
 // Escape always work; Backspace only edits typed text.
 fn classify_key(
@@ -235,7 +225,7 @@ enum KeyMods {
     Any,
 }
 
-/// When a row applies. While typing (search or palette), bare keys fall
+/// When a row applies. While typing in the filter, bare keys fall
 /// through to the query instead of firing navigation or actions; arrows,
 /// Enter and Escape always work. While browsing, every letter except j and k
 /// starts the filter.
@@ -426,13 +416,6 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ),
         ExplorerKey::new(A::Escape, egui::Key::Escape, Any, Always, "Back"),
         ExplorerKey::new(
-            A::TabComplete,
-            egui::Key::Tab,
-            Bare,
-            Typing,
-            "Complete path",
-        ),
-        ExplorerKey::new(
             A::Backspace,
             egui::Key::Backspace,
             Any,
@@ -471,13 +454,6 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             "Up a folder",
         ),
         ExplorerKey::new(
-            A::EnterPaletteSlash,
-            egui::Key::Slash,
-            NoCmd,
-            Browsing,
-            "Actions",
-        ),
-        ExplorerKey::new(
             A::ToggleQuickLook,
             egui::Key::Space,
             Bare,
@@ -490,7 +466,6 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
 /// The footer's hints while browsing, least important first (the front drops
 /// when the pane is narrow). Each shows its action's first `EXPLORER_KEYS` row.
 const BROWSING_HINTS: &[(FileBrowserAction, &str)] = &[
-    (FileBrowserAction::EnterPaletteSlash, "actions"),
     (FileBrowserAction::ToggleQuickLook, "quick look"),
     (FileBrowserAction::Activate, "open"),
     (FileBrowserAction::Escape, "back"),
@@ -589,14 +564,6 @@ pub struct FileBrowserView {
     /// selected wherever it ranks; without it the selection follows the top
     /// result. A query change clears it.
     search_pinned_path: Option<PathBuf>,
-    // Slash action palette
-    in_palette: bool,
-    palette_query: String,
-    palette_selected: usize,
-    palette_focus_pending: bool,
-    palette_cursor_to_end: bool,
-    palette_suppress_initial_slash: bool,
-    should_close: bool,
     /// Watch on `cwd`, armed lazily from `service_external` and re-armed when
     /// `cwd` moves, so files an agent creates, deletes or renames show up.
     watch: Option<(PathBuf, crate::host::path_watch::PathWatch)>,
@@ -895,13 +862,6 @@ impl FileBrowserView {
             search_session: crate::search::SearchSession::new(),
             search_focus_pending: false,
             search_pinned_path: None,
-            in_palette: false,
-            palette_query: String::new(),
-            palette_selected: 0,
-            palette_focus_pending: false,
-            palette_cursor_to_end: false,
-            palette_suppress_initial_slash: false,
-            should_close: false,
             watch: None,
             #[cfg(test)]
             opened_files: Vec::new(),
@@ -982,8 +942,6 @@ impl FileBrowserView {
             "confirm_trash"
         } else if self.rename_path.is_some() {
             "rename"
-        } else if self.in_palette {
-            "command_palette"
         } else if self.in_search {
             "searching"
         } else {
@@ -1597,225 +1555,6 @@ impl FileBrowserView {
         }
     }
 
-    pub fn open_palette(&mut self, initial_query: &str) {
-        if self.in_search {
-            self.exit_search();
-        }
-        self.in_palette = true;
-        self.palette_query = initial_query.to_string();
-        self.palette_selected = 0;
-        self.palette_focus_pending = true;
-        self.palette_cursor_to_end = true;
-        self.palette_suppress_initial_slash = initial_query == "/";
-        log::info!(
-            "file_browser: entering action palette initial_query={:?}",
-            initial_query
-        );
-    }
-
-    pub fn exit_palette(&mut self) {
-        self.in_palette = false;
-        self.palette_focus_pending = false;
-        self.palette_cursor_to_end = false;
-        self.palette_suppress_initial_slash = false;
-        self.palette_query.clear();
-        self.palette_selected = 0;
-    }
-
-    pub fn intent_context<'a>(&'a self, selected_paths: &'a [PathBuf]) -> FileExplorerContext<'a> {
-        FileExplorerContext::new(
-            &self.cwd,
-            self.selected_entry(),
-            selected_paths,
-            &self.entries,
-            self.columns.prefs.show_hidden,
-            self.columns.prefs.folders_first,
-        )
-    }
-
-    pub fn parse_intent(&self, input: &str) -> Option<FileExplorerIntent> {
-        let selected_paths = self.selected_paths();
-        let ctx = self.intent_context(&selected_paths);
-        parse_file_explorer_intent(input, &ctx)
-    }
-
-    pub fn rank_palette_candidates(&self) -> Vec<PaletteCandidate> {
-        let selected_paths = self.selected_paths();
-        let ctx = self.intent_context(&selected_paths);
-        rank_file_explorer_candidates(&self.palette_query, &ctx)
-    }
-
-    fn tab_complete_palette(&mut self) {
-        let candidates = self.rank_palette_candidates();
-        let Some(chosen) = candidates
-            .get(self.palette_selected)
-            .or_else(|| candidates.first())
-        else {
-            return;
-        };
-        match &chosen.resolution {
-            CandidateResolution::NeedsSlot { prompt_prefix, .. } => {
-                self.palette_query = (*prompt_prefix).to_string();
-                self.palette_selected = 0;
-                self.palette_focus_pending = true;
-                self.palette_cursor_to_end = true;
-            }
-            CandidateResolution::Ready(_) => {
-                let cmd = chosen
-                    .slash_syntax
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(chosen.slash_syntax);
-                self.palette_query = cmd.to_string();
-                self.palette_selected = 0;
-                self.palette_focus_pending = true;
-                self.palette_cursor_to_end = true;
-            }
-        }
-    }
-
-    fn submit_palette(&mut self) {
-        let candidates = self.rank_palette_candidates();
-        if let Some(chosen) = candidates
-            .get(self.palette_selected)
-            .or_else(|| candidates.first())
-            .cloned()
-        {
-            match chosen.resolution {
-                CandidateResolution::Ready(intent) => {
-                    self.exit_palette();
-                    if let Err(err) = self.execute_intent(intent) {
-                        self.error = Some(err);
-                    }
-                }
-                CandidateResolution::NeedsSlot { prompt_prefix, .. } => {
-                    self.palette_query = prompt_prefix.to_string();
-                    self.palette_selected = 0;
-                    self.palette_focus_pending = true;
-                    self.palette_cursor_to_end = true;
-                    log::info!(
-                        "file_browser: palette prompting for slot prefix={:?}",
-                        prompt_prefix
-                    );
-                }
-            }
-            return;
-        }
-
-        if let Some(intent) = self.parse_intent(&self.palette_query) {
-            self.exit_palette();
-            if let Err(err) = self.execute_intent(intent) {
-                self.error = Some(err);
-            }
-        }
-    }
-
-    pub fn execute_intent(&mut self, intent: FileExplorerIntent) -> Result<(), String> {
-        log::info!("file_browser: palette intent={:?}", intent);
-        match intent {
-            FileExplorerIntent::CreateFile {
-                name,
-                open_in_editor,
-            } => {
-                let path = self.cwd.join(&name);
-                self.create_entry(&path, false)?;
-                if open_in_editor {
-                    self.open_file(&path);
-                }
-                Ok(())
-            }
-            FileExplorerIntent::CreateFolder { name } => {
-                let path = self.cwd.join(&name);
-                self.create_entry(&path, true)
-            }
-            FileExplorerIntent::Rename { target, new_name } => {
-                self.rename_path = Some(target);
-                let result = self.rename_selected(&new_name);
-                self.rename_path = None;
-                self.rename_buffer.clear();
-                result.map(|_| ())
-            }
-            FileExplorerIntent::MoveToTrash { targets } => {
-                if targets.is_empty() {
-                    return Err("No items selected to move to Trash".to_string());
-                }
-                self.refuse_while_running("Move to Trash")?;
-                log::info!(
-                    "file_browser: requested move to trash confirmation count={}",
-                    targets.len()
-                );
-                self.pending_operation = Some(PendingFileOperation::MoveToTrash { paths: targets });
-                Ok(())
-            }
-            FileExplorerIntent::OpenInEditor { path } => {
-                if path.is_dir() {
-                    self.navigate_into(path);
-                } else {
-                    self.open_file(&path);
-                }
-                Ok(())
-            }
-            FileExplorerIntent::OpenWithDefault { path } => {
-                log::info!("file_browser: open with default '{}'", path.display());
-                self.pending_cmds.push(ViewCommand::OpenArtifact {
-                    sender_pane_id: 0,
-                    path: path.to_string_lossy().to_string(),
-                    mode: plexi_protocol::ArtifactOpenMode::OpenWithDefault,
-                });
-                Ok(())
-            }
-            FileExplorerIntent::Reveal { path } => {
-                log::info!("file_browser: reveal '{}'", path.display());
-                self.pending_cmds.push(ViewCommand::OpenArtifact {
-                    sender_pane_id: 0,
-                    path: path.to_string_lossy().to_string(),
-                    mode: plexi_protocol::ArtifactOpenMode::RevealInFinder,
-                });
-                Ok(())
-            }
-            FileExplorerIntent::CdTerminal { path } => {
-                let target_dir = if path.is_dir() {
-                    path
-                } else {
-                    path.parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.cwd.clone())
-                };
-                // The only path that writes a `cd` into the linked terminal
-                // (#2145): browsing must never inject keystrokes there, where
-                // a coding agent may be running.
-                log::info!(
-                    "file_browser: explicit cd handoff to linked terminal: '{}'",
-                    target_dir.display()
-                );
-                self.pending_cmds.push(ViewCommand::CdRequest {
-                    cwd: target_dir.to_string_lossy().to_string(),
-                    sender_pane_id: 0,
-                });
-                self.should_close = true;
-                Ok(())
-            }
-            FileExplorerIntent::SortBy { column, direction } => {
-                self.change_prefs(|prefs| {
-                    prefs.sort = helpers::SortDescriptor { column, direction };
-                });
-                Ok(())
-            }
-            FileExplorerIntent::ToggleHidden { enabled } => {
-                self.change_prefs(|prefs| {
-                    prefs.show_hidden = enabled.unwrap_or(!prefs.show_hidden);
-                });
-                Ok(())
-            }
-            FileExplorerIntent::ToggleFoldersFirst { enabled } => {
-                self.change_prefs(|prefs| {
-                    prefs.folders_first = enabled.unwrap_or(!prefs.folders_first);
-                });
-                Ok(())
-            }
-        }
-    }
-
     /// Called by the host when the linked terminal's CWD changes.
     pub fn sync_cwd(&mut self, new_cwd: PathBuf) {
         if new_cwd == self.cwd {
@@ -2060,7 +1799,7 @@ impl FileBrowserView {
     }
 
     /// Move to Trash or Rename is open. While one is, the dialog owns the
-    /// pane's keys and focus: the search bar and palette register no text
+    /// pane's keys and focus: the search bar registers no text
     /// surface, so the focus reconciler cannot hand focus behind the dialog.
     fn dialog_open(&self) -> bool {
         self.pending_operation.is_some() || self.rename_path.is_some()
@@ -4021,265 +3760,6 @@ impl FileBrowserView {
         }
     }
 
-    fn draw_action_palette(
-        &mut self,
-        ui: &mut egui::Ui,
-        colors: &Colors,
-        pane_id: u64,
-    ) {
-        let claim = std::mem::take(&mut self.palette_focus_pending);
-        let cursor_to_end = std::mem::take(&mut self.palette_cursor_to_end);
-        let suppress_slash = std::mem::take(&mut self.palette_suppress_initial_slash);
-        let input_id = ui.make_persistent_id(("file_browser_palette", pane_id));
-
-        let set_cursor_end = |ctx: &egui::Context, text: &str| {
-            let mut state = egui::TextEdit::load_state(ctx, input_id).unwrap_or_default();
-            let end = egui::text::CCursor::new(text.chars().count());
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ctx, input_id);
-        };
-
-        let mut clicked_candidate: Option<usize> = None;
-        let mut close_clicked = false;
-        let mut submitted_from_widget = false;
-
-        ui.add_space(style::SPACE_XS);
-        egui::Frame::new()
-            .fill(colors.bg_toolbar)
-            .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.65)))
-            .corner_radius(style::RADIUS_MD)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    crate::ui::badge::badge(ui, "ACTION", colors.accent, colors);
-
-                    if !self.dialog_open() {
-                        crate::ui::focus::register_default_text_surface(
-                            ui.ctx(),
-                            crate::ui::focus::SurfaceKey::Pane(pane_id),
-                            input_id,
-                        );
-                        if claim {
-                            crate::ui::focus::claim_text_surface(
-                                ui.ctx(),
-                                crate::ui::focus::SurfaceKey::Pane(pane_id),
-                                input_id,
-                            );
-                        }
-                    }
-                    if cursor_to_end {
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    }
-
-                    let before = self.palette_query.clone();
-                    let clear_reserve = 28.0;
-                    let field_w = (ui.available_width() - clear_reserve).max(80.0);
-                    let resp = ui
-                        .allocate_ui(egui::vec2(field_w, 28.0), |ui| {
-                            TextField::singleline(
-                                input_id,
-                                "Type a /command or intent (e.g. /new file notes.md, /hidden, rename to \u{2026})",
-                            )
-                            .font_size(self.font_size)
-                            .log_name("file_browser_palette")
-                            .show(ui, &mut self.palette_query, colors)
-                        })
-                        .inner;
-
-                    if suppress_slash && self.palette_query.starts_with("//") {
-                        self.palette_query =
-                            format!("/{}", self.palette_query.trim_start_matches('/'));
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    } else if cursor_to_end {
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    }
-
-                    if self.palette_query != before {
-                        self.palette_selected = 0;
-                    }
-
-                    let enter_event = ui.input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Key {
-                                    key: egui::Key::Enter,
-                                    pressed: true,
-                                    ..
-                                }
-                            )
-                        })
-                    });
-                    if resp.lost_focus() && enter_event {
-                        submitted_from_widget = true;
-                    }
-
-                    let close_btn = ui.add(
-                        crate::ui::button::KitButton::new("\u{00d7}", colors)
-                            .kind(crate::ui::button::ButtonKind::Ghost)
-                            .compact()
-                            .text_size(self.font_size)
-                            .text_color(colors.text_dim),
-                    );
-                    if close_btn.clicked() {
-                        close_clicked = true;
-                    }
-                });
-
-                let candidates = self.rank_palette_candidates();
-                if !candidates.is_empty() {
-                    self.palette_selected =
-                        self.palette_selected.min(candidates.len().saturating_sub(1));
-                }
-
-                // Structured intent preview chip
-                ui.add_space(style::SPACE_XS);
-                if let Some((badge_label, chip_text, is_ready)) =
-                    self.palette_preview_chip(&candidates)
-                {
-                    let chip_bg = if is_ready {
-                        colors.accent.gamma_multiply(0.14)
-                    } else {
-                        colors.bg_sidebar
-                    };
-                    let chip_border = if is_ready {
-                        colors.accent.gamma_multiply(0.55)
-                    } else {
-                        colors.border
-                    };
-                    egui::Frame::new()
-                        .fill(chip_bg)
-                        .stroke(Stroke::new(1.0_f32, chip_border))
-                        .corner_radius(style::RADIUS_SM)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let badge_fill = if is_ready {
-                                    colors.accent
-                                } else {
-                                    colors.bg_hover
-                                };
-                                crate::ui::badge::badge(ui, badge_label, badge_fill, colors);
-                                ui.label(
-                                    egui::RichText::new(chip_text)
-                                        .size(style::TEXT_META)
-                                        .monospace()
-                                        .color(colors.text_primary),
-                                );
-                            });
-                        });
-                }
-
-                // Ranked candidate list
-                ui.add_space(style::SPACE_XS);
-                let row_h = (22.0 * self.font_scale()).round().max(20.0);
-                // Row text scales with the pane font like the row height does.
-                let row_text_size = style::TEXT_META * self.font_scale();
-                for (idx, candidate) in candidates
-                    .iter()
-                    .take(PALETTE_MAX_VISIBLE_CANDIDATES)
-                    .enumerate()
-                {
-                    let (row_rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), row_h),
-                        egui::Sense::click(),
-                    );
-                    let selected = idx == self.palette_selected;
-                    list::paint_table_row_background(
-                        ui,
-                        row_rect,
-                        selected,
-                        resp.hovered(),
-                        colors,
-                    );
-                    let inner = row_rect.shrink2(egui::vec2(style::SPACE_SM, 0.0));
-                    let cmd_font = egui::FontId::monospace(row_text_size);
-                    let cmd_color = colors.accent;
-                    let cmd_galley = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            candidate.slash_syntax.to_string(),
-                            cmd_font.clone(),
-                            cmd_color,
-                        )
-                    });
-                    let cmd_pos = egui::pos2(
-                        inner.left(),
-                        inner.center().y - cmd_galley.size().y * 0.5,
-                    );
-                    let cmd_w = cmd_galley.size().x;
-                    ui.painter()
-                        .with_clip_rect(inner)
-                        .galley(cmd_pos, cmd_galley, cmd_color);
-
-                    let title_left = (inner.left() + cmd_w + style::SPACE_MD).min(inner.right());
-                    let title_font = egui::FontId::proportional(row_text_size);
-                    let title_color = colors.text_primary;
-                    let title_galley = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            candidate.title.to_string(),
-                            title_font.clone(),
-                            title_color,
-                        )
-                    });
-                    let title_pos = egui::pos2(
-                        title_left,
-                        inner.center().y - title_galley.size().y * 0.5,
-                    );
-                    let title_w = title_galley.size().x;
-                    ui.painter()
-                        .with_clip_rect(inner)
-                        .galley(title_pos, title_galley, title_color);
-
-                    let subtitle_left = (title_left + title_w).min(inner.right());
-                    if subtitle_left < inner.right() {
-                        let subtitle_rect = egui::Rect::from_min_max(
-                            egui::pos2(subtitle_left, inner.top()),
-                            inner.max,
-                        );
-                        list::paint_table_cell_text(
-                            ui,
-                            subtitle_rect,
-                            format!(" \u{2014} {}", candidate.subtitle),
-                            title_font,
-                            colors.text_secondary(colors.bg_toolbar),
-                        );
-                    }
-
-                    if resp.clicked() {
-                        clicked_candidate = Some(idx);
-                    }
-                }
-            });
-
-        if close_clicked {
-            self.exit_palette();
-        } else if let Some(idx) = clicked_candidate {
-            self.palette_selected = idx;
-            self.submit_palette();
-        } else if submitted_from_widget && self.in_palette {
-            self.submit_palette();
-        }
-    }
-
-    pub(crate) fn palette_preview_chip<'a>(
-        &self,
-        candidates: &'a [PaletteCandidate],
-    ) -> Option<(&'static str, &'a str, bool)> {
-        if self.palette_query.trim() == "/" && self.palette_selected == 0 {
-            return Some((
-                "CMD",
-                "Type a command or use \u{2191}\u{2193} to choose an action \u{2014} Enter to run",
-                false,
-            ));
-        }
-        let active = candidates.get(self.palette_selected)?;
-        let is_ready = matches!(active.resolution, CandidateResolution::Ready(_));
-        let badge_label = if is_ready { "INTENT" } else { "SLOT" };
-        Some((badge_label, active.preview_chip.as_str(), is_ready))
-    }
-
     fn draw_status_bar(&mut self, ui: &mut egui::Ui, colors: &Colors, show_inspector: bool) {
         ui.add_space(style::SPACE_XS);
         ui.separator();
@@ -4576,11 +4056,7 @@ impl View for FileBrowserView {
                 let show_inspector = self.should_show_inspector(ui.available_width());
                 self.draw_toolbar(ui, colors);
 
-                if self.in_palette {
-                    self.draw_action_palette(ui, colors, ctx.pane_id);
-                } else {
-                    self.draw_search_bar(ui, colors, ctx.pane_id);
-                }
+                self.draw_search_bar(ui, colors, ctx.pane_id);
 
                 ui.add_space(style::SPACE_XS);
                 let outside_folder = self
@@ -4713,14 +4189,12 @@ impl View for FileBrowserView {
         input: &crate::app::input_router::PlexiInput,
     ) -> crate::app::view_trait::KeyDisposition {
         use crate::app::view_trait::KeyDisposition;
-        let mode = if self.in_palette {
-            Mode::Palette
-        } else if self.in_search {
+        let mode = if self.in_search {
             Mode::Search
         } else {
             Mode::Normal
         };
-        let action = classify_key(input, self.in_search || self.in_palette);
+        let action = classify_key(input, self.in_search);
         log::debug!("file_browser: handle_key mode={mode:?} action={action:?}");
 
         // An open Move to Trash or Rename dialog is an `ActionModal`: it owns
@@ -4779,68 +4253,8 @@ impl View for FileBrowserView {
         }
 
         match (mode, action) {
-            // Palette mode actions
-            (Mode::Palette, Some(FileBrowserAction::Escape)) => {
-                self.exit_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::Activate)) => {
-                for event in input.events() {
-                    match event {
-                        egui::Event::Text(t) => self.palette_query.push_str(t),
-                        egui::Event::Paste(p) => self.palette_query.push_str(p),
-                        _ => {}
-                    }
-                }
-                self.submit_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::TabComplete)) => {
-                self.tab_complete_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::SelectNext)) => {
-                let count = self
-                    .rank_palette_candidates()
-                    .len()
-                    .min(PALETTE_MAX_VISIBLE_CANDIDATES);
-                if count > 0 {
-                    self.palette_selected = (self.palette_selected + 1).min(count - 1);
-                }
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::SelectPrev)) => {
-                self.palette_selected = self.palette_selected.saturating_sub(1);
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::Backspace)) => {
-                self.palette_query.pop();
-                self.palette_selected = 0;
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::AppendText(text))) => {
-                if std::mem::take(&mut self.palette_suppress_initial_slash) && text == "/" {
-                    return KeyDisposition::Consumed;
-                }
-                self.palette_query.push_str(&text);
-                if self.palette_query.starts_with("//") {
-                    self.palette_query = format!("/{}", self.palette_query.trim_start_matches('/'));
-                }
-                self.palette_selected = 0;
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::EnterSearch)) => {
-                self.exit_palette();
-                self.in_search = true;
-                self.search_focus_pending = true;
-                self.search_query.clear();
-                self.refilter();
-                log::info!("file_browser: entering search mode");
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, _) => KeyDisposition::Consumed,
-            // Escape steps back one layer per press: dialogs, Quick Look and
-            // the slash bar are handled above; then the filter, then a
+            // Escape steps back one layer per press: dialogs and Quick Look
+            // are handled above; then the filter, then a
             // multi-selection, then up one folder. It never closes the pane.
             (Mode::Search, Some(FileBrowserAction::Escape)) => {
                 self.exit_search();
@@ -4923,10 +4337,6 @@ impl View for FileBrowserView {
                 self.enter_search();
                 self.search_query.push_str(&text);
                 self.refilter();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::EnterPaletteSlash)) => {
-                self.open_palette("/");
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::SelectNext)) if !self.entries.is_empty() => {
@@ -5106,11 +4516,7 @@ impl View for FileBrowserView {
     }
 
     fn submit_on_focused_text_input_enter(&self) -> bool {
-        (self.in_search || self.in_palette) && !self.dialog_open()
-    }
-
-    fn wants_close(&self) -> bool {
-        self.should_close
+        self.in_search && !self.dialog_open()
     }
 
     fn sync_cwd(&mut self, new_cwd: &std::path::Path) {
@@ -5333,8 +4739,6 @@ mod tests {
                 | A::Backspace
                 | A::Escape
                 | A::EnterSearch
-                | A::EnterPaletteSlash
-                | A::TabComplete
                 | A::ToggleQuickLook
                 | A::ToggleHidden
                 | A::SelectAll
@@ -5362,8 +4766,6 @@ mod tests {
             A::Backspace,
             A::Escape,
             A::EnterSearch,
-            A::EnterPaletteSlash,
-            A::TabComplete,
             A::ToggleQuickLook,
             A::ToggleHidden,
             A::SelectAll,
@@ -5455,16 +4857,19 @@ mod tests {
                 .any(|c| matches!(c, ViewCommand::CdRequest { .. })),
             "browsing must not write cd into the linked terminal"
         );
-        assert!(!app.should_close);
+        assert!(!app.wants_close());
     }
 
+    /// Ported from the slash bar's `/cd` (stint 1394): the command is the
+    /// one explicit hand-off; the Explorer split stays open.
     #[test]
-    fn slash_cd_hands_off_cwd_and_closes() {
+    fn cd_terminal_command_hands_off_the_folder() {
         let (mut app, dir) = make_populated_dir_plugin();
-        let intent = app.parse_intent("/cd").expect("/cd is an action");
-        app.execute_intent(intent).expect("/cd runs");
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/cd-terminal", &scope, &[])
+            .expect("cd Terminal Here runs");
 
-        assert!(app.should_close);
+        assert!(!app.wants_close());
         let cd_cwd = app
             .take_pending_commands()
             .into_iter()
@@ -5498,7 +4903,7 @@ mod tests {
 
         assert!(consumed);
         assert!(!app.quick_look_open);
-        assert!(!app.should_close);
+        assert!(!app.wants_close());
     }
 
     #[test]
@@ -5523,7 +4928,7 @@ mod tests {
         let consumed = run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(consumed, "Escape must be consumed in empty dir");
         assert_eq!(app.cwd, parent, "Escape goes up one folder in empty dir");
-        assert!(!app.should_close, "Escape never closes the Explorer");
+        assert!(!app.wants_close(), "Escape never closes the Explorer");
     }
 
     #[test]
@@ -5566,18 +4971,12 @@ mod tests {
         let (mut app, dir) = make_populated_dir_plugin();
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert_eq!(Some(app.cwd.as_path()), dir.path().parent());
-        assert!(!app.should_close);
+        assert!(!app.wants_close());
     }
 
     #[test]
-    fn normal_mode_slash_enters_palette_and_cmd_f_enters_search() {
+    fn normal_mode_cmd_f_enters_search() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
-        assert!(!app.in_palette);
-
         run_handle_key(
             &mut app,
             vec![key_event(
@@ -5601,7 +5000,7 @@ mod tests {
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(!app.in_search);
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "Escape in search must not close the browser"
         );
     }
@@ -6009,14 +5408,6 @@ mod tests {
             app.cwd,
             root.join("a"),
             "Ctrl+[ must not go back while searching"
-        );
-        app.in_search = false;
-        app.in_palette = true;
-        run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
-        assert_eq!(
-            app.cwd,
-            root.join("a"),
-            "Ctrl+[ must not go back in the palette"
         );
     }
 
@@ -6788,7 +6179,7 @@ mod tests {
             "must open the selected file"
         );
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "browser must stay open after opening a file"
         );
     }
@@ -7315,48 +6706,11 @@ mod tests {
         assert!(empty_dir.path().join("alpha.txt").exists());
 
         let (mut empty_app2, empty_dir2) = make_empty_dir_plugin();
-        run_handle_key(
-            &mut empty_app2,
-            vec![key_event(Key::Slash, Modifiers::NONE)],
-        );
-        let consumed_mkdir = run_handle_key(
-            &mut empty_app2,
-            vec![
-                Event::Text("new folder created_dir".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(consumed_mkdir);
+        let scope = empty_app2.explorer_commands().scope;
+        empty_app2
+            .run_explorer_command("explorer/new-folder", &scope, &["created_dir".to_owned()])
+            .expect("New Folder runs in an empty folder");
         assert!(empty_dir2.path().join("created_dir").is_dir());
-    }
-
-    #[test]
-    fn slash_reveal_and_open_with_default_emit_os_modes() {
-        use plexi_protocol::ArtifactOpenMode;
-
-        let (mut app, dir) = make_file_only_dir_plugin();
-        app.take_pending_commands();
-        let target = dir.path().join("readme.txt").display().to_string();
-        for (query, expected_mode) in [
-            ("reveal", ArtifactOpenMode::RevealInFinder),
-            ("open-default", ArtifactOpenMode::OpenWithDefault),
-        ] {
-            run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::NONE)]);
-            let consumed = run_handle_key(
-                &mut app,
-                vec![
-                    Event::Text(query.to_string()),
-                    key_event(Key::Enter, Modifiers::NONE),
-                ],
-            );
-            assert!(consumed);
-            let cmds = app.take_pending_commands();
-            assert!(matches!(
-                cmds.as_slice(),
-                [ViewCommand::OpenArtifact { path, mode, .. }]
-                    if path == &target && *mode == expected_mode
-            ));
-        }
     }
 
     #[test]
@@ -8043,57 +7397,6 @@ mod tests {
         );
     }
 
-    /// Cmd+/- changes the pane `font_size`; the action palette's typed query
-    /// and its command rows must scale with it (stint 1110 PR 1).
-    #[test]
-    fn action_palette_query_and_rows_follow_pane_font_size() {
-        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
-        let text_sizes = |font_size: f32| {
-            let (mut app, _dir) = make_three_file_plugin();
-            app.font_size = font_size;
-            app.open_palette("/hid");
-            let title = app
-                .rank_palette_candidates()
-                .first()
-                .expect("a candidate for /hid")
-                .title
-                .clone();
-            let ctx = egui::Context::default();
-            crate::ui::theme::setup_fonts(&ctx);
-            let mut output = None;
-            for frame in 0..2 {
-                output = Some(ctx.run_ui(
-                    RawInput {
-                        time: Some(frame as f64),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        app.draw_action_palette(ui, &colors, 42);
-                    },
-                ));
-            }
-            let shapes = output.unwrap().shapes;
-            let size_of = |text: &str| {
-                shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == text => {
-                            Some(t.galley.job.sections[0].format.font_id.size)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("no painted text {text:?}"))
-            };
-            (size_of("/hid"), size_of(&title))
-        };
-        let (query_default, row_default) = text_sizes(FONT_SIZE_DEFAULT);
-        let (query_large, row_large) = text_sizes(FONT_SIZE_DEFAULT * 2.0);
-        assert_eq!(query_default, FONT_SIZE_DEFAULT);
-        assert_eq!(query_large, FONT_SIZE_DEFAULT * 2.0);
-        assert_eq!(row_default, style::TEXT_META);
-        assert_eq!(row_large, style::TEXT_META * 2.0);
-    }
-
     #[test]
     fn search_mode_supports_paste_and_backspace_without_parent_navigation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -8338,128 +7641,16 @@ mod tests {
         }
     }
 
+    /// Ported from the slash bar's `/new file` (stint 1394): New File
+    /// creates, selects once listed, and queues the open beside the Explorer.
     #[test]
-    fn parse_file_explorer_intent_resolves_slash_and_natural_language_phrases() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let main_rs = dir.path().join("main.rs");
-        let docs_dir = dir.path().join("docs");
-        std::fs::write(&main_rs, b"fn main() {}\n").expect("write main.rs");
-        std::fs::create_dir(&docs_dir).expect("mkdir docs");
-
-        let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        // Select main.rs explicitly for selection-contextual phrases like "rename to main_v2.rs".
-        let main_idx = app
-            .entries
-            .iter()
-            .position(|e| e.path == main_rs)
-            .expect("main.rs entry");
-        app.selected = main_idx;
-
-        let selected_paths = app.selected_paths();
-        let ctx = app.intent_context(&selected_paths);
-
-        assert_eq!(
-            parse_file_explorer_intent("/hidden", &ctx),
-            Some(FileExplorerIntent::ToggleHidden { enabled: None })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/new file notes.md", &ctx),
-            Some(FileExplorerIntent::CreateFile {
-                name: "notes.md".to_string(),
-                open_in_editor: true,
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/new folder specs", &ctx),
-            Some(FileExplorerIntent::CreateFolder {
-                name: "specs".to_string(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("rename to main_v2.rs", &ctx),
-            Some(FileExplorerIntent::Rename {
-                target: main_rs.clone(),
-                new_name: "main_v2.rs".to_string(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/sort size asc", &ctx),
-            Some(FileExplorerIntent::SortBy {
-                column: ColumnId::Size,
-                direction: SortDirection::Asc,
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("show hidden files", &ctx),
-            Some(FileExplorerIntent::ToggleHidden {
-                enabled: Some(true),
-            })
-        );
-
-        // Verify additional variants and serde round-trip on FileExplorerIntent.
-        assert_eq!(
-            parse_file_explorer_intent("/trash", &ctx),
-            Some(FileExplorerIntent::MoveToTrash {
-                targets: vec![main_rs.clone()],
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/open", &ctx),
-            Some(FileExplorerIntent::OpenInEditor {
-                path: main_rs.clone(),
-            })
-        );
-        let open_with_default = FileExplorerIntent::OpenWithDefault {
-            path: main_rs.clone(),
-        };
-        for phrase in ["/default", "open in default app", "open with default app"] {
-            assert_eq!(
-                parse_file_explorer_intent(phrase, &ctx),
-                Some(open_with_default.clone()),
-                "{phrase}"
-            );
-        }
-        assert_eq!(
-            open_with_default.preview_chip(&ctx),
-            "Open with default app: main.rs [Enter]"
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/reveal", &ctx),
-            Some(FileExplorerIntent::Reveal {
-                path: main_rs.clone(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/cd", &ctx),
-            Some(FileExplorerIntent::CdTerminal {
-                path: dir.path().to_path_buf(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/folders-first", &ctx),
-            Some(FileExplorerIntent::ToggleFoldersFirst { enabled: None })
-        );
-
-        let intent = FileExplorerIntent::CreateFile {
-            name: "hello.rs".to_string(),
-            open_in_editor: true,
-        };
-        let encoded = serde_json::to_string(&intent).expect("serialize intent");
-        let decoded: FileExplorerIntent =
-            serde_json::from_str(&encoded).expect("deserialize intent");
-        assert_eq!(decoded, intent);
-    }
-
-    #[test]
-    fn execute_create_file_intent_creates_selects_and_queues_open_artifact() {
+    fn new_file_command_creates_selects_and_queues_open_artifact() {
         let (mut app, dir) = make_three_file_plugin();
         app.take_pending_commands();
 
-        app.execute_intent(FileExplorerIntent::CreateFile {
-            name: "hello.rs".to_string(),
-            open_in_editor: true,
-        })
-        .expect("CreateFile intent must execute cleanly");
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/new-file", &scope, &["hello.rs".to_owned()])
+            .expect("New File must run cleanly");
         app.settle();
 
         let expected_path = dir.path().join("hello.rs");
@@ -8472,11 +7663,7 @@ mod tests {
         assert_eq!(app.opened_files.last(), Some(&expected_path));
 
         let cmds = app.take_pending_commands();
-        assert_eq!(
-            cmds.len(),
-            1,
-            "CreateFile with open_in_editor must queue OpenArtifact"
-        );
+        assert_eq!(cmds.len(), 1, "New File must queue OpenArtifact");
         assert!(matches!(
             &cmds[0],
             ViewCommand::OpenArtifact {
@@ -8487,24 +7674,31 @@ mod tests {
         ));
     }
 
-    /// Stint 1894: creating a file whose name is taken (by a file, a folder or
-    /// a dangling link) says so, opens nothing and leaves the entry alone.
+    /// Stint 1894, ported to New File (stint 1394): a name taken by a file, a
+    /// folder or a dangling link is refused at the check and at the run,
+    /// opens nothing and leaves the entry alone.
     #[test]
     fn create_file_with_a_taken_name_is_refused_and_opens_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("taken.txt"), b"keep").expect("write taken");
         std::fs::write(dir.path().join(".taken"), b"keep").expect("write hidden taken");
-        std::fs::create_dir(dir.path().join("folder")).expect("create folder");
-        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link"))
+        std::fs::create_dir(dir.path().join("folder.md")).expect("create folder");
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link.md"))
             .expect("create dangling link");
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
         app.take_pending_commands();
+        let scope = app.explorer_commands().scope;
+        // `folder` and `link` mean `folder.md` and `link.md`: no extension
+        // is Markdown.
         for name in ["taken.txt", ".taken", "folder", "link"] {
-            let result = app.execute_intent(FileExplorerIntent::CreateFile {
-                name: name.to_string(),
-                open_in_editor: true,
-            });
-            let err = result.expect_err(name);
+            let args = [name.to_owned()];
+            let err = app
+                .check_explorer_command("explorer/new-file", &scope, &args)
+                .expect_err(name);
+            assert!(err.contains("already exists"), "{err}");
+            let err = app
+                .run_explorer_command("explorer/new-file", &scope, &args)
+                .expect_err(name);
             assert!(err.contains("already exists"), "{err}");
         }
         assert!(app.opened_files.is_empty(), "nothing may open");
@@ -8514,253 +7708,6 @@ mod tests {
             assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
         }
         assert!(!dir.path().join("gone").exists(), "the link target stays absent");
-    }
-
-    #[test]
-    fn palette_slash_hidden_toggles_show_hidden_and_claims_text_surface() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("visible.rs"), b"fn main() {}\n").expect("write visible");
-        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("write hidden");
-
-        let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        assert!(!app.columns.prefs.show_hidden);
-
-        // Press `/` to open the action palette pre-filled with `/`.
-        let entered = run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(entered);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        assert!(app.submit_on_focused_text_input_enter());
-
-        // Render one UI pass of the action palette and verify SurfaceKey::Pane(pane_id) is claimed.
-        let ctx = egui::Context::default();
-        // Kit buttons label in the medium UI family, which a bare context does not bind.
-        crate::ui::theme::setup_fonts(&ctx);
-        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
-        let _ = ctx.run_ui(RawInput::default(), |ui| {
-            app.draw_action_palette(ui, &colors, 77);
-        });
-        let registry = crate::ui::focus::drain_text_surfaces(&ctx);
-        let key = crate::ui::focus::SurfaceKey::Pane(77);
-        assert!(
-            registry.default_for(key).is_some() && registry.claim_for(key).is_some(),
-            "Action palette must register its TextInput under SurfaceKey::Pane(pane_id) and claim focus"
-        );
-
-        // Type `hidden` (completing `/hidden`) and press Enter.
-        let toggled = run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("hidden".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(toggled);
-        assert!(
-            !app.in_palette,
-            "palette must close after executing /hidden"
-        );
-        assert!(
-            app.columns.prefs.show_hidden,
-            "/hidden + Enter must toggle show_hidden on"
-        );
-        assert!(
-            app.entries.iter().any(|e| e.name == ".env"),
-            "hidden file must appear in entries after /hidden executes"
-        );
-    }
-
-    #[test]
-    fn slash_new_folder_prompts_for_a_name_before_creating() {
-        let (mut app, dir) = make_three_file_plugin();
-
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert_eq!(app.palette_query, "/");
-        run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("new folder".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(
-            app.in_palette,
-            "selecting /new folder without an argument must stay in palette for slot entry"
-        );
-        assert_eq!(app.palette_query, "/new folder ");
-        assert!(!dir.path().join("Untitled Folder").exists());
-
-        run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("design_docs".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        app.settle();
-        assert!(!app.in_palette);
-        assert!(dir.path().join("design_docs").is_dir());
-        assert_eq!(
-            app.selected_entry().map(|e| e.name.as_str()),
-            Some("design_docs")
-        );
-    }
-
-    #[test]
-    fn bare_slash_palette_query_shows_neutral_command_mode_hint_chip() {
-        let (mut app, _dir) = make_three_file_plugin();
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        assert_eq!(app.palette_selected, 0);
-
-        let candidates = app.rank_palette_candidates();
-        let (badge_label, chip_text, is_ready) = app
-            .palette_preview_chip(&candidates)
-            .expect("palette preview chip");
-        assert_eq!(badge_label, "CMD");
-        assert!(
-            chip_text.contains("Type a command"),
-            "bare `/` at index 0 must show neutral command-mode hint instead of SLOT prompt, got: {chip_text}"
-        );
-        assert!(!is_ready);
-
-        // Moving down with ↓ switches the preview chip to the selected candidate's SLOT/INTENT preview.
-        run_handle_key(
-            &mut app,
-            vec![key_event(Key::ArrowDown, Modifiers::default())],
-        );
-        assert_eq!(app.palette_selected, 1);
-        let (moved_badge, _moved_text, _moved_ready) = app
-            .palette_preview_chip(&candidates)
-            .expect("palette preview chip after arrow down");
-        assert!(matches!(moved_badge, "INTENT" | "SLOT"));
-    }
-
-    #[test]
-    fn sort_candidates_have_concrete_slash_syntax_and_human_readable_subtitles() {
-        let (_plugin, dir) = make_three_file_plugin();
-        let ctx = intent::FileExplorerContext::new(dir.path(), None, &[], &[], false, true);
-        let candidates = intent::rank_file_explorer_candidates("/sort", &ctx);
-        assert!(!candidates.is_empty());
-
-        let size_desc = candidates
-            .iter()
-            .find(|c| c.slash_syntax == "/sort size desc")
-            .expect("expected `/sort size desc` candidate");
-        assert_eq!(size_desc.subtitle, "Largest files first");
-        assert_ne!(size_desc.subtitle, size_desc.slash_syntax);
-
-        for candidate in candidates
-            .iter()
-            .filter(|c| c.slash_syntax.starts_with("/sort"))
-        {
-            assert_ne!(
-                candidate.slash_syntax, "/sort <column> [asc|desc]",
-                "sort candidate must have concrete slash_syntax, not template placeholder"
-            );
-            assert_ne!(
-                candidate.subtitle, candidate.slash_syntax,
-                "sort candidate subtitle must be human-readable, not identical to slash_syntax"
-            );
-        }
-    }
-
-    #[test]
-    fn host_harness_file_browser_palette_executes_hidden_and_create_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("existing.rs"), b"pub fn existing() {}\n")
-            .expect("write existing.rs");
-        std::fs::write(dir.path().join(".secret"), b"hidden\n").expect("write .secret");
-
-        let mut h = crate::testing::HostHarness::new();
-        h.app.open_builtin_view_pane(
-            Box::new(FileBrowserView::new(dir.path().to_path_buf())),
-            crate::app::permissions::PluginPermissions::builtin(),
-            dir.path().to_path_buf(),
-            None,
-            None,
-            None,
-        );
-        h.run_frames(2);
-
-        let tap_key = |h: &mut crate::testing::HostHarness, key: Key, modifiers: Modifiers| {
-            h.frame(RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
-                modifiers,
-                events: vec![
-                    egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    },
-                    egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: false,
-                        repeat: false,
-                        modifiers,
-                    },
-                ],
-                ..Default::default()
-            });
-        };
-
-        // 1. Press `/` in the File Explorer pane, type `hidden`, and press Enter.
-        tap_key(&mut h, Key::Slash, Modifiers::NONE);
-        h.frame(RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            events: vec![egui::Event::Text("hidden".to_string())],
-            ..Default::default()
-        });
-        tap_key(&mut h, Key::Enter, Modifiers::NONE);
-        h.run_frames(1);
-
-        let show_hidden = h.app.windows[0]
-            .panes
-            .values_mut()
-            .find_map(|p| {
-                let crate::host::pane::ViewRuntime::Builtin(b) = &mut p.as_view_mut()?.runtime
-                else {
-                    return None;
-                };
-                b.as_any_mut().downcast_ref::<FileBrowserView>()
-            })
-            .map(|fb| fb.columns.prefs.show_hidden)
-            .expect("file_browser runtime");
-        assert!(
-            show_hidden,
-            "HostHarness `/` -> `hidden` -> `Enter` must toggle show_hidden"
-        );
-
-        // 2. Press `/` again, type `new file hello.rs`, and press Enter: creates hello.rs, selects it, and opens in editor.
-        tap_key(&mut h, Key::Slash, Modifiers::NONE);
-        h.frame(RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            events: vec![egui::Event::Text("new file hello.rs".to_string())],
-            ..Default::default()
-        });
-        tap_key(&mut h, Key::Enter, Modifiers::NONE);
-        h.run_frames(2);
-        h.app.wait_for_file_opens_for_test();
-
-        let hello_path = dir.path().join("hello.rs");
-        assert!(hello_path.is_file(), "hello.rs must exist on disk");
-        assert!(
-            h.pane_count() >= 2,
-            "CreateFile with open_in_editor must open hello.rs in a sibling editor pane"
-        );
     }
 
     #[test]
@@ -8816,9 +7763,10 @@ mod tests {
         h.press_key(Key::N, new_context_modifiers).run_frames(2);
 
         let (_, browser) = explorer_in_harness(&mut h);
-        assert!(
-            !browser.in_palette,
-            "Cmd+Shift+N must leave Explorer Actions closed"
+        assert_eq!(
+            browser.semantic_state().expect("state")["mode"],
+            "browsing",
+            "Cmd+Shift+N must leave the Explorer as it was"
         );
         assert_eq!(h.app.router.len(), context_count + 1);
         assert_ne!(h.app.router.active().context_id, original_context);
@@ -8835,9 +7783,15 @@ mod tests {
 
         assert!(h.app.pane_navigate(explorer));
         h.run_frames(2);
-        h.press_key(Key::Slash, Modifiers::NONE);
-        type_frame(&mut h, "new file t.md");
-        h.press_key(Key::Enter, Modifiers::NONE);
+        // New File is the palette's (stint 1394): Cmd+P, its title, Enter,
+        // the name, Enter.
+        h.press_key(Key::P, Modifiers::COMMAND).run_frames(2);
+        type_frame(&mut h, "new file");
+        h.run_frames(2);
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        type_frame(&mut h, "t.md");
+        h.run_frames(1);
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(3);
 
         assert!(root.join("t.md").is_file(), "Explorer must create t.md");
     }
@@ -9187,10 +8141,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for intent in ["/hidden", "/folders", "/sort name asc"] {
-            let parsed = app.parse_intent(intent).expect(intent);
-            app.execute_intent(parsed).expect(intent);
-            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{intent}");
+        let run = |app: &mut FileBrowserView, id: &str, arg: Option<&str>| {
+            let scope = app.explorer_commands().scope;
+            let args: Vec<String> = arg.map(str::to_owned).into_iter().collect();
+            app.run_explorer_command(id, &scope, &args)
+        };
+        for id in [
+            "explorer/toggle-hidden",
+            "explorer/toggle-folders-first",
+            "explorer/sort-by-name",
+        ] {
+            run(&mut app, id, None).expect(id);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{id}");
         }
         assert_ne!(app.columns.prefs, ExplorerPrefs::default());
         assert!(app.columns.prefs.show_hidden && app.columns.prefs.folders_first);
@@ -9203,17 +8165,19 @@ mod tests {
         assert_eq!(app.columns.prefs, pushed);
         assert!(sent(&mut app).is_empty(), "a value from the host is not sent back");
 
-        for create in ["/new file .one", "/hidden", "/new folder .two"] {
-            let parsed = app.parse_intent(create).expect(create);
-            app.execute_intent(parsed).expect(create);
-            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{create}");
+        // A created dotfile shows hidden files, so the new entry is listed.
+        for (id, arg) in [
+            ("explorer/new-file", Some(".one")),
+            ("explorer/toggle-hidden", None),
+            ("explorer/new-folder", Some(".two")),
+        ] {
+            run(&mut app, id, arg).expect(id);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{id}");
         }
         assert!(app.columns.prefs.show_hidden);
-        let parsed = app.parse_intent("/hidden").expect("/hidden");
-        app.execute_intent(parsed).expect("/hidden");
+        run(&mut app, "explorer/toggle-hidden", None).expect("toggle hidden");
         sent(&mut app);
-        let taken = app.parse_intent("/new folder .two").expect("new folder");
-        app.execute_intent(taken).expect_err("the name is taken");
+        run(&mut app, "explorer/new-folder", Some(".two")).expect_err("the name is taken");
         assert!(sent(&mut app).is_empty(), "a refusal changes no setting");
     }
 
@@ -9364,16 +8328,24 @@ mod tests {
         assert_eq!(app.search_query, "alp");
     }
 
+    /// Stint 1394: with the slash bar gone, `/` cannot begin a file name,
+    /// so it starts no filter; inside a filter it is typed.
     #[test]
-    fn slash_enters_action_palette() {
+    fn slash_starts_no_filter_and_types_inside_one() {
         let (mut app, _dir) = make_three_file_plugin();
+        let slash = vec![
+            key_event(Key::Slash, Modifiers::default()),
+            Event::Text("/".to_string()),
+        ];
 
-        let consumed_slash =
-            run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(consumed_slash);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
+        assert!(run_handle_key(&mut app, slash.clone()), "`/` is claimed");
         assert!(!app.in_search);
+        assert_eq!(app.search_query, "");
+
+        run_handle_key(&mut app, vec![Event::Text("a".to_string())]);
+        run_handle_key(&mut app, slash);
+        assert!(app.in_search);
+        assert_eq!(app.search_query, "a/");
     }
 
     #[test]
@@ -9389,7 +8361,7 @@ mod tests {
         assert!(!app.in_search, "Escape must exit search mode");
         assert_eq!(app.search_query, "", "search query must be cleared on exit");
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "Escape from search mode must not close the browser"
         );
     }

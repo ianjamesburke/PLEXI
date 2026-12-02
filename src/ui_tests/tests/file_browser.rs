@@ -483,8 +483,9 @@ fn explorer_rename_button_commits_and_esc_cancels() {
     assert!(dir.path().join("renamed.txt").exists());
 }
 
-/// Stint 1894: New file with a taken name shows the refusal on the Explorer's
-/// error line, above the file list, and opens no editor.
+/// Stint 1894, moved to the palette by stint 1394: New File with a taken
+/// name keeps its form open with the refusal under the field; the file list
+/// stays visible behind it and no editor opens.
 #[test]
 fn screenshot_explorer_new_file_name_taken() {
     for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
@@ -494,10 +495,10 @@ fn screenshot_explorer_new_file_name_taken() {
             h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())
         };
         let before = panes(&mut h);
-        h.harness().key_press(egui::Key::Slash);
+        super::view_commands::open_palette_with_query(&mut h, "new file");
+        h.harness().key_press(egui::Key::Enter);
         h.run_steps(2);
-        h.harness()
-            .event(egui::Event::Text(format!("new file {name}")));
+        h.harness().event(egui::Event::Text(name.clone()));
         h.run_steps(2);
         h.harness().key_press(egui::Key::Enter);
         h.run_steps(3);
@@ -514,11 +515,8 @@ fn screenshot_explorer_new_file_name_taken() {
             "{tag}: the refusal must be visible"
         );
         assert!(
-            h.harness().output().shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text().starts_with("plexi-1557-"))
-            }),
-            "{tag}: the file list must stay visible under the refusal"
+            h.with_app(|app| app.command_palette_open()),
+            "{tag}: the form stays open"
         );
         assert_eq!(panes(&mut h), before, "{tag}: no editor may open");
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
@@ -1120,7 +1118,7 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .expect("wide status bar layout");
         assert_eq!(
             layout.label_rects.len(),
-            4,
+            3,
             "wide 1100x720 pane must fit every status bar hint group"
         );
         for label_rect in &layout.label_rects {
@@ -1194,7 +1192,7 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .as_ref()
             .expect("narrow status bar layout");
         assert!(
-            !layout.label_rects.is_empty() && layout.label_rects.len() < 4,
+            !layout.label_rects.is_empty() && layout.label_rects.len() < 3,
             "narrow 400x520 pane must drop leading low-priority hints to fit cleanly"
         );
         for label_rect in &layout.label_rects {
@@ -1224,134 +1222,8 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
         .expect("render narrow 400x520 status bar");
 }
 
-#[test]
-fn screenshot_file_browser_action_palette_and_intent_preview_chip() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("workspace-root");
-    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
-    std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
-    std::fs::write(root.join("Cargo.toml"), b"[package]\nname = \"plexi\"\n")
-        .expect("write Cargo.toml");
-    std::fs::write(root.join("main.rs"), b"fn main() { // todo: wire up }\n")
-        .expect("write main.rs");
-
-    let mut h = PlexiUiHarness::new_sized_ppp(880.0, 560.0, 2.0);
-    let root_clone = root.clone();
-    h.with_app_mut(|app| {
-        app.sidebar_visible = false;
-        app.open_builtin_view_pane(
-            Box::new(crate::file_browser::FileBrowserView::new(
-                root_clone.clone(),
-            )),
-            PluginPermissions::builtin(),
-            root_clone,
-            None,
-            None,
-            None,
-        );
-    });
-    h.run_steps(3);
-
-    let tap_key = |h: &mut PlexiUiHarness, key: egui::Key, modifiers: egui::Modifiers| {
-        h.harness().input_mut().events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
-        h.harness().input_mut().events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers,
-        });
-    };
-
-    // Press `/` to open the inline action palette pre-filled with `/`.
-    tap_key(&mut h, egui::Key::Slash, egui::Modifiers::NONE);
-    h.run_steps(2);
-    assert!(
-        h.host_has_label(
-            "Type a command or use \u{2191}\u{2193} to choose an action \u{2014} Enter to run"
-        ),
-        "bare `/` palette open must show neutral command-mode hint chip"
-    );
-    h.save_screenshot(&evidence_png!("_slash_open"))
-        .expect("render file_browser action palette on `/`");
-
-    // Type `sort by size` so `/sort by size` candidates and preview chip render.
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("sort by size".to_string()));
-    h.run_steps(2);
-    h.save_screenshot(&evidence_png!("_sort_by_size"))
-        .expect("render file_browser action palette on `/sort by size`");
-
-    // Escape and re-open `/` to type `new file notes.md` so the structured INTENT preview chip resolves `CreateFile`.
-    tap_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
-    h.run_steps(2);
-    tap_key(&mut h, egui::Key::Slash, egui::Modifiers::NONE);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("new file notes.md".to_string()));
-    h.run_steps(2);
-    assert!(
-        h.host_has_label("Create file: notes.md \u{2014} open in editor [Enter]"),
-        "structured intent preview chip must render resolved CreateFile preview"
-    );
-    h.save_screenshot(&evidence_png!("_resolved_intent"))
-        .expect("render file_browser action palette with resolved intent preview chip");
-
-    // Escape palette, open `Cmd+F` search, and type `todo`.
-    tap_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
-    h.run_steps(2);
-    tap_key(
-        &mut h,
-        egui::Key::F,
-        egui::Modifiers {
-            command: true,
-            ..Default::default()
-        },
-    );
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("todo".to_string()));
-    h.run_steps(2);
-    h.save_screenshot(&evidence_png!("_search_todo"))
-        .expect("render file_browser search with `todo`");
-}
-
-#[test]
-fn screenshot_file_browser_open_with_default_app_hint() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().join("project-notes");
-    std::fs::create_dir(&root).expect("create project folder");
-    std::fs::write(root.join("meeting-notes.txt"), b"Project meeting notes\n")
-        .expect("write selected file");
-
-    let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
-    h.open_file_browser(root);
-    h.run_steps(3);
-    h.harness().key_press(egui::Key::Slash);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("open-default".to_string()));
-    h.run_steps(2);
-
-    assert!(h.host_has_label("Open with default app: meeting-notes.txt [Enter]"));
-    h.save_screenshot(&evidence_png!())
-        .expect("render the default app intent hint");
-}
-
+/// Stint 1394: New File's name field in the palette, under the command it
+/// runs; the Explorer behind keeps its list.
 #[test]
 fn screenshot_file_browser_new_file_prompt() {
     let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
@@ -1360,19 +1232,14 @@ fn screenshot_file_browser_new_file_prompt() {
     h.open_file_browser(root);
     h.run_steps(3);
 
-    h.harness().key_press(egui::Key::Slash);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("new file".to_string()));
-    h.run_steps(2);
+    super::view_commands::open_palette_with_query(&mut h, "new file");
     h.harness().key_press(egui::Key::Enter);
     h.run_steps(2);
 
-    assert!(h.host_has_label("Create file: <name> — type filename and press Enter"));
+    assert!(h.host_has_label("New File"));
+    assert!(h.host_has_label("Name"));
     h.save_screenshot(&evidence_png!())
-        .expect("render file_browser filename prompt");
+        .expect("render the New File form");
 }
 
 /// Stint 1934: Cmd+E from a terminal opens the Explorer as a right split

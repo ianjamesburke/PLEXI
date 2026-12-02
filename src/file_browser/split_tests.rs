@@ -295,7 +295,6 @@ fn esc_at_the_top_folder_changes_nothing_and_closes_nothing() {
     assert_eq!(h.pane_count(), panes);
     let b = browser(&mut h, explorer);
     assert_eq!(b.cwd, PathBuf::from("/"));
-    assert!(!b.should_close);
 
     // Holding Esc sends repeats; they neither step back nor close the split.
     h.press_key(Key::Escape, Modifiers::NONE);

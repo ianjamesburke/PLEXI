@@ -21,7 +21,6 @@ Press `⌘E` from any focused terminal pane. The overlay opens over your current
 | Open file / enter directory | `Enter` or `→` |
 | Go up one directory | `Backspace` or `←` |
 | Filter by name | Type, or `⌘F` |
-| Open Actions | `/` |
 | Show or hide hidden files | `⌘⇧.` |
 | Quick Look selected item | `Space` |
 | Close | `Escape` |
@@ -42,16 +41,18 @@ Use `Shift+↑` and `Shift+↓` to extend the current selection, or `⌘A` to se
 | Paste into current folder | `⌘V` |
 | Move selected items to trash | `⌘Backspace` |
 
-Press `/` to open Actions. Type a command and press `Enter`.
+More commands are in `⌘P` while the Explorer is focused, in the Actions menu at the top of the Explorer, and on a right-click or `Ctrl+Enter` on an item.
 
 | Command | Action |
 |---------|--------|
-| `/new file <name>` | Create a file in the current folder. |
-| `/new folder <name>` | Create a folder in the current folder. |
-| `/reveal` | Show the selected item in Finder. |
-| `/open-default` | Open the selected item in its default macOS app. |
-| `/sort <column> <asc or desc>` | Sort the list. |
-| `/cd` | Change the linked terminal to this folder and close the Explorer. |
+| New File | Asks for a name, creates the file in the current folder and opens it. A name with no extension gets `.md`. A name that is taken is refused and nothing changes. |
+| New Folder | Asks for a name and creates the folder in the current folder. |
+| Go to Folder | Asks for a path. `Tab` completes folder names; `~` and relative paths work. |
+| Reveal in Finder | Show the selected items in Finder. |
+| Open With Default App | Open the selected items in their default macOS apps. |
+| Sort by | Sort the list by a column; again to reverse. |
+| Folders on Top | Keep folders above files, or sort them in with files. |
+| cd Terminal Here | Change the terminal the Explorer opened beside to this folder. |
 
 Moving items to trash opens a confirmation modal before changing the filesystem. File operations log success and failure details to the Plexi log.
 

@@ -336,3 +336,67 @@ fn actions_menu_opens_the_same_form_with_the_same_command_id() {
         press(&mut h, egui::Key::Escape);
     }
 }
+
+/// `/` no longer opens anything: it cannot begin a file name, so it starts
+/// no filter; once a filter has text it types like any other character.
+#[test]
+fn slash_in_the_explorer_starts_nothing() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, _root, pane) = explorer_in_tree(&mut h, "nested");
+    let slash = |h: &mut PlexiUiHarness| {
+        h.harness().key_press(egui::Key::Slash);
+        h.harness()
+            .input_mut()
+            .events
+            .push(egui::Event::Text("/".into()));
+        h.run_steps(3);
+    };
+    let query = |h: &mut PlexiUiHarness| {
+        h.with_app_mut(|app| {
+            explorer(app, pane).semantic_state().expect("state")["search_query"].clone()
+        })
+    };
+    slash(&mut h);
+    assert_eq!(query(&mut h), serde_json::Value::Null, "no filter started");
+    assert!(!palette_open(&mut h));
+    assert!(!shown(&mut h, "ACTION"), "no action bar");
+
+    type_text(&mut h, "a");
+    slash(&mut h);
+    assert_eq!(query(&mut h), serde_json::json!("a/"));
+}
+
+/// Visual review (stint 1394): the New File form, its collision, Go to
+/// Folder mid-completion, and the Explorer footer with no "/ actions" hint.
+#[test]
+fn screenshot_explorer_palette_forms() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, root, _pane) = explorer_in_tree(&mut h, "nested");
+    std::fs::write(root.join("nested/t.md"), b"keep").expect("fixture");
+
+    assert!(h.host_has_label("open"), "the footer is drawn");
+    assert!(
+        !h.host_has_label("actions"),
+        "the footer has no \"/ actions\" hint"
+    );
+    h.save_screenshot(&evidence_png!("_footer"))
+        .expect("render the footer");
+
+    open_form(&mut h, "new file", "explorer/new-file");
+    h.save_screenshot(&evidence_png!("_new_file_form"))
+        .expect("render the form");
+    type_text(&mut h, "t.md");
+    press(&mut h, egui::Key::Enter);
+    assert!(shown(&mut h, "t.md already exists"));
+    h.save_screenshot(&evidence_png!("_collision"))
+        .expect("render the collision");
+    press(&mut h, egui::Key::Escape);
+    press(&mut h, egui::Key::Escape);
+
+    open_form(&mut h, "go to folder", "explorer/go-to-folder");
+    type_text(&mut h, "dee");
+    press(&mut h, egui::Key::Tab);
+    assert_eq!(form_values(&mut h), Some(vec!["deeper/".to_string()]));
+    h.save_screenshot(&evidence_png!("_go_to_folder"))
+        .expect("render Go to Folder");
+}

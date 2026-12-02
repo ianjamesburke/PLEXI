@@ -167,10 +167,14 @@ Stint 1391: `PaletteEntry::Agent`, `PaletteAction`, `action_for_palette_entry`, 
 ## Later
 
 Each waits on one trigger: Ian's daily use of this slice says the palette is good enough to replace the surface in question.
-- **Explorer on the picker** (was stint 1394): docked picker in a right split, typing always filters, chord claim, `intent.rs` deleted.
+- **Explorer on the picker** (was stint 1394): docked picker in a right split, typing always filters, chord claim. Stint 1394 deleted the Explorer's slash bar and `intent.rs`; its commands are registry commands.
 - **Notes on the picker**: a Notes stop replaces the notes picker modal and Cmd+O lands on it.
 - **Plugins** (stint 1395, 0.7 Workbench): a public Picker node and plugin-contributed stops, using the row seam above.
 - **Inline fields** (stint 1393): commands that take input collect it under the field. Trigger: the first command that needs typed input, or the Explorer move.
+
+## Fields that check their values
+
+A row's fields (stint 1393) are answered by the row's runner before anything runs (stint 1394). The last field's Enter emits `CheckForm`; the runner answers `FormChecked`. An accepted form activates as before; a refusal stays in the form with its reason under the fields, and an edit clears it. A field marked `completes` sends `CompleteField` on Tab instead of moving to the next field. `OpenForm` opens the palette straight into one row's fields with no query, for a menu entry or key whose command has fields: that row and the target it captured are the only answer, and Esc closes. A view command declares its fields in its offer and gets the values in `View::run_command`; `View::check_command` and `View::complete_command_field` answer the form. Both are answered from `App::logic`, never the draw pass.
 
 ## Decisions
 

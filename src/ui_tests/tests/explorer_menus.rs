@@ -231,11 +231,14 @@ fn explorer_menu_and_palette_invoke_the_same_command_id() {
 fn actions_lists_its_commands_in_an_empty_folder() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
     let (_dir, _files, pane) = explorer_with(&mut h, &[]);
-    let mut in_palette = all_ids(&mut h, pane);
+    let mut palette_ids = all_ids(&mut h, pane);
     let mut expected = actions_order();
-    in_palette.sort();
+    palette_ids.sort();
     expected.sort();
-    assert_eq!(in_palette, expected, "the Actions menu lists every command");
+    assert_eq!(
+        palette_ids, expected,
+        "the Actions menu lists every command"
+    );
     let expected = actions_order();
 
     let logs = crate::testing::test_log::capture();
