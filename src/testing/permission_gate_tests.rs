@@ -1388,7 +1388,7 @@ fn chess_lost_reply_retry_requires_fresh_once_and_returns_duplicate() {
             Some(chess),
             serde_json::json!({}),
         );
-        serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap()
+        crate::testing::reply::json(&reply)
     };
     let read_approval = state(&mut h);
     assert_eq!(read_approval["error_code"], "permission_required");

@@ -2499,7 +2499,7 @@ mod list_tests {
             "human-owned pane must have no posture snapshot"
         );
 
-        let send_resp = crate::rpc::response_file("pane-send-human", "json");
+        let send_resp = crate::testing::reply::expect("pane-send-human");
         let send_req = plexi_protocol::HostRequest::SendToPane {
             pane_id: human_pane,
             text: "human message".into(),
@@ -2513,7 +2513,7 @@ mod list_tests {
         crate::app::handle_socket_line(&send_line, &h.ipc_tx, Some(&[human_pid]), &mut Vec::new());
         h.hidden_frame();
         assert!(
-            !std::path::Path::new(&send_resp).exists(),
+            !crate::testing::reply::answered(&send_resp),
             "the send waits for a decision instead of being written"
         );
         let monitor =

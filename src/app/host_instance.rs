@@ -518,7 +518,6 @@ mod tests {
     #[test]
     fn a_show_request_restores_the_window_during_hidden_logic() {
         let mut h = crate::testing::HostHarness::new();
-        let reply_dir = tempfile::tempdir().unwrap();
         let reply = crate::testing::reply::expect("show");
         let request = serde_json::from_value(serde_json::json!({
             "type": "show_host", "response_file": reply,

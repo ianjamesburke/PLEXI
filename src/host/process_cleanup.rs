@@ -1681,9 +1681,14 @@ wait
             let profile = h.profile_dir().to_path_buf();
             if mode == "host-stop" {
                 // `exit_host` answers this token with its real exit outcome
-                // (stint 1430); with no socket stream it lands in this file.
+                // (stint 1430) on the caller's connection, here the parent's.
+                let stream =
+                    std::os::unix::net::UnixStream::connect(evidence.join("stop-reply.sock"))
+                        .expect("connect the stop reply socket");
+                let token = "reap-host-stop".to_string();
+                assert!(crate::rpc::ReplyRegistry::register(token.clone(), stream));
                 h.inject_ipc(plexi_protocol::HostRequest::Shutdown {
-                    response_file: Some(evidence.join("stop-reply.json").display().to_string()),
+                    response_file: Some(token),
                 });
                 h.run_hidden_frames(3);
                 panic!("host stop returned instead of exiting");
@@ -1714,6 +1719,11 @@ wait
         }
         for mode in ["window", "host-stop", "update"] {
             let evidence = tempfile::tempdir().unwrap();
+            let stop_socket = std::os::unix::net::UnixListener::bind(
+                evidence.path().join("stop-reply.sock"),
+            )
+            .unwrap();
+            stop_socket.set_nonblocking(true).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--ignored",
@@ -1735,11 +1745,14 @@ wait
             );
             if mode == "host-stop" {
                 // The reply `exit_host` wrote matches how the process exited.
-                let reply: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(evidence.path().join("stop-reply.json"))
-                        .expect("exit_host wrote the host stop reply"),
-                )
-                .expect("the reply is JSON");
+                // The child has exited: its connection and reply are queued.
+                let (mut connection, _) = stop_socket.accept().expect("the host stop connection");
+                connection.set_nonblocking(false).unwrap();
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut connection, &mut body)
+                    .expect("exit_host wrote the host stop reply");
+                let reply: serde_json::Value =
+                    serde_json::from_str(&body).expect("the reply is JSON");
                 assert_eq!(reply["ok"], true, "{reply}");
                 assert_eq!(
                     reply["status"],

@@ -362,7 +362,6 @@ mod tests {
 mod integration_tests {
     use super::*;
     fn host_request(h: &mut crate::testing::HostHarness, op: &str, pid: u32) -> Value {
-        let dir = tempfile::tempdir().unwrap();
         let path = crate::testing::reply::expect("reply");
         h.inject_socket(
             plexi_protocol::HostRequest::ResourceLease {
@@ -457,7 +456,6 @@ mod integration_tests {
     #[test]
     fn leases_hidden_host_dispatch_and_owner_identity() {
         let mut harness = crate::testing::HostHarness::new();
-        let dir = tempfile::tempdir().unwrap();
         let reply = crate::testing::reply::expect("reply");
         harness.inject_socket(plexi_protocol::HostRequest::ResourceLease {
             op: "acquire".into(),

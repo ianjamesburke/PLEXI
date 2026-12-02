@@ -74,7 +74,7 @@ fn close(h: &mut HostHarness, pane: PaneId) {
     assert!(h.app.windows.iter().all(|window| !window.panes.contains_key(&pane)));
 }
 
-fn park_slot_wait(h: &mut HostHarness, dir: &Path, pane: PaneId) -> String {
+fn park_slot_wait(h: &mut HostHarness, pane: PaneId) -> String {
     let reply = crate::testing::reply::expect("slot-wait");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
@@ -95,7 +95,7 @@ fn slot_wait_ends_when_its_pane_closes() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let _keep = h.add_focused_terminal();
     let pane = h.add_focused_terminal();
-    let reply = park_slot_wait(&mut h, tmp.path(), pane);
+    let reply = park_slot_wait(&mut h, pane);
     close(&mut h, pane);
     h.run_frames(3);
     assert!(any_reply(&reply).is_some(), "still parked for 600 s after the pane closed");
@@ -109,7 +109,7 @@ fn slot_wait_ends_when_its_terminal_exits() {
     let mut h = HostHarness::new();
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = scripted_terminal(&mut h, tmp.path(), "printf 'up\\n'\nsleep 2\nexit 3");
-    let reply = park_slot_wait(&mut h, tmp.path(), pane);
+    let reply = park_slot_wait(&mut h, pane);
     let exited = pump(&mut h, Duration::from_secs(8), |h| {
         h.app.windows[0].panes.get(&pane).and_then(Pane::as_terminal).is_none_or(|t| t.exited)
     });
@@ -120,7 +120,7 @@ fn slot_wait_ends_when_its_terminal_exits() {
     assert!(reply["error"].as_str().unwrap().contains("exited (3)"), "{reply}");
 }
 
-fn park_result_wait(h: &mut HostHarness, dir: &Path, pane: PaneId) -> String {
+fn park_result_wait(h: &mut HostHarness, pane: PaneId) -> String {
     let reply = crate::testing::reply::expect("result-wait");
     h.inject_ipc(HostRequest::PaneResultRead {
         pane_id: pane, wait: true, timeout_secs: 600.0, response_file: reply.clone(),
@@ -132,10 +132,9 @@ fn park_result_wait(h: &mut HostHarness, dir: &Path, pane: PaneId) -> String {
 
 #[test]
 fn result_wait_ends_when_the_harness_fails() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
-    let reply = park_result_wait(&mut h, tmp.path(), pane);
+    let reply = park_result_wait(&mut h, pane);
     harness_exit(&mut h, pane, "failed");
     let reply = crate::testing::reply::json(&format!("{reply}.err"));
     assert_eq!(reply["error_code"], "pane_ended", "{reply}");
@@ -150,7 +149,6 @@ fn result_wait_ends_when_the_harness_fails() {
 
 #[test]
 fn result_wait_on_an_idle_agent_times_out_and_never_succeeds() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     set_agent(&mut h, pane, AgentState::Idle);
@@ -165,7 +163,6 @@ fn result_wait_on_an_idle_agent_times_out_and_never_succeeds() {
 
 #[test]
 fn agent_wait_refuses_a_pane_that_never_existed() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let reply = crate::testing::reply::expect("ghost");
     h.inject_ipc(HostRequest::AgentWait {
@@ -193,7 +190,6 @@ fn queued(h: &HostHarness, parent: PaneId) -> usize {
 /// A wait that timed out consumed nothing, so the late result still arrives.
 #[test]
 fn a_timed_out_agent_wait_does_not_lose_the_late_result() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let parent = h.add_focused_terminal();
     let control = h.add_focused_terminal();
@@ -263,8 +259,8 @@ fn waits_on_a_relaunched_agent_stay_parked_through_a_failed_turn() {
     let pane = h.add_focused_terminal();
     harness_exit(&mut h, pane, "failed");
     hook(&mut h, pane, "working", "UserPromptSubmit");
-    park_result_wait(&mut h, tmp.path(), pane);
-    park_slot_wait(&mut h, tmp.path(), pane);
+    park_result_wait(&mut h, pane);
+    park_slot_wait(&mut h, pane);
     let agent = crate::testing::reply::expect("agent");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![pane], timeout_secs: 600.0, response_file: agent.clone(),
@@ -307,7 +303,6 @@ fn a_relaunch_without_hooks_is_observed_from_its_process() {
 /// once.
 #[test]
 fn a_timed_out_wait_hands_over_nothing_and_its_rerun_delivers_once() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let parent = h.add_focused_terminal();
     let (done, running) = (h.add_focused_terminal(), h.add_focused_terminal());
@@ -338,7 +333,6 @@ fn a_timed_out_wait_hands_over_nothing_and_its_rerun_delivers_once() {
 /// A wait that delivers a result consumes it: no second delivery by batch.
 #[test]
 fn a_delivered_result_is_not_queued_again() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let parent = h.add_focused_terminal();
     let child = h.add_focused_terminal();
@@ -414,7 +408,7 @@ fn a_process_that_exits_under_an_overlay_ends_its_waits() {
     let mut h = HostHarness::new();
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = scripted_terminal(&mut h, tmp.path(), "printf 'up\\n'\nsleep 2\nexit 3");
-    let reply = park_result_wait(&mut h, tmp.path(), pane);
+    let reply = park_result_wait(&mut h, pane);
     super::harness_tests::overlay_view_on(&mut h, pane, "cover");
     assert!(
         pump(&mut h, Duration::from_secs(8), |_| any_reply(&reply).is_some()),
@@ -438,15 +432,15 @@ fn a_slot_wait_reads_the_last_value_when_its_pane_ends() {
         pane_id: pane, slot_name: "status".into(), content: b"running".to_vec(),
         append: false, replace: true, response_file: write,
     });
-    let reply = park_slot_wait(&mut h, tmp.path(), pane);
+    let reply = park_slot_wait(&mut h, pane);
     let path = h.app.tracked_slot_path(pane, "status").unwrap();
     std::fs::write(path, b"done: ok").unwrap();
     close(&mut h, pane);
     h.run_frames(1);
-    assert_eq!(std::fs::read(&reply).expect("the value, not an error"), b"done: ok");
+    assert_eq!(crate::testing::reply::peek(&reply).expect("the value, not an error"), b"done: ok");
 }
 
-fn agent_wait_reports_exit(h: &mut HostHarness, dir: &Path, pane: PaneId) {
+fn agent_wait_reports_exit(h: &mut HostHarness, pane: PaneId) {
     assert!(h.app.windows.iter().all(|window| !window.panes.contains_key(&pane)));
     let reply = crate::testing::reply::expect("after-delete");
     h.inject_ipc(HostRequest::AgentWait {
@@ -481,19 +475,17 @@ fn own_window(h: &mut HostHarness, pane: PaneId, context_id: u64) -> usize {
 
 #[test]
 fn a_child_lost_with_its_window_has_exited_not_vanished() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let _keep = h.add_focused_terminal();
     let child = h.add_focused_terminal();
     let context = h.app.windows[0].context_id;
     let index = own_window(&mut h, child, context);
     h.app.delete_window(index);
-    agent_wait_reports_exit(&mut h, tmp.path(), child);
+    agent_wait_reports_exit(&mut h, child);
 }
 
 #[test]
 fn a_child_lost_with_its_context_has_exited_not_vanished() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let _keep = h.add_focused_terminal();
     let child = h.add_focused_terminal();
@@ -510,7 +502,7 @@ fn a_child_lost_with_its_context_has_exited_not_vanished() {
     own_window(&mut h, child, 71_130_002);
     let index = h.app.router.position(|c| c.context_id == 71_130_002).unwrap();
     h.app.delete_context(index);
-    agent_wait_reports_exit(&mut h, tmp.path(), child);
+    agent_wait_reports_exit(&mut h, child);
 }
 
 /// A terminal that prints the bytes of each file named on its input, so a
@@ -587,7 +579,7 @@ fn the_whole_exit_report_ends_waits_and_is_never_a_relaunch() {
                 if osc_first {
                     osc_error(&mut h, tmp.path(), pane);
                 }
-                let parked = park_slot_wait(&mut h, tmp.path(), pane);
+                let parked = park_slot_wait(&mut h, pane);
                 harness_exit(&mut h, pane, state);
                 if !osc_first {
                     osc_error(&mut h, tmp.path(), pane);
@@ -618,7 +610,6 @@ fn the_whole_exit_report_ends_waits_and_is_never_a_relaunch() {
 /// Dismissing a child's item clears it from view, not from the record.
 #[test]
 fn dismissing_a_failed_childs_item_does_not_revive_it() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut h = HostHarness::new();
     let _parent = h.add_focused_terminal();
     let pane = h.add_focused_terminal();

@@ -644,7 +644,6 @@ fn bound_path(argv: &[String]) -> std::path::PathBuf {
 #[cfg(unix)]
 fn cli_launch(
     h: &mut HostHarness,
-    fx: &AgentFocusFixture,
     caller: PaneId,
     mut payload: serde_json::Value,
 ) -> PaneId {
@@ -719,7 +718,7 @@ fn admission_builds_claude_argv_and_identity_from_the_same_definition() {
     ] {
         let mut request = payload.clone();
         request["cwd"] = serde_json::json!(cwd);
-        let pane_id = cli_launch(&mut h, &fx, caller, request);
+        let pane_id = cli_launch(&mut h, caller, request);
         let argv = captured_argv(fx.home.path(), pane_id);
         assert!(argv.iter().any(|arg| arg.contains(prompt)), "{argv:?}");
         let root = cwd.canonicalize().unwrap();
@@ -770,7 +769,6 @@ fn admission_raw_claude_command_cannot_attest_named_memory() {
     write_agent(&fx, "researcher", "claude");
     let pane_id = cli_launch(
         &mut h,
-        &fx,
         caller,
         serde_json::json!({
             "type": "agent_spawn", "role": "researcher", "harness": "claude",
@@ -811,7 +809,7 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
         &fx.stops(),
     )
     .unwrap();
-    let ephemeral = cli_launch(&mut h, &fx, caller, payload);
+    let ephemeral = cli_launch(&mut h, caller, payload);
     let argv = captured_argv(fx.home.path(), ephemeral);
     assert!(
         argv.iter().all(|arg| !arg.contains("autoMemoryDirectory")),
@@ -901,14 +899,12 @@ fn admission_global_identity_survives_shadow_reopen_eager_restore_and_standby_wa
     write_agent(&fx, "researcher", "claude");
     let eager = cli_launch(
         &mut h,
-        &fx,
         caller,
         crate::cli::agent::agent_start_payload("researcher", &fx.proj_dir, None, &fx.stops())
             .unwrap(),
     );
     let standby = cli_launch(
         &mut h,
-        &fx,
         caller,
         crate::cli::agent::agent_spawn_payload(
             "researcher",
@@ -1167,7 +1163,7 @@ fn start_walker(h: &mut HostHarness, fx: &AgentFocusFixture, sid: &str) -> (Pane
     let caller = h.add_focused_terminal();
     let payload =
         crate::cli::agent::agent_start_payload("walker", &fx.proj_dir, None, &fx.stops()).unwrap();
-    let pane = cli_launch(h, fx, caller, payload);
+    let pane = cli_launch(h, caller, payload);
     let started = captured_argv(fx.home.path(), pane);
     terminal_mut(h, pane).agent_session_id = Some(sid.into());
     (pane, started)
@@ -1247,7 +1243,7 @@ fn a_standby_agent_wakes_with_its_launch_flags() {
             &fx.stops(),
         )
         .unwrap();
-        let pane = cli_launch(&mut h, &fx, caller, payload);
+        let pane = cli_launch(&mut h, caller, payload);
         let mut expected = captured_argv(fx.home.path(), pane);
         terminal_mut(&mut h, pane).agent_session_id = Some("sess-1891".into());
         assert!(h.app.save_workspace_now());
@@ -1403,7 +1399,6 @@ fn a_chat_not_composed_from_a_role_gains_nothing_on_any_resume() {
         write_agent(&fx, "walker", harness);
         let raw = cli_launch(
             &mut h,
-            &fx,
             caller,
             serde_json::json!({
                 "type": "agent_spawn", "role": "walker", "harness": harness,

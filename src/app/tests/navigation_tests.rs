@@ -735,7 +735,6 @@ fn get_agent_states_preserves_non_terminal_reports_and_overrides_terminal_exit_f
     assert_eq!(terminal_state["detail"], "exited (3)");
     assert!(terminal_state["session_id"].is_null());
 
-    let responses = tempfile::tempdir().unwrap();
     let info_file = crate::testing::reply::expect("info");
     let list_file = crate::testing::reply::expect("list");
     let fleet_file = crate::testing::reply::expect("fleet");

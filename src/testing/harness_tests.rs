@@ -996,7 +996,6 @@ fn two_test_panes_have_distinct_ids() {
 
 #[test]
 fn pane_status_request_routes_through_host_and_returns_composite_evidence() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
     h.app.windows[0]
@@ -1030,7 +1029,6 @@ fn pane_status_request_routes_through_host_and_returns_composite_evidence() {
 
 #[test]
 fn pane_status_request_fails_loudly_for_unknown_pane() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let response_file = crate::testing::reply::expect("pane-status-missing");
     h.inject_ipc(HostRequest::PaneStatus {
@@ -1046,7 +1044,6 @@ fn pane_status_request_fails_loudly_for_unknown_pane() {
 
 #[test]
 fn pane_heartbeat_off_removes_configured_state() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     let response = crate::testing::reply::expect("heartbeat-off");
@@ -1130,7 +1127,6 @@ fn pane_heartbeat_fires_when_idle() {
 
 #[test]
 fn pane_heartbeat_persists_with_pane_state() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     let response = crate::testing::reply::expect("heartbeat-persistence");
@@ -1165,7 +1161,6 @@ fn pane_heartbeat_persists_with_pane_state() {
 
 #[test]
 fn pane_state_ipc_returns_non_empty_semantic_tree_for_live_builtin_view() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_test_pane();
     h.run_frames(2);
@@ -1292,7 +1287,6 @@ default = true
 /// shape (stint 0665).
 #[test]
 fn pane_state_response_always_carries_claimed_and_observed_state_together() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_test_pane();
     h.run_frames(2);
@@ -1334,7 +1328,6 @@ fn pane_state_response_always_carries_claimed_and_observed_state_together() {
 /// take the slot's word for it.
 #[test]
 fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
@@ -1419,7 +1412,6 @@ fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
 #[test]
 #[ignore = "requires-pty"]
 fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_running() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
@@ -1481,7 +1473,6 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
 #[test]
 #[ignore = "requires-pty"]
 fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
@@ -2248,7 +2239,6 @@ fn click_pane_moves_notes_caret_through_real_pointer_events() {
 
 #[test]
 fn drop_rejects_apps_without_a_production_handler_observably() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.add_test_pane();
     h.run_frames(2);
@@ -2727,7 +2717,7 @@ fn pane_slots_write_read_list_delete() {
     });
     h.run_frames(1);
     assert_eq!(
-        std::fs::read(&read_file).expect("read response"),
+        crate::testing::reply::peek(&read_file).expect("read response"),
         b"hello world"
     );
 
@@ -2782,7 +2772,7 @@ fn pane_slot_read_preserves_error_like_json_content() {
         response_file: read_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(std::fs::read(&read_file).expect("read response"), raw_json);
+    assert_eq!(crate::testing::reply::peek(&read_file).expect("read response"), raw_json);
     assert!(
         !crate::testing::reply::answered(&format!("{read_file}.err")),
         "successful raw reads must not write the error sidecar"
@@ -2792,7 +2782,6 @@ fn pane_slot_read_preserves_error_like_json_content() {
 /// Seed a slot with `content`, asserting the write succeeded.
 fn seed_slot(
     h: &mut HostHarness,
-    tmp: &std::path::Path,
     pane: plexi_host_model::model::PaneId,
     slot_name: &str,
     content: &[u8],
@@ -2821,7 +2810,7 @@ fn slot_wait_returns_immediately_when_value_already_matches() {
     let mut h = HostHarness::new();
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
-    seed_slot(&mut h, tmp.path(), pane, "status", b"done: ok", false);
+    seed_slot(&mut h, pane, "status", b"done: ok", false);
 
     let wait_file = crate::testing::reply::expect("slot-wait-level");
     h.inject_ipc(HostRequest::SlotWait {
@@ -2834,7 +2823,7 @@ fn slot_wait_returns_immediately_when_value_already_matches() {
     h.run_frames(1);
 
     assert_eq!(
-        std::fs::read(&wait_file).expect("wait response"),
+        crate::testing::reply::peek(&wait_file).expect("wait response"),
         b"done: ok",
         "a slot already matching at call time must answer on the registering frame"
     );
@@ -2847,7 +2836,7 @@ fn slot_wait_ignores_non_matching_write_then_completes_on_match() {
     let mut h = HostHarness::new();
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
-    seed_slot(&mut h, tmp.path(), pane, "status", b"running", false);
+    seed_slot(&mut h, pane, "status", b"running", false);
 
     let wait_file = crate::testing::reply::expect("slot-wait-edge");
     h.inject_ipc(HostRequest::SlotWait {
@@ -2863,17 +2852,17 @@ fn slot_wait_ignores_non_matching_write_then_completes_on_match() {
         "a non-matching current value must park the waiter"
     );
 
-    seed_slot(&mut h, tmp.path(), pane, "status", b"still running", true);
+    seed_slot(&mut h, pane, "status", b"still running", true);
     h.run_frames(1);
     assert!(
         !crate::testing::reply::answered(&wait_file),
         "a non-matching write must not complete the waiter"
     );
 
-    seed_slot(&mut h, tmp.path(), pane, "status", b"done: fail", true);
+    seed_slot(&mut h, pane, "status", b"done: fail", true);
     h.run_frames(1);
     assert_eq!(
-        std::fs::read(&wait_file).expect("wait response"),
+        crate::testing::reply::peek(&wait_file).expect("wait response"),
         b"done: fail",
         "the matching write must deliver the raw slot bytes"
     );
@@ -2909,7 +2898,7 @@ fn slot_wait_completes_while_window_hidden() {
 
     assert_eq!(crate::testing::reply::json(&write_file)["ok"].as_bool(), Some(true));
     assert_eq!(
-        std::fs::read(&wait_file).expect("wait response"),
+        crate::testing::reply::peek(&wait_file).expect("wait response"),
         b"ready",
         "slot waits must be registered and completed from App::logic, which is \
          the only pass an occluded host runs"
@@ -3041,7 +3030,6 @@ fn slot_wait_unknown_pane_writes_typed_error() {
 
 #[test]
 fn pane_message_fifo_ordering_and_drain_without_clobbering() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
 
@@ -3095,7 +3083,6 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
 
 #[test]
 fn pane_message_stamps_sender_pane_id_from_peer_ancestry() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let sender_pane = h.add_focused_terminal();
     let receiver_pane = h.app.windows[0]
@@ -3139,7 +3126,6 @@ fn pane_message_stamps_sender_pane_id_from_peer_ancestry() {
 
 #[test]
 fn pane_message_submit_does_not_interrupt_busy_agent() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     h.app.windows[0]
@@ -3185,7 +3171,6 @@ fn pane_message_submit_does_not_interrupt_busy_agent() {
 
 #[test]
 fn pane_message_submit_wakes_idle_agent() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     h.app.windows[0]
@@ -3228,7 +3213,6 @@ fn pane_message_submit_wakes_idle_agent() {
 
 #[test]
 fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
 
@@ -3271,7 +3255,6 @@ fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
 
 #[test]
 fn pane_message_recv_wait_times_out_with_typed_timeout_reply() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
 
@@ -3376,7 +3359,7 @@ fn pane_slot_write_requires_replace_or_append_for_existing_slot() {
         response_file: read_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(std::fs::read(&read_file).expect("read response"), b"first");
+    assert_eq!(crate::testing::reply::peek(&read_file).expect("read response"), b"first");
 }
 
 #[test]
@@ -4488,7 +4471,6 @@ fn set_pip_status_drives_activity_dot_and_overrides_agent() {
 /// 0397's unit test used.
 #[test]
 fn click_pane_delivers_canvas_space_coordinate_through_fit_contain_transform() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
 
     let pane_id = h.launch_dev_view("canvas-click-probe");
@@ -4592,7 +4574,6 @@ fn click_pane_delivers_canvas_space_coordinate_through_fit_contain_transform() {
 /// canvas space plus every intermediate move.
 #[test]
 fn drag_pane_delivers_press_moves_release_through_canvas_transform() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
 
     let pane_id = h.launch_dev_view("canvas-click-probe");
@@ -4692,7 +4673,6 @@ fn drag_pane_delivers_press_moves_release_through_canvas_transform() {
 /// are exercised against the real canvas-click-probe pane.
 #[test]
 fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
 
     let pane_id = h.launch_dev_view("canvas-click-probe");
@@ -4749,7 +4729,6 @@ fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
 /// `event_stream` predicate reads.
 #[test]
 fn emitted_plugin_event_is_recorded_and_awaitable() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
 
     let pane_id = h.launch_dev_view("event-probe");
@@ -8024,7 +8003,6 @@ fn node_ref_of(h: &HostHarness, pane_id: PaneId, role: &str, label: &str) -> Str
 /// Dispatch `ClickPaneNode` through the host's IPC arm and read its answer.
 /// No frame runs: the answer must already be written when dispatch returns.
 fn activate_now(h: &mut HostHarness, pane_id: PaneId, node_ref: &str) -> serde_json::Value {
-    let dir = tempfile::tempdir().expect("tempdir");
     let response_file = crate::testing::reply::expect("activate");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::ClickPaneNode {
         pane_id,
@@ -8382,7 +8360,6 @@ fn builtin_pane_refuses_node_refs_and_takes_position_clicks() {
 /// any fix, mirroring `click_pane_node_activates_button_and_mutates_guest_view`.
 #[test]
 fn key_pane_delivers_key_event_and_mutates_guest_view() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
 
     let pane_id = h.launch_dev_view("key-event-probe");
@@ -10782,6 +10759,7 @@ fn editor_gate_pane_state_captures_rendered_text_with_experiments_off() {
     };
     h.inject_ipc(query());
     h.run_frames(3);
+    assert!(crate::testing::reply::take(&response).is_some(), "the activating query answered");
     h.inject_ipc(query());
     h.run_frames(1);
     let state = crate::testing::reply::json(&response);
@@ -11081,7 +11059,6 @@ fn editor_gate_save_failure_reports_error_semantically() {
 /// summaries in `~/.plexi-<channel>/plexi.log`.
 #[test]
 fn host_log_marker_dispatches_and_acknowledges() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let response = crate::testing::reply::expect("log-marker");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::LogMarker {
@@ -11165,7 +11142,6 @@ fn traversal_and_control_keys_reach_focused_terminal_pty() {
 /// return the JSON reply plus every byte handed to the PTY writer.
 fn key_pane_terminal_bytes(
     h: &mut HostHarness,
-    dir: &std::path::Path,
     term: PaneId,
     key: &str,
 ) -> (serde_json::Value, Vec<u8>) {
@@ -11185,7 +11161,6 @@ fn key_pane_terminal_bytes(
 /// `egui_term`'s Alt bindings), never as the five characters `alt+m`.
 #[test]
 fn key_pane_alt_chord_reaches_terminal_as_meta_escape() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let term = h.add_focused_terminal();
 
@@ -11196,7 +11171,7 @@ fn key_pane_alt_chord_reaches_terminal_as_meta_escape() {
         ("alt+backspace", b"\x1b\x7f".as_slice()),
         ("ctrl+alt+c", b"\x1b\x03".as_slice()),
     ] {
-        let (response, written) = key_pane_terminal_bytes(&mut h, tmp.path(), term, key);
+        let (response, written) = key_pane_terminal_bytes(&mut h, term, key);
         assert_eq!(
             response["ok"], true,
             "{key:?} must be accepted, got {response}"
@@ -11212,7 +11187,6 @@ fn key_pane_alt_chord_reaches_terminal_as_meta_escape() {
 /// zero bytes, so whatever the user already typed on the line is untouched.
 #[test]
 fn key_pane_rejects_unsupported_terminal_chords_without_writing() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let term = h.add_focused_terminal();
 
@@ -11220,7 +11194,7 @@ fn key_pane_rejects_unsupported_terminal_chords_without_writing() {
         "notakey", "ctrl+cc", "ctrl+", "ctrl+c+d", "ctrl+1", "hyper+a", "cmd+c", "alt+up",
         "shift+a", "",
     ] {
-        let (response, written) = key_pane_terminal_bytes(&mut h, tmp.path(), term, key);
+        let (response, written) = key_pane_terminal_bytes(&mut h, term, key);
         assert!(
             response.get("ok").is_none(),
             "{key:?} must not report ok, got {response}"
@@ -11240,7 +11214,6 @@ fn key_pane_rejects_unsupported_terminal_chords_without_writing() {
 /// Guard: the vocabulary that already worked keeps its exact bytes.
 #[test]
 fn key_pane_terminal_named_keys_and_characters_keep_their_bytes() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let term = h.add_focused_terminal();
 
@@ -11263,7 +11236,7 @@ fn key_pane_terminal_named_keys_and_characters_keep_their_bytes() {
         ("+", b"+".as_slice()),
         ("\u{e9}", "\u{e9}".as_bytes()),
     ] {
-        let (response, written) = key_pane_terminal_bytes(&mut h, tmp.path(), term, key);
+        let (response, written) = key_pane_terminal_bytes(&mut h, term, key);
         assert_eq!(
             response["ok"], true,
             "{key:?} must be accepted, got {response}"
@@ -12076,7 +12049,6 @@ fn first_pane_in_tile(
 /// on hidden passes alone.
 #[test]
 fn pane_ipc_serviced_while_window_hidden() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
     h.run_frames(1);
@@ -13878,7 +13850,6 @@ mod routine_firing {
     /// active window — the same targeting `fire_routine` uses.
     #[test]
     fn spawn_pane_context_name_lands_in_named_context() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let _experiments =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Routines]);
@@ -13932,7 +13903,6 @@ mod routine_firing {
     /// caller — never a silent fallback into the active context.
     #[test]
     fn spawn_pane_unknown_context_name_errors() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let _experiments =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Routines]);
@@ -14745,7 +14715,7 @@ mod agent_boot {
         launcher.to_string_lossy().into_owned()
     }
 
-    fn pane_info(h: &mut HostHarness, dir: &std::path::Path, pane_id: u64) -> serde_json::Value {
+    fn pane_info(h: &mut HostHarness, pane_id: u64) -> serde_json::Value {
         let response = crate::testing::reply::expect("agent-info");
         h.inject_ipc(HostRequest::GetPaneInfo {
             pane_id,
@@ -14830,7 +14800,7 @@ mod agent_boot {
 
         // The same detector feeds `pane list`/`pane state`: the pane must
         // report the observed agent, not `agent: null`.
-        let info = pane_info(&mut h, tmp.path(), pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(
             info["agent"]["agent"].as_str(),
             Some("codex"),
@@ -14862,7 +14832,7 @@ mod agent_boot {
             Some(pane_id),
             "interpreter script argv must feed the shared detector: {reply}"
         );
-        let info = pane_info(&mut h, &dir, pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(info["agent"]["agent"].as_str(), Some("pi"));
         assert_eq!(info["agent"]["state"].as_str(), Some("idle"));
     }
@@ -15322,7 +15292,7 @@ mod agent_boot {
 
         report_agent(&mut h, pane_id, AgentState::Working);
         h.run_frames(1);
-        let info = pane_info(&mut h, tmp.path(), pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(info["agent"]["agent"].as_str(), Some("claude-code"));
         assert_eq!(info["agent"]["state"].as_str(), Some("working"));
 
@@ -15332,7 +15302,7 @@ mod agent_boot {
             std::thread::sleep(std::time::Duration::from_millis(50));
             h.run_frames(1);
         }
-        let info = pane_info(&mut h, tmp.path(), pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(
             info["agent"]["agent"].as_str(),
             Some("claude-code"),
@@ -15375,7 +15345,7 @@ mod agent_boot {
             session_id: None,
         });
 
-        let info = pane_info(&mut h, &dir, pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(info["agent"]["state"].as_str(), Some("working"));
 
         h.app.windows[0]
@@ -15387,7 +15357,7 @@ mod agent_boot {
             .as_mut()
             .expect("observed")
             .state = AgentState::Idle;
-        let info = pane_info(&mut h, &dir, pane_id);
+        let info = pane_info(&mut h, pane_id);
         assert_eq!(info["agent"]["state"].as_str(), Some("idle"));
     }
 }
@@ -15532,7 +15502,6 @@ mod pane_send_submit_tests {
     /// it is a second turn.
     #[test]
     fn pane_send_submit_confirms_real_shell_command() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15564,7 +15533,6 @@ mod pane_send_submit_tests {
     /// and then reports the submission unconfirmed with what it observed.
     #[test]
     fn pane_send_submit_retries_exactly_once_on_collapsed_paste_hint() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15656,7 +15624,6 @@ mod pane_send_submit_tests {
     /// degrading to a plain text injection.
     #[test]
     fn pane_send_submit_rejects_view_pane() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let pane = h.add_test_pane();
 
@@ -15678,7 +15645,6 @@ mod pane_send_submit_tests {
     /// second is refused before it types anything.
     #[test]
     fn pane_send_submit_rejects_second_inflight_submit() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15705,7 +15671,6 @@ mod pane_send_submit_tests {
     /// unsent in the pane.
     #[test]
     fn pane_send_submit_completes_while_window_hidden() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15730,7 +15695,6 @@ mod pane_send_submit_tests {
     /// sits in the input box, unsent, while the caller is told it submitted.
     #[test]
     fn pane_send_submit_never_presses_enter_before_the_quiet_window_since_typing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         // Leaves the pane quiet for longer than the host's quiet window, which
@@ -15783,7 +15747,6 @@ mod pane_send_submit_tests {
     /// accepted, and must never be reported as a confirmed submission.
     #[test]
     fn pane_send_submit_does_not_confirm_on_the_echo_of_its_own_text() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15818,7 +15781,6 @@ mod pane_send_submit_tests {
     /// from "the agent has started a turn" without reading the screen.
     #[test]
     fn pane_send_submit_ack_reports_agent_state_separately_from_submission() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15855,7 +15817,6 @@ mod pane_send_submit_tests {
     /// same pass.
     #[test]
     fn pane_send_without_submit_unchanged() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -15888,7 +15849,6 @@ mod pane_send_submit_tests {
     /// returning `Ok`.
     #[test]
     fn pane_command_enter_runs_ambiguous_prefix_alias_instead_of_completing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
@@ -16022,7 +15982,6 @@ fn continuous_plugin_frames_ride_the_scheduled_repaint() {
 /// be perceptible. `plugins/dev/key-event-probe` never sets a scheduler mode.
 #[test]
 fn scheduled_mode_view_never_suppresses_its_frame_wake() {
-    let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane_id = h.launch_dev_view("key-event-probe");
 
@@ -16836,7 +16795,6 @@ mod pane_lifecycle_events {
     fn pane_lifecycle_slot_change_contains_final_bytes_and_spawn_is_once() {
         let mut h = HostHarness::new();
         let pane_id = h.add_test_pane();
-        let tmp = tempfile::tempdir().unwrap();
         for (n, bytes) in [vec![65, 255], vec![66]].into_iter().enumerate() {
             let response = crate::testing::reply::expect(&format!("slot-{n}"));
             h.inject_ipc(plexi_protocol::HostRequest::SlotWrite {
@@ -16991,7 +16949,6 @@ mod pane_lifecycle_events {
         for event in ["StopFailure", "SessionEnd"] {
             let mut h = HostHarness::new();
             let pane_id = h.add_test_pane();
-            let dir = tempfile::tempdir().unwrap();
             let reply = crate::testing::reply::expect("failed-boot");
             let now = std::time::Instant::now();
             h.app
@@ -17030,7 +16987,6 @@ mod pane_lifecycle_events {
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
         let mut h = HostHarness::new();
         let master_pane = h.add_focused_terminal();
-        let dir = tempfile::tempdir().unwrap();
 
         let spawn_reply = crate::testing::reply::expect("agent-spawn");
         let schema = serde_json::json!({
@@ -17170,7 +17126,6 @@ mod pane_lifecycle_events {
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
         let mut h = HostHarness::new();
         let master_pane = h.add_focused_terminal();
-        let dir = tempfile::tempdir().unwrap();
 
         let spawn_reply = crate::testing::reply::expect("agent-spawn-crash");
         h.inject_from_pane(master_pane, plexi_protocol::HostRequest::AgentSpawn {
@@ -17241,7 +17196,6 @@ mod pane_lifecycle_events {
             master_pane,
             plexi_protocol::AgentState::Working,
         );
-        let dir = tempfile::tempdir().unwrap();
         let mon = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             .unwrap();
         let initial_needs_you_count = mon.host_records().questions(true).len();
@@ -17379,7 +17333,6 @@ mod pane_lifecycle_events {
         let _experiments =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
         let mut h = HostHarness::new();
-        let dir = tempfile::tempdir().expect("tempdir");
         let master_pane = h.add_focused_terminal();
         crate::testing::agent_submission_tests::set_agent(
             &mut h,
@@ -17776,7 +17729,7 @@ mod attention_review {
         let grants_before = monitor.grant_store().records().len();
 
         let ask_file =
-            crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-ask", "json");
+            crate::testing::reply::expect("test-ny-ask");
         h.app.handle_needs_you_api(
             "ask",
             &serde_json::json!({
@@ -17794,14 +17747,14 @@ mod attention_review {
             &ask_file,
         );
         let ask_val: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&ask_file).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&ask_file).unwrap()).unwrap();
         assert_eq!(ask_val["ok"], true, "{ask_val}");
         let qid = ask_val["id"].as_str().unwrap().to_string();
         assert!(ask_val.get("ui_token").is_none(), "{ask_val}");
 
         // The API never answers: the question stays open for the desktop.
         let forged_file =
-            crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-forged", "json");
+            crate::testing::reply::expect("test-ny-forged");
         h.app.handle_needs_you_api(
             "answer",
             &serde_json::json!({
@@ -17812,7 +17765,7 @@ mod attention_review {
             &forged_file,
         );
         let forged_val: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&forged_file).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&forged_file).unwrap()).unwrap();
         assert_eq!(forged_val["ok"], false, "{forged_val}");
         assert_eq!(forged_val["error_code"], "approval_required");
         assert!(monitor
@@ -17843,7 +17796,7 @@ mod attention_review {
 
         // Complete continuation and reconcile by session_id
         let comp_file =
-            crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-comp", "json");
+            crate::testing::reply::expect("test-ny-comp");
         h.app.handle_needs_you_api(
             "complete",
             &serde_json::json!({
@@ -17855,12 +17808,12 @@ mod attention_review {
             &comp_file,
         );
         let comp_val: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&comp_file).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&comp_file).unwrap()).unwrap();
         assert_eq!(comp_val["ok"], true, "{comp_val}");
         assert_eq!(comp_val["continuation"]["state"], "completed");
 
         let rec_file =
-            crate::rpc::response_file_in(&crate::config::config_dir(), "test-ny-rec", "json");
+            crate::testing::reply::expect("test-ny-rec");
         h.app.handle_needs_you_api(
             "reconcile",
             &serde_json::json!({
@@ -17870,7 +17823,7 @@ mod attention_review {
             &rec_file,
         );
         let rec_val: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&rec_file).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&rec_file).unwrap()).unwrap();
         assert_eq!(rec_val["ok"], true, "{rec_val}");
         assert_eq!(rec_val["continuations"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -17914,7 +17867,7 @@ mod pane_worktree_tests {
 
     #[test]
     fn spawn_pane_worktree_creates_wtp_checkout_and_reclaims_when_clean_and_unmoved() {
-        let (tmp, repo) = init_temp_git_repo();
+        let (_tmp, repo) = init_temp_git_repo();
         let mut h = HostHarness::new();
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
@@ -17992,7 +17945,7 @@ mod pane_worktree_tests {
 
     #[test]
     fn spawn_pane_worktree_retains_and_reports_path_when_dirty() {
-        let (tmp, repo) = init_temp_git_repo();
+        let (_tmp, repo) = init_temp_git_repo();
         let mut h = HostHarness::new();
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
@@ -18066,7 +18019,7 @@ mod pane_worktree_tests {
 
     #[test]
     fn spawn_pane_worktree_retains_and_reports_path_when_ahead() {
-        let (tmp, repo) = init_temp_git_repo();
+        let (_tmp, repo) = init_temp_git_repo();
         let mut h = HostHarness::new();
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
@@ -18142,7 +18095,6 @@ mod pane_result_harness_tests {
     #[test]
     fn spawn_pane_with_result_schema_rejects_invalid_writes_synchronously_and_allows_self_correction(
     ) {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         h.add_test_pane();
 
@@ -18193,7 +18145,7 @@ mod pane_result_harness_tests {
             response_file: read_before.clone(),
         });
         h.run_frames(1);
-        let err_before = std::fs::read(format!("{read_before}.err")).expect("read_before .err");
+        let err_before = crate::testing::reply::peek(&format!("{read_before}.err")).expect("read_before .err");
         let err_before_json: serde_json::Value =
             serde_json::from_slice(&err_before).expect("err_before json");
         assert_eq!(
@@ -18252,7 +18204,7 @@ mod pane_result_harness_tests {
         });
         h.run_frames(1);
         let err_invalid =
-            std::fs::read(format!("{read_after_invalid}.err")).expect("read_after_invalid .err");
+            crate::testing::reply::peek(&format!("{read_after_invalid}.err")).expect("read_after_invalid .err");
         let err_invalid_json: serde_json::Value =
             serde_json::from_slice(&err_invalid).expect("err_invalid json");
         assert_eq!(
@@ -18305,7 +18257,7 @@ mod pane_result_harness_tests {
             response_file: read_committed.clone(),
         });
         h.run_frames(1);
-        let committed_bytes = std::fs::read(&read_committed).expect("read_committed data");
+        let committed_bytes = crate::testing::reply::peek(&read_committed).expect("read_committed data");
         let outcome_committed = pane_result_read_outcome(Ok(SlotReply::Data(committed_bytes)));
         assert_eq!(outcome_committed.exit_code(), 0);
         let PaneResultReadOutcome::Validated(bytes) = outcome_committed else {
@@ -18321,7 +18273,6 @@ mod pane_result_harness_tests {
 
     #[test]
     fn pane_result_wait_ignores_rejected_writes_and_wakes_when_valid_result_is_committed() {
-        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let pane_id = h.add_test_pane();
 
@@ -18537,7 +18488,6 @@ mod agent_state_restoration_tests {
     ) {
         let mut h = HostHarness::new();
         let pane_id = h.add_focused_terminal();
-        let tmp = tempfile::tempdir().expect("tempdir");
 
         // The frame that drains a request also runs the debounced save, which
         // clears the flag once the host is a second old. Hold the save so the
@@ -21414,7 +21364,6 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     use plexi_protocol::AgentState;
     let mut h = HostHarness::new();
     let human_shell = h.add_focused_terminal();
-    let dir = tempfile::tempdir().unwrap();
 
     // Spawn interactive parent agent (`lead`), initially Working (mid-turn).
     let lead_reply = crate::testing::reply::expect("spawn-lead");

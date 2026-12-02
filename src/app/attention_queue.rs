@@ -3461,11 +3461,11 @@ mod tests {
             .questions(true)
             .iter()
             .any(|row| row.id == id));
-        let list_path = workspace.join("needs-you-list.json");
+        let list_path = crate::testing::reply::expect("needs-you-list");
         h.app
-            .observe_needs_you(&crate::broker::caller::RequestOrigin::HostSystem, "list", None, None, list_path.to_str().unwrap());
+            .observe_needs_you(&crate::broker::caller::RequestOrigin::HostSystem, "list", None, None, &list_path);
         let list: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(list_path).unwrap()).unwrap();
+            crate::testing::reply::json(&list_path);
         assert!(!list["items"]
             .as_array()
             .unwrap()

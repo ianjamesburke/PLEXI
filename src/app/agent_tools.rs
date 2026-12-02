@@ -739,7 +739,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        let root = h.workspace_root();
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let token = monitor.issue_credential(
             Some(parent),
@@ -1005,7 +1004,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        let root = h.workspace_root();
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let token = monitor.issue_credential(
             Some(parent),
@@ -1081,7 +1079,6 @@ mod tests {
             .flat_map(|w| w.panes.values())
             .any(|p| matches!(p, crate::host::pane::Pane::Portal(_))));
         h.app.agent_tool_children.insert(child, Some(parent));
-        let root = h.workspace_root();
         let call_reply = crate::testing::reply::expect("call");
         h.app
             .park_agent_tool_wait(child, call_reply.as_str());

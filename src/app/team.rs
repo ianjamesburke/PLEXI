@@ -99,7 +99,7 @@ mod tests {
         for (i, pane) in panes.iter().take(2).enumerate() {
             h.inject_ipc(serde_json::from_value(json!({"type":"agent_done","pane_id":pane,
                 "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":format!("Valid ballot {i}")}).to_string(),
-                "response_file":workspace.join(format!("done-{i}.json"))})).unwrap());
+                "response_file":crate::testing::reply::expect(&format!("done-{i}"))})).unwrap());
         }
         h.hidden_frame();
         h.inject_ipc(serde_json::from_value(json!({"type":"set_agent_state","pane_id":panes[2],"state":"exited_unreported","agent":"script",
@@ -155,17 +155,17 @@ mod tests {
         h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let root = h.app.team_runs[0].root_pane;
         let panes: Vec<_> = h.app.team_runs[0].members.iter().map(|(p, _)| *p).collect();
+        let waits: Vec<String> = (0..panes.len())
+            .map(|i| crate::testing::reply::expect(&format!("wait-{i}")))
+            .collect();
         for (i, pane) in panes.iter().enumerate() {
             if i >= valid {
-                h.app.park_agent_tool_wait(
-                    *pane,
-                    workspace.join(format!("wait-{i}.json")).to_str().unwrap(),
-                );
+                h.app.park_agent_tool_wait(*pane, &waits[i]);
             }
             let request = if i < valid {
                 json!({"type":"agent_done", "pane_id":pane,
                     "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":format!("Valid ballot {i}")}).to_string(),
-                    "response_file":workspace.join(format!("done-{i}.json"))})
+                    "response_file":crate::testing::reply::expect(&format!("done-{i}"))})
             } else {
                 json!({"type":"set_agent_state","pane_id":pane,"state":"failed","agent":"script",
                     "event":"HarnessExit","detail":format!("harness exited with code {i} without agent done")})
@@ -200,10 +200,7 @@ mod tests {
                 .unwrap();
             assert_eq!(row.display_state, crate::agent::fleet::DisplayState::Failed);
             assert!(row.tail.as_ref().unwrap().contains("harness exited"));
-            let wait: Value = serde_json::from_str(
-                &std::fs::read_to_string(workspace.join(format!("wait-{i}.json"))).unwrap(),
-            )
-            .unwrap();
+            let wait = crate::testing::reply::json(&waits[i]);
             assert_eq!(wait["status"], "failed");
         }
         let report = std::fs::read_to_string(workspace.join("out/RESULT.md")).unwrap();
@@ -226,7 +223,7 @@ mod tests {
         let pane = h.app.team_runs[0].members[0].0;
         h.inject_ipc(serde_json::from_value(json!({"type":"agent_done","pane_id":pane,
             "result":json!({"ranking":["Proceed","Experiment","Defer"],"rationale":"Accepted"}).to_string(),
-            "response_file":workspace.join("done.json")})).unwrap());
+            "response_file":crate::testing::reply::expect("done")})).unwrap());
         h.hidden_frame();
         h.inject_ipc(serde_json::from_value(json!({"type":"set_agent_state","pane_id":pane,"state":"failed","agent":"script","event":"HarnessExit","detail":"harness exited with code 0 without agent done"})).unwrap());
         h.hidden_frame();
@@ -496,7 +493,7 @@ mod tests {
             h.inject_ipc(serde_json::from_value(json!({
                 "type":"agent_done", "pane_id":pane,
                 "result":json!({"ranking":ranking,"rationale":format!("Reason {i}")}).to_string(),
-                "response_file":workspace.join(format!("done-{i}.json"))
+                "response_file":crate::testing::reply::expect(&format!("done-{i}"))
             })).unwrap());
             h.hidden_frame();
             if i < 2 {
