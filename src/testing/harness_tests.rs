@@ -10751,16 +10751,21 @@ fn editor_gate_pane_state_captures_rendered_text_with_experiments_off() {
     crate::app::configure_native_semantics(&h.app.ctx);
     let tmp = tempfile::tempdir().unwrap();
     let pane_id = open_gate_note(&mut h, tmp.path(), "Core semantic paragraph");
-    let response = crate::testing::reply::expect("core-semantic");
-    let query = || HostRequest::GetPaneState {
-        pane_id,
-        response_file: response.clone(),
-        stale_after_secs: None,
+    let query = |name: &str| {
+        let response = crate::testing::reply::expect(name);
+        let request = HostRequest::GetPaneState {
+            pane_id,
+            response_file: response.clone(),
+            stale_after_secs: None,
+        };
+        (response, request)
     };
-    h.inject_ipc(query());
+    let (activating, request) = query("core-semantic-activate");
+    h.inject_ipc(request);
     h.run_frames(3);
-    assert!(crate::testing::reply::take(&response).is_some(), "the activating query answered");
-    h.inject_ipc(query());
+    assert!(crate::testing::reply::take(&activating).is_some(), "the activating query answered");
+    let (response, request) = query("core-semantic");
+    h.inject_ipc(request);
     h.run_frames(1);
     let state = crate::testing::reply::json(&response);
     assert!(
@@ -26930,24 +26935,26 @@ fn agent_mesh_gate_config_enable_without_restart_starts_agent() {
     let mut h = HostHarness::new();
     let fx = AgentFocusFixture::new();
     drop(crate::release::set_test_experiments(&[]));
-    let request = fx.spawn();
-    let response = agent_spawn_reply(&request);
-    h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(crate::testing::reply::json(&response)["ok"], false);
+    let mut spawn = |h: &mut HostHarness| {
+        let request = fx.spawn();
+        let response = agent_spawn_reply(&request);
+        h.app
+            .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request);
+        crate::testing::reply::json(&response)["ok"].clone()
+    };
+    assert_eq!(spawn(&mut h), false);
     std::fs::write(
         fx.profile_dir.join("config.toml"),
         "[experiments]\nagent_mesh = true\n",
     )
     .unwrap();
-    h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
+    assert_eq!(spawn(&mut h), true);
     std::fs::write(
         fx.profile_dir.join("config.toml"),
         "[experiments]\nagent_mesh = false\n",
     )
     .unwrap();
-    h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(crate::testing::reply::json(&response)["ok"], false);
+    assert_eq!(spawn(&mut h), false);
 }
 
 #[test]

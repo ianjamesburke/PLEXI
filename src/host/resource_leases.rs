@@ -467,6 +467,7 @@ mod integration_tests {
         harness.hidden_frame();
         let body: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
         assert_eq!(body["error_code"], "permission_denied");
+        let reply = crate::testing::reply::expect("release");
         harness.inject_socket(plexi_protocol::HostRequest::ResourceLease {
             op: "release".into(),
             name: None,
@@ -474,7 +475,6 @@ mod integration_tests {
             holder_pid: std::process::id(),
             response_file: reply.clone(),
         }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[std::process::id()])));
-        assert!(crate::testing::reply::take(&reply).is_some());
         harness.hidden_frame();
         let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
         let start = std::time::Instant::now();

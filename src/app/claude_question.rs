@@ -296,7 +296,7 @@ impl PlexiApp {
                 .and_then(|ask| ask.waiter.as_deref())
                 .is_some_and(|token| match ReplyRegistry::connected(token) {
                     Some(connected) => !connected,
-                    None => !cfg!(test),
+                    None => !crate::rpc::InProcessReply::waiting(token),
                 });
             let reason = if self.pane_principal(owner.number()).as_ref() != Some(&owner) {
                 "pane_closed"

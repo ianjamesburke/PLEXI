@@ -196,6 +196,15 @@ impl InProcessReply {
             .and_then(|slot| slot.reply.take())
     }
 
+    /// An in-process caller is registered for `token` and not yet answered.
+    pub(crate) fn waiting(token: &str) -> bool {
+        in_process_replies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .is_some_and(|slot| !slot.answered)
+    }
+
     /// Store `body` for `token` if an in-process caller registered it and
     /// has not been answered.
     fn deliver(token: &str, body: &[u8]) -> bool {

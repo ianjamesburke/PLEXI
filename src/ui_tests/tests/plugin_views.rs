@@ -696,8 +696,8 @@ fn keyed_list_node_click_selects_and_enter_activates() {
             })
         };
         let reference = row(&h).r#ref.expect("keyed row has a ref");
-        let response = crate::testing::reply::expect("node-click");
         let click = |h: &mut PlexiUiHarness| -> serde_json::Value {
+            let response = crate::testing::reply::expect("node-click");
             h.with_app_mut(|app| {
                 app.handle_pane_ipc_request(
                     crate::broker::caller::RequestOrigin::HostSystem,
