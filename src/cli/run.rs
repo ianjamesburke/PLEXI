@@ -35,6 +35,8 @@ pub struct StepRunReport {
     pub failed_step_index: Option<usize>,
     pub failed_step: Option<String>,
     pub error_message: Option<String>,
+    /// Why the failed step failed, in one sentence, when the runner knows.
+    pub reason: Option<String>,
 }
 
 /// A parsed step inside `steps = [...]` or `on_load = [...]`.
@@ -365,7 +367,7 @@ where
         };
         let code = runner(step_num, &rendered, &parsed);
         if code != 0 {
-            return failed_step_report(step_num, total, rendered, code);
+            return failed_step_report(step_num, total, rendered, code, None);
         }
     }
     completed_steps_report(total)
@@ -393,6 +395,7 @@ pub(crate) fn prepare_step(
             failed_step_index: Some(step_num),
             failed_step: Some(rendered),
             error_message: Some(msg),
+            reason: Some(reason),
         });
     }
     let parsed = parse_step(&rendered);
@@ -409,8 +412,14 @@ pub(crate) fn failed_step_report(
     total: usize,
     rendered: String,
     code: i32,
+    reason: Option<String>,
 ) -> StepRunReport {
-    let msg = format!("step {step_num}/{total} failed: {rendered} (exit {code})");
+    let msg = match &reason {
+        Some(reason) => {
+            format!("step {step_num}/{total} failed: {rendered} (exit {code}): {reason}")
+        }
+        None => format!("step {step_num}/{total} failed: {rendered} (exit {code})"),
+    };
     log::warn!("commands: failed step={step_num}/{total} exit={code}");
     eprintln!("error: {msg}");
     StepRunReport {
@@ -420,6 +429,7 @@ pub(crate) fn failed_step_report(
         failed_step_index: Some(step_num),
         failed_step: Some(rendered),
         error_message: Some(msg),
+        reason,
     }
 }
 
@@ -433,6 +443,7 @@ pub(crate) fn completed_steps_report(total: usize) -> StepRunReport {
         failed_step_index: None,
         failed_step: None,
         error_message: None,
+        reason: None,
     }
 }
 
@@ -1055,6 +1066,7 @@ fn run_command_with_chain(
         failed_step_index: None,
         failed_step: None,
         error_message: None,
+        reason: None,
     };
 
     let target = match resolve_command_target(ws_root, command_name) {
@@ -1112,6 +1124,7 @@ fn run_command_with_chain(
                 failed_step_index: (code != 0).then_some(1),
                 failed_step: (code != 0).then(|| script_path.display().to_string()),
                 error_message: None,
+                reason: None,
             };
         }
         ResolvedRunTarget::TomlCommand {
@@ -1185,6 +1198,7 @@ fn run_command_with_chain(
                 failed_step_index: Some(1),
                 failed_step: Some(run_snippet),
                 error_message: Some(reason),
+                reason: None,
             };
         }
     }
@@ -1278,6 +1292,7 @@ fn run_command_with_chain(
         failed_step_index: (code != 0).then_some(1),
         failed_step: (code != 0).then_some(run_snippet),
         error_message: None,
+        reason: None,
     }
 }
 

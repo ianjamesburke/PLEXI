@@ -1,4 +1,6 @@
-use super::user_command_run::{spawn_shell_step, HostStepOutcome, UserCommandRun};
+use super::user_command_run::{
+    spawn_shell_step, step_failed, HostStepOutcome, ParkedStep, ReplyStep, StepExit, UserCommandRun,
+};
 use crate::app::PlexiApp;
 #[cfg(test)]
 use crate::host::keys::palette_commands;
@@ -2984,14 +2986,20 @@ impl PlexiApp {
         let ws_root = ws_root.or_else(|| Some(command.context_root.clone()));
         // One check for every saved-command form, shared with `plexi run`:
         // a retired short form is refused before anything runs.
-        let refused = cmd
-            .steps
-            .iter()
-            .chain(cmd.run.iter())
-            .find_map(|step| crate::cli::retired_step_error(step));
-        if let Some(reason) = refused {
+        let lines: Vec<&String> = cmd.steps.iter().chain(cmd.run.iter()).collect();
+        let refused = lines.iter().enumerate().find_map(|(index, step)| {
+            crate::cli::retired_step_error(step).map(|reason| (index, reason))
+        });
+        if let Some((index, reason)) = refused {
             log::warn!("palette: refused retired command '{name}'");
-            self.notify_command_refused(name, &reason);
+            let report = crate::cli::failed_step_report(
+                index + 1,
+                lines.len(),
+                lines[index].clone(),
+                2,
+                Some(reason),
+            );
+            self.finish_user_command_run(name, &report);
             return true;
         }
         let Some(window) = self.user_command_window(command) else {
@@ -3184,11 +3192,10 @@ impl PlexiApp {
         default_pane_id: Option<u64>,
     ) -> HostStepOutcome {
         if self.user_command_window(command).is_none() {
-            self.notify_command_refused(
-                &command.name,
-                "The invoking pane, window, or context is no longer available",
+            return step_failed(
+                1,
+                "the invoking pane, window, or context is no longer available",
             );
-            return HostStepOutcome::Exited(1);
         }
         match parsed {
             crate::cli::ParsedStep::PlexiCli(argv) => {
@@ -3200,11 +3207,7 @@ impl PlexiApp {
                     "user_command: refused shell step name={} origin=injected_input",
                     command.name
                 );
-                self.notify_command_refused(
-                    &command.name,
-                    "injected input cannot run a shell step",
-                );
-                HostStepOutcome::Exited(1)
+                step_failed(1, "injected input cannot run a shell step")
             }
             crate::cli::ParsedStep::Shell(sh) => {
                 log::info!(
@@ -3245,6 +3248,78 @@ impl PlexiApp {
         crate::cli::resolve_target_from_candidates("pane", q, &candidates).ok()
     }
 
+    /// The pane a step names, or why it names none.
+    fn step_pane_target(&self, target: &crate::cli::PaneTarget) -> Result<u64, HostStepOutcome> {
+        self.resolve_host_pane_target(target)
+            .ok_or_else(|| step_failed(1, format!("no pane matches '{}'", target.as_str())))
+    }
+
+    /// Dispatch a host request whose answer this step waits for. The host
+    /// answers through `rpc::write_response` into an in-process reply, the
+    /// same path that answers a CLI caller, so the step sees the verb's real
+    /// result. A verb that answers later (an approval, a confirmation) parks
+    /// the run until it does.
+    fn host_step_request(
+        &mut self,
+        command: &PendingUserCommand,
+        verb: &'static str,
+        on_load: Vec<String>,
+        request: impl FnOnce(String) -> plexi_protocol::HostRequest,
+    ) -> HostStepOutcome {
+        let wake = std::sync::Arc::clone(&self.ui_wake);
+        let reply =
+            crate::rpc::InProcessReply::open(verb, move || wake.wake("user_command_reply"));
+        let request = request(reply.token().to_owned());
+        let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
+        self.handle_pane_ipc_request(origin, request);
+        let step = ReplyStep::new(reply, verb, on_load);
+        match step.take() {
+            Some(answer) => self.reply_step_outcome(command, step, &answer),
+            None => {
+                log::info!(
+                    "user_command: step waits for the host's answer name={} verb={verb}",
+                    command.name
+                );
+                HostStepOutcome::Running(ParkedStep::Reply(step))
+            }
+        }
+    }
+
+    /// What a host verb's answer means for the step that sent it.
+    pub(crate) fn reply_step_outcome(
+        &self,
+        command: &PendingUserCommand,
+        step: ReplyStep,
+        answer: &[u8],
+    ) -> HostStepOutcome {
+        let verb = step.verb();
+        let value: serde_json::Value = match serde_json::from_slice(answer) {
+            Ok(value) => value,
+            Err(error) => {
+                log::error!("user_command: unreadable {verb} answer name={}: {error}", command.name);
+                return step_failed(1, format!("Plexi's answer to {verb} could not be read"));
+            }
+        };
+        if let Some(error) = value.get("error") {
+            let reason = error
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_string);
+            return step_failed(1, reason);
+        }
+        let on_load = step.into_on_load();
+        if on_load.is_empty() {
+            return HostStepOutcome::Exited(StepExit::ok());
+        }
+        let pane = value
+            .get("pane_id")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| self.user_command_focused_pane(command));
+        HostStepOutcome::Nested {
+            steps: on_load,
+            pane,
+        }
+    }
+
     fn execute_host_cli_step(
         &mut self,
         command: &PendingUserCommand,
@@ -3263,18 +3338,15 @@ impl PlexiApp {
                     argv.len(),
                     e.kind()
                 );
-                return HostStepOutcome::Exited(2);
+                let reason = e
+                    .to_string()
+                    .lines()
+                    .map(|line| line.trim().trim_start_matches("error: "))
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("the step is not a valid plexi command")
+                    .to_string();
+                return step_failed(2, reason);
             }
-        };
-
-        static HOST_STEP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next_resp_path = || {
-            let seq = HOST_STEP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::env::temp_dir().join(format!(
-                "plexi-host-step-{}-{}.json",
-                std::process::id(),
-                seq
-            ))
         };
 
         let layout_from_dir = |down: bool,
@@ -3329,9 +3401,9 @@ impl PlexiApp {
                     boot_timeout,
                 } => {
                     let from_id = match from {
-                        Some(ref t) => match self.resolve_host_pane_target(t) {
-                            Some(id) => Some(id),
-                            None => return HostStepOutcome::Exited(1),
+                        Some(ref t) => match self.step_pane_target(t) {
+                            Ok(id) => Some(id),
+                            Err(failed) => return failed,
                         },
                         None => None,
                     };
@@ -3367,76 +3439,58 @@ impl PlexiApp {
                             match crate::host::pane_result::parse_schema_spec(spec, base.as_deref())
                             {
                                 Ok(s) => Some(s),
-                                Err(_) => return HostStepOutcome::Exited(1),
+                                Err(error) => return step_failed(1, error.to_string()),
                             }
                         }
                         None => None,
                     };
-                    let resp_path = next_resp_path();
-                    let resp_str = resp_path.to_string_lossy().into_owned();
-                    let req = plexi_protocol::HostRequest::SpawnPane {
-                        type_id,
-                        layout,
-                        args,
-                        from_pane_id: from_id.or(default_pane_id),
-                        request_id: None,
-                        response_file: Some(resp_str),
-                        ephemeral,
-                        cwd: cwd.or_else(|| ws_root.map(|p| p.to_string_lossy().into_owned())),
-                        no_focus,
-                        path: None,
-                        workspace_root: ws_root.map(|p| p.to_string_lossy().into_owned()),
-                        target_context: default_pane_id.is_none().then_some(command.source_context),
-                        context_name: None,
-                        name,
-                        agent_cmd: agent,
-                        boot_timeout_secs: boot_timeout,
-                        worktree,
-                        result_schema: parsed_result_schema,
-                    };
-                    self.handle_pane_ipc_request(origin.clone(), req);
-                    let mut created_pane_id = self.user_command_focused_pane(command);
-                    if let Ok(content) = std::fs::read_to_string(&resp_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            if val.get("error").is_some() {
-                                return HostStepOutcome::Exited(1);
-                            }
-                            if let Some(pid) = val.get("pane_id").and_then(|v| v.as_u64()) {
-                                created_pane_id = Some(pid);
-                            }
+                    let source_context = command.source_context;
+                    self.host_step_request(command, "spawn_pane", on_load, |token| {
+                        plexi_protocol::HostRequest::SpawnPane {
+                            type_id,
+                            layout,
+                            args,
+                            from_pane_id: from_id.or(default_pane_id),
+                            request_id: None,
+                            response_file: Some(token),
+                            ephemeral,
+                            cwd: cwd.or_else(|| ws_root.map(|p| p.to_string_lossy().into_owned())),
+                            no_focus,
+                            path: None,
+                            workspace_root: ws_root.map(|p| p.to_string_lossy().into_owned()),
+                            target_context: default_pane_id.is_none().then_some(source_context),
+                            context_name: None,
+                            name,
+                            agent_cmd: agent,
+                            boot_timeout_secs: boot_timeout,
+                            worktree,
+                            result_schema: parsed_result_schema,
                         }
-                    }
-                    if !on_load.is_empty() {
-                        return HostStepOutcome::Nested {
-                            steps: on_load,
-                            pane: created_pane_id,
-                        };
-                    }
-                    HostStepOutcome::Exited(0)
+                    })
                 }
                 PaneCmd::Name { first, second } => {
                     let (pane_id, name) = match second {
                         Some(title) => {
                             let target = crate::cli::PaneTarget::from(first);
-                            match self.resolve_host_pane_target(&target) {
-                                Some(id) => (Some(id), title),
-                                None => return HostStepOutcome::Exited(1),
+                            match self.step_pane_target(&target) {
+                                Ok(id) => (Some(id), title),
+                                Err(failed) => return failed,
                             }
                         }
                         None => (None, first),
                     };
                     let Some(pid) = pane_id.or(default_pane_id) else {
-                        return HostStepOutcome::Exited(1);
+                        return step_failed(1, "there is no pane to name");
                     };
                     let exists = self.windows.iter().any(|w| w.panes.contains_key(&pid));
                     if !exists {
-                        return HostStepOutcome::Exited(1);
+                        return step_failed(1, format!("pane {pid} is not open"));
                     }
                     self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::SetPaneTitle {
                         pane_id: pid,
                         name,
                     });
-                    HostStepOutcome::Exited(0)
+                    HostStepOutcome::Exited(StepExit::ok())
                 }
                 PaneCmd::Focus {
                     pane_id, forward, ..
@@ -3447,45 +3501,38 @@ impl PlexiApp {
                         } else {
                             self.step_focus_history_back();
                         }
-                        return HostStepOutcome::Exited(0);
+                        return HostStepOutcome::Exited(StepExit::ok());
                     };
-                    let Some(pane_id) = self.resolve_host_pane_target(&target) else {
-                        return HostStepOutcome::Exited(1);
+                    let pane_id = match self.step_pane_target(&target) {
+                        Ok(id) => id,
+                        Err(failed) => return failed,
                     };
                     let exists = self.windows.iter().any(|w| w.panes.contains_key(&pane_id));
                     if !exists {
-                        return HostStepOutcome::Exited(1);
+                        return step_failed(1, format!("pane {pane_id} is not open"));
                     }
                     self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::FocusPane {
                         pane_id,
                     });
-                    HostStepOutcome::Exited(0)
+                    HostStepOutcome::Exited(StepExit::ok())
                 }
                 PaneCmd::Close { pane_id } => {
                     let resolved_id = match pane_id {
-                        Some(ref t) => match self.resolve_host_pane_target(t) {
-                            Some(id) => Some(id),
-                            None => return HostStepOutcome::Exited(1),
+                        Some(ref t) => match self.step_pane_target(t) {
+                            Ok(id) => Some(id),
+                            Err(failed) => return failed,
                         },
                         None => None,
                     };
                     let Some(pid) = resolved_id.or(default_pane_id) else {
-                        return HostStepOutcome::Exited(1);
+                        return step_failed(1, "there is no pane to close");
                     };
-                    let resp_path = next_resp_path();
-                    let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::ClosePane {
-                        pane_id: pid,
-                        response_file: Some(resp_str),
-                    });
-                    if let Ok(content) = std::fs::read_to_string(&resp_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            if val.get("error").is_some() {
-                                return HostStepOutcome::Exited(1);
-                            }
+                    self.host_step_request(command, "close_pane", Vec::new(), |token| {
+                        plexi_protocol::HostRequest::ClosePane {
+                            pane_id: pid,
+                            response_file: Some(token),
                         }
-                    }
-                    HostStepOutcome::Exited(0)
+                    })
                 }
                 PaneCmd::Send {
                     pane_id,
@@ -3494,50 +3541,36 @@ impl PlexiApp {
                     paste,
                     operation_id,
                 } => {
-                    let Some(pane_id) = self.resolve_host_pane_target(&pane_id) else {
-                        return HostStepOutcome::Exited(1);
+                    let pane_id = match self.step_pane_target(&pane_id) {
+                        Ok(id) => id,
+                        Err(failed) => return failed,
                     };
-                    let resp_path = next_resp_path();
-                    let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::SendToPane {
-                        generated_operation_id: false,
-                        pane_id,
-                        text,
-                        submit,
-                        paste,
-                        response_file: Some(resp_str),
-                        operation_id,
-                    });
-                    if let Ok(content) = std::fs::read_to_string(&resp_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            if val.get("error").is_some() {
-                                return HostStepOutcome::Exited(1);
-                            }
+                    self.host_step_request(command, "send_to_pane", Vec::new(), |token| {
+                        plexi_protocol::HostRequest::SendToPane {
+                            generated_operation_id: false,
+                            pane_id,
+                            text,
+                            submit,
+                            paste,
+                            response_file: Some(token),
+                            operation_id,
                         }
-                    }
-                    HostStepOutcome::Exited(0)
+                    })
                 }
                 PaneCmd::Key { pane_id, key } => {
-                    let Some(pane_id) = self.resolve_host_pane_target(&pane_id) else {
-                        return HostStepOutcome::Exited(1);
+                    let pane_id = match self.step_pane_target(&pane_id) {
+                        Ok(id) => id,
+                        Err(failed) => return failed,
                     };
-                    let resp_path = next_resp_path();
-                    let resp_str = resp_path.to_string_lossy().into_owned();
-                    self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::KeyPane {
-                        pane_id,
-                        key,
-                        response_file: Some(resp_str),
-                    });
-                    if let Ok(content) = std::fs::read_to_string(&resp_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            if val.get("error").is_some() {
-                                return HostStepOutcome::Exited(1);
-                            }
+                    self.host_step_request(command, "key_pane", Vec::new(), |token| {
+                        plexi_protocol::HostRequest::KeyPane {
+                            pane_id,
+                            key,
+                            response_file: Some(token),
                         }
-                    }
-                    HostStepOutcome::Exited(0)
+                    })
                 }
-                _ => HostStepOutcome::Exited(1),
+                _ => step_failed(1, "a saved command step cannot run this pane command"),
             },
             Some(Commands::Agent {
                 cmd:
@@ -3551,10 +3584,7 @@ impl PlexiApp {
                 let admitted =
                     match crate::app::agent_open::admit_agent_mesh_route("palette agent start") {
                         Ok(admitted) => admitted,
-                        Err(error) => {
-                            self.notify_command_refused("palette agent start", &error);
-                            return HostStepOutcome::Exited(1);
-                        }
+                        Err(error) => return step_failed(1, error),
                     };
                 let eff_cwd = cwd
                     .as_deref()
@@ -3562,17 +3592,18 @@ impl PlexiApp {
                     .or_else(|| ws_root.map(std::path::Path::to_path_buf))
                     .unwrap_or_else(|| command.context_root.clone());
                 let task_str = message.or(prompt);
-                let Ok(payload) = crate::cli::agent::agent_start_payload(
+                let payload = match crate::cli::agent::agent_start_payload(
                     &agent_name,
                     &eff_cwd,
                     task_str.as_deref(),
                     &[],
-                ) else {
-                    return HostStepOutcome::Exited(1);
+                ) {
+                    Ok(payload) => payload,
+                    Err(error) => return step_failed(1, error.to_string()),
                 };
-                let Ok(req) = serde_json::from_value::<plexi_protocol::HostRequest>(payload)
-                else {
-                    return HostStepOutcome::Exited(1);
+                let req = match serde_json::from_value::<plexi_protocol::HostRequest>(payload) {
+                    Ok(req) => req,
+                    Err(error) => return step_failed(1, format!("the agent request is invalid: {error}")),
                 };
                 let reply = self.agent_spawn_reply_admitted(
                     &origin,
@@ -3582,10 +3613,9 @@ impl PlexiApp {
                     None,
                 );
                 if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
-                    self.notify_command_refused("agent launch", error);
-                    return HostStepOutcome::Exited(1);
+                    return step_failed(1, error);
                 }
-                HostStepOutcome::Exited(0)
+                HostStepOutcome::Exited(StepExit::ok())
             }
             Some(Commands::Agent {
                 cmd: crate::cli::args::AgentCmd::Open { name, cwd },
@@ -3603,11 +3633,8 @@ impl PlexiApp {
                     default_pane_id,
                     &origin,
                 ) {
-                    Ok(_) => HostStepOutcome::Exited(0),
-                    Err(error) => {
-                        self.notify_command_refused(&format!("agent open {name}"), &error);
-                        HostStepOutcome::Exited(1)
-                    }
+                    Ok(_) => HostStepOutcome::Exited(StepExit::ok()),
+                    Err(error) => step_failed(1, error),
                 }
             }
             Some(Commands::Agent {
@@ -3624,10 +3651,7 @@ impl PlexiApp {
                 let admitted =
                     match crate::app::agent_open::admit_agent_mesh_route("palette agent spawn") {
                         Ok(admitted) => admitted,
-                        Err(error) => {
-                            self.notify_command_refused("palette agent spawn", &error);
-                            return HostStepOutcome::Exited(1);
-                        }
+                        Err(error) => return step_failed(1, error),
                     };
                 let eff_cwd = cwd
                     .as_deref()
@@ -3635,25 +3659,26 @@ impl PlexiApp {
                     .or_else(|| ws_root.map(std::path::Path::to_path_buf))
                     .unwrap_or_else(|| command.context_root.clone());
                 let from_id = match from {
-                    Some(ref target) => match self.resolve_host_pane_target(target) {
-                        Some(id) => Some(id),
-                        None => return HostStepOutcome::Exited(1),
+                    Some(ref target) => match self.step_pane_target(target) {
+                        Ok(id) => Some(id),
+                        Err(failed) => return failed,
                     },
                     None => default_pane_id,
                 };
-                let Ok(payload) = crate::cli::agent::agent_spawn_payload(
+                let payload = match crate::cli::agent::agent_spawn_payload(
                     &name,
                     &eff_cwd,
                     (!task.is_empty()).then_some(task.as_str()),
                     subcontext.as_deref(),
                     ephemeral.then_some(true),
                     &[],
-                ) else {
-                    return HostStepOutcome::Exited(1);
+                ) {
+                    Ok(payload) => payload,
+                    Err(error) => return step_failed(1, error.to_string()),
                 };
-                let Ok(req) = serde_json::from_value::<plexi_protocol::HostRequest>(payload)
-                else {
-                    return HostStepOutcome::Exited(1);
+                let req = match serde_json::from_value::<plexi_protocol::HostRequest>(payload) {
+                    Ok(req) => req,
+                    Err(error) => return step_failed(1, format!("the agent request is invalid: {error}")),
                 };
                 let reply = self.agent_spawn_reply_admitted(
                     &origin,
@@ -3663,10 +3688,9 @@ impl PlexiApp {
                     None,
                 );
                 if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
-                    self.notify_command_refused("agent launch", error);
-                    return HostStepOutcome::Exited(1);
+                    return step_failed(1, error);
                 }
-                HostStepOutcome::Exited(0)
+                HostStepOutcome::Exited(StepExit::ok())
             }
             Some(Commands::View {
                 cmd:
@@ -3686,9 +3710,9 @@ impl PlexiApp {
                     },
             }) => {
                 let from_id = match from {
-                    Some(ref t) => match self.resolve_host_pane_target(t) {
-                        Some(id) => Some(id),
-                        None => return HostStepOutcome::Exited(1),
+                    Some(ref t) => match self.step_pane_target(t) {
+                        Ok(id) => Some(id),
+                        Err(failed) => return failed,
                     },
                     None => None,
                 };
@@ -3699,7 +3723,9 @@ impl PlexiApp {
                     Some("up") => Some("split_above".to_string()),
                     Some("tab") => Some("tab".to_string()),
                     Some("window") => Some("new_window".to_string()),
-                    Some(_) => return HostStepOutcome::Exited(1),
+                    Some(other) => {
+                        return step_failed(1, format!("'{other}' is not a split direction"))
+                    }
                     None => layout_from_dir(down, left, up, right, tab, window, false),
                 };
                 let (target_type_id, target_args) = if let Some(tid) = type_id {
@@ -3709,41 +3735,33 @@ impl PlexiApp {
                 } else if let Some(bin) = cli_flag {
                     ("cli-renderer".to_string(), vec![bin])
                 } else {
-                    return HostStepOutcome::Exited(1);
+                    return step_failed(1, "view open needs an app, --mcp or --cli");
                 };
-                let resp_path = next_resp_path();
-                let resp_str = resp_path.to_string_lossy().into_owned();
-                let req = plexi_protocol::HostRequest::SpawnPane {
-                    type_id: target_type_id,
-                    layout,
-                    args: target_args,
-                    from_pane_id: from_id.or(default_pane_id),
-                    request_id: None,
-                    response_file: Some(resp_str),
-                    ephemeral: false,
-                    cwd: ws_root.map(|p| p.to_string_lossy().into_owned()),
-                    no_focus: false,
-                    path: None,
-                    workspace_root: ws_root.map(|p| p.to_string_lossy().into_owned()),
-                    target_context: default_pane_id.is_none().then_some(command.source_context),
-                    context_name: None,
-                    name: None,
-                    agent_cmd: None,
-                    boot_timeout_secs: None,
-                    worktree: None,
-                    result_schema: None,
-                };
-                self.handle_pane_ipc_request(origin.clone(), req);
-                if let Ok(content) = std::fs::read_to_string(&resp_path) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if val.get("error").is_some() {
-                            return HostStepOutcome::Exited(1);
-                        }
+                let source_context = command.source_context;
+                self.host_step_request(command, "spawn_pane", Vec::new(), |token| {
+                    plexi_protocol::HostRequest::SpawnPane {
+                        type_id: target_type_id,
+                        layout,
+                        args: target_args,
+                        from_pane_id: from_id.or(default_pane_id),
+                        request_id: None,
+                        response_file: Some(token),
+                        ephemeral: false,
+                        cwd: ws_root.map(|p| p.to_string_lossy().into_owned()),
+                        no_focus: false,
+                        path: None,
+                        workspace_root: ws_root.map(|p| p.to_string_lossy().into_owned()),
+                        target_context: default_pane_id.is_none().then_some(source_context),
+                        context_name: None,
+                        name: None,
+                        agent_cmd: None,
+                        boot_timeout_secs: None,
+                        worktree: None,
+                        result_schema: None,
                     }
-                }
-                HostStepOutcome::Exited(0)
+                })
             }
-            _ => HostStepOutcome::Exited(1),
+            _ => step_failed(1, "a saved command step cannot run this plexi command"),
         }
     }
 
@@ -4183,6 +4201,180 @@ default = true
         }));
         assert_eq!(h.app.active_window, 1);
         assert_eq!(h.app.router.active_idx(), 1);
+    }
+
+    /// The `worktree` saved command from stint 1957: a branch argument used
+    /// as the new pane's worktree and name.
+    fn run_worktree_command(h: &mut crate::testing::HostHarness, branch: &str) {
+        h.write_saved_command_fixture(
+            "worktree",
+            toml::Table::from_iter([
+                ("args".into(), vec!["branch"].into()),
+                (
+                    "steps".into(),
+                    vec!["pane new --worktree $1 -n $1", "pane focus $1"].into(),
+                ),
+            ]),
+        );
+        let mut invocation = h.app.palette_invocation();
+        invocation.commands_workspace = h.app.commands_workspace_root_at_focus();
+        h.app.queue_registered_user_command(
+            "worktree".into(),
+            None,
+            &invocation,
+            InputOrigin::Human,
+            vec![branch.into()],
+        );
+        h.app.drain_pending_user_commands();
+    }
+
+    /// Stint 1957: a palette host step that fails reports its real result.
+    /// The step's answer travels the production reply path (there is no
+    /// other in a test build), so the run stops at step 1 with one `error`
+    /// record naming the step, the command it ran, its exit and why, and no
+    /// reply is dropped. Before the fix every host step's answer was dropped
+    /// in production and the step reported exit 0.
+    #[test]
+    fn a_failing_host_step_reports_its_real_result_through_the_production_reply_path() {
+        let capture = crate::testing::test_log::capture();
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let panes_before = h.app.windows[0].panes.len();
+        run_worktree_command(&mut h, "pee poo");
+        assert!(h.app.user_command_runs.is_empty(), "the run finished");
+        assert_eq!(h.app.windows[0].panes.len(), panes_before, "no pane opened");
+        let records = capture.records();
+        let failures: Vec<&String> = records
+            .iter()
+            .filter(|(level, line)| {
+                *level == log::Level::Error && line.starts_with("user_command: run failed")
+            })
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(
+            failures,
+            [&"user_command: run failed name=\"worktree\" step=1/2 \
+               rendered=\"pane new --worktree 'pee poo' -n 'pee poo'\" exit=1 \
+               reason=\"'pee poo' is not a valid branch name: it contains a space.\""
+                .to_string()],
+            "{records:#?}"
+        );
+        assert!(
+            !records.iter().any(|(_, line)| line.contains("reply dropped")),
+            "{records:#?}"
+        );
+    }
+
+    /// Stint 1957: the failure sink raises one sticky toast naming the step,
+    /// the command as it ran and the reason.
+    #[test]
+    fn a_failed_run_raises_one_sticky_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        run_worktree_command(&mut h, "pee poo");
+        assert_eq!(
+            h.app.command_failure_toasts.get("worktree"),
+            Some(&crate::ui::command_failure::CommandFailure {
+                name: "worktree".into(),
+                step: "1/2".into(),
+                command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
+                exit: 1,
+                reason: "'pee poo' is not a valid branch name: it contains a space.".into(),
+            })
+        );
+        // Sticky: frames do not expire it.
+        h.run_frames(3);
+        assert!(h.app.command_failure_toasts.get("worktree").is_some());
+    }
+
+    /// Stint 1957: a successful `worktree feature/x` run ends on the new pane
+    /// with no toast and no `error` record.
+    #[test]
+    fn a_successful_worktree_run_ends_on_the_new_pane_without_a_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        let root = h.workspace_root();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m",
+                "init",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        }
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let capture = crate::testing::test_log::capture();
+        let branch = format!("feature/x-{}", std::process::id());
+        run_worktree_command(&mut h, &branch);
+        assert!(h.app.user_command_runs.is_empty(), "the run finished");
+        assert!(h.app.command_failure_toasts.is_empty(), "no toast on success");
+        let errors: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|(level, _)| *level == log::Level::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let focused = h.app.focused_pane_id().expect("a focused pane");
+        assert_ne!(focused, pane, "the run ends on the new pane");
+        let created = h
+            .app
+            .pane_worktrees
+            .get(&focused)
+            .expect("the new pane owns its worktree");
+        assert_eq!(created.branch, branch);
+        h.app.close_pane_by_id(focused);
+    }
+
+    /// Stint 1957: a failed shell step keeps a bounded stderr tail, and its
+    /// last line is the failure's reason.
+    #[test]
+    fn a_failed_shell_step_reports_its_last_stderr_line() {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        stepped_command(
+            &mut h,
+            vec!["echo noise >&2; echo 'disk is full' >&2; exit 3".into(), "pane name never".into()],
+        );
+        h.app.drain_pending_user_commands();
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        let failure = h.app.command_failure_toasts.get("slow").expect("a toast");
+        assert_eq!((failure.step.as_str(), failure.exit), ("1/2", 3));
+        assert_eq!(failure.reason, "disk is full");
+    }
+
+    /// Stint 1957: a palette-launched shell step carries this channel's
+    /// profile directory, as `plexi run` gives its commands.
+    #[test]
+    fn a_palette_shell_step_sees_the_channel_profile_dir() {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("config-dir");
+        stepped_command(
+            &mut h,
+            vec![format!("printf %s \"$PLEXI_CONFIG_DIR\" > '{}'", file.display())],
+        );
+        h.app.drain_pending_user_commands();
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            crate::config::config_dir().display().to_string()
+        );
     }
 
     fn stepped_command(h: &mut crate::testing::HostHarness, steps: Vec<String>) {
@@ -6756,14 +6948,13 @@ steps = [
         );
 
         // Verify `plexi pane list --json` (`ListPanes`) shows both new panes.
-        let list_file = sock_dir.path().join("pane-list.json");
+        let list_file = crate::testing::reply::expect("pane-list");
         h.app
             .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::ListPanes {
-                response_file: list_file.to_string_lossy().into_owned(),
+                response_file: list_file.clone(),
                 context_id: None,
             });
-        let list_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&list_file).unwrap()).unwrap();
+        let list_json = crate::testing::reply::json(&list_file);
         let panes_arr = list_json.as_array().expect("pane list JSON array");
         assert_eq!(panes_arr.len(), 3, "pane list --json must show all 3 panes");
         assert!(
@@ -6847,15 +7038,13 @@ steps = [
         h.app.queue_user_command("boot", None);
         h.hidden_frame();
 
-        let list_dir = tempfile::tempdir().unwrap();
-        let list_file = list_dir.path().join("pane-list-onload.json");
+        let list_file = crate::testing::reply::expect("pane-list-onload");
         h.app
             .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::ListPanes {
-                response_file: list_file.to_string_lossy().into_owned(),
+                response_file: list_file.clone(),
                 context_id: None,
             });
-        let list_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&list_file).unwrap()).unwrap();
+        let list_json = crate::testing::reply::json(&list_file);
         let panes_arr = list_json.as_array().unwrap();
         assert!(
             panes_arr.iter().any(|p| p["title"] == "ReadyPane"),

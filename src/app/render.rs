@@ -1167,6 +1167,7 @@ impl PlexiApp {
         self.draw_ui_gallery(&ctx);
         self.draw_plugin_notice(&ctx);
         self.draw_plugin_failure_toasts(&ctx);
+        self.command_failure_toasts.show(&ctx, &self.colors);
 
         self.draw_minimap_overlay(&ctx);
 

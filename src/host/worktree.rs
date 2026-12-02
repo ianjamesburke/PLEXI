@@ -116,6 +116,60 @@ impl Tools {
 }
 
 /// A failed helper's detail: its stderr, else its stdout, else the error.
+/// Why git would refuse `name` as a branch (`git check-ref-format --branch`),
+/// or `None` when it is a valid one.
+fn branch_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("it is empty");
+    }
+    if name.starts_with('-') {
+        return Some("it starts with '-'");
+    }
+    if name == "HEAD" || name == "@" {
+        return Some("git reserves that name");
+    }
+    if let Some(c) = name.chars().find(|c| {
+        c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return Some(match c {
+            ' ' => "it contains a space",
+            c if c.is_ascii_control() => "it contains a control character",
+            _ => "it contains one of ~ ^ : ? * [ \\",
+        });
+    }
+    if name.contains("..") {
+        return Some("it contains '..'");
+    }
+    if name.contains("@{") {
+        return Some("it contains '@{'");
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Some("it has an empty path component");
+    }
+    if name.ends_with('.') {
+        return Some("it ends with '.'");
+    }
+    for component in name.split('/') {
+        if component.starts_with('.') {
+            return Some("a path component starts with '.'");
+        }
+        if component.ends_with(".lock") {
+            return Some("a path component ends with '.lock'");
+        }
+    }
+    None
+}
+
+/// The first non-empty line of a tool's failure output: an error reason is
+/// one sentence, and the full output goes to the log.
+fn first_line(detail: &str) -> &str {
+    detail
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
 fn detail(exited: &bounded::Exited) -> String {
     let stderr = String::from_utf8_lossy(&exited.output.stderr);
     let stdout = String::from_utf8_lossy(&exited.output.stdout);
@@ -336,13 +390,9 @@ fn create_worktree_with(
     tools: &Tools,
 ) -> Result<ManagedWorktree, String> {
     let branch = branch.trim();
-    if branch.is_empty() {
-        return Err("worktree branch name cannot be empty".to_string());
-    }
-    if branch.starts_with('-') {
-        return Err(format!(
-            "invalid worktree branch name '{branch}': must not start with '-'"
-        ));
+    if let Some(why) = branch_name_problem(branch) {
+        log::info!("pane_worktree: refused branch name {branch:?}: {why}");
+        return Err(format!("'{branch}' is not a valid branch name: {why}."));
     }
 
     if !anchor_dir.exists() {
@@ -363,6 +413,11 @@ fn create_worktree_with(
         .map_err(|e| format!("failed to run `wtp cd` in '{}': {e}", anchor_dir.display()))?;
     if !wtp_cd_out.status.success() {
         let detail = detail(&wtp_cd_out);
+        log::warn!(
+            "pane_worktree: `wtp cd` failed in {}: {detail}",
+            anchor_dir.display()
+        );
+        let detail = first_line(&detail);
         return Err(if detail.is_empty() {
             format!(
                 "`wtp cd` failed in '{}' (not a git repository?)",
@@ -419,7 +474,10 @@ fn create_worktree_with(
     if !add_out.status.success() {
         let detail = detail(&add_out);
         log::warn!("pane_worktree: `wtp add` failed for branch={branch:?}: {detail}");
-        return Err(format!("`wtp add` failed for branch '{branch}': {detail}"));
+        return Err(format!(
+            "`wtp add` failed for branch '{branch}': {}",
+            first_line(&detail)
+        ));
     }
 
     // Resolve the created path via `wtp cd <branch>`, falling back to the last
@@ -654,6 +712,73 @@ fn is_worktree_dirty(worktree_path: &Path, tools: &Tools) -> Result<bool, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 1957: the branch-name check agrees with
+    /// `git check-ref-format --branch` on every name in the table, and a
+    /// refusal is one sentence that names the bad name.
+    #[test]
+    fn branch_name_check_agrees_with_git() {
+        let names = [
+            "feature/x",
+            "pee poo",
+            "a..b",
+            "foo.lock",
+            "foo.lockx",
+            "-x",
+            "",
+            "a/.b",
+            ".a",
+            "a/",
+            "/a",
+            "a//b",
+            "a.",
+            "a@{b",
+            "a@b",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a\tb",
+            "HEAD",
+            "a.lock/b",
+            "a/b.lock",
+            "x-",
+            "a/./b",
+            "caf\u{e9}",
+        ];
+        for name in names {
+            let git = std::process::Command::new("git")
+                .args(["check-ref-format", "--branch", name])
+                .output()
+                .expect("git runs")
+                .status
+                .success();
+            assert_eq!(
+                branch_name_problem(name).is_none(),
+                git,
+                "{name:?}: ours {:?}, git accepts={git}",
+                branch_name_problem(name)
+            );
+        }
+        let error = create_worktree_with(Path::new("/nonexistent"), "pee poo", &Tools::system())
+            .expect_err("refused");
+        assert_eq!(
+            error,
+            "'pee poo' is not a valid branch name: it contains a space."
+        );
+    }
+
+    #[test]
+    fn a_tool_failure_reason_is_its_first_line() {
+        assert_eq!(
+            first_line("\n  fatal: bad name\nhint: try again\n"),
+            "fatal: bad name"
+        );
+        assert_eq!(first_line(""), "");
+    }
     use std::process::Command;
 
     impl Tools {
