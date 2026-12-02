@@ -590,3 +590,46 @@ fn exclusive_copy_creates_the_file_with_the_source_mode() {
         assert_eq!(got, mode, "{name}");
     }
 }
+
+/// Writes part of the file, then fails, as a full disk or an I/O error would.
+fn half_then_fail(_: &mut std::fs::File, output: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::Write;
+    output.write_all(b"half")?;
+    Err(std::io::Error::other("disk full"))
+}
+
+/// A single-file paste that fails after creating its target leaves no
+/// truncated file and says what it removed. It runs the production chain end
+/// to end: the Explorer's paste, the worker job, the copy and its cleanup
+/// (stint 1510).
+#[test]
+fn single_file_copy_failing_mid_write_removes_its_partial_file() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let source = src.path().join("source.txt");
+    std::fs::write(&source, b"the whole file").expect("write source");
+    let mut view = FileBrowserView::new(dst.path().to_path_buf());
+    view.operation_clipboard = Some(FileOperationClipboard {
+        operation: FileOperation::Copy,
+        paths: vec![source.clone()],
+    });
+    view.bytes_for_jobs = super::copy::ByteCopy {
+        clone: super::copy::no_clone,
+        contents: half_then_fail,
+    };
+    let err = view
+        .paste_into_current_dir()
+        .expect_err("the byte copy fails part way");
+    assert!(
+        view.last_operation_thread
+            .is_some_and(|thread| thread != std::thread::current().id()),
+        "the copy ran on the operation worker"
+    );
+    assert!(
+        names_in(dst.path()).is_empty(),
+        "no partial file is left behind"
+    );
+    assert!(err.contains("disk full"), "{err}");
+    assert!(err.contains("Removed the partial copy"), "{err}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the whole file");
+}

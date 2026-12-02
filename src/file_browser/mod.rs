@@ -7104,32 +7104,6 @@ mod tests {
         );
     }
 
-    /// A single-file copy that fails after creating its target leaves no
-    /// truncated file and says what it removed. The byte copy writes part of
-    /// the file, then fails, as a full disk or an I/O error would.
-    #[test]
-    fn single_file_copy_failing_mid_write_removes_its_partial_file() {
-        fn half_then_fail(_: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-            use std::io::Write;
-            output.write_all(b"half")?;
-            Err(std::io::Error::other("disk full"))
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("source.txt");
-        std::fs::write(&source, b"the whole file").expect("write source");
-        let target = dir.path().join("copy.txt");
-        let bytes = copy::ByteCopy {
-            clone: copy::no_clone,
-            contents: half_then_fail,
-        };
-        let Err(PasteStepError::Failed(err)) = copy::copy_to_new_path(bytes, &source, &target)
-        else {
-            panic!("the byte copy fails part way");
-        };
-        assert!(!target.exists(), "no partial file is left behind");
-        assert!(err.contains("Removed the partial copy"), "{err}");
-    }
-
     /// The cleanup guard: when the copy fails before creating its target
     /// (here the target already exists as a real folder), nothing is removed.
     /// Without the `created` guard in `copy_to_new_path`, this deletes the
