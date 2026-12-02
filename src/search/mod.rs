@@ -1253,6 +1253,9 @@ enum WorkerCommand {
         query: String,
         invalidate_corpus: bool,
     },
+    /// The folder changed: the worker's cached walk no longer describes it.
+    /// Ordered with `Run` on the one channel, so coalescing cannot lose it.
+    Invalidate,
 }
 
 enum WorkerUpdate {
@@ -1290,6 +1293,9 @@ pub struct SearchSession {
     active_hidden: HiddenPolicy,
     active_query: String,
     cached_corpus: Option<(PathBuf, HiddenPolicy, Arc<Vec<WalkEntry>>)>,
+    /// A walk answering a run older than this started before the last
+    /// `invalidate_cache` and may describe the folder as it was.
+    corpus_floor_generation: u64,
     hits: Vec<SearchHit>,
     scanning: bool,
 }
@@ -1311,6 +1317,7 @@ impl SearchSession {
             active_hidden: HiddenPolicy::SkipHidden,
             active_query: String::new(),
             cached_corpus: None,
+            corpus_floor_generation: 0,
             hits: Vec::new(),
             scanning: false,
         }
@@ -1335,9 +1342,15 @@ impl SearchSession {
         }
     }
 
-    /// Invalidate the cached directory walk so the next search re-walks disk.
+    /// The folder changed: drop the cached directory walk, here and on the
+    /// worker, so the next query re-walks disk. The walk runs on the worker
+    /// at that next query, not now.
     pub fn invalidate_cache(&mut self) {
         self.cached_corpus = None;
+        self.corpus_floor_generation = self.generation.load(Ordering::SeqCst) + 1;
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(WorkerCommand::Invalidate);
+        }
     }
 
     /// Cancel any in-flight background work and clear results.
@@ -1368,7 +1381,10 @@ impl SearchSession {
                     scanning_content,
                 } => {
                     // Always keep the latest walked corpus if it matches our active root/hidden.
-                    if self.active_root.as_ref() == Some(&root) && self.active_hidden == hidden {
+                    if self.active_root.as_ref() == Some(&root)
+                        && self.active_hidden == hidden
+                        && generation >= self.corpus_floor_generation
+                    {
                         self.cached_corpus = Some((root, hidden, corpus));
                     }
                     if generation == current_gen {
@@ -1486,18 +1502,29 @@ fn search_worker_loop(
     let mut cached_corpus: Option<(PathBuf, HiddenPolicy, Arc<Vec<WalkEntry>>)> = None;
 
     while let Ok(mut cmd) = cmd_rx.recv() {
-        // Coalesce rapid updates: drain to the newest queued command.
-        while let Ok(newer) = cmd_rx.try_recv() {
-            cmd = newer;
+        // Coalesce rapid updates: drain to the newest queued run, applying
+        // every invalidation passed on the way.
+        let mut newest_run = None;
+        loop {
+            match cmd {
+                WorkerCommand::Invalidate => cached_corpus = None,
+                run @ WorkerCommand::Run { .. } => newest_run = Some(run),
+            }
+            match cmd_rx.try_recv() {
+                Ok(newer) => cmd = newer,
+                Err(_) => break,
+            }
         }
-
-        let WorkerCommand::Run {
+        let Some(WorkerCommand::Run {
             generation: my_gen,
             root,
             hidden,
             query,
             invalidate_corpus,
-        } = cmd;
+        }) = newest_run
+        else {
+            continue;
+        };
 
         if generation.load(Ordering::Relaxed) != my_gen {
             continue;

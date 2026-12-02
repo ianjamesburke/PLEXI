@@ -946,6 +946,9 @@ impl FileBrowserView {
 
     fn request_listing(&mut self) {
         log::debug!("file_browser: listing requested cwd={}", self.cwd.display());
+        // Every event that refreshes the listing (watcher, the Explorer's own
+        // jobs, navigation) also retires the walk search ranks over.
+        self.search_session.invalidate_cache();
         self.listing_task.request(self.cwd.clone());
     }
 
@@ -1595,6 +1598,8 @@ impl FileBrowserView {
 
     fn enter_search(&mut self) {
         if !self.in_search {
+            // Subfolders send no events, so each search starts on a fresh walk.
+            self.search_session.invalidate_cache();
             self.in_search = true;
             self.search_focus_pending = true;
             log::info!("file_browser: entering search mode");
@@ -3857,7 +3862,6 @@ impl FileBrowserView {
         }
         match &self.watch {
             Some((_, watch)) if watch.take_changed() => {
-                self.search_session.invalidate_cache();
                 self.refresh_after_external_change();
                 true
             }
@@ -6506,6 +6510,112 @@ mod tests {
         panic!(
             "search worker did not settle for query {:?}",
             app.search_query
+        );
+    }
+
+    /// Run one search the way the search bar does, to its final phase, and
+    /// return the hit paths relative to the folder.
+    fn search_hits(
+        app: &mut FileBrowserView,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+        query: &str,
+    ) -> Vec<String> {
+        app.enter_search();
+        app.search_query = query.to_string();
+        app.refilter();
+        settle_search(app, wake, |_| true);
+        let hits = app
+            .search_session
+            .hits()
+            .iter()
+            .map(|hit| hit.rel_path.clone())
+            .collect();
+        app.exit_search();
+        hits
+    }
+
+    fn stale_search_app() -> (
+        FileBrowserView,
+        tempfile::TempDir,
+        std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
+        std::fs::write(dir.path().join("sub").join("old.txt"), b"oldtoken here\n")
+            .expect("write old.txt");
+        let mut app = FileBrowserView::new(dir.path().to_path_buf());
+        app.settle();
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
+            std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
+        // The first search builds the walk that later searches must not trust.
+        assert_eq!(search_hits(&mut app, &wake, "old"), vec!["sub/old.txt"]);
+        (app, dir, wake)
+    }
+
+    #[test]
+    fn search_finds_files_and_folders_created_after_the_first_search() {
+        let (mut app, dir, wake) = stale_search_app();
+        std::fs::write(dir.path().join("zebra.txt"), b"z").expect("write zebra");
+        std::fs::create_dir(dir.path().join("cutdst")).expect("mkdir cutdst");
+        // Production learns of the change from the watcher, then relists.
+        app.refresh_after_external_change();
+        app.settle();
+
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.txt"]);
+        assert_eq!(search_hits(&mut app, &wake, "cutd"), vec!["cutdst"]);
+    }
+
+    #[test]
+    fn search_follows_a_relist_without_the_watcher() {
+        // The Explorer's own jobs (New File, paste, duplicate) relist through
+        // `refresh`; nothing else tells the search.
+        let (mut app, dir, wake) = stale_search_app();
+        std::fs::write(dir.path().join("zebra.txt"), b"z").expect("write zebra");
+        app.refresh();
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.txt"]);
+    }
+
+    #[test]
+    fn search_finds_files_made_by_the_explorers_own_new_file_and_duplicate() {
+        let (mut app, _dir, wake) = stale_search_app();
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/new-file", &scope, &["zebra.rs".to_owned()])
+            .expect("New File");
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.rs"]);
+
+        let zebra = app.cwd.join("zebra.rs");
+        let copies = app.duplicate_paths(vec![zebra]).expect("duplicate");
+        assert_eq!(copies.len(), 1);
+        let copy_name = copies[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(search_hits(&mut app, &wake, "zebra").contains(&copy_name));
+    }
+
+    #[test]
+    fn search_uses_new_contents_and_forgets_deleted_files() {
+        let (mut app, dir, wake) = stale_search_app();
+        let old = dir.path().join("sub").join("old.txt");
+        std::fs::write(&old, b"freshtoken only\n").expect("rewrite old.txt");
+        app.refresh_after_external_change();
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "freshtoken"), vec!["sub/old.txt"]);
+        assert!(search_hits(&mut app, &wake, "oldtoken").is_empty());
+
+        std::fs::remove_file(&old).expect("remove old.txt");
+        app.refresh();
+        app.settle();
+        assert!(search_hits(&mut app, &wake, "old").is_empty());
+    }
+
+    #[test]
+    fn search_entered_again_walks_subfolders_nobody_watches() {
+        let (mut app, dir, wake) = stale_search_app();
+        // A change below the watched folder produces no event and no relist.
+        std::fs::write(dir.path().join("sub").join("deepzebra.txt"), b"z").expect("write deep");
+        assert_eq!(
+            search_hits(&mut app, &wake, "deepzebra"),
+            vec!["sub/deepzebra.txt"]
         );
     }
 
