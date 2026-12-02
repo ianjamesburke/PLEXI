@@ -909,6 +909,54 @@ fn the_outside_alternatives_to_pane_wait_answer_an_outside_caller() {
     }
 }
 
+/// Stint 1936: `pane state` is observation, not a boundary (`VerbPolicy::Operator`),
+/// so a pane of another context reads an Explorer's folder and selection exactly
+/// as it reads an editor's `path`. The Explorer adds no leak; a caller in any
+/// context could list the same paths from its own shell.
+#[test]
+fn pane_state_serves_an_explorer_to_a_pane_of_another_context() {
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().canonicalize().expect("canonical");
+    std::fs::write(folder.join("only.txt"), b"x").expect("write");
+    let before: std::collections::HashSet<u64> = h.app.windows[0].panes.keys().copied().collect();
+    h.app.open_builtin_view_pane(
+        Box::new(crate::file_browser::FileBrowserView::new(folder.clone())),
+        crate::app::permissions::PluginPermissions::builtin(),
+        folder.clone(),
+        None,
+        None,
+        None,
+    );
+    h.run_frames(2);
+    let explorer = *h.app.windows[0]
+        .panes
+        .keys()
+        .find(|id| !before.contains(id))
+        .expect("the new Explorer pane");
+    let (foreign, foreign_context) = h
+        .app
+        .spawn_agent_worker_pane(
+            "elsewhere", "script", "sleep 30", "", Some("other-context"), false,
+            Some(caller), None, None, None, false, None,
+        )
+        .unwrap();
+    assert_ne!(foreign_context, h.app.windows[0].context_id);
+    let request = serde_json::json!({"type": "get_pane_state", "pane_id": explorer});
+    for peer in [pane_witness(&h, foreign), outside()] {
+        let reply = send(&mut h, request.clone(), Some(peer));
+        let state = &reply["app_state"];
+        assert_eq!(state["kind"], "file_browser", "{reply}");
+        assert_eq!(state["folder"], folder.to_string_lossy().as_ref(), "{reply}");
+        assert_eq!(
+            state["selected_paths"],
+            serde_json::json!([folder.join("only.txt")]),
+            "{reply}"
+        );
+    }
+}
+
 // ── SOCKET_OPERATIONS: one row per socket operation ──────────────────────
 
 use crate::app::socket_policy::{

@@ -22,6 +22,15 @@ pub(super) enum JobKind {
 }
 
 impl JobKind {
+    /// The name `plexi pane state` reports.
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Cut => "cut",
+            Self::Duplicate => "duplicate",
+        }
+    }
+
     /// What the status bar says while it runs.
     pub(super) fn running(self) -> &'static str {
         match self {

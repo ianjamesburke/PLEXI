@@ -10,6 +10,8 @@ pub mod intent;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]
+mod state_tests;
+#[cfg(test)]
 mod worker_tests;
 
 /// Re-exported so the host open resolver (`plugin::canvas_bindings`) can use the
@@ -970,6 +972,44 @@ impl FileBrowserView {
         self.selected = 0;
         self.listing_select = select;
         self.refresh();
+    }
+
+    /// What `plexi pane state` shows: the folder, the selection, the mode and
+    /// the operation in flight. Read-only; paths are absolute and unfiltered,
+    /// as the text editor's `path` is (`socket_policy::VerbPolicy::Operator`).
+    fn explorer_state(&self) -> serde_json::Value {
+        let mode = if self.pending_operation.is_some() {
+            "confirm_trash"
+        } else if self.rename_path.is_some() {
+            "rename"
+        } else if self.in_palette {
+            "command_palette"
+        } else if self.in_search {
+            "searching"
+        } else {
+            "browsing"
+        };
+        let pending_trash = self.pending_operation.as_ref().map(|operation| match operation {
+            PendingFileOperation::MoveToTrash { paths } => paths,
+        });
+        let selected = self.selected_paths();
+        serde_json::json!({
+            "kind": "file_browser",
+            "folder": self.cwd,
+            "mode": mode,
+            "search_query": self.in_search.then_some(&self.search_query),
+            "loading": self.is_loading(),
+            "entry_count": self.entries.len(),
+            "selected_count": selected.len(),
+            "selected_paths": selected,
+            "pending_trash": pending_trash,
+            "operation": {
+                "running": self.operation_running().map(JobKind::as_str),
+                "items": self.running_job.map(|(_, count)| count),
+                "note": self.status_note(),
+            },
+            "error": self.listing_error.as_ref().or(self.error.as_ref()),
+        })
     }
 
     /// The folder shown is still being read.
@@ -4451,6 +4491,10 @@ impl FileBrowserView {
 }
 
 impl View for FileBrowserView {
+    fn semantic_state(&self) -> Option<serde_json::Value> {
+        Some(self.explorer_state())
+    }
+
     fn service_external(
         &mut self,
         wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
