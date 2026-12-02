@@ -662,8 +662,8 @@ mod tests {
     use super::*;
     use crate::testing::HostHarness;
 
-    fn read(path: &std::path::Path) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    fn read(token: &str) -> Value {
+        crate::testing::reply::json(token)
     }
 
     #[test]
@@ -824,7 +824,7 @@ mod tests {
                 h.inject_ipc(plexi_protocol::HostRequest::AgentAsk {
                     pane_id: child,
                     question: "Need anything else?".into(),
-                    response_file: root.join("ask.json").to_string_lossy().into_owned(),
+                    response_file: crate::testing::reply::expect("ask"),
                 });
                 h.hidden_frame();
             }
@@ -896,7 +896,7 @@ mod tests {
 
 
         );
-        let response = root.join("handoff.json");
+        let response = crate::testing::reply::expect("handoff");
         h.app
             .start_agent_tool_call(AgentCallRequest {
                 role: "writer",
@@ -907,7 +907,7 @@ mod tests {
                 worktree: None,
                 asynchronous: false,
                 handoff: true,
-                response_file: response.to_str().unwrap(),
+                response_file: response.as_str(),
             })
             .unwrap();
         assert_eq!(read(&response)["ok"], true);
@@ -960,7 +960,7 @@ mod tests {
 
         );
         let before = h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
-        let response = root.join("handoff.json");
+        let response = crate::testing::reply::expect("handoff");
         let error = h
             .app
             .start_agent_tool_call(AgentCallRequest {
@@ -972,7 +972,7 @@ mod tests {
                 worktree: None,
                 asynchronous: false,
                 handoff: true,
-                response_file: response.to_str().unwrap(),
+                response_file: response.as_str(),
             })
             .unwrap_err();
         assert!(error.contains("handoff completion"), "{error}");
@@ -1013,7 +1013,7 @@ mod tests {
 
 
         );
-        let reply = root.join("message.json");
+        let reply = crate::testing::reply::expect("message");
         // A credential another pane holds proves nothing about this caller.
         let foreign = monitor.issue_credential(Some(child), "agent:other");
         assert!(h
@@ -1026,7 +1026,7 @@ mod tests {
                     credential: Some(&foreign),
                 },
                 true,
-                reply.to_str().unwrap()
+                reply.as_str()
             )
             .is_err());
         h.app
@@ -1038,10 +1038,10 @@ mod tests {
                     credential: Some(&token),
                 },
                 true,
-                reply.to_str().unwrap(),
+                reply.as_str(),
             )
             .unwrap();
-        assert!(!reply.exists());
+        assert!(!crate::testing::reply::answered(&reply));
         assert_eq!(
             h.app.pane_mailboxes[&child].back().unwrap().payload,
             "answer"
@@ -1082,35 +1082,35 @@ mod tests {
             .any(|p| matches!(p, crate::host::pane::Pane::Portal(_))));
         h.app.agent_tool_children.insert(child, Some(parent));
         let root = h.workspace_root();
-        let call_reply = root.join("call.json");
+        let call_reply = crate::testing::reply::expect("call");
         h.app
-            .park_agent_tool_wait(child, call_reply.to_str().unwrap());
-        let done_reply = root.join("done.json");
+            .park_agent_tool_wait(child, call_reply.as_str());
+        let done_reply = crate::testing::reply::expect("done");
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id: child,
             result: Some("{\"wrong\":1}".into()),
             summary: None,
-            response_file: done_reply.to_string_lossy().into_owned(),
+            response_file: done_reply.clone(),
         });
         h.hidden_frame();
         assert_eq!(read(&done_reply)["error_code"], "invalid_result");
-        assert!(!call_reply.exists());
+        assert!(!crate::testing::reply::answered(&call_reply));
         h.inject_ipc(plexi_protocol::HostRequest::AgentAsk {
             pane_id: child,
             question: "Which branch?".into(),
-            response_file: root.join("ask.json").to_string_lossy().into_owned(),
+            response_file: crate::testing::reply::expect("ask"),
         });
         h.hidden_frame();
         assert_eq!(read(&call_reply)["status"], "question");
         assert_eq!(read(&call_reply)["question"], "Which branch?");
-        let completion = root.join("completion.json");
+        let completion = crate::testing::reply::expect("completion");
         h.app
-            .park_agent_tool_wait(child, completion.to_str().unwrap());
+            .park_agent_tool_wait(child, completion.as_str());
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id: child,
             result: Some("{\"ok\":true}".into()),
             summary: Some("Verified".into()),
-            response_file: done_reply.to_string_lossy().into_owned(),
+            response_file: done_reply.clone(),
         });
         h.hidden_frame();
         let result = read(&completion);

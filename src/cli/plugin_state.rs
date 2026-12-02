@@ -512,13 +512,13 @@ mod tests {
         let stale = h.app.router.active().root.clone();
         let current = tempdir().unwrap();
         h.app.set_context_root(current.path().to_path_buf(), None);
-        let reply_path = h.profile_dir().join("pane-scope.json");
+        let reply_path = crate::testing::reply::expect("pane-scope");
         h.inject_ipc(plexi_protocol::HostRequest::GetPaneInfo {
             pane_id: pane,
-            response_file: reply_path.to_string_lossy().into_owned(),
+            response_file: reply_path.clone(),
         });
         h.hidden_frame();
-        let reply = std::fs::read(&reply_path).unwrap();
+        let reply = crate::testing::reply::text(&reply_path).into_bytes();
         let socket = h.profile_dir().join("scope.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();

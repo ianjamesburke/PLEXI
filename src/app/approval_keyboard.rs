@@ -743,17 +743,17 @@ mod tests {
         }
         h.app.agent_attention.pending_os.clear();
 
-        let done_reply = root.join("done.json");
+        let done_reply = crate::testing::reply::expect("done");
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id,
             result: Some("{\"answer\":\"42\"}".into()),
             summary: Some("Audit complete".into()),
-            response_file: done_reply.to_string_lossy().into_owned(),
+            response_file: done_reply.clone(),
         });
         h.hidden_frame();
 
         let reply: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&done_reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&done_reply).unwrap()).unwrap();
         assert_eq!(reply["ok"], true);
         let md_path = std::path::PathBuf::from(reply["result_path"].as_str().unwrap());
         let json_path = std::path::PathBuf::from(reply["json_path"].as_str().unwrap());
@@ -876,12 +876,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        let child_reply = root.join("child_done.json");
+        let child_reply = crate::testing::reply::expect("child_done");
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id: child,
             result: Some("{\"sub\":1}".into()),
             summary: Some("Child done".into()),
-            response_file: child_reply.to_string_lossy().into_owned(),
+            response_file: child_reply.clone(),
         });
         h.hidden_frame();
         assert!(

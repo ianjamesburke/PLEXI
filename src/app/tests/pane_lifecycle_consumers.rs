@@ -539,7 +539,7 @@ fn a_result_sent_before_the_exit_is_not_lost_to_it() {
         let _shell = crate::host::shell::set_test_shell_override(script.to_string_lossy());
         h.add_focused_terminal()
     };
-    let reply = dir.path().join("result.json");
+    let reply = crate::testing::reply::expect("result");
     h.inject_ipc(
         serde_json::from_value(json!({"type":"pane_result_read","pane_id":pane,"wait":true,
             "timeout_secs":600.0,"response_file":reply}))
@@ -571,7 +571,7 @@ fn a_result_sent_before_the_exit_is_not_lost_to_it() {
     h.app.drain_pty_events();
     let ctx = h.app.ctx.clone();
     h.app.service_pending_result_waits(&ctx);
-    let read: Value = serde_json::from_slice(&std::fs::read(&reply).expect("the result")).unwrap();
+    let read: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
     assert_eq!(read, json!({"verdict":"PASS"}));
 }
 

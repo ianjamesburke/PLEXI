@@ -180,14 +180,14 @@ fn osc(h: &mut HostHarness, pane: u64, state: &str) {
 }
 
 fn reply(h: &mut HostHarness, name: &str, request: impl FnOnce(String) -> HostRequest) -> Value {
-    let path = crate::rpc::response_file_in(h.profile_dir(), name, "json");
-    h.inject_ipc(request(path.clone()));
+    let token = crate::testing::reply::expect(name);
+    h.inject_ipc(request(token.clone()));
     h.hidden_frame();
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    crate::testing::reply::json(&token)
 }
 
 fn ask(h: &mut HostHarness, pane_id: u64) -> Value {
-    let path = crate::rpc::response_file_in(h.profile_dir(), "ask", "json");
+    let path = crate::testing::reply::expect("ask");
     h.inject_from_pane(
         pane_id,
         HostRequest::AgentAsk {
@@ -197,11 +197,11 @@ fn ask(h: &mut HostHarness, pane_id: u64) -> Value {
         },
     );
     h.hidden_frame();
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    serde_json::from_str(&crate::testing::reply::text(&path)).unwrap()
 }
 
 fn done(h: &mut HostHarness, pane_id: u64) {
-    let path = crate::rpc::response_file_in(h.profile_dir(), "done", "json");
+    let path = crate::testing::reply::expect("done");
     h.inject_from_pane(
         pane_id,
         HostRequest::AgentDone {
@@ -334,7 +334,7 @@ fn a_message_from_the_starting_shell_answers_the_question(reporter: Reporter) {
     reporter.report(&mut h, pane, Moment::TurnStart, "");
     ask(&mut h, pane);
     assert_eq!(open_questions(&h).len(), 1, "{reporter:?}");
-    let path = crate::rpc::response_file_in(h.profile_dir(), "message", "json");
+    let path = crate::testing::reply::expect("message");
     h.inject_from_pane(
         shell,
         HostRequest::AgentMessage {
@@ -346,7 +346,7 @@ fn a_message_from_the_starting_shell_answers_the_question(reporter: Reporter) {
         },
     );
     h.hidden_frame();
-    let sent = std::fs::read_to_string(path).unwrap();
+    let sent = crate::testing::reply::read_to_string(&path).unwrap();
     assert!(sent.contains("\"ok\":true"), "{sent}");
     assert!(open_questions(&h).is_empty(), "{reporter:?}");
     assert_eq!(listed(&mut h, pane), "working", "{reporter:?}");
@@ -411,7 +411,7 @@ fn a_claude_question_reads_waiting_through_a_sibling_tools_report() {
     pre["tool_use_id"] = json!("toolu_015sfZe7qQJm5a7UZnFvtnHY");
     Reporter::Claude.report(&mut h, pane, Moment::TurnStart, "");
     for payload in [&pre, &permission] {
-        let path = crate::rpc::response_file_in(h.profile_dir(), "claude-hook", "json");
+        let path = crate::testing::reply::expect("claude-hook");
         h.app
             .handle_needs_you_api("claude_hook", payload, &origin, &path);
     }
@@ -654,7 +654,7 @@ fn pane_new_agent(h: &mut HostHarness, caller: u64) -> u64 {
         .iter()
         .flat_map(|w| w.panes.keys().copied())
         .collect();
-    let path = crate::rpc::response_file_in(h.profile_dir(), "spawn", "json");
+    let path = crate::testing::reply::expect("spawn");
     h.inject_from_pane(
         caller,
         serde_json::from_value(json!({
@@ -723,7 +723,7 @@ fn a_worker_asks_its_parent_only_while_that_agent_is_live() {
         let mut h = HostHarness::new();
         let lead = h.add_focused_terminal();
         Reporter::Claude.report(&mut h, lead, Moment::TurnStart, "");
-        let path = crate::rpc::response_file_in(h.profile_dir(), "agent-spawn", "json");
+        let path = crate::testing::reply::expect("agent-spawn");
         h.inject_from_pane(
             lead,
             HostRequest::AgentSpawn {
@@ -744,7 +744,7 @@ fn a_worker_asks_its_parent_only_while_that_agent_is_live() {
             },
         );
         h.hidden_frame();
-        let spawned: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let spawned: Value = serde_json::from_str(&crate::testing::reply::text(&path)).unwrap();
         let pane = spawned["pane_id"]
             .as_u64()
             .unwrap_or_else(|| panic!("{spawned}"));

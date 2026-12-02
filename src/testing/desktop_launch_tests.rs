@@ -2,10 +2,7 @@
 //! from who acted. A person at the desktop opens it as themselves, whatever
 //! pane had focus. Input injected through the command socket never does.
 
-use super::harness_tests::{
-    agent_spawn_reply, pane_total, read_json_response, researcher_history_record, seed_pi_session,
-    use_inert_agent_shell, AgentFocusFixture,
-};
+use super::harness_tests::{agent_spawn_reply, pane_total, researcher_history_record, seed_pi_session, use_inert_agent_shell, AgentFocusFixture};
 use super::*;
 use crate::broker::pane_authority::{PaneAuthority, Provenance};
 use plexi_host_model::picker::{InputOrigin, PickerCommand, AGENTS_SOURCE};
@@ -215,7 +212,7 @@ fn an_agent_opened_by_injected_pane_input_stays_sealed() {
     let reply = agent_spawn_reply(&request);
     desk.h.inject_from_pane(pane, request);
     desk.h.run_frames(2);
-    let child = read_json_response(&reply)["pane_id"]
+    let child = crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("child");
     assert_sealed_under(&desk.h, child, pane);
@@ -306,7 +303,7 @@ fn an_agent_spawned_child_keeps_its_parent() {
     let reply = agent_spawn_reply(&request);
     desk.h.inject_from_pane(parent, request);
     desk.h.run_frames(2);
-    let child = read_json_response(&reply)["pane_id"]
+    let child = crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("child");
     let grant = grant(&desk.h, child);

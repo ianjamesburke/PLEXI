@@ -6,7 +6,6 @@
 //! `waiting_for_permission` immediately; the finished outcome overwrites
 //! that same file and is also available from `--status-for`.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -107,19 +106,17 @@ impl AiBroker for AskingBroker {
     }
 }
 
-fn response_path() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("assistant-send.json");
-    (dir, path)
+fn response_token() -> String {
+    crate::testing::reply::expect("assistant-send")
 }
 
-fn submit(h: &HostHarness, path: &Path, request_id: &str, text: &str) {
-    submit_to(h, path, request_id, text, Some("phone-session"), false);
+fn submit(h: &HostHarness, token: &str, request_id: &str, text: &str) {
+    submit_to(h, token, request_id, text, Some("phone-session"), false);
 }
 
 fn submit_to(
     h: &HostHarness,
-    path: &Path,
+    token: &str,
     request_id: &str,
     text: &str,
     conversation_id: Option<&str>,
@@ -128,7 +125,7 @@ fn submit_to(
     h.inject_ipc(HostRequest::SubmitAssistantTurn {
         text: text.to_string(),
         request_id: request_id.to_string(),
-        response_file: path.to_string_lossy().into_owned(),
+        response_file: token.to_string(),
         pane_id: None,
         context_id: None,
         conversation_id: conversation_id.map(str::to_string),
@@ -139,11 +136,11 @@ fn submit_to(
     });
 }
 
-fn status_for(h: &HostHarness, path: &Path, request_id: &str, turn_id: &str) {
+fn status_for(h: &HostHarness, token: &str, request_id: &str, turn_id: &str) {
     h.inject_ipc(HostRequest::SubmitAssistantTurn {
         text: String::new(),
         request_id: request_id.to_string(),
-        response_file: path.to_string_lossy().into_owned(),
+        response_file: token.to_string(),
         pane_id: None,
         context_id: None,
         conversation_id: None,
@@ -154,10 +151,10 @@ fn status_for(h: &HostHarness, path: &Path, request_id: &str, turn_id: &str) {
     });
 }
 
-fn pump_until_file(h: &mut HostHarness, path: &Path) -> String {
+fn pump_until_reply(h: &mut HostHarness, token: &str) -> String {
     let started = Instant::now();
     loop {
-        if let Ok(body) = std::fs::read_to_string(path) {
+        if let Ok(body) = crate::testing::reply::read_to_string(token) {
             if !body.is_empty() {
                 return body;
             }
@@ -165,8 +162,7 @@ fn pump_until_file(h: &mut HostHarness, path: &Path) -> String {
         h.hidden_frame();
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "timed out waiting for assistant send JSON at {}",
-            path.display()
+            "timed out waiting for assistant send JSON at {token}"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -188,9 +184,9 @@ fn assistant_send_json_returns_turn_id_and_stub_reply() {
     });
     let mut h = HostHarness::new();
     h.add_assistant_pane_with_broker(0, broker.clone());
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-1", "hello from the phone");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-1", "hello from the phone");
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["request_id"], "phone-1");
     assert_eq!(value["state"], "succeeded");
@@ -228,9 +224,9 @@ fn assistant_send_does_not_attribute_a_concurrent_desktop_turn() {
         .clone()
         .expect("desktop turn id");
 
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-1", "from the phone");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-1", "from the phone");
+    let body = pump_until_reply(&mut h, &token);
     assert!(
         !*gate.ready.lock().unwrap(),
         "the phone reply must not wait for the desktop turn"
@@ -258,9 +254,9 @@ fn assistant_send_json_surfaces_provider_error() {
     });
     let mut h = HostHarness::new();
     h.add_assistant_pane_with_broker(0, broker);
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-err", "hello");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-err", "hello");
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["request_id"], "phone-err");
     assert_eq!(value["state"], "failed");
@@ -290,9 +286,9 @@ fn assistant_send_returns_pending_permission_without_hanging() {
             source: None,
         });
     }
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-wait", "please do the thing");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-wait", "please do the thing");
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["request_id"], "phone-wait");
     assert_eq!(value["state"], "waiting_for_permission");
@@ -310,9 +306,9 @@ fn assistant_send_returns_pending_permission_without_hanging() {
 fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
     let mut h = HostHarness::new();
     let pane = h.add_assistant_pane_with_broker(0, Arc::new(AskingBroker));
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-ask", "write a file");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-ask", "write a file");
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["state"], "waiting_for_permission");
     assert_eq!(value["status"], "waiting for approval on desktop");
@@ -333,9 +329,9 @@ fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
         .prompt_line();
     assert!(prompt.contains("requested from a CLI turn"), "{prompt}");
 
-    let (_dir, next_path) = response_path();
-    submit(&h, &next_path, "phone-next", "while the sheet is up");
-    let next = pump_until_file(&mut h, &next_path);
+    let next_token = response_token();
+    submit(&h, &next_token, "phone-next", "while the sheet is up");
+    let next = pump_until_reply(&mut h, &next_token);
     let next: serde_json::Value = serde_json::from_str(&next).unwrap();
     assert_eq!(next["request_id"], "phone-next");
     assert_eq!(next["state"], "waiting_for_permission");
@@ -352,7 +348,7 @@ fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
     );
     // The first write was the fast ack. The finished turn overwrites that
     // file so a reader waiting on it sees the outcome.
-    let after = pump_until_terminal(&path);
+    let after = pump_until_terminal(&token);
     assert_eq!(after["state"], "failed");
     assert!(
         after["error"].as_str().unwrap_or("").contains("denied"),
@@ -378,10 +374,10 @@ fn assistant_send_reports_when_its_own_turn_hits_a_permission_prompt() {
     );
 }
 
-fn pump_until_terminal(path: &Path) -> serde_json::Value {
+fn pump_until_terminal(token: &str) -> serde_json::Value {
     let started = Instant::now();
     loop {
-        if let Ok(body) = std::fs::read_to_string(path) {
+        if let Ok(body) = crate::testing::reply::read_to_string(token) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
                 if value["state"] != "waiting_for_permission" {
                     return value;
@@ -390,7 +386,7 @@ fn pump_until_terminal(path: &Path) -> serde_json::Value {
         }
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "phone reply file stayed on the fast approval ack"
+            "phone reply stayed on the fast approval ack"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -399,9 +395,9 @@ fn pump_until_terminal(path: &Path) -> serde_json::Value {
 fn poll_until_settled(h: &mut HostHarness, turn_id: &str) -> serde_json::Value {
     let started = Instant::now();
     loop {
-        let (_dir, path) = response_path();
-        status_for(h, &path, "poll", turn_id);
-        let body = pump_until_file(h, &path);
+        let token = response_token();
+        status_for(h, &token, "poll", turn_id);
+        let body = pump_until_reply(h, &token);
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         if value["state"] != "waiting_for_permission" {
             return value;
@@ -418,9 +414,9 @@ fn poll_until_settled(h: &mut HostHarness, turn_id: &str) -> serde_json::Value {
 fn assistant_send_status_poll_returns_the_reply_after_desktop_approval() {
     let mut h = HostHarness::new();
     let pane = h.add_assistant_pane_with_broker(0, Arc::new(AskingBroker));
-    let (_dir, path) = response_path();
-    submit(&h, &path, "phone-allow", "write a file");
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit(&h, &token, "phone-allow", "write a file");
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     let turn_id = value["turn_id"].as_str().unwrap().to_string();
     assert_eq!(value["pending_request_id"], turn_id);
@@ -481,16 +477,16 @@ fn assistant_send_keeps_phone_turns_out_of_the_desktop_transcript() {
             .push(Turn::now(TurnRole::Assistant, "played e4".to_string()));
     }
 
-    let (_dir, path) = response_path();
+    let token = response_token();
     submit_to(
         &h,
-        &path,
+        &token,
         "phone-pong",
         "reply PONG",
         Some("phone-session"),
         false,
     );
-    let body = pump_until_file(&mut h, &path);
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["state"], "succeeded");
     assert_eq!(value["reply"], "echo:reply PONG");
@@ -505,16 +501,16 @@ fn assistant_send_keeps_phone_turns_out_of_the_desktop_transcript() {
         .iter()
         .all(|turn| !turn.text.contains("PONG")));
 
-    let (_dir, path) = response_path();
+    let token = response_token();
     submit_to(
         &h,
-        &path,
+        &token,
         "phone-next",
         "what did I say",
         Some("phone-session"),
         false,
     );
-    let body = pump_until_file(&mut h, &path);
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["conversation_id"], "phone-session");
     let second = broker.seen.lock().unwrap()[1].join("\n");
@@ -541,9 +537,9 @@ fn assistant_send_desktop_opt_in_uses_the_desktop_transcript() {
             .turns
             .push(Turn::now(TurnRole::Assistant, "played e4".to_string()));
     }
-    let (_dir, path) = response_path();
-    submit_to(&h, &path, "phone-join", "reply PONG", None, true);
-    let body = pump_until_file(&mut h, &path);
+    let token = response_token();
+    submit_to(&h, &token, "phone-join", "reply PONG", None, true);
+    let body = pump_until_reply(&mut h, &token);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["reply"], "echo:reply PONG");
     let seen = broker.seen.lock().unwrap()[0].join("\n");

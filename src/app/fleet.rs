@@ -1275,12 +1275,12 @@ mod attention_tests {
         let other = h.add_test_pane();
         h.focus_pane(other);
         let dir = tempfile::tempdir().unwrap();
-        let response = dir.path().join("next.json");
+        let response = crate::testing::reply::expect("next");
         h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::AgentNext {
-            response_file: response.to_string_lossy().into_owned(),
+            response_file: response.clone(),
         });
         let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&response)).unwrap();
         assert_eq!(value["pane_id"], id);
         assert_eq!(h.app.fleet_focused_pane(), Some(id));
     }
@@ -1394,12 +1394,12 @@ mod attention_tests {
         );
 
         let dir = tempfile::tempdir().unwrap();
-        let response = dir.path().join("next.json");
+        let response = crate::testing::reply::expect("next");
         h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::AgentNext {
-            response_file: response.to_string_lossy().into_owned(),
+            response_file: response.clone(),
         });
         let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&response).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::text(&response)).unwrap();
         assert!(
             value["pane_id"].is_null(),
             "plexi agent next --json must return null after agent returns to idle"

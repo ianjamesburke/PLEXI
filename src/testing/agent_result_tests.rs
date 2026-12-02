@@ -5,7 +5,7 @@
 use super::agent_submission_tests::{
     harness_exit, hook, osc_error, reporting_terminal, set_agent,
 };
-use super::harness_tests::{overlay_view_on, read_json_response, temp_response};
+use super::harness_tests::{overlay_view_on};
 use super::HostHarness;
 use plexi_host_model::model::PaneId;
 use plexi_protocol::{AgentState, HostRequest};
@@ -53,7 +53,7 @@ impl Worker {
     }
 
     fn read_result(&mut self, name: &str, wait: bool) -> String {
-        let reply = temp_response(self.tmp.path(), name);
+        let reply = crate::testing::reply::expect(name);
         self.h.inject_ipc(HostRequest::PaneResultRead {
             pane_id: self.pane,
             wait,
@@ -77,7 +77,7 @@ impl Worker {
     }
 
     fn commit(&mut self) -> serde_json::Value {
-        let reply = temp_response(self.tmp.path(), "done");
+        let reply = crate::testing::reply::expect("done");
         self.h.inject_ipc(HostRequest::AgentDone {
             pane_id: self.pane,
             result: Some(r#"{"verdict":"PASS"}"#.into()),
@@ -85,7 +85,7 @@ impl Worker {
             response_file: reply.clone(),
         });
         self.h.run_frames(1);
-        read_json_response(&reply)
+        crate::testing::reply::json(&reply)
     }
 
     fn state(&self) -> Option<AgentState> {
@@ -95,8 +95,8 @@ impl Worker {
 }
 
 fn unreported(path: &str, case: &str) -> serde_json::Value {
-    assert!(!Path::new(path).exists(), "{case}: delivered on the exit-0 channel");
-    let reply = read_json_response(&format!("{path}.err"));
+    assert!(!crate::testing::reply::answered(path), "{case}: delivered on the exit-0 channel");
+    let reply = crate::testing::reply::json(&format!("{path}.err"));
     assert_eq!(reply["error_code"], "exited_unreported", "{case}: {reply}");
     assert_eq!(reply["unvalidated_output"]["unvalidated"], true, "{case}: {reply}");
     reply
@@ -132,11 +132,11 @@ fn a_repeated_unreported_exit_answers_waiters_and_tells_the_parent_once() {
         w.exit();
         assert_eq!(w.take_queue().len(), 1, "{}", w.case);
         set_agent(&mut w.h, w.pane, AgentState::Working);
-        let call = temp_response(w.tmp.path(), "call");
+        let call = crate::testing::reply::expect("call");
         w.h.app.park_agent_tool_wait(w.pane, &call);
         w.h.app.pane_results.get_mut(&w.pane).unwrap().unvalidated = Some(json!({"stale": true}));
         w.exit();
-        let reply = read_json_response(&call);
+        let reply = crate::testing::reply::json(&call);
         assert_eq!(reply["status"], "exited_unreported", "{}: {reply}", w.case);
         assert!(w.take_queue().is_empty(), "{}: told twice", w.case);
         assert_eq!(w.state(), Some(AgentState::ExitedUnreported), "{}", w.case);
@@ -178,7 +178,7 @@ fn a_relaunched_agents_validated_result_reaches_its_parent() {
         hook(&mut w.h, w.pane, "working", "UserPromptSubmit");
         let parked = w.read_result("parked", true);
         assert_eq!(w.commit()["ok"], true, "{}", w.case);
-        assert_eq!(read_json_response(&parked), json!({"verdict":"PASS"}), "{}", w.case);
+        assert_eq!(crate::testing::reply::json(&parked), json!({"verdict":"PASS"}), "{}", w.case);
         assert!(w.h.app.pane_results[&w.pane].unvalidated.is_none());
     }
 }
@@ -203,10 +203,10 @@ fn a_relaunched_agents_result_is_queued_for_its_parent() {
 fn a_blocked_agent_call_is_not_ok_after_an_unreported_exit() {
     for reporter in REPORTERS {
         let mut w = worker(reporter);
-        let reply = temp_response(w.tmp.path(), "call");
+        let reply = crate::testing::reply::expect("call");
         w.h.app.park_agent_tool_wait(w.pane, &reply);
         w.exit();
-        let reply = read_json_response(&reply);
+        let reply = crate::testing::reply::json(&reply);
         assert_eq!(reply["ok"], false, "{}: {reply}", w.case);
         assert_eq!(reply["status"], "exited_unreported");
         assert!(reply["result"].is_null(), "{}: {reply}", w.case);
@@ -222,14 +222,14 @@ fn an_unvalidated_outcome_is_labelled_where_it_is_shown() {
         w.exit();
         let batch = crate::app::PlexiApp::format_batched_child_results(&w.take_queue());
         assert!(batch.contains("unvalidated output, not a result"), "{}: {batch}", w.case);
-        let wait = temp_response(w.tmp.path(), "wait");
+        let wait = crate::testing::reply::expect("wait");
         w.h.inject_ipc(HostRequest::AgentWait {
             pane_ids: vec![w.pane],
             timeout_secs: 30.0,
             response_file: wait.clone(),
         });
         w.h.run_frames(1);
-        let outcome = read_json_response(&wait)["results"][0].clone();
+        let outcome = crate::testing::reply::json(&wait)["results"][0].clone();
         assert!(outcome["result"].is_null(), "{}: {outcome}", w.case);
         assert_eq!(outcome["unvalidated_output"]["unvalidated"], true, "{outcome}");
     }
@@ -254,7 +254,7 @@ fn an_unreported_exit_outranks_the_pane_ending() {
     w.exit();
     w.h.app.pending_result_waits.push(crate::app::pane_wait::PendingResultWait {
         pane_id: w.pane,
-        response_file: temp_response(w.tmp.path(), "served"),
+        response_file: crate::testing::reply::expect("served"),
         expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
     });
     let reply = w.h.app.pending_result_waits[0].response_file.clone();
@@ -268,7 +268,7 @@ fn a_committed_result_that_says_unvalidated_is_a_result() {
     for reporter in REPORTERS {
         let mut w = worker(reporter);
         let odd = json!({"unvalidated": true});
-        let done = temp_response(w.tmp.path(), "done");
+        let done = crate::testing::reply::expect("done");
         w.h.inject_ipc(HostRequest::AgentDone {
             pane_id: w.pane,
             result: Some(odd.to_string()),
@@ -276,19 +276,19 @@ fn a_committed_result_that_says_unvalidated_is_a_result() {
             response_file: done.clone(),
         });
         w.h.run_frames(1);
-        assert_eq!(read_json_response(&done)["ok"], true);
+        assert_eq!(crate::testing::reply::json(&done)["ok"], true);
         let row = fleet_row(&w);
         assert_eq!((row.result, row.result_unvalidated), (Some(odd.clone()), false), "{}", w.case);
         let batch = crate::app::PlexiApp::format_batched_child_results(&w.take_queue());
         assert!(!batch.contains("not a result"), "{batch}");
-        let wait = temp_response(w.tmp.path(), "wait");
+        let wait = crate::testing::reply::expect("wait");
         w.h.inject_ipc(HostRequest::AgentWait {
             pane_ids: vec![w.pane],
             timeout_secs: 30.0,
             response_file: wait.clone(),
         });
         w.h.run_frames(1);
-        let outcome = read_json_response(&wait)["results"][0].clone();
+        let outcome = crate::testing::reply::json(&wait)["results"][0].clone();
         assert_eq!(outcome["result"], odd, "{outcome}");
         assert!(outcome.get("unvalidated_output").is_none(), "{outcome}");
     }
@@ -321,7 +321,7 @@ fn a_failed_exit_drops_an_earlier_exits_output() {
         harness_exit(&mut w.h, w.pane, "failed");
         assert!(w.h.app.pane_results[&w.pane].unvalidated.is_none(), "{}", w.case);
         let late = w.read_result("late", true);
-        let reply = read_json_response(&format!("{late}.err"));
+        let reply = crate::testing::reply::json(&format!("{late}.err"));
         assert_eq!(reply["error_code"], "pane_ended", "{}: {reply}", w.case);
     }
 }

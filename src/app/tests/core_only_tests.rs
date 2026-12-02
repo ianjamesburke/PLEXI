@@ -157,13 +157,13 @@ fn core_only_status_reports_startup_mode_after_config_is_changed() {
     let profile = profile(true);
     let mut h = HostHarness::from_profile_dir(profile.path());
     std::fs::write(profile.path().join("config.toml"), "core_only = false\n").unwrap();
-    let response = profile.path().join("status.json");
+    let response = crate::testing::reply::expect("status");
     h.inject_ipc(plexi_protocol::HostRequest::GetBuildInfo {
-        response_file: response.to_string_lossy().into_owned(),
+        response_file: response.clone(),
     });
     h.run_frames(2);
     let value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(response).unwrap()).unwrap();
+        serde_json::from_str(&crate::testing::reply::read_to_string(&response).unwrap()).unwrap();
     assert_eq!(value["core_only"], true);
 }
 

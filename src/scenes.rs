@@ -3207,20 +3207,18 @@ impl HeadlessBackend {
                     }));
                 }
                 let pane_id = self.handles.resolve(&drop_file.target)?;
-                let response = self
-                    .h
-                    .workspace_root()
-                    .join(format!("scene-drop-{pane_id}.json"));
+                let response = crate::rpc::InProcessReply::open("scene-drop", || {});
                 self.h.with_app_mut(|app| {
                     app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::DropFile {
                         pane_id,
                         path_or_url: drop_file.value.clone(),
-                        response_file: response.to_string_lossy().into_owned(),
+                        response_file: response.token().to_string(),
                     })
                 });
                 self.h.step();
-                let bytes = std::fs::read(&response)
-                    .map_err(|e| SceneError::new("drop_delivery_failed", e.to_string()))?;
+                let bytes = response.take().ok_or_else(|| {
+                    SceneError::new("drop_delivery_failed", "the host did not answer")
+                })?;
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| SceneError::new("drop_delivery_failed", e.to_string()))?;
                 let rejected = value.get("error").and_then(|v| v.as_str());
@@ -3242,10 +3240,7 @@ impl HeadlessBackend {
             }
             Step::Drag { drag } => {
                 let pane_id = self.handles.resolve(&drag.target)?;
-                let response = self
-                    .h
-                    .workspace_root()
-                    .join(format!("scene-drag-{pane_id}.json"));
+                let response = crate::rpc::InProcessReply::open("scene-drag", || {});
                 self.h.with_app_mut(|app| {
                     app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::DragPane {
                         pane_id,
@@ -3255,12 +3250,13 @@ impl HeadlessBackend {
                         to_node: drag.to_node.clone(),
                         steps: Some(drag.steps),
                         button: drag.button.clone(),
-                        response_file: Some(response.to_string_lossy().into_owned()),
+                        response_file: Some(response.token().to_string()),
                     })
                 });
                 self.h.step();
-                let bytes = std::fs::read(&response)
-                    .map_err(|e| SceneError::new("drag_delivery_failed", e.to_string()))?;
+                let bytes = response.take().ok_or_else(|| {
+                    SceneError::new("drag_delivery_failed", "the host did not answer")
+                })?;
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| SceneError::new("drag_delivery_failed", e.to_string()))?;
                 if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
@@ -3745,6 +3741,8 @@ impl HeadlessBackend {
     // a user launch route. The live runner rejects AgentChildren; production
     // admission is covered by the agent_mesh_gate harness tests.
     fn agent_children(&mut self, phase: &str) -> Result<Option<StepDetail>, SceneError> {
+        // Completion reply slots, held until the host has processed them.
+        let mut replies = Vec::new();
         match phase {
             "seed" => {
                 let result = self
@@ -3797,12 +3795,8 @@ impl HeadlessBackend {
             "complete" => {
                 for role in ["implementer", "tester"] {
                     let id = self.handles.resolve(role)?;
-                    let response_file = self
-                        .h
-                        .workspace_root()
-                        .join(format!("{role}-done.json"))
-                        .to_string_lossy()
-                        .into_owned();
+                    let reply = crate::rpc::InProcessReply::open("scene-agent-done", || {});
+                    let response_file = reply.token().to_string();
                     self.h.with_app_mut(|app| {
                         app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::AgentDone {
                             pane_id: id,
@@ -3811,6 +3805,7 @@ impl HeadlessBackend {
                             response_file,
                         })
                     });
+                    replies.push(reply);
                 }
             }
             _ => {
@@ -3928,10 +3923,7 @@ impl HeadlessBackend {
                     "operation_id": format!("scene-{mv}-{revision}"),
                     "move": mv,
                 });
-                let reply = self.h.workspace_root().join(format!(
-                    "scene-reply-{revision}-{}.json",
-                    uuid::Uuid::new_v4()
-                ));
+                let reply = crate::testing::reply::expect(&format!("scene-reply-{revision}"));
                 self.h.with_app_mut(|app| {
                     let pane = app
                         .windows
@@ -3951,7 +3943,7 @@ impl HeadlessBackend {
                         .submit_external_turn(
                             format!("play {mv}"),
                             format!("scene-{revision}-{mv}"),
-                            reply.display().to_string(),
+                            reply,
                             crate::app::view_trait::ExternalTurnOpts {
                                 conversation_id: None,
                                 join_desktop: true,
@@ -4010,15 +4002,12 @@ impl HeadlessBackend {
                     &["enter", "up", "up", "enter"]
                 };
                 for key in keys {
-                    let response = self
-                        .h
-                        .workspace_root()
-                        .join(format!("chess-key-{key}-{}.json", uuid::Uuid::new_v4()));
+                    let response = crate::testing::reply::expect(&format!("chess-key-{key}"));
                     self.h.with_app_mut(|app| {
                         app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, plexi_protocol::HostRequest::KeyPane {
                             pane_id: chess,
                             key: (*key).to_string(),
-                            response_file: Some(response.to_string_lossy().into_owned()),
+                            response_file: Some(response),
                         });
                     });
                     self.h.run_steps(6);

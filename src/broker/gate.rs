@@ -11999,10 +11999,15 @@ mod tests {
             crate::platform::ipc::IpcListener::bind(&endpoint).expect("bind command socket");
         let server = thread::spawn(move || {
             let stream = listener.incoming().next().unwrap().unwrap();
+            let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).unwrap();
+            reader.read_line(&mut line).unwrap();
             let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
             let response = request["response_file"].as_str().unwrap();
+            assert!(crate::rpc::ReplyRegistry::register(
+                response,
+                reader.into_inner()
+            ));
             assert!(crate::rpc::write_json_response(
                 response,
                 serde_json::json!([])
@@ -12021,6 +12026,7 @@ mod tests {
         let mut stream =
             crate::platform::ipc::connect_timeout(&endpoint, Duration::from_secs(2)).unwrap();
         stream.write_all(payload.as_bytes()).unwrap();
+        crate::rpc::register_client_stream(response_file.clone(), stream);
         let body = crate::rpc::poll_string(&response_file, Some(Duration::from_secs(2)))
             .unwrap_or_else(|error| panic!("host startup reached ready: {error}"));
         let panes: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();

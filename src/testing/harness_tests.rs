@@ -539,12 +539,12 @@ fn assistant_send_without_a_pane_creates_a_hidden_one() {
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
     let mut h = HostHarness::new();
     let focused_before = h.app.windows[0].focused_pane;
-    let missing = crate::config::config_dir().join("assistant-missing-pane.json");
+    let missing = crate::testing::reply::expect("assistant-missing-pane");
     h.app
         .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SubmitAssistantTurn {
             text: "hello".to_string(),
             request_id: "missing".to_string(),
-            response_file: missing.display().to_string(),
+            response_file: missing.clone(),
             pane_id: Some(999_999),
             context_id: None,
             conversation_id: None,
@@ -553,7 +553,7 @@ fn assistant_send_without_a_pane_creates_a_hidden_one() {
             client: None,
             kind: None,
         });
-    let missing_body = std::fs::read_to_string(&missing).unwrap_or_default();
+    let missing_body = crate::testing::reply::read_to_string(&missing).unwrap_or_default();
     assert!(
         missing_body.contains("assistant_pane_not_found"),
         "a named missing pane must still fail: {missing_body}"
@@ -563,12 +563,12 @@ fn assistant_send_without_a_pane_creates_a_hidden_one() {
         "a named missing pane must not create an assistant"
     );
 
-    let response = crate::config::config_dir().join("assistant-headless-send.json");
+    let response = crate::testing::reply::expect("assistant-headless-send");
     h.app
         .handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SubmitAssistantTurn {
             text: "hello".to_string(),
             request_id: "headless".to_string(),
-            response_file: response.display().to_string(),
+            response_file: response.clone(),
             pane_id: None,
             context_id: None,
             conversation_id: None,
@@ -593,12 +593,12 @@ fn assistant_send_without_a_pane_creates_a_hidden_one() {
 
     for _ in 0..40 {
         h.frame(RawInput::default());
-        if response.exists() {
+        if crate::testing::reply::answered(&response) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    let body = std::fs::read_to_string(&response).unwrap_or_default();
+    let body = crate::testing::reply::read_to_string(&response).unwrap_or_default();
     assert!(
         !body.contains("assistant_pane_not_found"),
         "headless send must be accepted: {body}"
@@ -994,17 +994,6 @@ fn two_test_panes_have_distinct_ids() {
     assert_eq!(snap.open_panes.len(), 2);
 }
 
-pub(super) fn temp_response(dir: &std::path::Path, name: &str) -> String {
-    dir.join(format!("{name}-{}.json", uuid::Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned()
-}
-
-pub(super) fn read_json_response(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path).expect("response file must exist");
-    serde_json::from_str(&content).expect("response must be valid JSON")
-}
-
 #[test]
 fn pane_status_request_routes_through_host_and_returns_composite_evidence() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1022,14 +1011,14 @@ fn pane_status_request_routes_through_host_and_returns_composite_evidence() {
             session_id: None,
         }));
 
-    let response_file = temp_response(tmp.path(), "pane-status");
+    let response_file = crate::testing::reply::expect("pane-status");
     h.inject_ipc(HostRequest::PaneStatus {
         pane_id,
         response_file: response_file.clone(),
     });
     h.run_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["verdict"], "working");
     assert_eq!(response["confidence"], "high");
     assert_eq!(response["agent_state"], "working");
@@ -1043,14 +1032,14 @@ fn pane_status_request_routes_through_host_and_returns_composite_evidence() {
 fn pane_status_request_fails_loudly_for_unknown_pane() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
-    let response_file = temp_response(tmp.path(), "pane-status-missing");
+    let response_file = crate::testing::reply::expect("pane-status-missing");
     h.inject_ipc(HostRequest::PaneStatus {
         pane_id: u64::MAX,
         response_file: response_file.clone(),
     });
     h.run_frames(1);
     assert_eq!(
-        read_json_response(&response_file)["error"],
+        crate::testing::reply::json(&response_file)["error"],
         format!("pane {} not found", u64::MAX)
     );
 }
@@ -1060,7 +1049,7 @@ fn pane_heartbeat_off_removes_configured_state() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
-    let response = temp_response(tmp.path(), "heartbeat-off");
+    let response = crate::testing::reply::expect("heartbeat-off");
     h.inject_ipc(HostRequest::PaneHeartbeat {
         pane_id: pane,
         every_ms: Some(60_000),
@@ -1144,7 +1133,7 @@ fn pane_heartbeat_persists_with_pane_state() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
-    let response = temp_response(tmp.path(), "heartbeat-persistence");
+    let response = crate::testing::reply::expect("heartbeat-persistence");
     h.inject_ipc(HostRequest::PaneHeartbeat {
         pane_id: pane,
         every_ms: Some(300_000),
@@ -1181,7 +1170,7 @@ fn pane_state_ipc_returns_non_empty_semantic_tree_for_live_builtin_view() {
     let pane_id = h.add_test_pane();
     h.run_frames(2);
 
-    let response_file = temp_response(tmp.path(), "pane-state-builtin");
+    let response_file = crate::testing::reply::expect("pane-state-builtin");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: response_file.clone(),
@@ -1189,7 +1178,7 @@ fn pane_state_ipc_returns_non_empty_semantic_tree_for_live_builtin_view() {
     });
     h.run_hidden_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["type"], "view");
     assert!(
         response["semantic"]["roots"]
@@ -1265,7 +1254,7 @@ default = true
     );
     assert_eq!(runtime.lifecycle().0, "failed");
 
-    let response_file = temp_response(tmp.path(), "pane-state-import-failure");
+    let response_file = crate::testing::reply::expect("pane-state-import-failure");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: response_file.clone(),
@@ -1273,7 +1262,7 @@ default = true
     });
     h.run_hidden_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["lifecycle"], "failed", "response={response}");
     assert!(
         response["failure"]["error"]
@@ -1308,7 +1297,7 @@ fn pane_state_response_always_carries_claimed_and_observed_state_together() {
     let pane_id = h.add_test_pane();
     h.run_frames(2);
 
-    let response_file = temp_response(tmp.path(), "pane-state-liveness-shape");
+    let response_file = crate::testing::reply::expect("pane-state-liveness-shape");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: response_file.clone(),
@@ -1316,7 +1305,7 @@ fn pane_state_response_always_carries_claimed_and_observed_state_together() {
     });
     h.run_hidden_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert!(
         response.get("claimed_state").is_some(),
         "response must carry claimed_state even when null: response={response}"
@@ -1349,7 +1338,7 @@ fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
-    let slot_response = temp_response(tmp.path(), "pane-liveness-working-claim");
+    let slot_response = crate::testing::reply::expect("pane-liveness-working-claim");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id,
         slot_name: "status".to_string(),
@@ -1359,7 +1348,7 @@ fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
         response_file: slot_response.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&slot_response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&slot_response)["ok"], true);
 
     let set_agent_state = |h: &mut HostHarness, state: plexi_protocol::AgentState| {
         h.app.windows[0]
@@ -1375,14 +1364,14 @@ fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
             }));
     };
     let pane_state = |h: &mut HostHarness, name: &str| {
-        let response_file = temp_response(tmp.path(), name);
+        let response_file = crate::testing::reply::expect(name);
         h.inject_ipc(HostRequest::GetPaneState {
             pane_id,
             response_file: response_file.clone(),
             stale_after_secs: None,
         });
         h.run_hidden_frames(1);
-        read_json_response(&response_file)
+        crate::testing::reply::json(&response_file)
     };
 
     // Control: while the agent is in a turn the claim is corroborated.
@@ -1434,7 +1423,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
-    let slot_response = temp_response(tmp.path(), "pane-liveness-slot-write");
+    let slot_response = crate::testing::reply::expect("pane-liveness-slot-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id,
         slot_name: "status".to_string(),
@@ -1444,7 +1433,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
         response_file: slot_response.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&slot_response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&slot_response)["ok"], true);
 
     // Simulate the wedge: the process dies without the host ever seeing the
     // exit event (`t.exited` stays false), exactly like the live incident —
@@ -1466,7 +1455,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
     }
     crate::host::pane_liveness::wait_until_exited_unreaped(shell_pid);
 
-    let response_file = temp_response(tmp.path(), "pane-liveness-dead-process");
+    let response_file = crate::testing::reply::expect("pane-liveness-dead-process");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: response_file.clone(),
@@ -1475,7 +1464,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
     h.run_hidden_frames(1);
     drop(owner_held);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(
         response["claimed_state"]["value"], "running:step-3",
         "the agent's claim must be reported verbatim: response={response}"
@@ -1496,7 +1485,7 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
     let mut h = HostHarness::new();
     let pane_id = h.add_focused_terminal();
 
-    let slot_response = temp_response(tmp.path(), "pane-liveness-stale-slot-write");
+    let slot_response = crate::testing::reply::expect("pane-liveness-stale-slot-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id,
         slot_name: "status".to_string(),
@@ -1506,7 +1495,7 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
         response_file: slot_response.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&slot_response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&slot_response)["ok"], true);
 
     // Keep the live PTY's receiver alive but stop draining it during these
     // queries, so late shell output cannot overwrite the controlled timestamp.
@@ -1528,7 +1517,7 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
         .send((pane_id, egui_term::PtyEvent::Wakeup))
         .expect("queue PTY wakeup");
 
-    let no_window_response = temp_response(tmp.path(), "pane-liveness-stale-no-window");
+    let no_window_response = crate::testing::reply::expect("pane-liveness-stale-no-window");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: no_window_response.clone(),
@@ -1536,18 +1525,18 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
     });
     h.run_hidden_frames(1);
     assert!(
-        read_json_response(&no_window_response)["stale_claim"].is_null(),
+        crate::testing::reply::json(&no_window_response)["stale_claim"].is_null(),
         "no --stale-after given must never invent a default window"
     );
 
-    let stale_response = temp_response(tmp.path(), "pane-liveness-stale-window-exceeded");
+    let stale_response = crate::testing::reply::expect("pane-liveness-stale-window-exceeded");
     h.inject_ipc(HostRequest::GetPaneState {
         pane_id,
         response_file: stale_response.clone(),
         stale_after_secs: Some(60),
     });
     h.run_hidden_frames(1);
-    let response = read_json_response(&stale_response);
+    let response = crate::testing::reply::json(&stale_response);
     assert_eq!(response["stale_claim"]["stale_after_seconds"], 60);
     assert!(
         response["stale_claim"]["idle_seconds"]
@@ -2181,7 +2170,7 @@ fn notes_drop_uses_production_dispatch_and_exposes_semantic_rejection() {
     );
     let pane_id = h.state().open_panes[0];
     h.run_frames(2);
-    let response = temp_response(tmp.path(), "notes-drop");
+    let response = crate::testing::reply::expect("notes-drop");
     h.inject_ipc(HostRequest::DropFile {
         pane_id,
         path_or_url: image.to_string_lossy().into_owned(),
@@ -2189,7 +2178,7 @@ fn notes_drop_uses_production_dispatch_and_exposes_semantic_rejection() {
     });
     h.run_frames(2);
 
-    let response = read_json_response(&response);
+    let response = crate::testing::reply::json(&response);
     assert!(response.get("ok").is_none());
     // 0478: drops are validated by decodable content — fake PNG bytes reject.
     assert!(response["error"]
@@ -2230,7 +2219,7 @@ fn click_pane_moves_notes_caret_through_real_pointer_events() {
     let pane_id = h.state().open_panes[0];
     h.run_frames(2);
 
-    let response = temp_response(tmp.path(), "notes-click");
+    let response = crate::testing::reply::expect("notes-click");
     h.inject_click(pane_id, 60.0, 120.0, "left", Some(response.clone()));
     h.run_frames(1);
     assert!(
@@ -2243,7 +2232,7 @@ fn click_pane_moves_notes_caret_through_real_pointer_events() {
     );
     h.run_frames(2);
 
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     let app = h.app.windows[0]
         .panes
         .get(&pane_id)
@@ -2263,14 +2252,14 @@ fn drop_rejects_apps_without_a_production_handler_observably() {
     let mut h = HostHarness::new();
     let pane_id = h.add_test_pane();
     h.run_frames(2);
-    let response = temp_response(tmp.path(), "drop-rejected");
+    let response = crate::testing::reply::expect("drop-rejected");
     h.inject_ipc(HostRequest::DropFile {
         pane_id,
         path_or_url: "https://example.com/image.png".to_string(),
         response_file: response.clone(),
     });
     h.run_frames(1);
-    assert!(read_json_response(&response)["error"]
+    assert!(crate::testing::reply::json(&response)["error"]
         .as_str()
         .unwrap()
         .contains("does not accept"));
@@ -2409,7 +2398,7 @@ fn send_to_view_pane_injects_text_through_focused_render_input() {
     );
     let pane_id = h.state().open_panes[0];
     h.run_frames(2);
-    let response_file = temp_response(tmp.path(), "send-text");
+    let response_file = crate::testing::reply::expect("send-text");
 
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SendToPane {
         generated_operation_id: false,
@@ -2432,7 +2421,7 @@ fn send_to_view_pane_injects_text_through_focused_render_input() {
         "target render must consume its queued IPC input exactly once"
     );
 
-    assert_eq!(read_json_response(&response_file)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response_file)["ok"], true);
     let state = h.app.windows[0]
         .panes
         .get(&pane_id)
@@ -2441,7 +2430,7 @@ fn send_to_view_pane_injects_text_through_focused_render_input() {
         .expect("probe state");
     assert_eq!(state["text"], "/settings");
 
-    let key_response = temp_response(tmp.path(), "key-enter");
+    let key_response = crate::testing::reply::expect("key-enter");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "enter".to_string(),
@@ -2449,7 +2438,7 @@ fn send_to_view_pane_injects_text_through_focused_render_input() {
     });
     h.run_frames(2);
 
-    let response = read_json_response(&key_response);
+    let response = crate::testing::reply::json(&key_response);
     assert_eq!(response["ok"], true);
     assert_eq!(response["disposition"], "passthrough");
     let state = h.app.windows[0]
@@ -2479,7 +2468,7 @@ fn consumed_native_key_is_not_replayed_into_render_input() {
     );
     let pane_id = h.state().open_panes[0];
     h.run_frames(2);
-    let response_file = temp_response(tmp.path(), "consumed-enter");
+    let response_file = crate::testing::reply::expect("consumed-enter");
 
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
@@ -2488,7 +2477,7 @@ fn consumed_native_key_is_not_replayed_into_render_input() {
     });
     h.run_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["disposition"], "consumed");
     let state = h.app.windows[0]
         .panes
@@ -2522,7 +2511,7 @@ fn rapid_pane_key_burst_delivers_every_press_in_order() {
         h.inject_ipc(HostRequest::KeyPane {
             pane_id,
             key: (*key).to_string(),
-            response_file: Some(temp_response(tmp.path(), &format!("rapid-key-{index}"))),
+            response_file: Some(crate::testing::reply::expect(&format!("rapid-key-{index}"))),
         });
     }
     h.run_frames(1);
@@ -2705,7 +2694,7 @@ fn pane_slots_write_read_list_delete() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let write_file = temp_response(tmp.path(), "slot-write");
+    let write_file = crate::testing::reply::expect("slot-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -2715,10 +2704,10 @@ fn pane_slots_write_read_list_delete() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    let write = read_json_response(&write_file);
+    let write = crate::testing::reply::json(&write_file);
     assert_eq!(write["ok"].as_bool(), Some(true));
 
-    let append_file = temp_response(tmp.path(), "slot-append");
+    let append_file = crate::testing::reply::expect("slot-append");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -2728,9 +2717,9 @@ fn pane_slots_write_read_list_delete() {
         response_file: append_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&append_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&append_file)["ok"].as_bool(), Some(true));
 
-    let read_file = temp_response(tmp.path(), "slot-read");
+    let read_file = crate::testing::reply::expect("slot-read");
     h.inject_ipc(HostRequest::SlotRead {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -2742,26 +2731,26 @@ fn pane_slots_write_read_list_delete() {
         b"hello world"
     );
 
-    let list_file = temp_response(tmp.path(), "slot-list");
+    let list_file = crate::testing::reply::expect("slot-list");
     h.inject_ipc(HostRequest::SlotList {
         pane_id: pane,
         response_file: list_file.clone(),
     });
     h.run_frames(1);
-    let list = read_json_response(&list_file);
+    let list = crate::testing::reply::json(&list_file);
     let entries = list.as_array().expect("slot list must be an array");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], "artifact");
     assert_eq!(entries[0]["size"], 11);
 
-    let delete_file = temp_response(tmp.path(), "slot-delete");
+    let delete_file = crate::testing::reply::expect("slot-delete");
     h.inject_ipc(HostRequest::SlotDelete {
         pane_id: pane,
         slot_name: "artifact".to_string(),
         response_file: delete_file.clone(),
     });
     h.run_frames(1);
-    let deleted = read_json_response(&delete_file);
+    let deleted = crate::testing::reply::json(&delete_file);
     assert_eq!(deleted["ok"].as_bool(), Some(true));
     assert_eq!(deleted["removed"].as_bool(), Some(true));
 }
@@ -2774,7 +2763,7 @@ fn pane_slot_read_preserves_error_like_json_content() {
     let pane = h.add_test_pane();
     let raw_json = br#"{"ok":false,"error":"stored artifact"}"#;
 
-    let write_file = temp_response(tmp.path(), "slot-json-write");
+    let write_file = crate::testing::reply::expect("slot-json-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -2784,9 +2773,9 @@ fn pane_slot_read_preserves_error_like_json_content() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&write_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&write_file)["ok"].as_bool(), Some(true));
 
-    let read_file = temp_response(tmp.path(), "slot-json-read");
+    let read_file = crate::testing::reply::expect("slot-json-read");
     h.inject_ipc(HostRequest::SlotRead {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -2795,7 +2784,7 @@ fn pane_slot_read_preserves_error_like_json_content() {
     h.run_frames(1);
     assert_eq!(std::fs::read(&read_file).expect("read response"), raw_json);
     assert!(
-        !std::path::PathBuf::from(format!("{read_file}.err")).exists(),
+        !crate::testing::reply::answered(&format!("{read_file}.err")),
         "successful raw reads must not write the error sidecar"
     );
 }
@@ -2809,7 +2798,7 @@ fn seed_slot(
     content: &[u8],
     replace: bool,
 ) {
-    let write_file = temp_response(tmp, "slot-seed");
+    let write_file = crate::testing::reply::expect("slot-seed");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: slot_name.to_string(),
@@ -2820,7 +2809,7 @@ fn seed_slot(
     });
     h.run_frames(1);
     assert_eq!(
-        read_json_response(&write_file)["ok"].as_bool(),
+        crate::testing::reply::json(&write_file)["ok"].as_bool(),
         Some(true),
         "seed write for slot {slot_name:?} must succeed"
     );
@@ -2834,7 +2823,7 @@ fn slot_wait_returns_immediately_when_value_already_matches() {
     let pane = h.add_test_pane();
     seed_slot(&mut h, tmp.path(), pane, "status", b"done: ok", false);
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-level");
+    let wait_file = crate::testing::reply::expect("slot-wait-level");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2849,7 +2838,7 @@ fn slot_wait_returns_immediately_when_value_already_matches() {
         b"done: ok",
         "a slot already matching at call time must answer on the registering frame"
     );
-    assert!(!std::path::PathBuf::from(format!("{wait_file}.err")).exists());
+    assert!(!crate::testing::reply::answered(&format!("{wait_file}.err")));
 }
 
 #[test]
@@ -2860,7 +2849,7 @@ fn slot_wait_ignores_non_matching_write_then_completes_on_match() {
     let pane = h.add_test_pane();
     seed_slot(&mut h, tmp.path(), pane, "status", b"running", false);
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-edge");
+    let wait_file = crate::testing::reply::expect("slot-wait-edge");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2870,14 +2859,14 @@ fn slot_wait_ignores_non_matching_write_then_completes_on_match() {
     });
     h.run_frames(1);
     assert!(
-        !std::path::Path::new(&wait_file).exists(),
+        !crate::testing::reply::answered(&wait_file),
         "a non-matching current value must park the waiter"
     );
 
     seed_slot(&mut h, tmp.path(), pane, "status", b"still running", true);
     h.run_frames(1);
     assert!(
-        !std::path::Path::new(&wait_file).exists(),
+        !crate::testing::reply::answered(&wait_file),
         "a non-matching write must not complete the waiter"
     );
 
@@ -2897,7 +2886,7 @@ fn slot_wait_completes_while_window_hidden() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-hidden");
+    let wait_file = crate::testing::reply::expect("slot-wait-hidden");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2907,7 +2896,7 @@ fn slot_wait_completes_while_window_hidden() {
     });
     h.run_hidden_frames(1);
 
-    let write_file = temp_response(tmp.path(), "slot-wait-hidden-write");
+    let write_file = crate::testing::reply::expect("slot-wait-hidden-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2918,7 +2907,7 @@ fn slot_wait_completes_while_window_hidden() {
     });
     h.run_hidden_frames(1);
 
-    assert_eq!(read_json_response(&write_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&write_file)["ok"].as_bool(), Some(true));
     assert_eq!(
         std::fs::read(&wait_file).expect("wait response"),
         b"ready",
@@ -2934,7 +2923,7 @@ fn slot_wait_times_out_with_typed_timeout_reply() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-timeout");
+    let wait_file = crate::testing::reply::expect("slot-wait-timeout");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2948,18 +2937,18 @@ fn slot_wait_times_out_with_typed_timeout_reply() {
 
     let error_file = format!("{wait_file}.err");
     for _ in 0..40 {
-        if std::path::Path::new(&error_file).exists() {
+        if crate::testing::reply::answered(&error_file) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
         h.run_hidden_frames(1);
     }
 
-    let response = read_json_response(&error_file);
+    let response = crate::testing::reply::json(&error_file);
     assert_eq!(response["timeout"].as_bool(), Some(true));
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert!(
-        !std::path::Path::new(&wait_file).exists(),
+        !crate::testing::reply::answered(&wait_file),
         "a timed-out wait must leave stdout empty"
     );
 }
@@ -2971,7 +2960,7 @@ fn slot_wait_invalid_regex_writes_typed_error() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-bad-regex");
+    let wait_file = crate::testing::reply::expect("slot-wait-bad-regex");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -2981,7 +2970,7 @@ fn slot_wait_invalid_regex_writes_typed_error() {
     });
     h.run_frames(1);
 
-    let response = read_json_response(&format!("{wait_file}.err"));
+    let response = crate::testing::reply::json(&format!("{wait_file}.err"));
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert_eq!(response["timeout"].as_bool(), None);
     assert!(
@@ -3002,7 +2991,7 @@ fn slot_wait_oversized_timeout_writes_typed_error() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-huge-timeout");
+    let wait_file = crate::testing::reply::expect("slot-wait-huge-timeout");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: pane,
         slot_name: "status".to_string(),
@@ -3012,7 +3001,7 @@ fn slot_wait_oversized_timeout_writes_typed_error() {
     });
     h.run_frames(1);
 
-    let response = read_json_response(&format!("{wait_file}.err"));
+    let response = crate::testing::reply::json(&format!("{wait_file}.err"));
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert!(
         response["error"]
@@ -3029,7 +3018,7 @@ fn slot_wait_unknown_pane_writes_typed_error() {
     let mut h = HostHarness::new();
     h.app.set_context_root(tmp.path().to_path_buf(), None);
 
-    let wait_file = temp_response(tmp.path(), "slot-wait-no-pane");
+    let wait_file = crate::testing::reply::expect("slot-wait-no-pane");
     h.inject_ipc(HostRequest::SlotWait {
         pane_id: 999_999,
         slot_name: "status".to_string(),
@@ -3039,7 +3028,7 @@ fn slot_wait_unknown_pane_writes_typed_error() {
     });
     h.run_frames(1);
 
-    let response = read_json_response(&format!("{wait_file}.err"));
+    let response = crate::testing::reply::json(&format!("{wait_file}.err"));
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert!(
         response["error"]
@@ -3057,7 +3046,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
     let pane = h.add_test_pane();
 
     for (idx, body) in ["first", "second", "third"].into_iter().enumerate() {
-        let send_file = temp_response(tmp.path(), &format!("msg-send-{idx}"));
+        let send_file = crate::testing::reply::expect(&format!("msg-send-{idx}"));
         h.inject_ipc(HostRequest::PaneMessageSend {
             pane_id: pane,
             payload: body.to_string(),
@@ -3065,7 +3054,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
             response_file: send_file.clone(),
         });
         h.run_frames(1);
-        let ack = read_json_response(&send_file);
+        let ack = crate::testing::reply::json(&send_file);
         assert_eq!(ack["ok"].as_bool(), Some(true));
         assert_eq!(ack["status"].as_str(), Some("queued"));
         assert_eq!(ack["state"].as_str(), Some("queued"));
@@ -3073,7 +3062,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
         assert_eq!(ack["woke"].as_bool(), Some(false));
     }
 
-    let recv_file = temp_response(tmp.path(), "msg-recv-all");
+    let recv_file = crate::testing::reply::expect("msg-recv-all");
     h.inject_ipc(HostRequest::PaneMessageRecv {
         pane_id: pane,
         wait: false,
@@ -3082,7 +3071,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
     });
     h.run_frames(1);
 
-    let drained = read_json_response(&recv_file);
+    let drained = crate::testing::reply::json(&recv_file);
     let arr = drained.as_array().expect("JSON array");
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["payload"].as_str(), Some("first"));
@@ -3092,7 +3081,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
     assert!(arr[1]["id"].as_u64().unwrap() < arr[2]["id"].as_u64().unwrap());
 
     // Subsequent recv without new messages returns an empty array.
-    let empty_file = temp_response(tmp.path(), "msg-recv-empty");
+    let empty_file = crate::testing::reply::expect("msg-recv-empty");
     h.inject_ipc(HostRequest::PaneMessageRecv {
         pane_id: pane,
         wait: false,
@@ -3100,7 +3089,7 @@ fn pane_message_fifo_ordering_and_drain_without_clobbering() {
         response_file: empty_file.clone(),
     });
     h.run_frames(1);
-    let empty = read_json_response(&empty_file);
+    let empty = crate::testing::reply::json(&empty_file);
     assert_eq!(empty.as_array().map(Vec::len), Some(0));
 }
 
@@ -3117,7 +3106,7 @@ fn pane_message_stamps_sender_pane_id_from_peer_ancestry() {
         .expect("companion pane in tree");
     let sender_pid = h.terminal_backend(sender_pane).child_pid();
 
-    let send_file = temp_response(tmp.path(), "msg-sender-stamp");
+    let send_file = crate::testing::reply::expect("msg-sender-stamp");
     h.inject_socket(HostRequest::PaneMessageSend {
         pane_id: receiver_pane,
         payload: "from worker".to_string(),
@@ -3126,12 +3115,12 @@ fn pane_message_stamps_sender_pane_id_from_peer_ancestry() {
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[999_999, sender_pid])));
     h.run_frames(1);
 
-    let ack = read_json_response(&send_file);
+    let ack = crate::testing::reply::json(&send_file);
     assert_eq!(ack["ok"].as_bool(), Some(true));
     assert_eq!(ack["from_pane_id"].as_u64(), Some(sender_pane));
     assert_eq!(ack["sender_pane_id"].as_u64(), Some(sender_pane));
 
-    let recv_file = temp_response(tmp.path(), "msg-sender-recv");
+    let recv_file = crate::testing::reply::expect("msg-sender-recv");
     h.inject_ipc(HostRequest::PaneMessageRecv {
         pane_id: receiver_pane,
         wait: false,
@@ -3140,7 +3129,7 @@ fn pane_message_stamps_sender_pane_id_from_peer_ancestry() {
     });
     h.run_frames(1);
 
-    let drained = read_json_response(&recv_file);
+    let drained = crate::testing::reply::json(&recv_file);
     let msg = &drained.as_array().expect("array")[0];
     assert_eq!(msg["from_pane_id"].as_u64(), Some(sender_pane));
     assert_eq!(msg["sender_pane_id"].as_u64(), Some(sender_pane));
@@ -3166,7 +3155,7 @@ fn pane_message_submit_does_not_interrupt_busy_agent() {
         }));
     h.terminal_backend(pane).enable_input_tap();
 
-    let send_file = temp_response(tmp.path(), "msg-busy-submit");
+    let send_file = crate::testing::reply::expect("msg-busy-submit");
     h.inject_ipc(HostRequest::PaneMessageSend {
         pane_id: pane,
         payload: "hold until idle".to_string(),
@@ -3175,7 +3164,7 @@ fn pane_message_submit_does_not_interrupt_busy_agent() {
     });
     h.run_frames(1);
 
-    let ack = read_json_response(&send_file);
+    let ack = crate::testing::reply::json(&send_file);
     assert_eq!(ack["ok"].as_bool(), Some(true));
     assert_eq!(ack["status"].as_str(), Some("queued"));
     assert_eq!(ack["woke"].as_bool(), Some(false));
@@ -3212,7 +3201,7 @@ fn pane_message_submit_wakes_idle_agent() {
         }));
     h.terminal_backend(pane).enable_input_tap();
 
-    let send_file = temp_response(tmp.path(), "msg-idle-submit");
+    let send_file = crate::testing::reply::expect("msg-idle-submit");
     h.inject_ipc(HostRequest::PaneMessageSend {
         pane_id: pane,
         payload: "wake up".to_string(),
@@ -3221,7 +3210,7 @@ fn pane_message_submit_wakes_idle_agent() {
     });
     h.run_frames(1);
 
-    let ack = read_json_response(&send_file);
+    let ack = crate::testing::reply::json(&send_file);
     assert_eq!(ack["ok"].as_bool(), Some(true));
     assert_eq!(ack["status"].as_str(), Some("delivered"));
     assert_eq!(ack["woke"].as_bool(), Some(true));
@@ -3243,7 +3232,7 @@ fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
 
-    let recv_file = temp_response(tmp.path(), "msg-recv-wait-hidden");
+    let recv_file = crate::testing::reply::expect("msg-recv-wait-hidden");
     h.inject_ipc(HostRequest::PaneMessageRecv {
         pane_id: pane,
         wait: true,
@@ -3252,11 +3241,11 @@ fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
     });
     h.run_hidden_frames(1);
     assert!(
-        !std::path::Path::new(&recv_file).exists(),
+        !crate::testing::reply::answered(&recv_file),
         "empty mailbox must park recv --wait"
     );
 
-    let send_file = temp_response(tmp.path(), "msg-send-to-waiter");
+    let send_file = crate::testing::reply::expect("msg-send-to-waiter");
     h.inject_ipc(HostRequest::PaneMessageSend {
         pane_id: pane,
         payload: "unblock waiter".to_string(),
@@ -3265,7 +3254,7 @@ fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
     });
     h.run_hidden_frames(1);
 
-    let ack = read_json_response(&send_file);
+    let ack = crate::testing::reply::json(&send_file);
     assert_eq!(ack["ok"].as_bool(), Some(true));
     assert_eq!(
         ack["status"].as_str(),
@@ -3274,7 +3263,7 @@ fn pane_message_recv_wait_completes_when_message_arrives_while_hidden() {
     );
     assert_eq!(ack["queue_len"].as_u64(), Some(0));
 
-    let received = read_json_response(&recv_file);
+    let received = crate::testing::reply::json(&recv_file);
     let arr = received.as_array().expect("JSON array");
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["payload"].as_str(), Some("unblock waiter"));
@@ -3286,7 +3275,7 @@ fn pane_message_recv_wait_times_out_with_typed_timeout_reply() {
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
 
-    let recv_file = temp_response(tmp.path(), "msg-recv-timeout");
+    let recv_file = crate::testing::reply::expect("msg-recv-timeout");
     h.inject_ipc(HostRequest::PaneMessageRecv {
         pane_id: pane,
         wait: true,
@@ -3297,18 +3286,18 @@ fn pane_message_recv_wait_times_out_with_typed_timeout_reply() {
 
     let error_file = format!("{recv_file}.err");
     for _ in 0..40 {
-        if std::path::Path::new(&error_file).exists() {
+        if crate::testing::reply::answered(&error_file) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
         h.run_hidden_frames(1);
     }
 
-    let response = read_json_response(&error_file);
+    let response = crate::testing::reply::json(&error_file);
     assert_eq!(response["timeout"].as_bool(), Some(true));
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert!(
-        !std::path::Path::new(&recv_file).exists(),
+        !crate::testing::reply::answered(&recv_file),
         "a timed-out recv --wait must leave stdout empty"
     );
 }
@@ -3320,7 +3309,7 @@ fn pane_slot_read_errors_use_sidecar_file() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let read_file = temp_response(tmp.path(), "slot-missing-read");
+    let read_file = crate::testing::reply::expect("slot-missing-read");
     h.inject_ipc(HostRequest::SlotRead {
         pane_id: pane,
         slot_name: "missing".to_string(),
@@ -3329,11 +3318,11 @@ fn pane_slot_read_errors_use_sidecar_file() {
     h.run_frames(1);
 
     assert!(
-        !std::path::Path::new(&read_file).exists(),
+        !crate::testing::reply::answered(&read_file),
         "read error must not occupy the raw response path"
     );
     let error_file = format!("{read_file}.err");
-    let response = read_json_response(&error_file);
+    let response = crate::testing::reply::json(&error_file);
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert!(response["error"]
         .as_str()
@@ -3348,7 +3337,7 @@ fn pane_slot_write_requires_replace_or_append_for_existing_slot() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let first_file = temp_response(tmp.path(), "slot-first");
+    let first_file = crate::testing::reply::expect("slot-first");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3358,9 +3347,9 @@ fn pane_slot_write_requires_replace_or_append_for_existing_slot() {
         response_file: first_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&first_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&first_file)["ok"].as_bool(), Some(true));
 
-    let second_file = temp_response(tmp.path(), "slot-second");
+    let second_file = crate::testing::reply::expect("slot-second");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3370,7 +3359,7 @@ fn pane_slot_write_requires_replace_or_append_for_existing_slot() {
         response_file: second_file.clone(),
     });
     h.run_frames(1);
-    let second = read_json_response(&second_file);
+    let second = crate::testing::reply::json(&second_file);
     assert_eq!(second["ok"].as_bool(), Some(false));
     assert!(
         second["error"]
@@ -3380,7 +3369,7 @@ fn pane_slot_write_requires_replace_or_append_for_existing_slot() {
         "unexpected error: {second}"
     );
 
-    let read_file = temp_response(tmp.path(), "slot-read-after-reject");
+    let read_file = crate::testing::reply::expect("slot-read-after-reject");
     h.inject_ipc(HostRequest::SlotRead {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3397,7 +3386,7 @@ fn pane_slot_write_rejects_content_over_10_mib() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let response_file = temp_response(tmp.path(), "slot-too-large");
+    let response_file = crate::testing::reply::expect("slot-too-large");
     let too_large = vec![b'x'; 10 * 1024 * 1024 + 1];
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
@@ -3408,7 +3397,7 @@ fn pane_slot_write_rejects_content_over_10_mib() {
         response_file: response_file.clone(),
     });
     h.run_frames(1);
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["ok"].as_bool(), Some(false));
     let error = response["error"].as_str().expect("error");
     assert!(error.contains("slot 'big'"), "unexpected error: {error}");
@@ -3422,7 +3411,7 @@ fn pane_slot_append_rejects_final_file_over_10_mib() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let first_file = temp_response(tmp.path(), "slot-first");
+    let first_file = crate::testing::reply::expect("slot-first");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3432,9 +3421,9 @@ fn pane_slot_append_rejects_final_file_over_10_mib() {
         response_file: first_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&first_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&first_file)["ok"].as_bool(), Some(true));
 
-    let append_file = temp_response(tmp.path(), "slot-too-large-append");
+    let append_file = crate::testing::reply::expect("slot-too-large-append");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3444,7 +3433,7 @@ fn pane_slot_append_rejects_final_file_over_10_mib() {
         response_file: append_file.clone(),
     });
     h.run_frames(1);
-    let response = read_json_response(&append_file);
+    let response = crate::testing::reply::json(&append_file);
     assert_eq!(response["ok"].as_bool(), Some(false));
     let error = response["error"].as_str().expect("error");
     assert!(
@@ -3463,7 +3452,7 @@ fn pane_slot_append_uses_tracked_path_after_context_root_changes() {
         .set_context_root(first_root.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let write_file = temp_response(first_root.path(), "slot-root-write");
+    let write_file = crate::testing::reply::expect("slot-root-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3473,14 +3462,14 @@ fn pane_slot_append_uses_tracked_path_after_context_root_changes() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    let original_path = read_json_response(&write_file)["path"]
+    let original_path = crate::testing::reply::json(&write_file)["path"]
         .as_str()
         .expect("slot path")
         .to_string();
 
     h.app
         .set_context_root(second_root.path().to_path_buf(), None);
-    let append_file = temp_response(second_root.path(), "slot-root-append");
+    let append_file = crate::testing::reply::expect("slot-root-append");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3490,7 +3479,7 @@ fn pane_slot_append_uses_tracked_path_after_context_root_changes() {
         response_file: append_file.clone(),
     });
     h.run_frames(1);
-    let append = read_json_response(&append_file);
+    let append = crate::testing::reply::json(&append_file);
     assert_eq!(append["ok"].as_bool(), Some(true));
     assert_eq!(append["path"].as_str(), Some(original_path.as_str()));
     assert_eq!(
@@ -3506,7 +3495,7 @@ fn pane_info_and_list_include_slots_object() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let write_file = temp_response(tmp.path(), "slot-info-write");
+    let write_file = crate::testing::reply::expect("slot-info-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3516,27 +3505,27 @@ fn pane_info_and_list_include_slots_object() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    let slot_path = read_json_response(&write_file)["path"]
+    let slot_path = crate::testing::reply::json(&write_file)["path"]
         .as_str()
         .expect("slot path")
         .to_string();
 
-    let info_file = temp_response(tmp.path(), "slot-info");
+    let info_file = crate::testing::reply::expect("slot-info");
     h.inject_ipc(HostRequest::GetPaneInfo {
         pane_id: pane,
         response_file: info_file.clone(),
     });
     h.run_frames(1);
-    let info = read_json_response(&info_file);
+    let info = crate::testing::reply::json(&info_file);
     assert_eq!(info["slots"]["artifact"].as_str(), Some(slot_path.as_str()));
 
-    let list_file = temp_response(tmp.path(), "slot-pane-list");
+    let list_file = crate::testing::reply::expect("slot-pane-list");
     h.inject_ipc(HostRequest::ListPanes {
         response_file: list_file.clone(),
         context_id: None,
     });
     h.run_frames(1);
-    let list = read_json_response(&list_file);
+    let list = crate::testing::reply::json(&list_file);
     let pane_entry = list
         .as_array()
         .expect("pane list array")
@@ -3556,7 +3545,7 @@ fn workspace_clean_slots_lists_and_removes_dead_pane_slot_dirs() {
     h.app.set_context_root(tmp.path().to_path_buf(), None);
     let pane = h.add_test_pane();
 
-    let write_file = temp_response(tmp.path(), "slot-clean-write");
+    let write_file = crate::testing::reply::expect("slot-clean-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3566,7 +3555,7 @@ fn workspace_clean_slots_lists_and_removes_dead_pane_slot_dirs() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&write_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&write_file)["ok"].as_bool(), Some(true));
 
     let slot_dir = tmp
         .path()
@@ -3577,13 +3566,13 @@ fn workspace_clean_slots_lists_and_removes_dead_pane_slot_dirs() {
 
     h.app.windows[0].take_pane(pane);
 
-    let dry_run_file = temp_response(tmp.path(), "slot-clean-dry-run");
+    let dry_run_file = crate::testing::reply::expect("slot-clean-dry-run");
     h.inject_ipc(HostRequest::WorkspaceCleanSlots {
         dry_run: true,
         response_file: dry_run_file.clone(),
     });
     h.run_frames(1);
-    let dry_run = read_json_response(&dry_run_file);
+    let dry_run = crate::testing::reply::json(&dry_run_file);
     assert_eq!(dry_run["ok"].as_bool(), Some(true));
     let dry_run_paths = dry_run["paths"].as_array().expect("paths array");
     assert!(dry_run_paths.iter().any(|path| {
@@ -3592,13 +3581,13 @@ fn workspace_clean_slots_lists_and_removes_dead_pane_slot_dirs() {
     }));
     assert!(slot_dir.exists(), "dry-run must not remove slot dir");
 
-    let clean_file = temp_response(tmp.path(), "slot-clean");
+    let clean_file = crate::testing::reply::expect("slot-clean");
     h.inject_ipc(HostRequest::WorkspaceCleanSlots {
         dry_run: false,
         response_file: clean_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&clean_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&clean_file)["ok"].as_bool(), Some(true));
     assert!(!slot_dir.exists(), "clean should remove dead pane slot dir");
 }
 
@@ -3618,19 +3607,19 @@ fn workspace_clean_slots_removes_unregistered_files_for_reused_pane_ids() {
     let stale_slot = slot_dir.join("artifact");
     std::fs::write(&stale_slot, b"stale").expect("write stale slot");
 
-    let clean_file = temp_response(tmp.path(), "slot-clean-reused-pane");
+    let clean_file = crate::testing::reply::expect("slot-clean-reused-pane");
     h.inject_ipc(HostRequest::WorkspaceCleanSlots {
         dry_run: false,
         response_file: clean_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&clean_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&clean_file)["ok"].as_bool(), Some(true));
     assert!(
         !stale_slot.exists(),
         "unregistered stale slot file should be removed for live pane id"
     );
 
-    let write_file = temp_response(tmp.path(), "slot-reused-pane-write");
+    let write_file = crate::testing::reply::expect("slot-reused-pane-write");
     h.inject_ipc(HostRequest::SlotWrite {
         pane_id: pane,
         slot_name: "artifact".to_string(),
@@ -3640,7 +3629,7 @@ fn workspace_clean_slots_removes_unregistered_files_for_reused_pane_ids() {
         response_file: write_file.clone(),
     });
     h.run_frames(1);
-    assert_eq!(read_json_response(&write_file)["ok"].as_bool(), Some(true));
+    assert_eq!(crate::testing::reply::json(&write_file)["ok"].as_bool(), Some(true));
 }
 
 // -- Nav stack ------------------------------------------------------------
@@ -4532,7 +4521,7 @@ fn click_pane_delivers_canvas_space_coordinate_through_fit_contain_transform() {
     let click_x = local_origin_x + target_canvas_x * scale;
     let click_y = local_origin_y + target_canvas_y * scale;
 
-    let response_file = temp_response(tmp.path(), "click-pane");
+    let response_file = crate::testing::reply::expect("click-pane");
     h.inject_click(
         pane_id,
         click_x,
@@ -4542,7 +4531,7 @@ fn click_pane_delivers_canvas_space_coordinate_through_fit_contain_transform() {
     );
     h.run_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["ok"], true, "click dispatch failed: {response:?}");
 
     // The click's egui-level effect is synchronous, but delivery to the
@@ -4634,7 +4623,7 @@ fn drag_pane_delivers_press_moves_release_through_canvas_transform() {
     let (to_canvas_x, to_canvas_y) = (270.0_f32, 220.0_f32);
     let steps = 6u32;
 
-    let response_file = temp_response(tmp.path(), "drag-pane");
+    let response_file = crate::testing::reply::expect("drag-pane");
     h.inject_drag(
         pane_id,
         to_pane(from_canvas_x, from_canvas_y),
@@ -4644,7 +4633,7 @@ fn drag_pane_delivers_press_moves_release_through_canvas_transform() {
         Some(response_file.clone()),
     );
     h.run_frames(1);
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["ok"], true, "drag dispatch failed: {response:?}");
     assert_eq!(response["frames"], steps + 2, "unexpected schedule length");
 
@@ -4715,7 +4704,7 @@ fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
         .find(|n| n.id == "0")
         .and_then(|n| n.r#ref)
         .expect("canvas root ref");
-    let response_file = temp_response(tmp.path(), "drag-node-no-bounds");
+    let response_file = crate::testing::reply::expect("drag-node-no-bounds");
     h.inject_node_drag(
         pane_id,
         &root_ref,
@@ -4725,7 +4714,7 @@ fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
         Some(response_file.clone()),
     );
     h.run_frames(1);
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     let error = response["error"].as_str().unwrap_or_default();
     assert!(
         error.contains("no rendered bounds"),
@@ -4733,7 +4722,7 @@ fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
     );
 
     // A ref that names nothing in the current tree.
-    let response_file = temp_response(tmp.path(), "drag-node-missing");
+    let response_file = crate::testing::reply::expect("drag-node-missing");
     let missing = "9999.0123456789abcdef";
     h.inject_node_drag(
         pane_id,
@@ -4744,7 +4733,7 @@ fn drag_pane_node_endpoints_fail_loudly_without_bounds() {
         Some(response_file.clone()),
     );
     h.run_frames(1);
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     let error = response["error"].as_str().unwrap_or_default();
     assert!(
         error.contains("stale") && error.contains("is gone"),
@@ -4765,14 +4754,14 @@ fn emitted_plugin_event_is_recorded_and_awaitable() {
 
     let pane_id = h.launch_dev_view("event-probe");
 
-    let response_file = temp_response(tmp.path(), "key-pane");
+    let response_file = crate::testing::reply::expect("key-pane");
     h.inject_ipc(plexi_protocol::HostRequest::KeyPane {
         pane_id,
         key: "e".to_string(),
         response_file: Some(response_file.clone()),
     });
     h.run_frames(2);
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(response["ok"], true, "key dispatch failed: {response:?}");
 
     let record = h
@@ -8036,13 +8025,13 @@ fn node_ref_of(h: &HostHarness, pane_id: PaneId, role: &str, label: &str) -> Str
 /// No frame runs: the answer must already be written when dispatch returns.
 fn activate_now(h: &mut HostHarness, pane_id: PaneId, node_ref: &str) -> serde_json::Value {
     let dir = tempfile::tempdir().expect("tempdir");
-    let response_file = temp_response(dir.path(), "activate");
+    let response_file = crate::testing::reply::expect("activate");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::ClickPaneNode {
         pane_id,
         node_ref: node_ref.to_string(),
         response_file: Some(response_file.clone()),
     });
-    read_json_response(&response_file)
+    crate::testing::reply::json(&response_file)
 }
 
 /// Service the pane only through `ViewRuntime::background_tick` (the
@@ -8368,10 +8357,10 @@ fn builtin_pane_refuses_node_refs_and_takes_position_clicks() {
             .min;
         let x = ((bounds[0] + bounds[2]) / 2.0) as f32 - origin.x;
         let y = ((bounds[1] + bounds[3]) / 2.0) as f32 - origin.y;
-        let response = temp_response(tmp.path(), "position-click");
+        let response = crate::testing::reply::expect("position-click");
         h.inject_click(pane_id, x, y, "left", Some(response.clone()));
         h.run_frames(2);
-        assert_eq!(read_json_response(&response)["ok"], true);
+        assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     };
 
     assert!(!read_show_hidden(&mut h), "show_hidden must start disabled");
@@ -8412,14 +8401,14 @@ fn key_pane_delivers_key_event_and_mutates_guest_view() {
         });
     assert_eq!(initial_count.as_deref(), Some("0"), "count starts at 0");
 
-    let key_response = temp_response(tmp.path(), "key-pane-plus");
+    let key_response = crate::testing::reply::expect("key-pane-plus");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "plus".to_string(),
         response_file: Some(key_response.clone()),
     });
     h.run_frames(1);
-    let response = read_json_response(&key_response);
+    let response = crate::testing::reply::json(&key_response);
     assert_eq!(response["ok"], true, "key dispatch failed: {response:?}");
 
     let start = std::time::Instant::now();
@@ -10756,7 +10745,7 @@ fn editor_gate_paste_preserves_literal_text_and_is_one_undo_step() {
     let tmp = tempfile::tempdir().unwrap();
     let pane_id = open_gate_note(&mut h, tmp.path(), "");
     let text = "# Heading\nline\\n literal\n\tindent";
-    let response = temp_response(tmp.path(), "paste");
+    let response = crate::testing::reply::expect("paste");
     h.inject_ipc(
         serde_json::from_value(serde_json::json!({
             "type": "send_to_pane", "pane_id": pane_id, "text": text,
@@ -10765,7 +10754,7 @@ fn editor_gate_paste_preserves_literal_text_and_is_one_undo_step() {
         .unwrap(),
     );
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     assert_eq!(gate_note_semantics(&h, pane_id)["source_text"], text);
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
@@ -10785,7 +10774,7 @@ fn editor_gate_pane_state_captures_rendered_text_with_experiments_off() {
     crate::app::configure_native_semantics(&h.app.ctx);
     let tmp = tempfile::tempdir().unwrap();
     let pane_id = open_gate_note(&mut h, tmp.path(), "Core semantic paragraph");
-    let response = temp_response(tmp.path(), "core-semantic");
+    let response = crate::testing::reply::expect("core-semantic");
     let query = || HostRequest::GetPaneState {
         pane_id,
         response_file: response.clone(),
@@ -10795,7 +10784,7 @@ fn editor_gate_pane_state_captures_rendered_text_with_experiments_off() {
     h.run_frames(3);
     h.inject_ipc(query());
     h.run_frames(1);
-    let state = read_json_response(&response);
+    let state = crate::testing::reply::json(&response);
     assert!(
         state["semantic"]["nodes"]
             .as_array()
@@ -10844,7 +10833,7 @@ fn editor_gate_harness_matrix() {
                 panic!("case {name:?} command[{index}] {command:?} is not host-expressible")
             });
             for (sub, input) in inputs.into_iter().enumerate() {
-                let response = temp_response(tmp.path(), &format!("gate-{name}-{index}-{sub}"));
+                let response = crate::testing::reply::expect(&format!("gate-{name}-{index}-{sub}"));
                 match input {
                     GateHostInput::Text(text) => h.inject_ipc(HostRequest::SendToPane {
                         generated_operation_id: false,
@@ -10863,7 +10852,7 @@ fn editor_gate_harness_matrix() {
                 };
                 h.run_frames(2);
                 assert_eq!(
-                    read_json_response(&response)["ok"],
+                    crate::testing::reply::json(&response)["ok"],
                     true,
                     "case {name:?} command[{index}] host input failed"
                 );
@@ -10911,10 +10900,10 @@ fn editor_gate_host_surfaces() {
     let pane_id = open_gate_note(&mut h, tmp.path(), &body);
 
     // Pointer caret placement through the production click path.
-    let response = temp_response(tmp.path(), "gate-click");
+    let response = crate::testing::reply::expect("gate-click");
     h.inject_click(pane_id, 60.0, 120.0, "left", Some(response.clone()));
     h.run_frames(3);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     let state = gate_note_semantics(&h, pane_id);
     assert!(
         state["caret"].as_u64().expect("caret") > 0,
@@ -10945,20 +10934,20 @@ fn editor_gate_host_surfaces() {
 
     // Live Preview toggle through the plugin's real key handler.
     assert_eq!(state["preview_mode"].as_str(), Some("live_preview"));
-    let response = temp_response(tmp.path(), "gate-toggle");
+    let response = crate::testing::reply::expect("gate-toggle");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "cmd+g".to_string(),
         response_file: Some(response.clone()),
     });
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     let state = gate_note_semantics(&h, pane_id);
     assert_eq!(state["preview_mode"].as_str(), Some("source"));
 
     // Cmd+S on a dirty buffer saves and reports ok (on a clean one it is a
     // no-op, so dirty the buffer first).
-    let response = temp_response(tmp.path(), "gate-save-text");
+    let response = crate::testing::reply::expect("gate-save-text");
     h.inject_ipc(HostRequest::SendToPane {
         generated_operation_id: false,
         paste: false,
@@ -10969,15 +10958,15 @@ fn editor_gate_host_surfaces() {
         operation_id: None,
     });
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
-    let response = temp_response(tmp.path(), "gate-save");
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
+    let response = crate::testing::reply::expect("gate-save");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "cmd+s".to_string(),
         response_file: Some(response.clone()),
     });
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     let state = gate_note_semantics(&h, pane_id);
     assert_eq!(state["last_save_result"].as_str(), Some("ok"));
 
@@ -10986,14 +10975,14 @@ fn editor_gate_host_surfaces() {
     image::RgbaImage::new(2, 2)
         .save(&png)
         .expect("write fixture png");
-    let response = temp_response(tmp.path(), "gate-drop-accept");
+    let response = crate::testing::reply::expect("gate-drop-accept");
     h.inject_ipc(HostRequest::DropFile {
         pane_id,
         path_or_url: png.to_string_lossy().into_owned(),
         response_file: response.clone(),
     });
     h.run_frames(2);
-    let drop_response = read_json_response(&response);
+    let drop_response = crate::testing::reply::json(&response);
     assert!(
         drop_response.get("error").is_none(),
         "image drop must be accepted: {drop_response:?}"
@@ -11013,14 +11002,14 @@ fn editor_gate_host_surfaces() {
     // Drop reject: undecodable content reports a semantic rejection.
     let junk = tmp.path().join("junk.png");
     std::fs::write(&junk, b"not an image").expect("write junk");
-    let response = temp_response(tmp.path(), "gate-drop-reject");
+    let response = crate::testing::reply::expect("gate-drop-reject");
     h.inject_ipc(HostRequest::DropFile {
         pane_id,
         path_or_url: junk.to_string_lossy().into_owned(),
         response_file: response.clone(),
     });
     h.run_frames(2);
-    assert!(read_json_response(&response)["error"]
+    assert!(crate::testing::reply::json(&response)["error"]
         .as_str()
         .is_some_and(|error| error.contains("not a decodable image")));
     let state = gate_note_semantics(&h, pane_id);
@@ -11042,7 +11031,7 @@ fn editor_gate_save_failure_reports_error_semantically() {
     let mut h = HostHarness::new();
     let pane_id = open_gate_note(&mut h, &note_dir, "seed ");
 
-    let response = temp_response(tmp.path(), "gate-save-fail-text");
+    let response = crate::testing::reply::expect("gate-save-fail-text");
     h.inject_ipc(HostRequest::SendToPane {
         generated_operation_id: false,
         paste: false,
@@ -11053,20 +11042,20 @@ fn editor_gate_save_failure_reports_error_semantically() {
         operation_id: None,
     });
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
 
     // Make the note's directory unwritable so the atomic save (temp file in
     // the same directory) fails.
     std::fs::set_permissions(&note_dir, std::fs::Permissions::from_mode(0o555))
         .expect("make note dir read-only");
-    let response = temp_response(tmp.path(), "gate-save-fail-key");
+    let response = crate::testing::reply::expect("gate-save-fail-key");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "cmd+s".to_string(),
         response_file: Some(response.clone()),
     });
     h.run_frames(2);
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     let state = gate_note_semantics(&h, pane_id);
     assert!(
         state["last_save_result"]
@@ -11094,13 +11083,13 @@ fn editor_gate_save_failure_reports_error_semantically() {
 fn host_log_marker_dispatches_and_acknowledges() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
-    let response = temp_response(tmp.path(), "log-marker");
+    let response = crate::testing::reply::expect("log-marker");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::LogMarker {
         source: "editor_gate".to_string(),
         message: "started scenes=9\nsecond line flattened".to_string(),
         response_file: Some(response.clone()),
     });
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
 }
 
 // -- Stint 0505: focused-terminal keyboard ownership --------------------------
@@ -11181,14 +11170,14 @@ fn key_pane_terminal_bytes(
     key: &str,
 ) -> (serde_json::Value, Vec<u8>) {
     h.terminal_backend(term).enable_input_tap();
-    let response = temp_response(dir, "terminal-key");
+    let response = crate::testing::reply::expect("terminal-key");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::KeyPane {
         pane_id: term,
         key: key.to_string(),
         response_file: Some(response.clone()),
     });
     let written = h.terminal_backend(term).take_input_tap();
-    (read_json_response(&response), written)
+    (crate::testing::reply::json(&response), written)
 }
 
 /// The incident chord: `alt+m` must reach the PTY as the legacy meta encoding
@@ -11690,7 +11679,7 @@ fn zoom_preserves_wrapped_note_top_line_across_rewrap() {
 fn blank_text_editor_open_acquires_input_focus() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
-    let open_response = temp_response(tmp.path(), "blank-editor-open");
+    let open_response = crate::testing::reply::expect("blank-editor-open");
     h.inject_ipc(HostRequest::SpawnPane {
         type_id: "text-editor".to_string(),
         layout: Some("split_h".to_string()),
@@ -11715,11 +11704,11 @@ fn blank_text_editor_open_acquires_input_focus() {
     // skips ui for an occluded window. At this point no text surface has
     // rendered or received egui focus yet.
     h.hidden_frame();
-    let pane_id = read_json_response(&open_response)["pane_id"]
+    let pane_id = crate::testing::reply::json(&open_response)["pane_id"]
         .as_u64()
         .expect("open response pane id");
 
-    let text_response = temp_response(tmp.path(), "blank-editor-text");
+    let text_response = crate::testing::reply::expect("blank-editor-text");
     h.inject_ipc(HostRequest::SendToPane {
         generated_operation_id: false,
         paste: false,
@@ -11731,7 +11720,7 @@ fn blank_text_editor_open_acquires_input_focus() {
     });
     h.hidden_frame();
     h.run_frames(4);
-    assert_eq!(read_json_response(&text_response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&text_response)["ok"], true);
     let after_text = note_semantics(&h, pane_id);
     assert_eq!(after_text["source_text"], "hello");
     assert_eq!(
@@ -11739,7 +11728,7 @@ fn blank_text_editor_open_acquires_input_focus() {
         "editor owns input after first visible render"
     );
 
-    let key_response = temp_response(tmp.path(), "blank-editor-ctrl-enter");
+    let key_response = crate::testing::reply::expect("blank-editor-ctrl-enter");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "ctrl+enter".to_string(),
@@ -11747,7 +11736,7 @@ fn blank_text_editor_open_acquires_input_focus() {
     });
     h.run_frames(1);
     assert_ne!(
-        read_json_response(&key_response)["disposition"],
+        crate::testing::reply::json(&key_response)["disposition"],
         "passthrough",
         "focused editor must own Ctrl+Enter rather than fall through to pane routing"
     );
@@ -12092,14 +12081,14 @@ fn pane_ipc_serviced_while_window_hidden() {
     let pane = h.add_test_pane();
     h.run_frames(1);
 
-    let list_file = temp_response(tmp.path(), "hidden-pane-list");
+    let list_file = crate::testing::reply::expect("hidden-pane-list");
     h.inject_ipc(HostRequest::ListPanes {
         response_file: list_file.clone(),
         context_id: None,
     });
     h.run_hidden_frames(1);
 
-    let list = std::fs::read_to_string(&list_file)
+    let list = crate::testing::reply::read_to_string(&list_file)
         .expect("pane list must be serviced on a hidden (logic-only) pass");
     let list: serde_json::Value = serde_json::from_str(&list).expect("valid JSON response");
     assert!(
@@ -13234,7 +13223,7 @@ fn screenshot_capture_requested_on_hidden_passes() {
     let mut h = HostHarness::new();
     h.run_frames(1);
 
-    let response_file = temp_response(tmp.path(), "hidden-screenshot");
+    let response_file = crate::testing::reply::expect("hidden-screenshot");
     h.inject_ipc(HostRequest::Screenshot {
         pane_id: None,
         output_path: tmp.path().join("hidden.png").to_string_lossy().into_owned(),
@@ -13264,7 +13253,7 @@ fn screenshot_without_viewport_delivery_replies_with_typed_error() {
     let mut h = HostHarness::new();
     h.run_frames(1);
 
-    let response_file = temp_response(tmp.path(), "stalled-screenshot");
+    let response_file = crate::testing::reply::expect("stalled-screenshot");
     let output_path = tmp
         .path()
         .join("stalled.png")
@@ -13280,7 +13269,7 @@ fn screenshot_without_viewport_delivery_replies_with_typed_error() {
     // No capture is ever delivered. Nothing may be written before the deadline.
     h.run_hidden_frames(3);
     assert!(
-        !std::path::Path::new(&response_file).exists(),
+        !crate::testing::reply::answered(&response_file),
         "a request inside its deadline must not be answered early"
     );
 
@@ -13291,7 +13280,7 @@ fn screenshot_without_viewport_delivery_replies_with_typed_error() {
         .for_each(|request| request.expires_at = std::time::Instant::now());
     h.run_hidden_frames(1);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     let error = response["error"]
         .as_str()
         .expect("undelivered screenshot must reply with a typed error");
@@ -13317,7 +13306,7 @@ fn screenshot_delivered_capture_still_fulfills() {
     let mut h = HostHarness::new();
     h.run_frames(1);
 
-    let response_file = temp_response(tmp.path(), "delivered-screenshot");
+    let response_file = crate::testing::reply::expect("delivered-screenshot");
     let output_path = tmp
         .path()
         .join("delivered.png")
@@ -13349,7 +13338,7 @@ fn screenshot_delivered_capture_still_fulfills() {
     let ctx = h.ctx.clone();
     h.app.fulfill_screenshot_events(&ctx, &raw_input);
 
-    let response = read_json_response(&response_file);
+    let response = crate::testing::reply::json(&response_file);
     assert_eq!(
         response["ok"].as_bool(),
         Some(true),
@@ -13371,7 +13360,7 @@ fn screenshot_delivered_capture_still_fulfills() {
 fn screenshot_rejects_unmatched_and_wrong_viewport_events() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut h = HostHarness::new();
-    let response_file = temp_response(tmp.path(), "fresh-screenshot");
+    let response_file = crate::testing::reply::expect("fresh-screenshot");
     h.inject_ipc(HostRequest::Screenshot {
         pane_id: None,
         output_path: tmp.path().join("fresh.png").to_string_lossy().into_owned(),
@@ -13400,7 +13389,7 @@ fn screenshot_rejects_unmatched_and_wrong_viewport_events() {
         };
         h.app.fulfill_screenshot_events(&h.ctx.clone(), &input);
         assert!(
-            !std::path::Path::new(&response_file).exists(),
+            !crate::testing::reply::answered(&response_file),
             "unmatched capture was accepted"
         );
         assert_eq!(h.app.pending_screenshots.len(), 1);
@@ -13512,14 +13501,14 @@ fn file_browser_rename_modal_preselects_entry_name() {
     let pane_id = h.state().open_panes[0];
     h.run_frames(2);
 
-    let response_file = temp_response(tmp.path(), "rename-key");
+    let response_file = crate::testing::reply::expect("rename-key");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "f2".to_string(),
         response_file: Some(response_file.clone()),
     });
     run_blurred_frames(&mut h, 3);
-    assert_eq!(read_json_response(&response_file)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response_file)["ok"], true);
 
     let field = egui::Id::new(("file_browser_rename_input", pane_id));
     assert_eq!(
@@ -13546,14 +13535,14 @@ fn file_browser_rename_modal_preselects_entry_name() {
         operation_id: None,
     });
     run_blurred_frames(&mut h, 2);
-    let enter_response = temp_response(tmp.path(), "rename-enter");
+    let enter_response = crate::testing::reply::expect("rename-enter");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "enter".to_string(),
         response_file: Some(enter_response.clone()),
     });
     run_blurred_frames(&mut h, 3);
-    assert_eq!(read_json_response(&enter_response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&enter_response)["ok"], true);
     assert!(
         tmp.path().join("QQ").exists(),
         "typing over the selected prefill then Enter must rename alpha.txt to QQ in place"
@@ -13610,7 +13599,7 @@ fn send_to_pane_never_routes_text_into_previous_panes_raw_focus_widget() {
         .expect("second probe pane");
 
     // Queue text for B while A's raw widget still holds egui focus.
-    let response_file = temp_response(tmp.path(), "send-text-b");
+    let response_file = crate::testing::reply::expect("send-text-b");
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SendToPane {
         generated_operation_id: false,
         paste: false,
@@ -13901,7 +13890,7 @@ mod routine_firing {
 
         let active_win_before = h.app.active_window;
         let main_panes_before = h.app.windows[0].panes.len();
-        let response = temp_response(tmp.path(), "ctx-name-spawn");
+        let response = crate::testing::reply::expect("ctx-name-spawn");
         h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -13923,7 +13912,7 @@ mod routine_firing {
             result_schema: None,
         });
 
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         let pane_id = reply["pane_id"]
             .as_u64()
             .expect("spawn must return pane_id");
@@ -13952,7 +13941,7 @@ mod routine_firing {
         add_focused_view_pane(&mut h, 0, root.path());
         let panes_before = h.app.windows[0].panes.len();
 
-        let response = temp_response(tmp.path(), "ctx-name-missing");
+        let response = crate::testing::reply::expect("ctx-name-missing");
         h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -13974,7 +13963,7 @@ mod routine_firing {
             result_schema: None,
         });
 
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         let err = reply["error"].as_str().expect("must reply with an error");
         assert!(err.contains("ghost"), "error must name the context: {err}");
         assert_eq!(
@@ -14395,7 +14384,7 @@ mod agent_boot {
         agent_cmd: &str,
         boot_timeout_secs: Option<f64>,
     ) -> String {
-        let response = temp_response(dir, "agent-spawn");
+        let response = crate::testing::reply::expect("agent-spawn");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -14445,7 +14434,7 @@ mod agent_boot {
     }
 
     fn ask_from_pane(h: &mut HostHarness, pane_id: u64) -> serde_json::Value {
-        let response_file = temp_response(&h.workspace_root(), "agent-ask");
+        let response_file = crate::testing::reply::expect("agent-ask");
         h.inject_from_pane(
             pane_id,
             HostRequest::AgentAsk {
@@ -14455,7 +14444,7 @@ mod agent_boot {
             },
         );
         h.hidden_frame();
-        read_json_response(&response_file)
+        crate::testing::reply::json(&response_file)
     }
 
     #[test]
@@ -14505,7 +14494,7 @@ mod agent_boot {
         let response = spawn_agent_pane(&mut h, tmp.path(), "true", Some(120.0));
         h.run_frames(1);
         assert!(
-            !std::path::Path::new(&response).exists(),
+            !crate::testing::reply::answered(&response),
             "the spawn must not answer before the agent has booted"
         );
 
@@ -14513,14 +14502,14 @@ mod agent_boot {
         report_agent(&mut h, pane_id, AgentState::Working);
         h.run_frames(1);
         assert!(
-            !std::path::Path::new(&response).exists(),
+            !crate::testing::reply::answered(&response),
             "a working report is not a boot signal"
         );
 
         report_agent(&mut h, pane_id, AgentState::Idle);
         h.run_frames(1);
         assert_eq!(
-            read_json_response(&response)["pane_id"].as_u64(),
+            crate::testing::reply::json(&response)["pane_id"].as_u64(),
             Some(pane_id),
             "the idle report must release the spawn reply with the real pane id"
         );
@@ -14543,7 +14532,7 @@ mod agent_boot {
         h.run_hidden_frames(1);
 
         assert_eq!(
-            read_json_response(&response)["pane_id"].as_u64(),
+            crate::testing::reply::json(&response)["pane_id"].as_u64(),
             Some(pane_id),
             "agent boots must be registered and completed from App::logic"
         );
@@ -14563,14 +14552,14 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
 
         for _ in 0..40 {
-            if std::path::Path::new(&response).exists() {
+            if crate::testing::reply::answered(&response) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
             h.run_hidden_frames(1);
         }
 
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(reply["ok"].as_bool(), Some(false));
         assert_eq!(reply["timeout"].as_bool(), Some(true));
         assert_eq!(reply["pane_id"].as_u64(), Some(pane_id));
@@ -14600,7 +14589,7 @@ mod agent_boot {
         });
         h.run_frames(1);
 
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(reply["ok"].as_bool(), Some(false));
         assert_eq!(
             reply["timeout"].as_bool(),
@@ -14631,7 +14620,7 @@ mod agent_boot {
         for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             h.run_frames(1);
-            let capture = temp_response(tmp.path(), "agent-capture");
+            let capture = crate::testing::reply::expect("agent-capture");
             h.inject_ipc(HostRequest::CapturePane {
                 pane_id,
                 lines: 50,
@@ -14640,7 +14629,7 @@ mod agent_boot {
                 from_cursor: None,
             });
             h.run_frames(1);
-            captured = read_json_response(&capture).to_string();
+            captured = crate::testing::reply::json(&capture).to_string();
             if captured.contains("plexi-boot-marker") {
                 break;
             }
@@ -14659,7 +14648,7 @@ mod agent_boot {
         let mut h = HostHarness::new();
         h.app.set_context_root(tmp.path().to_path_buf(), None);
 
-        let response = temp_response(tmp.path(), "agent-app-spawn");
+        let response = crate::testing::reply::expect("agent-app-spawn");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "text-editor".to_string(),
             layout: Some("split_h".to_string()),
@@ -14683,7 +14672,7 @@ mod agent_boot {
         h.run_frames(1);
 
         assert_eq!(
-            read_json_response(&response)["error"].as_str(),
+            crate::testing::reply::json(&response)["error"].as_str(),
             Some("agent_cmd is only supported for terminal spawns")
         );
     }
@@ -14757,13 +14746,13 @@ mod agent_boot {
     }
 
     fn pane_info(h: &mut HostHarness, dir: &std::path::Path, pane_id: u64) -> serde_json::Value {
-        let response = temp_response(dir, "agent-info");
+        let response = crate::testing::reply::expect("agent-info");
         h.inject_ipc(HostRequest::GetPaneInfo {
             pane_id,
             response_file: response.clone(),
         });
         h.run_frames(1);
-        read_json_response(&response)
+        crate::testing::reply::json(&response)
     }
 
     /// Pump visible or hidden frames until the response file exists, waiting
@@ -14772,7 +14761,7 @@ mod agent_boot {
     fn pump_until_response(h: &mut HostHarness, response: &str, hidden: bool) {
         let deadline = std::time::Instant::now()
             + crate::testing::load_aware_timeout(std::time::Duration::from_secs(20));
-        while !std::path::Path::new(response).exists() && std::time::Instant::now() < deadline {
+        while !crate::testing::reply::answered(response) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(50));
             if hidden {
                 h.run_hidden_frames(1);
@@ -14796,7 +14785,7 @@ mod agent_boot {
         h.hidden_frame();
         let pane_id = spawned_terminal(&h);
         pump_until_response(&mut h, &response, true);
-        assert_eq!(read_json_response(&response)["pane_id"], pane_id);
+        assert_eq!(crate::testing::reply::json(&response)["pane_id"], pane_id);
         h.run_hidden_frames(2);
         let timeline = crate::host::plugin_timeline::global();
         let timeline = timeline.lock().unwrap();
@@ -14834,7 +14823,7 @@ mod agent_boot {
 
         pump_until_response(&mut h, &response, false);
         assert_eq!(
-            read_json_response(&response)["pane_id"].as_u64(),
+            crate::testing::reply::json(&response)["pane_id"].as_u64(),
             Some(pane_id),
             "a settled foreground agent binary must complete the boot without any hook report"
         );
@@ -14867,7 +14856,7 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
 
         pump_until_response(&mut h, &response, false);
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(
             reply["pane_id"].as_u64(),
             Some(pane_id),
@@ -14986,7 +14975,7 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
         pump_until_response(&mut h, &response, false);
         assert!(
-            std::path::Path::new(&response).exists(),
+            crate::testing::reply::answered(&response),
             "an idle agent repainting the same status line never settled to Idle"
         );
         pump_repaints(&mut h, pane_id, 2);
@@ -15038,7 +15027,7 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
         pump_until_response(&mut h, &response, false);
         assert!(
-            std::path::Path::new(&response).exists(),
+            crate::testing::reply::answered(&response),
             "spawn never completed"
         );
         let deadline = std::time::Instant::now()
@@ -15244,7 +15233,7 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
 
         pump_until_response(&mut h, &response, false);
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(reply["ok"].as_bool(), Some(false));
         assert_eq!(reply["timeout"].as_bool(), Some(false));
         assert_eq!(reply["unsupported_interpreter"].as_bool(), Some(true));
@@ -15271,7 +15260,7 @@ mod agent_boot {
 
         pump_until_response(&mut h, &response, true);
         assert_eq!(
-            read_json_response(&response)["pane_id"].as_u64(),
+            crate::testing::reply::json(&response)["pane_id"].as_u64(),
             Some(pane_id),
             "the observed boot path must not depend on App::ui running"
         );
@@ -15303,7 +15292,7 @@ mod agent_boot {
         let pane_id = spawned_terminal(&h);
 
         pump_until_response(&mut h, &response, false);
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(
             reply["timeout"].as_bool(),
             Some(true),
@@ -15480,9 +15469,8 @@ mod pane_send_submit_tests {
             } else {
                 h.run_frames(1);
             }
-            // `write_response` renames into place, so existence means complete.
-            if std::path::Path::new(path).exists() {
-                return read_json_response(path);
+            if crate::testing::reply::answered(path) {
+                return crate::testing::reply::json(path);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -15550,7 +15538,7 @@ mod pane_send_submit_tests {
         settle_terminal(&mut h, term);
 
         h.terminal_backend(term).enable_input_tap();
-        let response = temp_response(tmp.path(), "submit-confirm");
+        let response = crate::testing::reply::expect("submit-confirm");
         submit(&h, term, "echo submit-proof", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, false);
@@ -15589,7 +15577,7 @@ mod pane_send_submit_tests {
         settle_terminal(&mut h, term);
 
         h.terminal_backend(term).enable_input_tap();
-        let response = temp_response(tmp.path(), "submit-collapsed");
+        let response = crate::testing::reply::expect("submit-collapsed");
         submit(&h, term, "echo second", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, false);
@@ -15634,7 +15622,7 @@ mod pane_send_submit_tests {
         // about the host's own view rather than a parallel reimplementation.
         let before = h.app.pane_tail(term);
 
-        let response = temp_response(tmp.path(), "submit-unconfirmed");
+        let response = crate::testing::reply::expect("submit-unconfirmed");
         submit(&h, term, "never-submitted", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, false);
@@ -15672,12 +15660,12 @@ mod pane_send_submit_tests {
         let mut h = HostHarness::new();
         let pane = h.add_test_pane();
 
-        let response = temp_response(tmp.path(), "submit-app-pane");
+        let response = crate::testing::reply::expect("submit-app-pane");
         submit(&h, pane, "hello", Some(response.clone()));
         h.run_frames(1);
 
         assert_eq!(
-            read_json_response(&response)["error"].as_str(),
+            crate::testing::reply::json(&response)["error"].as_str(),
             Some(
                 format!("pane {pane} is a view pane; --submit only applies to terminal panes")
                     .as_str()
@@ -15695,8 +15683,8 @@ mod pane_send_submit_tests {
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
 
-        let first = temp_response(tmp.path(), "submit-first");
-        let second = temp_response(tmp.path(), "submit-second");
+        let first = crate::testing::reply::expect("submit-first");
+        let second = crate::testing::reply::expect("submit-second");
         // Injected back to back so both drain in one pass, with the first still
         // parked when the second is handled.
         submit(&h, term, "echo first", Some(first));
@@ -15704,7 +15692,7 @@ mod pane_send_submit_tests {
         h.run_frames(1);
 
         assert_eq!(
-            read_json_response(&second)["error"].as_str(),
+            crate::testing::reply::json(&second)["error"].as_str(),
             Some(format!("pane {term} already has a `pane send --submit` in flight").as_str()),
             "a second submit must be refused, not queued"
         );
@@ -15722,7 +15710,7 @@ mod pane_send_submit_tests {
         let term = h.add_focused_terminal();
         settle_terminal(&mut h, term);
 
-        let response = temp_response(tmp.path(), "submit-hidden");
+        let response = crate::testing::reply::expect("submit-hidden");
         submit(&h, term, "echo hidden-proof", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, true);
@@ -15750,7 +15738,7 @@ mod pane_send_submit_tests {
         settle_terminal(&mut h, term);
 
         h.terminal_backend(term).enable_input_tap();
-        let response = temp_response(tmp.path(), "submit-settle-since-typed");
+        let response = crate::testing::reply::expect("submit-settle-since-typed");
         let typed_at = Instant::now();
         submit(&h, term, "echo settle-proof", Some(response.clone()));
         h.run_frames(2);
@@ -15804,7 +15792,7 @@ mod pane_send_submit_tests {
         wait_for_output(&mut h, term, "cat > /dev/null");
         settle_terminal(&mut h, term);
 
-        let response = temp_response(tmp.path(), "submit-echo-only");
+        let response = crate::testing::reply::expect("submit-echo-only");
         submit(&h, term, "typed-not-accepted", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, false);
@@ -15846,7 +15834,7 @@ mod pane_send_submit_tests {
                 session_id: None,
             }));
 
-        let response = temp_response(tmp.path(), "submit-agent-state");
+        let response = crate::testing::reply::expect("submit-agent-state");
         submit(&h, term, "echo agent-ack-proof", Some(response.clone()));
 
         let reply = resolve(&mut h, &response, false);
@@ -15873,11 +15861,11 @@ mod pane_send_submit_tests {
         settle_terminal(&mut h, term);
 
         h.terminal_backend(term).enable_input_tap();
-        let response = temp_response(tmp.path(), "send-plain");
+        let response = crate::testing::reply::expect("send-plain");
         type_only(&h, term, "echo plain", Some(response.clone()));
         h.run_frames(1);
 
-        assert_eq!(read_json_response(&response)["ok"].as_bool(), Some(true));
+        assert_eq!(crate::testing::reply::json(&response)["ok"].as_bool(), Some(true));
         assert!(
             h.app.pending_submits.is_empty(),
             "a plain send must never park a reply"
@@ -15917,7 +15905,7 @@ mod pane_send_submit_tests {
         type_only(&h, term, "cmuwmtopbm() { :; }\n", None);
         settle_terminal(&mut h, term);
 
-        let response = temp_response(tmp.path(), "pane-command-enter");
+        let response = crate::testing::reply::expect("pane-command-enter");
         // `pane command <id> "cm" --enter` now maps 1:1 onto this request —
         // see the `PaneCmd::Command` arm in `src/main.rs`.
         submit(&h, term, "cm", Some(response.clone()));
@@ -15977,12 +15965,12 @@ mod pane_send_submit_tests {
         // uses to prove the new shape reports this as unconfirmed.
         let term = silent_terminal(&mut h, tmp.path());
 
-        let response = temp_response(tmp.path(), "pane-command-old-shape");
+        let response = crate::testing::reply::expect("pane-command-old-shape");
         type_only(&h, term, "never-ran\n", Some(response.clone()));
         h.run_frames(1);
 
         assert_eq!(
-            read_json_response(&response)["ok"].as_bool(),
+            crate::testing::reply::json(&response)["ok"].as_bool(),
             Some(true),
             "the pre-fix shape (`submit: false` plus a manually appended newline) reports \
              success the instant the write is queued, even though the command was silently \
@@ -16051,7 +16039,7 @@ fn scheduled_mode_view_never_suppresses_its_frame_wake() {
     };
 
     // Drive real input and let the response frame land.
-    let key_response = temp_response(tmp.path(), "wake-probe-plus");
+    let key_response = crate::testing::reply::expect("wake-probe-plus");
     h.inject_ipc(HostRequest::KeyPane {
         pane_id,
         key: "plus".to_string(),
@@ -16850,7 +16838,7 @@ mod pane_lifecycle_events {
         let pane_id = h.add_test_pane();
         let tmp = tempfile::tempdir().unwrap();
         for (n, bytes) in [vec![65, 255], vec![66]].into_iter().enumerate() {
-            let response = temp_response(tmp.path(), &format!("slot-{n}"));
+            let response = crate::testing::reply::expect(&format!("slot-{n}"));
             h.inject_ipc(plexi_protocol::HostRequest::SlotWrite {
                 pane_id,
                 slot_name: "status".into(),
@@ -16860,7 +16848,7 @@ mod pane_lifecycle_events {
                 response_file: response.clone(),
             });
             h.hidden_frame();
-            assert_eq!(read_json_response(&response)["ok"], true);
+            assert_eq!(crate::testing::reply::json(&response)["ok"], true);
         }
         h.hidden_frame();
         let events = records(pane_id);
@@ -17004,7 +16992,7 @@ mod pane_lifecycle_events {
             let mut h = HostHarness::new();
             let pane_id = h.add_test_pane();
             let dir = tempfile::tempdir().unwrap();
-            let reply = temp_response(dir.path(), "failed-boot");
+            let reply = crate::testing::reply::expect("failed-boot");
             let now = std::time::Instant::now();
             h.app
                 .pending_agent_boots
@@ -17023,7 +17011,7 @@ mod pane_lifecycle_events {
                 .unwrap(),
             );
             h.hidden_frame();
-            let response = read_json_response(&reply);
+            let response = crate::testing::reply::json(&reply);
             assert_eq!(
                 response["ok"], false,
                 "terminal provider fact must fail boot: {response}"
@@ -17044,7 +17032,7 @@ mod pane_lifecycle_events {
         let master_pane = h.add_focused_terminal();
         let dir = tempfile::tempdir().unwrap();
 
-        let spawn_reply = temp_response(dir.path(), "agent-spawn");
+        let spawn_reply = crate::testing::reply::expect("agent-spawn");
         let schema = serde_json::json!({
             "type": "object",
             "required": ["pr_url"],
@@ -17070,7 +17058,7 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
 
-        let spawned = read_json_response(&spawn_reply);
+        let spawned = crate::testing::reply::json(&spawn_reply);
         assert_eq!(spawned["ok"], true, "agent_spawn must succeed: {spawned}");
         let worker_id = spawned["pane_id"].as_u64().expect("worker pane_id");
         let sub_ctx_id = spawned["context_id"].as_u64().expect("subcontext id");
@@ -17109,7 +17097,7 @@ mod pane_lifecycle_events {
         );
 
         // 1. Invalid result payload is rejected synchronously by schema validation.
-        let bad_done = temp_response(dir.path(), "agent-done-bad");
+        let bad_done = crate::testing::reply::expect("agent-done-bad");
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id: worker_id,
             result: Some(r#"{"wrong": 123}"#.into()),
@@ -17117,12 +17105,12 @@ mod pane_lifecycle_events {
             response_file: bad_done.clone(),
         });
         h.hidden_frame();
-        let bad_reply = read_json_response(&bad_done);
+        let bad_reply = crate::testing::reply::json(&bad_done);
         assert_eq!(bad_reply["ok"], false);
         assert_eq!(bad_reply["error_code"], "invalid_result");
 
         // 2. Valid result payload commits result, writes `completed` + `summary` slots.
-        let good_done = temp_response(dir.path(), "agent-done-good");
+        let good_done = crate::testing::reply::expect("agent-done-good");
         h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
             pane_id: worker_id,
             result: Some(r#"{"pr_url": "https://github.com/org/repo/pull/802"}"#.into()),
@@ -17130,7 +17118,7 @@ mod pane_lifecycle_events {
             response_file: good_done.clone(),
         });
         h.hidden_frame();
-        let good_reply = read_json_response(&good_done);
+        let good_reply = crate::testing::reply::json(&good_done);
         assert_eq!(
             good_reply["ok"], true,
             "valid agent_done must succeed: {good_reply}"
@@ -17163,7 +17151,7 @@ mod pane_lifecycle_events {
         );
 
         // 4. Master can still read `completed` and `summary` slots after ephemeral close.
-        let summary_slot = temp_response(dir.path(), "slot-summary");
+        let summary_slot = crate::testing::reply::expect("slot-summary");
         h.inject_ipc(plexi_protocol::HostRequest::SlotRead {
             pane_id: worker_id,
             slot_name: "summary".into(),
@@ -17171,7 +17159,7 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
         assert_eq!(
-            std::fs::read_to_string(&summary_slot).unwrap(),
+            crate::testing::reply::read_to_string(&summary_slot).unwrap(),
             "Shipped agent squads"
         );
     }
@@ -17184,7 +17172,7 @@ mod pane_lifecycle_events {
         let master_pane = h.add_focused_terminal();
         let dir = tempfile::tempdir().unwrap();
 
-        let spawn_reply = temp_response(dir.path(), "agent-spawn-crash");
+        let spawn_reply = crate::testing::reply::expect("agent-spawn-crash");
         h.inject_from_pane(master_pane, plexi_protocol::HostRequest::AgentSpawn {
             anchor_pane: None,
             role: "crasher".into(),
@@ -17203,7 +17191,7 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
 
-        let spawned = read_json_response(&spawn_reply);
+        let spawned = crate::testing::reply::json(&spawn_reply);
         let worker_id = spawned["pane_id"].as_u64().unwrap();
         let sub_ctx_id = spawned["context_id"].as_u64().unwrap();
         let portal_id = spawned["portal_pane_id"].as_u64().unwrap();
@@ -17258,7 +17246,7 @@ mod pane_lifecycle_events {
             .unwrap();
         let initial_needs_you_count = mon.host_records().questions(true).len();
 
-        let spawn_reply = temp_response(dir.path(), "agent-spawn-ask");
+        let spawn_reply = crate::testing::reply::expect("agent-spawn-ask");
         h.inject_from_pane(master_pane, plexi_protocol::HostRequest::AgentSpawn {
             anchor_pane: None,
             role: "implementer".into(),
@@ -17276,7 +17264,7 @@ mod pane_lifecycle_events {
             response_file: spawn_reply.clone(),
         });
         h.hidden_frame();
-        let spawned = read_json_response(&spawn_reply);
+        let spawned = crate::testing::reply::json(&spawn_reply);
         let worker_id = spawned["pane_id"].as_u64().unwrap();
         let portal_id = spawned["portal_pane_id"].as_u64().unwrap();
 
@@ -17294,19 +17282,19 @@ mod pane_lifecycle_events {
         );
         h.hidden_frame();
 
-        let info_reply = temp_response(dir.path(), "pane-info");
+        let info_reply = crate::testing::reply::expect("pane-info");
         h.inject_ipc(plexi_protocol::HostRequest::GetPaneInfo {
             pane_id: worker_id,
             response_file: info_reply.clone(),
         });
         h.hidden_frame();
-        let info = read_json_response(&info_reply);
+        let info = crate::testing::reply::json(&info_reply);
         assert_eq!(info["resume_command"], "codex resume sess-77");
         assert_eq!(info["parent_pane_id"], master_pane);
 
         // Tier 1 (`plexi agent ask`): worker transitions to Blocked, writes `question` slot,
         // rolls up `ContextStatus::Blocked` on parent PortalPane, and does NOT file human NeedsYou.
-        let ask_reply = temp_response(dir.path(), "agent-ask");
+        let ask_reply = crate::testing::reply::expect("agent-ask");
         h.inject_ipc(plexi_protocol::HostRequest::AgentAsk {
             pane_id: worker_id,
             question: "Should we use BTreeMap or HashMap?".into(),
@@ -17314,7 +17302,7 @@ mod pane_lifecycle_events {
         });
         h.hidden_frame();
 
-        let ask_json = read_json_response(&ask_reply);
+        let ask_json = crate::testing::reply::json(&ask_reply);
         assert_eq!(ask_json["ok"], true);
         assert_eq!(ask_json["state"], "blocked");
         assert_eq!(
@@ -17334,13 +17322,13 @@ mod pane_lifecycle_events {
             plexi_protocol::ContextStatus::Blocked
         );
 
-        let fleet_reply = temp_response(dir.path(), "fleet");
+        let fleet_reply = crate::testing::reply::expect("fleet");
         h.inject_ipc(plexi_protocol::HostRequest::AgentFleet {
             filter: plexi_protocol::FleetFilter::All,
             response_file: fleet_reply.clone(),
         });
         h.hidden_frame();
-        let fleet = read_json_response(&fleet_reply);
+        let fleet = crate::testing::reply::json(&fleet_reply);
         let worker = fleet["tasks"]
             .as_array()
             .unwrap()
@@ -17401,7 +17389,7 @@ mod pane_lifecycle_events {
         let parent_ctx_id = h.app.router.active().context_id;
 
         let spawn_worker = |h: &mut HostHarness, role: &str| -> (u64, u64) {
-            let reply = temp_response(dir.path(), &format!("spawn-{role}"));
+            let reply = crate::testing::reply::expect(&format!("spawn-{role}"));
             h.inject_from_pane(master_pane, plexi_protocol::HostRequest::AgentSpawn {
                 anchor_pane: None,
                 role: role.into(),
@@ -17419,7 +17407,7 @@ mod pane_lifecycle_events {
                 response_file: reply.clone(),
             });
             h.hidden_frame();
-            let spawned = read_json_response(&reply);
+            let spawned = crate::testing::reply::json(&reply);
             (
                 spawned["pane_id"].as_u64().unwrap(),
                 spawned["portal_pane_id"].as_u64().unwrap(),
@@ -17633,7 +17621,7 @@ mod flight_recorder_session {
                 plugin_id: Some("flight-probe".into()),
             },
         );
-        let reply = workspace.join("flight-reply.json");
+        let reply = crate::testing::reply::expect("flight-reply");
         let request: plexi_protocol::HostRequest = serde_json::from_value(serde_json::json!({
             "type":"call_plugin_tool", "plugin_id":"flight-probe", "tool":"probe.todo",
             "input_json": r#"{"text":"Buy groceries"}"#,
@@ -17654,7 +17642,7 @@ mod flight_recorder_session {
             panic!("expected tool call");
         };
         tool_dispatch::resolve_pending(&call_id, ToolCallResult::ok(r#"{"added":true}"#));
-        pump_until(&mut h, || reply.is_file());
+        pump_until(&mut h, || crate::testing::reply::answered(&reply));
         tool_dispatch::unregister(target);
 
         let (session_id, skipped, timeline) =
@@ -17931,7 +17919,7 @@ mod pane_worktree_tests {
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
 
-        let spawn_resp = temp_response(tmp.path(), "wt-spawn-clean");
+        let spawn_resp = crate::testing::reply::expect("wt-spawn-clean");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -17954,7 +17942,7 @@ mod pane_worktree_tests {
         });
         h.run_frames(1);
 
-        let reply = read_json_response(&spawn_resp);
+        let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {
             return;
         };
@@ -17966,13 +17954,13 @@ mod pane_worktree_tests {
         assert_eq!(reply["branch"].as_str(), Some("feature/0668-clean"));
         assert!(wt_path.exists(), "worktree path must exist after spawn");
 
-        let info_resp = temp_response(tmp.path(), "wt-info-clean");
+        let info_resp = crate::testing::reply::expect("wt-info-clean");
         h.inject_ipc(HostRequest::GetPaneInfo {
             pane_id,
             response_file: info_resp.clone(),
         });
         h.run_frames(1);
-        let info = read_json_response(&info_resp);
+        let info = crate::testing::reply::json(&info_resp);
         assert_eq!(
             info["worktree"]["branch"].as_str(),
             Some("feature/0668-clean")
@@ -17982,14 +17970,14 @@ mod pane_worktree_tests {
             Some(wt_path.to_string_lossy().as_ref())
         );
 
-        let close_resp = temp_response(tmp.path(), "wt-close-clean");
+        let close_resp = crate::testing::reply::expect("wt-close-clean");
         h.inject_ipc(HostRequest::ClosePane {
             pane_id,
             response_file: Some(close_resp.clone()),
         });
         h.run_frames(1);
 
-        let close_reply = read_json_response(&close_resp);
+        let close_reply = crate::testing::reply::json(&close_resp);
         assert_eq!(close_reply["ok"].as_bool(), Some(true));
         assert_eq!(
             close_reply["worktree"]["action"].as_str(),
@@ -18009,7 +17997,7 @@ mod pane_worktree_tests {
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
 
-        let spawn_resp = temp_response(tmp.path(), "wt-spawn-dirty");
+        let spawn_resp = crate::testing::reply::expect("wt-spawn-dirty");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -18032,7 +18020,7 @@ mod pane_worktree_tests {
         });
         h.run_frames(1);
 
-        let reply = read_json_response(&spawn_resp);
+        let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {
             return;
         };
@@ -18044,14 +18032,14 @@ mod pane_worktree_tests {
         std::fs::write(wt_path.join("untracked.txt"), "work in progress\n")
             .expect("write untracked file");
 
-        let close_resp = temp_response(tmp.path(), "wt-close-dirty");
+        let close_resp = crate::testing::reply::expect("wt-close-dirty");
         h.inject_ipc(HostRequest::ClosePane {
             pane_id,
             response_file: Some(close_resp.clone()),
         });
         h.run_frames(1);
 
-        let close_raw = std::fs::read_to_string(&close_resp).expect("read close response");
+        let close_raw = crate::testing::reply::read_to_string(&close_resp).expect("read close response");
         let close_reply: serde_json::Value =
             serde_json::from_str(&close_raw).expect("parse close response");
         assert_eq!(close_reply["worktree"]["action"].as_str(), Some("retained"));
@@ -18083,7 +18071,7 @@ mod pane_worktree_tests {
         h.app.set_context_root(repo.clone(), None);
         h.add_test_pane();
 
-        let spawn_resp = temp_response(tmp.path(), "wt-spawn-ahead");
+        let spawn_resp = crate::testing::reply::expect("wt-spawn-ahead");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -18106,7 +18094,7 @@ mod pane_worktree_tests {
         });
         h.run_frames(1);
 
-        let reply = read_json_response(&spawn_resp);
+        let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {
             return;
         };
@@ -18125,14 +18113,14 @@ mod pane_worktree_tests {
             assert!(out.status.success());
         }
 
-        let close_resp = temp_response(tmp.path(), "wt-close-ahead");
+        let close_resp = crate::testing::reply::expect("wt-close-ahead");
         h.inject_ipc(HostRequest::ClosePane {
             pane_id,
             response_file: Some(close_resp.clone()),
         });
         h.run_frames(1);
 
-        let close_reply = read_json_response(&close_resp);
+        let close_reply = crate::testing::reply::json(&close_resp);
         assert_eq!(close_reply["worktree"]["action"].as_str(), Some("retained"));
         assert_eq!(close_reply["worktree"]["reason"].as_str(), Some("ahead"));
         assert_eq!(
@@ -18168,7 +18156,7 @@ mod pane_result_harness_tests {
             "additionalProperties": false
         });
 
-        let spawn_resp = temp_response(tmp.path(), "result-spawn");
+        let spawn_resp = crate::testing::reply::expect("result-spawn");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
             layout: Some("split_h".to_string()),
@@ -18191,13 +18179,13 @@ mod pane_result_harness_tests {
         });
         h.run_frames(1);
 
-        let spawn_reply = read_json_response(&spawn_resp);
+        let spawn_reply = crate::testing::reply::json(&spawn_resp);
         let pane_id = spawn_reply["pane_id"]
             .as_u64()
             .expect("spawn_pane must return pane_id");
 
         // 1. Before any write: read returns sidecar .err with `no_result_yet` (exit 2).
-        let read_before = temp_response(tmp.path(), "result-read-before");
+        let read_before = crate::testing::reply::expect("result-read-before");
         h.inject_ipc(HostRequest::PaneResultRead {
             pane_id,
             wait: false,
@@ -18216,14 +18204,14 @@ mod pane_result_harness_tests {
         assert_eq!(outcome_before.exit_code(), 2);
 
         // 2. Agent writes malformed JSON -> rejected synchronously back to the agent.
-        let write_malformed = temp_response(tmp.path(), "result-write-malformed");
+        let write_malformed = crate::testing::reply::expect("result-write-malformed");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: "{not valid json".to_string(),
             response_file: write_malformed.clone(),
         });
         h.run_frames(1);
-        let malformed_reply = read_json_response(&write_malformed);
+        let malformed_reply = crate::testing::reply::json(&write_malformed);
         assert_eq!(malformed_reply["ok"].as_bool(), Some(false));
         assert_eq!(
             malformed_reply["error_code"].as_str(),
@@ -18237,14 +18225,14 @@ mod pane_result_harness_tests {
         );
 
         // 3. Agent writes schema-violating JSON (missing required `pr`) -> rejected synchronously.
-        let write_invalid = temp_response(tmp.path(), "result-write-invalid");
+        let write_invalid = crate::testing::reply::expect("result-write-invalid");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: r#"{"status":"pass"}"#.to_string(),
             response_file: write_invalid.clone(),
         });
         h.run_frames(1);
-        let invalid_reply = read_json_response(&write_invalid);
+        let invalid_reply = crate::testing::reply::json(&write_invalid);
         assert_eq!(invalid_reply["ok"].as_bool(), Some(false));
         assert_eq!(invalid_reply["error_code"].as_str(), Some("invalid_result"));
         assert!(
@@ -18255,7 +18243,7 @@ mod pane_result_harness_tests {
         );
 
         // 4. Reading after a rejected write returns `invalid_result` (exit 1), distinct from `no_result_yet` (exit 2).
-        let read_after_invalid = temp_response(tmp.path(), "result-read-invalid");
+        let read_after_invalid = crate::testing::reply::expect("result-read-invalid");
         h.inject_ipc(HostRequest::PaneResultRead {
             pane_id,
             wait: false,
@@ -18275,27 +18263,27 @@ mod pane_result_harness_tests {
         assert_eq!(outcome_invalid.exit_code(), 1);
 
         // 5. Agent self-corrects and writes a schema-valid JSON object -> committed.
-        let write_valid = temp_response(tmp.path(), "result-write-valid");
+        let write_valid = crate::testing::reply::expect("result-write-valid");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: r#"{"status":"pass","pr":42}"#.to_string(),
             response_file: write_valid.clone(),
         });
         h.run_frames(1);
-        let valid_reply = read_json_response(&write_valid);
+        let valid_reply = crate::testing::reply::json(&write_valid);
         assert_eq!(valid_reply["ok"].as_bool(), Some(true));
         assert_eq!(valid_reply["result"]["status"].as_str(), Some("pass"));
         assert_eq!(valid_reply["result"]["pr"].as_u64(), Some(42));
 
         // 6. Second write is rejected (`result_already_set`) and does not overwrite.
-        let write_second = temp_response(tmp.path(), "result-write-second");
+        let write_second = crate::testing::reply::expect("result-write-second");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: r#"{"status":"fail","pr":99}"#.to_string(),
             response_file: write_second.clone(),
         });
         h.run_frames(1);
-        let second_reply = read_json_response(&write_second);
+        let second_reply = crate::testing::reply::json(&write_second);
         assert_eq!(second_reply["ok"].as_bool(), Some(false));
         assert_eq!(
             second_reply["error_code"].as_str(),
@@ -18309,7 +18297,7 @@ mod pane_result_harness_tests {
         });
         h.run_frames(1);
 
-        let read_committed = temp_response(tmp.path(), "result-read-committed");
+        let read_committed = crate::testing::reply::expect("result-read-committed");
         h.inject_ipc(HostRequest::PaneResultRead {
             pane_id,
             wait: false,
@@ -18337,7 +18325,7 @@ mod pane_result_harness_tests {
         let mut h = HostHarness::new();
         let pane_id = h.add_test_pane();
 
-        let schema_resp = temp_response(tmp.path(), "result-schema-set");
+        let schema_resp = crate::testing::reply::expect("result-schema-set");
         h.inject_ipc(HostRequest::PaneResultSchemaSet {
             pane_id,
             schema: serde_json::json!({
@@ -18350,11 +18338,11 @@ mod pane_result_harness_tests {
             response_file: schema_resp.clone(),
         });
         h.run_frames(1);
-        let schema_reply = read_json_response(&schema_resp);
+        let schema_reply = crate::testing::reply::json(&schema_resp);
         assert_eq!(schema_reply["ok"].as_bool(), Some(true));
 
         // Park a `--wait` reader.
-        let wait_resp = temp_response(tmp.path(), "result-wait");
+        let wait_resp = crate::testing::reply::expect("result-wait");
         h.inject_ipc(HostRequest::PaneResultRead {
             pane_id,
             wait: true,
@@ -18363,40 +18351,40 @@ mod pane_result_harness_tests {
         });
         h.run_frames(1);
         assert!(
-            !std::path::Path::new(&wait_resp).exists()
+            !crate::testing::reply::answered(&wait_resp)
                 && !std::path::Path::new(&format!("{wait_resp}.err")).exists(),
             "wait must remain parked until a valid result is committed"
         );
 
         // Invalid write is rejected back to the agent; parked wait must NOT fire.
-        let bad_write = temp_response(tmp.path(), "result-bad-write");
+        let bad_write = crate::testing::reply::expect("result-bad-write");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: r#"{"verdict":"MAYBE"}"#.to_string(),
             response_file: bad_write.clone(),
         });
         h.run_frames(1);
-        let bad_reply = read_json_response(&bad_write);
+        let bad_reply = crate::testing::reply::json(&bad_write);
         assert_eq!(bad_reply["ok"].as_bool(), Some(false));
         assert_eq!(bad_reply["error_code"].as_str(), Some("invalid_result"));
         assert!(
-            !std::path::Path::new(&wait_resp).exists()
+            !crate::testing::reply::answered(&wait_resp)
                 && !std::path::Path::new(&format!("{wait_resp}.err")).exists(),
             "parked wait must not wake on a rejected invalid write"
         );
 
         // Agent self-corrects -> parked wait wakes immediately with the validated JSON object.
-        let good_write = temp_response(tmp.path(), "result-good-write");
+        let good_write = crate::testing::reply::expect("result-good-write");
         h.inject_ipc(HostRequest::PaneResultWrite {
             pane_id,
             payload: r#"{"verdict":"PASS"}"#.to_string(),
             response_file: good_write.clone(),
         });
         h.run_frames(1);
-        let good_reply = read_json_response(&good_write);
+        let good_reply = crate::testing::reply::json(&good_write);
         assert_eq!(good_reply["ok"].as_bool(), Some(true));
 
-        let waited_json = read_json_response(&wait_resp);
+        let waited_json = crate::testing::reply::json(&wait_resp);
         assert_eq!(waited_json, serde_json::json!({"verdict": "PASS"}));
     }
 }
@@ -18529,7 +18517,7 @@ mod agent_state_restoration_tests {
         record.config_name = None;
         crate::workspace::append_agent_history_to(h.profile_dir(), &record)
             .expect("seed closed Claude run");
-        let reply = temp_response(tmp.path(), "agent-reopen");
+        let reply = crate::testing::reply::expect("agent-reopen");
         h.inject_in_process(HostRequest::AgentReopen {
             query: record.run_id,
             subcontext: None,
@@ -18537,7 +18525,7 @@ mod agent_state_restoration_tests {
         });
         h.hidden_frame();
 
-        let reply = read_json_response(&reply);
+        let reply = crate::testing::reply::json(&reply);
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["command"], format!("claude --resume {sid}"));
         let pane_id = reply["pane_id"].as_u64().expect("reopened pane id");
@@ -18574,7 +18562,7 @@ mod agent_state_restoration_tests {
         );
 
         h.app.workspace_dirty = false;
-        let slot_resp = temp_response(tmp.path(), "slot-write");
+        let slot_resp = crate::testing::reply::expect("slot-write");
         h.inject_ipc(HostRequest::SlotWrite {
             pane_id,
             slot_name: "status".to_string(),
@@ -19021,7 +19009,7 @@ mod agent_state_restoration_tests {
         );
 
         // 5. Explicit pane input resumes it via its Harness Adapter.
-        let send_resp = temp_response(tmp.path(), "send-standby");
+        let send_resp = crate::testing::reply::expect("send-standby");
         h.inject_ipc(HostRequest::SendToPane {
             generated_operation_id: false,
             pane_id: 20,
@@ -19223,7 +19211,7 @@ mod agent_state_restoration_tests {
         .expect("write active auditor settings");
         let master_pane = h.add_focused_terminal();
 
-        let spawn_reply = temp_response(tmp.path(), "spawn-worker");
+        let spawn_reply = crate::testing::reply::expect("spawn-worker");
         h.inject_from_pane(master_pane, HostRequest::AgentSpawn {
             anchor_pane: None,
             role: "auditor".into(),
@@ -19241,7 +19229,7 @@ mod agent_state_restoration_tests {
             response_file: spawn_reply.clone(),
         });
         h.hidden_frame();
-        let spawned = read_json_response(&spawn_reply);
+        let spawned = crate::testing::reply::json(&spawn_reply);
         let worker_id = spawned["pane_id"].as_u64().unwrap();
 
         h.inject_ipc(HostRequest::SetAgentState {
@@ -19257,7 +19245,7 @@ mod agent_state_restoration_tests {
         h.hidden_frame();
 
         // Close the worker pane and verify `agent_history.jsonl` captured the closed run.
-        let close_reply = temp_response(tmp.path(), "close-worker");
+        let close_reply = crate::testing::reply::expect("close-worker");
         h.inject_ipc(HostRequest::ClosePane {
             pane_id: worker_id,
             response_file: Some(close_reply),
@@ -19300,7 +19288,7 @@ mod agent_state_restoration_tests {
         assert!(restored_history[0].fleet_seen);
 
         // Reopen by session_id (`pi-sess-900`) via `HostRequest::AgentReopen`.
-        let reopen_reply = temp_response(tmp.path(), "reopen-worker");
+        let reopen_reply = crate::testing::reply::expect("reopen-worker");
         h.inject_in_process(HostRequest::AgentReopen {
             query: "pi-sess-900".into(),
             subcontext: None,
@@ -19308,7 +19296,7 @@ mod agent_state_restoration_tests {
         });
         h.hidden_frame();
 
-        let reopened = read_json_response(&reopen_reply);
+        let reopened = crate::testing::reply::json(&reopen_reply);
         assert_eq!(reopened["ok"], true);
         assert_eq!(reopened["session_id"], "pi-sess-900");
         assert_eq!(reopened["harness"], "pi");
@@ -19691,7 +19679,7 @@ mod agent_state_restoration_tests {
             );
         }
         for pane_id in [20, 21] {
-            let send_resp = temp_response(tmp.path(), &format!("wake-{pane_id}"));
+            let send_resp = crate::testing::reply::expect(&format!("wake-{pane_id}"));
             h.inject_ipc(HostRequest::SendToPane {
                 generated_operation_id: false,
                 pane_id,
@@ -20887,7 +20875,7 @@ fn queued_spawn_wake_bypasses_idle_throttle_while_hidden() {
     let mut h = HostHarness::new();
     let queue = crate::config::config_dir().join("spawn-queue");
     std::fs::create_dir_all(&queue).unwrap();
-    let response = crate::rpc::response_file("wake-spawn", "json");
+    let response = crate::testing::reply::expect("wake-spawn");
     let request = queue.join("wake.json");
     std::fs::write(
         &request,
@@ -20908,7 +20896,7 @@ fn queued_spawn_wake_bypasses_idle_throttle_while_hidden() {
         !request.exists(),
         "wake must consume the queue in this logic pass"
     );
-    assert!(read_json_response(&response)["pane_id"].as_u64().is_some());
+    assert!(crate::testing::reply::json(&response)["pane_id"].as_u64().is_some());
 }
 
 #[test]
@@ -20948,7 +20936,7 @@ fn agent_start_spawns_interactive_pane_in_project_dir_with_agent_metadata_env_an
 
     let mut h = HostHarness::new();
     let _profile_guard = crate::config::set_test_profile_dir(profile_dir.clone());
-    let spawn_reply = temp_response(fake_home.path(), "agent-start-spawn");
+    let spawn_reply = crate::testing::reply::expect("agent-start-spawn");
     let mut req_json = start_payload.clone();
     #[cfg(unix)]
     let _shell = use_inert_agent_shell(fake_home.path());
@@ -20960,7 +20948,7 @@ fn agent_start_spawns_interactive_pane_in_project_dir_with_agent_metadata_env_an
     h.inject_in_process(plugin_req);
     h.hidden_frame();
 
-    let spawned = read_json_response(&spawn_reply);
+    let spawned = crate::testing::reply::json(&spawn_reply);
     assert_eq!(
         spawned["ok"], true,
         "agent start spawn must succeed: {spawned}"
@@ -21004,14 +20992,14 @@ fn agent_start_spawns_interactive_pane_in_project_dir_with_agent_metadata_env_an
     );
 
     // Verify `pane list --json` shows `agent=researcher` and `cwd` set to `~/temp/proj`.
-    let list_reply = temp_response(fake_home.path(), "agent-start-pane-list");
+    let list_reply = crate::testing::reply::expect("agent-start-pane-list");
     h.inject_ipc(HostRequest::ListPanes {
         response_file: list_reply.clone(),
         context_id: None,
     });
     h.hidden_frame();
 
-    let list_json = read_json_response(&list_reply);
+    let list_json = crate::testing::reply::json(&list_reply);
     let entry = list_json
         .as_array()
         .expect("pane list array")
@@ -21078,7 +21066,7 @@ impl AgentFocusFixture {
         payload["harness"] = serde_json::json!("pi");
         payload["command"] = serde_json::Value::String("sleep 30".into());
         payload["response_file"] =
-            serde_json::Value::String(temp_response(self.home.path(), "agent-focus"));
+            serde_json::Value::String(crate::testing::reply::expect("agent-focus"));
         serde_json::from_value(payload).expect("valid AgentSpawn request")
     }
 
@@ -21133,7 +21121,7 @@ fn agent_start_from_focused_terminal_focuses_new_pane_and_routes_typed_input() {
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.hidden_frame();
-    let spawned = read_json_response(&reply);
+    let spawned = crate::testing::reply::json(&reply);
     assert_eq!(spawned["ok"], true, "agent start must succeed: {spawned}");
     let new_pane = spawned["pane_id"].as_u64().expect("new pane id");
     assert_ne!(new_pane, caller);
@@ -21184,7 +21172,7 @@ fn agent_spawn_background_worker_preserves_caller_focus() {
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.run_frames(3);
-    assert_eq!(read_json_response(&reply)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&reply)["ok"], true);
     assert_eq!(h.app.active_focused_pane_id(), Some(caller));
     assert_eq!(
         h.app.host_input_owner(),
@@ -21239,12 +21227,12 @@ fn agent_start_unknown_agent_fails_before_launch_and_preserves_focus() {
     let mut request = crate::cli::agent::agent_start_payload(
         "no-such-agent", &fx.proj_dir, None, &fx.stops(),
     ).unwrap();
-    let response = temp_response(fx.home.path(), "unknown-role");
+    let response = crate::testing::reply::expect("unknown-role");
     request["response_file"] = serde_json::json!(response);
     let _profile = crate::config::set_test_profile_dir(fx.profile_dir.clone());
     h.inject_from_pane(caller, serde_json::from_value(request).unwrap());
     h.run_frames(2);
-    let reply = read_json_response(&response);
+    let reply = crate::testing::reply::json(&response);
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("no-such-agent"), "{reply}");
     assert_eq!(h.app.windows[0].panes.len(), before);
@@ -21261,7 +21249,7 @@ fn unified_provenance_tracks_human_agent_team_and_system_origins_and_renders_pan
     let profile = h.profile_dir().to_path_buf();
 
     // 1. Human-spawned lead agent (`researcher`).
-    let spawn_lead_reply = temp_response(&workspace, "spawn-lead");
+    let spawn_lead_reply = crate::testing::reply::expect("spawn-lead");
     h.inject_from_pane(human_shell, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "researcher".into(),
@@ -21279,14 +21267,14 @@ fn unified_provenance_tracks_human_agent_team_and_system_origins_and_renders_pan
         response_file: spawn_lead_reply.clone(),
     });
     h.hidden_frame();
-    let lead_resp = read_json_response(&spawn_lead_reply);
+    let lead_resp = crate::testing::reply::json(&spawn_lead_reply);
     assert_eq!(lead_resp["ok"], true);
     let lead_pane = lead_resp["pane_id"].as_u64().unwrap();
     // A socket request is the pane that sent it, never the person (stint 1285).
     assert_eq!(lead_resp["spawned_by"], format!("pane:{human_shell}"));
 
     // 2. Agent-spawned child (`auditor`) from `lead_pane` (`researcher`).
-    let spawn_child_reply = temp_response(&workspace, "spawn-child");
+    let spawn_child_reply = crate::testing::reply::expect("spawn-child");
     h.inject_from_pane(lead_pane, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "auditor".into(),
@@ -21304,14 +21292,14 @@ fn unified_provenance_tracks_human_agent_team_and_system_origins_and_renders_pan
         response_file: spawn_child_reply.clone(),
     });
     h.hidden_frame();
-    let child_resp = read_json_response(&spawn_child_reply);
+    let child_resp = crate::testing::reply::json(&spawn_child_reply);
     assert_eq!(child_resp["ok"], true);
     let child_pane = child_resp["pane_id"].as_u64().unwrap();
     assert_eq!(child_resp["spawned_by"], "agent:researcher");
     assert_eq!(child_resp["parent_pane_id"], lead_pane);
 
     // 3. Team-spawned members (`team:consult-experts/<run_id>`).
-    let team_reply = workspace.join("team-provenance-reply.json");
+    let team_reply = crate::testing::reply::expect("team-provenance-reply");
     h.app
         .start_team(
             &serde_json::json!({
@@ -21334,7 +21322,7 @@ fn unified_provenance_tracks_human_agent_team_and_system_origins_and_renders_pan
                     })
                     .collect(),
             },
-            team_reply.to_str().unwrap(),
+            team_reply.as_str(),
         )
         .unwrap();
     let team_run_id = h.app.team_runs[0].run_ids[0].clone();
@@ -21348,13 +21336,13 @@ fn unified_provenance_tracks_human_agent_team_and_system_origins_and_renders_pan
         .expect("routine pane");
 
     // Verify `pane list --json` and `format_pane_tree` across all 4 origins.
-    let list_reply = temp_response(&workspace, "provenance-pane-list");
+    let list_reply = crate::testing::reply::expect("provenance-pane-list");
     h.inject_ipc(HostRequest::ListPanes {
         response_file: list_reply.clone(),
         context_id: None,
     });
     h.hidden_frame();
-    let panes = read_json_response(&list_reply);
+    let panes = crate::testing::reply::json(&list_reply);
     let arr = panes.as_array().expect("panes array");
 
     let find_pane = |id: u64| -> &serde_json::Value {
@@ -21429,7 +21417,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     let dir = tempfile::tempdir().unwrap();
 
     // Spawn interactive parent agent (`lead`), initially Working (mid-turn).
-    let lead_reply = temp_response(dir.path(), "spawn-lead");
+    let lead_reply = crate::testing::reply::expect("spawn-lead");
     h.inject_from_pane(human_shell, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "lead".into(),
@@ -21447,12 +21435,12 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
         response_file: lead_reply.clone(),
     });
     h.hidden_frame();
-    let lead_id = read_json_response(&lead_reply)["pane_id"].as_u64().unwrap();
+    let lead_id = crate::testing::reply::json(&lead_reply)["pane_id"].as_u64().unwrap();
 
     // Spawn 3 child workers under `lead_id`.
     let mut child_ids = Vec::new();
     for i in 1..=3 {
-        let rep = temp_response(dir.path(), &format!("spawn-worker-{i}"));
+        let rep = crate::testing::reply::expect(&format!("spawn-worker-{i}"));
         h.inject_from_pane(lead_id, HostRequest::AgentSpawn {
             anchor_pane: None,
             role: format!("worker-{i}"),
@@ -21470,13 +21458,13 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
             response_file: rep.clone(),
         });
         h.hidden_frame();
-        child_ids.push(read_json_response(&rep)["pane_id"].as_u64().unwrap());
+        child_ids.push(crate::testing::reply::json(&rep)["pane_id"].as_u64().unwrap());
     }
     let (c1, c2, c3) = (child_ids[0], child_ids[1], child_ids[2]);
 
     // 1. Children 1 and 2 finish via `agent done` while `lead_id` is still Working (mid-turn).
     for (cid, label, ans) in [(c1, "first Done", "alpha"), (c2, "second Done", "beta")] {
-        let done_rep = temp_response(dir.path(), &format!("done-{cid}"));
+        let done_rep = crate::testing::reply::expect(&format!("done-{cid}"));
         h.inject_ipc(HostRequest::AgentDone {
             pane_id: cid,
             result: Some(serde_json::json!({"answer": ans}).to_string()),
@@ -21484,7 +21472,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
             response_file: done_rep.clone(),
         });
         h.hidden_frame();
-        assert_eq!(read_json_response(&done_rep)["ok"], true);
+        assert_eq!(crate::testing::reply::json(&done_rep)["ok"], true);
     }
 
     // Because `lead_id` is Working, results MUST be queued on `lead_id`, NOT delivered yet.
@@ -21561,7 +21549,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     });
     h.hidden_frame();
 
-    let wait_c3_reply = temp_response(dir.path(), "wait-c3");
+    let wait_c3_reply = crate::testing::reply::expect("wait-c3");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![c3],
         timeout_secs: 30.0,
@@ -21569,11 +21557,11 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     });
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&wait_c3_reply).exists(),
+        !crate::testing::reply::answered(&wait_c3_reply),
         "AgentWait must block until c3 finishes"
     );
 
-    let done_c3_reply = temp_response(dir.path(), "done-c3");
+    let done_c3_reply = crate::testing::reply::expect("done-c3");
     h.inject_ipc(HostRequest::AgentDone {
         pane_id: c3,
         result: Some(serde_json::json!({"answer": "gamma"}).to_string()),
@@ -21582,7 +21570,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     });
     h.hidden_frame();
 
-    let waited_json = read_json_response(&wait_c3_reply);
+    let waited_json = crate::testing::reply::json(&wait_c3_reply);
     assert_eq!(waited_json["ok"], true);
     assert_eq!(waited_json["results"][0]["pane_id"], c3);
     assert_eq!(waited_json["results"][0]["result"]["answer"], "gamma");
@@ -21606,7 +21594,7 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     );
 
     // 4. Close parent pane (`lead_id`) -> child results remain readable via CLI (`AgentWait` and `ResultRead`).
-    let close_lead = temp_response(dir.path(), "close-lead");
+    let close_lead = crate::testing::reply::expect("close-lead");
     h.inject_ipc(HostRequest::ClosePane {
         pane_id: lead_id,
         response_file: Some(close_lead),
@@ -21614,14 +21602,14 @@ fn orderly_child_result_batching_on_parent_idle_and_wait_deduplication_and_close
     h.hidden_frame();
     assert!(h.app.find_pane_in_any_window(lead_id).is_none());
 
-    let wait_after_close = temp_response(dir.path(), "wait-after-parent-close");
+    let wait_after_close = crate::testing::reply::expect("wait-after-parent-close");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![c1, c2, c3],
         timeout_secs: 5.0,
         response_file: wait_after_close.clone(),
     });
     h.hidden_frame();
-    let after_close_json = read_json_response(&wait_after_close);
+    let after_close_json = crate::testing::reply::json(&wait_after_close);
     assert_eq!(after_close_json["ok"], true);
     assert_eq!(after_close_json["results"].as_array().unwrap().len(), 3);
 }
@@ -21635,7 +21623,7 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
     let mut h = HostHarness::new();
     let human_shell_id = h.add_focused_terminal();
 
-    let spawn_reply = temp_response(dir.path(), "human-spawn-worker");
+    let spawn_reply = crate::testing::reply::expect("human-spawn-worker");
     h.inject_from_pane(human_shell_id, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "helper".into(),
@@ -21653,10 +21641,10 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
         response_file: spawn_reply.clone(),
     });
     h.hidden_frame();
-    let spawn_json = read_json_response(&spawn_reply);
+    let spawn_json = crate::testing::reply::json(&spawn_reply);
     let worker_id = spawn_json["pane_id"].as_u64().expect("worker pane_id");
 
-    let done_reply = temp_response(dir.path(), "worker-done");
+    let done_reply = crate::testing::reply::expect("worker-done");
     h.inject_ipc(HostRequest::AgentDone {
         pane_id: worker_id,
         result: Some(serde_json::json!({"ok": true}).to_string()),
@@ -21664,7 +21652,7 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
         response_file: done_reply.clone(),
     });
     h.hidden_frame();
-    let done_json = read_json_response(&done_reply);
+    let done_json = crate::testing::reply::json(&done_reply);
     assert_eq!(done_json["ok"], true);
 
     let human_term = h.app.windows[0].panes[&human_shell_id]
@@ -21679,13 +21667,13 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
         "child result from plain-shell spawner must be marked delivered"
     );
 
-    let list_reply = temp_response(dir.path(), "list-panes-after-done");
+    let list_reply = crate::testing::reply::expect("list-panes-after-done");
     h.inject_ipc(HostRequest::ListPanes {
         context_id: None,
         response_file: list_reply.clone(),
     });
     h.hidden_frame();
-    let list_json = read_json_response(&list_reply);
+    let list_json = crate::testing::reply::json(&list_reply);
     let panes = list_json.as_array().expect("panes array");
     let human_entry = panes
         .iter()
@@ -21729,7 +21717,7 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
                 finished_at_epoch_secs: 1,
             });
     }
-    let read_reply = temp_response(dir.path(), "read-worker-result");
+    let read_reply = crate::testing::reply::expect("read-worker-result");
     h.inject_ipc(HostRequest::PaneResultRead {
         pane_id: worker_id,
         wait: false,
@@ -21804,7 +21792,7 @@ allow = ["pane.send"]
     assert_eq!(start_payload_no_msg["role"], "researcher");
 
     // Spawn the start-without-message pane.
-    let spawn_reply_1 = temp_response(fake_home.path(), "start-no-msg-spawn");
+    let spawn_reply_1 = crate::testing::reply::expect("start-no-msg-spawn");
     let mut req_1 = start_payload_no_msg.clone();
     req_1["harness"] = serde_json::json!("pi");
     req_1["command"] = serde_json::Value::String("sleep 30".to_string());
@@ -21812,7 +21800,7 @@ allow = ["pane.send"]
     h.inject_in_process(serde_json::from_value(req_1).unwrap());
     h.hidden_frame();
 
-    let spawn_resp_1 = read_json_response(&spawn_reply_1);
+    let spawn_resp_1 = crate::testing::reply::json(&spawn_reply_1);
     assert_eq!(spawn_resp_1["ok"], true);
     let start_pane_id = spawn_resp_1["pane_id"].as_u64().unwrap();
     assert_eq!(
@@ -21834,7 +21822,7 @@ allow = ["pane.send"]
 
     // 3. Claude parent provenance:
     // Spawn a parent agent running Claude (`role: "claude-code"`).
-    let spawn_claude_reply = temp_response(fake_home.path(), "spawn-claude");
+    let spawn_claude_reply = crate::testing::reply::expect("spawn-claude");
     h.inject_from_pane(human_shell, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "claude-code".into(),
@@ -21852,7 +21840,7 @@ allow = ["pane.send"]
         response_file: spawn_claude_reply.clone(),
     });
     h.hidden_frame();
-    let claude_resp = read_json_response(&spawn_claude_reply);
+    let claude_resp = crate::testing::reply::json(&spawn_claude_reply);
     assert_eq!(claude_resp["ok"], true);
     let claude_pane = claude_resp["pane_id"].as_u64().unwrap();
     assert_eq!(claude_resp["spawned_by"], format!("pane:{human_shell}"));
@@ -21871,7 +21859,7 @@ allow = ["pane.send"]
     assert!(spawn_payload.get("command").is_none());
     assert_eq!(spawn_payload["task"], "Audit token lifetimes");
 
-    let spawn_reply_2 = temp_response(fake_home.path(), "spawn-claude-child");
+    let spawn_reply_2 = crate::testing::reply::expect("spawn-claude-child");
     let mut req_2 = spawn_payload.clone();
     req_2["harness"] = serde_json::json!("pi");
     req_2["command"] = serde_json::Value::String("sleep 30".to_string());
@@ -21879,7 +21867,7 @@ allow = ["pane.send"]
     h.inject_from_pane(claude_pane, serde_json::from_value(req_2).unwrap());
     h.hidden_frame();
 
-    let spawn_resp_2 = read_json_response(&spawn_reply_2);
+    let spawn_resp_2 = crate::testing::reply::json(&spawn_reply_2);
     assert_eq!(spawn_resp_2["ok"], true);
     let child_pane_id = spawn_resp_2["pane_id"].as_u64().unwrap();
     assert_eq!(
@@ -21898,7 +21886,7 @@ allow = ["pane.send"]
     assert_eq!(term_2.parent_pane_id, Some(claude_pane));
 
     // 4. One bounded wait before completion: blocks while child is running.
-    let wait_reply = temp_response(fake_home.path(), "wait-child");
+    let wait_reply = crate::testing::reply::expect("wait-child");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![child_pane_id],
         timeout_secs: 30.0,
@@ -21906,12 +21894,12 @@ allow = ["pane.send"]
     });
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&wait_reply).exists(),
+        !crate::testing::reply::answered(&wait_reply),
         "AgentWait must block until child finishes"
     );
 
     // 5. Child calls `AgentDone` with structured result and summary:
-    let done_reply = temp_response(fake_home.path(), "child-done");
+    let done_reply = crate::testing::reply::expect("child-done");
     h.inject_ipc(HostRequest::AgentDone {
         pane_id: child_pane_id,
         result: Some(serde_json::json!({"status": "passed", "vulnerabilities": 0}).to_string()),
@@ -21920,11 +21908,11 @@ allow = ["pane.send"]
     });
     h.hidden_frame();
 
-    let done_resp = read_json_response(&done_reply);
+    let done_resp = crate::testing::reply::json(&done_reply);
     assert_eq!(done_resp["ok"], true);
 
     // Bounded wait unblocks and returns the result:
-    let wait_resp = read_json_response(&wait_reply);
+    let wait_resp = crate::testing::reply::json(&wait_reply);
     assert_eq!(wait_resp["ok"], true);
     let results = wait_resp["results"].as_array().expect("results array");
     assert_eq!(results.len(), 1);
@@ -21970,7 +21958,7 @@ allow = ["pane.send"]
     );
 
     // 8. Closing child pane: result remains readable via AgentWait.
-    let close_reply = temp_response(fake_home.path(), "close-child");
+    let close_reply = crate::testing::reply::expect("close-child");
     h.inject_ipc(HostRequest::ClosePane {
         pane_id: child_pane_id,
         response_file: Some(close_reply),
@@ -21978,20 +21966,20 @@ allow = ["pane.send"]
     h.hidden_frame();
     assert!(h.app.find_pane_in_any_window(child_pane_id).is_none());
 
-    let wait_after_close = temp_response(fake_home.path(), "wait-after-close");
+    let wait_after_close = crate::testing::reply::expect("wait-after-close");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![child_pane_id],
         timeout_secs: 5.0,
         response_file: wait_after_close.clone(),
     });
     h.hidden_frame();
-    let wait_closed_resp = read_json_response(&wait_after_close);
+    let wait_closed_resp = crate::testing::reply::json(&wait_after_close);
     assert_eq!(wait_closed_resp["ok"], true);
     assert_eq!(wait_closed_resp["results"][0]["result"]["status"], "passed");
 
     // 9. Closing an interactive start-without-message pane before `agent done`
     // persists the host-synthesized unreported exit for the bounded wait.
-    let start_close_wait = temp_response(fake_home.path(), "wait-start-closed-without-done");
+    let start_close_wait = crate::testing::reply::expect("wait-start-closed-without-done");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![start_pane_id],
         timeout_secs: 30.0,
@@ -21999,18 +21987,18 @@ allow = ["pane.send"]
     });
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&start_close_wait).exists(),
+        !crate::testing::reply::answered(&start_close_wait),
         "AgentWait must block until the interactive start pane closes"
     );
 
-    let start_close_reply = temp_response(fake_home.path(), "close-start-without-done");
+    let start_close_reply = crate::testing::reply::expect("close-start-without-done");
     h.inject_ipc(HostRequest::ClosePane {
         pane_id: start_pane_id,
         response_file: Some(start_close_reply),
     });
     h.hidden_frame();
     assert!(h.app.find_pane_in_any_window(start_pane_id).is_none());
-    let start_closed_wait = read_json_response(&start_close_wait);
+    let start_closed_wait = crate::testing::reply::json(&start_close_wait);
     assert_eq!(start_closed_wait["ok"], true);
     assert_eq!(start_closed_wait["results"][0]["pane_id"], start_pane_id);
     assert_eq!(
@@ -22033,18 +22021,18 @@ allow = ["pane.send"]
         &stops,
     )
     .expect("resolve task-seeded spawn for failed lifecycle");
-    let failed_spawn_reply = temp_response(fake_home.path(), "spawn-failed-child");
+    let failed_spawn_reply = crate::testing::reply::expect("spawn-failed-child");
     let mut failed_request = failed_spawn_payload;
     failed_request["harness"] = serde_json::json!("pi");
     failed_request["command"] = serde_json::Value::String("sleep 30".to_string());
     failed_request["response_file"] = serde_json::Value::String(failed_spawn_reply.clone());
     h.inject_in_process(serde_json::from_value(failed_request).unwrap());
     h.hidden_frame();
-    let failed_child_pane_id = read_json_response(&failed_spawn_reply)["pane_id"]
+    let failed_child_pane_id = crate::testing::reply::json(&failed_spawn_reply)["pane_id"]
         .as_u64()
         .expect("failed child pane id");
 
-    let failed_wait = temp_response(fake_home.path(), "wait-failed-child");
+    let failed_wait = crate::testing::reply::expect("wait-failed-child");
     h.inject_ipc(HostRequest::AgentWait {
         pane_ids: vec![failed_child_pane_id],
         timeout_secs: 30.0,
@@ -22052,7 +22040,7 @@ allow = ["pane.send"]
     });
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&failed_wait).exists(),
+        !crate::testing::reply::answered(&failed_wait),
         "AgentWait must block until the failed child reports its harness exit"
     );
 
@@ -22068,7 +22056,7 @@ allow = ["pane.send"]
     });
     h.hidden_frame();
 
-    let failed_wait_response = read_json_response(&failed_wait);
+    let failed_wait_response = crate::testing::reply::json(&failed_wait);
     assert_eq!(failed_wait_response["ok"], true);
     assert_eq!(
         failed_wait_response["results"][0]["pane_id"],
@@ -22232,7 +22220,7 @@ ask = ["pane.send"]
         .expect("terminal 10")
         .backend
         .child_pid();
-    let send_reply = temp_response(ws_dir.path(), "restored-lead-send");
+    let send_reply = crate::testing::reply::expect("restored-lead-send");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: 11,
@@ -22304,7 +22292,7 @@ ask = ["pane.send"]
         .backend
         .child_pid();
 
-    let reply_1 = temp_response(&ws, "send-parked-1");
+    let reply_1 = crate::testing::reply::expect("send-parked-1");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22317,7 +22305,7 @@ ask = ["pane.send"]
     h.hidden_frame();
 
     assert!(
-        !std::path::Path::new(&reply_1).exists(),
+        !crate::testing::reply::answered(&reply_1),
         "SendToPane must stay parked while awaiting approval decision"
     );
     let monitor =
@@ -22331,14 +22319,14 @@ ask = ["pane.send"]
         .expect("approve once");
     h.hidden_frame();
 
-    let json_1 = read_json_response(&reply_1);
+    let json_1 = crate::testing::reply::json(&reply_1);
     assert_eq!(
         json_1["ok"], true,
         "parked SendToPane must proceed once approved: {json_1}"
     );
 
     // Second send must require a fresh approval because the Once grant was consumed.
-    let reply_2 = temp_response(&ws, "send-parked-2");
+    let reply_2 = crate::testing::reply::expect("send-parked-2");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22350,7 +22338,7 @@ ask = ["pane.send"]
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[lead_pid])));
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&reply_2).exists(),
+        !crate::testing::reply::answered(&reply_2),
         "second SendToPane after Once consumption must require a new approval"
     );
     assert_eq!(monitor.host_records().pending().len(), 1);
@@ -22406,7 +22394,7 @@ ask = ["pane.send"]
         .backend
         .child_pid();
 
-    let reply_1 = temp_response(&ws, "send-retry-1");
+    let reply_1 = crate::testing::reply::expect("send-retry-1");
     h.inject_socket(
         serde_json::from_value(serde_json::json!({
             "type": "send_to_pane", "pane_id": target_pane, "text": "attempt 1",
@@ -22423,7 +22411,7 @@ ask = ["pane.send"]
         std::time::Instant::now() - std::time::Duration::from_secs(1);
     h.hidden_frame();
 
-    let json_1 = read_json_response(&reply_1);
+    let json_1 = crate::testing::reply::json(&reply_1);
     assert!(
         json_1["error"]
             .as_str()
@@ -22440,7 +22428,7 @@ ask = ["pane.send"]
     );
     let req_id = pending[0].pending_request_id.clone();
 
-    let reconciliation = temp_response(&ws, "sender-reconcile");
+    let reconciliation = crate::testing::reply::expect("sender-reconcile");
     let origin = h.app.socket_origin_for_pids(&[lead_pid]);
     h.app.handle_needs_you_api(
         "reconcile",
@@ -22448,7 +22436,7 @@ ask = ["pane.send"]
         &origin,
         &reconciliation,
     );
-    let reconciled = read_json_response(&reconciliation);
+    let reconciled = crate::testing::reply::json(&reconciliation);
     assert_eq!(reconciled["items"][0]["id"], req_id, "{reconciled}");
     assert_eq!(reconciled["continuations"][0]["needs_you_id"], req_id);
     assert_eq!(
@@ -22492,7 +22480,7 @@ ask = ["pane.send"]
 
     // Approval of one payload must not authorize a different payload to the
     // same pane, even when the earlier caller has already timed out.
-    let unrelated_reply = temp_response(&ws, "send-retry-unrelated");
+    let unrelated_reply = crate::testing::reply::expect("send-retry-unrelated");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22504,13 +22492,13 @@ ask = ["pane.send"]
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[lead_pid])));
     h.hidden_frame();
     assert!(
-        !std::path::Path::new(&unrelated_reply).exists(),
+        !crate::testing::reply::answered(&unrelated_reply),
         "a different payload must require its own approval"
     );
     assert_eq!(monitor.host_records().pending().len(), 1);
 
     // Agent retries `pane send` — must consume the Once grant and succeed without asking again.
-    let reply_2 = temp_response(&ws, "send-retry-2");
+    let reply_2 = crate::testing::reply::expect("send-retry-2");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22522,7 +22510,7 @@ ask = ["pane.send"]
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[lead_pid])));
     h.hidden_frame();
 
-    let json_2 = read_json_response(&reply_2);
+    let json_2 = crate::testing::reply::json(&reply_2);
     assert_eq!(
         json_2["ok"], true,
         "retry after Allow once must consume the Once grant and succeed: {json_2}"
@@ -22539,7 +22527,7 @@ ask = ["pane.send"]
 
     // A transport retry of an already executed operation must return a
     // duplicate receipt, not write the same terminal input a second time.
-    let duplicate_reply = temp_response(&ws, "send-retry-duplicate");
+    let duplicate_reply = crate::testing::reply::expect("send-retry-duplicate");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22550,7 +22538,7 @@ ask = ["pane.send"]
         operation_id: Some("op-pane-send-1".into()),
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[lead_pid])));
     h.hidden_frame();
-    let duplicate = read_json_response(&duplicate_reply);
+    let duplicate = crate::testing::reply::json(&duplicate_reply);
     assert_eq!(duplicate["duplicate"], true, "{duplicate}");
     assert_eq!(
         h.terminal_backend(target_pane).take_input_tap(),
@@ -22558,7 +22546,7 @@ ask = ["pane.send"]
         "the original send writes once, and the duplicate writes nothing"
     );
 
-    let forged_reply = temp_response(&ws, "send-forged-completion");
+    let forged_reply = crate::testing::reply::expect("send-forged-completion");
     h.app.handle_needs_you_api(
         "complete",
         &serde_json::json!({
@@ -22567,7 +22555,7 @@ ask = ["pane.send"]
         &h.app.socket_origin_for_pids(&[lead_pid]),
         &forged_reply,
     );
-    let forged = read_json_response(&forged_reply);
+    let forged = crate::testing::reply::json(&forged_reply);
     assert_eq!(forged["ok"], false, "{forged}");
     assert_eq!(forged["error_code"], "host_owned_operation", "{forged}");
     assert_eq!(
@@ -22575,7 +22563,7 @@ ask = ["pane.send"]
         crate::broker::gate::ContinuationState::Completed
     );
 
-    let conflict_reply = temp_response(&ws, "send-retry-conflict");
+    let conflict_reply = crate::testing::reply::expect("send-retry-conflict");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22586,7 +22574,7 @@ ask = ["pane.send"]
         operation_id: Some("op-pane-send-1".into()),
     }, Some(crate::broker::caller::PeerWitness::for_live_pids(&[lead_pid])));
     h.hidden_frame();
-    let conflict = read_json_response(&conflict_reply);
+    let conflict = crate::testing::reply::json(&conflict_reply);
     assert_eq!(
         conflict["error_code"], "operation_id_conflict",
         "{conflict}"
@@ -22597,7 +22585,7 @@ ask = ["pane.send"]
     );
 
     // A third call after the retry consumed the Once grant must ask again.
-    let reply_3 = temp_response(&ws, "send-retry-3");
+    let reply_3 = crate::testing::reply::expect("send-retry-3");
     h.inject_socket(HostRequest::SendToPane {
         generated_operation_id: false,
         pane_id: target_pane,
@@ -22637,7 +22625,7 @@ ask = ["pane.send"]
         .approve_pending(&disconnected_id, crate::broker::gate::ApprovalChoice::Once)
         .expect("approve a disconnected caller");
     h.hidden_frame();
-    let disconnected = read_json_response(&reply_3);
+    let disconnected = crate::testing::reply::json(&reply_3);
     assert_eq!(disconnected["error_code"], "caller_disconnected");
     assert!(
         h.terminal_backend(target_pane).take_input_tap().is_empty(),
@@ -22660,7 +22648,7 @@ ask = ["pane.send"]
         .approve_pending(&denied_id, crate::broker::gate::ApprovalChoice::Deny)
         .unwrap();
     h.hidden_frame();
-    let denied = read_json_response(&unrelated_reply);
+    let denied = crate::testing::reply::json(&unrelated_reply);
     assert_eq!(denied["error_code"], "permission_denied");
     assert_eq!(denied["operation_state"], "cancelled");
     assert!(
@@ -22689,7 +22677,7 @@ fn restored_agent_panes_preserve_names_under_osc_title_and_retain_spawner_proven
         });
         h.hidden_frame();
 
-        let lead_reply = temp_response(ws_dir.path(), "spawn-lead");
+        let lead_reply = crate::testing::reply::expect("spawn-lead");
         h.inject_in_process(HostRequest::AgentSpawn {
             anchor_pane: None,
             role: "lead".into(),
@@ -22707,11 +22695,11 @@ fn restored_agent_panes_preserve_names_under_osc_title_and_retain_spawner_proven
             response_file: lead_reply.clone(),
         });
         h.hidden_frame();
-        let lead_id = read_json_response(&lead_reply)["pane_id"]
+        let lead_id = crate::testing::reply::json(&lead_reply)["pane_id"]
             .as_u64()
             .expect("lead pane_id");
 
-        let helper_reply = temp_response(ws_dir.path(), "spawn-helper");
+        let helper_reply = crate::testing::reply::expect("spawn-helper");
         h.inject_from_pane(lead_id, HostRequest::AgentSpawn {
             anchor_pane: None,
             role: "helper".into(),
@@ -22729,7 +22717,7 @@ fn restored_agent_panes_preserve_names_under_osc_title_and_retain_spawner_proven
             response_file: helper_reply.clone(),
         });
         h.hidden_frame();
-        let helper_id = read_json_response(&helper_reply)["pane_id"]
+        let helper_id = crate::testing::reply::json(&helper_reply)["pane_id"]
             .as_u64()
             .expect("helper pane_id");
         assert_ne!(lead_id, helper_id);
@@ -22756,13 +22744,13 @@ fn restored_agent_panes_preserve_names_under_osc_title_and_retain_spawner_proven
     }
     h.run_frames(1);
 
-    let list_reply = temp_response(ws_dir.path(), "list-after-restore");
+    let list_reply = crate::testing::reply::expect("list-after-restore");
     h.inject_ipc(HostRequest::ListPanes {
         context_id: None,
         response_file: list_reply.clone(),
     });
     h.hidden_frame();
-    let list_json = read_json_response(&list_reply);
+    let list_json = crate::testing::reply::json(&list_reply);
     let panes = list_json.as_array().expect("panes array");
 
     let lead_entry = panes
@@ -22817,7 +22805,7 @@ fn pane_tree_uses_title_and_script_pane_done_remains_completed() {
             t.initial_cwd = Some(ws_dir.path().to_path_buf());
         }
     }
-    let spawn_reply = temp_response(ws_dir.path(), "spawn-oneshot");
+    let spawn_reply = crate::testing::reply::expect("spawn-oneshot");
     h.inject_from_pane(human_shell, HostRequest::AgentSpawn {
         anchor_pane: None,
         role: "oneshot".into(),
@@ -22835,12 +22823,12 @@ fn pane_tree_uses_title_and_script_pane_done_remains_completed() {
         response_file: spawn_reply.clone(),
     });
     h.hidden_frame();
-    let oneshot_pane = read_json_response(&spawn_reply)["pane_id"]
+    let oneshot_pane = crate::testing::reply::json(&spawn_reply)["pane_id"]
         .as_u64()
         .expect("oneshot pane_id");
 
     // 1. Script pane runs `agent done` and then the supervised wrapper reports HarnessExit (`exited_unreported`).
-    let done_reply = temp_response(ws_dir.path(), "oneshot-done");
+    let done_reply = crate::testing::reply::expect("oneshot-done");
     h.inject_ipc(HostRequest::AgentDone {
         pane_id: oneshot_pane,
         result: Some("{}".to_string()),
@@ -22848,7 +22836,7 @@ fn pane_tree_uses_title_and_script_pane_done_remains_completed() {
         response_file: done_reply.clone(),
     });
     h.hidden_frame();
-    let done_json = read_json_response(&done_reply);
+    let done_json = crate::testing::reply::json(&done_reply);
     assert_eq!(done_json["ok"], true, "done_json: {done_json}");
 
     h.inject_ipc(HostRequest::SetAgentState {
@@ -22865,13 +22853,13 @@ fn pane_tree_uses_title_and_script_pane_done_remains_completed() {
 
     // 2. Verify `ListPanes` + `format_pane_tree`: script pane state is Completed (not ExitedUnreported),
     // and `pane tree` labels panes by their actual name/title instead of `"pane"`.
-    let list_reply = temp_response(ws_dir.path(), "list-b4");
+    let list_reply = crate::testing::reply::expect("list-b4");
     h.inject_ipc(HostRequest::ListPanes {
         context_id: None,
         response_file: list_reply.clone(),
     });
     h.hidden_frame();
-    let mut panes = read_json_response(&list_reply)
+    let mut panes = crate::testing::reply::json(&list_reply)
         .as_array()
         .expect("panes array")
         .clone();
@@ -23025,7 +23013,7 @@ mod restore_followups_0983b {
         let banner = term.standby_banner().expect("banner");
         assert!(!banner.contains("Enter"), "banner offered resume: {banner}");
 
-        let send_resp = temp_response(tmp.path(), "wake-30");
+        let send_resp = crate::testing::reply::expect("wake-30");
         h.inject_ipc(HostRequest::SendToPane {
             generated_operation_id: false,
             pane_id: 30,
@@ -23095,7 +23083,7 @@ mod restore_followups_0983b {
                 }
             }
 
-            let spawn_reply = temp_response(ws_dir.path(), "spawn-oneshot-wait");
+            let spawn_reply = crate::testing::reply::expect("spawn-oneshot-wait");
             h.inject_from_pane(human_shell, HostRequest::AgentSpawn {
                 anchor_pane: None,
                 role: "oneshot".into(),
@@ -23113,18 +23101,18 @@ mod restore_followups_0983b {
                 response_file: spawn_reply.clone(),
             });
             h.hidden_frame();
-            let child_id = read_json_response(&spawn_reply)["pane_id"]
+            let child_id = crate::testing::reply::json(&spawn_reply)["pane_id"]
                 .as_u64()
                 .expect("oneshot pane_id");
 
-            let wait_reply = temp_response(ws_dir.path(), "wait-oneshot");
+            let wait_reply = crate::testing::reply::expect("wait-oneshot");
             h.inject_ipc(HostRequest::AgentWait {
                 pane_ids: vec![child_id],
                 timeout_secs: 30.0,
                 response_file: wait_reply.clone(),
             });
 
-            let done_reply = temp_response(ws_dir.path(), "oneshot-done-wait");
+            let done_reply = crate::testing::reply::expect("oneshot-done-wait");
             h.inject_ipc(HostRequest::AgentDone {
                 pane_id: child_id,
                 result: Some("{\"answer\":42}".to_string()),
@@ -23149,7 +23137,7 @@ mod restore_followups_0983b {
                 Some(child_id),
                 "child pane must not be focused"
             );
-            let wait_json = read_json_response(&wait_reply);
+            let wait_json = crate::testing::reply::json(&wait_reply);
             assert_eq!(wait_json["ok"], true, "wait_json: {wait_json}");
 
             let term = h.app.windows[0]
@@ -25637,14 +25625,14 @@ mod zoomed_pane_input_tests {
         let notes = zoomed_notes(&mut h, tmp.path());
         let image = tmp.path().join("image.png");
         std::fs::write(&image, b"png fixture").expect("seed image");
-        let response = temp_response(tmp.path(), "zoomed-drop");
+        let response = crate::testing::reply::expect("zoomed-drop");
         h.inject_ipc(HostRequest::DropFile {
             pane_id: notes,
             path_or_url: image.to_string_lossy().into_owned(),
             response_file: response.clone(),
         });
         h.run_frames(2);
-        assert!(read_json_response(&response)["error"]
+        assert!(crate::testing::reply::json(&response)["error"]
             .as_str()
             .is_some_and(|error| error.contains("not a decodable image")));
         assert_eq!(
@@ -25662,10 +25650,10 @@ mod zoomed_pane_input_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
         let notes = zoomed_notes(&mut h, tmp.path());
-        let response = temp_response(tmp.path(), "zoomed-click");
+        let response = crate::testing::reply::expect("zoomed-click");
         h.inject_click(notes, 60.0, 120.0, "left", Some(response.clone()));
         h.run_frames(3);
-        assert_eq!(read_json_response(&response)["ok"], true);
+        assert_eq!(crate::testing::reply::json(&response)["ok"], true);
         assert!(
             !h.app.pending_pane_inputs.contains_key(&notes),
             "the zoomed presentation consumed the queued click"
@@ -25789,7 +25777,7 @@ fn named_agent_focuses_when_running() {
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.run_frames(2);
-    let running = read_json_response(&reply)["pane_id"]
+    let running = crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("started");
     h.app.pane_navigate(caller);
@@ -26180,20 +26168,20 @@ fn cli_agent_open_matches_palette() {
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.run_frames(2);
-    let running = read_json_response(&reply)["pane_id"]
+    let running = crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("started");
     let before = pane_total(&h);
 
     h.app.pane_navigate(caller);
-    let cli_reply = temp_response(fx.home.path(), "agent-open");
+    let cli_reply = crate::testing::reply::expect("agent-open");
     h.inject_from_pane(caller, HostRequest::AgentOpen {
         name: "researcher".into(),
         cwd: fx.proj_dir.to_string_lossy().into_owned(),
         response_file: cli_reply.clone(),
     });
     h.run_frames(2);
-    let cli = read_json_response(&cli_reply);
+    let cli = crate::testing::reply::json(&cli_reply);
     assert_eq!(cli["ok"], true, "{cli}");
     assert_eq!(cli["outcome"], "focused");
     assert_eq!(cli["pane_id"], running);
@@ -26280,7 +26268,7 @@ fn start_researcher(h: &mut HostHarness, fx: &AgentFocusFixture, caller: PaneId)
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.run_frames(2);
-    read_json_response(&reply)["pane_id"]
+    crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("started")
 }
@@ -26486,7 +26474,7 @@ fn start_researcher_running(
     let reply = agent_spawn_reply(&req);
     h.inject_from_pane(caller, req);
     h.run_frames(2);
-    read_json_response(&reply)["pane_id"]
+    crate::testing::reply::json(&reply)["pane_id"]
         .as_u64()
         .expect("started")
 }
@@ -26865,7 +26853,7 @@ fn assert_agent_mesh_ipc_gate_enabled(route: &str, enabled: bool) {
         &[]
     });
     let caller = h.add_focused_terminal();
-    let response = temp_response(fx.home.path(), route);
+    let response = crate::testing::reply::expect(route);
     let request = match route {
         "AgentOpen" => HostRequest::AgentOpen {
             name: "researcher".into(),
@@ -26894,7 +26882,7 @@ fn assert_agent_mesh_ipc_gate_enabled(route: &str, enabled: bool) {
     let logs = crate::testing::test_log::capture();
     h.inject_from_pane(caller, request);
     h.run_frames(2);
-    let reply = read_json_response(&response);
+    let reply = crate::testing::reply::json(&response);
     assert_eq!(reply["ok"], enabled, "{route} enabled={enabled}: {reply}");
     if route == "AgentOpen" {
         let gates: Vec<_> = logs
@@ -26996,21 +26984,21 @@ fn agent_mesh_gate_config_enable_without_restart_starts_agent() {
     let request = fx.spawn();
     let response = agent_spawn_reply(&request);
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(read_json_response(&response)["ok"], false);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], false);
     std::fs::write(
         fx.profile_dir.join("config.toml"),
         "[experiments]\nagent_mesh = true\n",
     )
     .unwrap();
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(read_json_response(&response)["ok"], true);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], true);
     std::fs::write(
         fx.profile_dir.join("config.toml"),
         "[experiments]\nagent_mesh = false\n",
     )
     .unwrap();
     h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, request.clone());
-    assert_eq!(read_json_response(&response)["ok"], false);
+    assert_eq!(crate::testing::reply::json(&response)["ok"], false);
 }
 
 #[test]
@@ -27023,7 +27011,7 @@ fn agent_mesh_gate_agent_call_ipc() {
         } else {
             &[]
         });
-        let response = temp_response(fx.home.path(), "call-gate");
+        let response = crate::testing::reply::expect("call-gate");
         h.inject_ipc(HostRequest::AgentCall {
             role: "researcher".into(),
             task: "Research".into(),
@@ -27035,7 +27023,7 @@ fn agent_mesh_gate_agent_call_ipc() {
             response_file: response.clone(),
         });
         h.hidden_frame();
-        let reply = read_json_response(&response);
+        let reply = crate::testing::reply::json(&response);
         assert_eq!(reply["ok"], enabled, "{reply}");
         if !enabled {
             assert!(
@@ -27071,7 +27059,7 @@ fn agent_mesh_gate_team_run_ipc() {
             member.command = Some("sleep 30".into());
         }
         std::fs::write(dir.join("gate-team.toml"), toml::to_string(&team).unwrap()).unwrap();
-        let response = temp_response(&root, "team-gate");
+        let response = crate::testing::reply::expect("team-gate");
         h.inject_from_pane(shell, HostRequest::AgentsApi {
             op: "team_run".into(),
             payload: serde_json::json!({"workspace":root,"name":"gate-team","question":"Choose","out":root.join("out")}),
@@ -27080,7 +27068,7 @@ fn agent_mesh_gate_team_run_ipc() {
         h.hidden_frame();
         assert_eq!(!h.app.team_runs.is_empty(), enabled);
         if !enabled {
-            let reply = read_json_response(&response);
+            let reply = crate::testing::reply::json(&response);
             assert_eq!(reply["ok"], false);
             assert!(
                 reply["error"]

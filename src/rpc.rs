@@ -452,7 +452,7 @@ pub(crate) fn poll_slot_reply(
 }
 
 /// Split a slot reply's wire bytes into its data or error frame.
-fn slot_reply(bytes: Vec<u8>) -> SlotReply {
+pub(crate) fn slot_reply(bytes: Vec<u8>) -> SlotReply {
     if let Some(err_bytes) = bytes.strip_prefix(SLOT_ERR_PREFIX) {
         return SlotReply::Err(err_bytes.to_vec());
     }

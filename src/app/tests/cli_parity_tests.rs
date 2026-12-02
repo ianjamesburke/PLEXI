@@ -1,13 +1,13 @@
 use crate::testing::HostHarness;
 
 fn request(h: &mut HostHarness, value: serde_json::Value) -> serde_json::Value {
-    let path = h.profile_dir().join("parity-response.json");
+    let path = crate::testing::reply::expect("parity-response");
     let mut value = value;
-    value["response_file"] = path.to_string_lossy().as_ref().into();
+    value["response_file"] = path.as_str().into();
     let request = serde_json::from_value(value).expect("CLI request must be recognized");
     h.inject_ipc(request);
     h.hidden_frame();
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    serde_json::from_str(&crate::testing::reply::read_to_string(&path).unwrap()).unwrap()
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn removed_pane_visibility_request_is_answered_and_cmd_u_does_nothing() {
     tile_pair(&mut h, pane, other);
     h.focus_pane(pane).run_frames(1);
 
-    let token = crate::rpc::response_file("pane-visibility-removed", "json");
+    let token = crate::testing::reply::expect("pane-visibility-removed");
     let line = serde_json::json!({
         "type": "pane_visibility",
         "pane_id": pane,

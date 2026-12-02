@@ -1311,12 +1311,12 @@ fn running_build_identity_is_available_while_hidden_and_ignores_profile_tag() {
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let reply = dir.path().join("build.json");
+    let reply = crate::testing::reply::expect("build");
     h.inject_ipc(plexi_protocol::HostRequest::GetBuildInfo {
-        response_file: reply.to_string_lossy().into_owned(),
+        response_file: reply.clone(),
     });
     h.hidden_frame();
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
     assert_eq!(value["build_id"], env!("PLEXI_BUILD_ID"));
     assert_eq!(value["refusals_framed"], true);
     assert_ne!(value["tag"], "v999.0.0");
