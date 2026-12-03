@@ -590,6 +590,7 @@ impl super::PlexiApp {
     /// `on_exit`. The final save has already run.
     fn finish_exit(&mut self) -> ! {
         self.begin_quit_cleanup();
+        self.settle_launches_for_exit(QUIT_CHECKOUT_WAIT);
         self.flush_ui_scale_persist_now();
         self.flush_explorer_prefs_persist_now();
         self.flush_editor_positions_now();
@@ -1217,6 +1218,12 @@ pub(crate) fn exit_host(
     // the `plexi host stop` path that has always exited from mid-frame.
     end_process(status);
 }
+
+/// Longest a quit waits, in all, for launches whose checkout is still being
+/// prepared (`settle_launches_for_exit`): long enough for a `wtp add` in
+/// progress to finish so its checkout is disposed of, short enough that a
+/// stuck one never holds the exit.
+const QUIT_CHECKOUT_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest the quit waits for each background writer, the palette usage one
 /// and the event-log one, to drain (stint 1537).

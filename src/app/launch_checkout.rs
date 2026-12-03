@@ -9,8 +9,8 @@
 //! that pass, so a `spawn_pane` or `agent call` sees the same reply it always
 //! did, only without the host stalling while it waits.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 use super::agent_tools::AgentCallFollowUp;
 use super::launch_plan::{LaunchPlan, LaunchRefused};
@@ -150,6 +150,61 @@ impl PlexiApp {
                 }
             };
             self.answer_launch(pending.reply, launched);
+        }
+    }
+
+    /// Settle every launch still waiting on its checkout before the host
+    /// exits (stint 1960). Waits at most `wait` in all for the workers: a
+    /// checkout prepared by then is reclaimed or retained by the rule a
+    /// refused commit uses, and one still preparing is left to its worker,
+    /// which disposes of it if it finishes before the process ends. Every
+    /// waiting caller hears one refusal.
+    pub(crate) fn settle_launches_for_exit(&mut self, wait: Duration) {
+        if self.pending_launches.is_empty() {
+            return;
+        }
+        log::info!(
+            "launch_plan: quit settles {} launch(es) waiting on a checkout, wait_ms={}",
+            self.pending_launches.len(),
+            wait.as_millis()
+        );
+        let deadline = Instant::now() + wait;
+        for pending in std::mem::take(&mut self.pending_launches) {
+            let branch = pending.branch;
+            let left = deadline.saturating_duration_since(Instant::now());
+            let worktree = match pending.prepared.recv_timeout(left) {
+                Ok(Ok(wt)) => {
+                    let report = crate::host::worktree::reclaim_or_retain_worktree(&wt);
+                    log::info!("launch_plan: quit disposed of checkout '{branch}': {report:?}");
+                    Some(report)
+                }
+                Ok(Err(error)) => {
+                    log::info!(
+                        "launch_plan: checkout '{branch}' not prepared before quit: {error}"
+                    );
+                    None
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "launch_plan: checkout '{branch}' still preparing at quit after {}ms; its worker disposes of it only if it finishes before the host exits",
+                        wait.as_millis()
+                    );
+                    None
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    log::error!(
+                        "launch_plan: checkout worker for '{branch}' ended without an answer at quit"
+                    );
+                    None
+                }
+            };
+            self.answer_launch(
+                pending.reply,
+                Err(LaunchRefused {
+                    error: format!("Plexi quit before the pane for checkout '{branch}' opened"),
+                    worktree,
+                }),
+            );
         }
     }
 

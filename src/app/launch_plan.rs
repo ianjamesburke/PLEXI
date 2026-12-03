@@ -80,8 +80,9 @@ pub(crate) enum TerminalDestination {
     NewWindow {
         context_id: u64,
         grid_y: u32,
-        /// The window to return to when the caller asked for no focus.
-        restore_active: Option<u64>,
+        /// The caller asked for no focus: the window active when the pane
+        /// is installed stays active.
+        keep_focus: bool,
     },
 }
 
@@ -285,7 +286,7 @@ enum TerminalPlacement {
         grid_x: u32,
         grid_y: u32,
         context_id: u64,
-        restore_active: Option<u64>,
+        keep_focus: bool,
     },
 }
 
@@ -607,7 +608,7 @@ impl PlexiApp {
                     TerminalDestination::NewWindow {
                         context_id: self.windows[win].context_id,
                         grid_y: self.windows[win].grid_y,
-                        restore_active: spec.no_focus.then_some(self.windows[active].window_id),
+                        keep_focus: spec.no_focus,
                     },
                     // The origin window's context, not whichever is active.
                     Some(context_root(win).unwrap_or_else(home)),
@@ -859,7 +860,7 @@ impl PlexiApp {
             TerminalDestination::NewWindow {
                 context_id,
                 grid_y,
-                restore_active,
+                keep_focus,
             } => {
                 let (context_id, grid_y) = (*context_id, *grid_y);
                 if !self.router.iter().any(|c| c.context_id == context_id) {
@@ -876,7 +877,7 @@ impl PlexiApp {
                     grid_x,
                     grid_y,
                     context_id,
-                    restore_active: *restore_active,
+                    keep_focus: *keep_focus,
                 }
             }
         })
@@ -953,12 +954,15 @@ impl PlexiApp {
                 grid_x,
                 grid_y,
                 context_id,
-                restore_active,
+                keep_focus,
             } => {
+                // Decided from the window active now, at installation: a
+                // checkout prepared meanwhile never returns focus to the
+                // window the request was admitted in (stint 1960).
+                let active = self.windows[self.active_window].window_id;
                 let pane_id = self.install_new_window(grid_x, grid_y, context_id, pane);
-                if let Some(window_id) = restore_active {
-                    if let Some(win_idx) =
-                        self.windows.iter().position(|w| w.window_id == window_id)
+                if keep_focus {
+                    if let Some(win_idx) = self.windows.iter().position(|w| w.window_id == active)
                     {
                         self.active_window = win_idx;
                     }
@@ -4610,6 +4614,86 @@ mod tests {
         assert_eq!(report.action, "reclaimed", "{report:?}");
         assert!(!report.path.exists(), "checkout removed");
         assert!(!branch_exists(&root, &branch), "new branch deleted");
+    }
+
+    /// Review of PR 3495, finding 1: a quit settles every launch still
+    /// waiting on its checkout before the host exits. A prepared checkout
+    /// is disposed of by the existing rule (a clean one and its new branch
+    /// are reclaimed), one still preparing at the bound is left to its
+    /// worker, and every waiting caller hears one refusal.
+    #[test]
+    fn quit_refuses_every_pending_launch_and_disposes_of_its_checkout() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        let prepared_branch = unique_branch("quit-prepared");
+        let prepared = crate::testing::reply::expect("quit-prepared");
+        h.inject_in_process(spawn_in_checkout(&h, &prepared_branch, &prepared));
+        let release = crate::app::launch_checkout::probes::hold_next_preparation();
+        let held_branch = unique_branch("quit-held");
+        let held = crate::testing::reply::expect("quit-held");
+        h.inject_in_process(spawn_in_checkout(&h, &held_branch, &held));
+        assert_eq!(h.app.pending_launches.len(), 2);
+        let start = std::time::Instant::now();
+        while !branch_exists(&root, &prepared_branch) {
+            assert!(
+                start.elapsed() < crate::testing::load_aware_timeout(std::time::Duration::from_secs(30)),
+                "the first checkout was never prepared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        h.app
+            .settle_launches_for_exit(std::time::Duration::from_secs(2));
+        assert!(h.app.pending_launches.is_empty());
+        for reply in [&prepared, &held] {
+            let answer = crate::testing::reply::json(reply);
+            let error = answer["error"].as_str().unwrap_or_else(|| panic!("{answer}"));
+            assert!(error.contains("Plexi quit"), "{error}");
+        }
+        assert!(
+            !branch_exists(&root, &prepared_branch),
+            "the prepared checkout's new branch was reclaimed"
+        );
+        drop(release);
+    }
+
+    /// Review of PR 3495, finding 6: `pane new --window --no-focus
+    /// --worktree` started in window A leaves whichever window is active
+    /// when it commits. The person switched to B during preparation, so B
+    /// stays active.
+    #[test]
+    fn launch_plan_no_focus_window_keeps_the_window_active_at_commit() {
+        let mut h = HostHarness::new();
+        let first = views(&mut h, 1);
+        lay_out(&mut h, 0, first);
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        let ctx = h.app.windows[0].context_id;
+        let other = push_window(&mut h, ctx, 1);
+        let other_panes = views(&mut h, 1);
+        lay_out(&mut h, other, other_panes);
+        h.app.active_window = 0;
+
+        let branch = unique_branch("no-focus-window");
+        let mut launch = spec(&h, "new_window", None, None);
+        launch.no_focus = true;
+        launch.worktree = Some(branch);
+        let plan = LaunchPlan::Terminal(Box::new(h.app.admit_terminal_launch(&launch).unwrap()));
+        let other_id = h.app.windows[other].window_id;
+        let pane = apply_while_held(&mut h, plan, |h| h.app.active_window = other)
+            .expect("the window opens");
+        assert_eq!(
+            h.app.windows[h.app.active_window].window_id,
+            other_id,
+            "the commit took focus away from the window the person switched to"
+        );
+        let path = h.app.pane_worktrees[&pane].path.clone();
+        h.app.close_pane_by_id(pane);
+        assert!(!path.exists());
     }
 
     // ── Round 3/4 acceptance: one durable grant per pane (DESIGN-R2) ────────
