@@ -149,7 +149,7 @@
   },
   "CloseContext": {
     "cli": "context close 42",
-    "note": "Honors desktop confirmation; response reports pending_confirmation."
+    "note": "Closes an empty context; refuses one with panes (only the person confirms that, in Plexi)."
   },
   "OpenGlobalConfig": {
     "ui-only": "Opens the channel config in a host editor. CLI config commands operate on the file directly."

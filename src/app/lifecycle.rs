@@ -2846,8 +2846,8 @@ impl PlexiApp {
                 context_id,
                 response_file,
             } => {
-                let reply = match self.close_context_action(*context_id) {
-                    Ok(pending) => serde_json::json!({"ok":true, "pending_confirmation":pending}),
+                let reply = match self.close_context_for_cli(*context_id) {
+                    Ok(()) => serde_json::json!({"ok":true}),
                     Err(error) => serde_json::json!({"error":error}),
                 };
                 write_json_response(response_file, reply);

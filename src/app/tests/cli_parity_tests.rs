@@ -255,9 +255,17 @@ fn cli_parity_context_close_matches_shortcut_confirmation_and_empty_close() {
         &mut h,
         serde_json::json!({"type":"context_close", "context_id":current}),
     );
-    assert_eq!(reply["pending_confirmation"], true);
-    assert!(h.app.pending_context_close.is_some());
-    h.app.pending_context_close = None;
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("still holds") && e.contains("Ask the person")),
+        "the CLI must refuse a context with panes, got {reply}"
+    );
+    assert!(
+        h.app.pending_context_close.is_none(),
+        "the CLI must never open the confirm"
+    );
+    assert_eq!(h.app.router.len(), 2, "the context with panes stays");
     h.press_key(
         egui::Key::W,
         egui::Modifiers {
@@ -272,7 +280,7 @@ fn cli_parity_context_close_matches_shortcut_confirmation_and_empty_close() {
         &mut h,
         serde_json::json!({"type":"context_close", "context_id":other}),
     );
-    assert_eq!(reply["pending_confirmation"], false);
+    assert_eq!(reply["ok"], true);
     assert_eq!(h.app.router.len(), 1);
     assert_eq!(h.app.router.active().context_id, current);
 }

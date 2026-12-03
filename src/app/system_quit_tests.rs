@@ -306,7 +306,6 @@ fn assert_unsaved_prompt(h: &HostHarness) {
 }
 
 fn discard(h: &mut HostHarness) {
-    h.app.arm_destructive_dialogs_for_test();
     h.press_key(egui::Key::D, egui::Modifiers::NONE);
 }
 

@@ -66,7 +66,7 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `SetContextRootFromCwd` | `plexi context set-root .` |  |
 | `ParkContext` | `plexi context park 42` | Use context unpark to restore and focus; the shortcut toggles. |
 | `OpenNotesPicker` | `plexi note open` | CLI opens its terminal picker instead of the desktop overlay. |
-| `CloseContext` | `plexi context close 42` | Honors desktop confirmation; response reports pending_confirmation. |
+| `CloseContext` | `plexi context close 42` | Closes an empty context; refuses one with panes (only the person confirms that, in Plexi). |
 | `OpenGlobalConfig` | ui-only: Opens the channel config in a host editor. CLI config commands operate on the file directly. |  |
 | `OpenWorkspaceConfig` | ui-only: Opens the active workspace config in a host editor. CLI config commands operate on the file directly. |  |
 | `StatePreset` | ui-only: Applies a visual preset. The persistent equivalent is the theme.state_preset config key. |  |

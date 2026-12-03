@@ -497,9 +497,56 @@ fn menu_trash_in_an_empty_folder_is_disabled() {
     );
 }
 
+/// Stint 1978: Cmd+Backspace opens the confirm, its Move to Trash button is
+/// enabled at first draw, and a real Enter on the next frame trashes.
+#[test]
+fn cmd_backspace_then_enter_trashes_at_once() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, files, pane) = explorer_with(&mut h, &["alpha"]);
+    let file = files[0].clone();
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Backspace);
+    h.step();
+    h.step();
+    assert_eq!(
+        h.with_app_mut(|app| explorer(app, pane).pending_trash_paths()),
+        Some(files.clone())
+    );
+    assert!(file.exists(), "opening the confirm trashed the file");
+    press(&mut h, egui::Key::Enter);
+    assert!(!file.exists(), "a real Enter on the first frame trashes");
+    #[cfg(target_os = "macos")]
+    if let (Some(home), Some(name)) = (dirs::home_dir(), file.file_name()) {
+        let _ = std::fs::remove_file(home.join(".Trash").join(name));
+    }
+}
+
+/// Stint 1978: the Move to Trash button is drawn enabled on the confirm's
+/// first frame.
+#[test]
+fn trash_confirm_button_is_enabled_at_first_draw() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, files, _pane) = explorer_with(&mut h, &["alpha"]);
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Backspace);
+    h.step();
+    h.step();
+    let inactive = h.with_app(|app| {
+        crate::ui::layout_report::snapshot(&app.ctx)
+            .iter()
+            .flat_map(|report| report.actions.iter())
+            .find(|action| action.name == "Move to Trash")
+            .expect("Move to Trash action drawn")
+            .inactive
+    });
+    assert!(!inactive, "Move to Trash is greyed at first draw");
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+    assert!(files[0].exists());
+}
+
 /// The Enter that runs Move to Trash from the menu never confirms the
 /// dialog it opens, and the dialog still refuses a held or injected Enter;
-/// only a fresh, real Enter trashes.
+/// a fresh, real Enter trashes.
 #[test]
 fn menu_trash_confirmation_keeps_the_destructive_input_guard() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -511,7 +558,6 @@ fn menu_trash_confirmation_keeps_the_destructive_input_guard() {
     assert!(file.exists(), "the menu's Enter confirmed the dialog");
     assert!(h.harness().query_by_label("Cancel").is_some());
 
-    arm_destructive(&mut h);
     injected(&mut h, key_tap(egui::Key::Enter));
     assert!(file.exists(), "an injected Enter trashed the file");
     assert!(h.harness().query_by_label("Cancel").is_some());
