@@ -298,11 +298,26 @@ fn shell_failure_reason(stderr: &str, code: i32) -> String {
         )
 }
 
-/// What a step printed, safe for a host surface: lossy UTF-8, every control
-/// character but the line break escaped, trailing blank space dropped.
-/// `None` when nothing but whitespace was printed.
+/// What a step printed, safe for a host surface: escape sequences (colour,
+/// titles) removed by the terminal's own parser, lossy UTF-8, every other
+/// control character but the line break escaped, trailing blank space
+/// dropped. `None` when nothing but whitespace was printed.
 fn printed_output(stdout: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stdout).replace("\r\n", "\n");
+    /// The printed text, with the C0 controls a terminal would execute
+    /// kept as characters so `escape_untrusted` escapes them.
+    #[derive(Default)]
+    struct Plain(String);
+    impl vte::Perform for Plain {
+        fn print(&mut self, c: char) {
+            self.0.push(c);
+        }
+        fn execute(&mut self, byte: u8) {
+            self.0.push(char::from(byte));
+        }
+    }
+    let mut plain = Plain::default();
+    vte::Parser::new().advance(&mut plain, stdout);
+    let text = plain.0.replace("\r\n", "\n");
     let text = crate::host::guest_text::escape_untrusted(text.trim_end(), true);
     (!text.trim().is_empty()).then_some(text)
 }
@@ -763,11 +778,14 @@ mod tests {
 
     /// Stint 1973: what a step printed is untrusted text: a terminal escape,
     /// a bell or a carriage return reaches no host surface raw, and the
-    /// toast row's last line holds no control character at all.
+    /// toast row's last line holds no control character at all. Colour and
+    /// other escape sequences are removed, so coloured output reads as its
+    /// plain text.
     #[test]
     fn printed_output_escapes_control_characters_and_drops_blank_output() {
-        let output = printed_output(b"\x1b[31mred\r\nlast\x07 line\r\n\n").expect("printed");
-        assert_eq!(output, "\\u{1b}[31mred\nlast\\u{7} line");
+        let output = printed_output(b"\x1b[31mred\x1b[0m\r\nlast\x07 line\x1b]0;title\x07\r\n\n")
+            .expect("printed");
+        assert_eq!(output, "red\nlast\\u{7} line");
         let finished = crate::ui::command_toast::CommandFinished {
             run: 1,
             name: "c".into(),

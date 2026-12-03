@@ -4346,6 +4346,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "vte",
  "wasmtime",
  "wasmtime-wasi",
  "wgpu",

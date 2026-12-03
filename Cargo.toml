@@ -77,6 +77,8 @@ ring = "0.17"
 url = "2"
 # Assistant host.files.grep pattern matching (stint 0421). regex-automata/-syntax already transitive.
 regex = "1"
+# Strip escape sequences from a palette step's output (stint 1973). Already transitive via alacritty_terminal.
+vte = "0.15"
 # FD CLOEXEC (step 9e). fcntl for close-on-exec on pipe sockets.
 libc = "0.2"
 # CoreAudio capture + device enumeration (#277). Cross-platform PCM I/O.
