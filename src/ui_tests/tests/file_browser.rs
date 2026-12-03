@@ -169,15 +169,27 @@ fn pane_key_ipc_drives_native_file_browser_handle_key() {
 
     // Enter on the selected directory (dirs sort first, selected=0) runs
     // the plugin's real Activate flow — cwd must now be the subdirectory.
-    let cwd = h.with_app(|app| {
-        app.windows[app.active_window]
-            .panes
-            .get(&pane_id)
-            .and_then(|p| p.as_view())
-            .and_then(|a| a.runtime.serialize_state())
-            .and_then(|s| s["cwd"].as_str().map(str::to_string))
-            .expect("file browser must serialize cwd")
-    });
+    let read_cwd = |h: &PlexiUiHarness| {
+        h.with_app(|app| {
+            app.windows[app.active_window]
+                .panes
+                .get(&pane_id)
+                .and_then(|p| p.as_view())
+                .and_then(|a| a.runtime.serialize_state())
+                .and_then(|s| s["cwd"].as_str().map(str::to_string))
+                .expect("file browser must serialize cwd")
+        })
+    };
+    // The folder shown changes when its listing lands, off the UI thread.
+    let mut cwd = read_cwd(&h);
+    for _ in 0..200 {
+        if cwd.ends_with("inner") {
+            break;
+        }
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cwd = read_cwd(&h);
+    }
     assert!(
         cwd.ends_with("inner"),
         "Enter must navigate into the selected directory; cwd={cwd}"
@@ -1344,10 +1356,10 @@ fn paints(h: &mut PlexiUiHarness, label: &str) -> bool {
         .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
 }
 
-/// Stint 1935: a folder being read shows its path at once and a loading
-/// state in place of its rows until the worker's listing lands.
+/// Stint 1975: a folder asked for stays pending; under 500 ms the Explorer
+/// keeps showing the folder it has, with no spinner and no loading text.
 #[test]
-fn screenshot_file_browser_loading_state() {
+fn screenshot_file_browser_pending_folder_keeps_the_current_one() {
     let dir = tempfile::tempdir().expect("tempdir");
     let photos = dir.path().join("photos");
     std::fs::create_dir(&photos).expect("mkdir photos");
@@ -1363,10 +1375,12 @@ fn screenshot_file_browser_loading_state() {
     });
     h.harness().key_press(egui::Key::Enter);
     h.run_steps(3);
-    assert!(paints(&mut h, "Loading\u{2026}"), "the loading state shows");
-    assert!(paints(&mut h, "photos"), "the path bar moved at once");
+    assert!(!paints(&mut h, "Loading\u{2026}"), "no loading text");
+    assert!(paints(&mut h, "notes.txt"), "the folder shown keeps its rows");
+    assert!(!paints(&mut h, "harbour.jpg"));
+    assert!(!with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()));
     h.save_screenshot(&evidence_png!())
-        .expect("render the loading state");
+        .expect("render the pending folder");
 
     with_explorer(&mut h, |view| {
         view.hold_listing_for_test(false);
@@ -1375,6 +1389,46 @@ fn screenshot_file_browser_loading_state() {
     h.run_steps(2);
     assert!(!paints(&mut h, "Loading\u{2026}"));
     assert!(paints(&mut h, "harbour.jpg"), "the listing landed");
+    assert!(!paints(&mut h, "notes.txt"), "rows switched with the folder");
+}
+
+/// Stint 1975: past 500 ms pending, the toolbar shows a spinner beside the
+/// breadcrumb, at the default width and narrow.
+#[test]
+fn screenshot_file_browser_pending_folder_shows_a_spinner_after_500ms() {
+    for (width, suffix) in [(680.0, "_default"), (360.0, "_narrow")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).expect("mkdir photos");
+        std::fs::write(dir.path().join("notes.txt"), b"x").expect("write notes");
+
+        let mut h = PlexiUiHarness::new_sized(width, 420.0);
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        with_explorer(&mut h, |view| {
+            view.hold_listing_for_test(true);
+            assert!(view.select_entry_named_for_test("photos"));
+        });
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(
+            !with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()),
+            "no spinner before 500 ms"
+        );
+
+        with_explorer(&mut h, |view| {
+            view.age_pending_folder_for_test(std::time::Duration::from_millis(600));
+        });
+        h.run_steps(2);
+        assert!(
+            with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()),
+            "the spinner shows after 500 ms"
+        );
+        assert!(!paints(&mut h, "Loading\u{2026}"));
+        assert!(paints(&mut h, "notes.txt"));
+        h.save_screenshot(&evidence_png!(suffix))
+            .expect("render the spinner");
+    }
 }
 
 /// Stint 1935: a paste shows its progress in the status bar at once and

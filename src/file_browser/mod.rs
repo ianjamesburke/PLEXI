@@ -12,6 +12,8 @@ mod task;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]
+mod pending_tests;
+#[cfg(test)]
 mod state_tests;
 #[cfg(test)]
 mod worker_tests;
@@ -498,6 +500,30 @@ pub(crate) fn explorer_shortcut_rows() -> Vec<(&'static str, Vec<Vec<&'static st
     rows
 }
 
+/// How long a folder may be read before the toolbar shows a spinner (stint 1975).
+const SPINNER_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A folder asked for and not yet read. `cwd`, the rows and the breadcrumb
+/// stay on the folder shown until its listing lands (stint 1975).
+struct PendingFolder {
+    dir: PathBuf,
+    /// Where the selection goes once `dir` is shown.
+    select: Option<ListingSelect>,
+    since: std::time::Instant,
+    spinner_shown: bool,
+}
+
+impl PendingFolder {
+    fn new(dir: PathBuf, select: Option<ListingSelect>) -> Self {
+        Self {
+            dir,
+            select,
+            since: std::time::Instant::now(),
+            spinner_shown: false,
+        }
+    }
+}
+
 pub struct FileBrowserView {
     pub cwd: PathBuf,
     /// `raw_entries` filtered and sorted for the preferences: the rows.
@@ -508,6 +534,8 @@ pub struct FileBrowserView {
     listed_dir: Option<PathBuf>,
     /// Reads folders off the UI thread (stint 1935); the latest request wins.
     listing_task: BackgroundTask<PathBuf, Listing>,
+    /// The folder being read to replace `cwd`; its answer commits it.
+    pending_folder: Option<PendingFolder>,
     /// Where the selection goes when the requested listing lands.
     listing_select: Option<ListingSelect>,
     /// Paste, cut and duplicate, one at a time, off the UI thread.
@@ -836,6 +864,7 @@ impl FileBrowserView {
     pub fn with_prefs(cwd: PathBuf, prefs: &ExplorerPrefs) -> Self {
         log::info!("file_browser: opened with middle-elided filenames and tabular counts");
         let mut app = Self {
+            pending_folder: Some(PendingFolder::new(cwd.clone(), None)),
             cwd,
             entries: Vec::new(),
             raw_entries: Vec::new(),
@@ -946,33 +975,54 @@ impl FileBrowserView {
     }
 
     fn request_listing(&mut self) {
-        log::debug!("file_browser: listing requested cwd={}", self.cwd.display());
+        log::debug!(
+            "file_browser: listing requested dir={}",
+            self.requested_dir().display()
+        );
         // Every event that refreshes the listing (watcher, the Explorer's own
         // jobs, navigation) also retires the walk search ranks over.
         self.search_session.invalidate_cache();
-        self.listing_task.request(self.cwd.clone());
+        self.listing_task.request(self.requested_dir().clone());
     }
 
-    /// Show `dir` at once, with nothing listed until its listing lands
-    /// (the loading state), then place the selection by `select`.
+    /// The folder the listing worker is asked for: the pending one, so a
+    /// refresh of the folder shown never replaces it, else `cwd`.
+    fn requested_dir(&self) -> &PathBuf {
+        self.pending_folder.as_ref().map_or(&self.cwd, |pending| &pending.dir)
+    }
+
+    /// Ask for `dir`. The folder shown stays on screen until its listing
+    /// lands (`apply_listing`), then `select` places the selection.
     fn show_folder(&mut self, dir: PathBuf, select: Option<ListingSelect>) {
         log::info!(
-            "file_browser: showing '{}'; listing on the worker",
-            dir.display()
+            "file_browser: navigation pending to '{}' from '{}'",
+            dir.display(),
+            self.cwd.display()
         );
-        if dir != self.cwd && self.renamed_from.is_none() {
+        self.pending_folder = Some(PendingFolder::new(dir, select));
+        self.refresh();
+    }
+
+    /// The pending folder's listing landed: it becomes the folder shown.
+    fn commit_folder(&mut self, pending: PendingFolder) {
+        log::info!(
+            "file_browser: navigation committed to '{}' after {}ms",
+            pending.dir.display(),
+            pending.since.elapsed().as_millis()
+        );
+        if pending.dir != self.cwd && self.renamed_from.is_none() {
             self.renamed_from = Some(self.display_name());
         }
-        self.cwd = dir;
+        self.cwd = pending.dir;
         self.refresh_at_context_root();
         self.entries.clear();
         self.raw_entries.clear();
         self.listed_dir = None;
-        self.listing_error = None;
         self.operation_note = None;
         self.selected = 0;
-        self.listing_select = select;
-        self.refresh();
+        self.listing_select = pending.select;
+        self.pending_scroll = true;
+        self.clear_multi_selection();
     }
 
     /// What `plexi pane state` shows: the folder, the selection, the mode and
@@ -998,6 +1048,7 @@ impl FileBrowserView {
             "mode": mode,
             "search_query": self.in_search.then_some(&self.search_query),
             "loading": self.is_loading(),
+            "pending_folder": self.pending_folder.as_ref().map(|pending| &pending.dir),
             "entry_count": self.entries.len(),
             "selected_count": selected.len(),
             "selected_paths": selected,
@@ -1011,9 +1062,9 @@ impl FileBrowserView {
         })
     }
 
-    /// The folder shown is still being read.
+    /// A folder is being read to replace the one shown.
     fn is_loading(&self) -> bool {
-        self.listing_error.is_none() && self.listed_dir.as_ref() != Some(&self.cwd)
+        self.pending_folder.is_some()
     }
 
     /// Drain the listing worker. True when a listing was applied.
@@ -1025,7 +1076,7 @@ impl FileBrowserView {
             return false;
         };
         let listing = answer.unwrap_or_else(|error| Listing {
-            dir: self.cwd.clone(),
+            dir: self.requested_dir().clone(),
             entries: Err(error),
             #[cfg(test)]
             read_on: std::thread::current().id(),
@@ -1035,13 +1086,16 @@ impl FileBrowserView {
     }
 
     fn apply_listing(&mut self, listing: Listing) {
-        if listing.dir != self.cwd {
+        if listing.dir != *self.requested_dir() {
             log::info!(
-                "file_browser: dropped a listing of '{}'; the Explorer shows '{}'",
+                "file_browser: dropped a listing of '{}'; the Explorer wants '{}'",
                 listing.dir.display(),
-                self.cwd.display()
+                self.requested_dir().display()
             );
             return;
+        }
+        if let Some(pending) = self.pending_folder.take() {
+            self.commit_folder(pending);
         }
         #[cfg(test)]
         {
@@ -1255,8 +1309,6 @@ impl FileBrowserView {
             self.history.visit(self.cwd.clone());
         }
         self.show_folder(path, None);
-        self.pending_scroll = true;
-        self.clear_multi_selection();
     }
 
     pub(crate) fn can_go_back(&self) -> bool {
@@ -1270,7 +1322,7 @@ impl FileBrowserView {
     /// Return to the folder visited before this one. False when there is none.
     fn go_back(&mut self) -> bool {
         self.history.drop_gone_back(Path::is_dir);
-        let Some(target) = self.history.back(self.cwd.clone()) else {
+        let Some(target) = self.history.back(self.requested_dir().clone()) else {
             return false;
         };
         log::info!("file_browser: back to '{}'", target.display());
@@ -1281,7 +1333,7 @@ impl FileBrowserView {
     /// Return to the folder Back left. False when there is none.
     fn go_forward(&mut self) -> bool {
         self.history.drop_gone_forward(Path::is_dir);
-        let Some(target) = self.history.forward(self.cwd.clone()) else {
+        let Some(target) = self.history.forward(self.requested_dir().clone()) else {
             return false;
         };
         log::info!("file_browser: forward to '{}'", target.display());
@@ -1303,8 +1355,6 @@ impl FileBrowserView {
         }
         let restore_name = self.directory_selection_memory.get(&target).cloned();
         self.show_folder(target, restore_name.map(ListingSelect::Name));
-        self.pending_scroll = true;
-        self.clear_multi_selection();
     }
 
     /// Open a file the user activated (Enter, double-click, search-Enter).
@@ -1406,7 +1456,6 @@ impl FileBrowserView {
                 .remove(&parent)
                 .or(leaving_name);
             self.show_folder(parent, restore_name.map(ListingSelect::Name));
-            self.pending_scroll = true;
         }
     }
 
@@ -1633,7 +1682,7 @@ impl FileBrowserView {
 
     /// Called by the host when the linked terminal's CWD changes.
     pub fn sync_cwd(&mut self, new_cwd: PathBuf) {
-        if new_cwd == self.cwd {
+        if new_cwd == *self.requested_dir() {
             return;
         }
         self.open_outside_folder = false;
@@ -1643,9 +1692,10 @@ impl FileBrowserView {
                 .insert(self.cwd.clone(), entry.name.clone());
         }
         let restore_name = self.directory_selection_memory.get(&new_cwd).cloned();
-        self.history.visit(self.cwd.clone());
+        if new_cwd != self.cwd {
+            self.history.visit(self.cwd.clone());
+        }
         self.show_folder(new_cwd, restore_name.map(ListingSelect::Name));
-        self.pending_scroll = true;
     }
 
     // ─── Preview ensure methods ──────────────────────────────────────────────
@@ -3430,6 +3480,7 @@ impl FileBrowserView {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.draw_toolbar_menus(ui, colors);
+                self.draw_pending_spinner(ui, colors);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     navigate_target = self.draw_breadcrumb(ui, colors);
@@ -3439,6 +3490,7 @@ impl FileBrowserView {
         if menus_on_own_row {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 self.draw_toolbar_menus(ui, colors);
+                self.draw_pending_spinner(ui, colors);
             });
         }
 
@@ -3448,6 +3500,29 @@ impl FileBrowserView {
             }
             self.navigate_into(target);
         }
+    }
+
+    /// A spinner beside the breadcrumb once the folder asked for has taken
+    /// longer than `SPINNER_DELAY`; sooner, nothing changes on screen.
+    fn draw_pending_spinner(&mut self, ui: &mut egui::Ui, colors: &Colors) {
+        let size = self.font_size;
+        let Some(pending) = &mut self.pending_folder else {
+            return;
+        };
+        let elapsed = pending.since.elapsed();
+        if elapsed < SPINNER_DELAY {
+            ui.ctx().request_repaint_after(SPINNER_DELAY - elapsed);
+            return;
+        }
+        if !pending.spinner_shown {
+            pending.spinner_shown = true;
+            log::info!(
+                "file_browser: spinner shown for '{}' after {}ms",
+                pending.dir.display(),
+                elapsed.as_millis()
+            );
+        }
+        ui.add(egui::Spinner::new().size(size).color(colors.text_dim));
     }
 
     /// The View and Actions menu buttons, laid out right to left.
@@ -3843,6 +3918,20 @@ impl FileBrowserView {
         self.listing_task.held = held;
     }
 
+    /// Pretend the folder asked for was asked `age` ago, to drive the
+    /// spinner's delay without sleeping.
+    #[cfg(test)]
+    pub(crate) fn age_pending_folder_for_test(&mut self, age: std::time::Duration) {
+        let pending = self.pending_folder.as_mut().expect("a folder is pending");
+        pending.since -= age;
+    }
+
+    /// Whether the toolbar has shown the spinner for the pending folder.
+    #[cfg(test)]
+    pub(crate) fn pending_spinner_shown_for_test(&self) -> bool {
+        self.pending_folder.as_ref().is_some_and(|pending| pending.spinner_shown)
+    }
+
     /// Hold the next operation until `gate` opens.
     #[cfg(test)]
     pub(crate) fn gate_next_operation_for_test(&mut self, gate: std::sync::mpsc::Receiver<()>) {
@@ -3993,9 +4082,10 @@ impl View for FileBrowserView {
 
                 let notice = match &self.listing_error {
                     Some(err) => Some(err.as_str()),
+                    // Before the first listing there is nothing to say yet.
                     None if self.entries.is_empty() && !self.in_search => {
-                        Some(if self.is_loading() {
-                            "Loading\u{2026}"
+                        Some(if self.listed_dir.is_none() {
+                            ""
                         } else {
                             "Empty directory"
                         })
@@ -4476,7 +4566,11 @@ impl View for FileBrowserView {
             .map(|sel| ListingSelect::Index(sel as usize));
         match state["cwd"].as_str().map(PathBuf::from) {
             Some(path) if path.is_dir() => self.show_folder(path, select),
-            _ if self.is_loading() => self.listing_select = select.or(self.listing_select.take()),
+            _ if self.is_loading() => {
+                if let Some(pending) = &mut self.pending_folder {
+                    pending.select = select.or(pending.select.take());
+                }
+            }
             _ => {
                 if let Some(ListingSelect::Index(sel)) = select {
                     self.selected = sel.min(self.entries.len().saturating_sub(1));
@@ -4899,6 +4993,7 @@ mod tests {
         let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
         let consumed = run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(consumed, "Escape must be consumed in empty dir");
+        app.settle();
         assert_eq!(app.cwd, parent, "Escape goes up one folder in empty dir");
         assert!(!app.wants_close(), "Escape never closes the Explorer");
     }
@@ -4912,6 +5007,7 @@ mod tests {
             vec![key_event(Key::ArrowLeft, Modifiers::default())],
         );
         assert!(consumed, "← must be consumed in empty dir");
+        app.settle();
         assert_eq!(app.cwd, parent, "← must navigate to parent in empty dir");
     }
 
@@ -4942,6 +5038,7 @@ mod tests {
     fn normal_mode_escape_goes_up_and_never_closes() {
         let (mut app, dir) = make_populated_dir_plugin();
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
+        app.settle();
         assert_eq!(Some(app.cwd.as_path()), dir.path().parent());
         assert!(!app.wants_close());
     }
@@ -5300,24 +5397,33 @@ mod tests {
         assert!(!app.can_go_back() && !app.can_go_forward());
 
         app.navigate_into(root.join("a"));
+        app.settle();
         app.navigate_into(root.join("a/b"));
+        app.settle();
         app.navigate_up();
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
 
         assert!(app.go_back());
+        app.settle();
         assert_eq!(app.cwd, root.join("a/b"));
         assert!(app.go_back());
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
         assert!(app.go_back());
+        app.settle();
         assert_eq!(app.cwd, root);
         assert!(!app.can_go_back());
         assert!(!app.go_back());
 
         assert!(app.go_forward());
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
         assert!(app.go_forward());
+        app.settle();
         assert_eq!(app.cwd, root.join("a/b"));
         assert!(app.go_forward());
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
         assert!(!app.can_go_forward());
         assert!(!app.go_forward());
@@ -5330,8 +5436,11 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         app.navigate_into(root.join("a/b"));
+        app.settle();
         app.navigate_into(root.join("c"));
+        app.settle();
         std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
 
         assert!(app.go_back());
@@ -5350,15 +5459,20 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         app.navigate_into(root.join("a/b"));
+        app.settle();
         app.navigate_into(root.join("c"));
+        app.settle();
         for _ in 0..3 {
             assert!(app.go_back());
+            app.settle();
         }
         assert_eq!(app.cwd, root);
         std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
 
         assert!(app.go_forward());
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
         assert!(app.go_forward());
         app.settle();
@@ -5371,7 +5485,9 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         app.navigate_into(root.join("a/b"));
+        app.settle();
         std::fs::remove_dir(root.join("a/b")).expect("delete cwd");
         std::fs::remove_dir(root.join("a")).ok();
         assert!(app.go_back());
@@ -5386,13 +5502,17 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         assert!(app.go_back());
+        app.settle();
         assert!(app.can_go_forward());
 
         app.navigate_into(root.join("c"));
+        app.settle();
 
         assert!(!app.can_go_forward());
         assert!(app.go_back());
+        app.settle();
         assert_eq!(app.cwd, root);
     }
 
@@ -5413,10 +5533,13 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
 
         assert!(run_handle_key(&mut app, ctrl_key(Key::OpenBracket)));
+        app.settle();
         assert_eq!(app.cwd, root);
         assert!(run_handle_key(&mut app, ctrl_key(Key::CloseBracket)));
+        app.settle();
         assert_eq!(app.cwd, root.join("a"));
     }
 
@@ -5432,6 +5555,7 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         app.in_search = true;
         run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
         assert_eq!(
@@ -5446,6 +5570,7 @@ mod tests {
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
+        app.settle();
         let cmd = Modifiers {
             command: true,
             ..Default::default()
@@ -7626,6 +7751,7 @@ mod tests {
             !app.in_search,
             "activating directory result must exit search mode"
         );
+        app.settle();
         assert_eq!(
             app.cwd, nested_dir,
             "activating directory result must navigate cwd into that directory"

@@ -62,13 +62,15 @@ fn listing_never_runs_on_the_ui_thread() {
     );
 
     view.navigate_into(sub.clone());
-    assert_eq!(view.cwd, sub, "the path bar moves at once");
-    assert!(
-        view.entries.is_empty(),
-        "navigate read the folder synchronously"
+    assert_eq!(view.cwd, dir.path(), "the folder shown stays until the listing lands");
+    assert_eq!(
+        listed_names(&view),
+        vec!["sub", "top.txt"],
+        "navigating keeps the rows shown until the listing lands"
     );
     assert!(view.is_loading());
     view.settle();
+    assert_eq!(view.cwd, sub);
     assert_eq!(listed_names(&view), vec!["inner.txt"]);
     assert_ne!(
         view.last_listing_thread.expect("listing thread recorded"),
@@ -76,7 +78,8 @@ fn listing_never_runs_on_the_ui_thread() {
     );
 
     view.navigate_up();
-    assert!(view.entries.is_empty() && view.is_loading());
+    assert_eq!(listed_names(&view), vec!["inner.txt"]);
+    assert!(view.is_loading());
     view.settle();
     assert_eq!(
         view.selected_entry().map(|entry| entry.name.clone()),
