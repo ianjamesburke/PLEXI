@@ -305,6 +305,13 @@
       "count": 1,
       "surface": "src/ui/search_bar.rs",
       "rationale": "SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points."
+    },
+    {
+      "source": "src/ui/search_bar.rs",
+      "site": "show | let resp = ui.interact(slot.rect, self.id.with(\"scope\"), Sense::click());",
+      "count": 1,
+      "surface": "src/ui/search_bar.rs",
+      "rationale": "A clickable scope label is hit-tested on the status slot bounded::allocate gave it, the same rectangle its text is painted in. The Explorer filter hint fixture asserts the label stays inside the pane at wide and narrow widths and that a click in the slot widens the search."
     }
   ]
 }
