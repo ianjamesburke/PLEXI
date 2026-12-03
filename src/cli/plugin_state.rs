@@ -764,6 +764,33 @@ mod tests {
     }
 
     #[test]
+    fn cli_and_native_wasm_store_observe_each_others_commits() {
+        use crate::host::wasm_state::StateStore;
+        let root = tempdir().unwrap();
+        let resource = seed_python_state(root.path());
+        let mut store = StateStore::open("test.state", StateScope::Context, root.path()).unwrap();
+        assert_eq!(store.get("count").as_deref(), Some(&b"1"[..]));
+        let sibling = resource.path.with_file_name("other.plugin.json");
+        let sibling_state = br#"{"count":999}"#;
+        std::fs::write(&sibling, sibling_state).unwrap();
+
+        replace_document(&resource, None, || Ok(&br#"{"count":2}"#[..])).unwrap();
+        let error = store.set("count".into(), b"9".to_vec()).unwrap_err();
+        assert!(error.contains("state changed since it was read"), "{error}");
+        assert_eq!(store.get("count").as_deref(), Some(&b"2"[..]));
+
+        let (_, before) = read_document(&resource).unwrap();
+        store.set("count".into(), b"3".to_vec()).unwrap();
+        let values: serde_json::Value =
+            serde_json::from_str(&read_document(&resource).unwrap().0).unwrap();
+        assert_eq!(values, serde_json::json!({"count":3}));
+        // The CLI's pre-commit revision is now stale.
+        let stale = replace_document(&resource, Some(&before.to_string()), || Ok(&b"{}"[..]));
+        assert!(stale.unwrap_err().contains("state changed since it was read"));
+        assert_eq!(std::fs::read(&sibling).unwrap(), sibling_state);
+    }
+
+    #[test]
     fn first_python_edit_after_reload_saves_after_a_cli_commit() {
         use crate::app::input_router::PlexiInput;
         let root = tempdir().unwrap();

@@ -32,9 +32,8 @@ use plexi_daw_model::{
     TICKS_PER_BEAT,
 };
 
-use crate::host::wasm_view::{
-    InputEvent, KeyEvent, Modifiers, StateSnapshot, StateStore, WasmView,
-};
+use crate::host::wasm_state::StateStore;
+use crate::host::wasm_view::{InputEvent, KeyEvent, Modifiers, StateSnapshot, WasmView};
 
 // ─── Tier 1: pure-model fuzz, wired under `cargo test --bin plexi` ────────────
 

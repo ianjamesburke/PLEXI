@@ -16,7 +16,8 @@
 use super::*;
 use crate::app::text_editor_view::TextEditorView;
 use crate::host::wasm_pane::{SysinfoStats, WasmPane};
-use crate::host::wasm_view::{StateSnapshot, StateStore, WasmView};
+use crate::host::wasm_state::StateStore;
+use crate::host::wasm_view::{StateSnapshot, WasmView};
 
 /// The two display scales every text surface must stay crisp at: 1.0
 /// (integer) and 2.0 (HiDPI, where off-grid galleys and half-resolution

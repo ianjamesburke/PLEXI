@@ -3179,13 +3179,12 @@ impl ViewRuntime {
     }
 
     /// Push the pane's current context root into runtimes that resolve
-    /// state paths at call time. Builtins and WASM component panes keep
-    /// their existing schemes and ignore it.
+    /// state paths at call time. Builtins ignore it.
     pub fn refresh_context_root(&mut self, root: &std::path::Path) {
         match self {
             ViewRuntime::Builtin(_) => {}
             ViewRuntime::Python(app) => app.set_context_root(root),
-            ViewRuntime::Wasm(_) => {}
+            ViewRuntime::Wasm(app) => app.set_context_root(root),
         }
     }
 

@@ -48,7 +48,7 @@ Imported `host-state`, pipes, GPU, and audio interfaces are link-time gated. The
 
 ### Rendering, state, and host behavior
 
-The host renders the WIT `ui-tree` through egui. Typed UI actions are delivered as `ui-action` and `ui-value-change` events. Surface nodes use a host-owned GPU texture. The state import provides persisted get, set, delete, and list-prefix operations scoped to the app. Typed pipes use host-managed handles.
+The host renders the WIT `ui-tree` through egui. Typed UI actions are delivered as `ui-action` and `ui-value-change` events. Surface nodes use a host-owned GPU texture. The state import provides persisted get, set, delete, and list-prefix operations on the plugin state file under the manifest's declared scope, the one `plexi plugin state` reads; a write to a key someone else changed since the plugin last read it returns an error. The storage contract is the module doc of `src/host/wasm_state.rs`. Typed pipes use host-managed handles.
 
 The runtime is sandboxed. Components have isolated linear memory and only the host interfaces that Plexi links. Python plugins run through the CPython-in-WASM adapter (`src/host/wasm_python.rs`, stint 0285) and are sandboxed by this same component boundary — there is no remaining native-subprocess Python runtime (`src/process_app/` was deleted).
 

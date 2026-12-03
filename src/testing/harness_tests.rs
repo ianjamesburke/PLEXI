@@ -20174,7 +20174,8 @@ fn add_wasm_pipe_pane(h: &mut HostHarness, win_idx: usize) -> u64 {
 /// pipes imports linked, as a view in slot `pane_id` of `windows[win_idx]`.
 fn insert_wasm_fixture_pane(h: &mut HostHarness, win_idx: usize, pane_id: u64, fixture: &str) {
     use crate::host::wasm_pane::{LiveWasmPane, SysinfoStats, WasmPane};
-    use crate::host::wasm_view::{Grants, StateStore, WasmView};
+    use crate::host::wasm_state::StateStore;
+    use crate::host::wasm_view::{Grants, WasmView};
     let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("tests/wasm-fixtures/{fixture}.wasm"));
     let app = WasmView::load_with_grants_for_test(

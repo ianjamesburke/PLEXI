@@ -53,6 +53,7 @@ pub mod wasm_gpu;
 pub mod wasm_pane;
 pub mod wasm_python;
 pub mod wasm_render;
+pub mod wasm_state;
 pub mod wasm_view;
 pub mod worktree;
 

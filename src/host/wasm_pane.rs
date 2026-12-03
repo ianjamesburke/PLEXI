@@ -2246,8 +2246,14 @@ impl LiveWasmPane {
         self.failures.begin_reload();
     }
 
-    pub(crate) fn state_for_reload(&self) -> (super::wasm_view::StateStore, bool) {
+    pub(crate) fn state_for_reload(
+        &self,
+    ) -> Result<(super::wasm_state::StateStore, bool), String> {
         self.inner.app.state_for_reload()
+    }
+
+    pub(crate) fn set_context_root(&mut self, root: &std::path::Path) {
+        self.inner.app.set_context_root(root);
     }
 
     pub(crate) fn launch_args(&self) -> &[String] {
@@ -3372,7 +3378,8 @@ mod tests {
     };
     use super::*;
     use crate::host::services::HttpResponse as HostHttpResponse;
-    use crate::host::wasm_view::{KeyEvent, Modifiers, StateSnapshot, StateStore, WasmView};
+    use crate::host::wasm_state::StateStore;
+    use crate::host::wasm_view::{KeyEvent, Modifiers, StateSnapshot, WasmView};
     use crate::plexi_ai::broker::AiBrokerRequest;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
