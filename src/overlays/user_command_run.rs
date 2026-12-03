@@ -336,6 +336,8 @@ struct StepFrame {
     /// as under `plexi run` and `PLEXI_PANE_ID`. Every `on_load` frame
     /// follows the focus its own steps move.
     anchored: bool,
+    /// One of this frame's steps, or of a frame nested in it, moved focus.
+    moved_focus: bool,
     after: AfterFrame,
 }
 
@@ -389,6 +391,7 @@ impl UserCommandRun {
                 current: None,
                 pane,
                 anchored: true,
+                moved_focus: false,
                 after,
             }],
             parked: None,
@@ -425,7 +428,9 @@ impl UserCommandRun {
             let total = frame.steps.len();
             if frame.next == total {
                 let report = crate::cli::completed_steps_report(total);
-                let finished = self.frames.pop().map(|frame| frame.after);
+                let (finished, moved_focus) = self.frames.pop().map_or((None, false), |frame| {
+                    (Some(frame.after), frame.moved_focus)
+                });
                 match finished {
                     Some(AfterFrame::OnLoad(steps)) => self.frames.push(StepFrame {
                         steps,
@@ -433,14 +438,21 @@ impl UserCommandRun {
                         current: None,
                         pane: self.pane,
                         anchored: false,
+                        moved_focus: false,
                         after: AfterFrame::Finish,
                     }),
                     Some(AfterFrame::ParentStep) => {
-                        // An enclosing `on_load` frame resumes where the
-                        // nested steps left focus; main steps stay anchored.
-                        let pane = self.pane;
-                        if let Some(parent) = self.frames.last_mut().filter(|f| !f.anchored) {
-                            parent.pane = pane;
+                        // When the nested steps moved focus, an enclosing
+                        // `on_load` frame resumes where they left it; main
+                        // steps stay anchored.
+                        if moved_focus {
+                            let pane = self.pane;
+                            if let Some(parent) = self.frames.last_mut() {
+                                parent.moved_focus = true;
+                                if !parent.anchored {
+                                    parent.pane = pane;
+                                }
+                            }
                         }
                         exit = Some(StepExit::ok());
                     }
@@ -482,8 +494,11 @@ impl UserCommandRun {
     /// command's main steps.
     fn act_for(&mut self, pane: Option<u64>) {
         self.pane = pane;
-        if let Some(frame) = self.frames.last_mut().filter(|frame| !frame.anchored) {
-            frame.pane = pane;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.moved_focus = true;
+            if !frame.anchored {
+                frame.pane = pane;
+            }
         }
     }
 
@@ -627,6 +642,7 @@ impl PlexiApp {
                         current: None,
                         pane,
                         anchored: false,
+                        moved_focus: false,
                         after: AfterFrame::ParentStep,
                     });
                     None
