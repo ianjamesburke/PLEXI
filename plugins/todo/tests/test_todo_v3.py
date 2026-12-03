@@ -166,7 +166,7 @@ def test_assistant_can_read_and_write_the_list() -> None:
     assert _persisted_items(effects) == [{"text": "from the assistant", "done": False}]
 
     _set_state(_seeded(_document(effects)))
-    effects = todo.update(_tool("todo.set_done", index=0, done=True))
+    effects = todo.update(_tool("todo.set_done", id=_document(effects)[0]["id"], done=True))
     assert _result(effects)["done"] is True
 
     _set_state(_seeded(_document(effects)))
@@ -174,20 +174,31 @@ def test_assistant_can_read_and_write_the_list() -> None:
     assert [(i["text"], i["done"]) for i in listed["items"]] == [("from the assistant", True)]
     assert listed["open"] == 0
 
-    effects = todo.update(_tool("todo.remove", index=0))
+    effects = todo.update(_tool("todo.remove", id=_document(effects)[0]["id"]))
     assert _result(effects) == {"removed": "from the assistant"}
     assert _persisted_items(effects) == []
 
 
-def test_out_of_range_tool_index_is_an_error_not_a_crash() -> None:
-    _set_state(_seeded())
-    effect = next(
-        e
-        for e in todo.update(_tool("todo.remove", index=3))
-        if isinstance(e, ToolResult)
-    )
-    assert effect.output_json is None
-    assert "no todo item at index 3" in (effect.error or "")
+def test_unknown_tool_id_is_an_error_naming_the_id_not_a_crash() -> None:
+    _set_state(_seeded([_item("a", id="aaaaaaaa")]))
+    for name, args in (("todo.remove", {}), ("todo.set_done", {"done": True})):
+        effect = next(
+            e for e in todo.update(_tool(name, id="nope", **args)) if isinstance(e, ToolResult)
+        )
+        assert effect.output_json is None
+        assert "'nope'" in (effect.error or "")
+
+
+def test_tools_address_items_by_id_and_have_no_index() -> None:
+    a, b = _item("a", id="aaaaaaaa"), _item("b", id="bbbbbbbb")
+    _set_state(_seeded([a, b]))
+    declared = next(e for e in todo.init((80, 24), []) if isinstance(e, ExposeTools))
+    for tool in declared.tools:
+        assert "index" not in json.dumps(tool.__dict__, default=str)
+    effects = todo.update(_tool("todo.set_done", id="bbbbbbbb", done=True))
+    assert [(i["text"], i["done"]) for i in _document(effects)] == [("a", False), ("b", True)]
+    effects = todo.update(_tool("todo.remove", id="bbbbbbbb"))
+    assert [i["text"] for i in _document(effects)] == ["a"]
 
 
 def test_external_state_change_repaints_without_repersisting() -> None:
@@ -393,3 +404,70 @@ def test_delete_selects_the_row_that_took_its_place_then_the_previous_one() -> N
     assert _transient(todo.update(UiAction(todo.DELETE, item_key=c["id"])))["selected_id"] == b["id"]
     _set_state(_seeded([a], selected_id=a["id"]))
     assert _transient(todo.update(UiAction(todo.DELETE, item_key=a["id"])))["selected_id"] == ""
+
+
+def _ids(items: list[dict]) -> list[str]:
+    return [i["id"] for i in items]
+
+
+def test_duplicate_whitespace_and_int_str_ids_are_repaired_not_refused():
+    entries = [
+        {"id": 1, "text": "int", "done": False},
+        {"id": "1", "text": "str", "done": False},
+        {"id": "  ", "text": "blank", "done": False},
+        {"id": "x", "text": "x1", "done": False},
+        {"id": "x", "text": "x2", "done": False},
+    ]
+    _set_state(_seeded(entries))
+    shown = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list"
+             for n in n["items"]]
+    assert shown == ["1", "x"]  # holders to be re-minted wait for the save
+
+    repaired = _document(todo.init((80, 24), []))
+    assert [i["text"] for i in repaired] == ["int", "str", "blank", "x1", "x2"]
+    assert repaired[0]["id"] == "1" and repaired[3]["id"] == "x"
+    assert len(set(_ids(repaired))) == 5 and all(_ids(repaired))
+
+    _set_state(_seeded(repaired))
+    keys = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list"
+            for n in n["items"]]
+    assert keys == _ids(repaired)
+
+
+def test_remint_logs_old_and_new_id(monkeypatch):
+    lines: list[str] = []
+    monkeypatch.setattr(todo.log, "info", lines.append)
+    _set_state(_seeded([_item("a", id="dup"), _item("b", id="dup"), {"text": "c"}]))
+    repaired = _document(todo.init((80, 24), []))
+    assert any("'dup'" in l and repaired[1]["id"] in l for l in lines), lines
+    assert any(l.startswith("todo: minted id") and repaired[2]["id"] in l for l in lines), lines
+
+
+def test_unknown_item_keys_survive_a_toggle():
+    item = {**_item("ship", id="aaaaaaaa"), "due": "2026-12-05", "tags": ["x"]}
+    _set_state(_seeded([item]))
+    toggled = _document(todo.update(UiAction(todo.TOGGLE, item_key="aaaaaaaa")))
+    assert toggled == [{**item, "done": True}]
+    _set_state(_seeded([item]))
+    done = _document(todo.update(_tool("todo.set_done", id="aaaaaaaa", done=True)))
+    assert done[0]["due"] == "2026-12-05"
+
+
+def test_non_list_items_is_left_alone_and_warns(monkeypatch):
+    warnings: list[str] = []
+    monkeypatch.setattr(todo.log, "warn", warnings.append)
+    _set_state(_seeded({"oops": 1}))
+    effects = todo.init((80, 24), [])
+    assert not any(isinstance(e, PersistState) for e in effects)
+    assert any("not a list" in w for w in warnings), warnings
+    changed = todo.update(StateChanged(scope="context", values={"items": {"oops": 1}}))
+    assert not any(isinstance(e, PersistState) for e in changed)
+
+
+def test_non_dict_entries_are_left_alone_and_warn(monkeypatch):
+    warnings: list[str] = []
+    monkeypatch.setattr(todo.log, "warn", warnings.append)
+    _set_state(_seeded(["junk", {"text": "no id", "done": False}]))
+    effects = todo.init((80, 24), [])
+    assert not any(isinstance(e, PersistState) for e in effects)
+    assert any("not objects" in w for w in warnings), warnings

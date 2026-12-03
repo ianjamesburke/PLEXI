@@ -6,7 +6,8 @@ human or agent can edit directly (`plexi plugin state set todo`) while the pane
 repaints. Each item is ``{"id": str, "text": str, "done": bool}`` plus an
 optional multi-line ``"body": str``. Todo mints each id once (8 lowercase hex
 characters, unique in the list) and never changes it; an item written without
-an id gets one at the next save. Rows are a keyed ``SelectList`` whose keys are
+an id, or one that repeats an earlier item's id, gets a fresh one at the next
+save; keys Todo does not own are kept on every save. Rows are a keyed ``SelectList`` whose keys are
 those ids, so every row action (click, Enter, d) names its item by id and
 never by position. The host owns selection and arrow movement; Todo only
 remembers the selected id. Selection, the add-form's open/closed flag, and its
@@ -55,32 +56,61 @@ DISMISS = "todo:dismiss"
 
 
 def _item(entry: dict) -> dict:
+    """The entry as a Todo item; keys Todo does not own pass through untouched."""
+    raw_id = entry.get("id")
     item = {
-        "id": str(entry.get("id") or ""),
+        **entry,
+        "id": "" if raw_id is None else str(raw_id).strip(),
         "text": str(entry.get("text") or ""),
         "done": bool(entry.get("done")),
     }
-    if isinstance(entry.get("body"), str):
-        item["body"] = entry["body"]
+    if not isinstance(item.get("body"), str):
+        item.pop("body", None)
     return item
 
 
+def _malformed() -> str:
+    """What in the stored `items` Todo cannot read; empty when all of it is readable."""
+    raw = state.get("items")
+    if raw is None or (isinstance(raw, list) and all(isinstance(e, dict) for e in raw)):
+        return ""
+    if not isinstance(raw, list):
+        return f"`items` is a {type(raw).__name__}, not a list"
+    skipped = sum(1 for entry in raw if not isinstance(entry, dict))
+    return f"{skipped} entries in `items` are not objects"
+
+
 def _items() -> list[dict]:
+    """Readable items. A blank id, or an id an earlier item already holds, shows
+    as "" (hidden) with the old id remembered until the next save re-mints it."""
     raw = state.get("items")
     if not isinstance(raw, list):
         return []
-    return [_item(entry) for entry in raw if isinstance(entry, dict)]
+    items = [_item(entry) for entry in raw if isinstance(entry, dict)]
+    seen: set[str] = set()
+    for item in items:
+        if item["id"] in seen:
+            item["_was"] = item["id"]
+            item["id"] = ""
+        elif item["id"]:
+            seen.add(item["id"])
+    return items
 
 
 def _with_ids(items: list[dict]) -> list[dict]:
-    """Give every item without an id a fresh one; existing ids never change."""
+    """Give every item without an id a fresh one; kept ids never change."""
     taken = {item["id"] for item in items if item["id"]}
     for item in items:
+        was = item.pop("_was", "")
         while not item["id"]:
             candidate = uuid.uuid4().hex[:8]
             if candidate not in taken:
                 item["id"] = candidate
                 taken.add(candidate)
+                if was:
+                    log.info(f"todo: re-minted duplicate id {was!r} as {candidate}")
+                else:
+                    log.info(f"todo: minted id {candidate}")
     return items
 
 
@@ -112,6 +142,8 @@ def _selected_id(items: list, selected_id: str) -> str:
 
 
 def _index(items: list, item_id: str | None) -> int | None:
+    if not item_id:
+        return None
     return next((i for i, item in enumerate(items) if item["id"] == item_id), None)
 
 
@@ -183,8 +215,8 @@ def _draft_entry(data: dict) -> tuple[int, dict] | None:
 
 @tools.tool("todo.list", "List every todo item with its done state.", read_only=True)
 def _tool_list() -> dict:
-    data = _data()
-    return {"items": data["items"], "open": sum(1 for i in data["items"] if not i["done"])}
+    items = [item for item in _data()["items"] if item["id"]]
+    return {"items": items, "open": sum(1 for i in items if not i["done"])}
 
 
 @tools.tool("todo.add", "Add a todo item to this context's list.", {"text": str})
@@ -194,31 +226,43 @@ def _tool_add(text: str) -> tools.Reply:
     return tools.Reply({"count": len(data["items"])}, effects)
 
 
-@tools.tool("todo.set_done", "Mark the todo item at `index` done or not done.",
-            {"index": int, "done": bool})
-def _tool_set_done(index: int, done: bool) -> tools.Reply:
+def _by_id(data: dict, item_id: str) -> int:
+    index = _index(data["items"], item_id) if item_id else None
+    if index is None:
+        raise KeyError(f"no todo item with id {item_id!r}")
+    return index
+
+
+@tools.tool("todo.set_done", "Mark the todo item with this `id` done or not done.",
+            {"id": str, "done": bool})
+def _tool_set_done(id: str, done: bool) -> tools.Reply:
     data = _data()
-    if not 0 <= index < len(data["items"]):
-        raise IndexError(f"no todo item at index {index} ({len(data['items'])} items)")
+    index = _by_id(data, id)
     data["items"][index]["done"] = done
-    log.info(f"todo: item {index} done={done} via assistant")
+    log.info(f"todo: item {id} done={done} via assistant")
     return tools.Reply({"text": data["items"][index]["text"], "done": done}, _item_effects(data))
 
 
-@tools.tool("todo.remove", "Remove the todo item at `index`.", {"index": int})
-def _tool_remove(index: int) -> tools.Reply:
+@tools.tool("todo.remove", "Remove the todo item with this `id`.", {"id": str})
+def _tool_remove(id: str) -> tools.Reply:
     data = _data()
-    if not 0 <= index < len(data["items"]):
-        raise IndexError(f"no todo item at index {index} ({len(data['items'])} items)")
-    removed = _remove(data, index)
-    log.info(f"todo: removed item {index} via assistant")
+    removed = _remove(data, _by_id(data, id))
+    log.info(f"todo: removed item {id} via assistant")
     return tools.Reply({"removed": removed["text"]}, _item_effects(data))
+
+
+def _repair(data: dict) -> list:
+    """Save minted ids; leave a file Todo cannot fully read alone until the user acts."""
+    if problem := _malformed():
+        log.warn(f"todo: not saving, state left as written: {problem}")
+        return []
+    return _item_effects(data) if any(not item["id"] for item in data["items"]) else []
 
 
 def init(size, args) -> list:
     data = _data()
     log.info("todo: ready")
-    mint = _item_effects(data) if any(not item["id"] for item in data["items"]) else []
+    mint = _repair(data)
     return [SetTitle("Todo"), SetStatus(_status(data)), tools.expose(), *mint]
 
 
@@ -251,8 +295,8 @@ def update(event) -> list:
             if entry is None:
                 changes["save_error"] = event.error
         effects = [SetState(changes), SetStatus(_status(data))]
-        if not event.error and any(not item["id"] for item in data["items"]):
-            effects += _item_effects(data)
+        if not event.error:
+            effects += _repair(data)
         return effects
 
     if isinstance(event, UiValueChange) and event.handler_id == SELECTION:
