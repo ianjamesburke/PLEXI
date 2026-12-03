@@ -4616,13 +4616,44 @@ mod tests {
         assert!(!branch_exists(&root, &branch), "new branch deleted");
     }
 
-    /// Review of PR 3495, finding 1: a quit settles every launch still
-    /// waiting on its checkout before the host exits. A prepared checkout
-    /// is disposed of by the existing rule (a clean one and its new branch
-    /// are reclaimed), one still preparing at the bound is left to its
-    /// worker, and every waiting caller hears one refusal.
+    /// The checkout git lists for `branch` in `root`, if any.
+    fn checkout_of(root: &std::path::Path, branch: &str) -> Option<std::path::PathBuf> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("git runs");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let wanted = format!("branch refs/heads/{branch}");
+        text.split("\n\n").find_map(|entry| {
+            if !entry.lines().any(|line| line == wanted) {
+                return None;
+            }
+            let path = entry.lines().next()?.strip_prefix("worktree ")?;
+            Some(std::path::PathBuf::from(path))
+        })
+    }
+
+    fn wait_for_checkout(root: &std::path::Path, branch: &str) -> std::path::PathBuf {
+        let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(path) = checkout_of(root, branch) {
+                return path;
+            }
+            assert!(start.elapsed() < limit, "no checkout of '{branch}'");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Review rounds 1 and 2 of PR 3495: quit settles every launch still
+    /// waiting on its checkout without waiting for any worker. Each caller
+    /// hears exactly one refusal at once, and no checkout is removed: one
+    /// already prepared, and one whose worker finishes after the launch was
+    /// dropped, both stay on disk with their branch.
     #[test]
-    fn quit_refuses_every_pending_launch_and_disposes_of_its_checkout() {
+    fn quit_refuses_pending_launches_at_once_and_retains_their_checkouts() {
         let mut h = HostHarness::new();
         h.add_test_pane();
         let root = h.workspace_root();
@@ -4636,28 +4667,59 @@ mod tests {
         let held = crate::testing::reply::expect("quit-held");
         h.inject_in_process(spawn_in_checkout(&h, &held_branch, &held));
         assert_eq!(h.app.pending_launches.len(), 2);
-        let start = std::time::Instant::now();
-        while !branch_exists(&root, &prepared_branch) {
-            assert!(
-                start.elapsed() < crate::testing::load_aware_timeout(std::time::Duration::from_secs(30)),
-                "the first checkout was never prepared"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let prepared_path = wait_for_checkout(&root, &prepared_branch);
 
-        h.app
-            .settle_launches_for_exit(std::time::Duration::from_secs(2));
+        let start = std::time::Instant::now();
+        h.app.settle_launches_for_exit();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "quit waited {:?} for a checkout worker",
+            start.elapsed()
+        );
         assert!(h.app.pending_launches.is_empty());
         for reply in [&prepared, &held] {
             let answer = crate::testing::reply::json(reply);
             let error = answer["error"].as_str().unwrap_or_else(|| panic!("{answer}"));
             assert!(error.contains("Plexi quit"), "{error}");
+            assert!(crate::testing::reply::take(reply).is_some());
         }
-        assert!(
-            !branch_exists(&root, &prepared_branch),
-            "the prepared checkout's new branch was reclaimed"
-        );
+        h.run_hidden_frames(3);
+        for reply in [&prepared, &held] {
+            assert_eq!(crate::testing::reply::take(reply), None, "answered once");
+        }
+
         drop(release);
+        let held_path = wait_for_checkout(&root, &held_branch);
+        // A worker that disposed of its checkout would do so as soon as its
+        // answer found no reader.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for (branch, path) in [(&prepared_branch, &prepared_path), (&held_branch, &held_path)] {
+            assert!(path.exists(), "quit removed {}", path.display());
+            assert!(branch_exists(&root, branch), "quit deleted branch {branch}");
+            assert_eq!(checkout_of(&root, branch).as_ref(), Some(path));
+        }
+
+        // (b) Launching the same branch again after quit retained it.
+        let mut launch = spec(&h, "split_h", None, None);
+        launch.worktree = Some(prepared_branch.clone());
+        let plan = LaunchPlan::Terminal(Box::new(h.app.admit_terminal_launch(&launch).unwrap()));
+        let refused = h
+            .app
+            .apply_launch_and_wait(plan)
+            .expect_err("a branch already checked out is refused, not reused");
+        assert!(
+            refused
+                .error
+                .starts_with(&format!("`wtp add` failed for branch '{prepared_branch}': ")),
+            "{}",
+            refused.error
+        );
+        assert!(refused.worktree.is_none(), "nothing was prepared to dispose of");
+        assert!(prepared_path.exists(), "the relaunch removed the retained checkout");
+        assert_eq!(checkout_of(&root, &prepared_branch).as_ref(), Some(&prepared_path));
+        for (branch, path) in [(&prepared_branch, &prepared_path), (&held_branch, &held_path)] {
+            remove_checkout(&root, path, branch);
+        }
     }
 
     /// Review of PR 3495, finding 6: `pane new --window --no-focus

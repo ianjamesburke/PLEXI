@@ -9,8 +9,8 @@
 //! that pass, so a `spawn_pane` or `agent call` sees the same reply it always
 //! did, only without the host stalling while it waits.
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
 
 use super::agent_tools::AgentCallFollowUp;
 use super::launch_plan::{LaunchPlan, LaunchRefused};
@@ -35,6 +35,8 @@ pub(crate) struct PendingLaunch {
     plan: LaunchPlan,
     reply: LaunchReply,
     branch: String,
+    /// The directory the checkout is prepared from, for the quit record.
+    anchor: std::path::PathBuf,
     prepared: Receiver<Result<ManagedWorktree, String>>,
     started: Instant,
 }
@@ -56,6 +58,7 @@ impl PlexiApp {
         #[cfg(test)]
         let hold = probes::take_hold();
         let worker_branch = branch.clone();
+        let worker_anchor = anchor.clone();
         let worker = std::thread::Builder::new()
             .name("plexi-launch-checkout".to_string())
             .spawn(move || {
@@ -64,13 +67,13 @@ impl PlexiApp {
                     // A dropped sender releases the hold too.
                     let _ = hold.recv();
                 }
-                let result = prepare(&anchor, &worker_branch);
+                let result = prepare(&worker_anchor, &worker_branch);
                 if let Err(mpsc::SendError(Ok(wt))) = done.send(result) {
-                    // The host dropped the launch (it is quitting): the
-                    // checkout belongs to no pane, so it is disposed of here.
-                    let report = crate::host::worktree::reclaim_or_retain_worktree(&wt);
+                    // The host dropped the launch because it is quitting.
+                    // Quit never deletes: the checkout stays on disk.
                     log::info!(
-                        "launch_plan: checkout '{worker_branch}' prepared after its launch was dropped; {report:?}"
+                        "launch_plan: checkout '{worker_branch}' prepared after its launch was dropped; retained at {}",
+                        wt.path.display()
                     );
                 }
                 wake.wake("launch_checkout");
@@ -86,6 +89,7 @@ impl PlexiApp {
                     plan,
                     reply,
                     branch,
+                    anchor,
                     prepared,
                     started,
                 });
@@ -154,29 +158,26 @@ impl PlexiApp {
     }
 
     /// Settle every launch still waiting on its checkout before the host
-    /// exits (stint 1960). Waits at most `wait` in all for the workers: a
-    /// checkout prepared by then is reclaimed or retained by the rule a
-    /// refused commit uses, and one still preparing is left to its worker,
-    /// which disposes of it if it finishes before the process ends. Every
-    /// waiting caller hears one refusal.
-    pub(crate) fn settle_launches_for_exit(&mut self, wait: Duration) {
-        if self.pending_launches.is_empty() {
-            return;
-        }
-        log::info!(
-            "launch_plan: quit settles {} launch(es) waiting on a checkout, wait_ms={}",
-            self.pending_launches.len(),
-            wait.as_millis()
-        );
-        let deadline = Instant::now() + wait;
+    /// exits (stint 1960): each waiting caller hears one refusal now. Quit
+    /// stays bounded and never deletes, so this never waits on a worker and
+    /// never reclaims: a checkout already prepared, or still being prepared,
+    /// stays on disk as the person's own git checkout, with one record
+    /// naming its branch and where it is.
+    pub(crate) fn settle_launches_for_exit(&mut self) {
         for pending in std::mem::take(&mut self.pending_launches) {
             let branch = pending.branch;
-            let left = deadline.saturating_duration_since(Instant::now());
-            let worktree = match pending.prepared.recv_timeout(left) {
+            let worktree = match pending.prepared.try_recv() {
                 Ok(Ok(wt)) => {
-                    let report = crate::host::worktree::reclaim_or_retain_worktree(&wt);
-                    log::info!("launch_plan: quit disposed of checkout '{branch}': {report:?}");
-                    Some(report)
+                    log::info!(
+                        "launch_plan: quit retains checkout '{branch}' at {}",
+                        wt.path.display()
+                    );
+                    Some(crate::host::worktree::WorktreeCloseReport {
+                        action: "retained".to_string(),
+                        branch: branch.clone(),
+                        path: wt.path,
+                        reason: Some("Plexi quit before its pane opened".to_string()),
+                    })
                 }
                 Ok(Err(error)) => {
                     log::info!(
@@ -184,14 +185,14 @@ impl PlexiApp {
                     );
                     None
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    log::warn!(
-                        "launch_plan: checkout '{branch}' still preparing at quit after {}ms; its worker disposes of it only if it finishes before the host exits",
-                        wait.as_millis()
+                Err(TryRecvError::Empty) => {
+                    log::info!(
+                        "launch_plan: quit retains checkout '{branch}' still being prepared from {}",
+                        pending.anchor.display()
                     );
                     None
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     log::error!(
                         "launch_plan: checkout worker for '{branch}' ended without an answer at quit"
                     );
