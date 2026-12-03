@@ -3303,17 +3303,6 @@ impl PlexiApp {
         })
     }
 
-    pub(super) fn user_command_focused_pane(&self, command: &PendingUserCommand) -> Option<u64> {
-        let window = &self.windows[self.user_command_window(command)?];
-        let tile = window
-            .focused_pane
-            .and_then(|tile| window.find_first_pane_in(tile))?;
-        match window.tree.tiles.get(tile) {
-            Some(egui_tiles::Tile::Pane(pane)) => Some(*pane),
-            _ => None,
-        }
-    }
-
     /// Start the saved command `command` names, or say why it did not.
     fn run_user_command_at(
         &mut self,
@@ -3634,14 +3623,12 @@ impl PlexiApp {
     /// answers through `rpc::write_response` into an in-process reply, the
     /// same path that answers a CLI caller, so the step sees the verb's real
     /// result. A verb that answers later (an approval, a confirmation) parks
-    /// the run until it does. `selects` when the pane the answer names is
-    /// focused, so the run acts for it from then on.
+    /// the run until it does.
     fn host_step_request(
         &mut self,
         command: &PendingUserCommand,
         verb: &'static str,
         on_load: Vec<String>,
-        selects: bool,
         request: impl FnOnce(String) -> plexi_protocol::HostRequest,
     ) -> HostStepOutcome {
         let wake = std::sync::Arc::clone(&self.ui_wake);
@@ -3650,9 +3637,9 @@ impl PlexiApp {
         let request = request(reply.token().to_owned());
         let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
         self.handle_pane_ipc_request(origin, request);
-        let step = ReplyStep::new(reply, verb, on_load, selects);
+        let step = ReplyStep::new(reply, verb, on_load);
         match step.take() {
-            Some(answer) => self.reply_step_outcome(command, step, &answer),
+            Some(answer) => self.reply_step_outcome(command, step, &answer).0,
             None => {
                 log::info!(
                     "user_command: step waits for the host's answer name={} verb={verb}",
@@ -3663,44 +3650,43 @@ impl PlexiApp {
         }
     }
 
-    /// What a host verb's answer means for the step that sent it.
+    /// What a host verb's answer means for the step that sent it, and the
+    /// pane the answer names.
     pub(crate) fn reply_step_outcome(
         &self,
         command: &PendingUserCommand,
         step: ReplyStep,
         answer: &[u8],
-    ) -> HostStepOutcome {
+    ) -> (HostStepOutcome, Option<u64>) {
         let verb = step.verb();
         let value: serde_json::Value = match serde_json::from_slice(answer) {
             Ok(value) => value,
             Err(error) => {
                 log::error!("user_command: unreadable {verb} answer name={}: {error}", command.name);
-                return step_failed(1, format!("Plexi's answer to {verb} could not be read"));
+                return (
+                    step_failed(1, format!("Plexi's answer to {verb} could not be read")),
+                    None,
+                );
             }
         };
         if let Some(error) = value.get("error") {
             let reason = error
                 .as_str()
                 .map_or_else(|| error.to_string(), str::to_string);
-            return step_failed(1, reason);
+            return (step_failed(1, reason), None);
         }
         let pane = value.get("pane_id").and_then(serde_json::Value::as_u64);
-        let selected = step.selects();
-        if selected && pane.is_none() {
+        let on_load = step.into_on_load();
+        if on_load.is_empty() {
+            return (HostStepOutcome::Exited(StepExit::ok()), pane);
+        }
+        if pane.is_none() {
             log::warn!(
-                "user_command: {verb} answered without a pane id name={}",
+                "user_command: {verb} answered without a pane id for its on-load steps name={}",
                 command.name
             );
         }
-        let on_load = step.into_on_load();
-        if on_load.is_empty() {
-            return HostStepOutcome::Exited(StepExit::selecting(pane.filter(|_| selected)));
-        }
-        HostStepOutcome::Nested {
-            steps: on_load,
-            pane,
-            selected,
-        }
+        (HostStepOutcome::Nested { steps: on_load, pane }, pane)
     }
 
     fn execute_host_cli_step(
@@ -3828,7 +3814,7 @@ impl PlexiApp {
                         None => None,
                     };
                     let source_context = command.invocation.focus.context_id;
-                    self.host_step_request(command, "spawn_pane", on_load, !no_focus, |token| {
+                    self.host_step_request(command, "spawn_pane", on_load, |token| {
                         plexi_protocol::HostRequest::SpawnPane {
                             type_id,
                             layout,
@@ -3884,10 +3870,7 @@ impl PlexiApp {
                         } else {
                             self.step_focus_history_back();
                         }
-                        // The pane this step moved focus to, read now.
-                        return HostStepOutcome::Exited(StepExit::selecting(
-                            self.user_command_focused_pane(command),
-                        ));
+                        return HostStepOutcome::Exited(StepExit::ok());
                     };
                     let pane_id = match self.step_pane_target(&target) {
                         Ok(id) => id,
@@ -3900,7 +3883,7 @@ impl PlexiApp {
                     self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::FocusPane {
                         pane_id,
                     });
-                    HostStepOutcome::Exited(StepExit::selecting(Some(pane_id)))
+                    HostStepOutcome::Exited(StepExit::ok())
                 }
                 PaneCmd::Close { pane_id } => {
                     let resolved_id = match pane_id {
@@ -3913,7 +3896,7 @@ impl PlexiApp {
                     let Some(pid) = resolved_id.or(default_pane_id) else {
                         return step_failed(1, "there is no pane to close");
                     };
-                    self.host_step_request(command, "close_pane", Vec::new(), false, |token| {
+                    self.host_step_request(command, "close_pane", Vec::new(), |token| {
                         plexi_protocol::HostRequest::ClosePane {
                             pane_id: pid,
                             response_file: Some(token),
@@ -3931,7 +3914,7 @@ impl PlexiApp {
                         Ok(id) => id,
                         Err(failed) => return failed,
                     };
-                    self.host_step_request(command, "send_to_pane", Vec::new(), false, |token| {
+                    self.host_step_request(command, "send_to_pane", Vec::new(), |token| {
                         plexi_protocol::HostRequest::SendToPane {
                             generated_operation_id: false,
                             pane_id,
@@ -3948,7 +3931,7 @@ impl PlexiApp {
                         Ok(id) => id,
                         Err(failed) => return failed,
                     };
-                    self.host_step_request(command, "key_pane", Vec::new(), false, |token| {
+                    self.host_step_request(command, "key_pane", Vec::new(), |token| {
                         plexi_protocol::HostRequest::KeyPane {
                             pane_id,
                             key,
@@ -4019,9 +4002,7 @@ impl PlexiApp {
                     default_pane_id,
                     &origin,
                 ) {
-                    Ok(opened) => {
-                        HostStepOutcome::Exited(StepExit::selecting(Some(opened.pane_id())))
-                    }
+                    Ok(_) => HostStepOutcome::Exited(StepExit::ok()),
                     Err(error) => step_failed(1, error),
                 }
             }
@@ -4126,7 +4107,7 @@ impl PlexiApp {
                     return step_failed(1, "view open needs an app, --mcp or --cli");
                 };
                 let source_context = command.invocation.focus.context_id;
-                self.host_step_request(command, "spawn_pane", Vec::new(), true, |token| {
+                self.host_step_request(command, "spawn_pane", Vec::new(), |token| {
                     plexi_protocol::HostRequest::SpawnPane {
                         type_id: target_type_id,
                         layout,
@@ -4934,6 +4915,119 @@ default = true
             h.run_frames(1);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Two view panes side by side in window 0, the first focused.
+    fn side_by_side(h: &mut crate::testing::HostHarness) -> (u64, u64) {
+        let a = h.add_test_pane();
+        let b = h.add_test_pane();
+        let window = &mut h.app.windows[0];
+        let a_tile = window.tree.tiles.find_pane(&a).expect("a has a tile");
+        let b_tile = window.tree.tiles.find_pane(&b).expect("b has a tile");
+        let root = window.tree.tiles.insert_horizontal_tile(vec![a_tile, b_tile]);
+        window.tree.root = Some(root);
+        window.focused_pane = Some(a_tile);
+        h.app.active_window = 0;
+        (a, b)
+    }
+
+    fn view_title(h: &crate::testing::HostHarness, pane: u64) -> Option<String> {
+        h.app
+            .windows
+            .iter()
+            .find_map(|window| window.panes.get(&pane))
+            .and_then(|pane| pane.as_view())
+            .map(|view| view.name.clone())
+    }
+
+    /// Run saved command `name` with `steps` and `on_load` from the focused
+    /// pane, through the palette's runner, to its end.
+    fn run_steps_then_on_load(
+        h: &mut crate::testing::HostHarness,
+        steps: Vec<String>,
+        on_load: Vec<String>,
+    ) {
+        h.write_saved_command_fixture(
+            "follow",
+            toml::Table::from_iter([
+                ("steps".into(), steps.into()),
+                ("on_load".into(), on_load.into()),
+            ]),
+        );
+        h.app.queue_user_command("follow", None);
+        h.app.drain_pending_user_commands();
+        frames_until(h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty() && h.app.pending_user_commands.is_empty()
+        });
+    }
+
+    /// Review 2 of PR 3495, finding 4: inside `on_load`, a step that moves
+    /// focus moves the pane the next step acts for.
+    #[test]
+    fn an_on_load_step_that_focuses_a_pane_is_followed_by_the_next_step() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut h);
+        run_steps_then_on_load(
+            &mut h,
+            vec!["pane name Start".into()],
+            vec![format!("pane focus {b}"), "pane name Ready".into()],
+        );
+        assert_eq!(view_title(&h, a).as_deref(), Some("Start"));
+        assert_eq!(view_title(&h, b).as_deref(), Some("Ready"), "renamed {a} instead");
+    }
+
+    /// Review 2 of PR 3495: `pane focus --back` that lands in another window
+    /// is followed there: the next `on_load` step names the pane it landed
+    /// on, not the invoking window's focused pane.
+    #[test]
+    fn an_on_load_step_after_focus_history_across_windows_acts_where_it_landed() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, _b) = side_by_side(&mut h);
+        let context_id = h.app.windows[0].context_id;
+        let window_id = h.app.next_window_id;
+        h.app.next_window_id += 1;
+        h.app.windows.push(crate::host::context::Window {
+            name: "right".into(),
+            path: h.workspace_root(),
+            tree: egui_tiles::Tree::empty("follow_right"),
+            panes: Default::default(),
+            focused_pane: None,
+            zoomed_pane: None,
+            grid_x: 1,
+            grid_y: 0,
+            window_id,
+            context_id,
+            tree_history: Default::default(),
+        });
+        let (c_tile, c) = h.app.add_view_pane_in_window(1, "right");
+        h.app.windows[1].focused_pane = Some(c_tile);
+        assert!(h.app.pane_navigate(c), "focus moves to the other window");
+        assert_eq!(h.app.focused_pane_id(), Some(c));
+        run_steps_then_on_load(
+            &mut h,
+            vec!["pane name Start".into()],
+            vec!["pane focus --back".into(), "pane name Ready".into()],
+        );
+        assert_eq!(h.app.focused_pane_id(), Some(a), "history went back to a");
+        assert_eq!(view_title(&h, a).as_deref(), Some("Ready"));
+        assert_ne!(view_title(&h, c).as_deref(), Some("Ready"));
+    }
+
+    /// Review 2 of PR 3495: closing the focused pane hands focus to its
+    /// neighbour, and a later `on_load` step acts for that neighbour.
+    #[test]
+    fn on_load_after_a_step_closes_the_focused_pane_acts_for_the_pane_focus_moved_to() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut h);
+        run_steps_then_on_load(
+            &mut h,
+            vec![format!("pane focus {b}"), format!("pane close {b}")],
+            vec!["pane name Ready".into()],
+        );
+        assert!(!h.app.windows[0].panes.contains_key(&b), "b closed");
+        assert_eq!(h.app.focused_pane_id(), Some(a));
+        assert!(h.app.command_toasts.get("follow").is_none(), "{:?}", h.app.command_toasts.get("follow"));
+        assert_eq!(view_title(&h, a).as_deref(), Some("Ready"));
     }
 
     /// Stint 1625: a slow shell step must not hold App::logic. Frames keep

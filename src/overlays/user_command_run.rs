@@ -27,9 +27,6 @@ pub(crate) struct StepExit {
     /// The end of the step's stdout, escaped (`printed_output`); `None` when
     /// it printed nothing but whitespace.
     pub(crate) output: Option<String>,
-    /// The pane the step opened and focused, or focused: the run's later
-    /// `on_load` steps act for it.
-    pub(crate) selected: Option<u64>,
 }
 
 impl StepExit {
@@ -38,15 +35,6 @@ impl StepExit {
             code: 0,
             reason: None,
             output: None,
-            selected: None,
-        }
-    }
-
-    /// A step that succeeded by opening and focusing, or focusing, `pane`.
-    pub(crate) fn selecting(pane: Option<u64>) -> Self {
-        Self {
-            selected: pane,
-            ..Self::ok()
         }
     }
 
@@ -63,7 +51,6 @@ impl StepExit {
             code,
             reason: Some(reason.into()),
             output: None,
-            selected: None,
         }
     }
 }
@@ -80,11 +67,10 @@ pub(crate) enum HostStepOutcome {
     /// The step is still running: the run parks until it ends.
     Running(ParkedStep),
     /// The step opened a pane whose `--on-load` steps run next; their result
-    /// is this step's exit code. `selected` when the step also focused it.
+    /// is this step's exit code.
     Nested {
         steps: Vec<String>,
         pane: Option<u64>,
-        selected: bool,
     },
 }
 
@@ -100,8 +86,6 @@ pub(crate) struct ReplyStep {
     verb: &'static str,
     /// The `--on-load` steps of a `pane new` step, run once it answers.
     on_load: Vec<String>,
-    /// Whether the pane the answer names is focused: the run then acts for it.
-    selects: bool,
 }
 
 impl ReplyStep {
@@ -109,18 +93,12 @@ impl ReplyStep {
         reply: crate::rpc::InProcessReply,
         verb: &'static str,
         on_load: Vec<String>,
-        selects: bool,
     ) -> Self {
         Self {
             reply,
             verb,
             on_load,
-            selects,
         }
-    }
-
-    pub(crate) fn selects(&self) -> bool {
-        self.selects
     }
 
     pub(crate) fn take(&self) -> Option<Vec<u8>> {
@@ -482,6 +460,14 @@ impl UserCommandRun {
         }
     }
 
+    /// From now on the run, and the frame it is in, act for `pane`.
+    fn act_for(&mut self, pane: Option<u64>) {
+        self.pane = pane;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.pane = pane;
+        }
+    }
+
     fn top_pane(&self) -> Option<u64> {
         self.frames.last().and_then(|frame| frame.pane)
     }
@@ -567,7 +553,16 @@ impl PlexiApp {
                             run.command.name,
                             reply.verb()
                         );
-                        self.reply_step_outcome(&run.command, reply, &answer)
+                        let (outcome, named) =
+                            self.reply_step_outcome(&run.command, reply, &answer);
+                        // The answer arrives passes after the step was sent
+                        // (an agent's boot, a checkout), so focus now is not
+                        // the step's alone: follow only the pane the answer
+                        // names, when it holds focus.
+                        if named.is_some() && named == self.focused_pane_id() {
+                            run.act_for(named);
+                        }
+                        outcome
                     }
                 },
                 // A parked run always waits on a step; finish it as failed.
@@ -593,9 +588,6 @@ impl PlexiApp {
                     if step.output.is_some() {
                         run.last_output.clone_from(&step.output);
                     }
-                    if step.selected.is_some() {
-                        run.pane = step.selected;
-                    }
                     Some(step)
                 }
                 Some(HostStepOutcome::Running(parked)) => {
@@ -609,14 +601,7 @@ impl PlexiApp {
                     self.ctx.request_repaint();
                     return Some(run);
                 }
-                Some(HostStepOutcome::Nested {
-                    steps,
-                    pane,
-                    selected,
-                }) => {
-                    if selected && pane.is_some() {
-                        run.pane = pane;
-                    }
+                Some(HostStepOutcome::Nested { steps, pane }) => {
                     run.frames.push(StepFrame {
                         steps,
                         next: 0,
@@ -640,6 +625,11 @@ impl PlexiApp {
                     return None;
                 }
             };
+            // A host step changes focus inside this pass, before it returns.
+            // When the step moved focus, the run follows to wherever it
+            // landed, whatever the step was; anyone else's focus changes,
+            // made between passes, are never sampled.
+            let focus_before = self.focused_pane_id();
             outcome = Some(self.execute_host_step(
                 &run.command,
                 &rendered,
@@ -647,6 +637,15 @@ impl PlexiApp {
                 run.ws_root.as_deref(),
                 run.top_pane(),
             ));
+            let focus_after = self.focused_pane_id();
+            if focus_after != focus_before {
+                log::info!(
+                    "user_command: step moved focus name={} run={} pane={focus_after:?}",
+                    run.command.name,
+                    run.id
+                );
+                run.act_for(focus_after);
+            }
         }
     }
 
@@ -805,9 +804,11 @@ mod tests {
         };
         let line = finished.last_line().expect("a last line");
         assert_eq!(line, "last\\u{7} line");
-        assert!(!line
-            .chars()
-            .any(crate::host::guest_text::is_unsafe_to_print));
+        assert!(
+            !line
+                .chars()
+                .any(crate::host::guest_text::is_unsafe_to_print)
+        );
         assert_eq!(printed_output(b" \n\t\n"), None);
         // A tail cut inside a long title starts at its first complete line.
         let mut cut = b"title text cut mid-OSC\x07\n".to_vec();
