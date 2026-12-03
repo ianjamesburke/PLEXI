@@ -638,6 +638,11 @@ fn headless_tree_harness(
     // not hit this because `setup_fonts` runs once at startup, long before any
     // plugin frame.
     let mut fonts_ready = false;
+    // One selection store for the harness's life, as the live pane keeps one:
+    // a fresh store each pass forgets what the last pass settled, so a list
+    // whose selected row is off screen or gone re-scrolls or re-reports its
+    // selection every pass and the harness never settles.
+    let selections = ListSelections::default();
     egui_kittest::Harness::builder()
         .with_size(egui::Vec2::new(width, height))
         .with_pixels_per_point(pixels_per_point)
@@ -662,7 +667,7 @@ fn headless_tree_harness(
                         None,
                         None,
                         0,
-                        &ListSelections::default(),
+                        &selections,
                         0,
                         RenderResult {
                             node_paint: layout_sink.as_ref().map(|_| Vec::new()),

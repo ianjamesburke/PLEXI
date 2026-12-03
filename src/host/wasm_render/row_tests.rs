@@ -305,6 +305,25 @@ fn removing_the_selected_row_selects_its_neighbour() {
     }
 }
 
+/// The headless render (`plexi view render`, `plugin check`) settles in a few
+/// passes when a pane is too short to show the selected row, or when the
+/// declared selection is no longer in the list: the selection one pass
+/// stores is the one the next pass reads, as in the live host.
+#[test]
+fn headless_render_settles_with_the_selection_out_of_view_or_gone() {
+    let keys: Vec<String> = (0..40).map(|n| format!("row{n}")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    for (initial, size) in [
+        ("row35", (320.0, 240.0)),
+        ("gone", (320.0, 240.0)),
+        ("row35", (800.0, 600.0)),
+    ] {
+        let tree = keyed_list(&keys, initial);
+        let layout = render_ui_tree_layout(&tree, size.0, size.1);
+        assert!(!layout.is_empty(), "{initial} at {size:?} painted nothing");
+    }
+}
+
 #[test]
 fn an_emptied_list_reports_no_selection() {
     let ctx = new_ctx();
