@@ -1448,3 +1448,253 @@ fn a_chord_form_never_runs_a_same_named_command_from_another_scope() {
         "greet did not run because its definition changed after its key chord was pressed; press the chord again."
     );
 }
+
+/// Which pane a matrix probe expects to be named.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Named {
+    Invoker,
+    B,
+    /// The one pane the run opened.
+    Opened,
+}
+
+/// How a probe reaches the runner: each saved-command run entry point,
+/// named by the function that starts it.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    /// `run_palette_selection` -> `run_user_command_at`: a Cmd+P row.
+    PaletteRow,
+    /// `submit_palette_form` path: a Cmd+P row with `args`, its fields.
+    PaletteForm,
+    /// `queue_user_command` -> `drain_pending_user_commands`: a `[keys]` chord.
+    Chord,
+    /// `submit_chord_form`: a chord on a command with `args`.
+    ChordForm,
+    /// `start_on_load_run`: a shell `run = "..."` line with `on_load`.
+    ShellRun,
+    /// `HostStepOutcome::Nested` from a main `pane new --on-load` step.
+    PaneNewOnLoad,
+    /// `HostStepOutcome::Nested` from `pane new --on-load` inside `on_load`.
+    NestedOnLoad,
+    // Gap: `plexi run` (`cli::run::run_steps_with`) is a separate runner in
+    // the CLI process, not `UserCommandRun`; main steps take PLEXI_PANE_ID
+    // and the harness cannot drive the CLI process.
+}
+
+/// The three probes: (i) main-position `pane focus B` then `pane name`,
+/// (ii) `on_load` `pane focus B` then `pane name`, (iii) `on_load` step that
+/// moves no focus, then `pane name`. `None` where the entry has no such
+/// position.
+fn probe_definition(entry: Entry, probe: usize, b: PaneId) -> Option<toml::Table> {
+    let focus_b = format!("pane focus {b}");
+    let name = "pane name Ready".to_string();
+    let main_probe = vec![focus_b.clone(), name.clone()];
+    let on_load_probe = if probe == 2 {
+        vec![focus_b.clone(), name.clone()]
+    } else {
+        vec!["true".to_string(), name.clone()]
+    };
+    let nested = |steps: &[String]| {
+        let flags: String = steps.iter().map(|s| format!(" --on-load \"{s}\"")).collect();
+        format!("pane new --tab --no-focus{flags}")
+    };
+    let (steps, on_load): (Option<Vec<String>>, Vec<String>) = match (entry, probe) {
+        (Entry::ShellRun, 1) => return None,
+        (Entry::PaneNewOnLoad, 1) => (
+            Some(vec![nested(&[focus_b.clone()]), name.clone()]),
+            Vec::new(),
+        ),
+        (Entry::PaneNewOnLoad, _) => (Some(vec![nested(&on_load_probe)]), Vec::new()),
+        (Entry::NestedOnLoad, 1) => (
+            Some(vec!["pane name Start".into()]),
+            vec![nested(&[focus_b.clone()]), name.clone()],
+        ),
+        (Entry::NestedOnLoad, _) => (
+            Some(vec!["pane name Start".into()]),
+            vec![nested(&on_load_probe)],
+        ),
+        (Entry::ShellRun, _) => (None, on_load_probe),
+        (_, 1) => (Some(main_probe), Vec::new()),
+        (_, _) => (Some(vec!["pane name Start".into()]), on_load_probe),
+    };
+    let mut definition = match steps {
+        Some(steps) => toml::Table::from_iter([("steps".into(), steps.into())]),
+        None => toml::Table::from_iter([("run".into(), "echo ok".into())]),
+    };
+    if !on_load.is_empty() {
+        definition.insert("on_load".into(), on_load.into());
+    }
+    if matches!(entry, Entry::PaletteForm | Entry::ChordForm) {
+        definition.insert("args".into(), vec!["x"].into());
+    }
+    Some(definition)
+}
+
+fn expected(entry: Entry, probe: usize) -> Named {
+    match (entry, probe) {
+        (Entry::PaneNewOnLoad, 1) => Named::Invoker,
+        (Entry::NestedOnLoad, 1) => Named::B,
+        (Entry::PaneNewOnLoad | Entry::NestedOnLoad, 2) => Named::B,
+        (Entry::PaneNewOnLoad | Entry::NestedOnLoad, _) => Named::Opened,
+        (_, 1) => Named::Invoker,
+        (_, 2) => Named::B,
+        (_, _) => Named::Invoker,
+    }
+}
+
+/// Run one probe through one entry point; returns which pane got named.
+fn run_probe(entry: Entry, probe: usize) -> Option<Result<Named, String>> {
+    let mut h = HostHarness::new();
+    let (b, invoker) = two_panes(&mut h);
+    let definition = probe_definition(entry, probe, b)?;
+    h.write_saved_command_fixture("probe", definition);
+    h.focus_pane(invoker);
+    h.run_frames(3);
+    let before: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    match entry {
+        Entry::PaletteRow | Entry::ShellRun | Entry::PaneNewOnLoad | Entry::NestedOnLoad => {
+            open_palette(&mut h);
+            deliver(&mut h, vec![Event::Paste("probe".into()), press(Key::Enter, Modifiers::NONE)]);
+        }
+        Entry::PaletteForm => {
+            open_palette(&mut h);
+            deliver(&mut h, vec![Event::Paste("probe".into()), press(Key::Enter, Modifiers::NONE)]);
+            h.run_frames(2);
+            submit_form(&mut h, "v");
+        }
+        Entry::Chord => {
+            let chord = bind_saved_command_chord(&mut h, "probe");
+            deliver(&mut h, chord);
+        }
+        Entry::ChordForm => {
+            open_chord_form(&mut h, "probe", invoker);
+            submit_form(&mut h, "v");
+        }
+    }
+    let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+    let start = std::time::Instant::now();
+    loop {
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if h.app.pending_user_commands.is_empty()
+            && h.app.user_command_runs.is_empty()
+            && !h.app.command_palette_open()
+            && start.elapsed() > std::time::Duration::from_millis(100)
+        {
+            break;
+        }
+        if start.elapsed() > limit {
+            return Some(Err("the run never finished".into()));
+        }
+    }
+    if let Some(failure) = h.app.command_toasts.get("probe") {
+        return Some(Err(format!("{failure:?}")));
+    }
+    let panes: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    let opened: Vec<PaneId> = panes.iter().copied().filter(|p| !before.contains(p)).collect();
+    let ready: Vec<PaneId> = panes
+        .iter()
+        .copied()
+        .filter(|&p| {
+            h.app
+                .windows
+                .iter()
+                .find_map(|w| w.panes.get(&p))
+                .and_then(|pane| match pane {
+                    Pane::View(view) => Some(view.name.clone()),
+                    Pane::Terminal(terminal) => terminal.name.clone(),
+                    Pane::Portal(_) => None,
+                })
+                .as_deref()
+                == Some("Ready")
+        })
+        .collect();
+    Some(match ready.as_slice() {
+        [p] if *p == invoker => Ok(Named::Invoker),
+        [p] if *p == b => Ok(Named::B),
+        [p] if opened == [*p] => Ok(Named::Opened),
+        other => Err(format!("named {other:?} (invoker {invoker}, b {b}, opened {opened:?})")),
+    })
+}
+
+/// Review 4 of PR 3495: every entry point that starts a saved-command run,
+/// one row each, through the same three probes. Main steps act for the
+/// invoking pane; `on_load` acts for the pane the run's own steps last moved
+/// focus to; a nested `--on-load` acts for the pane its step opened. A new
+/// entry point needs a row in `Entry`.
+#[test]
+fn every_saved_command_entry_point_names_the_pane_the_rule_says() {
+    let entries = [
+        Entry::PaletteRow,
+        Entry::PaletteForm,
+        Entry::Chord,
+        Entry::ChordForm,
+        Entry::ShellRun,
+        Entry::PaneNewOnLoad,
+        Entry::NestedOnLoad,
+    ];
+    let mut failures = Vec::new();
+    for entry in entries {
+        for probe in 1..=3 {
+            let Some(got) = run_probe(entry, probe) else {
+                continue;
+            };
+            let want = expected(entry, probe);
+            if got.as_ref() != Ok(&want) {
+                failures.push(format!("{entry:?} probe {probe}: want {want:?}, got {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review 4 of PR 3495, item 2: a nested `--on-load` frame whose steps move
+/// no focus leaves its parent `on_load` frame on its own pane. From A, open
+/// background tab B whose `--on-load` opens another background tab with
+/// `--on-load true`, then names "the pane": that is B.
+#[test]
+fn a_nested_on_load_that_moves_no_focus_leaves_its_parent_on_its_pane() {
+    let mut h = HostHarness::new();
+    let (_, invoker) = two_panes(&mut h);
+    h.write_saved_command_fixture(
+        "probe",
+        toml::Table::from_iter([(
+            "steps".into(),
+            vec![
+                "pane new --tab --no-focus --on-load \"pane new --tab --no-focus --on-load true\" --on-load \"pane name Ready\"".to_string(),
+            ]
+            .into(),
+        )]),
+    );
+    h.focus_pane(invoker);
+    h.run_frames(3);
+    let before: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    h.app.queue_user_command("probe", None);
+    h.app.drain_pending_user_commands();
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "run unfinished");
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.command_toasts.get("probe").is_none(), "{:?}", h.app.command_toasts.get("probe"));
+    let mut opened: Vec<PaneId> = h
+        .app
+        .windows
+        .iter()
+        .flat_map(|w| w.panes.keys().copied())
+        .filter(|p| !before.contains(p))
+        .collect();
+    opened.sort_unstable();
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_eq!(pane_title(&h, opened[0]).as_deref(), Some("Ready"), "B is named");
+    assert_ne!(pane_title(&h, invoker).as_deref(), Some("Ready"), "A is not");
+}
+
+/// Review 4 of PR 3495, item 1: a shell `run = "..."` command's `on_load`
+/// is an `on_load` frame: `pane focus B` then `pane name Ready` names B, as
+/// on alpha.
+#[test]
+fn a_shell_run_commands_on_load_follows_the_focus_its_steps_move() {
+    assert_eq!(run_probe(Entry::ShellRun, 2).unwrap(), Ok(Named::B));
+}
