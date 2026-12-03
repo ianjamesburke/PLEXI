@@ -22,16 +22,19 @@ pub struct SearchBarOutput {
     pub clicked: bool,
     /// True if the search input gained focus this frame.
     pub gained_focus: bool,
+    /// True if a clickable [`SearchBar::scope`] label was clicked.
+    pub scope_clicked: bool,
 }
 
 /// Shared search input bar with leading magnifier icon, [`SurfaceKey`] focus
-/// registration, live match count / scanning status badge, and clear (`×`) button.
+/// registration, a trailing scope label or scanning / position status, and
+/// clear (`×`) button.
 pub struct SearchBar<'a> {
     id: Id,
     hint: &'a str,
     surface: Option<SurfaceKey>,
     claim_focus: bool,
-    status: Option<StatusKind>,
+    status: Option<StatusKind<'a>>,
     scanning: bool,
     font_size: f32,
     shortcut: Option<&'a [&'a str]>,
@@ -70,9 +73,20 @@ impl<'a> SearchBar<'a> {
         self
     }
 
-    /// Display the live match count and scanning indicator on the trailing edge.
-    pub fn status(mut self, match_count: usize, scanning: bool) -> Self {
-        self.status = Some(StatusKind::Count(match_count));
+    /// Name what the field searches on the trailing edge, as `full` or, when
+    /// the row is short, `compact`. A clickable label reports
+    /// [`SearchBarOutput::scope_clicked`].
+    pub fn scope(mut self, full: &'a str, compact: &'a str, clickable: bool) -> Self {
+        self.status = Some(StatusKind::Scope {
+            full,
+            compact,
+            clickable,
+        });
+        self
+    }
+
+    /// Show `Scanning…` on the trailing edge while a background search runs.
+    pub fn scanning(mut self, scanning: bool) -> Self {
         self.scanning = scanning;
         self
     }
@@ -102,6 +116,15 @@ impl<'a> SearchBar<'a> {
         let before = query.clone();
 
         let (status_label, status_compact) = status_labels(self.status, self.scanning);
+        let status_clickable = !self.scanning
+            && matches!(
+                self.status,
+                Some(StatusKind::Scope {
+                    clickable: true,
+                    ..
+                })
+            );
+        let mut scope_clicked = false;
         let has_clear = !query.is_empty();
         let gap = style::SPACE_SM;
 
@@ -232,7 +255,13 @@ impl<'a> SearchBar<'a> {
                     } else {
                         &status_label
                     };
-                    let color = if self.scanning {
+                    let hovered = status_clickable && {
+                        let resp = ui.interact(slot.rect, self.id.with("scope"), Sense::click());
+                        scope_clicked = resp.clicked();
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .hovered()
+                    };
+                    let color = if self.scanning || hovered {
                         colors.accent
                     } else {
                         colors.text_dim
@@ -271,6 +300,7 @@ impl<'a> SearchBar<'a> {
             changed,
             clicked,
             gained_focus,
+            scope_clicked,
         }
     }
 }
@@ -282,26 +312,29 @@ const CLEAR_W: f32 = 26.0;
 const INPUT_MIN_W: f32 = 32.0;
 
 #[derive(Clone, Copy)]
-enum StatusKind {
-    Count(usize),
-    Position { current: usize, total: usize },
+enum StatusKind<'a> {
+    Scope {
+        full: &'a str,
+        compact: &'a str,
+        clickable: bool,
+    },
+    Position {
+        current: usize,
+        total: usize,
+    },
 }
 
 /// Full and compact status text. The compact form is what the badge degrades
-/// to when the row cannot spare the full width.
-fn status_labels(status: Option<StatusKind>, scanning: bool) -> (String, String) {
-    let plural = |n: usize| if n == 1 { "" } else { "es" };
+/// to when the row cannot spare the full width. Scanning replaces a scope
+/// label while it lasts.
+fn status_labels(status: Option<StatusKind<'_>>, scanning: bool) -> (String, String) {
     match (status, scanning) {
         (Some(StatusKind::Position { current, total }), _) if total > 0 => {
             (format!("{current} / {total}"), format!("{current}/{total}"))
         }
         (Some(StatusKind::Position { .. }), _) => ("No results".into(), "0".into()),
-        (Some(StatusKind::Count(n)), true) if n > 0 => (
-            format!("Scanning\u{2026} \u{00b7} {n} match{}", plural(n)),
-            n.to_string(),
-        ),
-        (Some(StatusKind::Count(_)) | None, true) => ("Scanning\u{2026}".into(), "\u{2026}".into()),
-        (Some(StatusKind::Count(n)), false) => (format!("{n} match{}", plural(n)), n.to_string()),
+        (_, true) => ("Scanning\u{2026}".into(), "\u{2026}".into()),
+        (Some(StatusKind::Scope { full, compact, .. }), false) => (full.into(), compact.into()),
         (None, false) => (String::new(), String::new()),
     }
 }
@@ -608,19 +641,17 @@ mod status_tests {
     use super::*;
 
     #[test]
-    fn count_status_keeps_the_explorer_wording() {
+    fn scope_status_shows_its_label_until_scanning_replaces_it() {
+        let scope = Some(StatusKind::Scope {
+            full: "Subfolders and contents",
+            compact: "Deep",
+            clickable: false,
+        });
         assert_eq!(
-            status_labels(Some(StatusKind::Count(1)), false).0,
-            "1 match"
+            status_labels(scope, false),
+            ("Subfolders and contents".to_string(), "Deep".to_string())
         );
-        assert_eq!(
-            status_labels(Some(StatusKind::Count(3)), false).0,
-            "3 matches"
-        );
-        assert_eq!(
-            status_labels(Some(StatusKind::Count(2)), true).0,
-            "Scanning\u{2026} \u{00b7} 2 matches"
-        );
+        assert_eq!(status_labels(scope, true).0, "Scanning\u{2026}");
         assert_eq!(status_labels(None, true).0, "Scanning\u{2026}");
         assert_eq!(status_labels(None, false), (String::new(), String::new()));
     }

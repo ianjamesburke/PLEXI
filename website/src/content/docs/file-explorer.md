@@ -22,12 +22,13 @@ The Explorer closes only with the close-pane command. `Escape` never closes it.
 | Go up one directory | `←` |
 | Back to the previous folder | `Ctrl+[` |
 | Forward again | `Ctrl+]` |
-| Filter by name | Type, or `⌘F` |
+| Filter this folder by name | `⌘F` |
+| Search subfolders and contents | `⌘F` again |
 | Show or hide hidden files | `⌘⇧.` |
 | Quick Look selected item | `Space` |
 | Step back | `Escape` |
 
-`Escape` steps back one layer per press: a dialog or Quick Look, then the filter, then a multi-selection, then up one folder. Esc stops at your context root: there it does nothing, and the footer no longer shows the back hint. The breadcrumb, Go to Folder and `Left` can still take you above the root, and Esc keeps going up from there. `Backspace` does not change folder. While you type a filter it deletes a character.
+`Escape` steps back one layer per press: a dialog or Quick Look, then deep search back to the folder filter, then the folder filter, then a multi-selection, then up one folder. Esc stops at your context root: there it does nothing, and the footer no longer shows the back hint. The breadcrumb, Go to Folder and `Left` can still take you above the root, and Esc keeps going up from there. `Backspace` does not change folder. While you type a filter it deletes a character.
 
 Opening a file hands it to Plexi's file handlers: your `[file_handlers]` config, then the views that declare the file type, then the media players, then the macOS default app. The file opens beside the Explorer, in the Explorer's own window. A file outside the context is refused.
 
@@ -69,7 +70,9 @@ File operations log success and failure details to the Plexi log.
 
 ## Search
 
-Start typing to search file names and file contents under the current folder. `j` and `k` move the selection until the filter has text, so press `⌘F` first for a name that starts with one of them. Press `Enter` to open the highlighted match. Press `Escape` to leave the filter.
+Press `⌘F` to filter the current folder by name. The rows stay in their sort order, and you can still select several, rename and use the row menu. Press `⌘F` again, or click the hint in the search field, to search file names and file contents in every subfolder as well; your query carries over. Press `Enter` to open the highlighted match. `Escape` takes deep search back to the folder filter, and from there closes the filter.
+
+Letters never start a search, so `j` and `k` always move the selection. Both searches are also commands in `⌘P`: Filter This Folder and Search Subfolders and Contents.
 
 ## Details Columns
 

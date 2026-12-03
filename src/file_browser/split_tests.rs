@@ -236,6 +236,7 @@ fn esc_clears_the_filter_then_the_selection_then_goes_up_one_folder() {
     select(&mut h, explorer, "sub");
     tap(&mut h, Key::Enter, Modifiers::NONE);
     tap(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    tap(&mut h, Key::F, Modifiers::COMMAND);
     type_text(&mut h, "t");
     h.run_frames(1);
     {
@@ -249,7 +250,10 @@ fn esc_clears_the_filter_then_the_selection_then_goes_up_one_folder() {
     assert_eq!(the_explorer(&h), explorer, "open after the first Esc");
     {
         let b = browser(&mut h, explorer);
-        assert!(!b.in_search && b.search_query.is_empty(), "filter cleared");
+        assert!(
+            !b.search_open() && b.search_query.is_empty(),
+            "filter cleared"
+        );
         assert_eq!(b.multi_selected.len(), 2, "selection kept");
         assert_eq!(canonical(&b.cwd), root.join("sub"));
     }
@@ -316,7 +320,7 @@ fn backspace_with_an_empty_filter_does_not_change_folder() {
     h.run_frames(1);
     let b = browser(&mut h, explorer);
     assert_eq!(canonical(&b.cwd), root.join("sub"));
-    assert!(!b.in_search);
+    assert!(!b.search_open());
 }
 
 #[test]

@@ -72,10 +72,17 @@ const BREADCRUMB_MIN_CHARS: usize = 8;
 const BACK_GLYPH: &str = "\u{ea9b}";
 const FORWARD_GLYPH: &str = "\u{ea9c}";
 
+/// Which search the field runs (stint 1991). Only Cmd+F opens it: the first
+/// press filters this folder's names, a second widens to subfolders and
+/// contents, and Esc steps back one scope per press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Normal,
-    Search,
+enum SearchScope {
+    /// Browsing: no search.
+    Off,
+    /// The listing's own rows, filtered by name on the UI thread.
+    Folder,
+    /// Names and contents under the folder, as ranked hits from the worker.
+    Deep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,10 +198,11 @@ fn ctrl_key_pressed_no_repeat(
     })
 }
 
-// text_entry_active (the filter has text) gates the bare keys so that
+// text_entry_active (the search field is open) gates the bare keys so that
 // j/k/space fall through to AppendText instead of firing navigation or
 // action commands while the user is typing a query. Arrow keys, Enter and
-// Escape always work; Backspace only edits typed text.
+// Escape always work; Backspace only edits typed text. While browsing, typed
+// text starts no search (stint 1991): only Cmd+F opens one.
 fn classify_key(
     input: &crate::app::input_router::PlexiInput,
     text_entry_active: bool,
@@ -235,10 +243,10 @@ enum KeyMods {
     Any,
 }
 
-/// When a row applies. While typing in the filter, bare keys fall
+/// When a row applies. While the search field is open, bare keys fall
 /// through to the query instead of firing navigation or actions; arrows,
-/// Enter and Escape always work. While browsing, every letter except j and k
-/// starts the filter.
+/// Enter and Escape always work. While browsing, j and k move and no other
+/// letter does anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyMode {
     Always,
@@ -400,7 +408,13 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             Browsing,
             "Select all",
         ),
-        ExplorerKey::new(A::EnterSearch, egui::Key::F, cmd(false), Always, "Search"),
+        ExplorerKey::new(
+            A::EnterSearch,
+            egui::Key::F,
+            cmd(false),
+            Always,
+            "Filter this folder; again for subfolders and contents",
+        ),
         ExplorerKey::new(A::Rename, egui::Key::F2, Bare, Browsing, "Rename"),
         ExplorerKey::new(A::Duplicate, egui::Key::D, Ctrl, Browsing, "Duplicate"),
         ExplorerKey::new(A::Back, egui::Key::OpenBracket, Ctrl, Browsing, "Back"),
@@ -500,6 +514,9 @@ pub(crate) fn explorer_shortcut_rows() -> Vec<(&'static str, Vec<Vec<&'static st
     rows
 }
 
+/// The folder filter's trailing hint; clicking it widens to deep search.
+const FOLDER_FILTER_HINT: &str = "\u{2318}F for subfolders and contents";
+
 /// How long a folder may be read before the toolbar shows a spinner (stint 1975).
 const SPINNER_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -594,8 +611,11 @@ pub struct FileBrowserView {
     directory_selection_memory: std::collections::HashMap<PathBuf, String>,
     /// The folders visited, for Back and Forward (stint 1939).
     history: history::FolderHistory,
-    // Fuzzy + deep search (stint 0814)
-    in_search: bool,
+    // Folder filter and deep search (stints 0814, 1991)
+    search: SearchScope,
+    /// Folder filter rows: indices into `entries` whose names match, in
+    /// listing order, so the sort holds.
+    filter_rows: Vec<usize>,
     pending_search_open: Option<String>,
     search_query: String,
     search_indices: Vec<usize>, // indices into `entries` that match the query
@@ -913,7 +933,8 @@ impl FileBrowserView {
             actions_button_rect: None,
             directory_selection_memory: std::collections::HashMap::new(),
             history: history::FolderHistory::default(),
-            in_search: false,
+            search: SearchScope::Off,
+            filter_rows: Vec::new(),
             pending_search_open: None,
             search_query: String::new(),
             search_indices: Vec::new(),
@@ -1033,10 +1054,12 @@ impl FileBrowserView {
             "confirm_trash"
         } else if self.rename_path.is_some() {
             "rename"
-        } else if self.in_search {
-            "searching"
         } else {
-            "browsing"
+            match self.search {
+                SearchScope::Off => "browsing",
+                SearchScope::Folder => "filtering",
+                SearchScope::Deep => "searching",
+            }
         };
         let pending_trash = self.pending_operation.as_ref().map(|operation| match operation {
             PendingFileOperation::MoveToTrash { paths } => paths,
@@ -1046,7 +1069,7 @@ impl FileBrowserView {
             "kind": "file_browser",
             "folder": self.cwd,
             "mode": mode,
-            "search_query": self.in_search.then_some(&self.search_query),
+            "search_query": self.search_open().then_some(&self.search_query),
             "loading": self.is_loading(),
             "pending_folder": self.pending_folder.as_ref().map(|pending| &pending.dir),
             "entry_count": self.entries.len(),
@@ -1149,7 +1172,10 @@ impl FileBrowserView {
                 .collect::<BTreeSet<_>>();
             self.multi_selected.retain(|path| live_paths.contains(path));
         }
-        if self.in_search {
+        if self.search == SearchScope::Folder {
+            self.match_folder_filter();
+        }
+        if self.deep_search() {
             // Search rows are ordered hits, not entries: pin the kept file so
             // this rewalk and its background phases keep it selected.
             if let Some(ListingSelect::Keep(path)) = &select {
@@ -1165,7 +1191,7 @@ impl FileBrowserView {
         match select {
             None => {}
             Some(ListingSelect::Keep(path)) => {
-                if !self.in_search {
+                if !self.deep_search() {
                     self.select_path(&path);
                 }
                 // Keeping a selection never scrolls: the user may be
@@ -1186,7 +1212,7 @@ impl FileBrowserView {
                 }
             }
             Some(ListingSelect::Index(index)) => {
-                self.selected = index.min(self.entries.len().saturating_sub(1));
+                self.selected = index.min(self.visible_entry_count().saturating_sub(1));
             }
         }
     }
@@ -1305,6 +1331,7 @@ impl FileBrowserView {
             self.directory_selection_memory
                 .insert(self.cwd.clone(), entry.name.clone());
         }
+        self.close_search();
         if path != self.cwd {
             self.history.visit(self.cwd.clone());
         }
@@ -1344,9 +1371,7 @@ impl FileBrowserView {
     /// Show a folder from the history, with the row that was selected when
     /// the Explorer last left it.
     fn show_visited_folder(&mut self, target: PathBuf) {
-        if self.in_search {
-            self.exit_search();
-        }
+        self.close_search();
         self.open_outside_folder = false;
         self.pending_search_open = None;
         if let Some(entry) = self.selected_entry() {
@@ -1414,7 +1439,7 @@ impl FileBrowserView {
     }
 
     fn activate_file(&mut self, path: &Path) {
-        if self.in_search {
+        if self.deep_search() {
             self.pin_search_selection(self.selected);
             self.pending_search_open = Some(path.to_string_lossy().into_owned());
         }
@@ -1433,15 +1458,15 @@ impl FileBrowserView {
     /// to peel it does nothing, and the footer does not promise otherwise.
     fn escape_hint_offered(&self) -> bool {
         !self.at_context_root
-            || self.in_search
+            || self.search_open()
             || self.quick_look_open
             || self.dialog_open()
             || !self.multi_selected.is_empty()
     }
 
     fn navigate_up(&mut self) {
-        if self.in_search {
-            self.exit_search();
+        if self.search_open() {
+            self.close_search();
             return;
         }
         if let Some(parent) = self.cwd.parent().map(|p| p.to_path_buf()) {
@@ -1460,7 +1485,7 @@ impl FileBrowserView {
     }
 
     fn selected_search_hit(&self) -> Option<&crate::search::SearchHit> {
-        if self.in_search {
+        if self.deep_search() {
             self.search_session.hits().get(self.selected)
         } else {
             None
@@ -1492,9 +1517,14 @@ impl FileBrowserView {
         self.search_session.hits().len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_in_search(&self) -> bool {
-        self.in_search
+    /// Whether the search field is open, in either scope.
+    pub(crate) fn search_open(&self) -> bool {
+        self.search != SearchScope::Off
+    }
+
+    /// Whether the rows are deep-search hits rather than entries.
+    fn deep_search(&self) -> bool {
+        self.search == SearchScope::Deep
     }
 
     fn selected_entry_or_hit(&self) -> Option<Entry> {
@@ -1505,11 +1535,11 @@ impl FileBrowserView {
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
-        if self.in_search {
+        if self.deep_search() {
             let hit = self.search_session.hits().get(self.selected)?;
             self.entries.iter().find(|e| e.path == hit.path)
         } else {
-            self.entries.get(self.selected)
+            self.entries.get(self.visible_entry_index(self.selected)?)
         }
     }
 
@@ -1536,7 +1566,7 @@ impl FileBrowserView {
     }
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
-        if self.in_search {
+        if self.deep_search() {
             self.selected_search_hit()
                 .map(|hit| vec![hit.path.clone()])
                 .unwrap_or_default()
@@ -1549,7 +1579,7 @@ impl FileBrowserView {
     }
 
     fn selected_count(&self) -> usize {
-        if self.in_search {
+        if self.deep_search() {
             usize::from(self.selected_search_hit().is_some())
         } else if self.multi_selected.is_empty() {
             usize::from(self.selected_entry().is_some())
@@ -1572,7 +1602,7 @@ impl FileBrowserView {
     }
 
     fn set_single_selection(&mut self, visible_idx: usize) {
-        if self.in_search {
+        if self.deep_search() {
             self.pin_search_selection(visible_idx);
         } else {
             if self.selected != visible_idx {
@@ -1641,43 +1671,157 @@ impl FileBrowserView {
         );
     }
 
+    /// The query changed: rescore it in the open scope. Folder filter keeps
+    /// the selected entry while it still matches; deep search selects the
+    /// top hit.
     fn refilter(&mut self) {
         self.open_outside_folder = false;
         self.pending_search_open = None;
-        let shallow = self.shallow_walk_entries();
-        let hidden = crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
-        self.search_session
-            .update_query(&self.cwd, hidden, &self.search_query, &shallow, false);
-        self.sync_search_indices();
-        self.search_pinned_path = None;
-        self.selected = 0;
-        self.pending_scroll = true;
+        match self.search {
+            SearchScope::Off => {}
+            SearchScope::Folder => {
+                let keep = self.selected_entry().map(|entry| entry.path.clone());
+                self.match_folder_filter();
+                self.multi_selected.retain(|path| {
+                    self.filter_rows
+                        .iter()
+                        .any(|&idx| self.entries[idx].path == *path)
+                });
+                self.selected = 0;
+                if let Some(path) = keep {
+                    self.select_path(&path);
+                }
+                self.pending_scroll = true;
+            }
+            SearchScope::Deep => {
+                let shallow = self.shallow_walk_entries();
+                let hidden =
+                    crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
+                self.search_session.update_query(
+                    &self.cwd,
+                    hidden,
+                    &self.search_query,
+                    &shallow,
+                    false,
+                );
+                self.sync_search_indices();
+                self.search_pinned_path = None;
+                self.selected = 0;
+                self.pending_scroll = true;
+            }
+        }
     }
 
+    /// Score the query against this folder's names alone, on this thread
+    /// from the listing already loaded: no walk, no contents.
+    fn match_folder_filter(&mut self) {
+        let query = self.search_query.trim();
+        let now = std::time::SystemTime::now();
+        self.filter_rows = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || crate::search::score_candidate(
+                        query,
+                        &crate::search::CandidateInput::new(&entry.name),
+                        now,
+                    )
+                    .is_some()
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+    }
+
+    /// Cmd+F: open the folder filter from browsing, widen it to deep search
+    /// from the filter, and only refocus the field in deep search.
     fn enter_search(&mut self) {
-        if !self.in_search {
-            // Subfolders send no events, so each search starts on a fresh walk.
-            self.search_session.invalidate_cache();
-            self.in_search = true;
-            self.search_focus_pending = true;
-            log::info!("file_browser: entering search mode");
+        self.search_focus_pending = true;
+        match self.search {
+            SearchScope::Off => self.open_folder_filter(),
+            SearchScope::Folder => self.widen_search(),
+            SearchScope::Deep => {}
         }
     }
 
-    fn exit_search(&mut self) {
-        if self.in_search {
-            self.open_outside_folder = false;
-            self.pending_search_open = None;
-            self.in_search = false;
-            self.search_focus_pending = false;
-            self.search_query.clear();
-            self.search_indices.clear();
-            self.search_session.clear();
-            self.search_pinned_path = None;
-            self.selected = 0;
-            self.pending_scroll = true;
-            log::info!("file_browser: exiting search mode");
+    fn open_folder_filter(&mut self) {
+        if self.search != SearchScope::Off {
+            return;
         }
+        self.search = SearchScope::Folder;
+        self.search_focus_pending = true;
+        log::info!("file_browser: search browsing -> filtering");
+        self.refilter();
+    }
+
+    /// Widen the folder filter to subfolders and contents, keeping the query.
+    fn widen_search(&mut self) {
+        match self.search {
+            SearchScope::Off => self.open_folder_filter(),
+            SearchScope::Folder => {}
+            SearchScope::Deep => return,
+        }
+        // Subfolders send no events, so each search starts on a fresh walk.
+        self.search_session.invalidate_cache();
+        self.search = SearchScope::Deep;
+        self.search_focus_pending = true;
+        self.filter_rows.clear();
+        self.clear_multi_selection();
+        log::info!("file_browser: search filtering -> searching");
+        self.refilter();
+    }
+
+    /// Esc: deep search steps back to the folder filter with its query;
+    /// the folder filter closes.
+    fn step_back_search(&mut self) {
+        match self.search {
+            SearchScope::Off => {}
+            SearchScope::Folder => self.close_search(),
+            SearchScope::Deep => {
+                self.end_deep_search();
+                self.search = SearchScope::Folder;
+                self.search_focus_pending = true;
+                log::info!("file_browser: search searching -> filtering");
+                self.refilter();
+            }
+        }
+    }
+
+    fn end_deep_search(&mut self) {
+        self.open_outside_folder = false;
+        self.pending_search_open = None;
+        self.search_indices.clear();
+        self.search_session.clear();
+        self.search_pinned_path = None;
+    }
+
+    /// Close the search in either scope and clear its query.
+    fn close_search(&mut self) {
+        if self.search == SearchScope::Off {
+            return;
+        }
+        log::info!(
+            "file_browser: search {} -> browsing",
+            if self.deep_search() {
+                "searching"
+            } else {
+                "filtering"
+            }
+        );
+        let keep = (!self.deep_search())
+            .then(|| self.selected_entry().map(|entry| entry.path.clone()))
+            .flatten();
+        self.end_deep_search();
+        self.search = SearchScope::Off;
+        self.search_focus_pending = false;
+        self.search_query.clear();
+        self.filter_rows.clear();
+        self.selected = 0;
+        if let Some(path) = keep {
+            self.select_path(&path);
+        }
+        self.pending_scroll = true;
     }
 
     /// Called by the host when the linked terminal's CWD changes.
@@ -1691,6 +1835,7 @@ impl FileBrowserView {
             self.directory_selection_memory
                 .insert(self.cwd.clone(), entry.name.clone());
         }
+        self.close_search();
         let restore_name = self.directory_selection_memory.get(&new_cwd).cloned();
         if new_cwd != self.cwd {
             self.history.visit(self.cwd.clone());
@@ -2422,27 +2567,27 @@ impl FileBrowserView {
     // ─── Drawing ─────────────────────────────────────────────────────────────
 
     fn visible_entry_count(&self) -> usize {
-        if self.in_search {
-            self.search_session.hits().len()
-        } else {
-            self.entries.len()
+        match self.search {
+            SearchScope::Off => self.entries.len(),
+            SearchScope::Folder => self.filter_rows.len(),
+            SearchScope::Deep => self.search_session.hits().len(),
         }
     }
 
     /// The entry index of row `visible_idx`.
     fn visible_entry_index(&self, visible_idx: usize) -> Option<usize> {
-        if self.in_search {
-            self.search_indices.get(visible_idx).copied()
-        } else {
-            (visible_idx < self.entries.len()).then_some(visible_idx)
+        match self.search {
+            SearchScope::Off => (visible_idx < self.entries.len()).then_some(visible_idx),
+            SearchScope::Folder => self.filter_rows.get(visible_idx).copied(),
+            SearchScope::Deep => self.search_indices.get(visible_idx).copied(),
         }
     }
 
     fn visible_entry_indices(&self) -> Vec<usize> {
-        if self.in_search {
-            self.search_indices.clone()
-        } else {
-            (0..self.entries.len()).collect()
+        match self.search {
+            SearchScope::Off => (0..self.entries.len()).collect(),
+            SearchScope::Folder => self.filter_rows.clone(),
+            SearchScope::Deep => self.search_indices.clone(),
         }
     }
 
@@ -2557,7 +2702,7 @@ impl FileBrowserView {
 
         let row_h = self.row_height();
         let mut navigate_to = None;
-        if self.in_search {
+        if self.deep_search() {
             let hit_count = self.search_session.hits().len();
             if hit_count == 0 {
                 let empty_msg = if self.search_session.is_scanning() {
@@ -2598,11 +2743,26 @@ impl FileBrowserView {
             }
             return navigate_to;
         }
-        // Browsing: row `idx` is `entries[idx]` (search rows are hits, above).
-        let rows = list::VirtualRows::allocate(ui, row_h, self.entries.len());
-        self.place_selected_row(ui, &rows, self.entries.len(), should_scroll);
+        // Browsing and the folder filter: row `idx` is an entry (search rows
+        // are hits, above).
+        let row_count = self.visible_entry_count();
+        if row_count == 0 && !self.entries.is_empty() {
+            ui.add_space(style::SPACE_SM);
+            ui.colored_label(
+                colors.text_dim,
+                egui::RichText::new("No names in this folder match").size(self.font_size),
+            );
+            return None;
+        }
+        let rows = list::VirtualRows::allocate(ui, row_h, row_count);
+        self.place_selected_row(ui, &rows, row_count, should_scroll);
         for idx in rows.visible.clone() {
-            let entry = self.entries[idx].clone();
+            let Some(entry) = self
+                .visible_entry_index(idx)
+                .map(|i| self.entries[i].clone())
+            else {
+                continue;
+            };
             let rect = rows.row_rect(idx);
             let response = ui.interact(rect, Self::row_id(ui, idx), egui::Sense::click());
             let selected = self.is_entry_selected(idx, &entry);
@@ -3495,9 +3655,6 @@ impl FileBrowserView {
         }
 
         if let Some(target) = navigate_target {
-            if self.in_search {
-                self.exit_search();
-            }
             self.navigate_into(target);
         }
     }
@@ -3712,33 +3869,33 @@ impl FileBrowserView {
         pane_id: u64,
     ) {
         let claim = std::mem::take(&mut self.search_focus_pending);
-        let hit_count = self.search_session.hits().len();
-        let scanning = self.search_session.is_scanning();
-        let mut bar = crate::ui::search_bar::SearchBar::new(
-            ("file_browser_search", pane_id),
-            "Search files and contents\u{2026}",
-        )
-        .claim_focus(claim)
-        .font_size(self.font_size)
-        .shortcut(if self.in_search {
-            None
-        } else {
-            Some(&["cmd", "F"])
-        });
-        if self.in_search {
-            bar = bar.status(hit_count, scanning);
-            if !self.dialog_open() {
-                bar = bar.surface(crate::ui::focus::SurfaceKey::Pane(pane_id));
-            }
+        let placeholder = match self.search {
+            SearchScope::Off => "Filter this folder\u{2026}",
+            SearchScope::Folder => "This folder",
+            SearchScope::Deep => "Subfolders and contents\u{2026}",
+        };
+        let mut bar =
+            crate::ui::search_bar::SearchBar::new(("file_browser_search", pane_id), placeholder)
+                .claim_focus(claim)
+                .font_size(self.font_size);
+        bar = match self.search {
+            SearchScope::Off => bar.shortcut(Some(&["cmd", "F"])),
+            SearchScope::Folder => bar.scope(FOLDER_FILTER_HINT, "\u{2318}F deeper", true),
+            SearchScope::Deep => bar
+                .scope("Subfolders and contents", "Deep", false)
+                .scanning(self.search_session.is_scanning()),
+        };
+        if self.search_open() && !self.dialog_open() {
+            bar = bar.surface(crate::ui::focus::SurfaceKey::Pane(pane_id));
         }
         let out = bar.show(ui, &mut self.search_query, colors);
-        if out.changed {
-            if !self.in_search {
-                self.enter_search();
-            }
+        if out.scope_clicked {
+            self.widen_search();
+        } else if out.changed {
+            self.open_folder_filter();
             self.refilter();
-        } else if (out.clicked || out.gained_focus) && !self.in_search {
-            self.enter_search();
+        } else if out.clicked || out.gained_focus {
+            self.open_folder_filter();
         }
     }
 
@@ -3762,7 +3919,7 @@ impl FileBrowserView {
                 let selected_label =
                     crate::ui::text::tabular_count(self.selected_count(), 3, style::TEXT_HINT);
                 let mut count_job = egui::text::LayoutJob::default();
-                let count_noun = if self.in_search {
+                let count_noun = if self.deep_search() {
                     ("result", "results")
                 } else {
                     ("item", "items")
@@ -3817,7 +3974,14 @@ impl FileBrowserView {
                 // the width left over after the item-count label.
                 let rem = ui.available_width();
                 let all_search = [
-                    HintGroup::new(&["Esc"], "browse"),
+                    HintGroup::new(
+                        &["Esc"],
+                        if self.deep_search() {
+                            "this folder"
+                        } else {
+                            "browse"
+                        },
+                    ),
                     HintGroup::new(&["Enter"], "open"),
                     HintGroup::new(&["\u{2191}", "\u{2193}"], "navigate"),
                 ];
@@ -3834,7 +3998,7 @@ impl FileBrowserView {
                     .iter()
                     .map(|(chips, label)| HintGroup::new(chips, label))
                     .collect::<Vec<_>>();
-                let all: &[HintGroup] = if self.in_search {
+                let all: &[HintGroup] = if self.search_open() {
                     &all_search
                 } else {
                     &all_normal
@@ -3997,7 +4161,7 @@ impl View for FileBrowserView {
         wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
     ) -> bool {
         let mut changed = self.search_session.service_external(wake);
-        if changed && self.in_search {
+        if changed && self.deep_search() {
             self.apply_search_results_update();
         }
         changed |= self.service_previews(wake);
@@ -4053,7 +4217,7 @@ impl View for FileBrowserView {
         if let Some(text) = self.pending_clipboard_text.take() {
             ui.ctx().copy_text(text);
         }
-        if self.in_search && self.search_session.poll() {
+        if self.deep_search() && self.search_session.poll() {
             self.apply_search_results_update();
         }
 
@@ -4083,7 +4247,7 @@ impl View for FileBrowserView {
                 let notice = match &self.listing_error {
                     Some(err) => Some(err.as_str()),
                     // Before the first listing there is nothing to say yet.
-                    None if self.entries.is_empty() && !self.in_search => {
+                    None if self.entries.is_empty() && !self.deep_search() => {
                         Some(if self.listed_dir.is_none() {
                             ""
                         } else {
@@ -4184,7 +4348,6 @@ impl View for FileBrowserView {
 
                 if let Some((path, is_dir)) = navigate_to {
                     if is_dir {
-                        self.exit_search();
                         self.navigate_into(path);
                     } else {
                         self.activate_file(&path);
@@ -4202,12 +4365,8 @@ impl View for FileBrowserView {
         input: &crate::app::input_router::PlexiInput,
     ) -> crate::app::view_trait::KeyDisposition {
         use crate::app::view_trait::KeyDisposition;
-        let mode = if self.in_search {
-            Mode::Search
-        } else {
-            Mode::Normal
-        };
-        let action = classify_key(input, self.in_search);
+        let mode = self.search;
+        let action = classify_key(input, self.search_open());
         log::debug!("file_browser: handle_key mode={mode:?} action={action:?}");
 
         // An open Move to Trash or Rename dialog is an `ActionModal`: it owns
@@ -4265,16 +4424,19 @@ impl View for FileBrowserView {
             }
         }
 
+        use SearchScope::{Deep, Folder, Off};
+        let has_rows = self.visible_entry_count() > 0;
         match (mode, action) {
             // Escape steps back one layer per press: dialogs and Quick Look
-            // are handled above; then the filter, then a
-            // multi-selection, then up one folder, except at the context root,
-            // where it stays (stint 1934). It never closes the pane.
-            (Mode::Search, Some(FileBrowserAction::Escape)) => {
-                self.exit_search();
+            // are handled above; then deep search to the folder filter, the
+            // folder filter to browsing, then a multi-selection, then up one
+            // folder, except at the context root, where it stays (stint
+            // 1934). It never closes the pane.
+            (Folder | Deep, Some(FileBrowserAction::Escape)) => {
+                self.step_back_search();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Escape)) => {
+            (Off, Some(FileBrowserAction::Escape)) => {
                 if !self.multi_selected.is_empty() {
                     self.clear_multi_selection();
                     log::info!("file_browser: Esc cleared the multi-selection");
@@ -4288,25 +4450,34 @@ impl View for FileBrowserView {
                 }
                 KeyDisposition::Consumed
             }
-            (Mode::Normal | Mode::Search, Some(FileBrowserAction::ToggleHidden)) => {
+            (_, Some(FileBrowserAction::ToggleHidden)) => {
                 self.change_prefs(|prefs| prefs.show_hidden = !prefs.show_hidden);
                 KeyDisposition::Consumed
             }
+            // Cmd+F opens the folder filter, then widens it to deep search.
+            (_, Some(FileBrowserAction::EnterSearch)) => {
+                self.enter_search();
+                KeyDisposition::Consumed
+            }
             // NavigateUp (←): global — no modal conflict
-            (Mode::Normal, Some(FileBrowserAction::NavigateUp)) => {
+            (Off, Some(FileBrowserAction::NavigateUp)) => {
                 self.navigate_up();
                 KeyDisposition::Consumed
             }
-            (Mode::Search, Some(FileBrowserAction::Backspace)) => {
+            (Folder | Deep, Some(FileBrowserAction::Backspace)) => {
                 self.search_query.pop();
                 self.refilter();
                 KeyDisposition::Consumed
             }
-            // Search mode actions
-            (Mode::Search, Some(FileBrowserAction::Activate)) => {
+            (Folder | Deep, Some(FileBrowserAction::AppendText(text))) => {
+                self.search_query.push_str(&text);
+                self.refilter();
+                KeyDisposition::Consumed
+            }
+            // Deep search rows are hits, not entries.
+            (Deep, Some(FileBrowserAction::Activate)) => {
                 if let Some(hit) = self.search_session.hits().get(self.selected).cloned() {
                     if hit.is_dir {
-                        self.exit_search();
                         self.navigate_into(hit.path);
                     } else {
                         self.activate_file(&hit.path);
@@ -4314,52 +4485,26 @@ impl View for FileBrowserView {
                 }
                 KeyDisposition::Consumed
             }
-            (Mode::Search, Some(FileBrowserAction::SelectNext)) => {
+            (Deep, Some(FileBrowserAction::SelectNext)) => {
                 let last = self.search_session.hits().len().saturating_sub(1);
                 self.pin_search_selection((self.selected + 1).min(last));
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Search, Some(FileBrowserAction::SelectPrev)) => {
+            (Deep, Some(FileBrowserAction::SelectPrev)) => {
                 self.pin_search_selection(self.selected.saturating_sub(1));
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Search, Some(FileBrowserAction::AppendText(text))) => {
-                self.search_query.push_str(&text);
-                self.refilter();
+            // No plain letter starts a search (stint 1991): only Cmd+F does.
+            (Off, Some(FileBrowserAction::AppendText(_))) => {
+                log::debug!("file_browser: typed text starts no search while browsing");
                 KeyDisposition::Consumed
             }
-            (Mode::Search, Some(FileBrowserAction::EnterSearch)) => {
-                self.search_focus_pending = true;
-                KeyDisposition::Consumed
-            }
-            // Search mode consumes all unhandled input
-            (Mode::Search, _) => KeyDisposition::Consumed,
-            // Normal mode actions
-            (Mode::Normal, Some(FileBrowserAction::EnterSearch)) => {
-                self.enter_search();
-                self.search_query.clear();
-                self.refilter();
-                KeyDisposition::Consumed
-            }
-            // `/` cannot begin a file name, so it starts no filter; once the
-            // filter has text it types like any other character.
-            (Mode::Normal, Some(FileBrowserAction::AppendText(text)))
-                if text.trim_start_matches('/').is_empty() =>
-            {
-                log::debug!("file_browser: '/' starts no filter");
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::AppendText(text))) => {
-                let text = text.trim_start_matches('/').to_owned();
-                self.enter_search();
-                self.search_query.push_str(&text);
-                self.refilter();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::SelectNext)) if !self.entries.is_empty() => {
-                let last = self.entries.len().saturating_sub(1);
+            // The folder filter's rows are entries: the browsing arms below
+            // move, extend and open them.
+            (Off | Folder, Some(FileBrowserAction::SelectNext)) if has_rows => {
+                let last = self.visible_entry_count().saturating_sub(1);
                 let next = (self.selected + 1).min(last);
                 if input.modifiers().shift {
                     self.extend_selection_to(next);
@@ -4369,7 +4514,7 @@ impl View for FileBrowserView {
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::SelectPrev)) if !self.entries.is_empty() => {
+            (Off | Folder, Some(FileBrowserAction::SelectPrev)) if has_rows => {
                 let prev = self.selected.saturating_sub(1);
                 if input.modifiers().shift {
                     self.extend_selection_to(prev);
@@ -4379,28 +4524,28 @@ impl View for FileBrowserView {
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::SelectFirst)) if !self.entries.is_empty() => {
+            (Off | Folder, Some(FileBrowserAction::SelectFirst)) if has_rows => {
                 self.set_single_selection(0);
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::SelectLast)) if !self.entries.is_empty() => {
-                self.set_single_selection(self.entries.len().saturating_sub(1));
+            (Off | Folder, Some(FileBrowserAction::SelectLast)) if has_rows => {
+                self.set_single_selection(self.visible_entry_count().saturating_sub(1));
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::PageDown)) if !self.entries.is_empty() => {
-                let last = self.entries.len().saturating_sub(1);
+            (Off | Folder, Some(FileBrowserAction::PageDown)) if has_rows => {
+                let last = self.visible_entry_count().saturating_sub(1);
                 self.set_single_selection((self.selected + 10).min(last));
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::PageUp)) if !self.entries.is_empty() => {
+            (Off | Folder, Some(FileBrowserAction::PageUp)) if has_rows => {
                 self.set_single_selection(self.selected.saturating_sub(10));
                 self.pending_scroll = true;
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Activate)) if !self.entries.is_empty() => {
+            (Off | Folder, Some(FileBrowserAction::Activate)) if has_rows => {
                 if let Some(entry) = self.selected_entry().cloned() {
                     if entry.is_dir {
                         self.navigate_into(entry.path);
@@ -4410,54 +4555,54 @@ impl View for FileBrowserView {
                 }
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::ToggleQuickLook))
-                if !self.entries.is_empty() =>
-            {
+            (Off, Some(FileBrowserAction::ToggleQuickLook)) if has_rows => {
                 self.toggle_quick_look();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::SelectAll)) if !self.entries.is_empty() => {
+            (Off, Some(FileBrowserAction::SelectAll)) if has_rows => {
                 self.select_all_visible();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Rename)) if !self.entries.is_empty() => {
+            (Off, Some(FileBrowserAction::Rename)) if has_rows => {
                 self.open_rename_modal();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Copy)) if !self.entries.is_empty() => {
+            (Off, Some(FileBrowserAction::Copy)) if has_rows => {
                 self.copy_selected(FileOperation::Copy);
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Cut)) if !self.entries.is_empty() => {
+            (Off, Some(FileBrowserAction::Cut)) if has_rows => {
                 self.copy_selected(FileOperation::Cut);
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Paste)) => {
+            (Off, Some(FileBrowserAction::Paste)) => {
                 if let Err(err) = self.start_paste() {
                     self.error = Some(err);
                 }
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::MoveToTrash)) if !self.entries.is_empty() => {
+            (Off, Some(FileBrowserAction::MoveToTrash)) if has_rows => {
                 self.request_move_selected_to_trash();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::CopyPath)) => {
+            (Off, Some(FileBrowserAction::CopyPath)) => {
                 self.copy_selected_path();
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Duplicate)) => {
+            (Off, Some(FileBrowserAction::Duplicate)) => {
                 self.run_key_command(commands::DUPLICATE);
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Back)) => {
+            (Off, Some(FileBrowserAction::Back)) => {
                 self.run_key_command(commands::BACK);
                 KeyDisposition::Consumed
             }
-            (Mode::Normal, Some(FileBrowserAction::Forward)) => {
+            (Off, Some(FileBrowserAction::Forward)) => {
                 self.run_key_command(commands::FORWARD);
                 KeyDisposition::Consumed
             }
+            // Search consumes all unhandled input.
+            (Folder | Deep, _) => KeyDisposition::Consumed,
             _ => KeyDisposition::Passthrough,
         }
     }
@@ -4528,7 +4673,7 @@ impl View for FileBrowserView {
         if mode == ArtifactOpenMode::OpenInPane && self.pending_search_open.as_deref() == Some(path) {
             self.pending_search_open = None;
             if allowed {
-                self.exit_search();
+                self.close_search();
             }
         }
     }
@@ -4538,13 +4683,16 @@ impl View for FileBrowserView {
     }
 
     fn runs_chord_while_typing(&self, chord: &crate::app::input_router::PlexiInput) -> bool {
-        self.in_search
+        self.search_open()
             && !self.dialog_open()
-            && classify_key(chord, true) == Some(FileBrowserAction::ToggleHidden)
+            && matches!(
+                classify_key(chord, true),
+                Some(FileBrowserAction::ToggleHidden | FileBrowserAction::EnterSearch)
+            )
     }
 
     fn submit_on_focused_text_input_enter(&self) -> bool {
-        self.in_search && !self.dialog_open()
+        self.search_open() && !self.dialog_open()
     }
 
     fn sync_cwd(&mut self, new_cwd: &std::path::Path) {
@@ -5056,7 +5204,7 @@ mod tests {
                 },
             )],
         );
-        assert!(app.in_search);
+        assert!(app.search_open());
     }
 
     // ── Search mode smoke tests ───────────────────────────────────────────────
@@ -5064,10 +5212,17 @@ mod tests {
     #[test]
     fn search_escape_exits_search() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.search_query = "abc".to_string();
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
-        assert!(!app.in_search);
+        assert_eq!(
+            app.search,
+            SearchScope::Folder,
+            "Esc steps back to this folder"
+        );
+        assert_eq!(app.search_query, "abc");
+        run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
+        assert!(!app.search_open());
         assert!(
             !app.wants_close(),
             "Escape in search must not close the browser"
@@ -5547,16 +5702,16 @@ mod tests {
     fn ctrl_chords_do_nothing_while_text_is_being_edited() {
         let (mut app, dir) = make_three_file_plugin();
         let before = names(dir.path());
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         run_handle_key(&mut app, ctrl_key(Key::D));
         assert_eq!(names(dir.path()), before);
-        app.in_search = false;
+        app.search = SearchScope::Off;
 
         let (mut app, dir) = history_fixture();
         let root = dir.path().to_path_buf();
         app.navigate_into(root.join("a"));
         app.settle();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
         assert_eq!(
             app.cwd,
@@ -6103,8 +6258,8 @@ mod tests {
             std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
         app.service_external(&wake);
 
-        // Enter search mode with query "an" -> matches banana.txt
-        app.enter_search();
+        // Deep search with query "an" -> matches banana.txt
+        app.widen_search();
         app.search_query = "an".to_string();
         app.refilter();
         assert_eq!(app.search_session.hits().len(), 1);
@@ -6412,7 +6567,7 @@ mod tests {
                 },
             )],
         );
-        assert!(app.in_search, "Cmd+F must enter search mode");
+        assert!(app.search_open(), "Cmd+F must enter search mode");
         // press Enter to open the (only) filtered result
         let consumed = run_handle_key(&mut app, vec![key_event(Key::Enter, Modifiers::default())]);
         assert!(consumed);
@@ -6421,7 +6576,10 @@ mod tests {
             1,
             "Enter in search mode on a file must call open_file"
         );
-        assert!(app.in_search, "search must stay active during the guard check");
+        assert!(
+            app.search_open(),
+            "search must stay active during the guard check"
+        );
     }
 
     // ── Search mode: letter keys must append to query, not fire vim actions ──
@@ -6430,7 +6588,7 @@ mod tests {
     #[test]
     fn search_mode_j_appends_to_query() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.refilter();
         run_handle_key(
             &mut app,
@@ -6448,7 +6606,7 @@ mod tests {
     #[test]
     fn search_mode_k_appends_to_query() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.refilter();
         run_handle_key(
             &mut app,
@@ -6589,7 +6747,7 @@ mod tests {
         };
         app.refresh();
         app.settle();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.search_query = "b".to_string();
         app.refilter();
         assert_eq!(
@@ -6652,7 +6810,7 @@ mod tests {
     #[test]
     fn search_mode_r_appends_to_query() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.refilter();
         run_handle_key(
             &mut app,
@@ -6696,7 +6854,7 @@ mod tests {
         wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
         query: &str,
     ) -> Vec<String> {
-        app.enter_search();
+        app.widen_search();
         app.search_query = query.to_string();
         app.refilter();
         settle_search(app, wake, |_| true);
@@ -6706,7 +6864,7 @@ mod tests {
             .iter()
             .map(|hit| hit.rel_path.clone())
             .collect();
-        app.exit_search();
+        app.close_search();
         hits
     }
 
@@ -6818,8 +6976,9 @@ mod tests {
         let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
             std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
 
+        app.widen_search();
         run_handle_key(&mut app, vec![Event::Text("alpha".to_string())]);
-        assert!(app.in_search);
+        assert!(app.search_open());
         let immediate: Vec<String> = app
             .search_session
             .hits()
@@ -6859,6 +7018,7 @@ mod tests {
         let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
             std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
 
+        app.widen_search();
         run_handle_key(&mut app, vec![Event::Text("alpha".to_string())]);
         assert_eq!(selected_hit_name(&app).as_deref(), Some("my_alpha.md"));
 
@@ -6880,6 +7040,7 @@ mod tests {
         let dir = make_reranking_search_dir();
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
 
+        app.widen_search();
         run_handle_key(&mut app, vec![Event::Text("alpha".to_string())]);
         run_handle_key(
             &mut app,
@@ -6919,7 +7080,7 @@ mod tests {
         std::fs::write(app.cwd.join("other.txt"), b"x").expect("write");
         app.refresh();
         app.settle();
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.refilter();
         assert!(
             app.search_indices.len() >= 2,
@@ -7612,7 +7773,7 @@ mod tests {
             )],
         );
         assert!(consumed, "Cmd+F must enter search mode");
-        assert!(app.in_search);
+        assert!(app.search_open());
         assert!(app.search_focus_pending);
         assert!(app.submit_on_focused_text_input_enter());
 
@@ -7656,7 +7817,7 @@ mod tests {
                 },
             )],
         );
-        assert!(app.in_search);
+        assert!(app.search_open());
 
         let pasted = run_handle_key(&mut app, vec![Event::Paste("alp".to_string())]);
         assert!(
@@ -7716,7 +7877,7 @@ mod tests {
             std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
 
         // 1. Enter search and query a nested directory ("nested_target").
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.search_query = "nested_target".to_string();
         app.refilter();
 
@@ -7748,7 +7909,7 @@ mod tests {
             run_handle_key(&mut app, vec![key_event(Key::Enter, Modifiers::default())]);
         assert!(entered_dir);
         assert!(
-            !app.in_search,
+            !app.search_open(),
             "activating directory result must exit search mode"
         );
         app.settle();
@@ -7759,7 +7920,7 @@ mod tests {
 
         // Navigate back to root and test deep content search ("UniqueNeedleToken").
         app.navigate_into(dir.path().to_path_buf());
-        app.in_search = true;
+        app.search = SearchScope::Deep;
         app.search_query = "UniqueNeedleToken".to_string();
         app.refilter();
 
@@ -7795,7 +7956,10 @@ mod tests {
         let entered_file =
             run_handle_key(&mut app, vec![key_event(Key::Enter, Modifiers::default())]);
         assert!(entered_file);
-        assert!(app.in_search, "search stays active until the guard check");
+        assert!(
+            app.search_open(),
+            "search stays active until the guard check"
+        );
         assert_eq!(app.opened_files.last(), Some(&content_file));
     }
 
@@ -7890,7 +8054,11 @@ mod tests {
         for search in [false, true] {
             for width in (200..=330).map(|w| w as f32) {
                 let mut app = FileBrowserView::new(dir.path().to_path_buf());
-                app.in_search = search;
+                app.search = if search {
+                    SearchScope::Deep
+                } else {
+                    SearchScope::Off
+                };
                 let raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -8142,6 +8310,8 @@ mod tests {
         h.run_frames(2);
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
         frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         type_frame(&mut h, "match-");
         let (pane, browser) = explorer_in_harness(&mut h);
         assert_eq!(browser.cwd, parent);
@@ -8165,7 +8335,7 @@ mod tests {
 
         assert_eq!(h.pane_count(), before);
         let (_, browser) = explorer_in_harness(&mut h);
-        assert!(browser.in_search, "refusal must leave search active");
+        assert!(browser.search_open(), "refusal must leave search active");
         assert_eq!(browser.search_query, "match-");
         assert_eq!(browser.cwd, parent);
         assert_eq!(browser.selected, row);
@@ -8258,6 +8428,8 @@ mod tests {
         let sibling = root.join("other").join("readme.md");
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
         frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         type_frame(&mut h, "readme");
         frames_until(&mut h, |b| {
             b.selected_search_hit()
@@ -8292,6 +8464,8 @@ mod tests {
         release_key(&mut h, Key::ArrowLeft);
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
         frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         type_frame(&mut h, "outside-note");
         let outside = parent.join("outside-note.md");
         frames_until(&mut h, |b| {
@@ -8311,7 +8485,7 @@ mod tests {
             "a file outside the context is refused"
         );
         let (_, browser) = explorer_in_harness(&mut h);
-        assert!(browser.in_search, "refusal must leave search active");
+        assert!(browser.search_open(), "refusal must leave search active");
         assert_eq!(browser.search_query, "outside-note");
         assert_eq!(browser.cwd, parent);
         assert_eq!(browser.selected, row);
@@ -8441,15 +8615,16 @@ mod tests {
         tap_esc(&mut h);
         frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
 
+        cmd_f(&mut h);
         type_frame(&mut h, "oth");
         h.run_frames(2);
         {
             let b = explorer_in_harness(&mut h).1;
-            assert!(b.in_search && b.escape_hint_offered());
+            assert!(b.search_open() && b.escape_hint_offered());
         }
         tap_esc(&mut h);
         let b = explorer_in_harness(&mut h).1;
-        assert!(!b.in_search, "Esc clears the filter");
+        assert!(!b.search_open(), "Esc clears the filter");
         assert_eq!(b.cwd, root, "and stays at the root");
         assert!(!b.escape_hint_offered(), "nothing left to peel");
 
@@ -8518,6 +8693,8 @@ mod tests {
         let path = folder.join("inside.md");
         fs::write(&path, "inside the launch folder").unwrap();
         let mut h = explorer_harness(&folder);
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         type_frame(&mut h, "inside");
         assert_eq!(
             explorer_in_harness(&mut h).1.selected_search_hit().unwrap().path,
@@ -8538,7 +8715,7 @@ mod tests {
         let buffer = h.text_editor_mut(editor).open_buffer();
         assert_eq!(Path::new(&buffer.path), path);
         assert_eq!(buffer.text, "inside the launch folder");
-        assert!(!explorer_in_harness(&mut h).1.in_search);
+        assert!(!explorer_in_harness(&mut h).1.search_open());
     }
 
     /// Stint 1966: a query typed key by key lands in the focused filter field,
@@ -8566,6 +8743,8 @@ mod tests {
     #[test]
     fn enter_in_the_focused_filter_field_opens_the_selected_file() {
         let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         for key in [Key::R, Key::E, Key::A] {
             press_letter_frame(&mut h, key);
             h.run_frames(1);
@@ -8585,6 +8764,8 @@ mod tests {
     #[test]
     fn down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
         let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         for key in [Key::R, Key::E] {
             press_letter_frame(&mut h, key);
             h.run_frames(1);
@@ -8616,6 +8797,8 @@ mod tests {
     fn pane_key_enter_in_the_focused_filter_field_opens_the_selected_file() {
         let (_dir, _folder, mut h) = explorer_with_readme_and_real();
         let (pane_id, _) = explorer_in_harness(&mut h);
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         pane_keys(&mut h, pane_id, &["r", "e", "a"]);
         let (_, browser) = explorer_in_harness(&mut h);
         assert_eq!(browser.search_query, "rea");
@@ -8629,6 +8812,8 @@ mod tests {
     fn pane_key_down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
         let (_dir, _folder, mut h) = explorer_with_readme_and_real();
         let (pane_id, _) = explorer_in_harness(&mut h);
+        cmd_f(&mut h);
+        cmd_f(&mut h);
         pane_keys(&mut h, pane_id, &["r", "e", "down"]);
         let (_, browser) = explorer_in_harness(&mut h);
         assert_eq!(browser.selected, 1, "Down must move to the second hit");
@@ -8692,63 +8877,265 @@ mod tests {
         });
     }
 
-    /// Walkthrough step 3 (stint 1904): a name typed into an Explorer filters.
-    #[test]
-    fn typing_rea_filters_and_opens_no_dialog() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["README.md", "other.txt"] {
-            std::fs::write(dir.path().join(name), b"x").expect("write fixture");
-        }
-        let mut h = explorer_harness(dir.path());
-        for key in [Key::R, Key::E, Key::A] {
-            press_letter_frame(&mut h, key);
-        }
-        h.run_frames(1);
-        let (_, browser) = explorer_in_harness(&mut h);
-        assert_eq!(browser.search_query, "rea");
-        assert!(!browser.dialog_open(), "typing a name must open no dialog");
-        assert_eq!(selected_hit_name(browser).as_deref(), Some("README.md"));
+    /// Cmd+F as a fresh press: the first opens the folder filter, the
+    /// second widens it to deep search (stint 1991).
+    fn cmd_f(h: &mut crate::testing::HostHarness) {
+        release_key(h, Key::F);
+        h.press_key(Key::F, Modifiers::COMMAND).run_frames(2);
     }
 
-    /// Ian, 2026-11-25: j and k move the selection. They do so only while no
-    /// text is being edited; a filter that has text takes them.
+    /// An Explorer one folder below its context root holding `README.md`, a
+    /// contents-only match `zzz.txt` and `inner/report.txt`, a name match in
+    /// a subfolder (stint 1991).
+    fn scoped_search_fixture() -> (crate::testing::HostHarness, PathBuf, PathBuf) {
+        let mut h = crate::testing::HostHarness::new();
+        let root = h.workspace_root().canonicalize().unwrap().join("scoped");
+        let folder = root.join("launch");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("README.md"), "x").unwrap();
+        fs::write(folder.join("zzz.txt"), "a release note").unwrap();
+        fs::write(folder.join("inner").join("report.txt"), "x").unwrap();
+        h.app.set_context_root(root.clone(), None);
+        h.app.open_builtin_view_pane(
+            Box::new(FileBrowserView::new(folder.clone())),
+            crate::app::permissions::PluginPermissions::builtin(),
+            folder.clone(),
+            None,
+            None,
+            None,
+        );
+        h.run_frames(2);
+        frames_until(&mut h, |b| !b.is_loading() && b.entries.len() == 3);
+        (h, root, folder)
+    }
+
+    fn row_names(b: &FileBrowserView) -> Vec<String> {
+        if b.deep_search() {
+            b.search_session
+                .hits()
+                .iter()
+                .map(|hit| hit.rel_path.clone())
+                .collect()
+        } else {
+            b.visible_entry_indices()
+                .into_iter()
+                .map(|idx| b.entries[idx].name.clone())
+                .collect()
+        }
+    }
+
+    /// Ian, 2026-12-02 (stint 1991): no plain letter starts a search, and j
+    /// and k always move. This reverses the 2026-11-25 ruling that typing a
+    /// letter starts the filter.
     #[test]
-    fn j_and_k_move_while_the_filter_is_empty_and_type_once_it_has_text() {
+    fn plain_letters_start_no_search_and_j_and_k_always_move() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["a.txt", "b.txt"] {
+        for name in ["a.txt", "b.txt", "jade.txt"] {
             std::fs::write(dir.path().join(name), b"x").expect("write fixture");
         }
         let mut h = explorer_harness(dir.path());
+        frames_until(&mut h, |b| b.entries.len() == 3);
+        press_letter_frame(&mut h, Key::A);
+        h.run_frames(1);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert!(!browser.search_open(), "a starts no search");
+        assert_eq!(browser.search_query, "");
+        assert_eq!(browser.selected, 0);
+
         press_letter_frame(&mut h, Key::J);
-        assert_eq!(explorer_in_harness(&mut h).1.selected, 1);
+        assert_eq!(explorer_in_harness(&mut h).1.selected, 1, "j moves down");
         press_letter_frame(&mut h, Key::K);
         let (_, browser) = explorer_in_harness(&mut h);
-        assert_eq!(browser.selected, 0);
-        assert!(!browser.in_search, "j and k leave the filter empty");
-
-        for key in [Key::A, Key::J, Key::K] {
-            press_letter_frame(&mut h, key);
-        }
-        h.run_frames(1);
-        assert_eq!(explorer_in_harness(&mut h).1.search_query, "ajk");
+        assert_eq!(browser.selected, 0, "k moves up");
+        assert!(!browser.search_open());
+        assert_eq!(browser.search_query, "");
     }
 
-    /// Walkthrough step 3 presses the hidden-files chord with `rea` typed.
+    /// The first Cmd+F filters this folder's names on the UI thread: a name
+    /// match in a subfolder and a contents-only match stay out, and the
+    /// search worker never starts.
+    #[test]
+    fn first_cmd_f_filters_only_this_folders_names() {
+        let (mut h, _, _) = scoped_search_fixture();
+        cmd_f(&mut h);
+        assert_eq!(explorer_in_harness(&mut h).1.search, SearchScope::Folder);
+        for key in [Key::R, Key::E] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        h.run_frames(2);
+        let (pane_id, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "re");
+        assert_eq!(row_names(browser), ["README.md"]);
+        assert!(!browser.search_session.is_scanning(), "no worker scan");
+        assert!(browser.search_session.hits().is_empty(), "no deep hits");
+        assert!(
+            crate::app::input_owner::focused_pane_text_surface(&h.app.ctx, pane_id),
+            "the filter field holds focus"
+        );
+    }
+
+    /// A second Cmd+F widens to subfolders and contents, keeping the query.
+    #[test]
+    fn second_cmd_f_widens_to_subfolders_and_contents_keeping_the_query() {
+        let (mut h, _, _) = scoped_search_fixture();
+        cmd_f(&mut h);
+        for key in [Key::R, Key::E] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        cmd_f(&mut h);
+        assert_eq!(explorer_in_harness(&mut h).1.search, SearchScope::Deep);
+        assert_eq!(explorer_in_harness(&mut h).1.search_query, "re");
+        frames_until(&mut h, |b| {
+            let rows = row_names(b);
+            !b.search_session.is_scanning()
+                && rows.iter().any(|r| r == "inner/report.txt")
+                && rows.iter().any(|r| r == "zzz.txt")
+        });
+        cmd_f(&mut h);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(
+            browser.search,
+            SearchScope::Deep,
+            "Cmd+F in deep search does nothing"
+        );
+        assert_eq!(browser.search_query, "re");
+    }
+
+    /// Esc steps back one scope per press, then up a folder as before.
+    #[test]
+    fn esc_steps_back_from_deep_search_to_the_filter_then_closes_then_goes_up() {
+        let logs = crate::testing::test_log::capture();
+        let (mut h, root, _) = scoped_search_fixture();
+        cmd_f(&mut h);
+        for key in [Key::R, Key::E] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        cmd_f(&mut h);
+
+        tap_esc(&mut h);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search, SearchScope::Folder);
+        assert_eq!(browser.search_query, "re", "the query carries back");
+        assert_eq!(row_names(browser), ["README.md"]);
+
+        tap_esc(&mut h);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search, SearchScope::Off);
+        assert_eq!(browser.search_query, "");
+
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        let changes: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("file_browser: search "))
+            .collect();
+        assert_eq!(
+            changes.len(),
+            4,
+            "one info line per mode change: {changes:?}"
+        );
+        for change in [
+            "browsing -> filtering",
+            "filtering -> searching",
+            "searching -> filtering",
+            "filtering -> browsing",
+        ] {
+            assert!(changes.iter().any(|line| line.contains(change)), "{change}");
+        }
+    }
+
+    /// The folder filter's rows are entries: the active sort holds and a
+    /// multi-selection spans the rows that match.
+    #[test]
+    fn folder_filter_keeps_the_sort_and_multi_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, size) in [
+            ("note-small.md", 1),
+            ("note-big.md", 300),
+            ("other.txt", 50),
+        ] {
+            std::fs::write(dir.path().join(name), vec![b'x'; size]).expect("write fixture");
+        }
+        let mut h = explorer_harness(dir.path());
+        frames_until(&mut h, |b| b.entries.len() == 3);
+        explorer_in_harness(&mut h).1.change_prefs(|prefs| {
+            prefs.sort = SortDescriptor {
+                column: ColumnId::Size,
+                direction: SortDirection::Desc,
+            }
+        });
+        h.run_frames(1);
+        cmd_f(&mut h);
+        type_frame(&mut h, "note");
+        h.run_frames(2);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(row_names(browser), ["note-big.md", "note-small.md"]);
+
+        // Shift-click the second row, then narrow the query: both still match.
+        explorer_in_harness(&mut h).1.extend_selection_to(1);
+        type_frame(&mut h, "-");
+        h.run_frames(2);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "note-");
+        let mut selected = browser.selected_paths();
+        selected.sort();
+        let mut expected = vec![
+            browser.cwd.join("note-big.md"),
+            browser.cwd.join("note-small.md"),
+        ];
+        expected.sort();
+        assert_eq!(
+            selected, expected,
+            "the multi-selection spans the matching rows"
+        );
+        assert_eq!(browser.search, SearchScope::Folder);
+    }
+
+    /// Both scopes are registry commands and change the mode as Cmd+F does.
+    #[test]
+    fn filter_and_deep_search_commands_change_the_mode_as_the_keys_do() {
+        let (mut app, _dir) = make_three_file_plugin();
+        let run = |app: &mut FileBrowserView, id: &str| {
+            let scope = app.explorer_commands().scope;
+            app.run_explorer_command(id, &scope, &[]).expect(id);
+        };
+        run(&mut app, "explorer/filter-folder");
+        assert_eq!(app.search, SearchScope::Folder);
+        assert_eq!(app.explorer_state()["mode"], "filtering");
+        app.search_query = "br".into();
+        app.refilter();
+        run(&mut app, "explorer/search-subfolders");
+        assert_eq!(app.search, SearchScope::Deep);
+        assert_eq!(app.search_query, "br");
+        assert_eq!(app.explorer_state()["mode"], "searching");
+        assert_eq!(app.explorer_state()["search_query"], "br");
+        run(&mut app, "explorer/filter-folder");
+        assert_eq!(app.search, SearchScope::Folder, "back to this folder");
+        assert_eq!(app.search_query, "br");
+    }
+
+    /// Walkthrough step 3 presses the hidden-files chord while filtering.
     #[test]
     fn hidden_files_chord_works_while_filtering_and_keeps_the_query() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(".real"), b"x").expect("write fixture");
         let mut h = explorer_harness(dir.path());
+        cmd_f(&mut h);
         for key in [Key::R, Key::E, Key::A] {
             press_letter_frame(&mut h, key);
         }
-        assert_eq!(explorer_in_harness(&mut h).1.search_session.hits().len(), 0);
+        assert!(row_names(explorer_in_harness(&mut h).1).is_empty());
         h.press_key(Key::Period, Modifiers::COMMAND | Modifiers::SHIFT);
         h.run_frames(1);
         let (_, browser) = explorer_in_harness(&mut h);
         assert!(browser.show_hidden());
         assert_eq!(browser.search_query, "rea");
-        assert_eq!(selected_hit_name(browser).as_deref(), Some(".real"));
+        assert_eq!(row_names(browser), [".real"]);
     }
 
     /// Every open Explorer's folder, whether it lists `.hidden`, and its
@@ -8875,7 +9262,8 @@ mod tests {
         assert!(sent(&mut app).is_empty(), "a refusal changes no setting");
     }
 
-    /// A bare letter bound in browsing swallows the first letter of a name.
+    /// Plain letters are free while browsing (stint 1991): only j and k move
+    /// the selection, and no other letter is bound or starts a search.
     #[test]
     fn only_j_and_k_are_bare_letter_bindings() {
         let letters: Vec<_> = EXPLORER_KEYS
@@ -8899,6 +9287,7 @@ mod tests {
         // An earlier focus of the empty field left its caret at 0.
         store_search_caret(&mut h, 0);
 
+        cmd_f(&mut h);
         for ch in ["a", "b", "c"] {
             type_frame(&mut h, ch);
         }
@@ -8921,6 +9310,7 @@ mod tests {
         ];
         for (keys, expected) in cases {
             let mut h = explorer_harness(dir.path());
+            cmd_f(&mut h);
             for key in keys {
                 type_frame(&mut h, key);
             }
@@ -8937,6 +9327,7 @@ mod tests {
     fn explorer_search_keeps_an_intentional_mid_query_caret() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut h = explorer_harness(dir.path());
+        cmd_f(&mut h);
         for ch in ["a", "b", "c"] {
             type_frame(&mut h, ch);
         }
@@ -8963,7 +9354,7 @@ mod tests {
 
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
         assert!(
-            !app.in_search,
+            !app.search_open(),
             "initial Explorer open must start in browsing mode"
         );
 
@@ -8987,17 +9378,22 @@ mod tests {
             app.ui(ui, &render_ctx);
         });
         assert!(
-            !app.in_search,
+            !app.search_open(),
             "rendering idle search bar must keep browsing mode"
         );
 
-        // 2. Typing ordinary text ("alp") enters search mode, populates query, and filters entries
+        // 2. Typing while browsing starts no search (stint 1991); Cmd+F twice
+        // opens deep search, and typing then fills the query and finds alpha.rs.
+        assert!(run_handle_key(
+            &mut app,
+            vec![Event::Text("alp".to_string())]
+        ));
+        assert!(!app.search_open(), "typed text starts no search");
+        app.enter_search();
+        app.enter_search();
         let consumed_text = run_handle_key(&mut app, vec![Event::Text("alp".to_string())]);
-        assert!(
-            consumed_text,
-            "typing ordinary text must be consumed by search entry"
-        );
-        assert!(app.in_search, "typing ordinary text must enter search mode");
+        assert!(consumed_text, "typing in search is consumed");
+        assert!(app.deep_search(), "a second Cmd+F widens to deep search");
         assert_eq!(app.search_query, "alp");
         assert!(
             app.search_focus_pending,
@@ -9018,7 +9414,7 @@ mod tests {
             run_handle_key(&mut app, vec![key_event(Key::Enter, Modifiers::default())]);
         assert!(consumed_enter);
         assert_eq!(app.opened_files.last(), Some(&dir.path().join("alpha.rs")));
-        assert!(app.in_search);
+        assert!(app.search_open());
         assert_eq!(app.search_query, "alp");
     }
 
@@ -9033,26 +9429,28 @@ mod tests {
         ];
 
         assert!(run_handle_key(&mut app, slash.clone()), "`/` is claimed");
-        assert!(!app.in_search);
+        assert!(!app.search_open());
         assert_eq!(app.search_query, "");
 
+        app.enter_search();
         run_handle_key(&mut app, vec![Event::Text("a".to_string())]);
         run_handle_key(&mut app, slash);
-        assert!(app.in_search);
+        assert!(app.search_open());
         assert_eq!(app.search_query, "a/");
     }
 
     #[test]
     fn search_escape_returns_to_browsing() {
         let (mut app, _dir) = make_populated_dir_plugin();
+        app.enter_search();
         run_handle_key(&mut app, vec![Event::Text("file".to_string())]);
-        assert!(app.in_search);
+        assert_eq!(app.search, SearchScope::Folder);
         assert_eq!(app.search_query, "file");
 
         let consumed_esc =
             run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(consumed_esc);
-        assert!(!app.in_search, "Escape must exit search mode");
+        assert!(!app.search_open(), "Escape must exit search mode");
         assert_eq!(app.search_query, "", "search query must be cleared on exit");
         assert!(
             !app.wants_close(),
@@ -9069,11 +9467,12 @@ mod tests {
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
 
         // Enter search with query that has no matches
+        app.widen_search();
         run_handle_key(
             &mut app,
             vec![Event::Text("nonexistent_needle".to_string())],
         );
-        assert!(app.in_search);
+        assert!(app.search_open());
         assert_eq!(app.search_result_count(), 0);
 
         // Verify lifecycle trace was emitted and that raw query was NOT logged
@@ -9081,7 +9480,7 @@ mod tests {
         assert!(
             logs_after_entry
                 .iter()
-                .any(|line| line.contains("file_browser: entering search mode")),
+                .any(|line| line.contains("file_browser: search filtering -> searching")),
             "entering search mode must emit an info lifecycle trace"
         );
         assert!(
@@ -9137,13 +9536,13 @@ mod tests {
         );
 
         // Exiting search returns to browsing and logs exit trace
-        app.exit_search();
-        assert!(!app.in_search);
+        app.close_search();
+        assert!(!app.search_open());
         let logs_after_exit = logs.lines();
         assert!(
             logs_after_exit
                 .iter()
-                .any(|line| line.contains("file_browser: exiting search mode")),
+                .any(|line| line.contains("file_browser: search searching -> browsing")),
             "exiting search mode must emit an info lifecycle trace"
         );
         assert!(

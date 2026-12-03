@@ -11,11 +11,11 @@ The Explorer is where a person and an agent operate files through Plexi instead 
 |---|---|---|
 | See a folder's files | Lists the folder off the UI thread; the header stays pinned; a very large folder does not slow every frame | 1935 Explorer listing, paste and cut run off the UI thread; 1905 Explorer: header stays pinned and search field text scales with UI size; 1964 A huge folder in the Explorer does not slow every frame |
 | Open Finder in a place | Cmd+E opens one persistent Explorer per context as a right split; a second press focuses it | 1934 Explorer: Cmd+E opens one persistent right split |
-| Go into a folder, back out | Enter goes in, Esc goes back one layer (dialog, Quick Look, filter, multi-selection, then up a folder, stopping at the context root) | 1934 |
+| Go into a folder, back out | Enter goes in, Esc goes back one layer (dialog, Quick Look, deep search to folder filter, folder filter, multi-selection, then up a folder, stopping at the context root) | 1934 |
 | Back and Forward through visited folders | Go Back and Go Forward, Ctrl+[ and Ctrl+] | 1939 Explorer: Duplicate, and back and forward through visited folders |
 | Go to Folder | Asks for a path in the palette; Tab completes | 1394 Explorer v1: slash bar and intent parsers deleted |
 | Open a file | Enter opens it; Open With Default App sends it to its macOS app. An open lands beside the Explorer that asked, in that Explorer's own window, whichever window is active. A file outside the context is refused, and the message says so | 1937 Commands can target the focused view: Explorer's no-input actions in Cmd+P; 1672 Explorer directory and plugin opens land in the active window, not the requester's; 1965 Explorer overhaul: fix the independent tester's findings on PR 3485 |
-| Find by name | Typing searches file names and file contents under the folder; Enter in the filter opens the match | 1904 Explorer: typed letters filter and view preferences are remembered (done); 1966 Explorer: Enter opens from the filter field |
+| Find by name | Cmd+F filters this folder by name; a second Cmd+F searches names and contents under it; Enter opens the match | 1966 Explorer: Enter opens from the filter field; 1991 Explorer search: Cmd+F filters this folder, a second Cmd+F searches subfolders and contents |
 | Sort, show hidden, choose columns | Sort commands, Show / Hide Hidden Files, Folders on Top, columns; one setting for every Explorer | 1904; 1959 Actions menu submenus |
 | Quick Look | Space, or the Quick Look command | 1937 |
 | New Folder, new file | New Folder and New File ask for a name in the palette; a taken name is refused | 1394 |
@@ -49,6 +49,7 @@ v1 is the table. The Explorer's inspector and details columns shipped before thi
 - View preferences live in `config.toml` under `[explorer]` (stint 1904). See `docs/CONFIG.md`.
 - Cmd+E opens one persistent Explorer per context as a right split (stint 1934).
 - Enter goes in and Esc goes back, up to the context root and no further. At the root with nothing left to clear, Esc does nothing and the footer drops its back hint. Breadcrumb clicks, Go to Folder, Back and Forward and the arrow keys can still leave the root, and Esc keeps going up from a folder already above it. Backspace does not navigate; with a filter open it deletes a character.
+- Only Cmd+F opens search (stint 1991). The first press filters this folder's names; a second widens to subfolders and contents, keeping the query. Esc steps back one scope per press. No plain letter starts a search, so j and k always move.
 - Ctrl+Enter is the keyboard right-click. It opens the same host Actions menu a right-click does (stint 1940). Terminals and text being edited keep the key.
 - Explorer-only keys use Ctrl chords, such as Ctrl+D for Duplicate and Ctrl+[ and Ctrl+] for Back and Forward (`EXPLORER_KEYS`).
 - Copy, paste and cut never overwrite a name. A taken name gets the next free one, and copy and cleanup act on file identity (device and inode), not on a path looked up again (stints 1496, 1506, 1510).
