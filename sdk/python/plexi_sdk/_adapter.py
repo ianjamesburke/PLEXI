@@ -339,6 +339,7 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
             "password": data.get("password", False),
             "autofocus": data.get("autofocus", False),
             "multiline": data.get("multiline", False),
+            "on_cancel": data.get("on_cancel"),
         }
     if node_type == "select_list":
         items = data.get("items", [])

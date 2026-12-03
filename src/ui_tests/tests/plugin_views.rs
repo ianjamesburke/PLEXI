@@ -2438,3 +2438,183 @@ fn board_actions_stay_visible_in_wide_and_narrow_panes() {
         }
     }
 }
+
+/// Open the `keyboard` fixture (an autofocus filter field above a keyed list)
+/// in `native` or Python, `plain` without on_cancel, on_find or keys, and
+/// focus its pane.
+fn keyboard_fixture(h: &mut PlexiUiHarness, native: bool, plain: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut args = vec!["keyboard".to_owned()];
+    if plain {
+        args.push("plain".to_owned());
+    }
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the keyboard fixture through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first keyboard frame");
+    h.focus_pane(pane).expect("keyboard pane owns input");
+    h.run_steps(4);
+    pane
+}
+
+/// The fixture's `<prefix>` text line, e.g. `Cancels: 1`.
+fn fixture_line(h: &PlexiUiHarness, pane: u64, prefix: &str) -> Option<String> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter_map(|node| node.label)
+            .find(|label| label.starts_with(prefix))
+    })
+}
+
+fn wait_for_fixture_line(h: &mut PlexiUiHarness, pane: u64, want: &str, context: &str) {
+    let prefix = want.split(':').next().expect("prefix");
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while fixture_line(h, pane, prefix).as_deref() != Some(want) {
+        assert!(
+            Instant::now() < deadline,
+            "{context}: {prefix} line is {:?}, want {want:?}; {:?}",
+            fixture_line(h, pane, prefix),
+            fixture_line(h, pane, "Events")
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn press(h: &mut PlexiUiHarness, modifiers: egui::Modifiers, key: egui::Key) {
+    h.harness().key_press_modifiers(modifiers, key);
+    h.run_steps(3);
+}
+
+/// Stint 2033: an autofocus field no longer traps the keyboard. Type into it,
+/// press Escape, and `j` moves the list selection; the field keeps its text
+/// and does not take focus back on later frames. With `on_cancel` every
+/// Escape that leaves the field sends one `UiAction(on_cancel)`.
+#[test]
+fn escape_leaves_an_autofocus_field_and_j_moves_the_list_in_both_runtimes() {
+    for native in [true, false] {
+        for plain in [true, false] {
+            let context = format!("native={native} plain={plain}");
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyboard_fixture(&mut h, native, plain);
+            let logs = crate::testing::test_log::capture();
+            send_events(&mut h, vec![egui::Event::Text("ab".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: ab", &context);
+            assert_eq!(selected_list_rows(&h, pane), ["Row a"], "{context}");
+
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            h.run_steps(4);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::J);
+            assert_eq!(selected_list_rows(&h, pane), ["Row b"], "{context}: j after Escape");
+            h.run_steps(6);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::K);
+            assert_eq!(selected_list_rows(&h, pane), ["Row a"], "{context}: k, focus stayed off the field");
+            assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: ab"), "{context}: j and k typed nothing");
+            let left = logs.lines().iter().filter(|line| line.contains("l1_text_input: Escape left the field")).count();
+            assert_eq!(left, 1, "{context}: one info trace per Escape surrender");
+            if plain {
+                continue;
+            }
+            wait_for_fixture_line(&mut h, pane, "Cancels: 1", &context);
+
+            // Back in the field by pointer, a second Escape cancels once more.
+            h.harness().get_by_role(egui::accesskit::Role::TextInput).click();
+            h.run_steps(3);
+            send_events(&mut h, vec![egui::Event::Text("c".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: abc", &context);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            wait_for_fixture_line(&mut h, pane, "Cancels: 2", &context);
+            h.run_steps(6);
+            assert_eq!(fixture_line(&h, pane, "Cancels").as_deref(), Some("Cancels: 2"), "{context}: once per Escape");
+            let events = fixture_line(&h, pane, "Events").unwrap_or_default();
+            assert_eq!(events.matches("a:cancel").count(), 2, "{context}: {events}");
+        }
+    }
+}
+
+/// Stint 2033: Cmd+F in a view that set `on_find` sends one
+/// `UiAction(on_find)`, from the list and from inside the focused field; a
+/// view without it receives nothing, as no command chord arrives as a key.
+#[test]
+fn cmd_f_sends_on_find_once_and_nothing_without_it_in_both_runtimes() {
+    for native in [true, false] {
+        for plain in [true, false] {
+            let context = format!("native={native} plain={plain}");
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyboard_fixture(&mut h, native, plain);
+            let logs = crate::testing::test_log::capture();
+            // The autofocus field holds focus: Cmd+F works from inside it.
+            send_events(&mut h, vec![egui::Event::Text("x".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: x", &context);
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            h.run_steps(6);
+            if plain {
+                assert_eq!(fixture_line(&h, pane, "Events").as_deref(), Some("Events: "), "{context}");
+                assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: x"), "{context}: Cmd+F typed nothing");
+                continue;
+            }
+            wait_for_fixture_line(&mut h, pane, "Finds: 1", &context);
+            assert!(
+                logs.lines().iter().any(|line| line.contains("plugin view find: Cmd+F dispatched view=keyboard on_find=find")),
+                "{context}: find is traced"
+            );
+            assert_eq!(fixture_line(&h, pane, "Events").as_deref(), Some("Events: a:find"), "{context}");
+            assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: x"), "{context}: Cmd+F typed nothing");
+
+            // From the list, after Escape left the field.
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            wait_for_fixture_line(&mut h, pane, "Finds: 2", &context);
+            h.run_steps(6);
+            assert_eq!(fixture_line(&h, pane, "Finds").as_deref(), Some("Finds: 2"), "{context}: once per press");
+        }
+    }
+}
+
+/// Stint 2033: `keys` draws as a footer in the bottom region on the actions'
+/// row, ending before the first action, and drops entries from the end when
+/// the pane is narrow. A view without keys draws no footer.
+#[test]
+fn keys_footer_sits_beside_the_actions_and_elides_from_the_end_in_both_runtimes() {
+    for native in [true, false] {
+        let logs = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let _pane = keyboard_fixture(&mut h, native, false);
+        assert!(
+            logs.lines().iter().any(|line| line.contains("plugin view keys footer: shown=4/4")),
+            "native={native}: the footer layout is traced"
+        );
+        let open = label_rect(&mut h, "Open");
+        let actions_left = open.min.x.min(label_rect(&mut h, "Close").min.x);
+        for label in ["down", "up", "find", "leave field"] {
+            let rect = label_rect(&mut h, label);
+            assert!(
+                rect.max.x <= actions_left && rect.center().y > open.min.y && rect.center().y < open.max.y,
+                "native={native}: key label {label} at {rect:?} is not on the action row left of the actions {open:?}"
+            );
+        }
+
+        let mut h = PlexiUiHarness::new_sized(320.0, 240.0);
+        let _pane = keyboard_fixture(&mut h, native, false);
+        assert!(h.harness().query_by_label("down").is_some(), "native={native}: the first key stays at 320 wide");
+        assert!(
+            h.harness().query_by_label("leave field").is_none(),
+            "native={native}: the last key elides at 320 wide"
+        );
+
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let _pane = keyboard_fixture(&mut h, native, true);
+        assert!(h.harness().query_by_label("leave field").is_none(), "native={native}: no keys, no footer");
+    }
+}

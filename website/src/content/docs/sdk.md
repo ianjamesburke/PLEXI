@@ -1063,6 +1063,8 @@ ViewRoot(
     subtitle: str | None = None,
     detail: list[Component] | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
+    on_find: str | None = None,
+    keys: Sequence[tuple[str | Sequence[str], str]] = (),
 )
 ```
 
@@ -1077,6 +1079,14 @@ scrolling column when narrow; beside the body each region scrolls on its
 own. Keyboard focus and list keys stay with the body, and Ctrl+D and
 Ctrl+U scroll the detail by half a page. Authors set no width and read no
 pane width. An empty `detail` leaves the single column.
+
+`on_find` names the `UiAction` Cmd+F sends while the view is focused, even
+from inside a text field; without it Cmd+F does nothing in the view.
+`keys` documents the view's keys as `(key, label)` pairs, where a key is a
+string such as ``"j"`` or ``"cmd+f"`` or a list of keys shown together;
+the host draws them as key chips in the bottom region beside the actions
+and drops entries from the end when the pane is narrow. Empty draws no
+footer.
 
 Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 
@@ -1340,6 +1350,7 @@ TextInput(
     *,
     autofocus: bool = False,
     multiline: bool = False,
+    on_cancel: str = '',
     node_id: str = '',
 )
 ```
@@ -1354,6 +1365,11 @@ to ``id``.
 ``on_submit``, Shift+Enter inserts a newline, and the field fills the space
 left in its column, scrolling its own text. Place it last in its column.
 A multiline input cannot be a password field.
+
+Escape in the focused field leaves it, so the view's keys work again. An
+``autofocus`` field does not take focus back until it leaves the tree or
+its ``autofocus`` goes ``False`` then ``True``. ``on_cancel`` also sends
+``UiAction(on_cancel)`` on that Escape.
 
 ### `FormField`
 

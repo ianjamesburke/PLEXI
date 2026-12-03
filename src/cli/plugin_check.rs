@@ -87,6 +87,8 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         UiNodeData::ViewRoot(root) => serde_json::json!({
             "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body, "detail": root.detail,
             "actions": root.actions.iter().map(action_to_json).collect::<Vec<_>>(),
+            "on_find": root.on_find,
+            "keys": root.keys.iter().map(|e| serde_json::json!({"keys": e.keys, "description": e.description})).collect::<Vec<_>>(),
         }),
         UiNodeData::Text(t) => serde_json::json!({"type": "Text", "text": t.text}),
         UiNodeData::Button(b) => serde_json::json!({
@@ -94,7 +96,9 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
             "style": button_style_name(b.style), "disabled": b.disabled, "selected": b.selected,
         }),
         UiNodeData::TextInput(t) => serde_json::json!({
-            "type": "TextInput", "value": t.value, "placeholder": t.placeholder
+            "type": "TextInput", "value": t.value, "placeholder": t.placeholder,
+            "on_change": t.on_change, "on_submit": t.on_submit, "password": t.password,
+            "autofocus": t.autofocus, "multiline": t.multiline, "on_cancel": t.on_cancel,
         }),
         UiNodeData::Row(r) => serde_json::json!({"type": "Row", "children": r.children}),
         UiNodeData::Column(c) => serde_json::json!({"type": "Column", "children": c.children}),
@@ -2748,7 +2752,7 @@ mod gauntlet_probe_tests {
         ))
         .expect("golden parses");
         let frame = super::ui_tree_to_json(&tree(&golden.to_string()));
-        let checked = ["view_root", "Button", "select_list", "markdown"];
+        let checked = ["view_root", "Button", "TextInput", "select_list", "markdown"];
         let mut seen = std::collections::HashSet::new();
         for node in golden["nodes"].as_array().expect("nodes") {
             let mut wire = node["data"].clone();

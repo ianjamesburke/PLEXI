@@ -545,7 +545,8 @@ CSS name inline.
 Keys arrive in `update(event)` as `KeyEvent`. Key strings are lowercase
 canonical — never match `"Enter"`, `"Escape"`, `"plus"`, `"minus"`, `"equals"`,
 `"slash"`, or `"asterisk"`.
-Command-key chords are host shortcuts and never reach plugins. App shortcuts may
+Command-key chords are host shortcuts and never arrive as `KeyEvent`; Cmd+F
+reaches a view only as its `on_find` action (below). App shortcuts may
 use unmodified keys and the Ctrl, Shift, or Alt modifier fields.
 `event.pressed` is `True` on key-down and `False` on key-up. Track held keys by
 adding on press and removing on release; do not toggle state on every event.
@@ -569,6 +570,21 @@ adding on press and removing on release; do not toggle state on every event.
 
 Convention: Enter = open/confirm. Escape (+ optional Backspace) = exit/cancel.
 Every focused sub-view must be escapable.
+
+A view is drivable by keys alone:
+
+- **Escape leaves a text field.** A focused `TextInput` takes every key; Escape
+  hands the keys back to the view, so list keys work again. An `autofocus` field
+  does not take focus back until it leaves the tree or its `autofocus` goes
+  `False` then `True`. `TextInput(on_cancel="...")` also sends that `UiAction`
+  on the Escape.
+- **Cmd+F is find.** `ViewRoot(on_find="...")` turns Cmd+F in the focused view,
+  including inside its field, into that `UiAction`. A filter field that should
+  regain focus sets `autofocus=False` on `on_cancel` and `True` on `on_find`.
+- **`keys` documents the view.** `ViewRoot(keys=[("j", "down"), ("cmd+f",
+  "find")])` is drawn by the host as key chips beside the actions, dropping
+  entries from the end when the pane is narrow. List every key the view
+  answers to.
 
 ## State
 

@@ -412,6 +412,12 @@ interface types {
         /// it when narrow. Empty draws the single column.
         detail: list<node-id>,
         actions: list<action>,
+        /// Cmd+F in this focused view sends `ui-action(on-find)`. None leaves
+        /// Cmd+F unbound; command chords never arrive as key events.
+        on-find: option<string>,
+        /// The view's keys, drawn by the host in the bottom region beside the
+        /// actions, eliding from the end when narrow. Empty draws no footer.
+        keys: list<footer-key-entry>,
     }
 
     record text-node {
@@ -449,6 +455,10 @@ interface types {
         // newline, and the field fills the space left in its column,
         // scrolling its own text. Never combined with password.
         multiline: bool,
+        // Escape in the focused field leaves it, and the field does not take
+        // focus back through autofocus until it leaves the tree or autofocus
+        // goes false then true. Some also sends `ui-action(on-cancel)`.
+        on-cancel: option<string>,
     }
 
     record row-node     { children: list<node-id>, gap: f32, align: alignment, justify: justify, grow: bool }

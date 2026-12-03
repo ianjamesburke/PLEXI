@@ -72,12 +72,23 @@ fn validate(tree: &UiTree) -> Result<(), String> {
             if input.multiline && input.password {
                 return Err("TextInput cannot be both multiline and password".into());
             }
+            if input.on_cancel.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err("TextInput on_cancel must be a nonblank handler ID".into());
+            }
         }
         if let UiNodeData::ViewRoot(root) = &node.data {
             if node.id != tree.root || node.key.trim().is_empty() {
                 return Err("ViewRoot must be the tree root and have a nonblank key".into());
             }
             validate_actions(&root.actions, "ViewRoot")?;
+            if root.on_find.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err("ViewRoot on_find must be a nonblank handler ID".into());
+            }
+            if root.keys.iter().any(|entry| {
+                entry.keys.is_empty() || entry.keys.iter().any(|key| key.trim().is_empty())
+            }) {
+                return Err("ViewRoot keys need at least one nonblank key per entry".into());
+            }
         }
         if let UiNodeData::SelectList(list) = &node.data {
             if node.key.trim().is_empty() || !list_keys.insert(node.key.as_str()) {

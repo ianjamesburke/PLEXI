@@ -206,6 +206,7 @@ def test_textedit_to_node_fields() -> None:
         "password": False,
         "autofocus": False,
         "multiline": False,
+        "on_cancel": None,
     }
 
 
@@ -625,3 +626,31 @@ def test_view_root_detail_travels_beside_body_and_is_optional():
     assert [texts[i] for i in root["body"]] == ["list"]
     assert [texts[i] for i in root["detail"]] == ["task", "more"]
     assert child_refs(root) == [*root["body"], *root["detail"]]
+
+
+def test_text_input_on_cancel_travels_and_defaults_to_none():
+    from plexi_sdk.ui import TextInput
+
+    assert TextInput("q", autofocus=True, on_cancel="leave").to_node()["on_cancel"] == "leave"
+    assert TextInput("q").to_node()["on_cancel"] is None
+
+
+def test_view_root_on_find_and_keys_travel_and_are_optional():
+    from plexi_sdk.ui import Text, ViewRoot
+
+    plain = ViewRoot([Text("body")], key="board").to_node()
+    assert plain["on_find"] is None and plain["keys"] == []
+    node = ViewRoot([Text("body")], key="board", on_find="find",
+                    keys=[("j", "down"), (["g", "G"], "ends"), ("cmd+f", "find")]).to_node()
+    assert node["on_find"] == "find"
+    assert node["keys"] == [
+        {"keys": ["j"], "description": "down"},
+        {"keys": ["g", "G"], "description": "ends"},
+        {"keys": ["cmd+f"], "description": "find"},
+    ]
+    with pytest.raises(ValueError, match="on_find"):
+        ViewRoot([Text("body")], key="board", on_find=" ")
+    with pytest.raises(TypeError, match="ViewRoot keys"):
+        ViewRoot([Text("body")], key="board", keys=["j"])
+    with pytest.raises(ValueError, match="nonblank key"):
+        ViewRoot([Text("body")], key="board", keys=[([], "nothing")])

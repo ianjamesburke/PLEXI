@@ -210,6 +210,20 @@ class Action:
     selected_only: bool = False
 
 
+def _key_entry(index: int, item: Any, owner: str) -> dict:
+    """One `(key_or_keys, label)` pair as the wire's footer key entry."""
+    if not isinstance(item, (tuple, list)) or len(item) != 2:
+        raise TypeError(
+            f"{owner}[{index}] must be a (key_or_keys, label) tuple, got {item!r}. "
+            f'Example: [("j", "down"), ("cmd+f", "find")]'
+        )
+    keys_or_key, label = item
+    keys = [keys_or_key] if isinstance(keys_or_key, str) else list(keys_or_key)
+    if not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError(f"{owner}[{index}] needs at least one nonblank key")
+    return {"keys": keys, "description": str(label)}
+
+
 class ViewRoot(Component):
     """A view with a scrolling body and a fixed region for named actions.
 
@@ -223,6 +237,14 @@ class ViewRoot(Component):
     Ctrl+U scroll the detail by half a page. Authors set no width and read no
     pane width. An empty `detail` leaves the single column.
 
+    `on_find` names the `UiAction` Cmd+F sends while the view is focused, even
+    from inside a text field; without it Cmd+F does nothing in the view.
+    `keys` documents the view's keys as `(key, label)` pairs, where a key is a
+    string such as ``"j"`` or ``"cmd+f"`` or a list of keys shown together;
+    the host draws them as key chips in the bottom region beside the actions
+    and drops entries from the end when the pane is narrow. Empty draws no
+    footer.
+
     Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
     """
 
@@ -235,6 +257,8 @@ class ViewRoot(Component):
         subtitle: str | None = None,
         detail: list[Component] | None = None,
         actions: tuple[Action, ...] | list[Action] = (),
+        on_find: str | None = None,
+        keys: Sequence[tuple[str | Sequence[str], str]] = (),
     ) -> None:
         _validate_component_list(body, "ViewRoot")
         detail = [] if detail is None else detail
@@ -249,6 +273,10 @@ class ViewRoot(Component):
         self.subtitle = subtitle
         self.detail = detail
         self.actions = actions
+        if on_find is not None and (not isinstance(on_find, str) or not on_find.strip()):
+            raise ValueError("ViewRoot on_find must be a nonblank handler ID")
+        self.on_find = on_find
+        self.keys = [_key_entry(i, item, "ViewRoot keys") for i, item in enumerate(keys)]
 
     def to_node(self) -> dict:
         return {
@@ -258,6 +286,8 @@ class ViewRoot(Component):
             "body": [child for component in self.body if (child := component.to_node()) is not None],
             "detail": [child for component in self.detail if (child := component.to_node()) is not None],
             "actions": [asdict(action) for action in self.actions],
+            "on_find": self.on_find,
+            "keys": self.keys,
         }
 
 
@@ -852,6 +882,11 @@ class TextInput(Component):
     ``on_submit``, Shift+Enter inserts a newline, and the field fills the space
     left in its column, scrolling its own text. Place it last in its column.
     A multiline input cannot be a password field.
+
+    Escape in the focused field leaves it, so the view's keys work again. An
+    ``autofocus`` field does not take focus back until it leaves the tree or
+    its ``autofocus`` goes ``False`` then ``True``. ``on_cancel`` also sends
+    ``UiAction(on_cancel)`` on that Escape.
     """
 
     def __init__(
@@ -865,6 +900,7 @@ class TextInput(Component):
         *,
         autofocus: bool = False,
         multiline: bool = False,
+        on_cancel: str = "",
         node_id: str = "",
     ) -> None:
         if multiline and password:
@@ -879,6 +915,7 @@ class TextInput(Component):
         self.password = bool(password)
         self.autofocus = bool(autofocus)
         self.multiline = bool(multiline)
+        self.on_cancel = on_cancel
 
     def to_node(self) -> dict:
         return {
@@ -890,6 +927,7 @@ class TextInput(Component):
             "password": self.password,
             "autofocus": self.autofocus,
             "multiline": self.multiline,
+            "on_cancel": self.on_cancel or None,
         }
 
 

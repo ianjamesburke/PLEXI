@@ -3,6 +3,7 @@ use egui::{pos2, vec2, Align, Rect, Vec2};
 use crate::ui::bounded::{self, Slot};
 use crate::ui::button::{ButtonKind, ButtonSize, KitButton};
 use crate::ui::foreground::{Role, Surface};
+use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::style;
 use crate::ui::{focus, layout_report};
 
@@ -66,8 +67,11 @@ pub(super) fn render(
     };
     let action_gap = if body_min > 0.0 { style::SPACE_MD } else { 0.0 };
     let overflow = button(OVERFLOW_LABEL).natural_width(ui);
+    // The keys footer shares the bottom band with the actions; it is
+    // optional text, so it adds the band's height and no width.
     let action_minimum = match actions.as_slice() {
-        [] => Vec2::ZERO,
+        [] if root.keys.is_empty() => Vec2::ZERO,
+        [] => vec2(0.0, action_gap + button_height),
         [only] => vec2(only.width.min(overflow), action_gap + button_height),
         _ => vec2(overflow, action_gap + button_height),
     };
@@ -77,6 +81,10 @@ pub(super) fn render(
             header_height + body_min + action_minimum.y,
         );
     out.minimum_size = Some(minimum);
+
+    if root.on_find.is_some() {
+        find_key(ui, env, key, root, out);
+    }
 
     let capture = layout_report::Capture::begin(ui.painter(), "view_root");
     if size.x < minimum.x || size.y < minimum.y {
@@ -98,9 +106,22 @@ pub(super) fn render(
         && actions.iter().all(|action| action.width <= inner.width())
         && stack_height + action_gap + header_height + body_min <= inner.height();
     let mut action_reports = Vec::new();
+    // The part of the bottom band left of the actions, for the keys footer.
+    let lane_left_of = |right: f32| {
+        Rect::from_min_max(
+            row_rect.min,
+            pos2(right.max(row_rect.left()), row_rect.bottom()),
+        )
+    };
+    let mut keys_lane = row_rect;
     let action_height = if actions.is_empty() {
-        0.0
+        if root.keys.is_empty() {
+            0.0
+        } else {
+            button_height
+        }
     } else if let Ok(row) = inline {
+        keys_lane = row.text;
         for slot in row.slots {
             let action = root
                 .actions
@@ -118,6 +139,7 @@ pub(super) fn render(
                 vec2(slot.width, button_height),
             );
             action_reports.push(render_action(ui, rect, env, key, action, out));
+            keys_lane = lane_left_of(rect.left() - style::SPACE_SM);
             y += button_height + style::SPACE_SM;
         }
         stack_height
@@ -126,6 +148,7 @@ pub(super) fn render(
             pos2(inner.right() - overflow, row_rect.top()),
             vec2(overflow, button_height),
         );
+        keys_lane = lane_left_of(rect.left() - style::SPACE_SM);
         let trigger = in_band(ui, rect, ("actions", key), |ui| {
             ui.add(
                 button(OVERFLOW_LABEL)
@@ -177,6 +200,9 @@ pub(super) fn render(
             });
             y += height + style::SPACE_SM;
         }
+    }
+    if !root.keys.is_empty() {
+        keys_footer(ui, env, key, root, keys_lane);
     }
     capture.finish(ui.painter(), outer, backdrop, action_reports, Vec::new());
 
@@ -237,6 +263,82 @@ pub(super) fn render(
             );
         }
     }
+}
+
+/// Cmd+F (exactly, no repeat) while this view owns input sends
+/// `UiAction(on_find)`, also from inside its focused text field. Taken here,
+/// before the body draws, so no field sees it; command chords never reach the
+/// guest as key events.
+fn find_key(
+    ui: &mut egui::Ui,
+    env: TreeRenderEnv<'_>,
+    key: &str,
+    root: &ViewRoot,
+    out: &mut RenderResult,
+) {
+    let Some(on_find) = root.on_find.as_ref() else {
+        return;
+    };
+    if env.in_row_measure || ui.is_sizing_pass() {
+        return;
+    }
+    if let Some(focus::SurfaceKey::Pane(pane)) = env.surface_key {
+        if !crate::app::input_owner::published_frame_owner_is_pane(ui.ctx(), pane).unwrap_or(true) {
+            return;
+        }
+    }
+    let pressed = ui.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(event, egui::Event::Key { key: egui::Key::F, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.matches_exact(egui::Modifiers::COMMAND))
+        });
+        before - input.events.len()
+    });
+    for _ in 0..pressed {
+        log::info!(
+            "plugin view find: Cmd+F dispatched view={} on_find={}",
+            crate::host::guest_text::shown(key),
+            crate::host::guest_text::shown(on_find)
+        );
+        out.named_actions.push(UiActionEvent {
+            handler_id: on_find.clone(),
+            node_key: Some(key.to_owned()),
+            action_id: None,
+            item_key: None,
+            args: Vec::new(),
+        });
+    }
+}
+
+/// The view's keys as key chips in `lane`, whole entries from the left,
+/// dropping entries from the end that do not fit. Traced when what fits
+/// changes, never per repaint.
+fn keys_footer(ui: &mut egui::Ui, env: TreeRenderEnv<'_>, key: &str, root: &ViewRoot, lane: Rect) {
+    let groups: Vec<HintGroup<'_>> = root
+        .keys
+        .iter()
+        .map(|entry| HintGroup::from_strings(&entry.keys, &entry.description))
+        .collect();
+    let bar = HintBar::new(&groups).lane();
+    if !(env.in_row_measure || ui.is_sizing_pass()) {
+        let layout = (bar.fitting(ui, lane.width()), lane.width().round() as i32);
+        let logged = ui.id().with(("view_root_keys", key));
+        let changed = ui.ctx().memory_mut(|m| {
+            let changed = m.data.get_temp::<(usize, i32)>(logged) != Some(layout);
+            m.data.insert_temp(logged, layout);
+            changed
+        });
+        if changed {
+            log::info!(
+                "plugin view keys footer: shown={}/{} lane_width={}",
+                layout.0,
+                groups.len(),
+                layout.1
+            );
+        }
+    }
+    in_band(ui, lane, ("keys", key), |ui| bar.show(ui, env.colors));
 }
 
 /// Edge-triggered: one line when the view first lays out and one whenever
@@ -467,6 +569,8 @@ mod tests {
             body: body.to_vec(),
             detail: detail.to_vec(),
             actions: Vec::new(),
+            on_find: None,
+            keys: Vec::new(),
         }
     }
 

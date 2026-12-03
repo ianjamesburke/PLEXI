@@ -210,6 +210,7 @@ impl PlexiApp {
                 input.modifiers(),
             );
             let disposition = view_pane.runtime.handle_text_input_escape(&synthetic);
+            crate::app::input_owner::note_text_input_escape(ctx, pane_id);
             input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             log::info!(
                 "app_keys: pane {pane_id} Escape left focused TextInput — dedicated delivery disposition={disposition:?}, CloseView suppressed"

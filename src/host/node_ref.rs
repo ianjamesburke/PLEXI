@@ -681,6 +681,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             password,
             autofocus,
             multiline,
+            on_cancel,
         }) => {
             h.tag(3);
             // A password value never enters a hash a caller can read.
@@ -691,6 +692,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.bool(*password);
             h.bool(*autofocus);
             h.bool(*multiline);
+            h.opt(on_cancel.as_deref(), FieldHasher::str);
         }
         UiNodeData::Row(RowNode {
             children: _,
@@ -853,6 +855,15 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.u32(root.actions.len() as u32);
             for action in &root.actions {
                 hash_action(h, action);
+            }
+            h.opt(root.on_find.as_deref(), FieldHasher::str);
+            h.u32(root.keys.len() as u32);
+            for entry in &root.keys {
+                h.u32(entry.keys.len() as u32);
+                for key in &entry.keys {
+                    h.str(key);
+                }
+                h.str(&entry.description);
             }
         }
         UiNodeData::SelectList(list) => {
@@ -1032,6 +1043,7 @@ mod tests {
             password: false,
             autofocus: false,
             multiline: false,
+            on_cancel: None,
         })
     }
 
@@ -1245,6 +1257,11 @@ mod tests {
             ("input autofocus", 3, |d| {
                 if let UiNodeData::TextInput(t) = d {
                     t.autofocus = true
+                }
+            }),
+            ("input on_cancel", 3, |d| {
+                if let UiNodeData::TextInput(t) = d {
+                    t.on_cancel = Some("cancel".into())
                 }
             }),
             ("column gap", 0, |d| {

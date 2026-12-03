@@ -395,6 +395,24 @@ pub(crate) fn focused_pane_text_surface(ctx: &egui::Context, pane_id: PaneId) ->
     })
 }
 
+/// Memory slot for the pass in which a bare Escape left a pane's focused
+/// declarative `TextInput` (stint 2033).
+const TEXT_INPUT_ESCAPE_ID: &str = "plexi_text_input_escape";
+
+/// Record that this pass's bare Escape left `pane_id`'s focused `TextInput`.
+/// Key dispatch knows the pane but not the field; the field's render pass
+/// pairs this with egui's `lost_focus` to find the field that was left.
+pub(crate) fn note_text_input_escape(ctx: &egui::Context, pane_id: PaneId) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)), pass));
+}
+
+/// True when [`note_text_input_escape`] ran for `pane_id` in this pass.
+pub(crate) fn text_input_escaped_this_pass(ctx: &egui::Context, pane_id: PaneId) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)))) == Some(pass)
+}
+
 /// True when the production pass can deliver queued IPC text to `pane_id`
 /// (stint 0537). egui delivers `Event::Text` to the focused widget, so text is
 /// deliverable when that widget is either a text surface registered for the

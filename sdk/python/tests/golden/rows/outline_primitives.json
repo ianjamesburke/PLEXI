@@ -13,11 +13,28 @@
         ],
         "body": [
           1,
-          4
-        ],
-        "detail": [
+          4,
           5
         ],
+        "detail": [
+          6
+        ],
+        "keys": [
+          {
+            "description": "down",
+            "keys": [
+              "j"
+            ]
+          },
+          {
+            "description": "find",
+            "keys": [
+              "cmd",
+              "f"
+            ]
+          }
+        ],
+        "on_find": "find",
         "subtitle": "Outline",
         "title": "Board",
         "type": "view_root"
@@ -62,6 +79,21 @@
       },
       "id": 3,
       "key": "board/0/1"
+    },
+    {
+      "data": {
+        "autofocus": true,
+        "multiline": false,
+        "on_cancel": "leave-filter",
+        "on_change": "filter",
+        "on_submit": "filter",
+        "password": false,
+        "placeholder": "Filter",
+        "type": "TextInput",
+        "value": ""
+      },
+      "id": 4,
+      "key": "board/1"
     },
     {
       "data": {
@@ -131,7 +163,7 @@
         ],
         "type": "select_list"
       },
-      "id": 4,
+      "id": 5,
       "key": "tasks"
     },
     {
@@ -139,7 +171,7 @@
         "text": "# Task A\n\nBody",
         "type": "markdown"
       },
-      "id": 5,
+      "id": 6,
       "key": "board/detail/0"
     }
   ],

@@ -39,6 +39,13 @@ counter fixture shows the same view in its `task-board` mode. `task-board-short`
 is the same view with one parent and one child per group, so a narrow pane shows
 the end of the body and the start of the detail together.
 
+The `keyboard` arg shows a view drivable by keys alone: an `autofocus` filter
+field with `on_cancel`, a keyed list, `on_find` and a `keys` footer beside two
+actions. `Cancels:` and `Finds:` count those actions and `Events:` lists every
+action and key event the view received. `keyboard plain` is the same view
+without `on_cancel`, `on_find` or `keys`. The native counter fixture shows the
+same view in its `keyboard` mode.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -81,6 +88,11 @@ def init(_size, args):
             "task_board": args[:1] in (["task-board"], ["task-board-short"]),
             "board_short": args[:1] == ["task-board-short"],
             "filter": "",
+            "keyboard": args[:1] == ["keyboard"],
+            "kb_plain": args[1:2] == ["plain"],
+            "cancels": 0,
+            "finds": 0,
+            "events": [],
         }),
     ]
 
@@ -156,6 +168,18 @@ plexi pane state 3
 
 
 def update(event):
+    if state.get("keyboard", False):
+        if isinstance(event, UiValueChange) and event.handler_id == "filter":
+            return [SetState({"filter": event.value})]
+        changes = {}
+        if isinstance(event, UiAction):
+            changes["events"] = [*state.get("events", []), f"a:{event.handler_id}"]
+            if event.handler_id in ("cancel", "find"):
+                field = {"cancel": "cancels", "find": "finds"}[event.handler_id]
+                changes[field] = state.get(field, 0) + 1
+        elif isinstance(event, KeyEvent) and event.pressed:
+            changes["events"] = [*state.get("events", []), f"k:{event.key}"]
+        return [SetState(changes)] if changes else []
     if state.get("task_board", False):
         if isinstance(event, UiValueChange) and event.handler_id == "filter":
             return [SetState({"filter": event.value})]
@@ -268,7 +292,31 @@ def _task_board():
     )
 
 
+KEYBOARD_KEYS = [("j", "down"), ("k", "up"), ("cmd+f", "find"), ("esc", "leave field")]
+
+
+def _keyboard():
+    plain = state.get("kb_plain", False)
+    return ViewRoot(
+        [
+            Text(f"Filter: {state.get('filter', '')}"),
+            Text(f"Cancels: {state.get('cancels', 0)}"),
+            Text(f"Finds: {state.get('finds', 0)}"),
+            Text("Events: " + ",".join(state.get("events", []))),
+            TextInput("filter", value=state.get("filter", ""), placeholder="Filter rows", on_change="filter",
+                      autofocus=True, on_cancel="" if plain else "cancel"),
+            SelectList([ListItem(key, f"Row {key}") for key in ("a", "b", "c")], key="rows", initial_selection="a"),
+        ],
+        key="keyboard", title="Keyboard",
+        actions=[Action("open", "Open", selected_list="rows"), Action("close", "Close")],
+        on_find=None if plain else "find",
+        keys=[] if plain else KEYBOARD_KEYS,
+    )
+
+
 def view():
+    if state.get("keyboard", False):
+        return _keyboard()
     if state.get("task_board", False):
         return _task_board()
     if state.get("task_outline", False):

@@ -18,7 +18,7 @@ from plexi_sdk._adapter import _encode_uitree
 from plexi_sdk._v3_delta import child_refs
 from plexi_sdk.ui import (
     Action, Button, Column, DataTable, Keyed, Label, ListBadge, ListGroup, ListItem, Markdown, Row,
-    SelectList, Text, ViewRoot,
+    SelectList, Text, TextInput, ViewRoot,
 )
 
 GOLDEN = Path(__file__).resolve().parent / "golden" / "rows"
@@ -52,6 +52,7 @@ CASES = {
     # JSON must carry each of them (plugin_check's headless frame test).
     "outline_primitives": lambda: ViewRoot([
         Row([Button("Ready", "chip:ready", selected=True), Button("Blocked", "chip:blocked")]),
+        TextInput("filter", placeholder="Filter", autofocus=True, on_cancel="leave-filter"),
         SelectList(groups=[
             ListGroup("run", "Running", [
                 ListItem("a", "Task A", "detail", actions=[Action("open", "Open"),
@@ -63,7 +64,8 @@ CASES = {
         ], key="tasks", initial_selection="a", on_selection_change="select", shortcuts={"x": "done"}),
     ], key="board", title="Board", subtitle="Outline",
        detail=[Markdown("# Task A\n\nBody")],
-       actions=[Action("open-selected", "Open", selected_list="tasks")]),
+       actions=[Action("open-selected", "Open", selected_list="tasks")],
+       on_find="find", keys=[("j", "down"), (["cmd", "f"], "find")]),
 }
 
 

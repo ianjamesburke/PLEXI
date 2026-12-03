@@ -8,7 +8,8 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Action, Alignment, BadgeColor, BadgeNode, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
+    Action, Alignment, BadgeColor, BadgeNode, ButtonNode, ButtonStyle, ColumnNode, Effect, FooterKeyEntry, IndexedNode,
+    InputEvent,
     Justify, ListBadge, ListGroup, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
     TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
@@ -41,6 +42,13 @@ struct Counter {
     chips: Option<Vec<&'static str>>,
     markdown: bool,
     task_rows: bool,
+    /// `keyboard` mode: `Some(plain)`, where `plain` drops on_cancel, on_find
+    /// and keys; `None` in every other mode. The filter is `board_filter`.
+    keyboard: Option<bool>,
+    cancels: u32,
+    finds: u32,
+    /// Every action and key event the `keyboard` view received.
+    events: Vec<String>,
 }
 
 const CHIPS: [&str; 3] = ["Running", "Ready", "Blocked"];
@@ -97,6 +105,10 @@ impl Counter {
             board_short: false,
             board_filter: String::new(),
             changes: 0,
+            keyboard: None,
+            cancels: 0,
+            finds: 0,
+            events: Vec::new(),
         }
     }
 
@@ -111,6 +123,22 @@ impl Counter {
     }
 
     fn handle(&mut self, event: InputEvent) -> Vec<Effect> {
+        if self.keyboard.is_some() {
+            match event {
+                InputEvent::UiValueChange(change) if change.handler_id == "filter" => self.board_filter = change.value,
+                InputEvent::UiAction(action) => {
+                    match action.handler_id.as_str() {
+                        "cancel" => self.cancels += 1,
+                        "find" => self.finds += 1,
+                        _ => {}
+                    }
+                    self.events.push(format!("a:{}", action.handler_id));
+                }
+                InputEvent::Key(key) if key.pressed => self.events.push(format!("k:{}", key.key)),
+                _ => {}
+            }
+            return vec![];
+        }
         if let Some(on) = self.chips.as_mut() {
             if let InputEvent::UiAction(action) = event {
                 if let Some(chip) = CHIPS.iter().find(|chip| action.handler_id == format!("chip:{chip}")) {
@@ -278,6 +306,7 @@ impl Counter {
                 id: "bound-open".into(), label: "Open selection".into(),
                 unavailable_reason: None, selected_list: Some("grants".into()), selected_only: false,
             }] } else { vec![] },
+            on_find: None, keys: Vec::new(),
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -314,6 +343,8 @@ impl Counter {
                 selected_list: None,
                 selected_only: false,
             }],
+            on_find: None,
+            keys: Vec::new(),
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -335,6 +366,7 @@ impl Counter {
             self.node("body", UiNodeData::TextInput(TextInputNode {
                 value: body, placeholder: "Write a note".into(), on_change: "body".into(),
                 on_submit: "commit".into(), password: false, autofocus: false, multiline: true,
+                on_cancel: None,
             })),
         ];
         let root = self.node("root", UiNodeData::Column(ColumnNode {
@@ -454,6 +486,7 @@ impl Counter {
         let body = nodes.iter().map(|node| node.id).collect();
         let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
             title: Some("Task outline".into()), subtitle: None, body, detail: Vec::new(), actions: Vec::new(),
+            on_find: None, keys: Vec::new(),
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -537,6 +570,7 @@ impl Counter {
         let filter = self.node("filter", UiNodeData::TextInput(TextInputNode {
             value: self.board_filter.clone(), placeholder: "Filter tasks".into(), on_change: "filter".into(),
             on_submit: String::new(), password: false, autofocus: false, multiline: false,
+            on_cancel: None,
         }));
         let list = self.node("tasks", UiNodeData::SelectList(SelectList {
             items,
@@ -578,6 +612,8 @@ impl Counter {
                     selected_list: None, selected_only: false,
                 },
             ],
+            on_find: None,
+            keys: Vec::new(),
         }));
         let root_id = root.id;
         let mut nodes = buttons;
@@ -587,7 +623,57 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    /// `keyboard`: an autofocus filter field, a keyed list, on_find and a keys
+    /// footer beside two actions; the view node-click-probe shows.
+    fn keyboard_tree(&mut self, plain: bool) -> UiTree {
+        self.next_id = 0;
+        let mut nodes = vec![
+            self.text("filter-label", format!("Filter: {}", self.board_filter)),
+            self.text("cancels", format!("Cancels: {}", self.cancels)),
+            self.text("finds", format!("Finds: {}", self.finds)),
+            self.text("events", format!("Events: {}", self.events.join(","))),
+        ];
+        nodes.push(self.node("filter", UiNodeData::TextInput(TextInputNode {
+            value: self.board_filter.clone(), placeholder: "Filter rows".into(), on_change: "filter".into(),
+            on_submit: "filter".into(), password: false, autofocus: true, multiline: false,
+            on_cancel: (!plain).then(|| "cancel".into()),
+        })));
+        nodes.push(self.node("rows", UiNodeData::SelectList(SelectList {
+            items: ["a", "b", "c"].into_iter().map(|key| ListItem {
+                key: key.into(), label: format!("Row {key}"), detail: None, actions: vec![],
+                status: None, badges: Vec::new(), parent: None, group: None, folded: false,
+            }).collect(),
+            groups: Vec::new(),
+            initial_selection: Some("a".into()),
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        })));
+        let action = |id: &str, label: &str, list: Option<&str>| Action {
+            id: id.into(), label: label.into(), unavailable_reason: None,
+            selected_list: list.map(Into::into), selected_only: false,
+        };
+        let keys = [("j", "down"), ("k", "up"), ("cmd+f", "find"), ("esc", "leave field")]
+            .into_iter()
+            .map(|(key, description)| FooterKeyEntry { keys: vec![key.into()], description: description.into() })
+            .collect();
+        let root = self.node("keyboard", UiNodeData::ViewRoot(ViewRoot {
+            title: Some("Keyboard".into()),
+            subtitle: None,
+            body: nodes.iter().map(|node| node.id).collect(),
+            detail: Vec::new(),
+            actions: vec![action("open", "Open", Some("rows")), action("close", "Close", None)],
+            on_find: (!plain).then(|| "find".into()),
+            keys: if plain { Vec::new() } else { keys },
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if let Some(plain) = self.keyboard {
+            return self.keyboard_tree(plain);
+        }
         if self.task_board {
             return self.task_board_tree();
         }
@@ -727,6 +813,9 @@ impl Guest for Component {
             counter.task_board =
                 args.first().is_some_and(|arg| arg == "task-board" || arg == "task-board-short");
             counter.board_short = args.first().is_some_and(|arg| arg == "task-board-short");
+            if args.first().is_some_and(|arg| arg == "keyboard") {
+                counter.keyboard = Some(args.get(1).is_some_and(|arg| arg == "plain"));
+            }
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }

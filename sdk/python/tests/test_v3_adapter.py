@@ -182,6 +182,7 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
         "password": False,
         "autofocus": False,
         "multiline": False,
+        "on_cancel": None,
     }
     assert nodes[2]["data"] == {"type": "ListView", "items": [3, 5]}
     assert [nodes[i]["data"]["selected"] for i in (3, 5)] == [False, True]

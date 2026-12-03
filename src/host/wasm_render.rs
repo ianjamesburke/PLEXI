@@ -13,8 +13,8 @@ use crate::ui::style;
 use crate::ui::theme::Colors;
 
 use super::wasm_view::bindings::plexi::platform::types::{
-    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode,
-    UiActionEvent, UiValueChangeEvent,
+    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextInputNode,
+    TextNode, UiActionEvent, UiValueChangeEvent,
 };
 use super::wasm_view::{
     Alignment, BadgeColor, ButtonStyle, Color, IndexedNode, Justify, ListSelections, UiNodeData,
@@ -1949,6 +1949,52 @@ fn render_row_node(
     });
 }
 
+/// Escape leaving a declarative `TextInput` (stint 2033). Key dispatch notes
+/// the pane whose focused field this pass's bare Escape left; the field that
+/// lost focus in that pass is the one left. It sends `on_cancel` once, and an
+/// `autofocus` field is latched off the pane's default surface. The latch
+/// holds while the field draws every pass with `autofocus`; a pass that draws
+/// it without `autofocus`, or a pass without it, ends it. Returns whether the
+/// latch holds.
+fn text_input_escape(
+    ui: &egui::Ui,
+    key: crate::ui::focus::SurfaceKey,
+    node: u32,
+    ti: &TextInputNode,
+    resp: &egui::Response,
+    in_row_measure: bool,
+    out: &mut RenderResult,
+) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let latch_id = resp.id.with("plexi_escape_latch");
+    let handled_id = resp.id.with("plexi_escape_handled");
+    let escaped = !(in_row_measure || ui.is_sizing_pass())
+        && matches!(key, crate::ui::focus::SurfaceKey::Pane(pane)
+            if crate::app::input_owner::text_input_escaped_this_pass(ctx, pane))
+        && resp.lost_focus()
+        && ctx.data(|d| d.get_temp::<u64>(handled_id)) != Some(pass);
+    if escaped {
+        ctx.data_mut(|d| d.insert_temp(handled_id, pass));
+        log::info!(
+            "l1_text_input: Escape left the field pane={key:?} node={node} on_cancel={} autofocus_latched={}",
+            ti.on_cancel.as_deref().map_or_else(|| "none".to_owned(), crate::host::guest_text::shown),
+            ti.autofocus
+        );
+        if let Some(on_cancel) = &ti.on_cancel {
+            out.actions.push(on_cancel.clone());
+        }
+    }
+    let held = ctx.data(|d| d.get_temp::<u64>(latch_id)).is_some_and(|seen| seen + 1 >= pass);
+    if ti.autofocus && (escaped || held) {
+        ctx.data_mut(|d| d.insert_temp(latch_id, pass));
+        true
+    } else {
+        ctx.data_mut(|d| d.remove::<u64>(latch_id));
+        false
+    }
+}
+
 fn render_node(
     ui: &mut egui::Ui,
     env: TreeRenderEnv<'_>,
@@ -2090,12 +2136,16 @@ fn render_node_inner(
                 (resp, submitted)
             };
             if let Some(key) = surface_key {
+                let dismissed = text_input_escape(ui, key, id, ti, &resp, in_row_measure, out);
                 // `autofocus` declares this field the pane's default text
                 // surface: the reconciler focuses it when the pane owns input
                 // and holds no focused surface, so a plugin that reveals an
                 // entry form gets a live cursor with no imperative focus
                 // command and no key-routing code of its own (stint 0674).
-                if ti.autofocus {
+                // A field the user left with Escape stays a plain surface
+                // until it leaves the tree or autofocus goes false then true
+                // (stint 2033), or it would take every key straight back.
+                if ti.autofocus && !dismissed {
                     // Edge-triggered: one line the first time this widget id
                     // claims the pane default, so a duplicate registration for
                     // one node in one frame is visible in the log.
@@ -3001,6 +3051,7 @@ mod tests {
                         password: false,
                         autofocus: false,
                         multiline: false,
+                        on_cancel: None,
                     }),
                 ),
             ],
@@ -5847,6 +5898,7 @@ mod tests {
                         password: false,
                         autofocus,
                         multiline: false,
+                        on_cancel: None,
                     }),
                 )],
             };

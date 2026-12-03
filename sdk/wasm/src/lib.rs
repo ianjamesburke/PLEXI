@@ -290,6 +290,7 @@ pub mod ui {
             password: false,
             autofocus: false,
             multiline: false,
+            on_cancel: None,
         }
     }
 
@@ -372,6 +373,8 @@ pub mod ui {
         /// and under it when narrow; the host picks the width, and Ctrl+D and
         /// Ctrl+U scroll it by half a page.
         /// A root action's `selected_list` binds its input to that list's selection.
+        /// `on_find` names the action Cmd+F sends while the view is focused;
+        /// `keys` is drawn by the host as a key footer beside the actions.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
             self.push(key, UiNodeData::ViewRoot(root))
         }
@@ -498,6 +501,12 @@ pub mod ui {
         ) -> u32 {
             let node = text_input_node(value, placeholder, on_change, on_submit);
             self.push(key, UiNodeData::TextInput(TextInputNode { autofocus: true, ..node }))
+        }
+
+        /// A text input from its full record, for fields that set `on_cancel`:
+        /// Escape leaves the focused field and sends `ui-action(on_cancel)`.
+        pub fn text_input_with(&mut self, key: impl Into<String>, node: TextInputNode) -> u32 {
+            self.push(key, UiNodeData::TextInput(node))
         }
 
         /// A multi-line editor: Enter fires `on_submit`, Shift+Enter inserts a
