@@ -4430,6 +4430,84 @@ mod tests {
         assert!(!path.exists(), "the ordinary close reclaimed it");
     }
 
+    /// Run saved command `wt` = `pane new --tab [--no-focus] --worktree
+    /// <branch>`, then `on_load` = `pane name Ready`, from a focused
+    /// terminal, to its end. Returns the invoker and the checkout's pane.
+    fn run_worktree_command(h: &mut HostHarness, branch: &str, no_focus: bool) -> (u64, u64) {
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        let invoker = h.add_focused_terminal();
+        let flag = if no_focus { " --no-focus" } else { "" };
+        h.write_saved_command_fixture(
+            "wt",
+            toml::Table::from_iter([
+                (
+                    "steps".into(),
+                    vec![format!("pane new --tab{flag} --worktree {branch}")].into(),
+                ),
+                ("on_load".into(), vec!["pane name Ready".to_string()].into()),
+            ]),
+        );
+        h.app.queue_user_command("wt", None);
+        h.app.drain_pending_user_commands();
+        let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        while !h.app.user_command_runs.is_empty() {
+            assert!(start.elapsed() < limit, "run unfinished after {limit:?}");
+            h.run_hidden_frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            h.app.command_toasts.get("wt").is_none(),
+            "{:?}",
+            h.app.command_toasts.get("wt")
+        );
+        let pane = *h
+            .app
+            .pane_worktrees
+            .keys()
+            .next()
+            .expect("the step opened a pane in its checkout");
+        (invoker, pane)
+    }
+
+    fn terminal_name(h: &HostHarness, pane: u64) -> Option<String> {
+        h.app
+            .windows
+            .iter()
+            .find_map(|window| window.panes.get(&pane))
+            .and_then(crate::host::pane::Pane::as_terminal)
+            .and_then(|terminal| terminal.name.clone())
+    }
+
+    /// Review 2 of PR 3495: a `pane new --tab --worktree` step focuses its
+    /// pane at install, in the drain call that resumes the run with no input
+    /// between, so `on_load` acts for it.
+    #[test]
+    fn on_load_after_pane_new_worktree_acts_for_the_checkout_pane() {
+        let mut h = HostHarness::new();
+        let branch = unique_branch("wt-focus");
+        let (invoker, pane) = run_worktree_command(&mut h, &branch, false);
+        assert_eq!(h.app.focused_pane_id(), Some(pane));
+        assert_eq!(terminal_name(&h, pane).as_deref(), Some("Ready"));
+        assert_ne!(terminal_name(&h, invoker).as_deref(), Some("Ready"));
+        h.app.close_pane_by_id(pane);
+    }
+
+    /// Review 2 of PR 3495: `pane new --no-focus --worktree` leaves the run
+    /// on its pane.
+    #[test]
+    fn on_load_after_pane_new_no_focus_worktree_stays_on_the_invoking_pane() {
+        let mut h = HostHarness::new();
+        let branch = unique_branch("wt-nofocus");
+        let (invoker, pane) = run_worktree_command(&mut h, &branch, true);
+        assert_eq!(h.app.focused_pane_id(), Some(invoker));
+        assert_eq!(terminal_name(&h, invoker).as_deref(), Some("Ready"));
+        assert_ne!(terminal_name(&h, pane).as_deref(), Some("Ready"));
+        h.app.close_pane_by_id(pane);
+    }
+
     /// Stint 1960: while a worker holds a checkout, logic passes keep running
     /// and keep answering other requests; the launch answers once released.
     #[test]

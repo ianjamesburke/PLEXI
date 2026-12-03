@@ -329,6 +329,10 @@ struct StepFrame {
     current: Option<String>,
     /// The pane the frame's steps act for unless a step names another.
     pane: Option<u64>,
+    /// The command's main steps: they act for the invoking pane throughout,
+    /// as under `plexi run` and `PLEXI_PANE_ID`. Every `on_load` frame
+    /// follows the focus its own steps move.
+    anchored: bool,
     after: AfterFrame,
 }
 
@@ -350,10 +354,10 @@ pub(crate) struct UserCommandRun {
     parked: Option<ParkedStep>,
     /// The output of the last step that printed anything.
     last_output: Option<String>,
-    /// The pane the run acts for: the one it was started on, then the last
-    /// pane a step opened and focused, or focused. Carried here, never read
-    /// from focus when a step resumes, so a run acts for its own pane
-    /// wherever the person moved focus meanwhile.
+    /// The pane the run's `on_load` steps act for: the one it was started
+    /// on, then wherever a step of its own last moved focus. Carried here,
+    /// never read from focus when a step resumes, so a run acts for its own
+    /// pane wherever the person moved focus meanwhile.
     pane: Option<u64>,
 }
 
@@ -381,6 +385,7 @@ impl UserCommandRun {
                 next: 0,
                 current: None,
                 pane,
+                anchored: true,
                 after,
             }],
             parked: None,
@@ -424,6 +429,7 @@ impl UserCommandRun {
                         next: 0,
                         current: None,
                         pane: self.pane,
+                        anchored: false,
                         after: AfterFrame::Finish,
                     }),
                     Some(AfterFrame::ParentStep) => exit = Some(StepExit::ok()),
@@ -460,10 +466,12 @@ impl UserCommandRun {
         }
     }
 
-    /// From now on the run, and the frame it is in, act for `pane`.
+    /// A step moved focus to `pane`: the run's `on_load` steps act for it
+    /// from now on, and so does the frame it is in unless that frame is the
+    /// command's main steps.
     fn act_for(&mut self, pane: Option<u64>) {
         self.pane = pane;
-        if let Some(frame) = self.frames.last_mut() {
+        if let Some(frame) = self.frames.last_mut().filter(|frame| !frame.anchored) {
             frame.pane = pane;
         }
     }
@@ -607,6 +615,7 @@ impl PlexiApp {
                         next: 0,
                         current: None,
                         pane,
+                        anchored: false,
                         after: AfterFrame::ParentStep,
                     });
                     None

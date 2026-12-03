@@ -4961,19 +4961,147 @@ default = true
         });
     }
 
-    /// Review 2 of PR 3495, finding 4: inside `on_load`, a step that moves
-    /// focus moves the pane the next step acts for.
+    /// The boundary of which pane a saved command's steps act for, pinned in
+    /// one place (Ian, PR 3495 review 2). Main steps act for the invoking
+    /// pane throughout, as under `plexi run` and `PLEXI_PANE_ID`, so
+    /// `pane focus B` then `pane name Ready` names the invoker. The same two
+    /// steps in `on_load` name B: `on_load` follows the focus its own steps
+    /// move.
     #[test]
-    fn an_on_load_step_that_focuses_a_pane_is_followed_by_the_next_step() {
-        let mut h = crate::testing::HostHarness::new();
-        let (a, b) = side_by_side(&mut h);
-        run_steps_then_on_load(
-            &mut h,
-            vec!["pane name Start".into()],
-            vec![format!("pane focus {b}"), "pane name Ready".into()],
+    fn main_steps_act_for_the_invoker_while_on_load_follows_the_focus_its_steps_move() {
+        let steps = |b: u64| vec![format!("pane focus {b}"), "pane name Ready".to_string()];
+
+        let mut main = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut main);
+        run_steps_then_on_load(&mut main, steps(b), Vec::new());
+        assert_eq!(main.app.focused_pane_id(), Some(b));
+        assert_eq!(view_title(&main, a).as_deref(), Some("Ready"), "main steps name the invoker");
+        assert_ne!(view_title(&main, b).as_deref(), Some("Ready"));
+
+        let mut on_load = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut on_load);
+        run_steps_then_on_load(&mut on_load, vec!["pane name Start".into()], steps(b));
+        assert_eq!(view_title(&on_load, a).as_deref(), Some("Start"));
+        assert_eq!(view_title(&on_load, b).as_deref(), Some("Ready"), "on_load follows to b");
+    }
+
+    fn pane_title(h: &crate::testing::HostHarness, pane: u64) -> Option<String> {
+        match h.app.windows.iter().find_map(|window| window.panes.get(&pane))? {
+            crate::host::pane::Pane::Terminal(terminal) => terminal.name.clone(),
+            crate::host::pane::Pane::View(view) => Some(view.name.clone()),
+            crate::host::pane::Pane::Portal(_) => None,
+        }
+    }
+
+    fn open_panes(h: &crate::testing::HostHarness) -> Vec<u64> {
+        h.app
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.keys().copied())
+            .collect()
+    }
+
+    /// Start saved command `boot` (`steps`, then `on_load` = `pane name
+    /// Ready`) from the focused terminal; returns that terminal and the
+    /// panes open before the run.
+    fn start_boot_run(h: &mut crate::testing::HostHarness, steps: Vec<String>) -> (u64, Vec<u64>) {
+        let invoker = h.add_focused_terminal();
+        let before = open_panes(h);
+        h.write_saved_command_fixture(
+            "boot",
+            toml::Table::from_iter([
+                ("steps".into(), steps.into()),
+                ("on_load".into(), vec!["pane name Ready".to_string()].into()),
+            ]),
         );
-        assert_eq!(view_title(&h, a).as_deref(), Some("Start"));
-        assert_eq!(view_title(&h, b).as_deref(), Some("Ready"), "renamed {a} instead");
+        h.app.queue_user_command("boot", None);
+        h.app.drain_pending_user_commands();
+        (invoker, before)
+    }
+
+    fn new_pane(h: &crate::testing::HostHarness, before: &[u64]) -> u64 {
+        let opened: Vec<u64> = open_panes(h)
+            .into_iter()
+            .filter(|pane| !before.contains(pane))
+            .collect();
+        assert_eq!(opened.len(), 1, "the step opened one pane: {opened:?}");
+        opened[0]
+    }
+
+    /// The agent's pane reports ready, and the run finishes.
+    fn boot_agent(h: &mut crate::testing::HostHarness, pane: u64) {
+        assert_eq!(h.app.user_command_runs.len(), 1, "the run waits for the boot");
+        h.inject_ipc(
+            serde_json::from_value(serde_json::json!({
+                "type": "set_agent_state", "pane_id": pane, "state": "idle",
+                "agent": "test-agent", "event": "Stop"
+            }))
+            .unwrap(),
+        );
+        frames_until(h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert!(h.app.command_toasts.get("boot").is_none(), "{:?}", h.app.command_toasts.get("boot"));
+    }
+
+    /// Review 2 of PR 3495: `pane new --agent` focuses the new pane when it
+    /// is sent and answers once the agent boots. A person focusing another
+    /// pane during the boot does not move the run: `on_load` names the
+    /// agent's pane.
+    #[test]
+    fn on_load_after_pane_new_agent_acts_for_the_agent_pane_whatever_is_focused_during_its_boot() {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, before) =
+            start_boot_run(&mut h, vec!["pane new --tab --agent test-agent".into()]);
+        let agent = new_pane(&h, &before);
+        assert_eq!(h.app.focused_pane_id(), Some(agent));
+        h.focus_pane(invoker);
+        boot_agent(&mut h, agent);
+        assert_eq!(pane_title(&h, agent).as_deref(), Some("Ready"));
+        assert_ne!(pane_title(&h, invoker).as_deref(), Some("Ready"));
+    }
+
+    /// Review 2 of PR 3495, a recorded choice: an answer that arrives later
+    /// is followed when the pane it names holds focus then. So a person who
+    /// focuses a `--no-focus` agent pane during its boot makes the run
+    /// follow it, though the step itself never moved focus.
+    #[test]
+    fn a_person_focusing_a_no_focus_agent_pane_during_its_boot_makes_the_run_follow_it() {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, before) =
+            start_boot_run(&mut h, vec!["pane new --tab --no-focus --agent test-agent".into()]);
+        let agent = new_pane(&h, &before);
+        assert_eq!(h.app.focused_pane_id(), Some(invoker), "--no-focus kept focus");
+        h.focus_pane(agent);
+        boot_agent(&mut h, agent);
+        assert_eq!(pane_title(&h, agent).as_deref(), Some("Ready"));
+    }
+
+    /// Run `boot` with one `pane new` step to its end; true when `on_load`
+    /// named the invoker.
+    fn on_load_named_the_invoker(step: &str) -> bool {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, _) = start_boot_run(&mut h, vec![step.to_string()]);
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert!(h.app.command_toasts.get("boot").is_none(), "{:?}", h.app.command_toasts.get("boot"));
+        let named = pane_title(&h, invoker).as_deref() == Some("Ready");
+        assert_eq!(named, h.app.focused_pane_id() == Some(invoker), "{step}");
+        named
+    }
+
+    /// Review 2 of PR 3495: `pane new --no-focus` leaves the run on its
+    /// pane, so `on_load` acts for the invoker; without it a tab takes focus
+    /// and `on_load` follows. A split keeps focus on the pane it splits from
+    /// (`keep_focus` when the request names its origin, stint 1632), and a
+    /// saved command's split is from the invoking pane, so `on_load` stays
+    /// on the invoker there too, as on alpha.
+    #[test]
+    fn on_load_after_pane_new_stays_on_the_invoker_unless_the_new_pane_took_focus() {
+        assert!(on_load_named_the_invoker("pane new --tab --no-focus"));
+        assert!(!on_load_named_the_invoker("pane new --tab"));
+        assert!(on_load_named_the_invoker("pane new --right"));
     }
 
     /// Review 2 of PR 3495: `pane focus --back` that lands in another window
