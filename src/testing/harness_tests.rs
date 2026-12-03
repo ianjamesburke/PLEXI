@@ -10355,70 +10355,195 @@ fn tap_keyboard_quit(h: &mut HostHarness) {
     });
 }
 
-fn answer_keyboard_quit_editor_prompt(h: &mut HostHarness, answer: egui::Key) {
-    tap_keyboard_quit(h);
-    h.run_frames(2);
+/// Cmd+Q until the first unsaved-editor prompt opens: three presses with the
+/// quit confirmation on, one with it off (stint 1924).
+fn open_keyboard_quit_editor_prompt(h: &mut HostHarness) {
+    let presses = if h.app.confirm_quit() { 3 } else { 1 };
+    for press in 1..=presses {
+        assert_ne!(
+            h.app.focus_stack.top(),
+            Some(crate::app::FocusKind::UnsavedChanges),
+            "no save prompt before press {press}"
+        );
+        tap_keyboard_quit(h);
+        h.run_frames(2);
+    }
     assert_eq!(
         h.app.focus_stack.top(),
         Some(crate::app::FocusKind::UnsavedChanges)
     );
     assert!(!h.app.quit_coordinator.is_active());
     assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
+}
+
+fn answer_editor_prompt(h: &mut HostHarness, answer: egui::Key) {
     let modifiers = if answer == egui::Key::S {
         egui::Modifiers::COMMAND
     } else {
         egui::Modifiers::NONE
     };
+    // No frames after: an accepted quit would run the real exit.
     h.press_key(answer, modifiers);
+}
+
+fn answer_keyboard_quit_editor_prompt(h: &mut HostHarness, answer: egui::Key) {
+    open_keyboard_quit_editor_prompt(h);
+    answer_editor_prompt(h, answer);
 }
 
 fn disable_quit_confirmation(h: &mut HostHarness) {
     // Navigating to the dirty editor reloads config from the test profile.
-    std::fs::write(h.profile_dir().join("config.toml"), "confirm_quit = false\n").unwrap();
+    std::fs::write(
+        h.profile_dir().join("config.toml"),
+        "confirm_quit = false\n",
+    )
+    .unwrap();
     h.app.reload_config();
 }
 
-#[test]
-fn keyboard_quit_saves_editor_then_requires_normal_confirmation() {
-    let (_dir, path, mut h, pane) = unsaved_editor_fixture();
-    h.app.config.confirm_quit = Some(true);
-    tap_keyboard_quit(&mut h);
-    let clean_quit_count = h.app.quit_coordinator.keyboard_presses();
-    assert_eq!(clean_quit_count, 1);
-    h.app.quit_coordinator.age_keyboard_presses(std::time::Duration::from_secs(2));
-    h.run_frames(1);
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
-
-    h.text_editor_mut(pane).test_set_unsaved("unsaved edits");
-    answer_keyboard_quit_editor_prompt(&mut h, egui::Key::S);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "unsaved edits");
-    assert!(
-        !h.app.quit_coordinator.is_active(),
-        "Save must wait for the normal quit confirmation"
+/// Opens a second text editor beside the fixture's, returning its file and pane.
+fn open_second_editor(h: &mut HostHarness, dir: &std::path::Path) -> (std::path::PathBuf, PaneId) {
+    let path = dir.join("other.txt");
+    std::fs::write(&path, "original bytes\n").unwrap();
+    let existing_panes = h.state().open_panes;
+    h.app.open_builtin_view_pane(
+        Box::new(crate::app::text_editor_view::TextEditorView::new(
+            path.clone(),
+        )),
+        crate::app::permissions::PluginPermissions::builtin(),
+        dir.to_path_buf(),
+        None,
+        Some("split_h"),
+        None,
     );
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), clean_quit_count);
-    tap_keyboard_quit(&mut h);
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 2);
-    assert!(!h.app.quit_coordinator.is_active());
-    tap_keyboard_quit(&mut h);
-    assert!(h.app.quit_coordinator.is_active());
+    let pane = h
+        .state()
+        .open_panes
+        .into_iter()
+        .find(|id| !existing_panes.contains(id))
+        .expect("the second editor opens a new pane");
+    h.run_frames(2);
+    (path, pane)
 }
 
 #[test]
-fn keyboard_quit_discards_editor_then_requires_normal_confirmation() {
-    let (_dir, path, mut h, pane) = unsaved_editor_fixture();
+fn keyboard_quit_asks_about_unsaved_editors_only_after_the_third_press() {
+    for (answer, expected) in [
+        (egui::Key::S, "unsaved edits"),
+        (egui::Key::D, "original bytes\n"),
+    ] {
+        let (_dir, path, mut h, pane) = unsaved_editor_fixture();
+        h.app.config.confirm_quit = Some(true);
+        h.text_editor_mut(pane).test_set_unsaved("unsaved edits");
+        tap_keyboard_quit(&mut h);
+        h.run_frames(2);
+        assert_eq!(h.app.quit_coordinator.keyboard_presses(), 1);
+        assert!(
+            h.app.focus_stack.is_empty(),
+            "one Cmd+Q opens no save prompt"
+        );
+        // The press window lapses: a lone Cmd+Q leaves nothing behind.
+        h.app
+            .quit_coordinator
+            .age_keyboard_presses(std::time::Duration::from_secs(2));
+        h.run_frames(1);
+        assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
+
+        answer_keyboard_quit_editor_prompt(&mut h, answer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(
+            h.app.quit_coordinator.is_active(),
+            "answering the last prompt quits; answer={answer:?}"
+        );
+    }
+}
+
+#[test]
+fn keyboard_quit_cascades_through_every_unsaved_editor() {
+    let (dir, path, mut h, pane) = unsaved_editor_fixture();
     h.app.config.confirm_quit = Some(true);
-    h.text_editor_mut(pane).test_set_unsaved("unsaved edits");
+    let (other_path, other_pane) = open_second_editor(&mut h, dir.path());
+    h.text_editor_mut(pane).test_set_unsaved("edited");
+    h.text_editor_mut(other_pane).test_set_unsaved("edited");
+
+    open_keyboard_quit_editor_prompt(&mut h);
+    let first = h
+        .app
+        .focused_pane_id()
+        .expect("the prompt focuses its editor");
+    answer_editor_prompt(&mut h, egui::Key::S);
+    h.run_frames(2);
+    let second = h
+        .app
+        .focused_pane_id()
+        .expect("the next prompt focuses its editor");
+    assert_ne!(
+        first, second,
+        "the second prompt belongs to the other editor"
+    );
+    assert_eq!(
+        h.app.focus_stack.top(),
+        Some(crate::app::FocusKind::UnsavedChanges)
+    );
+    assert!(!h.app.quit_coordinator.is_active());
+    answer_editor_prompt(&mut h, egui::Key::D);
+    assert!(h.app.quit_coordinator.is_active(), "the last answer quits");
+    let (saved, discarded) = if first == pane {
+        (&path, &other_path)
+    } else {
+        (&other_path, &path)
+    };
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "edited");
+    assert_eq!(
+        std::fs::read_to_string(discarded).unwrap(),
+        "original bytes\n"
+    );
+}
+
+#[test]
+fn keyboard_quit_cancel_at_the_second_prompt_keeps_both_editors_open() {
+    let (dir, path, mut h, pane) = unsaved_editor_fixture();
+    h.app.config.confirm_quit = Some(true);
+    let (other_path, other_pane) = open_second_editor(&mut h, dir.path());
+    h.text_editor_mut(pane).test_set_unsaved("edited");
+    h.text_editor_mut(other_pane).test_set_unsaved("edited");
+
     answer_keyboard_quit_editor_prompt(&mut h, egui::Key::D);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original bytes\n");
-    assert!(!h.text_editor_mut(pane).open_buffer().dirty);
+    h.run_frames(2);
+    assert_eq!(
+        h.app.focus_stack.top(),
+        Some(crate::app::FocusKind::UnsavedChanges)
+    );
+    let second = h.app.focused_pane_id().unwrap();
+    answer_editor_prompt(&mut h, egui::Key::Escape);
+    h.run_frames(2);
+    assert!(h.app.focus_stack.is_empty());
     assert!(!h.app.quit_coordinator.is_active());
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 1);
+    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
+    assert!(h.app.windows[0].panes.contains_key(&pane));
+    assert!(h.app.windows[0].panes.contains_key(&other_pane));
+    let (second_path, first_pane) = if second == pane {
+        (&path, other_pane)
+    } else {
+        (&other_path, pane)
+    };
+    assert!(!h.text_editor_mut(first_pane).open_buffer().dirty);
+    let buffer = h.text_editor_mut(second).open_buffer();
+    assert!(buffer.dirty, "the cancelled editor keeps its changes");
+    assert_eq!(buffer.text, "edited");
+    assert_eq!(
+        std::fs::read_to_string(second_path).unwrap(),
+        "original bytes\n"
+    );
+
     tap_keyboard_quit(&mut h);
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 2);
-    assert!(!h.app.quit_coordinator.is_active());
-    tap_keyboard_quit(&mut h);
-    assert!(h.app.quit_coordinator.is_active());
+    h.run_frames(2);
+    assert_eq!(
+        h.app.quit_coordinator.keyboard_presses(),
+        1,
+        "a new quit starts at one press"
+    );
+    assert!(h.app.focus_stack.is_empty());
 }
 
 #[test]
@@ -10438,28 +10563,29 @@ fn keyboard_quit_cancel_at_editor_prompt_keeps_dirty_editor_open() {
 }
 
 #[test]
-fn keyboard_quit_cancel_at_normal_confirmation_keeps_resolved_editor_open() {
-    for (answer, expected) in [
-        (egui::Key::S, "unsaved edits"),
-        (egui::Key::D, "original bytes\n"),
-    ] {
-        let (_dir, path, mut h, pane) = unsaved_editor_fixture();
-        h.app.config.confirm_quit = Some(true);
-        h.text_editor_mut(pane).test_set_unsaved("unsaved edits");
-        answer_keyboard_quit_editor_prompt(&mut h, answer);
-        assert_eq!(h.app.quit_coordinator.keyboard_presses(), 1);
-        h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
-        assert!(!h.app.quit_coordinator.is_active());
-        assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
-        assert_eq!(h.app.focused_pane_id(), Some(pane));
-        let buffer = h.text_editor_mut(pane).open_buffer();
-        assert!(!buffer.dirty);
-        assert_eq!(buffer.text, expected);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+fn keyboard_quit_cancel_while_counting_presses_never_prompts() {
+    let (_dir, path, mut h, pane) = unsaved_editor_fixture();
+    h.app.config.confirm_quit = Some(true);
+    h.text_editor_mut(pane).test_set_unsaved("unsaved edits");
+    tap_keyboard_quit(&mut h);
+    tap_keyboard_quit(&mut h);
+    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 2);
+    h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
+    assert!(h.app.focus_stack.is_empty());
+    assert!(!h.app.quit_coordinator.is_active());
+    let buffer = h.text_editor_mut(pane).open_buffer();
+    assert!(buffer.dirty);
+    assert_eq!(buffer.text, "unsaved edits");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original bytes\n");
 
-        tap_keyboard_quit(&mut h);
-        assert_eq!(h.app.quit_coordinator.keyboard_presses(), 1, "a new quit starts at one press");
-    }
+    tap_keyboard_quit(&mut h);
+    assert_eq!(
+        h.app.quit_coordinator.keyboard_presses(),
+        1,
+        "a new quit starts at one press"
+    );
 }
 
 #[test]
@@ -10575,26 +10701,7 @@ fn editor_gate_quit_requires_a_fresh_enter_for_each_dirty_editor() {
     h.ctx
         .options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
     disable_quit_confirmation(&mut h);
-    let other_path = dir.path().join("other.txt");
-    std::fs::write(&other_path, "original bytes\n").unwrap();
-    let existing_panes = h.state().open_panes;
-    h.app.open_builtin_view_pane(
-        Box::new(crate::app::text_editor_view::TextEditorView::new(
-            other_path.clone(),
-        )),
-        crate::app::permissions::PluginPermissions::builtin(),
-        dir.path().to_path_buf(),
-        None,
-        Some("split_h"),
-        None,
-    );
-    let other_pane = h
-        .state()
-        .open_panes
-        .into_iter()
-        .find(|id| !existing_panes.contains(id))
-        .expect("the second editor opens a new pane");
-    h.run_frames(2);
+    let (other_path, other_pane) = open_second_editor(&mut h, dir.path());
     h.text_editor_mut(pane).test_set_unsaved("edited");
     h.text_editor_mut(other_pane).test_set_unsaved("edited");
 

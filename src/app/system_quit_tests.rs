@@ -290,7 +290,18 @@ fn tap_cmd_q(h: &mut HostHarness) {
     h.frame(crate::app::key_str_to_egui_raw_input("cmd+q").expect("Cmd+Q maps to key events"));
 }
 
+/// Three Cmd+Q presses confirm the quit; only then does the first unsaved
+/// editor ask (stint 1924).
 fn cmd_q(h: &mut HostHarness) {
+    for press in 1..=2 {
+        tap_cmd_q(h);
+        h.run_frames(2);
+        assert_eq!(h.app.quit_coordinator.keyboard_presses(), press);
+        assert!(
+            h.app.focus_stack.is_empty(),
+            "no save prompt at press {press}"
+        );
+    }
     tap_cmd_q(h);
     assert!(!h.app.quit_coordinator.is_active());
     h.run_frames(2);
@@ -309,17 +320,13 @@ fn discard(h: &mut HostHarness) {
     h.press_key(egui::Key::D, egui::Modifiers::NONE);
 }
 
-fn confirm_cmd_q(h: &mut HostHarness) {
-    assert!(!h.app.quit_coordinator.is_active());
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 1);
-    tap_cmd_q(h);
-    assert!(!h.app.quit_coordinator.is_active());
-    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 2);
-    tap_cmd_q(h);
+/// The last editor answer quits: the presses already confirmed it.
+fn assert_quit_accepted(h: &HostHarness) {
     assert!(h.app.quit_coordinator.is_active());
+    assert_eq!(h.app.quit_coordinator.keyboard_presses(), 0);
 }
 
-/// The editor answer and the confirmed Cmd+Q must reach the process exit through App::logic.
+/// The confirmed Cmd+Q and the editor answers must reach the process exit through App::logic.
 #[test]
 fn cmd_q_unsaved_answers_resume_quit() {
     const CHILD: &str = "PLEXI_TEST_CMD_Q_UNSAVED_CHILD";
@@ -347,7 +354,7 @@ fn cmd_q_unsaved_answers_resume_quit() {
             assert_eq!(h.app.focused_pane_id(), Some(next));
             discard(&mut h);
         }
-        confirm_cmd_q(&mut h);
+        assert_quit_accepted(&h);
         assert_eq!(
             h.app.quit_coordinator.reason(),
             Some(ExitReason::WindowClosed)
@@ -467,7 +474,7 @@ fn cmd_q_unsaved_failed_save_keeps_the_decision_pending() {
     assert_unsaved_prompt(&h);
     assert!(h.text_editor_mut(pane).open_buffer().dirty);
     discard(&mut h);
-    confirm_cmd_q(&mut h);
+    assert_quit_accepted(&h);
     assert_eq!(
         h.app.quit_coordinator.reason(),
         Some(ExitReason::WindowClosed)

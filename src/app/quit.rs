@@ -809,6 +809,33 @@ impl super::PlexiApp {
         if self.quit_coordinator.confirming_agents() {
             return false;
         }
+        let working = self.working_agent_count();
+        // Cmd+Q confirms before any editor asks about unsaved files (stint
+        // 1924): the working-agent dialog or the third press is the gate, and
+        // the editor prompts that follow carry the quit as already confirmed.
+        let confirmation = match confirmation {
+            UserQuitConfirmation::Keyboard if working == 0 => {
+                if !self.advance_keyboard_quit_confirmation() {
+                    return false;
+                }
+                log::info!(
+                    "quit: keyboard confirmation complete; checking unsaved editors reason={}",
+                    reason.label()
+                );
+                UserQuitConfirmation::Accepted
+            }
+            other => other,
+        };
+        if !self.quit_coordinator.is_active()
+            && !matches!(confirmation, UserQuitConfirmation::Accepted)
+            && working > 0
+        {
+            self.quit_coordinator
+                .go(QuitState::ConfirmingAgents { reason }, "agents are working");
+            trace("confirmation_required");
+            log::info!("quit: confirmation required working_agents={working}");
+            return false;
+        }
         let veto = self.windows.iter_mut().find_map(|window| {
             window.panes.iter_mut().find_map(|(id, pane)| {
                 let view = pane.as_view_mut()?;
@@ -836,21 +863,7 @@ impl super::PlexiApp {
             );
             return false;
         }
-        let working = self.working_agent_count();
-        if !self.quit_coordinator.is_active()
-            && !matches!(confirmation, UserQuitConfirmation::Accepted)
-            && working > 0
-        {
-            self.quit_coordinator
-                .go(QuitState::ConfirmingAgents { reason }, "agents are working");
-            trace("confirmation_required");
-            log::info!("quit: confirmation required working_agents={working}");
-            return false;
-        }
-        match confirmation {
-            UserQuitConfirmation::Keyboard => self.advance_keyboard_quit_confirmation(),
-            UserQuitConfirmation::WorkingAgents | UserQuitConfirmation::Accepted => true,
-        }
+        true
     }
 }
 
