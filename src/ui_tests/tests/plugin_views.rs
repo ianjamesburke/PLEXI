@@ -727,7 +727,8 @@ fn keyed_list_node_click_selects_and_enter_activates() {
         h.harness().key_press(egui::Key::D);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        // Removing the selected row selects the row that took its place.
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         let refused = click(&mut h);
         assert_eq!(refused["delivered"], false);
         assert!(refused["error"].as_str().unwrap().contains("stale"));
@@ -767,7 +768,7 @@ fn keyed_list_keyboard_selection_action_and_refused_update_match_both_runtimes()
         h.harness().key_press(egui::Key::D);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(h.pane_has_label(pane, "Activations: /b"));
     }
 }
@@ -946,8 +947,10 @@ fn keyed_list_fix_round_uses_the_literal_declared_list_key() {
     }
 }
 
+/// Removing the selected row selects the row that took its place, so Enter
+/// acts on that neighbour and never on the removed key.
 #[test]
-fn keyed_list_fix_round_requires_navigation_after_removal() {
+fn keyed_list_fix_round_selects_the_neighbour_after_removal() {
     for native in [true, false] {
         let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
         let pane = keyed_list_fixture(&mut h, native, "normal");
@@ -959,16 +962,11 @@ fn keyed_list_fix_round_requires_navigation_after_removal() {
             h.step();
             wait_for_keyed_list_label(&mut h, pane, label);
         }
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
-        h.harness().key_press(egui::Key::Enter);
-        h.step();
-        h.harness().key_press(egui::Key::ArrowDown);
-        h.step();
-        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(h.pane_has_label(pane, "Activations: "));
         h.harness().key_press(egui::Key::Enter);
         h.step();
-        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /c");
     }
 }
 
@@ -1045,7 +1043,7 @@ fn keyed_list_fix_round_refuses_action_after_selection_callback_removes_item() {
         ));
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(
             capture.lines().iter().any(|line| line.contains("stale or unavailable list action")),
             "expected a target refusal from native={native}",
