@@ -276,6 +276,23 @@ pub mod effects {
 pub mod ui {
     use super::*;
 
+    fn text_input_node(
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        on_change: impl Into<String>,
+        on_submit: impl Into<String>,
+    ) -> TextInputNode {
+        TextInputNode {
+            value: value.into(),
+            placeholder: placeholder.into(),
+            on_change: on_change.into(),
+            on_submit: on_submit.into(),
+            password: false,
+            autofocus: false,
+            multiline: false,
+        }
+    }
+
     /// `Tree::set_justify` was given an id that is not a row or column.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct NotAContainer {
@@ -390,7 +407,8 @@ pub mod ui {
             on_change: impl Into<String>,
             on_submit: impl Into<String>,
         ) -> u32 {
-            self.text_input_with_focus(key, value, placeholder, on_change, on_submit, false)
+            let node = text_input_node(value, placeholder, on_change, on_submit);
+            self.push(key, UiNodeData::TextInput(node))
         }
 
         /// A text input that declares itself its pane's default text surface:
@@ -405,29 +423,23 @@ pub mod ui {
             on_change: impl Into<String>,
             on_submit: impl Into<String>,
         ) -> u32 {
-            self.text_input_with_focus(key, value, placeholder, on_change, on_submit, true)
+            let node = text_input_node(value, placeholder, on_change, on_submit);
+            self.push(key, UiNodeData::TextInput(TextInputNode { autofocus: true, ..node }))
         }
 
-        fn text_input_with_focus(
+        /// A multi-line editor: Enter fires `on_submit`, Shift+Enter inserts a
+        /// newline, and the field fills the space left in its column,
+        /// scrolling its own text. Place it last in its column.
+        pub fn text_input_multiline(
             &mut self,
             key: impl Into<String>,
             value: impl Into<String>,
             placeholder: impl Into<String>,
             on_change: impl Into<String>,
             on_submit: impl Into<String>,
-            autofocus: bool,
         ) -> u32 {
-            self.push(
-                key,
-                UiNodeData::TextInput(TextInputNode {
-                    value: value.into(),
-                    placeholder: placeholder.into(),
-                    on_change: on_change.into(),
-                    on_submit: on_submit.into(),
-                    password: false,
-                    autofocus,
-                }),
-            )
+            let node = text_input_node(value, placeholder, on_change, on_submit);
+            self.push(key, UiNodeData::TextInput(TextInputNode { multiline: true, ..node }))
         }
         pub fn row(
             &mut self,

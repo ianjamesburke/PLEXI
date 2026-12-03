@@ -845,6 +845,43 @@ fn reconcile_text_input_buffer(
     adopt(state)
 }
 
+/// Minimum visible lines of a multiline `TextInput`, even in a short column.
+const MULTILINE_MIN_ROWS: usize = 3;
+
+/// A multiline `TextInput` (stint 1207): fills the width and the height left
+/// in its column, scrolling its own text past that. Plain Enter submits and
+/// keeps focus; Shift+Enter inserts a newline. Returns the editor response
+/// and whether Enter submitted this frame.
+fn show_multiline_text_input(
+    ui: &mut egui::Ui,
+    widget_id: egui::Id,
+    placeholder: &str,
+    buf: &mut String,
+    colors: &crate::ui::theme::Colors,
+) -> (egui::Response, bool) {
+    use crate::ui::text_field::{take_plain_enter, TextArea};
+    let submitted = take_plain_enter(ui.ctx(), widget_id);
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let row_height = ui.fonts_mut(|f| f.row_height(&font_id));
+    let area = TextArea::multiline(widget_id, placeholder)
+        .font(font_id)
+        .enter_submits()
+        .log_name("l1_text_input_multiline");
+    let available = ui.available_height();
+    let area = if available.is_finite() {
+        let margins = 2.0 * f32::from(crate::ui::text_field::FIELD_MARGIN_Y);
+        let rows = ((available - margins) / row_height).floor().max(0.0) as usize;
+        area.rows(rows.max(MULTILINE_MIN_ROWS)).max_height(available)
+    } else {
+        area.rows(MULTILINE_MIN_ROWS)
+    };
+    let resp = area.show(ui, buf, colors);
+    if submitted {
+        log::info!("l1_text_input: multiline Enter submitted id={widget_id:?} chars={}", buf.chars().count());
+    }
+    (resp, submitted)
+}
+
 /// A pointer click on node `id` means exactly what activating its ref means
 /// (`crate::host::node_ref::activation`); a click that activates nothing
 /// (a disabled button, a list without `on_select`) emits nothing.
@@ -2024,10 +2061,16 @@ fn render_node_inner(
                 }
             }
             let mut buf = std::mem::take(&mut state.buf);
-            let resp = crate::ui::text_field::TextField::singleline(widget_id, &ti.placeholder)
-                .password(ti.password)
-                .log_name("l1_text_input")
-                .show(ui, &mut buf, colors);
+            let (resp, submitted) = if ti.multiline {
+                show_multiline_text_input(ui, widget_id, &ti.placeholder, &mut buf, colors)
+            } else {
+                let resp = crate::ui::text_field::TextField::singleline(widget_id, &ti.placeholder)
+                    .password(ti.password)
+                    .log_name("l1_text_input")
+                    .show(ui, &mut buf, colors);
+                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                (resp, submitted)
+            };
             if let Some(key) = surface_key {
                 // `autofocus` declares this field the pane's default text
                 // surface: the reconciler focuses it when the pane owns input
@@ -2073,18 +2116,23 @@ fn render_node_inner(
                 }
                 state.pending.push_back(buf.clone());
             }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if submitted {
                 out.actions.push(ti.on_submit.clone());
-                // Submitting hands the value back to the plugin, so the draft
-                // ends here: clearing it locally means a character typed
-                // before the guest's cleared tree arrives starts the next
-                // entry instead of re-extending the submitted one. If the plugin
-                // keeps its value instead of clearing it (a search field), the
-                // next committed tree is adopted and restores it.
-                buf.clear();
-                state.last_plugin_value.clear();
-                state.pending.clear();
-                state.awaiting_submit = true;
+                // A single-line submit hands the value back to the plugin, so
+                // the draft ends here: clearing it locally means a character
+                // typed before the guest's cleared tree arrives starts the
+                // next entry instead of re-extending the submitted one. If the
+                // plugin keeps its value instead of clearing it (a search
+                // field), the next committed tree is adopted and restores it.
+                // A multiline submit is a commit of a document: the draft
+                // stays until the plugin sends a different value, so a failed
+                // save never loses text.
+                if !ti.multiline {
+                    buf.clear();
+                    state.last_plugin_value.clear();
+                    state.pending.clear();
+                    state.awaiting_submit = true;
+                }
                 // Keep focus for consecutive entries — Enter submits, it
                 // doesn't dismiss the field. Escape leaves the field via
                 // egui's native focus surrender in `begin_pass`; the
@@ -2919,6 +2967,7 @@ mod tests {
                         on_submit: "guess".to_string(),
                         password: false,
                         autofocus: false,
+                        multiline: false,
                     }),
                 ),
             ],
@@ -5759,6 +5808,7 @@ mod tests {
                         on_submit: "draft".to_string(),
                         password: false,
                         autofocus,
+                        multiline: false,
                     }),
                 )],
             };

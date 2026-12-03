@@ -9,7 +9,8 @@ use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
     Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
-    ListItem, SelectList, StateSnapshot, TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
+    ListItem, SelectList, StateSnapshot, TextInputNode, TextNode, TextTone, UiNodeData, UiTree,
+    ViewRoot,
 };
 
 const INCREMENT_HANDLER: &str = "increment";
@@ -23,6 +24,9 @@ struct Counter {
     selected_key: String,
     activation: String,
     activated_list: String,
+    /// `multiline` mode: the editor's draft, `None` in every other mode.
+    body: Option<String>,
+    submitted: String,
 }
 
 impl Counter {
@@ -36,6 +40,8 @@ impl Counter {
             selected_key: "a".into(),
             activation: String::new(),
             activated_list: String::new(),
+            body: None,
+            submitted: String::new(),
         }
     }
 
@@ -50,6 +56,14 @@ impl Counter {
     }
 
     fn handle(&mut self, event: InputEvent) -> Vec<Effect> {
+        if let Some(body) = self.body.as_mut() {
+            match event {
+                InputEvent::UiValueChange(change) if change.handler_id == "body" => *body = change.value,
+                InputEvent::UiAction(action) if action.handler_id == "commit" => self.submitted = body.clone(),
+                _ => {}
+            }
+            return vec![];
+        }
         if self.list_mode.is_some() {
             match event {
                 InputEvent::UiValueChange(change) if change.handler_id == "selection" => {
@@ -215,7 +229,36 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    fn text(&mut self, key: &str, text: String) -> IndexedNode {
+        self.node(key, UiNodeData::Text(TextNode {
+            tone: None, text, size: None, bold: false, color: None, truncate: false,
+            align: Alignment::Start,
+        }))
+    }
+
+    fn multiline_tree(&mut self, body: String) -> UiTree {
+        self.next_id = 0;
+        let mut nodes = vec![
+            self.text("body-label", format!("Body: {}", body.replace('\n', "|"))),
+            self.text("submitted", format!("Submitted: {}", self.submitted.replace('\n', "|"))),
+            self.node("body", UiNodeData::TextInput(TextInputNode {
+                value: body, placeholder: "Write a note".into(), on_change: "body".into(),
+                on_submit: "commit".into(), password: false, autofocus: false, multiline: true,
+            })),
+        ];
+        let root = self.node("root", UiNodeData::Column(ColumnNode {
+            children: nodes.iter().map(|node| node.id).collect(), gap: 10.0,
+            align: Alignment::Start, justify: Justify::Start, grow: true,
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if let Some(body) = self.body.clone() {
+            return self.multiline_tree(body);
+        }
         if let Some(mode) = self.list_mode.clone() {
             return self.list_tree(&mode);
         }
@@ -301,6 +344,9 @@ impl Guest for Component {
         unsafe {
             let mut counter = Counter::new();
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
+            if args.first().is_some_and(|arg| arg == "multiline") {
+                counter.body = Some("first line\nsecond line".into());
+            }
             if args.first().is_some_and(|arg| arg == "keyed-list") {
                 counter.list_mode = Some(args.get(1).cloned().unwrap_or_else(|| "normal".into()));
             }

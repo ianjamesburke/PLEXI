@@ -205,6 +205,7 @@ def test_textedit_to_node_fields() -> None:
         "on_submit": "notes",
         "password": False,
         "autofocus": False,
+        "multiline": False,
     }
 
 

@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.7.0;
+package plexi:platform@0.8.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -439,6 +439,10 @@ interface types {
         // that reveals an entry form declares autofocus on the field instead
         // of issuing an imperative focus command.
         autofocus: bool,
+        // A multi-line editor: Enter fires on-submit, Shift+Enter inserts a
+        // newline, and the field fills the space left in its column,
+        // scrolling its own text. Never combined with password.
+        multiline: bool,
     }
 
     record row-node     { children: list<node-id>, gap: f32, align: alignment, justify: justify, grow: bool }

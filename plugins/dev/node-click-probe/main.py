@@ -6,6 +6,10 @@ test that only activates nodes proves the primitive end to end: read a
 button's `ref` from `plexi pane state`, activate it, and observe the guest's
 re-rendered `Text`.
 
+The `multiline` arg shows a seeded two-line multiline `TextInput` whose edits
+and Enter submits echo back as `Body:` and `Submitted:` text (newlines as `|`).
+Submitting a body that contains `FAIL` raises, standing in for a failed save.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -13,7 +17,7 @@ place in the tree, so a ref read before the swap must be refused after it.
 from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
-from plexi_sdk.ui import Action, Button, Column, ListItem, SelectList, Text, ViewRoot
+from plexi_sdk.ui import Action, Button, Column, ListItem, SelectList, Text, TextInput, ViewRoot
 
 INCREMENT = "increment"
 APPROVE = "approve"
@@ -35,11 +39,22 @@ def init(_size, args):
             "list_mode": args[1] if args[:1] == ["keyed-list"] and len(args) > 1 else "normal",
             "selected_key": "a",
             "activation": "",
+            "multiline": args[:1] == ["multiline"],
+            "body": "first line\nsecond line",
+            "submitted": "",
         }),
     ]
 
 
 def update(event):
+    if state.get("multiline", False):
+        if isinstance(event, UiValueChange) and event.handler_id == "body":
+            return [SetState({"body": event.value})]
+        if isinstance(event, UiAction) and event.handler_id == "commit":
+            if "FAIL" in state.get("body", ""):
+                raise RuntimeError("save failed")
+            return [SetState({"submitted": state.get("body", "")})]
+        return []
     if state.get("keyed_list", False):
         if isinstance(event, UiValueChange) and event.handler_id == "selection":
             changes = {"selected_key": event.value}
@@ -83,6 +98,13 @@ def update(event):
 
 
 def view():
+    if state.get("multiline", False):
+        return Column([
+            Text("Body: " + state.get("body", "").replace("\n", "|")),
+            Text("Submitted: " + state.get("submitted", "").replace("\n", "|")),
+            TextInput("body", value=state.get("body", ""), placeholder="Write a note",
+                      on_submit="commit", multiline=True),
+        ], grow=True)
     if state.get("keyed_list", False):
         mode = state.get("list_mode", "normal")
         keys = [f"{index:04}" for index in range(4000)] if mode == "large" else {

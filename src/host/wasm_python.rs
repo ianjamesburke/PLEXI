@@ -9472,6 +9472,10 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
                 .get("autofocus")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            multiline: value
+                .get("multiline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })),
         "Row" | "row" => Ok(UiNodeData::Row(RowNode {
             children: u32_list(value, "children")?,

@@ -28,7 +28,7 @@ impl Default for FieldOptions {
 
 /// Horizontal text margin of a single-line field, both sides by default.
 pub(super) const FIELD_MARGIN_X: i8 = 8;
-const FIELD_MARGIN_Y: i8 = 5;
+pub(crate) const FIELD_MARGIN_Y: i8 = 5;
 
 /// Height of a single-line field at the global UI size.
 pub(crate) fn field_height(ui: &egui::Ui) -> f32 {
@@ -378,6 +378,26 @@ impl<'a> TextField<'a> {
     }
 }
 
+/// Consume this frame's unmodified Enter presses when `id` holds focus, so an
+/// [`TextArea::enter_submits`] editor can submit on them. Shift+Enter and other
+/// chords stay queued for the editor. Call before showing the editor.
+pub(crate) fn take_plain_enter(ctx: &egui::Context, id: egui::Id) -> bool {
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.is_none()
+            )
+        });
+        input.events.len() != before
+    })
+}
+
 pub(crate) struct TextArea<'a> {
     id: egui::Id,
     hint: egui::WidgetText,
@@ -410,7 +430,7 @@ impl<'a> TextArea<'a> {
             font_id: egui::FontId::proportional(crate::ui::style::TEXT_BODY),
             text_color: None,
             hint_color: None,
-            margin: egui::Margin::symmetric(8, 5),
+            margin: egui::Margin::symmetric(FIELD_MARGIN_X, FIELD_MARGIN_Y),
             frame: true,
             vertical_align: egui::Align::Min,
             lock_focus: false,
@@ -439,10 +459,7 @@ impl<'a> TextArea<'a> {
             })
             .vertical_align(egui::Align::Center)
             .lock_focus(true)
-            .return_key(egui::KeyboardShortcut::new(
-                egui::Modifiers::SHIFT,
-                egui::Key::Enter,
-            ))
+            .enter_submits()
             .log_name("composer")
     }
 
@@ -509,8 +526,13 @@ impl<'a> TextArea<'a> {
         self
     }
 
-    fn return_key(mut self, return_key: egui::KeyboardShortcut) -> Self {
-        self.return_key = Some(return_key);
+    /// Plain Enter belongs to the owner's submit handler; Shift+Enter is the
+    /// editor's newline. The owner reads plain Enter with [`take_plain_enter`].
+    pub(crate) fn enter_submits(mut self) -> Self {
+        self.return_key = Some(egui::KeyboardShortcut::new(
+            egui::Modifiers::SHIFT,
+            egui::Key::Enter,
+        ));
         self
     }
 
