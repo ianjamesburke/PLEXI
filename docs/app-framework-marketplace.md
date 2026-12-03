@@ -2,7 +2,7 @@
 
 Status: active.
 
-This PRM defines the path from "Plexi can run plugins" to "Plexi is a plugin platform." For v1 it owns plugin authoring, plugin packaging, marketplace trust, hosted marketplace install, paid-plugin planning, and Plexi AI subscription planning.
+This PRM defines the path from "Plexi can run plugins" to "Plexi is a plugin platform." For v1 it owns plugin authoring, trust, local packaging and install, and Plexi AI subscription planning. The hosted marketplace (registry, publisher accounts, review, paid plugins, revenue share) is v2.
 
 PGAP/Python and WASM are parallel plugin runtimes under one plugin contract. PGAP remains the native, simple authoring path for reviewed local plugins. WASM is the sandbox and performance path for plugins that need stronger isolation, typed host imports, or direct GPU surfaces. MCPUI interop, `Surface` polish, and Bevy remain v2 lanes that fit the same plugin contract; they do not block the v1 release.
 
@@ -10,13 +10,15 @@ For those areas, this file supersedes older roadmap fragments, SDK overhaul plan
 
 ## Purpose
 
-Finish Plexi as a platform in the order that makes the product usable and defensible:
+Finish Plexi as a platform in the build order set by `NORTH_STAR.md` § Plexi Core and the Plugin Ecosystem; each step earns the next. Steps 1 to 4 are v1; step 5 is v2.
 
-1. Agents can generate good Plexi plugins on the first try.
-2. App permissions and packages are clear enough that a user can make an informed install decision.
-3. Local package/install works before hosted marketplace work.
-4. Hosted registry, paid plugins, revenue share, and Plexi AI subscription arrive after the local plugin framework is stable.
-5. PGAP/Python and WASM are supported as different runtimes under one plugin contract; MCPUI and Bevy fit beside them instead of replacing them.
+1. First-party features run as core plugins on the public API.
+2. An agent builds a good plugin on the first try.
+3. Plugins package, install, and share locally, with permissions clear enough for an informed install decision.
+4. Strangers' plugins are safe to run.
+5. Hosted marketplace and paid plugins.
+
+PGAP/Python and WASM are runtimes under one plugin contract throughout; MCPUI and Bevy fit beside them instead of replacing them. Plexi AI subscription is an `ai.query` backend, not part of the marketplace; it can ship in v1 on its own track.
 
 The local-first rule stays intact. Installed plugins and user data live on disk. Hosted services may sell plugins, review submissions, and broker AI calls, but they must not become required for running installed plugins.
 
@@ -31,7 +33,8 @@ The local-first rule stays intact. Installed plugins and user data live on disk.
 - Bevy targets WASM + `Surface` in v2. Native Bevy embedding is not the first path.
 - Marketplace trust cannot launch while plugins have ambient host control through inherited environment and CLI subprocesses.
 - Python plugins run through the CPython-in-WASM adapter, sharing the WASM runtime's packaging, trust labels, and component sandbox (stint 0285). Trust labels reflect review provenance, not sandbox strength — see `docs/wasm-runtime.md`.
-- Marketplace and Plexi AI subscription are business surfaces, but they do not block local package/install or plugin-framework completion.
+- The hosted marketplace is v2. No v1 work depends on it, and v1 ships no registry, publisher accounts, or payment for plugins.
+- Plexi AI subscription is a business surface separate from the marketplace; it does not block local package/install or plugin-framework completion.
 
 ## Definition Of Finished
 
@@ -55,13 +58,13 @@ The trust and packaging foundation is finished when:
 - Install screens show runtime trust labels and declared capabilities before the user proceeds.
 - Install screens show a review-provenance trust label and declared capabilities; every plugin launches through the enforced wasmtime component boundary with scoped grants (`docs/wasm-runtime.md`).
 
-The marketplace plan is finished when:
+v1 is finished when, additionally:
 
 - A user can install a free local plugin package.
-- A publisher can validate a package before submission.
-- A reviewed plugin shows capabilities, runtime type, and trust labels before install.
-- Hosted registry, publisher accounts, submission review, paid plugins, revenue share, and Plexi AI subscription are specified.
-- Remote registry and payment work are not prerequisites for the local plugin framework.
+- An author can validate a package before sharing it.
+- An installed plugin shows capabilities, runtime type, and trust label before install.
+
+The v2 marketplace is finished when a user can install a reviewed plugin from the hosted registry, and publisher accounts, submission review, paid plugins, and revenue share work end to end.
 
 ## Implementation Plan
 
@@ -79,7 +82,7 @@ Make one path obvious:
 - Make `TextEdit` usable inside normal component trees.
 - Add focused plugin authoring tests for scaffold, input, state, TextEdit, small-pane layout, and canvas fallback.
 
-The first milestone is "an agent can generate a good local Plexi app." Hosted marketplace infrastructure (registry standup, CDN) may proceed in parallel — it depends on the package metadata format, not on finished authoring. The authoring milestone gates what gets *published* (the review quality bar), not when registry work starts.
+The first milestone is "an agent can generate a good local Plexi app."
 
 ### 2. Clean Up Permissions And Trust
 
@@ -132,9 +135,9 @@ Ship local package/import first:
 
 The exact command names can change during implementation, but the user workflow cannot: validate, inspect, install, run locally.
 
-### 4. Add Marketplace
+### 4. Add Marketplace (v2)
 
-Hosted marketplace work starts after local packages are useful.
+Hosted marketplace work starts in v2, after local packages are in daily use and strangers' plugins are safe to run.
 
 Marketplace surfaces:
 
@@ -142,7 +145,7 @@ Marketplace surfaces:
 - publisher accounts
 - package submission
 - automated validation
-- human review for native-process plugins
+- human review
 - trust labels and capability display
 - plugin install from registry
 - update metadata
@@ -150,7 +153,6 @@ Marketplace surfaces:
 - revenue share
 - refunds and takedowns
 - publisher analytics that do not expose user data
-- Plexi AI subscription for `ai.query`
 
 Business model:
 
@@ -166,7 +168,7 @@ Do not make hosted login required for local plugins.
 Before release readiness, run a UI stabilization sprint on top of the completed Host UI Kit sequence:
 
 - Audit host chrome for one-off modal shells, raw shortcut labels, ad hoc permission prompts, and package/install confirmation UI.
-- Refactor remaining v1 modals, shortcuts, permission grants, package trust sheets, and marketplace install chrome onto shared UI primitives.
+- Refactor remaining v1 modals, shortcuts, permission grants, and package trust sheets onto shared UI primitives.
 - Use the host UI gallery and focused regression tests to keep states visible: normal, hover-equivalent, selected, focused, disabled, danger, permission-required, and trust-warning.
 
 Then, before cutting v1:
@@ -174,7 +176,7 @@ Then, before cutting v1:
 - Remove superseded docs instead of keeping parallel history.
 - Regenerate public docs and CLI references from the current build.
 - Reconcile open GitHub issues against stint tasks and v1/v2 labels.
-- Verify install, upgrade, channel isolation, local package install, hosted marketplace install, and trust-label wording.
+- Verify install, upgrade, channel isolation, local package install, and trust-label wording.
 - Keep `docs/wasm-runtime.md`'s "Security Model" section, `sdk/python/SDK_V3.md`, website docs, and README aligned.
 
 ### Runtime Lanes
@@ -183,7 +185,7 @@ PGAP/Python remains the simple path:
 
 - best for small tools, agents, local workflows, and first-party references
 - fastest path for AI-generated plugins
-- reviewed native process trust label until WASM exists
+- runs sandboxed through the CPython-in-WASM adapter, under the same trust labels as WASM
 
 WASM is the sandbox/performance path:
 
@@ -250,19 +252,17 @@ Packaging tests:
 - package with symlink escape fails validation
 - package trust label reflects runtime and review state
 
-Marketplace acceptance scenarios:
+v1 install acceptance scenarios:
 
 - user installs a free local plugin package
-- publisher validates a package before submission
-- reviewed plugin displays capabilities and a review-provenance trust label before install
-- sandboxed WASM plugin displays sandboxed trust label only after WASM runtime enforcement exists
-- paid-plugin purchase and license flow is specified but does not block local package/install
-- Plexi AI subscription is specified as an `ai.query` backend, not as a requirement for local plugins
+- author validates a package before sharing it
+- plugin displays capabilities and its trust label before install
+- Plexi AI subscription works as an `ai.query` backend and is never required for local plugins
 
 ## Source-Of-Truth Rules
 
-- This PRM owns v1 planning for plugin authoring, trust, packaging, marketplace, paid-plugin planning, Plexi AI subscription planning, and release readiness.
-- Runtime lanes after v1 are parked here as v2 direction until their own PRM or stint sprint is created.
+- This PRM owns v1 planning for plugin authoring, trust, local packaging and install, Plexi AI subscription planning, and release readiness.
+- The hosted marketplace and runtime lanes after v1 are parked here as v2 direction until their own PRM or stint sprint is created.
 - `sdk/python/SDK_V3.md` is the SDK API reference. It must remain consistent with this PRM.
 
 - `docs/SECURITY_MODEL.md` never existed as a file (this PRM's pointer was aspirational). `docs/wasm-runtime.md`'s "Security Model" section (stint 0409) is now the canonical security/capability-model reference: Python plugins are sandboxed (stint 0285, CPython-in-WASM), not native unsandboxed processes.

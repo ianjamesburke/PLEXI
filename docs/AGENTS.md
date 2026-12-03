@@ -22,7 +22,7 @@ reports are stored under that profile's `sessions/teams/` directory.
 | File | Covers | Stint |
 |---|---|---|
 | `agent-sandbox-profile.md` | Per-harness agent sandbox profile (Claude Code, Codex, Pi): launch profile, no-native-sandbox policy, user-visible contract (v1.1) | 1273, 1378–1380 |
-| `app-framework-marketplace.md` | v1 app platform + marketplace | see file |
+| `app-framework-marketplace.md` | v1 app platform; v2 hosted marketplace | see file |
 | `assistant-authority-model.md` | Assistant threat model, reference monitor, grant binding, runtime boundary | see file |
 | `explorer.md` | Explorer Finder jobs, v1 cut line, Later list, settled decisions | 1554 |
 | `specs/agents-api-and-permission-gate.md` | Agents API and the one permission gate. P1 is the monitor, exact grants, and host-approved chess | none yet |
