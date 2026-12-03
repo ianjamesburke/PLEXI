@@ -212,6 +212,17 @@ pub(crate) fn paint_table_row_background(
     ui.painter().rect_filled(rect, style::RADIUS_MD, fill);
 }
 
+/// The width a vertical scroll area placed here gives its content once its
+/// scrollbar gutter is taken. egui reserves the gutter only after a frame
+/// has measured the content as overflowing, so content laid out at
+/// `available_width` inside the area changes width, and rewraps, the frame
+/// the list first overflows. Every vertical scroll list lays its content out
+/// at this width from the first frame (`ui.set_width` inside the area),
+/// whether or not the bar ever shows.
+pub(crate) fn scroll_content_width(ui: &egui::Ui) -> f32 {
+    ui.available_width() - ui.spacing().scroll.allocated_width()
+}
+
 /// `count` equal rows laid out as one allocation, so a list costs in
 /// proportion to the rows on screen however long it is. Rows sit where
 /// consecutive `allocate_exact_size` calls would put them: one row height

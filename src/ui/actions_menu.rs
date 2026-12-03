@@ -144,13 +144,14 @@ fn list(
                 .inner_margin(egui::Margin::same(style::SPACE_XS as i8))
                 .show(ui, |ui| {
                     ui.set_width(width - 2.0 * style::SPACE_XS);
+                    let content_width = crate::ui::list::scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         // animated(false): required by scroll_row_into_view.
                         .animated(false)
                         .max_height(max_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width(content_width);
                             for (index, row) in rows.iter().enumerate() {
                                 let selected = cursor == Some(index);
                                 let mut list_row = ListRow::new(row.title)

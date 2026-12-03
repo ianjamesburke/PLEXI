@@ -403,3 +403,66 @@ fn actions_menu_scrolls_to_keep_the_selected_row_in_view_in_a_short_window() {
     h.save_screenshot(&evidence_png!())
         .expect("render the scrolled Actions menu");
 }
+
+/// Stint 1976: the menu's rows keep one width whether or not the list
+/// scrolls. The full Actions menu fits a tall window and scrolls in a short
+/// one; the right-aligned chord of its first row must not move between them.
+fn first_row_right_edge(window_height: f32, screenshot: Option<&str>) -> f32 {
+    let mut h = PlexiUiHarness::new_sized(1168.0, window_height);
+    let (_dir, _file, pane) = open_explorer(&mut h, "alpha.txt");
+    h.focus_pane(pane).unwrap();
+    h.run_steps(2);
+    h.harness().get_by_label("Actions \u{2304}").click();
+    h.run_steps(4);
+    let first = h.with_app(|app| {
+        app.actions_menu
+            .as_ref()
+            .expect("the Actions button opened the menu")
+            .entries[0]
+            .title
+            .clone()
+    });
+    let texts: Vec<(egui::Pos2, f32, String, egui::Rect)> = h
+        .harness()
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((
+                text.pos,
+                text.visual_bounding_rect().max.x,
+                text.galley.text().to_owned(),
+                shape.clip_rect,
+            )),
+            _ => None,
+        })
+        .collect();
+    let title = texts
+        .iter()
+        .filter(|(_, _, text, _)| *text == first)
+        .max_by(|a, b| a.0.x.total_cmp(&b.0.x))
+        .expect("the first row is painted");
+    // The right edge of everything on the first row's lines inside the menu.
+    let edge = texts
+        .iter()
+        .filter(|(pos, _, _, clip)| *clip == title.3 && (-6.0..30.0).contains(&(pos.y - title.0.y)))
+        .map(|(_, right, _, _)| *right)
+        .fold(f32::MIN, f32::max);
+    if let Some(path) = screenshot {
+        h.save_screenshot(path).expect("render the Actions menu");
+    }
+    edge
+}
+
+#[test]
+fn actions_menu_rows_do_not_shift_when_the_list_starts_to_scroll() {
+    let fits = first_row_right_edge(900.0, None);
+    let scrolls = first_row_right_edge(330.0, None);
+    assert_eq!(fits, scrolls, "menu rows moved with overflow");
+}
+
+#[test]
+fn screenshot_actions_menu_with_and_without_overflow() {
+    first_row_right_edge(900.0, Some(&evidence_png!("_fits")));
+    first_row_right_edge(330.0, Some(&evidence_png!("_scrolls")));
+}

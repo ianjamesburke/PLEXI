@@ -12,7 +12,7 @@ use plexi_host_model::picker::{
     StopIcon,
 };
 use crate::ui::{
-    list::{ListRow, ListRowPips},
+    list::{self, ListRow, ListRowPips},
     scope_switcher::{ScopeChoice, ScopeIcon, ScopeSwitcher},
     style,
     text_field::TextField,
@@ -362,7 +362,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     // loads, the old rows have no selection and the reveal waits for one.
     let reveal = last_reveal != Some(state.reveal_epoch());
     let stamp = state.rows_stamp();
-    let content_width = scroll_content_width(ui);
+    let content_width = list::scroll_content_width(ui);
     egui::ScrollArea::vertical()
         // animated(false): required by scroll_row_into_view — see src/ui/list.rs.
         .animated(false)
@@ -441,16 +441,6 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     out
 }
 
-/// The width a vertical scroll area placed here gives its content once its
-/// scrollbar gutter is taken. egui reserves the gutter only after a frame
-/// has measured the content as overflowing, so content laid out at
-/// `available_width` inside the area rewraps a frame after it loads. The
-/// picker lays its content out at this width from the first frame, whether
-/// or not the bar ever shows.
-fn scroll_content_width(ui: &egui::Ui) -> f32 {
-    ui.available_width() - ui.spacing().scroll.allocated_width()
-}
-
 /// Shown below an answer whose source stopped at a limit.
 const CAPPED_TEXT: &str = "Index limit reached; some files may be missing";
 
@@ -509,7 +499,7 @@ pub(crate) fn preview<C: Clone + Eq + std::fmt::Debug>(
                     spans,
                     ..
                 }) => {
-                    let content_width = scroll_content_width(ui);
+                    let content_width = list::scroll_content_width(ui);
                     // Salted by the selected row so each file keeps its own scroll offset.
                     let scroll_salt = format!("picker_preview:{:?}", state.selected());
                     egui::ScrollArea::vertical()
@@ -564,7 +554,7 @@ fn actions<C: Clone + Eq + std::fmt::Debug>(
     let stamp = state.rows_stamp();
     let reveal_id = ui.id().with("picker_action_reveal");
     let reveal = ui.ctx().data(|d| d.get_temp::<u64>(reveal_id)) != Some(state.reveal_epoch());
-    let content_width = scroll_content_width(ui);
+    let content_width = list::scroll_content_width(ui);
     egui::ScrollArea::vertical()
         .animated(false)
         .id_salt("picker_actions")

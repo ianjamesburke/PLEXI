@@ -1641,3 +1641,59 @@ fn screenshot_explorer_footer_at_200_pt() {
     h.save_screenshot(&evidence_png!())
         .expect("footer screenshot");
 }
+
+/// Stint 1976: the Explorer's column header and rows keep one width whether or
+/// not the list scrolls. egui reserves the scrollbar gutter only once content
+/// overflows, so a list laid out at `available_width` shifts its columns when
+/// it grows past the pane.
+fn explorer_column_edges(entries: usize, screenshot: Option<&str>) -> (f32, f32) {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..entries {
+        std::fs::write(dir.path().join(format!("entry-{index:03}.txt")), "x").unwrap();
+    }
+    let mut h = PlexiUiHarness::new_sized(720.0, 520.0);
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(4);
+    let texts: Vec<(egui::Pos2, String)> = h
+        .harness()
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.pos, text.galley.text().to_owned())),
+            _ => None,
+        })
+        .collect();
+    let header = texts
+        .iter()
+        .find(|(_, text)| text.starts_with("Modified"))
+        .expect("the header paints the Modified column");
+    // The first row's modified cell: the rightmost text within the row band
+    // just below the header.
+    let row_cell = texts
+        .iter()
+        .filter(|(pos, _)| pos.y > header.0.y + 8.0 && pos.y < header.0.y + 60.0)
+        .map(|(pos, _)| pos.x)
+        .fold(f32::MIN, f32::max);
+    if let Some(path) = screenshot {
+        h.save_screenshot(path).expect("render the Explorer list");
+    }
+    (header.0.x, row_cell)
+}
+
+#[test]
+fn explorer_columns_do_not_shift_when_the_list_starts_to_scroll() {
+    let (short_header, short_row) = explorer_column_edges(3, None);
+    let (long_header, long_row) = explorer_column_edges(300, None);
+    assert_eq!(
+        short_header, long_header,
+        "header column moved with overflow"
+    );
+    assert_eq!(short_row, long_row, "row column moved with overflow");
+}
+
+#[test]
+fn screenshot_explorer_short_and_long_list_share_one_width() {
+    explorer_column_edges(3, Some(&evidence_png!("-short")));
+    explorer_column_edges(300, Some(&evidence_png!("-long")));
+}

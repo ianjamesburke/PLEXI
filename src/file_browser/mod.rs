@@ -3077,10 +3077,12 @@ impl FileBrowserView {
                 }
                 text.push('\u{2026}');
             }
+            let content_width = list::scroll_content_width(ui);
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_width(content_width);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
@@ -4029,6 +4031,7 @@ impl View for FileBrowserView {
                             egui::vec2(list_width, body_height),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
+                                let content_width = list::scroll_content_width(ui);
                                 egui::ScrollArea::vertical()
                                     // animated(false): required by scroll_row_into_view —
                                     // see src/ui/list.rs.
@@ -4037,6 +4040,7 @@ impl View for FileBrowserView {
                                     .auto_shrink([false, false])
                                     .max_height(body_height)
                                     .show(ui, |ui| {
+                                        ui.set_width(content_width);
                                         navigate_to = self.draw_details_table(ui, colors);
                                     });
                             },
@@ -4072,6 +4076,7 @@ impl View for FileBrowserView {
                         );
                     });
                 } else {
+                    let content_width = list::scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         // animated(false): required by scroll_row_into_view —
                         // see src/ui/list.rs.
@@ -4080,6 +4085,7 @@ impl View for FileBrowserView {
                         .auto_shrink([false, false])
                         .max_height(body_height)
                         .show(ui, |ui| {
+                            ui.set_width(content_width);
                             navigate_to = self.draw_details_table(ui, colors);
                         });
                 }
