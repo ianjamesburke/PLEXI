@@ -1271,7 +1271,13 @@ Bottom-pinned keybinding hint bar.
 ### `Button`
 
 ```python
-Button(label: str, on_click: str = '', style: str = 'secondary', disabled: bool = False, selected: bool = False)
+Button(
+    label: str,
+    on_click: str = '',
+    style: str = 'secondary',
+    disabled: bool = False,
+    selected: bool = False,
+)
 ```
 
 Interactive button dispatching ``UiAction(on_click)`` when activated.
