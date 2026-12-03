@@ -218,7 +218,7 @@ pub fn routine_add(
         return 1;
     }
     let path = root.join(routines_file());
-    match add_routine_to_file(&path, name, command, schedule, context, ephemeral) {
+    match add_routine_to_file(&root, &path, name, command, schedule, context, ephemeral) {
         Ok(()) => {
             log::info!("cli: routine add '{name}' -> {}", path.display());
             println!("Added routine '{name}' ({schedule}) to {}", path.display());
@@ -241,7 +241,7 @@ pub fn routine_remove(name: &str) -> i32 {
         return 1;
     };
     let path = root.join(routines_file());
-    match remove_routine_from_file(&path, name) {
+    match remove_routine_from_file(&root, &path, name) {
         Ok(()) => {
             log::info!("cli: routine remove '{name}' -> {}", path.display());
             println!("Removed routine '{name}' from {}", path.display());
@@ -262,7 +262,7 @@ pub fn routine_set_enabled(name: &str, enabled: bool) -> i32 {
         return 1;
     };
     let path = root.join(routines_file());
-    match set_routine_enabled_in_file(&path, name, enabled) {
+    match set_routine_enabled_in_file(&root, &path, name, enabled) {
         Ok(()) => {
             log::info!("cli: routine {verb} '{name}' -> {}", path.display());
             println!("Routine '{name}' {verb}d.");
@@ -280,6 +280,79 @@ pub fn routine_set_enabled(name: &str, enabled: bool) -> i32 {
 // All writes round-trip through `toml_edit` so hand-written comments and key
 // ordering survive untouched, and land atomically (temp file in the same
 // directory, then rename) so a crash mid-write can never truncate the file.
+// Every verb reads and writes the file `write_destination` names, so a
+// symlinked routines.toml keeps its link (stint 1992).
+
+/// The file an edit of the routines.toml at `path` reads and writes. A plain
+/// file is itself. A symlink is written through, so the link survives, but
+/// only when its fully resolved target is a regular file inside the workspace
+/// `root`: a link a repository plants must not carry a workspace edit into a
+/// file with wider reach. Anything else is refused before a byte is written.
+fn write_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileError> {
+    let refuse = |target: &dyn std::fmt::Display, message: String| {
+        log::info!(
+            "cli: routine edit refused link={} target={target}: {message}",
+            path.display()
+        );
+        RoutineFileError::Io(message)
+    };
+    let target = match crate::platform::fs::symlink_target(path) {
+        Ok(None) => return Ok(path.to_path_buf()),
+        Ok(Some(target)) => target,
+        Err(e) => {
+            return Err(refuse(
+                &"<unresolved>",
+                format!("{e}. Nothing was written; fix or remove the link."),
+            ))
+        }
+    };
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+        RoutineFileError::Io(format!(
+            "could not resolve workspace root {}: {e}",
+            root.display()
+        ))
+    })?;
+    // `Path::starts_with` compares whole components: `/ws/root-evil` is not
+    // inside `/ws/root`.
+    if !target.starts_with(&canonical_root) {
+        return Err(refuse(
+            &target.display(),
+            format!(
+                "{} is a link to {}, outside workspace {}; routine edits only write \
+                 inside this workspace. Nothing was written: edit {} directly, or \
+                 replace the link with a regular file.",
+                path.display(),
+                target.display(),
+                canonical_root.display(),
+                target.display()
+            ),
+        ));
+    }
+    let metadata = std::fs::metadata(&target).map_err(|e| {
+        RoutineFileError::Io(format!(
+            "could not read {} (target of link {}): {e}",
+            target.display(),
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(refuse(
+            &target.display(),
+            format!(
+                "{} is a link to {}, which is not a regular file. Nothing was written; \
+                 point the link at a routines file or replace it with one.",
+                path.display(),
+                target.display()
+            ),
+        ));
+    }
+    log::info!(
+        "cli: routine edit writes through link={} target={}",
+        path.display(),
+        target.display()
+    );
+    Ok(target)
+}
 
 /// Write `content` to `path` atomically via `platform::fs::atomic_write`:
 /// uuid-named temp file in the same directory, then rename over the
@@ -342,6 +415,7 @@ fn names_of(tables: &toml_edit::ArrayOfTables) -> Vec<String> {
 }
 
 fn add_routine_to_file(
+    root: &Path,
     path: &Path,
     name: &str,
     command: &str,
@@ -354,6 +428,7 @@ fn add_routine_to_file(
     if parse_schedule(schedule).is_none() {
         return Err(RoutineFileError::BadSchedule(schedule.to_string()));
     }
+    let path = &write_destination(root, path)?;
     let mut doc = read_doc(path, true)?;
     let tables = routine_tables_mut(&mut doc, path)?;
     if tables.iter().any(|t| table_name(t) == Some(name)) {
@@ -373,7 +448,8 @@ fn add_routine_to_file(
     atomic_write(path, &doc.to_string())
 }
 
-fn remove_routine_from_file(path: &Path, name: &str) -> Result<(), RoutineFileError> {
+fn remove_routine_from_file(root: &Path, path: &Path, name: &str) -> Result<(), RoutineFileError> {
+    let path = &write_destination(root, path)?;
     let mut doc = read_doc(path, false)?;
     let tables = routine_tables_mut(&mut doc, path)?;
     let Some(idx) = tables.iter().position(|t| table_name(t) == Some(name)) else {
@@ -387,10 +463,12 @@ fn remove_routine_from_file(path: &Path, name: &str) -> Result<(), RoutineFileEr
 }
 
 fn set_routine_enabled_in_file(
+    root: &Path,
     path: &Path,
     name: &str,
     enabled: bool,
 ) -> Result<(), RoutineFileError> {
+    let path = &write_destination(root, path)?;
     let mut doc = read_doc(path, false)?;
     let tables = routine_tables_mut(&mut doc, path)?;
     let Some(table) = tables.iter_mut().find(|t| table_name(t) == Some(name)) else {
@@ -422,6 +500,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = routines_path(tmp.path());
         add_routine_to_file(
+            tmp.path(),
             &path,
             "sync",
             "./sync.sh",
@@ -449,10 +528,26 @@ mod tests {
     fn add_rejects_duplicate_name() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = routines_path(tmp.path());
-        add_routine_to_file(&path, "sync", "true", "every 2 hours", None, false)
-            .expect("first add succeeds");
-        let err = add_routine_to_file(&path, "sync", "false", "every 1 hour", None, false)
-            .expect_err("duplicate must be rejected");
+        add_routine_to_file(
+            tmp.path(),
+            &path,
+            "sync",
+            "true",
+            "every 2 hours",
+            None,
+            false,
+        )
+        .expect("first add succeeds");
+        let err = add_routine_to_file(
+            tmp.path(),
+            &path,
+            "sync",
+            "false",
+            "every 1 hour",
+            None,
+            false,
+        )
+        .expect_err("duplicate must be rejected");
         assert!(matches!(err, RoutineFileError::DuplicateName(_)), "{err}");
         assert!(err.to_string().contains("sync"), "{err}");
     }
@@ -461,8 +556,16 @@ mod tests {
     fn add_rejects_unparseable_schedule() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = routines_path(tmp.path());
-        let err = add_routine_to_file(&path, "sync", "true", "every fortnight", None, false)
-            .expect_err("bad schedule must be rejected");
+        let err = add_routine_to_file(
+            tmp.path(),
+            &path,
+            "sync",
+            "true",
+            "every fortnight",
+            None,
+            false,
+        )
+        .expect_err("bad schedule must be rejected");
         assert!(matches!(err, RoutineFileError::BadSchedule(_)), "{err}");
         assert!(!path.exists(), "no file may be written on rejection");
     }
@@ -474,14 +577,22 @@ mod tests {
         let dir = root.join(crate::config::workspace_channel_dir());
         std::fs::create_dir_all(&dir).expect("create channel dir");
         let path = dir.join("routines.toml");
-        add_routine_to_file(&path, "sync", "true", "every 2 hours", None, false)
-            .expect("add succeeds");
+        add_routine_to_file(
+            tmp.path(),
+            &path,
+            "sync",
+            "true",
+            "every 2 hours",
+            None,
+            false,
+        )
+        .expect("add succeeds");
 
         let mut s = crate::host::scheduler::Scheduler::new();
         s.load_from_root(root);
         assert_eq!(s.entries.len(), 1, "enabled routine loads");
 
-        set_routine_enabled_in_file(&path, "sync", false).expect("disable succeeds");
+        set_routine_enabled_in_file(tmp.path(), &path, "sync", false).expect("disable succeeds");
         let mut s = crate::host::scheduler::Scheduler::new();
         assert!(
             s.load_from_root(root).is_empty(),
@@ -492,7 +603,7 @@ mod tests {
             "disabled routine must never become a SchedulerEntry"
         );
 
-        set_routine_enabled_in_file(&path, "sync", true).expect("enable succeeds");
+        set_routine_enabled_in_file(tmp.path(), &path, "sync", true).expect("enable succeeds");
         let mut s = crate::host::scheduler::Scheduler::new();
         s.load_from_root(root);
         assert_eq!(s.entries.len(), 1, "re-enabled routine loads again");
@@ -505,7 +616,7 @@ mod tests {
         let original = "# my routines — do not touch\n\n[[routine]]\n# fires every morning\nname = \"sync\" # the important one\ncommand = \"./sync.sh\"\nschedule = \"daily at 09:00\"\n";
         std::fs::write(&path, original).expect("write");
 
-        set_routine_enabled_in_file(&path, "sync", false).expect("disable succeeds");
+        set_routine_enabled_in_file(tmp.path(), &path, "sync", false).expect("disable succeeds");
         let disabled = std::fs::read_to_string(&path).expect("read");
         assert_eq!(
             disabled,
@@ -513,7 +624,7 @@ mod tests {
             "disable must only add the enabled key"
         );
 
-        set_routine_enabled_in_file(&path, "sync", true).expect("enable succeeds");
+        set_routine_enabled_in_file(tmp.path(), &path, "sync", true).expect("enable succeeds");
         let enabled = std::fs::read_to_string(&path).expect("read");
         assert_eq!(
             enabled, original,
@@ -525,9 +636,18 @@ mod tests {
     fn remove_unknown_name_lists_available() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = routines_path(tmp.path());
-        add_routine_to_file(&path, "sync", "true", "every 2 hours", None, false)
-            .expect("add succeeds");
-        let err = remove_routine_from_file(&path, "ghost").expect_err("unknown name errors");
+        add_routine_to_file(
+            tmp.path(),
+            &path,
+            "sync",
+            "true",
+            "every 2 hours",
+            None,
+            false,
+        )
+        .expect("add succeeds");
+        let err =
+            remove_routine_from_file(tmp.path(), &path, "ghost").expect_err("unknown name errors");
         match &err {
             RoutineFileError::UnknownName { available, .. } => {
                 assert_eq!(available, &vec!["sync".to_string()]);
@@ -541,9 +661,11 @@ mod tests {
     fn remove_deletes_only_the_named_entry() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = routines_path(tmp.path());
-        add_routine_to_file(&path, "a", "true", "every 2 hours", None, false).expect("add a");
-        add_routine_to_file(&path, "b", "true", "every 1 hour", None, false).expect("add b");
-        remove_routine_from_file(&path, "a").expect("remove a");
+        add_routine_to_file(tmp.path(), &path, "a", "true", "every 2 hours", None, false)
+            .expect("add a");
+        add_routine_to_file(tmp.path(), &path, "b", "true", "every 1 hour", None, false)
+            .expect("add b");
+        remove_routine_from_file(tmp.path(), &path, "a").expect("remove a");
         let config: RoutinesConfig =
             toml::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parses");
         assert_eq!(config.routine.len(), 1);
@@ -561,5 +683,224 @@ mod tests {
         let resolved = crate::app::registry::resolve_workspace_root(&nested)
             .expect("nested subdirectory must resolve to the workspace root");
         assert_eq!(resolved, root);
+    }
+
+    // ── symlinked routines.toml (stint 1992) ─────────────────────────────────
+
+    const SEED: &str = "# kept by hand\n";
+
+    /// A workspace root at `<tmp>/<name>` with its channel dir, and the path
+    /// where its routines.toml lives.
+    fn workspace(tmp: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let root = tmp.join(name);
+        let channel = root.join("channel");
+        std::fs::create_dir_all(&channel).expect("create channel dir");
+        let path = channel.join("routines.toml");
+        (root, path)
+    }
+
+    fn seed(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create target dir");
+        std::fs::write(path, SEED).expect("seed target");
+    }
+
+    fn add_sync(root: &Path, path: &Path) -> Result<(), RoutineFileError> {
+        add_routine_to_file(root, path, "sync", "true", "every 2 hours", None, false)
+    }
+
+    fn assert_has_sync(path: &Path) {
+        let body = std::fs::read_to_string(path).expect("read target");
+        assert!(body.contains(SEED), "hand-written text kept: {body}");
+        let config: RoutinesConfig = toml::from_str(&body).expect("target parses");
+        assert_eq!(config.routine.len(), 1, "{body}");
+        assert_eq!(config.routine[0].name, "sync");
+    }
+
+    fn assert_no_temp_in(dir: &Path) {
+        let residue: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(residue.is_empty(), "temp residue: {residue:?}");
+    }
+
+    /// Refused: the link still points where it did and the target is untouched.
+    fn assert_refused(
+        result: Result<(), RoutineFileError>,
+        link: &Path,
+        link_dest: &Path,
+        target: &Path,
+        target_before: Option<&[u8]>,
+    ) -> String {
+        let err = result.expect_err("write must be refused").to_string();
+        assert!(err.contains(&link.display().to_string()), "{err}");
+        assert!(link.is_symlink(), "link replaced by a regular file");
+        assert_eq!(std::fs::read_link(link).unwrap(), link_dest);
+        assert_eq!(std::fs::read(target).ok().as_deref(), target_before);
+        err
+    }
+
+    #[test]
+    fn add_through_a_link_inside_the_workspace_writes_the_target_and_keeps_the_link() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let target = root.join("shared").join("routines.toml");
+        seed(&target);
+        let dest = Path::new("../shared/routines.toml");
+        std::os::unix::fs::symlink(dest, &link).unwrap();
+
+        add_sync(&root, &link).expect("write through");
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), dest);
+        assert_has_sync(&target);
+        assert_no_temp_in(target.parent().unwrap());
+        assert_no_temp_in(link.parent().unwrap());
+
+        // Every verb writes through, not only add.
+        set_routine_enabled_in_file(&root, &link, "sync", false).expect("disable");
+        remove_routine_from_file(&root, &link, "sync").expect("remove");
+        assert_eq!(std::fs::read_link(&link).unwrap(), dest);
+        let body = std::fs::read_to_string(&target).unwrap();
+        assert!(body.contains(SEED), "{body}");
+        let config: RoutinesConfig = toml::from_str(&body).expect("target parses");
+        assert!(config.routine.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn a_chain_of_links_that_stays_inside_the_workspace_is_written_through() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let target = root.join("shared").join("routines.toml");
+        seed(&target);
+        let middle = root.join("middle.toml");
+        std::os::unix::fs::symlink(&target, &middle).unwrap();
+        std::os::unix::fs::symlink(&middle, &link).unwrap();
+
+        add_sync(&root, &link).expect("write through");
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), middle);
+        assert_eq!(std::fs::read_link(&middle).unwrap(), target);
+        assert_has_sync(&target);
+    }
+
+    #[test]
+    fn a_link_out_of_the_workspace_is_refused_and_nothing_is_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let outside = tmp.path().join("dotfiles").join("routines.toml");
+        seed(&outside);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = assert_refused(
+            add_sync(&root, &link),
+            &link,
+            &outside,
+            &outside,
+            Some(SEED.as_bytes()),
+        );
+        let resolved = std::fs::canonicalize(&outside).unwrap();
+        assert!(err.contains(&resolved.display().to_string()), "{err}");
+        assert!(err.contains("inside this workspace"), "{err}");
+        for verb in [
+            set_routine_enabled_in_file(&root, &link, "sync", false),
+            remove_routine_from_file(&root, &link, "sync"),
+        ] {
+            assert_refused(verb, &link, &outside, &outside, Some(SEED.as_bytes()));
+        }
+        assert_no_temp_in(outside.parent().unwrap());
+        assert_no_temp_in(link.parent().unwrap());
+    }
+
+    #[test]
+    fn a_chain_that_escapes_on_the_second_hop_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let outside = tmp.path().join("elsewhere").join("routines.toml");
+        seed(&outside);
+        let middle = root.join("middle.toml");
+        std::os::unix::fs::symlink(&outside, &middle).unwrap();
+        std::os::unix::fs::symlink(&middle, &link).unwrap();
+
+        assert_refused(
+            add_sync(&root, &link),
+            &link,
+            &middle,
+            &outside,
+            Some(SEED.as_bytes()),
+        );
+        assert_eq!(std::fs::read_link(&middle).unwrap(), outside);
+    }
+
+    #[test]
+    fn a_sibling_directory_sharing_the_root_name_prefix_is_outside() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "root");
+        let evil = tmp.path().join("root-evil").join("routines.toml");
+        seed(&evil);
+        std::os::unix::fs::symlink(&evil, &link).unwrap();
+
+        assert_refused(
+            add_sync(&root, &link),
+            &link,
+            &evil,
+            &evil,
+            Some(SEED.as_bytes()),
+        );
+    }
+
+    #[test]
+    fn a_dangling_link_errors_naming_the_path_and_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let missing = root.join("gone").join("routines.toml");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        assert_refused(add_sync(&root, &link), &link, &missing, &missing, None);
+        assert!(!missing.parent().unwrap().exists(), "no target dir created");
+        assert_no_temp_in(link.parent().unwrap());
+    }
+
+    #[test]
+    fn a_link_loop_errors_naming_the_path_and_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let other = root.join("other.toml");
+        std::os::unix::fs::symlink(&link, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+
+        assert_refused(add_sync(&root, &link), &link, &other, &other, None);
+        assert_eq!(std::fs::read_link(&other).unwrap(), link);
+    }
+
+    #[test]
+    fn a_link_to_a_directory_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, link) = workspace(tmp.path(), "ws");
+        let dir = root.join("shared");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+        let err = add_sync(&root, &link).expect_err("directory target refused");
+        assert!(
+            err.to_string().contains(&link.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_plain_routines_file_stays_a_plain_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (root, path) = workspace(tmp.path(), "ws");
+        seed(&path);
+
+        add_sync(&root, &path).expect("plain write");
+
+        assert!(!path.is_symlink());
+        assert_has_sync(&path);
+        assert_no_temp_in(path.parent().unwrap());
     }
 }

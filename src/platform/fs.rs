@@ -6,7 +6,23 @@
 //! `host::state_scope` and was the only one that created the parent
 //! directory and fsynced before renaming.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The final target of `path` when it is a symlink, `None` when it is not. A
+/// dangling or looping link is an error naming `path`. A writer that must keep
+/// a user's link writes to this target instead of renaming over the link,
+/// which `atomic_write` does by design.
+pub fn symlink_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !path.is_symlink() {
+        return Ok(None);
+    }
+    std::fs::canonicalize(path).map(Some).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve symlink {}: {e}", path.display()),
+        )
+    })
+}
 
 /// Write `bytes` to `path` atomically: sibling temp file, fsync, rename.
 /// A reader never observes a partial file; a crash leaves at worst an

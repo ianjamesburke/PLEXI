@@ -1984,25 +1984,11 @@ fn slugify_title(title: &str) -> String {
     }
 }
 
-/// The final target of `path` when it is a symlink, `None` when it is not. A
-/// dangling or looping link is an error.
-fn symlink_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    if !path.is_symlink() {
-        return Ok(None);
-    }
-    std::fs::canonicalize(path).map(Some).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot resolve symlink {}: {e}", path.display()),
-        )
-    })
-}
-
 /// Atomic save of a user document. A symlink is written through: the temp file
 /// is staged beside the final target and renamed over it, so the link stays. An
 /// existing file keeps its permissions.
 fn write_note_atomically(path: &Path, bytes: &[u8], durability: Durability) -> std::io::Result<()> {
-    let target = symlink_target(path)?;
+    let target = crate::platform::fs::symlink_target(path)?;
     if let Some(target) = &target {
         log::info!("notes_editor: saving through symlink link={path:?} target={target:?}");
     }
@@ -3092,7 +3078,7 @@ impl View for TextEditorView {
         if armed_for_path != Some(true) {
             self.watch = None;
             // Writes land in a symlink's target, so that is the file to watch.
-            let watched = match symlink_target(&self.path) {
+            let watched = match crate::platform::fs::symlink_target(&self.path) {
                 Ok(target) => target.unwrap_or_else(|| self.path.clone()),
                 // Dangling: nothing to watch until the link itself changes.
                 Err(_) => self.path.clone(),
