@@ -90,11 +90,11 @@ def test_add_toggle_and_delete_through_ui_actions() -> None:
 
     document = _document(added)
     _set_state(_seeded(document))
-    toggled = todo.update(KeyEvent("space"))
+    toggled = todo.update(UiAction(todo.TOGGLE, item_key=document[0]["id"]))
     assert _persisted_items(toggled)[0]["done"] is True
 
     _set_state(_seeded(_document(toggled)))
-    assert _persisted_items(todo.update(KeyEvent("d"))) == []
+    assert _persisted_items(todo.update(UiAction(todo.DELETE, item_key=document[0]["id"]))) == []
 
 
 def test_form_submit_is_the_only_enter_path_and_escape_cancels() -> None:
@@ -112,13 +112,13 @@ def test_form_submit_is_the_only_enter_path_and_escape_cancels() -> None:
 
 
 def test_selection_stays_in_range_after_delete() -> None:
-    document = [_item("a"), _item("b")]
-    _set_state(_seeded(document, selected=0))
-    clicked = todo.update(UiAction("todo:select:1"))
-    assert _transient(clicked)["selected"] == 1
-    _set_state(_seeded(document, selected=1))
-    deleted = todo.update(KeyEvent("d"))
-    assert _transient(deleted)["selected"] == 0
+    a, b = _item("a", id="aaaaaaaa"), _item("b", id="bbbbbbbb")
+    _set_state(_seeded([a, b], selected_id=a["id"]))
+    clicked = todo.update(UiValueChange(todo.SELECTION, b["id"]))
+    assert _transient(clicked)["selected_id"] == b["id"]
+    _set_state(_seeded([a, b], selected_id=b["id"]))
+    deleted = todo.update(UiAction(todo.DELETE))
+    assert _transient(deleted)["selected_id"] == a["id"]
 
 
 def test_add_form_field_autofocuses_so_typing_starts_immediately() -> None:
@@ -209,13 +209,15 @@ def test_state_file_error_surfaces_without_crashing() -> None:
 
 
 def test_seeded_todos_list_renders_with_trailing_status() -> None:
-    _set_state(_seeded([_item("Ship V1"), _item("Audit UX", True)]))
+    _seeded_items = [_item("Ship V1"), _item("Audit UX", True)]
+    _set_state(_seeded(_seeded_items))
     root = todo.view().to_node()
-    select_list = next(n for n in _flatten(todo.view()) if n.get("type") == "select_list")
-    assert select_list["items"] == [
-        {"name": "Ship V1", "leading": "○", "trailing": "open"},
-        {"name": "Audit UX", "leading": "✓", "trailing": "done"},
+    select_list = next(n for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list")
+    assert [(r["label"], r["detail"]) for r in select_list["items"]] == [
+        ("○ Ship V1", "open"),
+        ("✓ Audit UX", "done"),
     ]
+    assert [r["key"] for r in select_list["items"]] == [r["id"] for r in _seeded_items]
     assert root["children"][0]["subtitle"] == "1 open · 2 total"
 
 
@@ -311,8 +313,7 @@ def test_identical_pending_adds_settle_and_dismiss_by_entry():
     assert len(_persisted_items(second)) == 2
     ui.update(_transient(second))
     _set_state(_seeded(_document(second), **ui))
-    rows = next(n["items"] for n in _flatten(todo.view()) if n.get("type") == "select_list")
-    assert [row["trailing"] for row in rows] == ["Saving…", "Saving…"]
+    assert [n.get("text") for n in _flatten(todo.view())].count("Saving…") == 2
 
     ui.update(_transient(todo.update(StateChanged(
         scope="context", values={"items": _document(first)}, source="saved", save_id=1,
@@ -328,8 +329,8 @@ def test_identical_pending_adds_settle_and_dismiss_by_entry():
     dismiss = next(n["on_click"] for n in nodes if n.get("label") == "Dismiss")
     ui.update(_transient(todo.update(UiAction(dismiss))))
     _set_state(_seeded(_document(first), **ui))
-    rows = next(n["items"] for n in _flatten(todo.view()) if n.get("type") == "select_list")
-    assert [(row["name"], row["trailing"]) for row in rows] == [("same", "open")]
+    texts = [n.get("text") for n in _flatten(todo.view())]
+    assert "open" in texts and "Saving…" not in texts and "same (unsaved)" not in texts
     assert any(n.get("value") == "same" for n in _flatten(todo.view()))
 
 
@@ -342,9 +343,36 @@ def test_ids_are_minted_once_and_kept_with_bodies_across_edits():
 
     with_body = [{**added[0], "body": "line one\nline two"}, {"text": "no id yet", "done": False}]
     _set_state(_seeded(with_body))
-    toggled = _document(todo.update(KeyEvent("space")))
+    toggled = _document(todo.update(UiAction(todo.TOGGLE, item_key=minted)))
     assert toggled[0] == {"id": minted, "text": "first", "done": True, "body": "line one\nline two"}
     assert toggled[1]["id"] and toggled[1]["id"] != minted
 
-    _set_state(_seeded(toggled, selected=0))
-    assert _document(todo.update(KeyEvent("d")))[0]["id"] == toggled[1]["id"]
+    _set_state(_seeded(toggled, selected_id=minted))
+    assert _document(todo.update(UiAction(todo.DELETE)))[0]["id"] == toggled[1]["id"]
+
+
+def test_row_action_kept_across_a_reorder_toggles_the_row_it_was_rendered_for():
+    a, b = _item("A", id="aaaaaaaa"), _item("B", id="bbbbbbbb")
+    _set_state(_seeded([a, b]))
+    select = next(n for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list")
+    kept = select["items"][1]  # B's row, kept from the first render
+    assert kept["key"] == b["id"]
+    _set_state(_seeded([b, a]))
+    ui = _transient(todo.update(UiValueChange(todo.SELECTION, kept["key"])))
+    _set_state(_seeded([b, a], **ui))
+    toggled = _document(todo.update(UiAction(todo.TOGGLE, item_key=kept["key"])))
+    assert {i["text"]: i["done"] for i in toggled} == {"A": False, "B": True}
+
+
+def test_no_positional_select_callbacks_remain():
+    _set_state(_seeded([_item("A"), _item("B")]))
+    assert "todo:select:" not in json.dumps(todo.view().to_node())
+    assert not hasattr(todo, "SELECT")
+
+
+def test_item_written_without_an_id_is_minted_at_init_and_hidden_until_then():
+    _set_state(_seeded([{"text": "by hand", "done": False}]))
+    assert not any(n.get("type") == "keyed_select_list" and n["items"]
+                   for n in _flatten(todo.view()))
+    minted = _document(todo.init((80, 24), {}))
+    assert len(minted[0]["id"]) == 8

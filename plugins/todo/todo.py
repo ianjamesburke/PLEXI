@@ -6,8 +6,11 @@ human or agent can edit directly (`plexi plugin state set todo`) while the pane
 repaints. Each item is ``{"id": str, "text": str, "done": bool}`` plus an
 optional multi-line ``"body": str``. Todo mints each id once (8 lowercase hex
 characters, unique in the list) and never changes it; an item written without
-an id gets one at the next save. Selection, the add-form's open/closed flag,
-and its draft text are process-local UI state and are never written to disk.
+an id gets one at the next save. Rows are a keyed ``SelectList`` whose keys are
+those ids, so every row action (click, Enter, d) names its item by id and
+never by position. The host owns selection and arrow movement; Todo only
+remembers the selected id. Selection, the add-form's open/closed flag, and its
+draft text are process-local UI state and are never written to disk.
 """
 
 from __future__ import annotations
@@ -19,12 +22,15 @@ from plexi_sdk import log, state, tools
 from plexi_sdk.effects import PersistState, SetState, SetStatus, SetTitle
 from plexi_sdk.events import KeyEvent, StateChanged, UiAction, UiValueChange
 from plexi_sdk.ui import (
+    Action,
     Actions,
     SurfaceHeader,
     Button,
     Column,
+    Row,
     FooterKeys,
     FormField,
+    ListItem,
     Scrollable,
     SelectList,
     Spacer,
@@ -32,7 +38,7 @@ from plexi_sdk.ui import (
 )
 
 DEFAULT_UI_STATE: dict[str, Any] = {
-    "selected": 0,
+    "selected_id": "",
     "adding": False,
     "draft": "",
 }
@@ -43,7 +49,8 @@ DRAFT = "todo:draft"
 START = "todo:start"
 TOGGLE = "todo:toggle"
 DELETE = "todo:delete"
-SELECT = "todo:select"
+LIST = "todo-items"
+SELECTION = "todo:selection"
 RETRY = "todo:retry"
 DISMISS = "todo:dismiss"
 
@@ -82,7 +89,7 @@ def _data() -> dict:
     items = _items()
     return {
         "items": items,
-        "selected": _clamp(items, int(state.get("selected", 0) or 0)),
+        "selected_id": _selected_id(items, str(state.get("selected_id", "") or "")),
         "adding": bool(state.get("adding", False)),
         "draft": str(state.get("draft", "") or ""),
         "draft_version": state.get("draft_version", 0),
@@ -98,8 +105,15 @@ def _data() -> dict:
     }
 
 
-def _clamp(items: list, selected: int) -> int:
-    return max(0, min(selected, len(items) - 1)) if items else 0
+def _selected_id(items: list, selected_id: str) -> str:
+    """The selected id if it still names an item, else the first item's id."""
+    if any(item["id"] == selected_id for item in items):
+        return selected_id
+    return items[0]["id"] if items else ""
+
+
+def _index(items: list, item_id: str | None) -> int | None:
+    return next((i for i, item in enumerate(items) if item["id"] == item_id), None)
 
 
 def _status(data: dict) -> str:
@@ -109,17 +123,16 @@ def _status(data: dict) -> str:
 
 def _ui_effects(data: dict) -> list:
     """Selection/form change only — process-local, no disk write."""
-    data["selected"] = _clamp(data["items"], data["selected"])
     return [
-        SetState({"selected": data["selected"], "adding": data["adding"], "draft": data["draft"]}),
+        SetState({"selected_id": data["selected_id"], "adding": data["adding"], "draft": data["draft"]}),
         SetStatus(_status(data)),
     ]
 
 
 def _item_effects(data: dict, *, entry_id: int | None = None) -> list:
     """The items changed: persist the whole list to disk."""
-    data["selected"] = _clamp(data["items"], data["selected"])
     items = _with_ids(data["items"])
+    data["selected_id"] = _selected_id(items, data["selected_id"])
     # Every Todo persist goes through here. Count them in effect order to
     # match the SDK's save IDs, which start at 1 for each guest.
     save_id = data["next_save_id"]
@@ -127,7 +140,7 @@ def _item_effects(data: dict, *, entry_id: int | None = None) -> list:
     return [
         PersistState({"items": items}),
         SetState({
-            "selected": data["selected"], "adding": data["adding"], "draft": data["draft"],
+            "selected_id": data["selected_id"], "adding": data["adding"], "draft": data["draft"],
             "submissions": data["submissions"], "next_save_id": save_id + 1, "save_error": "",
             "entries": data["entries"], "next_entry": data["next_entry"],
             "row_positions": data["row_positions"], "projected_items": items,
@@ -145,7 +158,6 @@ def _submit_add(
     data["entries"][entry_id] = {"text": text, "draft_version": draft_version, "error": None}
     data["row_positions"][entry_id] = len(data["items"])
     data["items"].append({"id": "", "text": text, "done": False})
-    data["selected"] = len(data["items"]) - 1
     log.info(f"todo: submitted item ({len(data['items'])} total)")
     return _item_effects(data, entry_id=entry_id)
 
@@ -156,7 +168,10 @@ def _remove(data: dict, index: int) -> dict:
         for entry_id, position in data["row_positions"].items()
         if position != index
     }
-    return data["items"].pop(index)
+    removed = data["items"].pop(index)
+    if removed["id"] == data["selected_id"] and data["items"]:
+        data["selected_id"] = data["items"][min(index, len(data["items"]) - 1)]["id"]
+    return removed
 
 
 def _draft_entry(data: dict) -> tuple[int, dict] | None:
@@ -204,7 +219,8 @@ def _tool_remove(index: int) -> tools.Reply:
 def init(size, args) -> list:
     data = _data()
     log.info("todo: ready")
-    return [SetTitle("Todo"), SetStatus(_status(data)), tools.expose()]
+    mint = _item_effects(data) if any(not item["id"] for item in data["items"]) else []
+    return [SetTitle("Todo"), SetStatus(_status(data)), tools.expose(), *mint]
 
 
 def update(event) -> list:
@@ -235,7 +251,16 @@ def update(event) -> list:
             log.warn(f"todo: state save or refresh failed: {event.error}")
             if entry is None:
                 changes["save_error"] = event.error
-        return [SetState(changes), SetStatus(_status(data))]
+        effects = [SetState(changes), SetStatus(_status(data))]
+        if not event.error and any(not item["id"] for item in data["items"]):
+            effects += _item_effects(data)
+        return effects
+
+    if isinstance(event, UiValueChange) and event.handler_id == SELECTION:
+        if _index(data["items"], event.value) is None:
+            return []
+        data["selected_id"] = event.value
+        return _ui_effects(data)
 
     if isinstance(event, UiValueChange) and event.handler_id == DRAFT:
         return [SetState({"draft": event.value, "draft_version": data["draft_version"] + 1})]
@@ -275,49 +300,42 @@ def update(event) -> list:
     if data["adding"]:
         return []
 
-    if action and action.startswith(f"{SELECT}:"):
-        try:
-            idx = int(action.removeprefix(f"{SELECT}:"))
-        except ValueError:
-            return []
-        data["selected"] = _clamp(data["items"], idx)
-        log.info(f"todo: selected item {data['selected']} via click")
-        return _ui_effects(data)
-
     if action == START or key == "a":
         data["adding"] = True
         data["draft"] = ""
         return _ui_effects(data)
-    if action == TOGGLE or key == "space":
-        if not data["items"]:
+    if action in (TOGGLE, DELETE):
+        # A row action names its item; the toolbar buttons act on the selection.
+        item_id = event.item_key or data["selected_id"]
+        index = _index(data["items"], item_id)
+        if index is None:
             return []
-        item = data["items"][data["selected"]]
-        item["done"] = not item["done"]
+        if action == TOGGLE:
+            data["items"][index]["done"] = not data["items"][index]["done"]
+            log.info(f"todo: toggled item {item_id}")
+        else:
+            _remove(data, index)
+            log.info(f"todo: deleted item {item_id}")
         return _item_effects(data)
-    if action == DELETE or key == "d":
-        if not data["items"]:
-            return []
-        _remove(data, data["selected"])
-        return _item_effects(data)
-    if key in ("up", "k"):
-        data["selected"] = _clamp(data["items"], data["selected"] - 1)
-        return _ui_effects(data)
-    if key in ("down", "j"):
-        data["selected"] = _clamp(data["items"], data["selected"] + 1)
-        return _ui_effects(data)
     return []
 
 
 def view():
     data = _data()
     saving_positions = set(data["row_positions"].values())
+    # An id-less item (written by hand) shows once the save below mints its id.
+    shown = [
+        (item, "Saving…" if index in saving_positions else "done" if item["done"] else "open")
+        for index, item in enumerate(data["items"]) if item["id"]
+    ]
     rows = [
-        {
-            "name": item["text"],
-            "leading": "✓" if item["done"] else "○",
-            "trailing": "Saving…" if index in saving_positions else "done" if item["done"] else "open",
-        }
-        for index, item in enumerate(data["items"])
+        ListItem(
+            item["id"],
+            f"{'✓' if item['done'] else '○'} {item['text'] or '(untitled)'}",
+            detail=status,
+            actions=[Action(TOGGLE, "Toggle"), Action(DELETE, "Delete")],
+        )
+        for item, status in shown
     ]
     pending_rows: list = []
     for entry_id, entry in data["entries"].items():
@@ -333,10 +351,15 @@ def view():
         elif entry_id not in data["row_positions"]:
             pending_rows.append(Text(f"{entry['text']} · Saving…"))
 
-    checklist = [SelectList(rows, selected_idx=data["selected"], on_select=SELECT)] if rows else []
-    listing = [Scrollable(Column([*pending_rows, *checklist]))] if pending_rows else checklist
     error = [Text(data["save_error"])] if data["save_error"] else []
     if data["adding"]:
+        # The form owns the keyboard, so the items are read-only text here: a
+        # keyed list would claim the pane's default focus from the field.
+        checklist = [
+            Row([Text("✓" if item["done"] else "○"), Text(item["text"]), Text(status, size=13.0)])
+            for item, status in shown
+        ]
+        listing = [Scrollable(Column([*pending_rows, *checklist]))] if pending_rows else checklist
         matched = _draft_entry(data)
         saving = matched is not None and matched[1]["error"] is None
         return Column([
@@ -352,6 +375,11 @@ def view():
             FooterKeys([("↩", "add"), ("esc", "cancel")]),
         ], grow=True)
 
+    checklist = [SelectList(
+        rows, key=LIST, initial_selection=data["selected_id"] or None,
+        on_selection_change=SELECTION, shortcuts={"d": DELETE},
+    )] if rows else []
+    listing = [Scrollable(Column([*pending_rows, *checklist]))] if pending_rows else checklist
     return Column([
         SurfaceHeader("Todo", _status(data)),
         *error,
@@ -360,5 +388,5 @@ def view():
         Actions([Button("Add item", START, style="primary"),
                  Button("Toggle", TOGGLE, disabled=not rows),
                  Button("Delete", DELETE, style="danger", disabled=not rows)]),
-        FooterKeys([("↑/↓", "select"), ("space", "toggle"), ("a", "add"), ("d", "delete")]),
+        FooterKeys([("↑/↓", "select"), ("↩", "toggle"), ("a", "add"), ("d", "delete")]),
     ], grow=True)

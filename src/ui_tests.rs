@@ -1022,8 +1022,9 @@ mod tests {
 
         let (mut h, pane, file) = open_seeded_todo(&[("Existing item", false)]);
         let held = hold_directory_lock(file.parent().unwrap());
-        injected(&mut h, key_tap(egui::Key::Space));
-        wait_for_todo_label(&mut h, "done");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_todo_label(&mut h, "✓ Existing item");
         injected(&mut h, key_tap(egui::Key::A));
         wait_for_todo_label(&mut h, "Cancel");
         injected(&mut h, vec![egui::Event::Text("Buy milk".into())]);

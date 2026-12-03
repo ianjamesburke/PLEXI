@@ -13781,13 +13781,15 @@ mod tests {
             .collect();
         let tree = run_headless_frame(&config, (800.0, 600.0), Some(json!({"items": items})))
             .expect("saved checklist should open through the bundled Todo plugin");
-        assert_eq!(
-            tree.nodes
-                .iter()
-                .filter(|node| matches!(node.data, UiNodeData::ListItem(_)))
-                .count(),
-            count
-        );
+        let rows: usize = tree
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.data {
+                UiNodeData::SelectList(list) => Some(list.items.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(rows, count);
         assert!(tree.visible_text().contains(&format!("Review project item {count} before")));
     }
 
