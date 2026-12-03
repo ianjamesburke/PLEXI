@@ -17,6 +17,8 @@ use std::collections::HashMap;
 pub(crate) mod admission;
 #[path = "wasm_list_input.rs"]
 pub(crate) mod list_input;
+#[path = "wasm_list_outline.rs"]
+pub(crate) mod outline;
 
 use crate::host::guest_text;
 use crate::host::wasm_state::StateStore;
@@ -51,9 +53,13 @@ pub use types::{
     UiNodeData, UiTree,
 };
 
-/// Host-owned selection for the keyed lists in one plugin launch.
+/// Host-owned selection and fold state for the keyed lists in one plugin
+/// launch, keyed by list key.
 #[derive(Clone, Default)]
-pub(crate) struct ListSelections(RefCell<HashMap<String, ListSelection>>);
+pub(crate) struct ListSelections {
+    selections: RefCell<HashMap<String, ListSelection>>,
+    folds: RefCell<HashMap<String, outline::Folds>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct ListSelection {
@@ -62,36 +68,120 @@ pub(crate) struct ListSelection {
     pub claim_focus: bool,
 }
 
+/// A fold toggle read from pane state: fold or unfold `target` in `list_key`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FoldClick {
+    pub list_key: String,
+    pub target: outline::FoldKey,
+    pub fold: bool,
+}
+
 impl ListSelections {
     pub fn retain(&self, tree: &UiTree) {
-        if self.0.borrow().is_empty() {
+        if self.selections.borrow().is_empty() && self.folds.borrow().is_empty() {
             return;
         }
         let reachable = super::node_ref::TreeIndex::new(tree.root, &tree.nodes);
-        self.0.borrow_mut().retain(|key, _| {
+        let keep = |key: &String| {
             reachable.nodes.values().any(|node| {
                 node.key == *key && matches!(node.data, UiNodeData::SelectList(_))
             })
-        });
+        };
+        self.selections.borrow_mut().retain(|key, _| keep(key));
+        self.folds.borrow_mut().retain(|key, _| keep(key));
+    }
+
+    /// The list's outline under host fold state. Keys seen for the first time
+    /// take their declared fold; keys the list dropped are forgotten.
+    pub fn outline(&self, list_key: &str, list: &types::SelectList) -> outline::Outline {
+        let mut folds = self.folds.borrow_mut();
+        let folds = folds.entry(list_key.to_owned()).or_default();
+        folds.observe(list);
+        outline::Outline::new(list, folds)
+    }
+
+    pub fn set_folded(&self, list_key: &str, target: outline::FoldKey, fold: bool) {
+        log::info!("plugin UI list fold: list={} target={target:?} folded={fold}", guest_text::shown(list_key));
+        self.folds
+            .borrow_mut()
+            .entry(list_key.to_owned())
+            .or_default()
+            .set(target, fold);
+    }
+
+    /// When a fold hides the selected item, select its nearest visible
+    /// ancestor (or nothing, under a folded group) and return the one change
+    /// the guest is owed.
+    pub fn lift_hidden_selection(
+        &self,
+        list_key: &str,
+        list: &types::SelectList,
+        outline: &outline::Outline,
+    ) -> Option<types::UiValueChangeEvent> {
+        let key = self.selected_key(list_key, list)?;
+        let item = list.items.iter().position(|item| item.key == key)?;
+        if !outline.hidden(item) {
+            return None;
+        }
+        let lifted = outline.nearest_visible(item);
+        let lifted_key = lifted.map(|index| list.items[index].key.as_str());
+        log::info!(
+            "plugin UI list selection lifted out of a fold: list={} to={:?}",
+            guest_text::shown(list_key),
+            lifted_key.map(guest_text::shown)
+        );
+        let claim_focus = self.get(list_key).is_some_and(|selection| selection.claim_focus);
+        self.store(
+            list_key,
+            ListSelection {
+                key: lifted_key.map(|key| RowKey::new("item", key)),
+                index: lifted,
+                claim_focus,
+            },
+        );
+        list_selection_change(list.on_selection_change.as_deref(), Some(&key), lifted_key)
+    }
+
+    /// Apply a fold toggle from a node ref, then deliver the selection change
+    /// a fold over the selection owes, if any.
+    pub fn fold_by_ref<E>(
+        &self,
+        click: &FoldClick,
+        tree: &UiTree,
+        deliver: impl FnOnce(types::UiValueChangeEvent) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // The ref resolved against this tree, so the list is in it.
+        let Some(list) = tree.nodes.iter().find_map(|node| match &node.data {
+            UiNodeData::SelectList(list) if node.key == click.list_key => Some(list),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        self.set_folded(&click.list_key, click.target.clone(), click.fold);
+        let outline = self.outline(&click.list_key, list);
+        match self.lift_hidden_selection(&click.list_key, list, &outline) {
+            Some(event) => deliver(event),
+            None => Ok(()),
+        }
     }
 
     pub fn get(&self, list_key: &str) -> Option<ListSelection> {
-        self.0.borrow().get(list_key).cloned()
+        self.selections.borrow().get(list_key).cloned()
     }
 
     pub fn store(&self, list_key: &str, selection: ListSelection) {
-        self.0.borrow_mut().insert(list_key.to_owned(), selection);
+        self.selections.borrow_mut().insert(list_key.to_owned(), selection);
     }
 
     pub fn item_selected(&self, list_key: &str, list: &types::SelectList, item_key: &str) -> bool {
-        match self.0.borrow().get(list_key) {
+        match self.selections.borrow().get(list_key) {
             Some(selection) => selection.key.as_ref().map(RowKey::stable_id) == Some(item_key),
             None => list.initial_selection.as_deref() == Some(item_key),
         }
     }
 
     pub fn selected_key(&self, list_key: &str, list: &types::SelectList) -> Option<String> {
-        match self.0.borrow().get(list_key) {
+        match self.selections.borrow().get(list_key) {
             Some(selection) => selection.key.as_ref().map(|key| key.stable_id().to_owned()),
             None => list.initial_selection.clone(),
         }

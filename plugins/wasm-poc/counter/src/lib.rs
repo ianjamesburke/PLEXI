@@ -9,13 +9,17 @@ use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
     Action, Alignment, BadgeColor, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
-    Justify, ListBadge, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
+    Justify, ListBadge, ListGroup, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
     TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
 
 const INCREMENT_HANDLER: &str = "increment";
 
 struct Counter {
+    /// `task-outline` mode: the outline alone, every item open, no actions.
+    task_outline: bool,
+    /// Selection changes the host delivered (keyed outline modes).
+    changes: u32,
     count: u32,
     next_id: u32,
     recovery: bool,
@@ -82,6 +86,8 @@ impl Counter {
             chips: None,
             markdown: false,
             task_rows: false,
+            task_outline: false,
+            changes: 0,
         }
     }
 
@@ -122,6 +128,7 @@ impl Counter {
                         self.list_mode = Some("remove".into());
                     }
                     self.selected_key = change.value;
+                    self.changes += 1;
                 }
                 InputEvent::UiAction(event) if matches!(event.node_key.as_deref(), Some("grants" | "other-grants"))
                     && matches!(event.action_id.as_deref(), Some("open" | "shortcut" | "bound-open"))
@@ -132,6 +139,17 @@ impl Counter {
                         self.activation.push('/');
                         self.activation.push_str(&key);
                         self.activated_list = event.node_key.unwrap_or_default();
+                    }
+                }
+                InputEvent::Key(key) if key.pressed && self.list_mode.as_deref().is_some_and(|mode| mode.starts_with("outline")) => {
+                    match key.key.as_str() {
+                        "s" => self.list_mode = Some("outline-reorder".into()),
+                        "d" => self.list_mode = Some("outline-remove".into()),
+                        "m" => self.list_mode = Some("outline-duplicate".into()),
+                        "enter" | "space" | "up" | "down" | "left" | "right" | "h" | "l" => {
+                            self.activation = "unexpected raw key".into()
+                        }
+                        _ => {}
                     }
                 }
                 InputEvent::Key(key) if key.pressed => match key.key.as_str() {
@@ -204,8 +222,9 @@ impl Counter {
                     id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
                     selected_list: None, selected_only: mode == "selected-only",
                 }],
-                status: None, badges: Vec::new(),
+                status: None, badges: Vec::new(), parent: None, group: None, folded: false,
             }).collect(),
+            groups: Vec::new(),
             initial_selection: Some(if mode == "large" { "0000" } else { "a" }.into()),
             on_selection_change: Some("selection".into()),
             shortcuts: vec![("x".into(), "shortcut".into())],
@@ -226,8 +245,9 @@ impl Counter {
                         id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
                         selected_list: None, selected_only: false,
                     }],
-                    status: None, badges: Vec::new(),
+                    status: None, badges: Vec::new(), parent: None, group: None, folded: false,
                 }],
+                groups: Vec::new(),
                 initial_selection: None, on_selection_change: Some("selection".into()),
                 shortcuts: vec![],
             }));
@@ -341,15 +361,96 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    /// `keyed-list outline`: the outline node-click-probe shows, flattened
+    /// the way the WIT carries it (parent and group keys per item).
+    fn outline_tree(&mut self, mode: &str) -> UiTree {
+        self.next_id = 0;
+        // (key, parent, group, declared folded)
+        let mut rows: Vec<(&str, Option<&str>, &str, bool)> = vec![
+            ("a", None, "running", false),
+            ("a1", Some("a"), "running", false),
+            ("a1x", Some("a1"), "running", false),
+            ("a2", Some("a"), "running", false),
+            ("b", None, "running", true),
+            ("b1", Some("b"), "running", false),
+            ("c", None, "next", false),
+            ("d", None, "next", false),
+            ("e", None, "backlog", false),
+        ];
+        let mut groups = vec![("running", "Running", false), ("next", "Up next", false), ("backlog", "Backlog", true)];
+        match mode {
+            // Siblings keep declared order, so reversing the wire reverses
+            // every level, as the Python fixture's reorder does.
+            "outline-reorder" => {
+                rows.reverse();
+                groups.swap(0, 1);
+            }
+            "outline-remove" => rows.retain(|(key, ..)| !matches!(*key, "a2" | "d")),
+            "outline-duplicate" => rows.insert(7, ("a1x", Some("c"), "next", false)),
+            _ => {}
+        }
+        let summary = [
+            format!("Selection: {}", self.selected_key),
+            format!("Changes: {}", self.changes),
+            format!("Activations: {}", self.activation),
+            format!("Inventory: {mode}"),
+        ];
+        let mut nodes: Vec<_> = summary.into_iter().enumerate().map(|(index, text)| {
+            self.node(&format!("summary/{index}"), UiNodeData::Text(TextNode {
+                text, tone: Some(TextTone::Body), size: None, bold: false,
+                color: None, truncate: false, align: Alignment::Start,
+            }))
+        }).collect();
+        let items = rows.into_iter().map(|(key, parent, group, folded)| ListItem {
+            key: key.into(),
+            label: if mode == "outline-duplicate" && parent == Some("c") {
+                "Task C copy".into()
+            } else {
+                format!("Task {}", key.to_uppercase().replacen("X", "x", 1))
+            },
+            detail: None,
+            actions: vec![Action {
+                id: "open".into(), label: "Open".into(), unavailable_reason: None,
+                selected_list: None, selected_only: false,
+            }],
+            status: (key == "a").then_some(BadgeColor::Accent),
+            badges: if matches!(key, "a" | "c") {
+                vec![ListBadge { text: "p2".into(), color: BadgeColor::Warning }]
+            } else {
+                Vec::new()
+            },
+            parent: parent.map(Into::into),
+            group: Some(group.into()),
+            folded,
+        }).collect();
+        nodes.push(self.node("grants", UiNodeData::SelectList(SelectList {
+            items,
+            groups: groups.into_iter().map(|(key, label, folded)| ListGroup {
+                key: key.into(), label: label.into(), folded,
+            }).collect(),
+            initial_selection: Some("a".into()),
+            on_selection_change: Some("selection".into()),
+            shortcuts: Vec::new(),
+        })));
+        let body = nodes.iter().map(|node| node.id).collect();
+        let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
+            title: Some("Task outline".into()), subtitle: None, body, actions: Vec::new(),
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
+    }
+
     fn task_rows_tree(&mut self) -> UiTree {
         self.next_id = 0;
         let items = TASK_ROWS.iter().map(|(key, label, status, badges)| ListItem {
             key: (*key).into(), label: (*label).into(), detail: None, actions: vec![],
             status: Some(*status),
             badges: badges.iter().map(|(text, color)| ListBadge { text: (*text).into(), color: *color }).collect(),
+            parent: None, group: None, folded: false,
         }).collect();
         let list = self.node("tasks", UiNodeData::SelectList(SelectList {
-            items, initial_selection: Some("1993".into()), on_selection_change: None, shortcuts: vec![],
+            items, groups: Vec::new(), initial_selection: Some("1993".into()), on_selection_change: None, shortcuts: vec![],
         }));
         let root = self.node("root", UiNodeData::Column(ColumnNode {
             children: vec![list.id], gap: 10.0,
@@ -372,6 +473,35 @@ impl Counter {
     }
 
     fn build_tree(&mut self) -> UiTree {
+        if self.task_outline {
+            let mut tree = self.outline_tree("task-outline");
+            // The bare list: no summary lines, no ViewRoot chrome.
+            let list = tree.nodes.iter().position(|node| node.key == "grants").expect("outline list");
+            let mut list = tree.nodes.swap_remove(list);
+            list.id = 0;
+            list.key = "tasks".into();
+            if let UiNodeData::SelectList(select) = &mut list.data {
+                for item in &mut select.items {
+                    item.actions.clear();
+                    item.folded = false;
+                    item.status = match item.key.as_str() {
+                        "a" => Some(BadgeColor::Accent),
+                        "b" => Some(BadgeColor::Danger),
+                        "c" => Some(BadgeColor::Success),
+                        _ => None,
+                    };
+                }
+            }
+            let root = IndexedNode {
+                id: 1,
+                key: "root".into(),
+                data: UiNodeData::Column(ColumnNode {
+                    children: vec![0], gap: 10.0,
+                    align: Alignment::Stretch, justify: Justify::Start, grow: true,
+                }),
+            };
+            return UiTree { root: 1, nodes: vec![list, root] };
+        }
         if self.markdown {
             return self.markdown_tree();
         }
@@ -385,6 +515,9 @@ impl Counter {
             return self.multiline_tree(body);
         }
         if let Some(mode) = self.list_mode.clone() {
+            if mode.starts_with("outline") {
+                return self.outline_tree(&mode);
+            }
             return self.list_tree(&mode);
         }
         if self.recovery {
@@ -472,6 +605,7 @@ impl Guest for Component {
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
             counter.markdown = args.first().is_some_and(|arg| arg == "markdown");
             counter.task_rows = args.first().is_some_and(|arg| arg == "task-rows");
+            counter.task_outline = args.first().is_some_and(|arg| arg == "task-outline");
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }

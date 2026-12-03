@@ -1,6 +1,7 @@
 use egui::{accesskit, Context, Event, Id, Key, PointerButton};
 use plexi_host_model::picker::{selection_after_step, RowKey, Step};
 
+use super::outline::FoldKey;
 use super::types::{Action, ListItem, UiActionEvent, UiValueChangeEvent};
 use super::{
     list_selection_change, IndexedNode, ListSelection, ListSelections, UiNodeData, UiTree,
@@ -184,6 +185,16 @@ pub(crate) fn select_list_id(surface: crate::ui::focus::SurfaceKey, list: &str) 
     Id::new((surface, "keyed_select_list", list))
 }
 
+/// The fold mark on the row whose id is `row`.
+pub(crate) fn fold_id(row: Id) -> Id {
+    row.with("fold")
+}
+
+/// A group header in the keyed list whose id is `list`.
+pub(crate) fn group_id(list: Id, group: &str) -> Id {
+    list.with(RowKey::new("group", group))
+}
+
 pub(crate) fn row_id(pane: u64, list: &str, item: &str) -> Id {
     select_list_id(crate::ui::focus::SurfaceKey::Pane(pane), list).with(RowKey::new("item", item))
 }
@@ -274,6 +285,16 @@ pub(crate) fn route_keys(
         .as_ref()
         .and_then(|key| list.items.iter().position(|item| item.key == *key));
     let mut routed = Vec::new();
+    // A refresh since the last paint may have moved the selection into a
+    // fold; it lands on the visible ancestor before any key reads it.
+    let outline = selections.outline(&node.key, list);
+    if let Some(change) = selections.lift_hidden_selection(&node.key, list, &outline) {
+        routed.push(ListKeyInput::Selection(change));
+        previous = selections.selected_key(&node.key, list);
+        selected = previous
+            .as_ref()
+            .and_then(|key| list.items.iter().position(|item| item.key == *key));
+    }
     let events = input.events().to_vec();
     let mut pending_selection = None;
     for event in events {
@@ -310,12 +331,30 @@ pub(crate) fn route_keys(
             continue;
         }
         if navigation {
-            let len = list.items.len();
-            selected = match key {
-                Key::ArrowUp | Key::K => selection_after_step(selected, Step::Up, len),
-                Key::ArrowDown | Key::J => selection_after_step(selected, Step::Down, len),
-                Key::Home => (len > 0).then_some(0),
-                Key::End => len.checked_sub(1),
+            // Movement walks visible rows only. Left and Right follow the
+            // VS Code tree: fold or unfold a parent in place, otherwise move
+            // to the parent or the first child. Enter never folds.
+            let outline = selections.outline(&node.key, list);
+            let visible = outline.visible_items();
+            let at = selected.and_then(|item| visible.iter().position(|&shown| shown == item));
+            let step = |step| selection_after_step(at, step, visible.len()).map(|at| visible[at]);
+            let fold = |item: usize, folded: bool| {
+                selections.set_folded(&node.key, FoldKey::Item(list.items[item].key.clone()), folded);
+                Some(item)
+            };
+            selected = match (key, selected) {
+                (Key::ArrowUp | Key::K, _) => step(Step::Up),
+                (Key::ArrowDown | Key::J, _) => step(Step::Down),
+                (Key::Home, _) => visible.first().copied(),
+                (Key::End, _) => visible.last().copied(),
+                (Key::ArrowLeft | Key::H, Some(item)) if outline.folded(item) == Some(false) => {
+                    fold(item, true)
+                }
+                (Key::ArrowLeft | Key::H, Some(item)) => outline.parent(item).or(Some(item)),
+                (Key::ArrowRight | Key::L, Some(item)) if outline.folded(item) == Some(true) => {
+                    fold(item, false)
+                }
+                (Key::ArrowRight | Key::L, Some(item)) => outline.first_child(item).or(Some(item)),
                 _ => selected,
             };
             let item = selected.map(|index| list.items[index].key.as_str());
@@ -372,9 +411,21 @@ pub(crate) fn route_keys(
     Some(routed)
 }
 
+/// Keys a focused keyed list owns: movement, plus the outline fold keys.
+/// A list cannot bind any of them as a shortcut, nested or flat, so its
+/// keys never change meaning when its data starts to nest.
 pub(crate) fn navigation_key(key: Key) -> bool {
     matches!(
         key,
-        Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::J | Key::K
+        Key::ArrowUp
+            | Key::ArrowDown
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::Home
+            | Key::End
+            | Key::J
+            | Key::K
+            | Key::H
+            | Key::L
     )
 }

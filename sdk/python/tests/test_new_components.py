@@ -566,6 +566,42 @@ def test_list_item_refuses_unknown_tone_and_blank_badge_text():
             SelectList([row], key="tasks")
 
 
+def test_nested_items_and_groups_travel_flat_with_parent_and_group_keys():
+    from plexi_sdk.ui import ListGroup, ListItem, SelectList
+
+    node = SelectList(groups=[
+        ListGroup("run", "Running", items=[
+            ListItem("a", "A", children=[ListItem("a1", "A1", children=[ListItem("a1x", "A1x")])]),
+            ListItem("b", "B", folded=True, children=[ListItem("b1", "B1")]),
+        ]),
+        ListGroup("backlog", "Backlog", folded=True, items=[ListItem("e", "E")]),
+    ], key="tasks").to_node()
+    assert [(i["key"], i["parent"], i["group"], i["folded"]) for i in node["items"]] == [
+        ("a", None, "run", False), ("a1", "a", "run", False), ("a1x", "a1", "run", False),
+        ("b", None, "run", True), ("b1", "b", "run", False), ("e", None, "backlog", False),
+    ]
+    assert all("children" not in item for item in node["items"])
+    assert node["groups"] == [
+        {"key": "run", "label": "Running", "folded": False},
+        {"key": "backlog", "label": "Backlog", "folded": True},
+    ]
+    flat = SelectList([ListItem("a", "A")], key="tasks").to_node()
+    assert flat["groups"] == [] and flat["items"][0]["parent"] is None
+
+
+def test_outline_refuses_a_duplicate_key_at_any_depth_naming_it():
+    import pytest
+    from plexi_sdk.ui import ListGroup, ListItem, SelectList
+
+    with pytest.raises(Exception, match="'a1x'"):
+        SelectList([ListItem("a", "A", children=[ListItem("a1x", "A1x")]),
+                    ListItem("c", "C", children=[ListItem("a1x", "Copy")])], key="tasks")
+    with pytest.raises(Exception, match="'g'"):
+        SelectList(groups=[ListGroup("g", "One"), ListGroup("g", "Two")], key="tasks")
+    with pytest.raises(Exception):
+        SelectList([ListItem("a", "A")], groups=[ListGroup("g", "One")], key="tasks")
+
+
 def test_markdown_emits_its_source_text_unchanged():
     from plexi_sdk.ui import Markdown
 

@@ -425,6 +425,7 @@ actions that stay available while the body scrolls.
 
 Widget selection rules:
 
+- **Outlines:** a keyed `ListItem` takes `children=[ListItem(...)]`, and `SelectList(groups=[ListGroup(key, label, items=[...])], key=...)` draws named, non-selectable headers with a count. Keys stay unique at every depth. The host owns folding: Left folds an open parent or moves to its parent, Right unfolds or moves to the first child (`h`/`l` alike), movement skips folded rows, and a click on the fold mark never activates the row. `folded=True` on an item or group applies only at first appearance; after that the host keeps fold state by key across refreshes. Left, Right, `h` and `l` cannot be list `shortcuts`.
 - **List rows with state:** a keyed `ListItem` takes `status=` (a badge tone, drawn as a mark before the label) and `badges=[ListBadge(text, color)]` (pills after it). The label elides first, then the host drops badges from the right; never build a row from `Row`/`Badge` children.
 - **List + detail navigation:** use `SelectList` (and `SelectList.move_cursor(event, len(items), selected)` in `update()`). Set `on_select="pick"` to receive `UiAction("pick:<idx>")` when a row is clicked. Never reimplement list scrolling or hit-testing by hand.
 - **Tables:** use `DataTable(columns=[...], rows=[...], selected=idx, on_select="row")` (`Table` is an alias). Clicking row `i` dispatches `UiAction("row:<i>")`.

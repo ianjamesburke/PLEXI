@@ -35,6 +35,7 @@ from plexi_sdk.ui import (
     KeyValue,
     Label,
     ListBadge,
+    ListGroup,
     ListItem,
     Markdown,
     Modal,
@@ -197,6 +198,22 @@ def view():
             ListItem("1996", "ViewRoot detail region", status="danger",
                      badges=[ListBadge("blocked", "danger"), ListBadge("p1", "danger")]),
         ], key="gallery-tasks", initial_selection="1993"),
+        SelectList(groups=[
+            ListGroup("running", "Running", items=[
+                ListItem("1993", "Keyed list rows show a status mark and trailing badges", status="accent",
+                         children=[
+                             ListItem("1994", "Keyed lists nest: child rows, group headers, host-owned folding",
+                                      children=[ListItem("1996", "ViewRoot detail region")]),
+                         ]),
+            ]),
+            ListGroup("next", "Up next", items=[
+                ListItem("2001", "Stale SDK multiline test", status="success",
+                         badges=[ListBadge("p3")]),
+            ]),
+            ListGroup("backlog", "Backlog", folded=True, items=[
+                ListItem("1181", "Stint board redesign workshop"),
+            ]),
+        ], key="gallery-outline", initial_selection="1993"),
 
         Section("Navigation"),
         Breadcrumb(items=["Home", "Plugins", "Gallery"]),

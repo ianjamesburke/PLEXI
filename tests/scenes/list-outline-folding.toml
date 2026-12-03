@@ -1,0 +1,66 @@
+# Stint 1994: a keyed list nests three levels under two or more group headers,
+# and the host owns folding. The same outline on the CPython-WASM runtime
+# (node-click-probe) and the native WASM runtime (counter): first every item
+# open with the Backlog group folded at first appearance, then Task A folded
+# by the Left key, its "3 folded" count beside it. Rows carry no detail line,
+# so they draw at the dense single-line height; status marks, badges and the
+# selection highlight sit on that row. Nothing clips or overlaps at 320x240
+# or 800x600, in every theme.
+sizes = [[800.0, 600.0], [320.0, 240.0]]
+themes = ["plexi-night", "plexi-dusk", "plexi-dawn", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["task-outline"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Task A1x", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-outline-open-py.png"
+
+[[steps]]
+expect = { target = "py", after_key = "left", tree_contains = "Task A1x", timeout_s = 5.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Task A1x", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-outline-folded-py.png"
+
+[[steps]]
+close = "py"
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["task-outline"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Task A1x", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-outline-open-native.png"
+
+[[steps]]
+expect = { target = "native", after_key = "left", tree_contains = "Task A1x", timeout_s = 5.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Task A1x", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-outline-folded-native.png"

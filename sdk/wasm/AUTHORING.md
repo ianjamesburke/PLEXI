@@ -182,7 +182,7 @@ first and returns the numeric node ID used by parent nodes.
 | `badge` | text |
 | `list_view` | `list_item` node IDs |
 | `list_item` | child node ID, selected flag, optional complete action (`"pick:0"`) |
-| `select_list` | a `SelectList` of keyed `ListItem`s; an item's `status` (a `BadgeColor`) is a mark before the label and its ordered `badges` (`ListBadge`) are pills after it |
+| `select_list` | a `SelectList` of keyed `ListItem`s; an item's `status` (a `BadgeColor`) is a mark before the label and its ordered `badges` (`ListBadge`) are pills after it. An outline travels flat: an item's `parent` names the key it nests under and its `group` a `ListGroup` header in `groups`; `folded` applies at first appearance, then the host owns folding |
 | `table` | column headers, `table_row` node IDs |
 | `table_row` | cells, selected flag, optional complete action |
 | `scroll` | child node ID, horizontal flag |

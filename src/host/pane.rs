@@ -129,6 +129,30 @@ pub(crate) struct SemanticPaneNode {
     /// A keyed `list_item`'s trailing badges, in declared order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub badges: Vec<SemanticBadge>,
+    /// Where a keyed outline row or group header sits in its outline.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<SemanticOutline>,
+}
+
+/// A keyed outline row's place: `depth` from its group's top level, `folded`
+/// for a parent or group (absent on a leaf), the `group` key it sits in,
+/// `hidden` when a fold hides it, and how many rows a folded parent `hides`.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct SemanticOutline {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub hides: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -253,7 +277,7 @@ impl SemanticPaneNode {
             canvas_commands: Vec::new(),
             status: None,
             badges: Vec::new(),
-        }
+            outline: None,        }
     }
 }
 
@@ -305,7 +329,7 @@ impl SemanticPaneState {
                     canvas_commands: Vec::new(),
                     status: None,
                     badges: Vec::new(),
-                })
+                    outline: None,                })
             })
             .collect();
         let retained_ids: std::collections::HashSet<String> =
@@ -350,32 +374,73 @@ impl SemanticPaneState {
                 ..SemanticPaneNode::from_indexed(node)
             };
             if let UiNodeData::SelectList(list) = &node.data {
-                for (index, item) in list.items.iter().enumerate() {
+                use crate::host::wasm_view::outline::{FoldKey, Row};
+                let outline = selections.outline(&node.key, list);
+                let nested = outline.is_nested();
+                let minted = semantic.r#ref.is_some();
+                for row in outline.order() {
+                    let index = match *row {
+                        Row::Group(group) => {
+                            let declared = &list.groups[group];
+                            let folded = outline.group_folded(group);
+                            let id = format!("{}/group/{group}", node.id);
+                            semantic.children.push(id.clone());
+                            list_items.push(SemanticPaneNode {
+                                r#ref: minted.then(|| {
+                                    node_ref::fold_ref(node, &FoldKey::Group(declared.key.clone()), !folded, epoch)
+                                        .to_string()
+                                }),
+                                role: "list_group".to_owned(),
+                                label: Some(declared.label.clone()),
+                                value: Some(outline.group_count(group).to_string()),
+                                outline: Some(SemanticOutline {
+                                    folded: Some(folded),
+                                    ..SemanticOutline::default()
+                                }),
+                                ..SemanticPaneNode::empty_child(id)
+                            });
+                            continue;
+                        }
+                        Row::Item(index) => index,
+                    };
+                    let item = &list.items[index];
+                    let hidden = outline.hidden(index);
                     let id = format!("{}/item/{index}", node.id);
                     semantic.children.push(id.clone());
                     let selected = selections.item_selected(&node.key, list, &item.key);
-                    let mut actions = Vec::new();
+                    let mut children = Vec::new();
+                    if let (Some(folded), false) = (outline.folded(index), hidden) {
+                        let fold_id = format!("{id}/fold");
+                        children.push(fold_id.clone());
+                        action_nodes.push(SemanticPaneNode {
+                            r#ref: minted.then(|| {
+                                node_ref::fold_ref(node, &FoldKey::Item(item.key.clone()), !folded, epoch)
+                                    .to_string()
+                            }),
+                            role: "disclosure".to_owned(),
+                            label: Some(if folded { "Unfold" } else { "Fold" }.to_owned()),
+                            ..SemanticPaneNode::empty_child(fold_id)
+                        });
+                    }
                     for (index, action) in item.actions.iter().enumerate()
-                        .filter(|(_, action)| !action.selected_only || selected)
+                        .filter(|(_, action)| !hidden && (!action.selected_only || selected))
                     {
                         let action_id = format!("{id}/action/{index}");
-                        let reference = semantic.r#ref.as_ref().map(|_| {
+                        let reference = minted.then(|| {
                             node_ref::action_ref(node, &item.key, action, epoch).to_string()
                         });
-                        actions.push(action_id.clone());
+                        children.push(action_id.clone());
                         action_nodes.push(SemanticPaneNode::named_action(action_id, action, reference));
                     }
                     list_items.push(SemanticPaneNode {
                         id,
-                        r#ref: semantic
-                            .r#ref
-                            .as_ref()
-                            .map(|_| node_ref::list_item_ref(node, list, item, epoch).to_string()),
+                        r#ref: (minted && !hidden)
+                            .then(|| node_ref::list_item_ref(node, list, item, epoch).to_string()),
                         role: "list_item".to_owned(),
                         disabled: false,
                         label: Some(item.label.clone()),
                         value: item.detail.clone(),
-                        children: actions,
+                        children,
                         selected,
                         cells: Vec::new(),
                         bounds: None,
@@ -389,6 +454,13 @@ impl SemanticPaneState {
                                 tone: badge_tone(badge.color),
                             })
                             .collect(),
+                        outline: nested.then(|| SemanticOutline {
+                            depth: Some(outline.depth(index)),
+                            folded: outline.folded(index),
+                            group: outline.group(index).map(|group| list.groups[group].key.clone()),
+                            hidden,
+                            hides: outline.hides(index),
+                        }),
                     });
                 }
             }
@@ -436,6 +508,26 @@ impl SemanticPaneState {
 }
 
 impl SemanticPaneNode {
+    /// A synthetic child node with nothing set but its id.
+    fn empty_child(id: String) -> Self {
+        Self {
+            id,
+            r#ref: None,
+            role: String::new(),
+            disabled: false,
+            label: None,
+            value: None,
+            children: Vec::new(),
+            selected: false,
+            cells: Vec::new(),
+            bounds: None,
+            canvas_commands: Vec::new(),
+            status: None,
+            badges: Vec::new(),
+            outline: None,
+        }
+    }
+
     fn named_action(
         id: String, action: &crate::host::wasm_view::Action, reference: Option<String>,
     ) -> Self {
@@ -453,7 +545,7 @@ impl SemanticPaneNode {
             canvas_commands: Vec::new(),
             status: None,
             badges: Vec::new(),
-        }
+            outline: None,        }
     }
 }
 
@@ -506,7 +598,7 @@ fn collect_process_semantics(
                 canvas_commands: Vec::new(),
                 status: None,
                 badges: Vec::new(),
-            });
+                outline: None,            });
             vec![path.to_string()]
         }
         _ => Vec::new(),

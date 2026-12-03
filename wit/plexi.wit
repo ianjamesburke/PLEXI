@@ -473,10 +473,27 @@ interface types {
         actions: list<action>,
         status: option<badge-color>,
         badges: list<list-badge>,
+        // Records cannot recurse, so an outline travels flat: `parent` is the
+        // key of the item this one nests under, `group` the key of its
+        // `list-group`. A child sits in its parent's group. `folded` applies
+        // at the item's first appearance; after that the host owns folding.
+        parent: option<string>,
+        group: option<string>,
+        folded: bool,
+    }
+
+    // A named, non-selectable header over the items that name its key. The
+    // host draws a count of them and folds it like a parent item.
+    record list-group {
+        key: string,
+        label: string,
+        folded: bool,
     }
 
     record select-list {
         items: list<list-item>,
+        // Ordered headers. When present, every item belongs to exactly one.
+        groups: list<list-group>,
         initial-selection: option<string>,
         // UiValueChange.value is the selected item key, or empty when cleared.
         on-selection-change: option<string>,
