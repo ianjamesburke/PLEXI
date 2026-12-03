@@ -315,6 +315,17 @@ fn printed_output(stdout: &[u8]) -> Option<String> {
             self.0.push(char::from(byte));
         }
     }
+    // A full tail was probably cut from longer output, maybe inside an
+    // escape sequence the parser would read as text: start at its first
+    // complete line.
+    let stdout = if stdout.len() >= OUTPUT_TAIL {
+        stdout
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(&[][..], |at| &stdout[at + 1..])
+    } else {
+        stdout
+    };
     let mut plain = Plain::default();
     vte::Parser::new().advance(&mut plain, stdout);
     let text = plain.0.replace("\r\n", "\n");
@@ -798,6 +809,13 @@ mod tests {
             .chars()
             .any(crate::host::guest_text::is_unsafe_to_print));
         assert_eq!(printed_output(b" \n\t\n"), None);
+        // A tail cut inside a long title starts at its first complete line.
+        let mut cut = b"title text cut mid-OSC\x07\n".to_vec();
+        cut.resize(OUTPUT_TAIL - 5, b'x');
+        cut.extend_from_slice(b"\ndone");
+        let shown = printed_output(&cut).expect("printed");
+        assert!(!shown.contains("title"), "{shown:?}");
+        assert!(shown.ends_with("\ndone"));
         assert_eq!(printed_output(b""), None);
     }
 
