@@ -351,52 +351,67 @@ fn the_active_sort_is_marked_and_the_mark_follows() {
     );
 }
 
-/// The Actions menu lists the folder's commands (Paste through Sort by)
-/// before the selection's; unavailable commands stay listed
+/// The Actions menu lists the folder's commands before the selection's, each
+/// side in the order the Explorer declared; unavailable commands stay listed
 /// with their reason. Cmd+P keeps its order.
 #[test]
 fn actions_lists_folder_commands_before_selection_commands() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
     let pane = open_actions(&mut h);
-    let top: Vec<String> = with_menu(&mut h, |menu| {
+    // Cmd+P's list is the declared order: the selection's commands, then the
+    // folder's.
+    let palette: Vec<(String, bool)> = h.with_app_mut(|app| {
+        app.pane_view_commands(pane, crate::host::keys::ViewCommandSet::All)
+            .iter()
+            .map(|command| {
+                (
+                    command.action.command_id().into_owned(),
+                    command.on_selection,
+                )
+            })
+            .collect()
+    });
+    assert_eq!(
+        palette[0].0, "explorer/copy",
+        "Cmd+P keeps the declared order"
+    );
+    let side = |on_selection: bool| -> Vec<String> {
+        palette
+            .iter()
+            .filter(|(_, selection)| *selection == on_selection)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let (folder, selection) = (side(false), side(true));
+    for id in ["explorer/paste", "explorer/sort-by-name"] {
+        assert!(
+            folder.iter().any(|folder_id| folder_id == id),
+            "{id} is a folder command: {folder:?}"
+        );
+    }
+    assert_eq!(
+        selection.first().map(String::as_str),
+        Some("explorer/copy"),
+        "Copy is a selection command"
+    );
+    let listed = menu_ids(&mut h).expect("an open menu");
+    assert_eq!(
+        listed,
+        [folder, selection].concat(),
+        "folder commands first, each side in its declared order"
+    );
+    let reason = with_menu(&mut h, |menu| {
         menu.entries
             .iter()
-            .map(|entry| entry.title.clone())
-            .collect()
+            .find(|entry| entry.command_id == "explorer/paste")
+            .expect("a Paste row")
+            .unavailable
     })
-    .expect("an open menu");
-    assert_eq!(
-        top[..10],
-        [
-            "Paste",
-            "Back",
-            "Forward",
-            "New File",
-            "New Folder",
-            "Go to Folder",
-            "Show / Hide Hidden Files",
-            "Folders on Top",
-            "cd Terminal Here",
-            GROUP
-        ],
-        "folder commands first: {top:?}"
-    );
-    assert_eq!(top[10], "Copy", "then the selection's, in their order");
-    let reason = with_menu(&mut h, |menu| menu.entries[0].unavailable).flatten();
+    .flatten();
     assert_eq!(
         reason,
         Some("Copy or cut an item first"),
         "Paste keeps its reason"
-    );
-    let palette: Vec<String> = h.with_app_mut(|app| {
-        app.pane_view_commands(pane, crate::host::keys::ViewCommandSet::All)
-            .iter()
-            .map(|command| command.action.command_id().into_owned())
-            .collect()
-    });
-    assert_eq!(
-        palette[0], "explorer/copy",
-        "Cmd+P keeps the declared order"
     );
 }
 
