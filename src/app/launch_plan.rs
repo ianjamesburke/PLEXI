@@ -4463,6 +4463,94 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Stint 1960: an `agent call --worktree` is answered from the logic pass
+    /// that commits its prepared checkout, through `finish_agent_tool_call`:
+    /// no reply while the checkout is held, then exactly one, naming the new
+    /// pane, which owns the checkout.
+    #[test]
+    fn launch_plan_agent_call_in_a_worktree_replies_once_after_preparation() {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        for role in ["lead", "writer"] {
+            let dir = crate::agent::workspace_agents_dir(&root).join(role);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("AGENT.md"), "Work").unwrap();
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("[agent]\nid='{role}'\ndisplay_name='{role}'\n[harness]\ncli='pi'\nephemeral=false\ncan_call=['writer']"),
+            )
+            .unwrap();
+        }
+        let (caller, _) = h
+            .app
+            .spawn_agent_worker_pane(
+                "lead",
+                "pi",
+                "sleep 30",
+                "Start",
+                None,
+                false,
+                None,
+                Some(root.clone()),
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+        let token = monitor.issue_credential(Some(caller), "agent:lead");
+        let release = crate::app::launch_checkout::probes::hold_next_preparation();
+        let branch = unique_branch("agent-call");
+        let response = crate::testing::reply::expect("agent-call-worktree");
+        h.app
+            .start_agent_tool_call(AgentCallRequest {
+                role: "writer",
+                task: "Write",
+                origin: &h.origin_from_pane(caller),
+                credential: Some(&token),
+                cwd: None,
+                worktree: Some(&branch),
+                asynchronous: true,
+                handoff: false,
+                response_file: response.as_str(),
+            })
+            .expect("admitted");
+        h.run_hidden_frames(3);
+        assert!(
+            !crate::testing::reply::answered(&response),
+            "no reply while the checkout is held"
+        );
+        assert_eq!(h.app.pending_launches.len(), 1);
+        drop(release);
+        let answer = passes_until_answered(&mut h, &response);
+        assert_eq!(answer["ok"], true, "{answer}");
+        let pane = answer["pane_id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answer}"));
+        assert!(crate::testing::reply::take(&response).is_some());
+        h.run_hidden_frames(3);
+        assert_eq!(
+            crate::testing::reply::take(&response),
+            None,
+            "the call is answered exactly once"
+        );
+        let wt = h
+            .app
+            .pane_worktrees
+            .get(&pane)
+            .expect("the new pane owns its checkout");
+        assert_eq!(wt.branch, branch);
+        let path = wt.path.clone();
+        h.app.close_pane_by_id(pane);
+        assert!(!path.exists(), "the ordinary close reclaimed it");
+    }
+
     /// Apply `plan` holding its checkout, run `meanwhile` while the worker is
     /// held, then release it and return how the launch ended.
     fn apply_while_held(
