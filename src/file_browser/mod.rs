@@ -8141,6 +8141,7 @@ mod tests {
         );
         h.run_frames(2);
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
         type_frame(&mut h, "match-");
         let (pane, browser) = explorer_in_harness(&mut h);
         assert_eq!(browser.cwd, parent);
