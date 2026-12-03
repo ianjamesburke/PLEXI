@@ -415,9 +415,6 @@ interface types {
         /// Cmd+F in this focused view sends `ui-action(on-find)`. None leaves
         /// Cmd+F unbound; command chords never arrive as key events.
         on-find: option<string>,
-        /// The view's keys, drawn by the host in the bottom region beside the
-        /// actions, eliding from the end when narrow. Empty draws no footer.
-        keys: list<footer-key-entry>,
     }
 
     record text-node {

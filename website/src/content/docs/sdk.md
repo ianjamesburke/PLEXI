@@ -1064,7 +1064,6 @@ ViewRoot(
     detail: list[Component] | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
     on_find: str | None = None,
-    keys: Sequence[tuple[str | Sequence[str], str]] = (),
 )
 ```
 
@@ -1082,11 +1081,9 @@ pane width. An empty `detail` leaves the single column.
 
 `on_find` names the `UiAction` Cmd+F sends while the view is focused, even
 from inside a text field; without it Cmd+F does nothing in the view.
-`keys` documents the view's keys as `(key, label)` pairs, where a key is a
-string such as ``"j"`` or ``"cmd+f"`` or a list of keys shown together;
-the host draws them as key chips in the bottom region beside the actions
-and drops entries from the end when the pane is narrow. Empty draws no
-footer.
+A `FooterKeys` as the last `body` child is drawn in the fixed bottom region
+beside the actions, not in the scroll, and drops entries from the end when
+the pane is narrow.
 
 Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 
@@ -1298,6 +1295,9 @@ FooterKeys(shortcuts: list[tuple[Any, str]] = list(), divider: bool = True)
 ```
 
 Bottom-pinned keybinding hint bar.
+
+As the last `body` child of a `ViewRoot` it is drawn in the view's fixed
+bottom region beside the actions, so it never scrolls away.
 
 ### `Button`
 

@@ -7,9 +7,11 @@ use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::style;
 use crate::ui::{focus, layout_report};
 
-use super::super::wasm_view::bindings::plexi::platform::types::{Action, UiActionEvent, ViewRoot};
+use super::super::wasm_view::bindings::plexi::platform::types::{
+    Action, FooterKeysNode, UiActionEvent, ViewRoot,
+};
 use super::super::wasm_view::list_input::{ActionOrigin, TargetedAction};
-use super::{render_node, RenderResult, TreeRenderEnv};
+use super::{column_bottom_pin, render_node, RenderResult, TreeRenderEnv};
 
 const OVERFLOW_LABEL: &str = "Actions";
 
@@ -22,6 +24,15 @@ pub(super) fn render(
 ) {
     let colors = env.colors;
     let backdrop = colors.terminal_bg;
+    // A trailing FooterKeys is the view's key footer: drawn in the fixed
+    // bottom band with the actions, never in the scroll.
+    let (body, footer) = match root.body.split_last() {
+        Some((&last, rest)) => match column_bottom_pin(env.nodes, last) {
+            Some((_, footer)) => (rest, Some(footer)),
+            None => (root.body.as_slice(), None),
+        },
+        None => (root.body.as_slice(), None),
+    };
     let button_height = ButtonSize::Md.height();
     let button = |label| KitButton::new(label, colors).surface(backdrop);
     let actions: Vec<_> = root
@@ -60,7 +71,7 @@ pub(super) fn render(
         .filter(|(label, _, _)| label.is_some())
         .map(|(_, size, _)| text_height(ui, *size) + style::SPACE_SM)
         .sum();
-    let body_min = if root.body.is_empty() {
+    let body_min = if body.is_empty() {
         0.0
     } else {
         text_height(ui, style::TEXT_BODY)
@@ -70,7 +81,7 @@ pub(super) fn render(
     // The keys footer shares the bottom band with the actions; it is
     // optional text, so it adds the band's height and no width.
     let action_minimum = match actions.as_slice() {
-        [] if root.keys.is_empty() => Vec2::ZERO,
+        [] if footer.is_none() => Vec2::ZERO,
         [] => vec2(0.0, action_gap + button_height),
         [only] => vec2(only.width.min(overflow), action_gap + button_height),
         _ => vec2(overflow, action_gap + button_height),
@@ -115,7 +126,7 @@ pub(super) fn render(
     };
     let mut keys_lane = row_rect;
     let action_height = if actions.is_empty() {
-        if root.keys.is_empty() {
+        if footer.is_none() {
             0.0
         } else {
             button_height
@@ -201,12 +212,12 @@ pub(super) fn render(
             y += height + style::SPACE_SM;
         }
     }
-    if !root.keys.is_empty() {
-        keys_footer(ui, env, key, root, keys_lane);
+    if let Some(footer) = footer {
+        keys_footer(ui, env, key, footer, keys_lane);
     }
     capture.finish(ui.painter(), outer, backdrop, action_reports, Vec::new());
 
-    if root.body.is_empty() && root.detail.is_empty() {
+    if body.is_empty() && root.detail.is_empty() {
         return;
     }
     let bottom =
@@ -222,7 +233,7 @@ pub(super) fn render(
             }
             _ => true,
         };
-    let split = detail_split(root, region.width());
+    let split = detail_split(body, &root.detail, region.width());
     if !(env.in_row_measure || ui.is_sizing_pass()) {
         trace_layout(ui, key, split, region.width());
     }
@@ -238,7 +249,7 @@ pub(super) fn render(
                 pos2(detail_rect.left(), region.bottom()),
             );
             scroll_region(ui, body_rect, ("body", key), false, |ui| {
-                nodes(ui, env, &root.body, out);
+                nodes(ui, env, body, out);
             });
             in_divider(ui, divider, ("divider", key));
             scroll_region(ui, detail_rect, ("detail", key), keys, |ui| {
@@ -254,8 +265,8 @@ pub(super) fn render(
                 ("body", key),
                 keys && !root.detail.is_empty(),
                 |ui| {
-                    nodes(ui, env, &root.body, out);
-                    if !root.body.is_empty() && !root.detail.is_empty() {
+                    nodes(ui, env, body, out);
+                    if !body.is_empty() && !root.detail.is_empty() {
                         ui.separator();
                     }
                     nodes(ui, env, &root.detail, out);
@@ -311,12 +322,18 @@ fn find_key(
     }
 }
 
-/// The view's keys as key chips in `lane`, whole entries from the left,
-/// dropping entries from the end that do not fit. Traced when what fits
-/// changes, never per repaint.
-fn keys_footer(ui: &mut egui::Ui, env: TreeRenderEnv<'_>, key: &str, root: &ViewRoot, lane: Rect) {
-    let groups: Vec<HintGroup<'_>> = root
-        .keys
+/// The view's trailing `FooterKeys` as key chips in `lane`, whole entries
+/// from the left, dropping entries from the end that do not fit. Traced when
+/// what fits changes, never per repaint.
+fn keys_footer(
+    ui: &mut egui::Ui,
+    env: TreeRenderEnv<'_>,
+    key: &str,
+    footer: &FooterKeysNode,
+    lane: Rect,
+) {
+    let groups: Vec<HintGroup<'_>> = footer
+        .entries
         .iter()
         .map(|entry| HintGroup::from_strings(&entry.keys, &entry.description))
         .collect();
@@ -367,8 +384,8 @@ fn trace_layout(ui: &egui::Ui, key: &str, split: Option<(f32, f32)>, width: f32)
 
 /// Body and detail widths when the detail sits beside the body, `None` when
 /// the view has no detail, no body, or the region is under the split token.
-fn detail_split(root: &ViewRoot, width: f32) -> Option<(f32, f32)> {
-    if root.body.is_empty() || root.detail.is_empty() || width < style::VIEW_SPLIT_MIN_W {
+fn detail_split(body: &[u32], detail: &[u32], width: f32) -> Option<(f32, f32)> {
+    if body.is_empty() || detail.is_empty() || width < style::VIEW_SPLIT_MIN_W {
         return None;
     }
     let detail = (width * style::VIEW_DETAIL_SHARE)
@@ -570,32 +587,30 @@ mod tests {
             detail: detail.to_vec(),
             actions: Vec::new(),
             on_find: None,
-            keys: Vec::new(),
         }
     }
 
     #[test]
     fn detail_goes_beside_the_body_only_at_the_split_token() {
         let both = root(&[1], &[2]);
-        assert_eq!(detail_split(&both, style::VIEW_SPLIT_MIN_W - 1.0), None);
-        assert!(detail_split(&both, style::VIEW_SPLIT_MIN_W).is_some());
         assert_eq!(
-            detail_split(&root(&[1], &[]), 2000.0),
+            detail_split(&both.body, &both.detail, style::VIEW_SPLIT_MIN_W - 1.0),
+            None
+        );
+        assert!(detail_split(&both.body, &both.detail, style::VIEW_SPLIT_MIN_W).is_some());
+        assert_eq!(
+            detail_split(&[1], &[], 2000.0),
             None,
             "no detail, one column"
         );
-        assert_eq!(
-            detail_split(&root(&[], &[2]), 2000.0),
-            None,
-            "no body, one column"
-        );
+        assert_eq!(detail_split(&[], &[2], 2000.0), None, "no body, one column");
     }
 
     #[test]
     fn the_split_keeps_the_detail_in_its_clamp_and_the_body_above_a_usable_width() {
         let both = root(&[1], &[2]);
         for width in [style::VIEW_SPLIT_MIN_W, 800.0, 1200.0, 3000.0] {
-            let (body, detail) = detail_split(&both, width).expect("wide");
+            let (body, detail) = detail_split(&both.body, &both.detail, width).expect("wide");
             assert!((style::VIEW_DETAIL_MIN_W..=style::VIEW_DETAIL_MAX_W).contains(&detail));
             assert_eq!(
                 body + style::SPACE_XL + detail,

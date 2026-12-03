@@ -19,21 +19,6 @@
         "detail": [
           6
         ],
-        "keys": [
-          {
-            "description": "down",
-            "keys": [
-              "j"
-            ]
-          },
-          {
-            "description": "find",
-            "keys": [
-              "cmd",
-              "f"
-            ]
-          }
-        ],
         "on_find": "find",
         "subtitle": "Outline",
         "title": "Board",

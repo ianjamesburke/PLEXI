@@ -373,8 +373,10 @@ pub mod ui {
         /// and under it when narrow; the host picks the width, and Ctrl+D and
         /// Ctrl+U scroll it by half a page.
         /// A root action's `selected_list` binds its input to that list's selection.
-        /// `on_find` names the action Cmd+F sends while the view is focused;
-        /// `keys` is drawn by the host as a key footer beside the actions.
+        /// `on_find` names the action Cmd+F sends while the view is focused.
+        /// A `FooterKeys` node (bare or bottom-`Pinned`) as the last body child
+        /// is drawn in the fixed bottom region beside the actions instead of
+        /// scrolling with the body.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
             self.push(key, UiNodeData::ViewRoot(root))
         }

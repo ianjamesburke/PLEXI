@@ -9253,11 +9253,6 @@ fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
         detail: if value.get("detail").is_some() { u32_list(value, "detail")? } else { Vec::new() },
         actions: decode_ui_actions(value, "ViewRoot")?,
         on_find: optional_ui_text(value, "on_find")?,
-        keys: match value.get("keys") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(keys)) => keys.iter().map(decode_footer_key_entry).collect::<Result<_, _>>()?,
-            Some(_) => return Err(WasmPythonError::BridgeJson("ViewRoot keys must be an array".into())),
-        },
     })
 }
 

@@ -2439,9 +2439,9 @@ fn board_actions_stay_visible_in_wide_and_narrow_panes() {
     }
 }
 
-/// Open the `keyboard` fixture (an autofocus filter field above a keyed list)
-/// in `native` or Python, `plain` without on_cancel, on_find or keys, and
-/// focus its pane.
+/// Open the `keyboard` fixture (an autofocus filter field above a long keyed
+/// list and a trailing FooterKeys) in `native` or Python, `plain` without
+/// on_cancel, on_find or the footer, and focus its pane.
 fn keyboard_fixture(h: &mut PlexiUiHarness, native: bool, plain: bool) -> u64 {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut args = vec!["keyboard".to_owned()];
@@ -2582,21 +2582,24 @@ fn cmd_f_sends_on_find_once_and_nothing_without_it_in_both_runtimes() {
     }
 }
 
-/// Stint 2033: `keys` draws as a footer in the bottom region on the actions'
-/// row, ending before the first action, and drops entries from the end when
-/// the pane is narrow. A view without keys draws no footer.
+/// Stint 2033: a FooterKeys that ends a ViewRoot body is drawn in the fixed
+/// bottom region on the actions' row, ending before the first action, instead
+/// of scrolling away under a long list. It drops entries from the end when the
+/// pane is narrow. The native fixture's footer is a bare FooterKeys, the
+/// Python one the SDK's bottom-Pinned wrapper.
 #[test]
-fn keys_footer_sits_beside_the_actions_and_elides_from_the_end_in_both_runtimes() {
+fn trailing_footer_keys_sit_beside_the_actions_under_a_long_list_in_both_runtimes() {
     for native in [true, false] {
         let logs = crate::testing::test_log::capture();
         let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
         let _pane = keyboard_fixture(&mut h, native, false);
-        assert!(
-            logs.lines().iter().any(|line| line.contains("plugin view keys footer: shown=4/4")),
-            "native={native}: the footer layout is traced"
-        );
         let open = label_rect(&mut h, "Open");
         let actions_left = open.min.x.min(label_rect(&mut h, "Close").min.x);
+        // The band starts at the view's left edge. A FooterKeys left in the
+        // scroll draws centered in its own band, clipped out of sight under
+        // the list, with its labels still in the accessibility tree.
+        let first = label_rect(&mut h, "down");
+        assert!(first.min.x < 100.0, "native={native}: the footer {first:?} starts at the view's left edge");
         for label in ["down", "up", "find", "leave field"] {
             let rect = label_rect(&mut h, label);
             assert!(
@@ -2604,10 +2607,19 @@ fn keys_footer_sits_beside_the_actions_and_elides_from_the_end_in_both_runtimes(
                 "native={native}: key label {label} at {rect:?} is not on the action row left of the actions {open:?}"
             );
         }
+        assert!(
+            logs.lines().iter().any(|line| line.contains("plugin view keys footer: shown=4/4")),
+            "native={native}: the footer layout is traced"
+        );
 
         let mut h = PlexiUiHarness::new_sized(320.0, 240.0);
         let _pane = keyboard_fixture(&mut h, native, false);
-        assert!(h.harness().query_by_label("down").is_some(), "native={native}: the first key stays at 320 wide");
+        let down = label_rect(&mut h, "down");
+        let close = label_rect(&mut h, "Close");
+        assert!(
+            down.max.y <= 240.0 && down.center().y > close.min.y && down.max.x <= close.min.x,
+            "native={native}: at 320x240 the first key {down:?} is in the pane, on the action row left of {close:?}"
+        );
         assert!(
             h.harness().query_by_label("leave field").is_none(),
             "native={native}: the last key elides at 320 wide"

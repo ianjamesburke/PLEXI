@@ -1,10 +1,11 @@
-# Stint 2033: ViewRoot(keys=[...]) documents a view's keys. The host draws them
-# as key chips in the bottom region on the actions' row, left of Open and
-# Close, and drops entries from the end when the pane is narrow (320x240). The
-# view's autofocus filter field is left with Escape, so the list keys work
-# (Down here: the key verb sends a bare letter as text, not a key press).
-# The same view on the CPython-WASM runtime (node-click-probe) and the native
-# WASM runtime (counter).
+# Stint 2033: a FooterKeys that ends a ViewRoot body documents the view's keys.
+# The host draws it in the fixed bottom region on the actions' row, left of
+# Open and Close, instead of scrolling it away under the long list, and drops
+# entries from the end when the pane is narrow (320x240). The view's autofocus
+# filter field is left with Escape, so the list keys work (Down here: the key
+# verb sends a bare letter as text, not a key press). The same view on the
+# CPython-WASM runtime (node-click-probe, a bottom-Pinned FooterKeys) and the
+# native WASM runtime (counter, a bare FooterKeys).
 sizes = [[800.0, 600.0], [320.0, 240.0]]
 themes = ["plexi-night", "plexi-day"]
 experiments = ["wasm_apps"]

@@ -8,7 +8,7 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Action, Alignment, BadgeColor, BadgeNode, ButtonNode, ButtonStyle, ColumnNode, Effect, FooterKeyEntry, IndexedNode,
+    Action, Alignment, BadgeColor, BadgeNode, ButtonNode, ButtonStyle, ColumnNode, Effect, FooterKeyEntry, FooterKeysNode, IndexedNode,
     InputEvent,
     Justify, ListBadge, ListGroup, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
     TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
@@ -43,7 +43,7 @@ struct Counter {
     markdown: bool,
     task_rows: bool,
     /// `keyboard` mode: `Some(plain)`, where `plain` drops on_cancel, on_find
-    /// and keys; `None` in every other mode. The filter is `board_filter`.
+    /// and the footer; `None` in every other mode. The filter is `board_filter`.
     keyboard: Option<bool>,
     cancels: u32,
     finds: u32,
@@ -306,7 +306,7 @@ impl Counter {
                 id: "bound-open".into(), label: "Open selection".into(),
                 unavailable_reason: None, selected_list: Some("grants".into()), selected_only: false,
             }] } else { vec![] },
-            on_find: None, keys: Vec::new(),
+            on_find: None,
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -344,7 +344,6 @@ impl Counter {
                 selected_only: false,
             }],
             on_find: None,
-            keys: Vec::new(),
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -486,7 +485,7 @@ impl Counter {
         let body = nodes.iter().map(|node| node.id).collect();
         let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
             title: Some("Task outline".into()), subtitle: None, body, detail: Vec::new(), actions: Vec::new(),
-            on_find: None, keys: Vec::new(),
+            on_find: None,
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -613,7 +612,6 @@ impl Counter {
                 },
             ],
             on_find: None,
-            keys: Vec::new(),
         }));
         let root_id = root.id;
         let mut nodes = buttons;
@@ -623,8 +621,8 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
-    /// `keyboard`: an autofocus filter field, a keyed list, on_find and a keys
-    /// footer beside two actions; the view node-click-probe shows.
+    /// `keyboard`: an autofocus filter field, a long keyed list, on_find and a
+    /// trailing FooterKeys beside two actions; the view node-click-probe shows.
     fn keyboard_tree(&mut self, plain: bool) -> UiTree {
         self.next_id = 0;
         let mut nodes = vec![
@@ -638,9 +636,10 @@ impl Counter {
             on_submit: "filter".into(), password: false, autofocus: true, multiline: false,
             on_cancel: (!plain).then(|| "cancel".into()),
         })));
+        let keys = ["a", "b", "c"].map(String::from).into_iter().chain((4..=40).map(|n| format!("{n:02}")));
         nodes.push(self.node("rows", UiNodeData::SelectList(SelectList {
-            items: ["a", "b", "c"].into_iter().map(|key| ListItem {
-                key: key.into(), label: format!("Row {key}"), detail: None, actions: vec![],
+            items: keys.map(|key| ListItem {
+                label: format!("Row {key}"), key, detail: None, actions: vec![],
                 status: None, badges: Vec::new(), parent: None, group: None, folded: false,
             }).collect(),
             groups: Vec::new(),
@@ -648,14 +647,20 @@ impl Counter {
             on_selection_change: None,
             shortcuts: Vec::new(),
         })));
+        if !plain {
+            // A bare FooterKeys; node-click-probe's is wrapped in a bottom Pinned.
+            nodes.push(self.node("keys", UiNodeData::FooterKeys(FooterKeysNode {
+                entries: [("j", "down"), ("k", "up"), ("cmd+f", "find"), ("esc", "leave field")]
+                    .into_iter()
+                    .map(|(key, description)| FooterKeyEntry { keys: vec![key.into()], description: description.into() })
+                    .collect(),
+                divider: true,
+            })));
+        }
         let action = |id: &str, label: &str, list: Option<&str>| Action {
             id: id.into(), label: label.into(), unavailable_reason: None,
             selected_list: list.map(Into::into), selected_only: false,
         };
-        let keys = [("j", "down"), ("k", "up"), ("cmd+f", "find"), ("esc", "leave field")]
-            .into_iter()
-            .map(|(key, description)| FooterKeyEntry { keys: vec![key.into()], description: description.into() })
-            .collect();
         let root = self.node("keyboard", UiNodeData::ViewRoot(ViewRoot {
             title: Some("Keyboard".into()),
             subtitle: None,
@@ -663,7 +668,6 @@ impl Counter {
             detail: Vec::new(),
             actions: vec![action("open", "Open", Some("rows")), action("close", "Close", None)],
             on_find: (!plain).then(|| "find".into()),
-            keys: if plain { Vec::new() } else { keys },
         }));
         let root_id = root.id;
         nodes.push(root);

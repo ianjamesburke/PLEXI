@@ -88,7 +88,6 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
             "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body, "detail": root.detail,
             "actions": root.actions.iter().map(action_to_json).collect::<Vec<_>>(),
             "on_find": root.on_find,
-            "keys": root.keys.iter().map(|e| serde_json::json!({"keys": e.keys, "description": e.description})).collect::<Vec<_>>(),
         }),
         UiNodeData::Text(t) => serde_json::json!({"type": "Text", "text": t.text}),
         UiNodeData::Button(b) => serde_json::json!({

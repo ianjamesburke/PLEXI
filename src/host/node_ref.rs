@@ -857,14 +857,6 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
                 hash_action(h, action);
             }
             h.opt(root.on_find.as_deref(), FieldHasher::str);
-            h.u32(root.keys.len() as u32);
-            for entry in &root.keys {
-                h.u32(entry.keys.len() as u32);
-                for key in &entry.keys {
-                    h.str(key);
-                }
-                h.str(&entry.description);
-            }
         }
         UiNodeData::SelectList(list) => {
             h.tag(24);

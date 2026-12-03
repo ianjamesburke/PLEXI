@@ -635,22 +635,10 @@ def test_text_input_on_cancel_travels_and_defaults_to_none():
     assert TextInput("q").to_node()["on_cancel"] is None
 
 
-def test_view_root_on_find_and_keys_travel_and_are_optional():
+def test_view_root_on_find_travels_and_is_optional():
     from plexi_sdk.ui import Text, ViewRoot
 
-    plain = ViewRoot([Text("body")], key="board").to_node()
-    assert plain["on_find"] is None and plain["keys"] == []
-    node = ViewRoot([Text("body")], key="board", on_find="find",
-                    keys=[("j", "down"), (["g", "G"], "ends"), ("cmd+f", "find")]).to_node()
-    assert node["on_find"] == "find"
-    assert node["keys"] == [
-        {"keys": ["j"], "description": "down"},
-        {"keys": ["g", "G"], "description": "ends"},
-        {"keys": ["cmd+f"], "description": "find"},
-    ]
+    assert ViewRoot([Text("body")], key="board").to_node()["on_find"] is None
+    assert ViewRoot([Text("body")], key="board", on_find="find").to_node()["on_find"] == "find"
     with pytest.raises(ValueError, match="on_find"):
         ViewRoot([Text("body")], key="board", on_find=" ")
-    with pytest.raises(TypeError, match="ViewRoot keys"):
-        ViewRoot([Text("body")], key="board", keys=["j"])
-    with pytest.raises(ValueError, match="nonblank key"):
-        ViewRoot([Text("body")], key="board", keys=[([], "nothing")])

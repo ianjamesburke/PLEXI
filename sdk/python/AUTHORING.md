@@ -581,10 +581,9 @@ A view is drivable by keys alone:
 - **Cmd+F is find.** `ViewRoot(on_find="...")` turns Cmd+F in the focused view,
   including inside its field, into that `UiAction`. A filter field that should
   regain focus sets `autofocus=False` on `on_cancel` and `True` on `on_find`.
-- **`keys` documents the view.** `ViewRoot(keys=[("j", "down"), ("cmd+f",
-  "find")])` is drawn by the host as key chips beside the actions, dropping
-  entries from the end when the pane is narrow. List every key the view
-  answers to.
+- **`FooterKeys` documents the view.** As the last child of a `ViewRoot` body
+  it is drawn in the fixed bottom region beside the actions, dropping entries
+  from the end when the pane is narrow. List every key the view answers to.
 
 ## State
 

@@ -40,10 +40,10 @@ is the same view with one parent and one child per group, so a narrow pane shows
 the end of the body and the start of the detail together.
 
 The `keyboard` arg shows a view drivable by keys alone: an `autofocus` filter
-field with `on_cancel`, a keyed list, `on_find` and a `keys` footer beside two
-actions. `Cancels:` and `Finds:` count those actions and `Events:` lists every
-action and key event the view received. `keyboard plain` is the same view
-without `on_cancel`, `on_find` or `keys`. The native counter fixture shows the
+field with `on_cancel`, a long keyed list, `on_find` and a trailing `FooterKeys`
+the host draws beside two actions. `Cancels:` and `Finds:` count those actions
+and `Events:` lists every action and key event the view received.
+`keyboard plain` is the same view without `on_cancel`, `on_find` or the footer. The native counter fixture shows the
 same view in its `keyboard` mode.
 
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
@@ -54,7 +54,7 @@ from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
 from plexi_sdk.ui import (
-    Action, Badge, Button, Column, ListBadge, ListGroup, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
+    Action, Badge, Button, Column, FooterKeys, ListBadge, ListGroup, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
     ViewRoot,
 )
 
@@ -293,6 +293,7 @@ def _task_board():
 
 
 KEYBOARD_KEYS = [("j", "down"), ("k", "up"), ("cmd+f", "find"), ("esc", "leave field")]
+ROW_KEYS = ["a", "b", "c", *(f"{n:02}" for n in range(4, 41))]
 
 
 def _keyboard():
@@ -305,12 +306,12 @@ def _keyboard():
             Text("Events: " + ",".join(state.get("events", []))),
             TextInput("filter", value=state.get("filter", ""), placeholder="Filter rows", on_change="filter",
                       autofocus=True, on_cancel="" if plain else "cancel"),
-            SelectList([ListItem(key, f"Row {key}") for key in ("a", "b", "c")], key="rows", initial_selection="a"),
+            SelectList([ListItem(key, f"Row {key}") for key in ROW_KEYS], key="rows", initial_selection="a"),
+            *([] if plain else [FooterKeys(KEYBOARD_KEYS)]),
         ],
         key="keyboard", title="Keyboard",
         actions=[Action("open", "Open", selected_list="rows"), Action("close", "Close")],
         on_find=None if plain else "find",
-        keys=[] if plain else KEYBOARD_KEYS,
     )
 
 

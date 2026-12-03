@@ -65,7 +65,7 @@ CASES = {
     ], key="board", title="Board", subtitle="Outline",
        detail=[Markdown("# Task A\n\nBody")],
        actions=[Action("open-selected", "Open", selected_list="tasks")],
-       on_find="find", keys=[("j", "down"), (["cmd", "f"], "find")]),
+       on_find="find"),
 }
 
 
