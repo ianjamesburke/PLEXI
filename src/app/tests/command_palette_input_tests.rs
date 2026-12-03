@@ -1173,7 +1173,10 @@ fn a_chord_form_refuses_when_its_pane_closed_before_submit() {
         .as_ref()
         .map(|(hint, _)| hint.clone())
         .expect("a named refusal hint");
-    assert!(hint.starts_with("run/greet is unavailable:"), "{hint}");
+    assert_eq!(
+        hint,
+        "greet did not run because the pane its key chord was pressed in has closed; press the chord again."
+    );
     assert!(
         capture
             .lines()

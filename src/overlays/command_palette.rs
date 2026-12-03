@@ -240,6 +240,8 @@ pub(crate) struct PaletteAnswer {
 #[derive(Default)]
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
+    /// What opened this session: a chord-opened form refuses in its own words.
+    opener: PaletteOpener,
     /// View commands and the view instances (and selections) captured by the first Commands answer.
     view_commands: Option<Vec<DiscoveredCommand>>,
     queued_binding_edit: Option<PaletteCommand>,
@@ -462,6 +464,17 @@ pub(crate) struct PaletteFocusTarget {
     pub(crate) context_id: u64,
     pub(crate) window_id: u64,
     pub(crate) pane_id: Option<u64>,
+}
+
+/// What opened a palette session. A form a key chord opened has no palette
+/// behind it, so its refusal tells the person to press the chord again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PaletteOpener {
+    /// Cmd+P or a menu.
+    #[default]
+    Palette,
+    /// A `[keys]` chord on a saved command with arguments (stint 1958).
+    Chord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1299,6 +1312,7 @@ impl PlexiApp {
     pub(crate) fn open_command_palette(&mut self, query: &str) {
         self.palette_sources.view_commands = None;
         self.palette_sources.invocation = Some(self.palette_invocation());
+        self.palette_sources.opener = PaletteOpener::Palette;
         // Usage history loads in the background on the first open.
         self.palette_sources
             .usage
@@ -1323,6 +1337,7 @@ impl PlexiApp {
         &mut self,
         command: DiscoveredCommand,
         invocation: PaletteInvocation,
+        opener: PaletteOpener,
     ) {
         let id = CommandRowId::Command(command.action.clone());
         let shortcut = id
@@ -1333,6 +1348,7 @@ impl PlexiApp {
         self.palette_sources.view_commands = None;
         self.palette_sources.form_request = None;
         self.palette_sources.invocation = Some(invocation);
+        self.palette_sources.opener = opener;
         self.palette_input.reset("");
         self.apply_palette_command(PickerCommand::OpenForm {
             stop: PALETTE_STOPS[0].id,
@@ -1457,6 +1473,7 @@ impl PlexiApp {
             return;
         }
         let mut invocation = None;
+        let mut opener = PaletteOpener::Palette;
         let mut activation = None;
         for HostEffect::Picker(id, effect) in effects {
             match effect {
@@ -1542,6 +1559,7 @@ impl PlexiApp {
                     sources.form_request = None;
                     sources.root = None;
                     invocation = sources.invocation.take();
+                    opener = std::mem::take(&mut sources.opener);
                     sources.asked = None;
                     sources.texture = None;
                     self.palette_agents = Default::default();
@@ -1550,7 +1568,7 @@ impl PlexiApp {
         }
         self.sync_command_palette_focus();
         if let Some((target, input)) = activation {
-            self.run_palette_target(target, invocation.as_ref(), input);
+            self.run_palette_target(target, invocation.as_ref(), opener, input);
         }
     }
 
@@ -2680,6 +2698,7 @@ impl PlexiApp {
         &mut self,
         target: PaletteTarget,
         invocation: Option<&PaletteInvocation>,
+        opener: PaletteOpener,
         input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
         match target {
@@ -2693,8 +2712,11 @@ impl PlexiApp {
                     }
                 }
                 if id.registered_command().is_some_and(|command| {
-                    invocation.is_none_or(|invocation| {
-                        !self.revalidate_palette_invocation(command, invocation)
+                    invocation.is_none_or(|invocation| match opener {
+                        PaletteOpener::Palette => {
+                            !self.revalidate_palette_invocation(command, invocation)
+                        }
+                        PaletteOpener::Chord => !self.check_chord_form_invocation(command, invocation),
                     })
                 }) {
                     return;
@@ -2752,10 +2774,7 @@ impl PlexiApp {
         name: &str,
         invocation: &PaletteInvocation,
     ) -> bool {
-        if invocation.focus == self.command_focus()
-            && invocation.selection.as_ref() == self.host.pane_selection(invocation.focus.window_id)
-            && invocation.context_root == self.router.active().root
-        {
+        if self.palette_invocation_current(invocation) {
             return true;
         }
         let PaletteFocusTarget {
@@ -2769,6 +2788,50 @@ impl PlexiApp {
             format!(
                 "{name} is unavailable: the pane, window, context or selection changed. Reopen the command palette to try again."
             ),
+            std::time::Instant::now(),
+        ));
+        false
+    }
+
+    /// True when the pane, window, context and selection `invocation`
+    /// captured are still the ones in focus.
+    fn palette_invocation_current(&self, invocation: &PaletteInvocation) -> bool {
+        invocation.focus == self.command_focus()
+            && invocation.selection.as_ref() == self.host.pane_selection(invocation.focus.window_id)
+            && invocation.context_root == self.router.active().root
+    }
+
+    /// `check_palette_invocation` for a form a key chord opened: the same
+    /// check, refused in one sentence that names the command and tells the
+    /// person to press the chord again, since no palette is behind the form.
+    fn check_chord_form_invocation(
+        &mut self,
+        command: &PaletteCommand,
+        invocation: &PaletteInvocation,
+    ) -> bool {
+        if self.palette_invocation_current(invocation) {
+            return true;
+        }
+        let PaletteFocusTarget {
+            context_id,
+            window_id,
+            pane_id,
+        } = invocation.focus;
+        let pane_closed =
+            pane_id.is_some_and(|pane| !self.windows.iter().any(|w| w.panes.contains_key(&pane)));
+        let reason = if pane_closed {
+            "the pane its key chord was pressed in has closed"
+        } else {
+            "the pane, window or context its key chord was pressed in changed"
+        };
+        let name = match command {
+            PaletteCommand::RunUserCommand(name, _) => name.as_str().into(),
+            other => other.display_name(),
+        };
+        let id = crate::host::guest_text::shown(&command.command_id());
+        log::info!("command: rejected id={id} context={context_id} window={window_id} pane={pane_id:?} reason=chord form target changed pane_closed={pane_closed}");
+        self.attention_queue.transient_hint = Some((
+            format!("{name} did not run because {reason}; press the chord again."),
             std::time::Instant::now(),
         ));
         false
@@ -3305,7 +3368,7 @@ impl PlexiApp {
             command.invocation.focus.window_id,
             command.invocation.focus.pane_id,
         );
-        self.open_command_palette_form(form, command.invocation.clone());
+        self.open_command_palette_form(form, command.invocation.clone(), PaletteOpener::Chord);
     }
 
     /// Run a single-line command's `on_load` steps against the pane it ran in.
@@ -5153,6 +5216,7 @@ default = true
         h.app.run_palette_target(
             PaletteTarget::Command(CommandRowId::Command(PaletteCommand::RenamePane)),
             invocation.as_ref(),
+            PaletteOpener::Palette,
             Default::default(),
         );
         let actions =
