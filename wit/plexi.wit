@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.8.0;
+package plexi:platform@0.9.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -426,6 +426,9 @@ interface types {
         on-click: string,
         style: button-style,
         disabled: bool,
+        // Drawn as the active member of a group (a filter chip that is on).
+        // Repaints the button with the kit's selected look, never as primary.
+        selected: bool,
     }
 
     record text-input-node {

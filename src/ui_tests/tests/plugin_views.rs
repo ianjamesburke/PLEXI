@@ -1773,3 +1773,62 @@ fn screenshot_multiline_text_input_fills_at_three_sizes() {
             .expect("seeded multiline screenshot");
     }
 }
+
+fn chips_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["chips".to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the chips fixture through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first chips frame");
+    h.focus_pane(pane).expect("chips pane owns input");
+    h.run_steps(3);
+    wait_for_keyed_list_label(h, pane, "Chips: Running,Blocked");
+    pane
+}
+
+/// The `(label, selected)` of every button `plexi pane state` reports.
+fn chip_states(h: &mut PlexiUiHarness, pane: u64) -> Vec<(String, bool)> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "button")
+            .map(|node| (node.label.unwrap_or_default(), node.selected))
+            .collect()
+    })
+}
+
+/// Stint 1997: a button's `selected` flag reaches the host on both runtimes,
+/// is reported by pane state, and a click flips it through the plugin.
+#[test]
+fn selected_button_chips_report_state_and_toggle_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = chips_fixture(&mut h, native);
+        let chip = |name: &str, selected: bool| (name.to_owned(), selected);
+        assert_eq!(
+            chip_states(&mut h, pane),
+            vec![chip("Running", true), chip("Ready", false), chip("Blocked", true)],
+            "native={native}"
+        );
+        h.harness().get_by_label("Ready").click();
+        wait_for_keyed_list_label(&mut h, pane, "Chips: Running,Ready,Blocked");
+        h.harness().get_by_label("Running").click();
+        wait_for_keyed_list_label(&mut h, pane, "Chips: Ready,Blocked");
+        assert_eq!(
+            chip_states(&mut h, pane),
+            vec![chip("Running", false), chip("Ready", true), chip("Blocked", true)],
+            "native={native}"
+        );
+    }
+}

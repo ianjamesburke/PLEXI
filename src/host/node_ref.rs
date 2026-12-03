@@ -585,12 +585,14 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             on_click,
             style,
             disabled,
+            selected,
         }) => {
             h.tag(2);
             h.str(label);
             h.str(on_click);
             h.tag(*style as u8);
             h.bool(*disabled);
+            h.bool(*selected);
         }
         UiNodeData::TextInput(TextInputNode {
             value,
@@ -914,6 +916,7 @@ mod tests {
             on_click: on_click.to_string(),
             style: ButtonStyle::Secondary,
             disabled: false,
+            selected: false,
         })
     }
 
@@ -1069,6 +1072,11 @@ mod tests {
             ("button disabled", 2, |d| {
                 if let UiNodeData::Button(b) = d {
                     b.disabled = true
+                }
+            }),
+            ("button selected", 2, |d| {
+                if let UiNodeData::Button(b) = d {
+                    b.selected = true
                 }
             }),
             ("text text", 1, |d| {

@@ -219,6 +219,7 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, String> {
             on_click: required_string(value, "on_click")?,
             style: decode_button_style(value["style"].as_str().unwrap_or("secondary"))?,
             disabled: value["disabled"].as_bool().unwrap_or(false),
+            selected: value["selected"].as_bool().unwrap_or(false),
         })),
         "Column" => Ok(UiNodeData::Column(ColumnNode {
             children: value["children"]

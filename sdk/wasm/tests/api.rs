@@ -178,3 +178,19 @@ fn set_justify_places_rows_and_columns_and_refuses_other_nodes() {
     assert!(matches!(justify_of(row), Some(Justify::SpaceBetween)));
     assert!(matches!(justify_of(column), Some(Justify::Center)));
 }
+
+/// A chip is a secondary button that carries the host's selected state.
+#[test]
+fn button_chip_carries_selected_and_stays_secondary() {
+    let mut tree = ui::Tree::new();
+    let on = tree.button_chip("on", "Running", "chip:running", true);
+    let off = tree.button_chip("off", "Ready", "chip:ready", false);
+    let row = tree.row("row", [on, off]);
+    let tree = tree.finish(row);
+    let chip = |id: u32| match &tree.nodes.iter().find(|n| n.id == id).unwrap().data {
+        UiNodeData::Button(b) => (b.selected, b.style),
+        other => panic!("expected a button, got {other:?}"),
+    };
+    assert_eq!(chip(on), (true, plexi_wasm_sdk::ButtonStyle::Secondary));
+    assert_eq!(chip(off), (false, plexi_wasm_sdk::ButtonStyle::Secondary));
+}

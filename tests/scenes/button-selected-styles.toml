@@ -1,0 +1,27 @@
+# Stint 1997: selected and unselected buttons of every style render with a
+# valid layout in every theme. The contrast of the selected paint is asserted
+# by `selected_plugin_buttons_repaint_and_keep_contrast_in_every_theme`.
+size = [900.0, 700.0]
+themes = ["plexi-night", "plexi-dusk", "plexi-dawn", "plexi-day"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/component-gallery", as = "gallery" }
+
+[[steps]]
+wait_view_frame = { target = "gallery", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 5
+
+[[steps]]
+assert = { target = "gallery", tree_contains = "Primary on", layout_valid = true, layout_surfaces = ["titlebar"] }
+
+[[steps]]
+assert = { target = "gallery", tree_contains = "Danger on" }
+
+[[steps]]
+assert = { target = "gallery", tree_contains = "Blocked" }
+
+[[steps]]
+shot = "button-selected-styles.png"

@@ -113,7 +113,7 @@ pub(crate) struct SemanticPaneNode {
     pub value: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<String>,
-    /// A selected `list_item` or `table_row`.
+    /// A selected `button`, `list_item` or `table_row`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
     /// A `table`'s column headers or a `table_row`'s cells.
@@ -135,7 +135,10 @@ impl SemanticPaneNode {
         let (role, label, value) = match &node.data {
             UiNodeData::Empty => ("empty", None, None),
             UiNodeData::Text(text) => ("text", Some(text.text.clone()), None),
-            UiNodeData::Button(button) => ("button", Some(button.label.clone()), None),
+            UiNodeData::Button(button) => {
+                selected = button.selected;
+                ("button", Some(button.label.clone()), None)
+            }
             UiNodeData::TextInput(input) => (
                 "text_input",
                 Some(input.placeholder.clone()),

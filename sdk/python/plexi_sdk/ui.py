@@ -747,12 +747,19 @@ class FooterKeys(Component):
 
 @dataclass
 class Button(Component):
-    """Interactive button dispatching ``UiAction(on_click)`` when activated."""
+    """Interactive button dispatching ``UiAction(on_click)`` when activated.
+
+    ``selected=True`` draws the button as the active member of a group, for a
+    row of filter chips where the on ones read as on. It keeps the button's
+    ``style`` and never takes the Primary look. The plugin owns the selection:
+    flip the flag in state when ``on_click`` arrives.
+    """
 
     label: str
     on_click: str = ""
     style: str = "secondary"
     disabled: bool = False
+    selected: bool = False
 
     def to_node(self) -> dict:
         return {
@@ -761,6 +768,7 @@ class Button(Component):
             "on_click": self.on_click,
             "style": self.style,
             "disabled": self.disabled,
+            "selected": self.selected,
         }
 
 

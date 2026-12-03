@@ -1459,13 +1459,13 @@ mod tests {
     #[test]
     fn keyed_select_list_refuses_previous_wit_package_before_activation() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/wasm-fixtures/timer-only-sdk-0.7.wasm");
+            .join("tests/wasm-fixtures/timer-only-sdk-0.8.wasm");
         let error = WasmView::load_with_grants_for_test(
             "test.old-sdk", &path, StateStore::ephemeral(), Grants::default(),
         ).err().expect("the immediately preceding package must be refused");
         let message = error.to_string();
-        assert!(message.contains("plexi:platform@0.7.0"), "{message}");
         assert!(message.contains("plexi:platform@0.8.0"), "{message}");
+        assert!(message.contains("plexi:platform@0.9.0"), "{message}");
         assert!(message.contains("test.old-sdk"), "{message}");
         assert!(message.contains("rebuild against the current SDK"), "{message}");
     }

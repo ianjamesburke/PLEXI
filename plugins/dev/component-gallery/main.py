@@ -64,6 +64,8 @@ ACCORDION = "accordion"
 SELECT = "select"
 MODAL = "modal"
 NOTE = "note"
+CHIPS = "chips"
+CHIP_LABELS = ["Running", "Ready", "Blocked"]
 LIST = "list"
 
 
@@ -82,6 +84,7 @@ def init(size, args) -> list:
             SELECT: state.get(SELECT, 0),
             MODAL: state.get(MODAL, False),
             NOTE: state.get(NOTE, ""),
+            CHIPS: state.get(CHIPS, [True, False, True]),
             LIST: state.get(LIST, 0),
         }),
     ]
@@ -107,6 +110,11 @@ def update(event) -> list:
             return _set(NOTE, str(v))
     if isinstance(event, UiAction):
         h = event.handler_id
+        if h.startswith("gallery-chip:"):
+            chips = list(state.get(CHIPS, [True, False, True]))
+            at = int(h.split(":", 1)[1])
+            chips[at] = not chips[at]
+            return _set(CHIPS, chips)
         if h == "gallery-check":
             return _set(CHECK, not state.get(CHECK, True))
         if h == "gallery-switch":
@@ -148,6 +156,15 @@ def view():
             Button("Ghost", "gallery-noop", style="ghost"),
             Button("Danger", "gallery-noop", style="danger"),
             Button("Disabled", "gallery-noop", disabled=True),
+        ]),
+        HStack(children=[
+            Button(f"{style.title()} on", "gallery-noop", style=style, selected=True)
+            for style in ("primary", "secondary", "ghost", "danger")
+        ]),
+        HStack(children=[
+            Button(label, f"gallery-chip:{i}", selected=on)
+            for i, (label, on) in enumerate(
+                zip(CHIP_LABELS, state.get(CHIPS, [True, False, True])))
         ]),
 
         Section("Form controls"),

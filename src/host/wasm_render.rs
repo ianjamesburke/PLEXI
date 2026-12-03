@@ -1211,7 +1211,9 @@ fn render_button_node(
     let kind = match b.style {
         // The SDK encodes selected state for Checkbox/Toggle/Radio/Segmented/Tabs
         // as primary vs secondary (sdk/python/plexi_sdk/ui.py); Primary is the
-        // accent-filled kind, visibly distinct from Secondary.
+        // accent-filled kind, visibly distinct from Secondary. A plain button's
+        // `selected` flag is separate: it keeps the style and takes the kit's
+        // selected look.
         ButtonStyle::Primary => ButtonKind::Primary,
         ButtonStyle::Secondary => ButtonKind::Secondary,
         ButtonStyle::Danger => ButtonKind::Danger,
@@ -1222,6 +1224,7 @@ fn render_button_node(
             !b.disabled,
             KitButton::new(&b.label, colors)
                 .kind(kind)
+                .selected(b.selected)
                 .min_size(min_size)
                 .wrap_mode(egui::TextWrapMode::Wrap),
         )
@@ -1247,6 +1250,9 @@ fn render_button_node(
         add_button(ui)
     };
     if response.clicked() {
+        if b.selected {
+            log::info!("l1_button: selected button clicked node={id} label={:?}", b.label);
+        }
         let _ = push_activation(out, env.root, env.nodes, id);
     }
 }
@@ -3360,6 +3366,7 @@ mod tests {
                     on_click: "x".to_string(),
                     style: ButtonStyle::Primary,
                     disabled: false,
+                    selected: false,
                 }),
             )],
         };
@@ -3626,6 +3633,7 @@ mod tests {
                         on_click: "add".to_string(),
                         style: ButtonStyle::Primary,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
                 node(
@@ -3635,6 +3643,7 @@ mod tests {
                         on_click: "delete".to_string(),
                         style: ButtonStyle::Danger,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
                 node(
@@ -3823,6 +3832,7 @@ mod tests {
                 on_click: label.to_string(),
                 style: ButtonStyle::Secondary,
                 disabled: false,
+                selected: false,
             }),
         )
     }
@@ -3967,6 +3977,7 @@ mod tests {
                         on_click: "info".to_string(),
                         style: ButtonStyle::Primary,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
             ],

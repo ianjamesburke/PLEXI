@@ -324,6 +324,7 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
             "on_click": data.get("on_click", ""),
             "style": data.get("style", "secondary"),
             "disabled": data.get("disabled", False),
+            "selected": data.get("selected", False),
         }
     if node_type in ("TextInput", "text_input", "text-input"):
         return {

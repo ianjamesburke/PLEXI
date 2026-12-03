@@ -9442,6 +9442,10 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
                 .get("disabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            selected: value
+                .get("selected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })),
         "TextInput" | "text_input" | "text-input" => Ok(UiNodeData::TextInput(TextInputNode {
             value: value
