@@ -1,8 +1,8 @@
 //! The actions menu (stint 1940): one host-drawn menu of the registry
 //! commands a view offers for its selection. Right-click on an item and
 //! Ctrl+Enter on the selected item open the same menu, bound to the view and
-//! selection captured when it opened (stint 1937). Up and Down move, Enter
-//! runs, Esc closes and hands input back to the view untouched.
+//! selection captured when it opened (stint 1937). Up and Down (or K and J)
+//! move, Enter runs, Esc closes and hands input back to the view untouched.
 //!
 //! Terminals and text being edited are exempt from Ctrl+Enter: the key goes
 //! to them as before (`PlexiApp::show_actions_exempt`).
@@ -417,9 +417,10 @@ impl PlexiApp {
         self.reconcile_focus_layer(FocusKind::ActionsMenu, self.actions_menu.is_some());
     }
 
-    /// Up, Down, Enter and Esc drive the menu, Right and Left its submenu;
-    /// the show-actions chord closes it again. Esc and Left close only an
-    /// open submenu. The menu is modal, so nothing else reaches the view.
+    /// Up and Down, or bare K and J, move the highlight; Enter and Esc run and
+    /// close; Right and Left drive the submenu; the show-actions chord closes
+    /// it again. Esc and Left close only an open submenu. The menu is modal,
+    /// so nothing else reaches the view.
     pub(crate) fn actions_menu_handle_key(
         &mut self,
         input: &mut crate::app::input_router::PlexiInput,
@@ -445,9 +446,13 @@ impl PlexiApp {
             let on_group = menu
                 .cursor
                 .is_some_and(|row| menu.entries[row].is_group() && !submenu_open);
-            if input.consume_key_exact(Modifiers::NONE, Key::ArrowDown) {
+            if input.consume_key_exact(Modifiers::NONE, Key::ArrowDown)
+                || input.consume_key_exact(Modifiers::NONE, Key::J)
+            {
                 menu.step(true);
-            } else if input.consume_key_exact(Modifiers::NONE, Key::ArrowUp) {
+            } else if input.consume_key_exact(Modifiers::NONE, Key::ArrowUp)
+                || input.consume_key_exact(Modifiers::NONE, Key::K)
+            {
                 menu.step(false);
             } else if input.consume_key_exact(Modifiers::NONE, Key::ArrowRight) {
                 if let (true, Some(row)) = (on_group, menu.cursor) {

@@ -466,3 +466,134 @@ fn screenshot_actions_menu_with_and_without_overflow() {
     first_row_right_edge(900.0, Some(&evidence_png!("_fits")));
     first_row_right_edge(330.0, Some(&evidence_png!("_scrolls")));
 }
+
+/// An Explorer over a folder of three files, focused.
+fn open_explorer_with_three_files(h: &mut PlexiUiHarness) -> (tempfile::TempDir, u64) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(name), b"x").expect("write fixture");
+    }
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(3);
+    let pane = h.with_app(|app| app.active_focused_pane_id().expect("focused Explorer"));
+    (dir, pane)
+}
+
+fn cursor_command(h: &mut PlexiUiHarness) -> Option<String> {
+    h.with_app(|app| {
+        let menu = app.actions_menu.as_ref()?;
+        Some(menu.entries[menu.cursor?].command_id.clone())
+    })
+}
+
+fn submenu_cursor(h: &mut PlexiUiHarness) -> Option<usize> {
+    h.with_app(|app| app.actions_menu.as_ref()?.submenu.as_ref()?.cursor)
+}
+
+/// Stint 1974: bare J and K are Down and Up in the actions menu. Opened by
+/// right-click on an Explorer row: J twice then K moves down two enabled rows
+/// and back one, and neither key reaches the Explorer behind the menu.
+#[test]
+fn j_and_k_move_the_highlight_as_down_and_up_do() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, pane) = open_explorer_with_three_files(&mut h);
+    let selected_before = h.with_app_mut(|app| explorer(app, pane).selected_paths());
+    let at = selected_row_center(&mut h, pane);
+    right_click(&mut h, at);
+    assert_eq!(cursor_command(&mut h).as_deref(), Some("explorer/copy"));
+
+    press(&mut h, egui::Key::J);
+    assert_eq!(cursor_command(&mut h).as_deref(), Some("explorer/cut"));
+    press(&mut h, egui::Key::J);
+    assert_eq!(
+        cursor_command(&mut h).as_deref(),
+        Some("explorer/copy-path")
+    );
+    press(&mut h, egui::Key::K);
+    assert_eq!(cursor_command(&mut h).as_deref(), Some("explorer/cut"));
+
+    assert!(menu_ids(&mut h).is_some(), "J and K leave the menu open");
+    assert_eq!(
+        h.with_app_mut(|app| explorer(app, pane).selected_paths()),
+        selected_before,
+        "J and K never reach the Explorer list behind the menu"
+    );
+}
+
+/// The Actions menu of an empty folder has disabled rows (Paste, Back,
+/// Forward) and a Sort by submenu: J and K walk the same cursors Down and Up
+/// do, skipping the disabled rows, at the top level and inside the submenu.
+#[test]
+fn j_and_k_follow_down_and_up_past_disabled_rows_and_in_a_submenu() {
+    let walk = |down: egui::Key, up: egui::Key| {
+        let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        ctrl_enter(&mut h);
+        let mut trace = Vec::new();
+        // Past the disabled rows to Sort by, then back up once, then down.
+        for key in [up, up, down, down, down, down, down] {
+            press(&mut h, key);
+            trace.push((cursor_command(&mut h), submenu_cursor(&mut h)));
+        }
+        for _ in 0..30 {
+            let on_group = h.with_app(|app| {
+                let menu = app.actions_menu.as_ref().expect("an open menu");
+                menu.cursor.is_some_and(|row| menu.entries[row].is_group())
+            });
+            if on_group {
+                break;
+            }
+            press(&mut h, down);
+        }
+        press(&mut h, egui::Key::ArrowRight);
+        for key in [down, down, up, down, up, up, up] {
+            press(&mut h, key);
+            trace.push((cursor_command(&mut h), submenu_cursor(&mut h)));
+        }
+        assert!(
+            trace.iter().any(|(_, sub)| sub.is_some_and(|row| row > 0)),
+            "the walk moved inside the submenu: {trace:?}"
+        );
+        trace
+    };
+    assert_eq!(
+        walk(egui::Key::J, egui::Key::K),
+        walk(egui::Key::ArrowDown, egui::Key::ArrowUp)
+    );
+}
+
+/// J with Cmd or Ctrl held is not a menu key.
+#[test]
+fn j_with_a_command_modifier_does_not_move_the_highlight() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, pane) = open_explorer_with_three_files(&mut h);
+    let at = selected_row_center(&mut h, pane);
+    right_click(&mut h, at);
+    let before = cursor_command(&mut h);
+    for modifiers in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+        h.harness().key_press_modifiers(modifiers, egui::Key::J);
+        h.run_steps(3);
+        h.harness().key_press_modifiers(modifiers, egui::Key::K);
+        h.run_steps(3);
+        assert_eq!(cursor_command(&mut h), before, "{modifiers:?}+J/K moved it");
+    }
+}
+
+/// Visual review: the highlight after J on the Explorer's row menu.
+#[test]
+fn screenshot_actions_menu_after_j() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, pane) = open_explorer_with_three_files(&mut h);
+    let at = selected_row_center(&mut h, pane);
+    right_click(&mut h, at);
+    press(&mut h, egui::Key::J);
+    press(&mut h, egui::Key::J);
+    assert_eq!(
+        cursor_command(&mut h).as_deref(),
+        Some("explorer/copy-path")
+    );
+    h.save_screenshot(&evidence_png!())
+        .expect("render the menu after J");
+}
