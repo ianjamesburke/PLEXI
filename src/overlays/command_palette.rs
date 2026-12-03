@@ -4652,6 +4652,71 @@ default = true
         h.app.close_pane_by_id(focused);
     }
 
+    /// Run the saved shell command `name` with `steps` from the palette and
+    /// wait for it to finish.
+    fn run_shell_command(h: &mut crate::testing::HostHarness, name: &str, steps: Vec<&str>) {
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        h.write_saved_command_fixture(
+            name,
+            toml::Table::from_iter([("steps".into(), steps.into())]),
+        );
+        h.app.queue_user_command(name, None);
+        h.app.drain_pending_user_commands();
+        frames_until(h, std::time::Duration::from_secs(30), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+    }
+
+    /// Stint 1973: a palette run of `echo hello` ends with a success toast
+    /// showing what it printed.
+    #[test]
+    fn a_run_that_prints_shows_its_output_in_the_finished_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(&mut h, "hello", vec!["echo hello"]);
+        let finished = h
+            .app
+            .command_toasts
+            .finished("hello")
+            .expect("finished toast");
+        assert_eq!(finished.output.as_deref(), Some("hello"));
+        assert_eq!(finished.last_line(), Some("hello"));
+    }
+
+    /// Stint 1973: of several steps, the toast shows the last line of the
+    /// last step that printed anything, and keeps that step's whole output.
+    #[test]
+    fn a_multi_step_run_shows_the_last_line_of_the_last_step_that_printed() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(
+            &mut h,
+            "steps",
+            vec!["echo early", "printf 'one\\ntwo\\n\\n'", "true"],
+        );
+        let finished = h
+            .app
+            .command_toasts
+            .finished("steps")
+            .expect("finished toast");
+        assert_eq!(finished.output.as_deref(), Some("one\ntwo"));
+        assert_eq!(finished.last_line(), Some("two"));
+    }
+
+    /// Stint 1973: a run with no output shows the plain success state.
+    #[test]
+    fn a_run_with_no_output_shows_the_plain_finished_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(&mut h, "quiet", vec!["true", "printf '  \\n'"]);
+        let finished = h
+            .app
+            .command_toasts
+            .finished("quiet")
+            .expect("finished toast");
+        assert_eq!(finished.output, None);
+        assert_eq!(finished.last_line(), None);
+        assert_eq!(finished.summary, "2 steps");
+    }
+
     /// A git repository with one commit at the harness workspace root.
     fn init_workspace_repo(h: &crate::testing::HostHarness) {
         let root = h.workspace_root();

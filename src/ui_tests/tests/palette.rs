@@ -2495,6 +2495,77 @@ fn screenshot_command_progress_toast() {
     });
 }
 
+/// Stint 1973: a palette command that prints ends on a finished row showing
+/// its last output line, with Copy output on the same row; one that prints
+/// nothing keeps the plain row with no copy action.
+#[test]
+fn screenshot_command_finished_toast_shows_output() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h);
+    let dir = root.join(crate::config::workspace_channel_dir());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("commands.toml"),
+        "[commands.deploy]\nsteps = [\"echo building; echo 'deployed to staging in 4.2s'\"]\n\
+         [commands.quiet]\nsteps = [\"true\"]\n",
+    )
+    .unwrap();
+    add_focused_pane(&mut h);
+    fn run(h: &mut PlexiUiHarness, name: &str) -> egui::Rect {
+        h.with_app_mut(|app| app.queue_user_command(name, None));
+        let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+        let start = std::time::Instant::now();
+        while h.with_app(|app| app.command_toasts.finished(name).is_none()) {
+            assert!(start.elapsed() < limit, "{name} never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        // Hovering pauses the dwell, so a slow frame cannot expire the toast.
+        let toast = failure_toast_rect(h);
+        h.harness().hover_at(toast.min + egui::vec2(2.0, 2.0));
+        h.run_steps(2);
+        toast
+    }
+    let toast = run(&mut h, "quiet");
+    let texts = painted_texts(&mut h);
+    assert!(
+        texts
+            .iter()
+            .any(|(rect, text)| text == "1 step" && toast.contains_rect(*rect)),
+        "a run with no output keeps its summary: {texts:#?}"
+    );
+    assert_eq!(h.harness().query_all_by_label("Copy output").count(), 0);
+    h.harness().get_by_label("Dismiss").click();
+    h.run_steps(2);
+
+    let toast = run(&mut h, "deploy");
+    let texts = painted_texts(&mut h);
+    let row = |label: &str| {
+        texts
+            .iter()
+            .find(|(rect, text)| text == label && toast.contains_rect(*rect))
+            .unwrap_or_else(|| panic!("{label:?} painted in the toast: {texts:#?}"))
+            .0
+    };
+    let copy = row("Copy output");
+    for label in ["deploy \u{b7} finished", "deployed to staging in 4.2s"] {
+        let rect = row(label);
+        assert!(
+            (rect.center().y - copy.center().y).abs() < 2.0,
+            "{label:?} shares one row with Copy output: {rect:?} vs {copy:?}"
+        );
+    }
+    assert!(
+        !texts.iter().any(|(_, text)| text.contains("building")),
+        "only the last line shows: {texts:#?}"
+    );
+    let violations = command_toast_violations(&mut h);
+    assert!(violations.is_empty(), "{violations:#?}");
+    h.save_screenshot(&evidence_png!())
+        .expect("command finished toast with output");
+}
+
 fn record_worktree_failure(h: &mut PlexiUiHarness) {
     h.with_app_mut(|app| {
         app.command_toasts

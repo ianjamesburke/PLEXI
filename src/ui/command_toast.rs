@@ -1,8 +1,9 @@
 //! The toast a palette-launched saved command shows: one compact row per run
 //! (stints 1960 and 1967). While the run waits on a step the row shows a
 //! spinner, `name · step i/n` and the step as it runs. A finished run shows a
-//! check, `name · finished` and its summary, and leaves after
-//! `TOAST_DWELL_NOTICE`. A failed run shows the failed step, why, and Copy
+//! check, `name · finished` and the last line the run printed (its summary
+//! when it printed nothing), with Copy output for the whole printed tail, and
+//! leaves after `TOAST_DWELL_NOTICE`. A failed run shows the failed step, why, and Copy
 //! error, and leaves after `TOAST_DWELL_FAILURE`. Each run ends in exactly
 //! one of the two. A dwell counts only unhovered time and its ring dismisses
 //! on click. The toast never takes keyboard focus; the attention entry and
@@ -67,8 +68,24 @@ impl CommandFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandFinished {
     pub(crate) name: String,
-    /// The text beside `name · finished`, set by the run sink.
+    /// The text beside `name · finished` when the run printed nothing, set
+    /// by the run sink.
     pub(crate) summary: String,
+    /// What the last step that printed anything printed, its control
+    /// characters but line breaks already escaped (stint 1973).
+    pub(crate) output: Option<String>,
+}
+
+impl CommandFinished {
+    /// The last non-blank line the run printed: one line, nothing to escape.
+    pub(crate) fn last_line(&self) -> Option<&str> {
+        self.output
+            .as_deref()?
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+    }
 }
 
 /// A run in flight, read from the runner on every frame.
@@ -205,8 +222,8 @@ impl CommandToasts {
         let surface = Surface::over(colors.bg_darkest, fill);
         let ink = |color| surface.foreground(color, Role::SmallText);
         let (label_ink, detail_ink) = (ink(colors.text_primary), ink(colors.text_dim));
-        let copy = CopyButtonLabel {
-            action: "Copy error",
+        let copy_label = |action: &'static str| CopyButtonLabel {
+            action,
             surface: fill,
             visible: true,
             focusable: false,
@@ -243,7 +260,7 @@ impl CommandToasts {
                     label: format!("{} \u{b7} step {}", bounded_name(name), failure.step),
                     detail: failure.reason.clone(),
                     hover: failure.copy_text(),
-                    copy: Some(failure.copy_text()),
+                    copy: Some((copy_label("Copy error"), failure.copy_text())),
                     ring: Ring::Countdown(left),
                 },
                 Ended::Finished(finished) => Row {
@@ -251,9 +268,18 @@ impl CommandToasts {
                     mark: DONE_MARK,
                     mark_ink: ink(colors.success),
                     label: format!("{} \u{b7} finished", bounded_name(name)),
-                    detail: finished.summary.clone(),
-                    hover: format!("{name} finished: {}", finished.summary),
-                    copy: None,
+                    detail: finished
+                        .last_line()
+                        .unwrap_or(&finished.summary)
+                        .to_string(),
+                    hover: match &finished.output {
+                        Some(output) => format!("{name} finished:\n{output}"),
+                        None => format!("{name} finished: {}", finished.summary),
+                    },
+                    copy: finished
+                        .output
+                        .clone()
+                        .map(|output| (copy_label("Copy output"), output)),
                     ring: Ring::Countdown(left),
                 },
             });
@@ -265,10 +291,9 @@ impl CommandToasts {
                 let width = rows
                     .iter()
                     .map(|row| {
-                        let copy = row
-                            .copy
-                            .as_ref()
-                            .map_or(0.0, |_| copy.natural_width(ui, colors) + style::SPACE_MD);
+                        let copy = row.copy.as_ref().map_or(0.0, |(label, _)| {
+                            label.natural_width(ui, colors) + style::SPACE_MD
+                        });
                         row.lane_width(ui) + style::SPACE_MD + copy + ToastRing::SIZE
                     })
                     .fold(0.0, f32::max)
@@ -281,7 +306,7 @@ impl CommandToasts {
                     };
                     let dismiss = ui
                         .push_id(&row.key, |ui| {
-                            paint_row(ui, row, phase, width, &copy, colors, &ink)
+                            paint_row(ui, row, phase, width, fill, colors, &ink)
                         })
                         .inner;
                     if dismiss {
@@ -310,7 +335,7 @@ enum Ring {
 }
 
 /// One row as painted: the mark, the label and a dim detail, then an
-/// optional Copy error and the ring on the trailing edge.
+/// optional copy action and the ring on the trailing edge.
 struct Row {
     key: String,
     mark: &'static str,
@@ -318,8 +343,8 @@ struct Row {
     label: String,
     detail: String,
     hover: String,
-    /// The clipboard text of a Copy error action.
-    copy: Option<String>,
+    /// A copy action and its clipboard text.
+    copy: Option<(CopyButtonLabel, String)>,
     ring: Ring,
 }
 
@@ -365,7 +390,7 @@ fn paint_row(
     row: &Row,
     phase: f32,
     width: f32,
-    copy: &CopyButtonLabel,
+    fill: egui::Color32,
     colors: &Colors,
     ink: &Ink,
 ) -> bool {
@@ -377,7 +402,7 @@ fn paint_row(
         compact: None,
         required: true,
     }];
-    if row.copy.is_some() {
+    if let Some((copy, _)) = &row.copy {
         slots.push(bounded::Slot {
             id: "copy",
             width: copy.natural_width(ui, colors),
@@ -467,7 +492,7 @@ fn paint_row(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         match (slot.id, &row.copy) {
-            ("copy", Some(text)) => {
+            ("copy", Some((copy, text))) => {
                 let id = slot_ui.id().with("copy");
                 button::copy_button_with_label(&mut slot_ui, id, text, colors, Some(*copy));
             }
@@ -476,11 +501,11 @@ fn paint_row(
                     Ring::Spinner => ToastRing::spinner(phase),
                     Ring::Countdown(left) => ToastRing::countdown(left),
                 };
-                dismissed = ring.show(&mut slot_ui, colors, copy.surface).clicked();
+                dismissed = ring.show(&mut slot_ui, colors, fill).clicked();
             }
         }
     }
-    capture.finish(ui.painter(), bounds, copy.surface, vec![], vec![]);
+    capture.finish(ui.painter(), bounds, fill, vec![], vec![]);
     dismissed
 }
 
@@ -550,6 +575,7 @@ mod tests {
         toasts.record_finished(CommandFinished {
             name: "worktree".into(),
             summary: "2 steps".into(),
+            output: None,
         });
         assert!(toasts.get("worktree").is_none(), "the failure was replaced");
         let start = Instant::now();

@@ -17,12 +17,16 @@ use super::command_palette::PendingUserCommand;
 use crate::app::PlexiApp;
 use crate::cli::{ParsedStep, StepRunReport};
 
-/// How a finished step ended: its exit code and, when it failed, why in
-/// one sentence. Every step returns one; a failure is never discarded.
+/// How a finished step ended: its exit code, why in one sentence when it
+/// failed, and what a successful shell step printed. Every step returns one;
+/// a failure is never discarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StepExit {
     pub(crate) code: i32,
     pub(crate) reason: Option<String>,
+    /// The end of the step's stdout, escaped (`printed_output`); `None` when
+    /// it printed nothing but whitespace.
+    pub(crate) output: Option<String>,
 }
 
 impl StepExit {
@@ -30,6 +34,14 @@ impl StepExit {
         Self {
             code: 0,
             reason: None,
+            output: None,
+        }
+    }
+
+    fn printed(output: Option<String>) -> Self {
+        Self {
+            output,
+            ..Self::ok()
         }
     }
 
@@ -38,6 +50,7 @@ impl StepExit {
         Self {
             code,
             reason: Some(reason.into()),
+            output: None,
         }
     }
 }
@@ -117,8 +130,9 @@ pub(crate) struct ShellStep {
 /// a launch failure, a kill or a step that could not be stopped is logged
 /// and reported as a non-zero exit. The step gets the same channel identity
 /// a pane shell has (`PLEXI_CHANNEL`, `PLEXI_CONFIG_DIR`, the pane `PATH`),
-/// so a bare `plexi` in it reaches this host's channel, and the last
-/// `STDERR_TAIL` bytes of its stderr name why it failed.
+/// so a bare `plexi` in it reaches this host's channel. The last
+/// `OUTPUT_TAIL` bytes of its stderr name why it failed, and the last
+/// `OUTPUT_TAIL` bytes of its stdout are what the finished toast shows.
 pub(crate) fn spawn_shell_step(
     script: &str,
     cwd: Option<&Path>,
@@ -135,8 +149,9 @@ pub(crate) fn spawn_shell_step(
     )
 }
 
-/// How much of a shell step's stderr is kept for its failure reason.
-const STDERR_TAIL: usize = 4096;
+/// How much of a shell step's stderr (its failure reason) and stdout (what
+/// the finished toast shows) is kept.
+const OUTPUT_TAIL: usize = 4096;
 
 fn spawn_marked_shell_step(
     script: &str,
@@ -153,9 +168,9 @@ fn spawn_marked_shell_step(
         .arg(script)
         .env(crate::host::process_cleanup::SESSION_ENV, marker)
         .env("PLEXI_CONFIG_DIR", crate::config::config_dir())
-        // Output size must not fail the step; only the stderr tail is read.
-        .stdout(plexi_distribution::bounded::OutputPolicy::Discard)
-        .stderr(plexi_distribution::bounded::OutputPolicy::Tail { keep: STDERR_TAIL });
+        // Output size must not fail the step; only the tails are read.
+        .stdout(plexi_distribution::bounded::OutputPolicy::Tail { keep: OUTPUT_TAIL })
+        .stderr(plexi_distribution::bounded::OutputPolicy::Tail { keep: OUTPUT_TAIL });
     if let Some(channel) = crate::config::build_channel() {
         helper.env("PLEXI_CHANNEL", channel);
     }
@@ -194,8 +209,12 @@ fn spawn_marked_shell_step(
                     let stderr = String::from_utf8_lossy(&exited.output.stderr);
                     match exited.status.code() {
                         Some(0) => {
-                            log::info!("user_command: shell step exited pid={pid} code=0");
-                            StepExit::ok()
+                            let output = printed_output(&exited.output.stdout);
+                            log::info!(
+                                "user_command: shell step exited pid={pid} code=0 output_bytes={}",
+                                exited.output.stdout.len()
+                            );
+                            StepExit::printed(output)
                         }
                         Some(code) => {
                             log::info!("user_command: shell step exited pid={pid} code={code}");
@@ -257,6 +276,15 @@ fn shell_failure_reason(stderr: &str, code: i32) -> String {
         )
 }
 
+/// What a step printed, safe for a host surface: lossy UTF-8, every control
+/// character but the line break escaped, trailing blank space dropped.
+/// `None` when nothing but whitespace was printed.
+fn printed_output(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout).replace("\r\n", "\n");
+    let text = crate::host::guest_text::escape_untrusted(text.trim_end(), true);
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Which pane a frame's steps target.
 enum FramePane {
     Known(Option<u64>),
@@ -296,6 +324,8 @@ pub(crate) struct UserCommandRun {
     ws_root: Option<PathBuf>,
     frames: Vec<StepFrame>,
     parked: Option<ParkedStep>,
+    /// The output of the last step that printed anything.
+    last_output: Option<String>,
 }
 
 impl UserCommandRun {
@@ -324,6 +354,7 @@ impl UserCommandRun {
                 after,
             }],
             parked: None,
+            last_output: None,
         }
     }
 
@@ -509,7 +540,12 @@ impl PlexiApp {
         loop {
             let exit = match outcome.take() {
                 None => None,
-                Some(HostStepOutcome::Exited(step)) => Some(step),
+                Some(HostStepOutcome::Exited(step)) => {
+                    if step.output.is_some() {
+                        run.last_output.clone_from(&step.output);
+                    }
+                    Some(step)
+                }
                 Some(HostStepOutcome::Running(parked)) => {
                     run.parked = Some(parked);
                     let progress = run.progress();
@@ -535,7 +571,7 @@ impl PlexiApp {
             let (rendered, parsed) = match run.advance(exit) {
                 Next::Start(rendered, parsed) => (rendered, parsed),
                 Next::Finished(report) => {
-                    self.finish_user_command_run(&run.command.name, &report);
+                    self.finish_user_command_run(&run.command.name, &report, run.last_output);
                     self.mark_workspace_dirty();
                     return None;
                 }
@@ -561,13 +597,20 @@ impl PlexiApp {
     /// The one sink for a finished palette-launched run, and the only place
     /// its toast ends: a success raises the finished toast; a failure, at
     /// any step, writes one `error` record and raises one failure toast and
-    /// one attention entry, whatever the command.
-    pub(crate) fn finish_user_command_run(&mut self, name: &str, report: &StepRunReport) {
+    /// one attention entry, whatever the command. `output` is what the last
+    /// step that printed anything printed; a success shows it.
+    pub(crate) fn finish_user_command_run(
+        &mut self,
+        name: &str,
+        report: &StepRunReport,
+        output: Option<String>,
+    ) {
         if report.exit_code == 0 {
             log::info!(
-                "user_command: run finished name={name} exit=0 completed={}/{}",
+                "user_command: run finished name={name} exit=0 completed={}/{} output_chars={}",
                 report.completed_steps,
-                report.total_steps
+                report.total_steps,
+                output.as_deref().map_or(0, |text| text.chars().count())
             );
             self.command_toasts
                 .record_finished(crate::ui::command_toast::CommandFinished {
@@ -577,6 +620,7 @@ impl PlexiApp {
                         "step",
                         "steps",
                     ),
+                    output,
                 });
             self.ctx.request_repaint();
             return;
@@ -682,6 +726,27 @@ mod tests {
         }
         assert!(survivors.is_empty(), "outlived host quit: {survivors:?}");
         assert!(matches!(code, Some(c) if c != 0), "step reported {code:?}");
+    }
+
+    /// Stint 1973: what a step printed is untrusted text: a terminal escape,
+    /// a bell or a carriage return reaches no host surface raw, and the
+    /// toast row's last line holds no control character at all.
+    #[test]
+    fn printed_output_escapes_control_characters_and_drops_blank_output() {
+        let output = printed_output(b"\x1b[31mred\r\nlast\x07 line\r\n\n").expect("printed");
+        assert_eq!(output, "\\u{1b}[31mred\nlast\\u{7} line");
+        let finished = crate::ui::command_toast::CommandFinished {
+            name: "c".into(),
+            summary: "1 step".into(),
+            output: Some(output),
+        };
+        let line = finished.last_line().expect("a last line");
+        assert_eq!(line, "last\\u{7} line");
+        assert!(!line
+            .chars()
+            .any(crate::host::guest_text::is_unsafe_to_print));
+        assert_eq!(printed_output(b" \n\t\n"), None);
+        assert_eq!(printed_output(b""), None);
     }
 
     /// A step's exit code, its working directory and pane id reach the run.
