@@ -205,3 +205,55 @@ fn markdown_images_and_links_never_load_or_open_anything() {
         "clicking markdown text must not reach the plugin"
     );
 }
+
+/// `inert()` holds for the option, not one method: every viewer entry point
+/// honours it, so none installs an image loader or asks one for a URI.
+#[test]
+fn every_inert_viewer_entry_point_installs_no_loader_and_requests_nothing() {
+    use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+    let colors = Colors::from_config(&preset_colors("plexi-night").unwrap());
+    let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    setup_style(&ctx, &colors);
+    let recorder = Arc::new(RecordingLoader::default());
+    ctx.add_bytes_loader(recorder.clone());
+    ctx.add_texture_loader(recorder.clone());
+    let loaders = |ctx: &egui::Context| {
+        let loaders = ctx.loaders();
+        let bytes = loaders.bytes.lock().len();
+        let image = loaders.image.lock().len();
+        let texture = loaders.texture.lock().len();
+        (bytes, image, texture)
+    };
+    let before = loaders(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 1200.0));
+    let entry_points: [(&str, &dyn Fn(&mut egui::Ui, &mut CommonMarkCache)); 3] = [
+        ("show", &|ui, cache| {
+            CommonMarkViewer::new().inert().show(ui, cache, PAYLOAD);
+        }),
+        ("show_mut", &|ui, cache| {
+            let mut text = PAYLOAD.to_owned();
+            CommonMarkViewer::new().inert().show_mut(ui, cache, &mut text);
+        }),
+        ("show_scrollable", &|ui, cache| {
+            CommonMarkViewer::new()
+                .inert()
+                .show_scrollable("inert-scrollable", ui, cache, PAYLOAD);
+        }),
+    ];
+    for (name, show) in entry_points {
+        let mut cache = CommonMarkCache::default();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| show(ui, &mut cache),
+            );
+        }
+        assert_eq!(loaders(&ctx), before, "{name} installed a loader");
+        let requested = recorder.0.lock().unwrap().clone();
+        assert!(requested.is_empty(), "{name} requested {requested:?}");
+    }
+}

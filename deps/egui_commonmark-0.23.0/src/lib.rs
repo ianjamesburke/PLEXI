@@ -240,6 +240,7 @@ impl<'f> CommonMarkViewer<'f> {
         cache: &mut CommonMarkCache,
         text: &str,
     ) -> egui::InnerResponse<()> {
+        // PLEXI PATCH: an inert viewer installs no image loader.
         if !self.options.inert {
             egui_commonmark_backend::prepare_show(cache, ui.ctx());
         }
@@ -265,7 +266,10 @@ impl<'f> CommonMarkViewer<'f> {
         text: &mut String,
     ) -> egui::InnerResponse<()> {
         self.options.mutable = true;
-        egui_commonmark_backend::prepare_show(cache, ui.ctx());
+        // PLEXI PATCH: an inert viewer installs no image loader.
+        if !self.options.inert {
+            egui_commonmark_backend::prepare_show(cache, ui.ctx());
+        }
 
         let (mut inner_response, checkmark_events) =
             parsers::pulldown::CommonMarkViewerInternal::new().show(
@@ -312,7 +316,10 @@ impl<'f> CommonMarkViewer<'f> {
         cache: &mut CommonMarkCache,
         text: &str,
     ) {
-        egui_commonmark_backend::prepare_show(cache, ui.ctx());
+        // PLEXI PATCH: an inert viewer installs no image loader.
+        if !self.options.inert {
+            egui_commonmark_backend::prepare_show(cache, ui.ctx());
+        }
         parsers::pulldown::CommonMarkViewerInternal::new().show_scrollable(
             Id::new(source_id),
             ui,
