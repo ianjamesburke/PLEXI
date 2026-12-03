@@ -4353,6 +4353,62 @@ default = true
         );
     }
 
+    /// Stint 1893: the shipped To-do plugin opens beside the focused pane. The
+    /// palette's `view/todo` row launches by id, so the manifest's own
+    /// `[launch] placement` is the only thing that keeps it from covering the
+    /// pane the person is working in.
+    #[test]
+    fn todo_palette_row_opens_beside_the_focused_pane() {
+        use crate::app::registry::RegistrySource;
+
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        // The bundled copy, installed in the isolated profile as the installer does.
+        let plugins = crate::config::config_dir().join("plugins");
+        crate::cli::install_host::test_support::extract_bundled("todo", &plugins);
+        h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        h.app
+            .apply_palette_command(PickerCommand::QueryEdited("todo".into()));
+        h.app.refresh_command_palette();
+        let key = RowKey::new(COMMANDS_SOURCE, "view/todo");
+        let answer = h.app.palette_answer.as_ref().unwrap();
+        assert_eq!(
+            answer.targets[&key],
+            PaletteTarget::Command(CommandRowId::Command(PaletteCommand::LaunchApp(
+                "todo".into(),
+                RegistrySource::Global,
+            ))),
+        );
+        h.app
+            .apply_palette_command(PickerCommand::Accept(None, Default::default()));
+
+        let window = &h.app.windows[0];
+        let todo = window
+            .panes
+            .iter()
+            .find(|(_, pane)| {
+                pane.as_view()
+                    .is_some_and(|view| view.manifest_id == "todo")
+            })
+            .map(|(id, _)| *id)
+            .expect("To-do should open");
+        assert_ne!(todo, pane, "To-do must not reuse the focused pane's id");
+        assert!(
+            window.panes[&todo]
+                .as_view()
+                .is_some_and(|view| view.overlay_replaced.is_none()),
+            "To-do covered a pane instead of opening beside it"
+        );
+        assert!(
+            window.tree.tiles.find_pane(&pane).is_some()
+                && window.tree.tiles.find_pane(&todo).is_some(),
+            "both the original pane and To-do must be in the layout"
+        );
+    }
+
     #[test]
     fn queued_command_without_focus_captures_first_pane() {
         let mut h = crate::testing::HostHarness::new();
