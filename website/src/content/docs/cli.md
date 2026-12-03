@@ -1343,12 +1343,12 @@ Only plugins that declare a `[state]` section are addressable. The state path us
 
 | Subcommand | Description |
 |---|---|
-| `get` | Print a plugin's current state document to stdout |
-| `set` | Replace a plugin's state document, reading from a file or stdin |
+| `get` | Print a plugin's current state, a JSON object, to stdout |
+| `set` | Replace a plugin's state with a JSON object, reading from a file or stdin |
 
 #### `plexi plugin state get`
 
-Print a plugin's current state document to stdout.
+Print a plugin's current state, a JSON object, to stdout.
 
 Use --json to return the document as a string alongside its revision.
 
@@ -1359,7 +1359,7 @@ Use --json to return the document as a string alongside its revision.
 
 #### `plexi plugin state set`
 
-Replace a plugin's state document, reading from a file or stdin
+Replace a plugin's state with a JSON object, reading from a file or stdin
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
