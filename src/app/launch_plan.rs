@@ -4713,18 +4713,6 @@ mod tests {
         })
     }
 
-    fn wait_for_checkout(root: &std::path::Path, branch: &str) -> std::path::PathBuf {
-        let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(path) = checkout_of(root, branch) {
-                return path;
-            }
-            assert!(start.elapsed() < limit, "no checkout of '{branch}'");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
     /// Review rounds 1 and 2 of PR 3495: quit settles every launch still
     /// waiting on its checkout without waiting for any worker. Each caller
     /// hears exactly one refusal at once, and no checkout is removed: one
@@ -4739,13 +4727,19 @@ mod tests {
         init_repo(&root);
         let prepared_branch = unique_branch("quit-prepared");
         let prepared = crate::testing::reply::expect("quit-prepared");
+        let worker_limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+        let prepared_done = crate::app::launch_checkout::probes::watch_next_preparation();
         h.inject_in_process(spawn_in_checkout(&h, &prepared_branch, &prepared));
         let release = crate::app::launch_checkout::probes::hold_next_preparation();
+        let held_done = crate::app::launch_checkout::probes::watch_next_preparation();
         let held_branch = unique_branch("quit-held");
         let held = crate::testing::reply::expect("quit-held");
         h.inject_in_process(spawn_in_checkout(&h, &held_branch, &held));
         assert_eq!(h.app.pending_launches.len(), 2);
-        let prepared_path = wait_for_checkout(&root, &prepared_branch);
+        prepared_done
+            .recv_timeout(worker_limit)
+            .expect("the first checkout worker finished");
+        let prepared_path = checkout_of(&root, &prepared_branch).expect("prepared checkout");
 
         let start = std::time::Instant::now();
         h.app.settle_launches_for_exit();
@@ -4767,10 +4761,10 @@ mod tests {
         }
 
         drop(release);
-        let held_path = wait_for_checkout(&root, &held_branch);
-        // A worker that disposed of its checkout would do so as soon as its
-        // answer found no reader.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        held_done
+            .recv_timeout(worker_limit)
+            .expect("the held checkout worker finished after quit");
+        let held_path = checkout_of(&root, &held_branch).expect("held checkout");
         for (branch, path) in [(&prepared_branch, &prepared_path), (&held_branch, &held_path)] {
             assert!(path.exists(), "quit removed {}", path.display());
             assert!(branch_exists(&root, branch), "quit deleted branch {branch}");

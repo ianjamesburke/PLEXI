@@ -56,7 +56,7 @@ impl PlexiApp {
         let (done, prepared) = mpsc::channel();
         let wake = std::sync::Arc::clone(&self.ui_wake);
         #[cfg(test)]
-        let hold = probes::take_hold();
+        let (hold, finished) = (probes::take_hold(), probes::take_finished());
         let worker_branch = branch.clone();
         let worker_anchor = anchor.clone();
         let worker = std::thread::Builder::new()
@@ -77,6 +77,10 @@ impl PlexiApp {
                     );
                 }
                 wake.wake("launch_checkout");
+                #[cfg(test)]
+                if let Some(finished) = finished {
+                    let _ = finished.send(());
+                }
             });
         let started = Instant::now();
         match worker {
@@ -261,6 +265,19 @@ pub(crate) mod probes {
 
     thread_local! {
         static HOLD: RefCell<Option<mpsc::Receiver<()>>> = const { RefCell::new(None) };
+        static FINISHED: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    /// Hear when the next checkout worker this thread starts has finished,
+    /// its answer sent or its checkout retained.
+    pub(crate) fn watch_next_preparation() -> mpsc::Receiver<()> {
+        let (finished, watch) = mpsc::channel();
+        FINISHED.with(|slot| *slot.borrow_mut() = Some(finished));
+        watch
+    }
+
+    pub(super) fn take_finished() -> Option<mpsc::Sender<()>> {
+        FINISHED.with(|slot| slot.borrow_mut().take())
     }
 
     /// Hold the next checkout this thread starts preparing until the
