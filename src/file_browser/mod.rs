@@ -23,6 +23,7 @@ pub use helpers::{ColumnId, Entry, ExplorerPrefs, SortDirection};
 
 use crate::app::view_trait::{View, ViewCommand, ViewRenderContext};
 use crate::host::keys::ViewCommandSet;
+use plexi_host_model::picker::InputOrigin;
 use plexi_protocol::ArtifactOpenMode;
 use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::list;
@@ -1326,7 +1327,14 @@ impl FileBrowserView {
             sender_pane_id: 0, // dispatch.rs stamps the real pane_id
             path: path.to_string_lossy().to_string(),
             mode: ArtifactOpenMode::OpenInPane,
+            origin: InputOrigin::Synthetic(None), // dispatch.rs stamps the frame's origin
         });
+    }
+
+    /// In tests: whether the outside-the-context notice is showing.
+    #[cfg(test)]
+    pub(crate) fn outside_notice_shown(&self) -> bool {
+        self.open_outside_folder
     }
 
     /// Ask the host to reveal `path` in Finder or open it with its default
@@ -1337,6 +1345,7 @@ impl FileBrowserView {
             sender_pane_id: 0, // dispatch.rs stamps the real pane_id
             path: path.to_string_lossy().to_string(),
             mode,
+            origin: InputOrigin::Synthetic(None), // dispatch.rs stamps the frame's origin
         });
     }
 

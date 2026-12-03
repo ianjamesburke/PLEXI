@@ -3822,6 +3822,12 @@ impl PlexiApp {
                 ) {
                     // Sheet keys from the socket never reach the approval widget.
                 } else {
+                    // A native view is driven here, in `logic`, past
+                    // `raw_input_hook`: mark the pass injected, as host-key
+                    // IPC does, so what the view queues is never read as the
+                    // person's own input (stint 1979).
+                    self.synthetic_input_frame = true;
+                    self.synthetic_input_pane = Some(*pane_id);
                     let mut passthrough_raw = None;
                     // Mirror the live dispatch gate (stint 0456): while this
                     // pane's TextInput holds egui focus, keys belong to the

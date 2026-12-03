@@ -282,8 +282,9 @@ impl PlexiApp {
         sender_pane_id: PaneId,
         path: String,
         mode: ArtifactOpenMode,
+        origin: plexi_host_model::picker::InputOrigin,
     ) {
-        let scope = self.artifact_scope(sender_pane_id);
+        let scope = self.artifact_scope(sender_pane_id, origin);
         if mode == ArtifactOpenMode::OpenInPane {
             self.queue_artifact_file_open(sender_pane_id, path, scope);
             return;
@@ -312,16 +313,31 @@ impl PlexiApp {
     /// gets the context authority `file.open` gives `plexi open`, wherever it
     /// was launched or has navigated. A plugin view stays inside its own
     /// workspace root. `None` when the sender is no view pane.
-    pub(super) fn artifact_scope(&self, sender_pane_id: PaneId) -> Option<ArtifactScope> {
+    ///
+    /// A builtin view acting on the person's own input (`origin` is `Human`,
+    /// stamped by the host) is judged by containment and folder secrets alone;
+    /// injected input keeps every context rule (stint 1979).
+    pub(super) fn artifact_scope(
+        &self,
+        sender_pane_id: PaneId,
+        origin: plexi_host_model::picker::InputOrigin,
+    ) -> Option<ArtifactScope> {
         // The sender may live in any window, not only the active one.
         let view = self
             .find_pane_in_any_window(sender_pane_id)
             .and_then(|(window, _)| self.windows[window].panes.get(&sender_pane_id))
             .and_then(|p| p.as_view())?;
         if matches!(view.runtime, crate::host::pane::ViewRuntime::Builtin(_)) {
+            let person = origin == plexi_host_model::picker::InputOrigin::Human;
             return self
                 .pane_context_authority_root(sender_pane_id)
-                .map(ArtifactScope::Context);
+                .map(|root| {
+                    if person {
+                        ArtifactScope::PersonContext(root)
+                    } else {
+                        ArtifactScope::Context(root)
+                    }
+                });
         }
         Some(ArtifactScope::Workspace(view.workspace_root.clone()))
     }
@@ -335,10 +351,20 @@ impl PlexiApp {
         scope: Option<&ArtifactScope>,
         target: &std::path::Path,
     ) -> bool {
-        let Some(ArtifactScope::Context(root)) = scope else {
-            return true;
+        let (root, denial) = match scope {
+            Some(ArtifactScope::Context(root)) => (root, self.scope_denial(root, target)),
+            Some(ArtifactScope::PersonContext(root)) => {
+                let denial = super::person_open_denial(root, target);
+                if denial.is_none() {
+                    log::info!(
+                        "OpenArtifact: pane {sender_pane_id} admitted by person open under root {root:?}: {target:?}"
+                    );
+                }
+                (root, denial)
+            }
+            _ => return true,
         };
-        let Some(denial) = self.scope_denial(root, target) else {
+        let Some(denial) = denial else {
             return true;
         };
         log::info!(
@@ -794,6 +820,9 @@ pub(super) enum ArtifactScope {
     /// The sender's canonical context authority root, plus `file.open`'s
     /// nested-scope rules.
     Context(std::path::PathBuf),
+    /// The same root, for the person's own real-input open: containment and
+    /// folder secrets only, not the nested-workspace rules (stint 1979).
+    PersonContext(std::path::PathBuf),
     /// A plugin view's own workspace root.
     Workspace(std::path::PathBuf),
 }
@@ -801,7 +830,7 @@ pub(super) enum ArtifactScope {
 impl ArtifactScope {
     pub(super) fn root(&self) -> &std::path::Path {
         match self {
-            Self::Context(root) | Self::Workspace(root) => root,
+            Self::Context(root) | Self::PersonContext(root) | Self::Workspace(root) => root,
         }
     }
 }

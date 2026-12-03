@@ -265,6 +265,11 @@ pub enum ViewCommand {
         sender_pane_id: u64,
         path: String,
         mode: plexi_protocol::ArtifactOpenMode,
+        /// Whether a person's own input asked for this. A view emits the
+        /// narrow `Synthetic(None)` placeholder; the host overwrites it when
+        /// it drains the command, from the frame that carried the input
+        /// (stint 1979), so a view can never claim a person's authority.
+        origin: plexi_host_model::picker::InputOrigin,
     },
     /// Query rolled-up ContextState for a context (#1518).
     /// Forwarded to the host because only it has the full context tree.

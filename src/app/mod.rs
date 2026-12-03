@@ -149,6 +149,20 @@ pub(crate) fn nested_folder_secret_shadows(
     crate::workspace::secrets::binding_isolates(&bindings, pane_root, &target)
 }
 
+/// What stops the person's own real-input open of `target` under
+/// `pane_root`: leaving the root, or a folder secret that isolates it. The
+/// nested-context and nested-workspace rules of `scope_denial` do not apply
+/// to a person (stint 1979).
+pub(crate) fn person_open_denial(
+    pane_root: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<ScopeDenial> {
+    if !crate::platform::path::canonical_or_self(target).starts_with(pane_root) {
+        return Some(ScopeDenial::OutsideRoot);
+    }
+    nested_folder_secret_shadows(pane_root, target).then_some(ScopeDenial::FolderSecret)
+}
+
 /// Build a shell command string from an args list for passing to `zsh -c <cmd>`.
 /// A single arg is used as-is (it's already a shell expression — CLI path).
 /// Multiple args are joined with shell quoting so word-splitting is preserved.
@@ -337,6 +351,10 @@ pub struct PlexiApp {
     /// This frame's raw input includes socket-injected pane events.
     pub(crate) synthetic_input_frame: bool,
     pub(crate) synthetic_input_pane: Option<PaneId>,
+    /// `synthetic_input_frame` as the previous pass left it. A view queues a
+    /// command from `ui`; it drains in the next pass's `logic`, after
+    /// `raw_input_hook` has reset the flag. This is the frame that queued it.
+    pub(crate) prior_frame_synthetic_input: bool,
     /// `plexi pane slot wait` requests parked until the watched slot's
     /// value matches, or their caller-supplied deadline passes (stint 0585).
     pub(crate) pending_slot_waits: Vec<crate::app::pane_wait::PendingSlotWait>,
@@ -2006,6 +2024,7 @@ impl PlexiApp {
                     approval_buttons: Vec::new(),
                     synthetic_input_frame: false,
                     synthetic_input_pane: None,
+                    prior_frame_synthetic_input: false,
                     pending_slot_waits: Vec::new(),
                     pane_mailboxes: HashMap::new(),
                     pending_message_recvs: Vec::new(),
@@ -2300,6 +2319,7 @@ impl PlexiApp {
             approval_buttons: Vec::new(),
             synthetic_input_frame: false,
             synthetic_input_pane: None,
+            prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
             pane_mailboxes: HashMap::new(),
             pending_message_recvs: Vec::new(),
@@ -3300,6 +3320,7 @@ impl PlexiApp {
             approval_buttons: Vec::new(),
             synthetic_input_frame: false,
             synthetic_input_pane: None,
+            prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
@@ -3760,6 +3781,7 @@ impl eframe::App for PlexiApp {
         if self.quit_coordinator.blocks_input() {
             return;
         }
+        self.prior_frame_synthetic_input = self.synthetic_input_frame;
         self.synthetic_input_frame = false;
         self.synthetic_input_pane = None;
         self.fulfill_screenshot_events(ctx, raw_input);

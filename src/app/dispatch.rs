@@ -1293,8 +1293,9 @@ impl PlexiApp {
                     sender_pane_id,
                     path,
                     mode,
+                    origin,
                 } => {
-                    self.dispatch_open_artifact(sender_pane_id, path, mode);
+                    self.dispatch_open_artifact(sender_pane_id, path, mode, origin);
                 }
                 ViewCommand::QueryContextState {
                     sender_pane_id,
@@ -1559,11 +1560,28 @@ impl PlexiApp {
                     // Stamp the real id here so `open_text_file_in_split` anchors
                     // the editor on the requesting pane instead of logging
                     // "anchor pane 0 not found".
+                    //
+                    // The input origin is stamped here too, from the frame
+                    // that carried the input: a view only ever emits the
+                    // narrow placeholder (stint 1979).
                     ViewCommand::OpenArtifact { path, mode, .. } => {
+                        // A view queues from `ui`; this drain is the next
+                        // pass, so the frame that carried the input is the
+                        // previous one. Either frame being injected is enough
+                        // to narrow the open.
+                        let origin =
+                            if self.synthetic_input_frame || self.prior_frame_synthetic_input {
+                                plexi_host_model::picker::InputOrigin::Synthetic(
+                                    self.synthetic_input_pane,
+                                )
+                            } else {
+                                plexi_host_model::picker::InputOrigin::Human
+                            };
                         deferred.push(ViewCommand::OpenArtifact {
                             sender_pane_id: pane_id,
                             path,
                             mode,
+                            origin,
                         });
                     }
                     // Every SDK bridge that constructs these emits a

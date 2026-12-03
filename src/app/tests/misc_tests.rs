@@ -674,7 +674,12 @@ fn file_handler_config_routes_extension_to_plugin() {
     let path = dir.path().join("note.md");
     std::fs::write(&path, "# note").expect("write note");
     let path = path.to_string_lossy().to_string();
-    app.dispatch_open_artifact(0, path, plexi_protocol::ArtifactOpenMode::OpenInPane);
+    app.dispatch_open_artifact(
+        0,
+        path,
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
     app.wait_for_file_opens_for_test();
 
     let panes_after: usize = app.windows.iter().map(|w| w.panes.len()).sum();
@@ -717,7 +722,12 @@ fn stable_routes_only_images_to_native_viewer_apps() {
         std::fs::write(&path, b"media bytes").expect("write media");
         let path = path.to_string_lossy().to_string();
 
-        app.dispatch_open_artifact(0, path, plexi_protocol::ArtifactOpenMode::OpenInPane);
+        app.dispatch_open_artifact(
+            0,
+            path,
+            plexi_protocol::ArtifactOpenMode::OpenInPane,
+            plexi_host_model::picker::InputOrigin::Synthetic(None),
+        );
         app.wait_for_file_opens_for_test();
 
         let panes_after: usize = app.windows.iter().map(|w| w.panes.len()).sum();
@@ -785,6 +795,7 @@ fn explorer_media_viewer_close_returns_focus_and_preserves_selection() {
         browser_pane_id,
         selected_path.to_string_lossy().to_string(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     app.wait_for_file_opens_for_test();
 
@@ -1721,6 +1732,7 @@ fn file_browser_explicit_directory_artifact_keeps_requested_root() {
                     sender,
                     directory.display().to_string(),
                     plexi_protocol::ArtifactOpenMode::OpenInPane,
+                    plexi_host_model::picker::InputOrigin::Synthetic(None),
                 );
                 h.app.wait_for_file_opens_for_test();
             }
