@@ -40,7 +40,7 @@ use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
+    ListBadge, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
     ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
     TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
@@ -9242,6 +9242,19 @@ fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
     })
 }
 
+fn decode_list_badges(item: &Value) -> Result<Vec<ListBadge>, WasmPythonError> {
+    let Some(badges) = item.get("badges").filter(|badges| !badges.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let badges = badges.as_array().ok_or_else(|| {
+        WasmPythonError::BridgeJson("ListItem badges must be an array".into())
+    })?;
+    badges.iter().map(|badge| Ok(ListBadge {
+        text: required_string(badge, "text")?,
+        color: decode_badge_color(&required_string(badge, "color")?)?,
+    })).collect()
+}
+
 fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
     let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
         WasmPythonError::BridgeJson("SelectList requires an items array".into())
@@ -9252,6 +9265,10 @@ fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
             label: required_string(item, "label")?,
             detail: optional_ui_text(item, "detail")?,
             actions: decode_ui_actions(item, "ListItem")?,
+            status: optional_ui_text(item, "status")?
+                .map(|color| decode_badge_color(&color))
+                .transpose()?,
+            badges: decode_list_badges(item)?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
     Ok(SelectList {

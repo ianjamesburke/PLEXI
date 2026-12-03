@@ -1151,17 +1151,31 @@ class DateTimePicker(Component):
 
 
 @dataclass(frozen=True)
+class ListBadge:
+    """A short trailing label on a ``ListItem`` row, drawn as a pill in ``color``."""
+
+    text: str
+    color: BadgeColor = "neutral"
+
+
+@dataclass(frozen=True)
 class ListItem:
     """A keyed item with a label, optional detail, and named actions.
 
     The first action is the default activation. Keys are opaque, nonblank,
     and unique within a list. Keep the key when an item moves or changes label.
+
+    ``status`` is a ``BadgeColor`` drawn as a mark before the label. ``badges``
+    are ``ListBadge`` pills drawn after it, in order. The label elides first;
+    when the row is still too narrow the host drops badges from the right.
     """
 
     key: str
     label: str
     detail: str | None = None
     actions: tuple[Action, ...] | list[Action] = ()
+    status: BadgeColor | None = None
+    badges: tuple[ListBadge, ...] | list[ListBadge] = ()
 
 
 class SelectList(Component):
@@ -1270,6 +1284,14 @@ class SelectList(Component):
                 raise _InvalidSelectListError("ListItem detail must be text")
             if not isinstance(item.actions, (tuple, list)) or any(not isinstance(action, Action) for action in item.actions):
                 raise _InvalidSelectListError("ListItem actions must contain Action instances")
+            if item.status is not None:
+                _validate_badge_color(item.status, widget="ListItem status")
+            if not isinstance(item.badges, (tuple, list)) or any(not isinstance(badge, ListBadge) for badge in item.badges):
+                raise _InvalidSelectListError("ListItem badges must contain ListBadge instances")
+            for badge in item.badges:
+                if not isinstance(badge.text, str) or not badge.text.strip():
+                    raise _InvalidSelectListError("ListBadge requires nonblank text")
+                _validate_badge_color(badge.color, widget="ListBadge")
 
     def handle_key(self, event_or_key: Any, count: int | None = None, selected: int = 0) -> Any:
         """Move selection for ``j``/``k``/``up``/``down``/``g``/``G``/``home``/``end``.
@@ -2043,7 +2065,7 @@ __all__ = [
     "Button", "Actions", "ActionBar", "TextInput", "TextEdit", "FormField",
     "Checkbox", "Toggle", "Switch", "Radio", "Slider", "Select", "DateTimePicker",
     # Lists, navigation & tables
-    "SelectList", "ListItem", "Breadcrumb", "Tabs", "TabBar", "Pagination",
+    "SelectList", "ListItem", "ListBadge", "Breadcrumb", "Tabs", "TabBar", "Pagination",
     "DataTable", "Table",
     # Feedback & status
     "Banner", "ProgressBar", "Progress", "Spinner", "Skeleton", "Pending",

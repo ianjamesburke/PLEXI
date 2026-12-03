@@ -1891,3 +1891,60 @@ fn markdown_task_body_reports_source_and_draws_in_both_runtimes() {
         "both runtimes carry the same task body"
     );
 }
+
+/// The `list_item` rows `plexi pane state` reports: key label, status, badges.
+fn task_row_state(h: &mut PlexiUiHarness, pane: u64) -> Vec<serde_json::Value> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "list_item")
+            .map(|node| {
+                serde_json::json!({
+                    "label": node.label,
+                    "status": node.status,
+                    "badges": node.badges.iter()
+                        .map(|badge| format!("{}:{}", badge.text, badge.tone))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    })
+}
+
+/// Stint 1993: both runtimes declare the same task list with a status mark and
+/// trailing badges and pane state reports the same rows from each. What the
+/// host paints is `list_badge_tests` and the `list-row-status-badges` scene.
+#[test]
+fn keyed_task_rows_report_status_and_badges_in_both_runtimes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut reported = Vec::new();
+    for native in [true, false] {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let args = vec!["task-rows".to_owned()];
+        let pane = if native {
+            h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+        } else {
+            h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+        }
+        .expect("open the task-rows fixture through its pane runtime");
+        h.wait_for_view_frame(pane, Duration::from_secs(15))
+            .expect("first task-rows frame");
+        h.run_steps(3);
+        let rows = task_row_state(&mut h, pane);
+        assert_eq!(rows.len(), 4, "native={native}: four task rows");
+        assert_eq!(rows[0]["status"], "accent", "native={native}");
+        assert_eq!(
+            rows[0]["badges"],
+            serde_json::json!(["frees 3:neutral", "2h 10m:neutral", "p2:warning", "L:accent"]),
+            "native={native}"
+        );
+        reported.push(rows);
+    }
+    assert_eq!(reported[0], reported[1], "both runtimes declare the same rows");
+}

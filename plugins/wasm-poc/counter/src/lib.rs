@@ -8,8 +8,8 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
-    Justify, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
+    Action, Alignment, BadgeColor, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
+    Justify, ListBadge, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
     TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
 
@@ -30,6 +30,7 @@ struct Counter {
     /// `chips` mode: the chips that are on, `None` in every other mode.
     chips: Option<Vec<&'static str>>,
     markdown: bool,
+    task_rows: bool,
 }
 
 const CHIPS: [&str; 3] = ["Running", "Ready", "Blocked"];
@@ -53,6 +54,18 @@ plexi pane state 3
 ```
 "#;
 
+/// `task-rows` mode: an outline-style task list, the same rows node-click-probe
+/// shows. Each row is a status tone, a label and trailing badges.
+const TASK_ROWS: [(&str, &str, BadgeColor, &[(&str, BadgeColor)]); 4] = [
+    ("1994", "Keyed lists nest: child rows, group headers, host-owned folding", BadgeColor::Accent,
+     &[("frees 3", BadgeColor::Neutral), ("2h 10m", BadgeColor::Neutral), ("p2", BadgeColor::Warning), ("L", BadgeColor::Accent)]),
+    ("1993", "Keyed list rows show a status mark and trailing badges", BadgeColor::Success,
+     &[("1h 5m", BadgeColor::Neutral), ("p2", BadgeColor::Warning), ("M", BadgeColor::Accent)]),
+    ("1996", "ViewRoot detail region", BadgeColor::Danger,
+     &[("blocked", BadgeColor::Danger), ("p1", BadgeColor::Danger)]),
+    ("2001", "Stale SDK multiline test", BadgeColor::Neutral, &[("p3", BadgeColor::Neutral)]),
+];
+
 impl Counter {
     fn new() -> Self {
         Counter {
@@ -68,6 +81,7 @@ impl Counter {
             submitted: String::new(),
             chips: None,
             markdown: false,
+            task_rows: false,
         }
     }
 
@@ -190,6 +204,7 @@ impl Counter {
                     id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
                     selected_list: None, selected_only: mode == "selected-only",
                 }],
+                status: None, badges: Vec::new(),
             }).collect(),
             initial_selection: Some(if mode == "large" { "0000" } else { "a" }.into()),
             on_selection_change: Some("selection".into()),
@@ -211,6 +226,7 @@ impl Counter {
                         id: "open".into(), label: "Open entry".into(), unavailable_reason: None,
                         selected_list: None, selected_only: false,
                     }],
+                    status: None, badges: Vec::new(),
                 }],
                 initial_selection: None, on_selection_change: Some("selection".into()),
                 shortcuts: vec![],
@@ -325,6 +341,24 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    fn task_rows_tree(&mut self) -> UiTree {
+        self.next_id = 0;
+        let items = TASK_ROWS.iter().map(|(key, label, status, badges)| ListItem {
+            key: (*key).into(), label: (*label).into(), detail: None, actions: vec![],
+            status: Some(*status),
+            badges: badges.iter().map(|(text, color)| ListBadge { text: (*text).into(), color: *color }).collect(),
+        }).collect();
+        let list = self.node("tasks", UiNodeData::SelectList(SelectList {
+            items, initial_selection: Some("1993".into()), on_selection_change: None, shortcuts: vec![],
+        }));
+        let root = self.node("root", UiNodeData::Column(ColumnNode {
+            children: vec![list.id], gap: 10.0,
+            align: Alignment::Stretch, justify: Justify::Start, grow: true,
+        }));
+        let root_id = root.id;
+        UiTree { root: root_id, nodes: vec![list, root] }
+    }
+
     fn markdown_tree(&mut self) -> UiTree {
         self.next_id = 0;
         let body = self.node("task-body", UiNodeData::Markdown(MarkdownNode { text: TASK_BODY.into() }));
@@ -340,6 +374,9 @@ impl Counter {
     fn build_tree(&mut self) -> UiTree {
         if self.markdown {
             return self.markdown_tree();
+        }
+        if self.task_rows {
+            return self.task_rows_tree();
         }
         if let Some(on) = self.chips.clone() {
             return self.chips_tree(on);
@@ -434,6 +471,7 @@ impl Guest for Component {
             let mut counter = Counter::new();
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
             counter.markdown = args.first().is_some_and(|arg| arg == "markdown");
+            counter.task_rows = args.first().is_some_and(|arg| arg == "task-rows");
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }

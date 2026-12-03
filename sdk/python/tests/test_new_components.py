@@ -539,6 +539,33 @@ def test_select_list_mutes_secondary_and_trailing_and_empty_state_uses_card_chro
 
 
 
+def test_list_item_carries_status_and_badges_to_the_wire():
+    from plexi_sdk.ui import ListBadge, ListItem, SelectList
+
+    row = ListItem("1994", "Keyed lists nest", status="accent",
+                   badges=[ListBadge("2h 10m"), ListBadge("p2", "warning")])
+    node = SelectList([row, ListItem("2001", "Plain")], key="tasks").to_node()
+    assert node["items"][0]["status"] == "accent"
+    assert node["items"][0]["badges"] == [
+        {"text": "2h 10m", "color": "neutral"}, {"text": "p2", "color": "warning"},
+    ]
+    assert node["items"][1]["status"] is None and not node["items"][1]["badges"]
+
+
+def test_list_item_refuses_unknown_tone_and_blank_badge_text():
+    import pytest
+    from plexi_sdk.ui import ListBadge, ListItem, SelectList
+
+    for row in (
+        ListItem("a", "A", status="purple"),
+        ListItem("a", "A", badges=[ListBadge("p2", "purple")]),
+        ListItem("a", "A", badges=[ListBadge(" ")]),
+        ListItem("a", "A", badges=["p2"]),
+    ):
+        with pytest.raises(Exception):
+            SelectList([row], key="tasks")
+
+
 def test_markdown_emits_its_source_text_unchanged():
     from plexi_sdk.ui import Markdown
 

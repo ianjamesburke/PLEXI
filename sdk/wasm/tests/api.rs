@@ -195,6 +195,40 @@ fn button_chip_carries_selected_and_stays_secondary() {
     assert_eq!(chip(off), (false, plexi_wasm_sdk::ButtonStyle::Secondary));
 }
 
+/// A keyed row carries its status tone and ordered badges to the host.
+#[test]
+fn list_item_carries_status_and_ordered_badges() {
+    use plexi_wasm_sdk::{BadgeColor, ListBadge, ListItem, SelectList};
+    let mut tree = ui::Tree::new();
+    let list = tree
+        .select_list("tasks", SelectList {
+            items: vec![ListItem {
+                key: "1994".into(),
+                label: "Keyed lists nest".into(),
+                detail: None,
+                actions: Vec::new(),
+                status: Some(BadgeColor::Accent),
+                badges: vec![
+                    ListBadge { text: "2h 10m".into(), color: BadgeColor::Neutral },
+                    ListBadge { text: "p2".into(), color: BadgeColor::Warning },
+                ],
+            }],
+            initial_selection: None,
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        })
+        .unwrap();
+    let tree = tree.finish(list);
+    match &tree.nodes[0].data {
+        UiNodeData::SelectList(list) => {
+            assert_eq!(list.items[0].status, Some(BadgeColor::Accent));
+            let texts: Vec<_> = list.items[0].badges.iter().map(|b| b.text.as_str()).collect();
+            assert_eq!(texts, ["2h 10m", "p2"]);
+        }
+        other => panic!("expected select list, got {other:?}"),
+    }
+}
+
 /// A markdown node carries its source text unchanged for the host to draw.
 #[test]
 fn markdown_carries_its_source_text() {
