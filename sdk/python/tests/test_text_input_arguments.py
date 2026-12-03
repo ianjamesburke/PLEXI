@@ -3,7 +3,8 @@
 `TextInput` once took `multiline`, `max_length` and `height`, stored them, and
 left them out of `to_node`, so the host never saw them and the input stayed a
 single line with no error. An argument the wire cannot carry must not be in
-the signature.
+the signature. `multiline` is back as a real argument: the wire carries it and
+the host honors it.
 """
 import inspect
 
@@ -42,7 +43,12 @@ def test_every_constructor_argument_reaches_the_node(component, required):
         )
 
 
-@pytest.mark.parametrize("name", ["multiline", "max_length", "height"])
+@pytest.mark.parametrize("name", ["max_length", "height"])
 def test_text_input_rejects_arguments_the_host_cannot_honor(name):
     with pytest.raises(TypeError, match=name):
         TextInput("note", **{name: 1})
+
+
+def test_text_input_multiline_reaches_the_node():
+    assert TextInput("note").to_node()["multiline"] is False
+    assert TextInput("note", multiline=True).to_node()["multiline"] is True
