@@ -620,6 +620,75 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
     }
 }
 
+/// The folder filter's trailing hint sits in a status slot that is its hit
+/// target: the hint stays inside the pane at a wide and a narrow window, and a
+/// click in the slot widens to deep search with the query kept.
+#[test]
+fn explorer_filter_hint_slot_click_widens_to_deep_search() {
+    const HINT: &str = "\u{2318}F for subfolders and contents";
+    for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("README.md"), b"x").expect("write fixture");
+        let mut h = PlexiUiHarness::new_sized(width, 560.0);
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        let pane = h.with_app(|app| app.active_focused_pane_id().expect("focused Explorer"));
+        let state = |h: &mut PlexiUiHarness| {
+            h.with_app_mut(|app| {
+                let browser = super::view_commands::explorer(app, pane);
+                crate::app::view_trait::View::semantic_state(browser).expect("state")
+            })
+        };
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(3);
+        h.harness().key_press(egui::Key::R);
+        h.harness().event(egui::Event::Text("r".into()));
+        h.run_steps(3);
+        assert_eq!(state(&mut h)["mode"], "filtering", "{tag}");
+
+        let hint = h
+            .harness()
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == HINT => {
+                    // A right-aligned galley hangs left of its anchor.
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{tag}: the hint is painted"));
+        let bounds = h.with_app(|app| app.visible_pane_rect(pane).expect("pane rect"));
+        assert!(
+            bounds.contains_rect(hint),
+            "{tag}: hint {hint:?} escapes pane {bounds:?}"
+        );
+        // The slot is the row's height; click it in the band above the text.
+        let at = egui::pos2(hint.center().x, hint.top() - 4.0);
+        h.harness().input_mut().events.extend([
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        h.run_steps(3);
+        let after = state(&mut h);
+        assert_eq!(after["mode"], "searching", "{tag}: the click widens");
+        assert_eq!(after["search_query"], "r", "{tag}: the query carries over");
+    }
+}
+
 /// Visual review (stint 1557): Move to Trash and Rename are `ActionModal`s
 /// ("Cancel Esc" with "Move to Trash ↵" / "Rename ↵"), at a roomy and a
 /// narrow window. Reviewed against "Unsaved changes".

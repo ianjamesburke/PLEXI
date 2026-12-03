@@ -510,7 +510,13 @@
         "file": "src/app/text_editor_view.rs",
         "test": "find_bar_and_header_stay_inside_pane_at_every_size"
       },
-      "states": "SearchBar as embedded in the editor find bar: query with one match, panes 100/140/180/250 wide; count degrades full, compact, hidden; Explorer wiring is covered by file_browser tests, not by this fixture",
+      "additional_fixtures": [
+        {
+          "file": "src/ui_tests/tests/file_browser.rs",
+          "test": "explorer_filter_hint_slot_click_widens_to_deep_search"
+        }
+      ],
+      "states": "SearchBar as embedded in the editor find bar: query with one match, panes 100/140/180/250 wide; count degrades full, compact, hidden. The Explorer folder filter's clickable scope label at wide and narrow windows; other Explorer wiring is covered by file_browser tests, not by these fixtures",
       "minimum": "Clear is a required slot; icon and input yield last; the status badge is optional and hides before the input drops under its minimum"
     },
     {
