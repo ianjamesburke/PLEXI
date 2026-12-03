@@ -295,14 +295,17 @@ fn printed_output(stdout: &[u8]) -> Option<String> {
     }
     // A full tail was probably cut from longer output, maybe inside an
     // escape sequence the parser would read as text: start at its first
-    // complete line.
-    let stdout = if stdout.len() >= OUTPUT_TAIL {
-        stdout
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(&[][..], |at| &stdout[at + 1..])
-    } else {
-        stdout
+    // complete line when text follows it, else keep the bounded suffix.
+    let stdout = match stdout.iter().position(|&byte| byte == b'\n') {
+        Some(at)
+            if stdout.len() >= OUTPUT_TAIL
+                && stdout[at + 1..]
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace()) =>
+        {
+            &stdout[at + 1..]
+        }
+        _ => stdout,
     };
     let mut plain = Plain::default();
     vte::Parser::new().advance(&mut plain, stdout);
@@ -827,6 +830,23 @@ mod tests {
         assert!(!shown.contains("title"), "{shown:?}");
         assert!(shown.ends_with("\ndone"));
         assert_eq!(printed_output(b""), None);
+    }
+
+    /// Review 3 of PR 3495: one line longer than the kept tail, with no
+    /// newline or only a trailing one, still shows its bounded suffix.
+    #[test]
+    fn printed_output_keeps_a_single_long_line_cut_to_the_tail() {
+        let line = vec![b'y'; OUTPUT_TAIL];
+        assert_eq!(
+            printed_output(&line).map(|text| text.len()),
+            Some(OUTPUT_TAIL)
+        );
+        let mut ended = vec![b'y'; OUTPUT_TAIL - 1];
+        ended.push(b'\n');
+        assert_eq!(
+            printed_output(&ended).map(|text| text.len()),
+            Some(OUTPUT_TAIL - 1)
+        );
     }
 
     /// A step's exit code, its working directory and pane id reach the run.
