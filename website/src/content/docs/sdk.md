@@ -1057,14 +1057,19 @@ whole buttons; a label never breaks inside a word.
 ### `TextInput`
 
 ```python
-TextInput(id: str = '', value: str = '', placeholder: str = '', on_change: str = '', on_submit: str = '', password: bool = False, *, autofocus: bool = False, node_id: str = '')
+TextInput(id: str = '', value: str = '', placeholder: str = '', on_change: str = '', on_submit: str = '', password: bool = False, *, autofocus: bool = False, multiline: bool = False, node_id: str = '')
 ```
 
-Single-line editable text input rendered natively by the host (`TextEdit` alias).
+Editable text input rendered natively by the host (`TextEdit` alias).
 
 The host sends ``UiValueChange(on_change, value)`` on every edit and
 ``UiAction(on_submit)`` when Enter is pressed in the field. Both ids default
-to ``id``. There is no multi-line input yet.
+to ``id``.
+
+``multiline=True`` makes a multi-line editor: Enter still fires
+``on_submit``, Shift+Enter inserts a newline, and the field fills the space
+left in its column, scrolling its own text. Place it last in its column.
+A multiline input cannot be a password field.
 
 ### `FormField`
 

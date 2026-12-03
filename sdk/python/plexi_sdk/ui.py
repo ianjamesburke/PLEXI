@@ -806,11 +806,16 @@ ActionBar = Actions
 
 
 class TextInput(Component):
-    """Single-line editable text input rendered natively by the host (`TextEdit` alias).
+    """Editable text input rendered natively by the host (`TextEdit` alias).
 
     The host sends ``UiValueChange(on_change, value)`` on every edit and
     ``UiAction(on_submit)`` when Enter is pressed in the field. Both ids default
-    to ``id``. There is no multi-line input yet.
+    to ``id``.
+
+    ``multiline=True`` makes a multi-line editor: Enter still fires
+    ``on_submit``, Shift+Enter inserts a newline, and the field fills the space
+    left in its column, scrolling its own text. Place it last in its column.
+    A multiline input cannot be a password field.
     """
 
     def __init__(
@@ -823,8 +828,11 @@ class TextInput(Component):
         password: bool = False,
         *,
         autofocus: bool = False,
+        multiline: bool = False,
         node_id: str = "",
     ) -> None:
+        if multiline and password:
+            raise ValueError("TextInput cannot be both multiline and password")
         resolved_id = id or node_id
         self.id = resolved_id
         self.node_id = resolved_id
@@ -834,6 +842,7 @@ class TextInput(Component):
         self.on_submit = on_submit or resolved_id
         self.password = bool(password)
         self.autofocus = bool(autofocus)
+        self.multiline = bool(multiline)
 
     def to_node(self) -> dict:
         return {
@@ -844,6 +853,7 @@ class TextInput(Component):
             "on_submit": self.on_submit or self.id,
             "password": self.password,
             "autofocus": self.autofocus,
+            "multiline": self.multiline,
         }
 
 

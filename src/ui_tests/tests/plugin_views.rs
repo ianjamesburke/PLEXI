@@ -1652,3 +1652,124 @@ fn screenshot_edit_commands_header_scope_banner() {
         .expect("render edit_commands header scope banner");
     let _ = std::fs::remove_file(&out);
 }
+
+fn multiline_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["multiline".to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the multiline fixture through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first multiline frame");
+    h.focus_pane(pane).expect("multiline pane owns input");
+    h.run_steps(3);
+    wait_for_keyed_list_label(h, pane, "Body: first line|second line");
+    pane
+}
+
+fn multiline_field(h: &mut PlexiUiHarness) -> egui::Rect {
+    h.harness()
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect()
+}
+
+fn send_events(h: &mut PlexiUiHarness, events: Vec<egui::Event>) {
+    h.harness().input_mut().events.extend(events);
+    h.run_steps(2);
+}
+
+fn enter(modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+/// Stint 1207 slice 4: a multiline TextInput delivers edits with their
+/// newlines, keeps Shift+Enter as a newline and plain Enter as a commit that
+/// leaves focus and text in place, and takes pasted newlines, identically on
+/// both runtimes.
+#[test]
+fn multiline_text_input_edits_commits_and_pastes_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = multiline_fixture(&mut h, native);
+        // The field fills the column, so its centre lies below the two seeded
+        // lines and the click leaves the caret at the end of the text.
+        h.harness()
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .click();
+        h.run_steps(3);
+
+        send_events(&mut h, vec![egui::Event::Text("!".into())]);
+        wait_for_keyed_list_label(&mut h, pane, "Body: first line|second line!");
+        send_events(&mut h, vec![enter(egui::Modifiers::SHIFT), egui::Event::Text("third".into())]);
+        wait_for_keyed_list_label(&mut h, pane, "Body: first line|second line!|third");
+        send_events(&mut h, vec![egui::Event::Paste("\npasted".into())]);
+        let body = "first line|second line!|third|pasted";
+        wait_for_keyed_list_label(&mut h, pane, &format!("Body: {body}"));
+
+        send_events(&mut h, vec![enter(egui::Modifiers::NONE)]);
+        wait_for_keyed_list_label(&mut h, pane, &format!("Submitted: {body}"));
+        assert!(
+            h.pane_has_label(pane, &format!("Body: {body}")),
+            "plain Enter commits without inserting a newline (native={native})"
+        );
+        // Focus and text survive the commit: the next keystroke extends it.
+        send_events(&mut h, vec![egui::Event::Text("?".into())]);
+        wait_for_keyed_list_label(&mut h, pane, &format!("Body: {body}?"));
+    }
+}
+
+/// Stint 1207 slice 4: a commit whose save handler fails keeps the draft in
+/// the field, and editing continues from it.
+#[test]
+fn multiline_text_input_keeps_the_draft_when_the_save_fails() {
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let pane = multiline_fixture(&mut h, false);
+    h.harness()
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .click();
+    h.run_steps(3);
+    send_events(&mut h, vec![egui::Event::Text(" FAIL".into())]);
+    wait_for_keyed_list_label(&mut h, pane, "Body: first line|second line FAIL");
+
+    send_events(&mut h, vec![enter(egui::Modifiers::NONE)]);
+    wait_for_plugin_label(&mut h, RETAINED_VIEW_TITLE);
+    assert!(h.pane_has_label(pane, "Submitted: "), "the failed save committed nothing");
+    send_events(&mut h, vec![egui::Event::Text("!".into())]);
+    wait_for_keyed_list_label(&mut h, pane, "Body: first line|second line FAIL!");
+}
+
+/// Stint 1207 slice 4: seeded with two lines, the multiline field shows both
+/// and fills the pane at small, normal and tall sizes.
+#[test]
+fn screenshot_multiline_text_input_fills_at_three_sizes() {
+    for [width, height] in [[320.0, 240.0], [800.0, 600.0], [300.0, 900.0]] {
+        let mut h = PlexiUiHarness::new_sized(width, height);
+        multiline_fixture(&mut h, true);
+        let field = multiline_field(&mut h);
+        let row = h.with_app(|app| {
+            let font = egui::TextStyle::Body.resolve(&app.ctx.global_style());
+            app.ctx.fonts_mut(|f| f.row_height(&font))
+        });
+        assert!(
+            field.height() >= 3.0 * row,
+            "at {width}x{height} the field shows at least three lines: {field:?}"
+        );
+        assert!(
+            field.bottom() > height - 48.0 && field.width() > width - 64.0,
+            "at {width}x{height} the field fills the pane: {field:?}"
+        );
+        h.save_screenshot(&evidence_png!(&format!("_{width}x{height}")))
+            .expect("seeded multiline screenshot");
+    }
+}

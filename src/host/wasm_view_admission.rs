@@ -55,6 +55,11 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 node.id
             ));
         }
+        if let UiNodeData::TextInput(input) = &node.data {
+            if input.multiline && input.password {
+                return Err("TextInput cannot be both multiline and password".into());
+            }
+        }
         if let UiNodeData::ViewRoot(root) = &node.data {
             if node.id != tree.root || node.key.trim().is_empty() {
                 return Err("ViewRoot must be the tree root and have a nonblank key".into());

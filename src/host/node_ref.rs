@@ -599,6 +599,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             on_submit,
             password,
             autofocus,
+            multiline,
         }) => {
             h.tag(3);
             // A password value never enters a hash a caller can read.
@@ -608,6 +609,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.str(on_submit);
             h.bool(*password);
             h.bool(*autofocus);
+            h.bool(*multiline);
         }
         UiNodeData::Row(RowNode {
             children: _,
@@ -923,6 +925,7 @@ mod tests {
             on_submit: "name_submitted".to_string(),
             password: false,
             autofocus: false,
+            multiline: false,
         })
     }
 

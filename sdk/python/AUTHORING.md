@@ -432,7 +432,10 @@ Widget selection rules:
   is always explicit, sized to the eventual content so nothing jumps. Never
   thread a loading boolean through multiple view branches.
 - **Text entry:** use `TextInput` (`TextEdit` alias) in the component tree. Never read raw keys for
-  text. It is a single-line field; there is no multi-line input yet. Every edit
+  text. It is single-line unless `multiline=True`, which makes an editor that
+  fills the rest of its column (place it last) and scrolls its own text;
+  Shift+Enter inserts a newline and Enter still submits, keeping the text and
+  focus in place. Every edit
   arrives as `UiValueChange(handler_id, value)` with the field's `on_change`
   id. Enter arrives as `UiAction(handler_id)` with its `on_submit` id and
   carries no text, so keep the latest `UiValueChange.value` in state and read

@@ -168,6 +168,19 @@ def test_autofocus_survives_adapter_normalization() -> None:
     assert [i["autofocus"] for i in inputs] == [True]
 
 
+def test_multiline_survives_adapter_normalization() -> None:
+    from plexi_sdk.ui import Column
+
+    nodes = _wire_nodes(Column([TextInput("body", multiline=True)]))
+    inputs = [n["data"] for n in nodes if n["data"].get("type") == "TextInput"]
+    assert [i["multiline"] for i in inputs] == [True]
+
+
+def test_multiline_password_is_refused() -> None:
+    with pytest.raises(ValueError, match="multiline and password"):
+        TextInput("body", multiline=True, password=True)
+
+
 def test_actions_row_survives_adapter_normalization() -> None:
     from plexi_sdk.ui import Column
 
