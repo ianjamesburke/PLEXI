@@ -27,6 +27,9 @@ pub(crate) struct StepExit {
     /// The end of the step's stdout, escaped (`printed_output`); `None` when
     /// it printed nothing but whitespace.
     pub(crate) output: Option<String>,
+    /// The pane the step opened and focused, or focused: the run's later
+    /// `on_load` steps act for it.
+    pub(crate) selected: Option<u64>,
 }
 
 impl StepExit {
@@ -35,6 +38,15 @@ impl StepExit {
             code: 0,
             reason: None,
             output: None,
+            selected: None,
+        }
+    }
+
+    /// A step that succeeded by opening and focusing, or focusing, `pane`.
+    pub(crate) fn selecting(pane: Option<u64>) -> Self {
+        Self {
+            selected: pane,
+            ..Self::ok()
         }
     }
 
@@ -51,6 +63,7 @@ impl StepExit {
             code,
             reason: Some(reason.into()),
             output: None,
+            selected: None,
         }
     }
 }
@@ -67,10 +80,11 @@ pub(crate) enum HostStepOutcome {
     /// The step is still running: the run parks until it ends.
     Running(ParkedStep),
     /// The step opened a pane whose `--on-load` steps run next; their result
-    /// is this step's exit code.
+    /// is this step's exit code. `selected` when the step also focused it.
     Nested {
         steps: Vec<String>,
         pane: Option<u64>,
+        selected: bool,
     },
 }
 
@@ -86,6 +100,8 @@ pub(crate) struct ReplyStep {
     verb: &'static str,
     /// The `--on-load` steps of a `pane new` step, run once it answers.
     on_load: Vec<String>,
+    /// Whether the pane the answer names is focused: the run then acts for it.
+    selects: bool,
 }
 
 impl ReplyStep {
@@ -93,12 +109,18 @@ impl ReplyStep {
         reply: crate::rpc::InProcessReply,
         verb: &'static str,
         on_load: Vec<String>,
+        selects: bool,
     ) -> Self {
         Self {
             reply,
             verb,
             on_load,
+            selects,
         }
+    }
+
+    pub(crate) fn selects(&self) -> bool {
+        self.selects
     }
 
     pub(crate) fn take(&self) -> Option<Vec<u8>> {
@@ -285,18 +307,10 @@ fn printed_output(stdout: &[u8]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Which pane a frame's steps target.
-enum FramePane {
-    Known(Option<u64>),
-    /// The pane focused when the frame's first step starts (`on_load` after
-    /// the main steps).
-    FocusedWhenStarted,
-}
-
 /// What happens when a frame's steps all exit 0.
 enum AfterFrame {
     Finish,
-    /// Run these `on_load` steps against the pane focused then.
+    /// Run these `on_load` steps for the run's pane as the main steps left it.
     OnLoad(Vec<String>),
     /// The frame belongs to a parent step; its result is that step's code.
     ParentStep,
@@ -309,7 +323,8 @@ struct StepFrame {
     next: usize,
     /// Rendered text of the step in progress.
     current: Option<String>,
-    pane: FramePane,
+    /// The pane the frame's steps act for unless a step names another.
+    pane: Option<u64>,
     after: AfterFrame,
 }
 
@@ -326,10 +341,15 @@ pub(crate) struct UserCommandRun {
     parked: Option<ParkedStep>,
     /// The output of the last step that printed anything.
     last_output: Option<String>,
+    /// The pane the run acts for: the one it was started on, then the last
+    /// pane a step opened and focused, or focused. Carried here, never read
+    /// from focus when a step resumes, so a run acts for its own pane
+    /// wherever the person moved focus meanwhile.
+    pane: Option<u64>,
 }
 
 impl UserCommandRun {
-    /// Run `steps` against `pane`, then `on_load` against the pane focused
+    /// Run `steps` against `pane`, then `on_load` against the run's pane
     /// once they all succeed.
     pub(crate) fn new(
         command: PendingUserCommand,
@@ -350,11 +370,12 @@ impl UserCommandRun {
                 steps,
                 next: 0,
                 current: None,
-                pane: FramePane::Known(pane),
+                pane,
                 after,
             }],
             parked: None,
             last_output: None,
+            pane,
         }
     }
 
@@ -392,7 +413,7 @@ impl UserCommandRun {
                         steps,
                         next: 0,
                         current: None,
-                        pane: FramePane::FocusedWhenStarted,
+                        pane: self.pane,
                         after: AfterFrame::Finish,
                     }),
                     Some(AfterFrame::ParentStep) => exit = Some(StepExit::ok()),
@@ -429,14 +450,8 @@ impl UserCommandRun {
         }
     }
 
-    fn top_pane(&self) -> Option<&FramePane> {
-        self.frames.last().map(|frame| &frame.pane)
-    }
-
-    fn pin_top_pane(&mut self, pane: Option<u64>) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.pane = FramePane::Known(pane);
-        }
+    fn top_pane(&self) -> Option<u64> {
+        self.frames.last().and_then(|frame| frame.pane)
     }
 
     /// The step the run waits on, for its progress toast.
@@ -544,6 +559,9 @@ impl PlexiApp {
                     if step.output.is_some() {
                         run.last_output.clone_from(&step.output);
                     }
+                    if step.selected.is_some() {
+                        run.pane = step.selected;
+                    }
                     Some(step)
                 }
                 Some(HostStepOutcome::Running(parked)) => {
@@ -557,12 +575,19 @@ impl PlexiApp {
                     self.ctx.request_repaint();
                     return Some(run);
                 }
-                Some(HostStepOutcome::Nested { steps, pane }) => {
+                Some(HostStepOutcome::Nested {
+                    steps,
+                    pane,
+                    selected,
+                }) => {
+                    if selected && pane.is_some() {
+                        run.pane = pane;
+                    }
                     run.frames.push(StepFrame {
                         steps,
                         next: 0,
                         current: None,
-                        pane: FramePane::Known(pane),
+                        pane,
                         after: AfterFrame::ParentStep,
                     });
                     None
@@ -576,20 +601,12 @@ impl PlexiApp {
                     return None;
                 }
             };
-            let pane = match run.top_pane() {
-                Some(FramePane::Known(pane)) => *pane,
-                Some(FramePane::FocusedWhenStarted) | None => {
-                    let pane = self.user_command_focused_pane(&run.command);
-                    run.pin_top_pane(pane);
-                    pane
-                }
-            };
             outcome = Some(self.execute_host_step(
                 &run.command,
                 &rendered,
                 &parsed,
                 run.ws_root.as_deref(),
-                pane,
+                run.top_pane(),
             ));
         }
     }

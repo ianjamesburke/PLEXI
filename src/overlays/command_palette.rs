@@ -468,13 +468,15 @@ pub(crate) struct PaletteFocusTarget {
 
 /// What opened a palette session. A form a key chord opened has no palette
 /// behind it, so its refusal tells the person to press the chord again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(crate) enum PaletteOpener {
     /// Cmd+P or a menu.
     #[default]
     Palette,
-    /// A `[keys]` chord on a saved command with arguments (stint 1958).
-    Chord,
+    /// A `[keys]` chord on a saved command with arguments (stint 1958): the
+    /// command bound, at the chord, to everything it was opened for. Submit
+    /// fills in its arguments and runs exactly this, or refuses.
+    Chord(Box<PendingUserCommand>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -528,6 +530,14 @@ fn plexi_run_line(name: &str, args: &[String]) -> String {
         .join(" ")
 }
 
+/// Why a queued saved command did not start.
+enum UserCommandRefusal {
+    /// No command of its name resolves in its scope, or its window is gone.
+    NotDefined,
+    /// A chord-opened form's bound definition is gone or changed.
+    DefinitionChanged,
+}
+
 /// Saved command execution is serviced by logic, preserving step order and
 /// failure handling while keeping admission I/O out of UI dispatch.
 #[derive(Clone)]
@@ -542,6 +552,11 @@ pub(crate) struct PendingUserCommand {
     input: InputOrigin,
     /// `$1`..`$N` for its steps, collected by the palette's fields.
     pub(super) args: Vec<String>,
+    /// The definition a key chord's form was opened for, resolved from
+    /// `invocation.commands_workspace` in `expected_scope`. Set only on a
+    /// chord-opened form's command: it runs only while that is still the
+    /// definition, never a same-named one from another scope.
+    definition: Option<crate::cli::ResolvedUserCommand>,
 }
 
 #[cfg(test)]
@@ -2701,6 +2716,10 @@ impl PlexiApp {
         opener: PaletteOpener,
         input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
+        if let (PaletteOpener::Chord(bound), PaletteTarget::Command(_)) = (opener, &target) {
+            self.submit_chord_form(*bound, input);
+            return;
+        }
         match target {
             PaletteTarget::Command(id) => {
                 // A view command whose view is gone refuses by its own name
@@ -2712,11 +2731,8 @@ impl PlexiApp {
                     }
                 }
                 if id.registered_command().is_some_and(|command| {
-                    invocation.is_none_or(|invocation| match opener {
-                        PaletteOpener::Palette => {
-                            !self.revalidate_palette_invocation(command, invocation)
-                        }
-                        PaletteOpener::Chord => !self.check_chord_form_invocation(command, invocation),
+                    invocation.is_none_or(|invocation| {
+                        !self.revalidate_palette_invocation(command, invocation)
                     })
                 }) {
                     return;
@@ -2801,40 +2817,60 @@ impl PlexiApp {
             && invocation.context_root == self.router.active().root
     }
 
-    /// `check_palette_invocation` for a form a key chord opened: the same
-    /// check, refused in one sentence that names the command and tells the
-    /// person to press the chord again, since no palette is behind the form.
-    fn check_chord_form_invocation(
+    /// Run a chord-opened form's command with the submitted field values.
+    /// The command acts for the pane, window and context the chord captured,
+    /// wherever focus is now; it refuses only when that pane closed or its
+    /// window or context changed. It acts under the restrictions of both the
+    /// input that pressed the chord and the input that submitted, so a form
+    /// injected input opened never runs with a person's authority.
+    fn submit_chord_form(
         &mut self,
-        command: &PaletteCommand,
-        invocation: &PaletteInvocation,
-    ) -> bool {
-        if self.palette_invocation_current(invocation) {
-            return true;
-        }
+        mut command: PendingUserCommand,
+        input: ActivationInput<crate::host::context::PaneCwd>,
+    ) {
         let PaletteFocusTarget {
             context_id,
             window_id,
             pane_id,
-        } = invocation.focus;
+        } = command.invocation.focus;
         let pane_closed =
             pane_id.is_some_and(|pane| !self.windows.iter().any(|w| w.panes.contains_key(&pane)));
-        let reason = if pane_closed {
-            "the pane its key chord was pressed in has closed"
-        } else {
-            "the pane, window or context its key chord was pressed in changed"
-        };
-        let name = match command {
-            PaletteCommand::RunUserCommand(name, _) => name.as_str().into(),
-            other => other.display_name(),
-        };
-        let id = crate::host::guest_text::shown(&command.command_id());
-        log::info!("command: rejected id={id} context={context_id} window={window_id} pane={pane_id:?} reason=chord form target changed pane_closed={pane_closed}");
+        let target_live = self.user_command_window(&command).is_some()
+            && self.context_root_for(context_id).as_ref() == Some(&command.invocation.context_root);
+        if !target_live {
+            let reason = if pane_closed {
+                "the pane its key chord was pressed in has closed"
+            } else {
+                "the pane, window or context its key chord was pressed in changed"
+            };
+            log::info!(
+                "command: rejected id=run/{} context={context_id} window={window_id} pane={pane_id:?} reason=chord form target changed pane_closed={pane_closed}",
+                crate::host::guest_text::shown(&command.name)
+            );
+            self.refuse_chord_form(&command.name, reason);
+            return;
+        }
+        let origin = command.input.joined(input.origin);
+        log::info!(
+            "command: dispatch id=run/{} context={context_id} window={window_id} pane={pane_id:?} chord_origin={:?} submit_origin={:?} origin={origin:?}",
+            crate::host::guest_text::shown(&command.name),
+            command.input,
+            input.origin,
+        );
+        command.input = origin;
+        command.args = input.args;
+        self.pending_user_commands.push(command);
+        self.ctx.request_repaint();
+    }
+
+    /// A chord-opened form's refusal: one sentence naming the command and
+    /// why, telling the person to press the chord again, since no palette is
+    /// behind the form.
+    fn refuse_chord_form(&mut self, name: &str, reason: &str) {
         self.attention_queue.transient_hint = Some((
             format!("{name} did not run because {reason}; press the chord again."),
             std::time::Instant::now(),
         ));
-        false
     }
 
     fn open_binding_config(&mut self, command: &PaletteCommand) {
@@ -3178,6 +3214,7 @@ impl PlexiApp {
             source_tile,
             input,
             args,
+            definition: None,
         });
         self.ctx.request_repaint();
     }
@@ -3218,11 +3255,25 @@ impl PlexiApp {
                     })
                     .or_else(crate::config::adopted_workspace_root)
             };
-            if !self.run_user_command_at(&command, workspace_root) {
-                self.refuse_saved_command(
+            match self.run_user_command_at(&command, workspace_root) {
+                Ok(()) => {}
+                Err(UserCommandRefusal::NotDefined) => self.refuse_saved_command(
                     &command,
                     "The command is no longer defined in the invoking scope",
-                );
+                ),
+                Err(UserCommandRefusal::DefinitionChanged) => {
+                    log::info!(
+                        "command: rejected id=run/{} context={} window={} pane={:?} reason=chord form definition changed",
+                        crate::host::guest_text::shown(&command.name),
+                        command.invocation.focus.context_id,
+                        command.invocation.focus.window_id,
+                        command.invocation.focus.pane_id,
+                    );
+                    self.refuse_chord_form(
+                        &command.name,
+                        "its definition changed after its key chord was pressed",
+                    );
+                }
             }
         }
     }
@@ -3263,35 +3314,41 @@ impl PlexiApp {
         }
     }
 
-    /// Start the saved command `command` names. Returns `false` when no such
-    /// command resolves or its invoking window is gone.
+    /// Start the saved command `command` names, or say why it did not.
     fn run_user_command_at(
         &mut self,
         command: &PendingUserCommand,
         ws_root: Option<std::path::PathBuf>,
-    ) -> bool {
+    ) -> Result<(), UserCommandRefusal> {
         let name = command.name.as_str();
         let invoker_pane_id = command.invocation.focus.pane_id;
         let cmd = crate::cli::resolve_user_commands(ws_root.as_deref())
             .into_iter()
             .find(|c| c.name == name);
+        if command
+            .definition
+            .as_ref()
+            .is_some_and(|bound| cmd.as_ref() != Some(bound))
+        {
+            return Err(UserCommandRefusal::DefinitionChanged);
+        }
         let Some(cmd) = cmd.filter(|cmd| {
             command
                 .expected_scope
                 .is_none_or(|scope| cmd.scope == scope)
         }) else {
-            return false;
+            return Err(UserCommandRefusal::NotDefined);
         };
         let Some(window) = self.user_command_window(command) else {
-            return false;
+            return Err(UserCommandRefusal::NotDefined);
         };
         // Arguments come only from the palette's fields, one value per field.
         // A command that arrives without them (a `[keys]` chord) opens those
         // fields on the invocation the chord captured, so the command acts for
         // the pane the chord was pressed in (stint 1958).
         if command.args.len() != cmd.args.len() {
-            self.open_saved_command_form(command, &cmd);
-            return true;
+            self.open_saved_command_form(command, ws_root, cmd);
+            return Ok(());
         }
         let ws_root = ws_root.or_else(|| Some(command.invocation.context_root.clone()));
         self.windows[window].clear_zoom();
@@ -3317,7 +3374,7 @@ impl PlexiApp {
                 );
                 self.mark_workspace_dirty();
                 self.start_on_load_run(command, ws_root, cmd.on_load, focused);
-                return true;
+                return Ok(());
             }
         } else {
             let shell_cmd = plexi_run_line(name, &command.args);
@@ -3329,7 +3386,7 @@ impl PlexiApp {
             );
             self.mark_workspace_dirty();
             self.start_on_load_run(command, ws_root, cmd.on_load, focused);
-            return true;
+            return Ok(());
         };
 
         log::info!(
@@ -3347,19 +3404,20 @@ impl PlexiApp {
             invoker_pane_id,
             cmd.on_load,
         ));
-        true
+        Ok(())
     }
 
-    /// Open `cmd`'s fields in the palette on `command`'s captured invocation.
-    /// Submitting dispatches `command`'s own action, so a chord's unscoped
-    /// lookup stays unscoped; Esc closes and runs nothing.
+    /// Open `cmd`'s fields in the palette, bound to `command` as captured:
+    /// its pane, window and context, the input that pressed the chord, and
+    /// `cmd` itself, resolved from `ws_root`. Submit runs exactly that or
+    /// refuses (`submit_chord_form`); Esc closes and runs nothing.
     fn open_saved_command_form(
         &mut self,
         command: &PendingUserCommand,
-        cmd: &crate::cli::ResolvedUserCommand,
+        ws_root: Option<std::path::PathBuf>,
+        cmd: crate::cli::ResolvedUserCommand,
     ) {
-        let mut form = DiscoveredCommand::saved_command(cmd);
-        form.action = PaletteCommand::RunUserCommand(command.name.clone(), command.expected_scope);
+        let form = DiscoveredCommand::saved_command(&cmd);
         log::info!(
             "user_command: '{}' needs {} argument(s), opening its fields (context={} window={} pane={:?})",
             command.name,
@@ -3368,7 +3426,15 @@ impl PlexiApp {
             command.invocation.focus.window_id,
             command.invocation.focus.pane_id,
         );
-        self.open_command_palette_form(form, command.invocation.clone(), PaletteOpener::Chord);
+        let mut bound = command.clone();
+        bound.expected_scope = Some(cmd.scope);
+        bound.invocation.commands_workspace = ws_root;
+        bound.definition = Some(cmd);
+        self.open_command_palette_form(
+            form,
+            command.invocation.clone(),
+            PaletteOpener::Chord(Box::new(bound)),
+        );
     }
 
     /// Run a single-line command's `on_load` steps against the pane it ran in.
@@ -3568,12 +3634,14 @@ impl PlexiApp {
     /// answers through `rpc::write_response` into an in-process reply, the
     /// same path that answers a CLI caller, so the step sees the verb's real
     /// result. A verb that answers later (an approval, a confirmation) parks
-    /// the run until it does.
+    /// the run until it does. `selects` when the pane the answer names is
+    /// focused, so the run acts for it from then on.
     fn host_step_request(
         &mut self,
         command: &PendingUserCommand,
         verb: &'static str,
         on_load: Vec<String>,
+        selects: bool,
         request: impl FnOnce(String) -> plexi_protocol::HostRequest,
     ) -> HostStepOutcome {
         let wake = std::sync::Arc::clone(&self.ui_wake);
@@ -3582,7 +3650,7 @@ impl PlexiApp {
         let request = request(reply.token().to_owned());
         let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
         self.handle_pane_ipc_request(origin, request);
-        let step = ReplyStep::new(reply, verb, on_load);
+        let step = ReplyStep::new(reply, verb, on_load, selects);
         match step.take() {
             Some(answer) => self.reply_step_outcome(command, step, &answer),
             None => {
@@ -3616,17 +3684,22 @@ impl PlexiApp {
                 .map_or_else(|| error.to_string(), str::to_string);
             return step_failed(1, reason);
         }
+        let pane = value.get("pane_id").and_then(serde_json::Value::as_u64);
+        let selected = step.selects();
+        if selected && pane.is_none() {
+            log::warn!(
+                "user_command: {verb} answered without a pane id name={}",
+                command.name
+            );
+        }
         let on_load = step.into_on_load();
         if on_load.is_empty() {
-            return HostStepOutcome::Exited(StepExit::ok());
+            return HostStepOutcome::Exited(StepExit::selecting(pane.filter(|_| selected)));
         }
-        let pane = value
-            .get("pane_id")
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| self.user_command_focused_pane(command));
         HostStepOutcome::Nested {
             steps: on_load,
             pane,
+            selected,
         }
     }
 
@@ -3755,7 +3828,7 @@ impl PlexiApp {
                         None => None,
                     };
                     let source_context = command.invocation.focus.context_id;
-                    self.host_step_request(command, "spawn_pane", on_load, |token| {
+                    self.host_step_request(command, "spawn_pane", on_load, !no_focus, |token| {
                         plexi_protocol::HostRequest::SpawnPane {
                             type_id,
                             layout,
@@ -3811,7 +3884,10 @@ impl PlexiApp {
                         } else {
                             self.step_focus_history_back();
                         }
-                        return HostStepOutcome::Exited(StepExit::ok());
+                        // The pane this step moved focus to, read now.
+                        return HostStepOutcome::Exited(StepExit::selecting(
+                            self.user_command_focused_pane(command),
+                        ));
                     };
                     let pane_id = match self.step_pane_target(&target) {
                         Ok(id) => id,
@@ -3824,7 +3900,7 @@ impl PlexiApp {
                     self.handle_pane_ipc_request(origin.clone(), plexi_protocol::HostRequest::FocusPane {
                         pane_id,
                     });
-                    HostStepOutcome::Exited(StepExit::ok())
+                    HostStepOutcome::Exited(StepExit::selecting(Some(pane_id)))
                 }
                 PaneCmd::Close { pane_id } => {
                     let resolved_id = match pane_id {
@@ -3837,7 +3913,7 @@ impl PlexiApp {
                     let Some(pid) = resolved_id.or(default_pane_id) else {
                         return step_failed(1, "there is no pane to close");
                     };
-                    self.host_step_request(command, "close_pane", Vec::new(), |token| {
+                    self.host_step_request(command, "close_pane", Vec::new(), false, |token| {
                         plexi_protocol::HostRequest::ClosePane {
                             pane_id: pid,
                             response_file: Some(token),
@@ -3855,7 +3931,7 @@ impl PlexiApp {
                         Ok(id) => id,
                         Err(failed) => return failed,
                     };
-                    self.host_step_request(command, "send_to_pane", Vec::new(), |token| {
+                    self.host_step_request(command, "send_to_pane", Vec::new(), false, |token| {
                         plexi_protocol::HostRequest::SendToPane {
                             generated_operation_id: false,
                             pane_id,
@@ -3872,7 +3948,7 @@ impl PlexiApp {
                         Ok(id) => id,
                         Err(failed) => return failed,
                     };
-                    self.host_step_request(command, "key_pane", Vec::new(), |token| {
+                    self.host_step_request(command, "key_pane", Vec::new(), false, |token| {
                         plexi_protocol::HostRequest::KeyPane {
                             pane_id,
                             key,
@@ -3943,7 +4019,9 @@ impl PlexiApp {
                     default_pane_id,
                     &origin,
                 ) {
-                    Ok(_) => HostStepOutcome::Exited(StepExit::ok()),
+                    Ok(opened) => {
+                        HostStepOutcome::Exited(StepExit::selecting(Some(opened.pane_id())))
+                    }
                     Err(error) => step_failed(1, error),
                 }
             }
@@ -4048,7 +4126,7 @@ impl PlexiApp {
                     return step_failed(1, "view open needs an app, --mcp or --cli");
                 };
                 let source_context = command.invocation.focus.context_id;
-                self.host_step_request(command, "spawn_pane", Vec::new(), |token| {
+                self.host_step_request(command, "spawn_pane", Vec::new(), true, |token| {
                     plexi_protocol::HostRequest::SpawnPane {
                         type_id: target_type_id,
                         layout,

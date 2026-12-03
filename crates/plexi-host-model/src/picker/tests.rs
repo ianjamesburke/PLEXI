@@ -1241,3 +1241,24 @@ fn open_form_goes_straight_to_the_fields_and_back_closes() {
         "a row with no fields opens no form"
     );
 }
+
+/// Review of PR 3495: an action two inputs took part in is a person's only
+/// when both were; injected input narrows it to the pane every injected
+/// input reached, or to none.
+#[test]
+fn joined_input_origin_keeps_the_restrictions_of_both_inputs() {
+    use InputOrigin::{Human, Synthetic};
+    assert_eq!(Human.joined(Human), Human);
+    assert_eq!(Synthetic(Some(3)).joined(Human), Synthetic(Some(3)));
+    assert_eq!(Human.joined(Synthetic(Some(3))), Synthetic(Some(3)));
+    assert_eq!(
+        Synthetic(Some(3)).joined(Synthetic(Some(3))),
+        Synthetic(Some(3))
+    );
+    assert_eq!(
+        Synthetic(Some(3)).joined(Synthetic(Some(4))),
+        Synthetic(None)
+    );
+    assert_eq!(Synthetic(None).joined(Synthetic(None)), Synthetic(None));
+    assert_eq!(Human.joined(Synthetic(None)), Synthetic(None));
+}

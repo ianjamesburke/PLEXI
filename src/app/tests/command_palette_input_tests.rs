@@ -1239,3 +1239,212 @@ fn a_chord_on_a_command_without_args_runs_immediately() {
     assert_eq!(wait_for_output(&mut h, &out), format!("{pane}|"));
     assert!(!h.app.command_palette_open(), "no fields, no palette");
 }
+
+/// Open `name`'s fields form with a chord pressed in `pane`, by a person.
+fn open_chord_form(h: &mut HostHarness, name: &str, pane: PaneId) {
+    let chord = bind_saved_command_chord(h, name);
+    h.focus_pane(pane);
+    h.run_frames(2);
+    deliver(h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+}
+
+/// A view pane and a terminal split beside it, both in the window's tree.
+fn two_panes(h: &mut HostHarness) -> (PaneId, PaneId) {
+    let first = h.add_test_pane();
+    h.focus_pane(first);
+    let second = h.add_focused_terminal();
+    (first, second)
+}
+
+fn pane_title(h: &HostHarness, pane: PaneId) -> Option<String> {
+    match &h.app.windows[0].panes[&pane] {
+        Pane::View(view) => Some(view.name.clone()),
+        Pane::Terminal(terminal) => terminal.name.clone(),
+        Pane::Portal(_) => None,
+    }
+}
+
+fn submit_form(h: &mut HostHarness, value: &str) {
+    deliver(
+        h,
+        vec![
+            Event::Paste(value.into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+}
+
+/// Review of PR 3495, finding 2: a form opened by input injected into a
+/// pane keeps that input's restrictions when a person presses Enter. The
+/// command's shell step is refused for injected input, as it was when the
+/// injected chord ran the command directly before stint 1958.
+#[test]
+fn a_chord_form_opened_by_injected_input_does_not_gain_a_persons_authority() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    h.app.pending_pane_inputs.entry(pane).or_default().push(RawInput {
+        events: chord,
+        ..Default::default()
+    });
+    deliver(&mut h, vec![]);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the injected chord opened the command's fields"
+    );
+
+    submit_form(&mut h, "Ada");
+    settle_commands(&mut h);
+    assert!(!out.exists(), "a person's Enter ran the injected chord's shell step");
+}
+
+/// Review of PR 3495, finding 3: focus moving to another pane while the
+/// form is open is not a refusal; the command runs for the chord's pane.
+#[test]
+fn a_chord_form_runs_for_its_pane_after_focus_moves_elsewhere() {
+    let mut h = HostHarness::new();
+    let (chord_pane, other) = two_panes(&mut h);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    open_chord_form(&mut h, "greet", chord_pane);
+
+    // Another terminal runs `plexi pane focus <other>`.
+    h.inject_ipc(plexi_protocol::HostRequest::FocusPane { pane_id: other });
+    h.run_frames(2);
+    assert_eq!(h.app.focused_pane_id(), Some(other), "focus moved to the other pane");
+    assert!(h.app.command_palette_open(), "the form is still open");
+    submit_form(&mut h, "Ada");
+    assert_eq!(wait_for_output(&mut h, &out), format!("{chord_pane}|Ada"));
+}
+
+/// Review of PR 3495, finding 4: a run started in pane A whose `on_load`
+/// names "the pane" names A, even when focus moves to B while its shell
+/// step runs.
+#[test]
+fn a_chord_runs_on_load_on_its_pane_not_the_one_focused_when_it_resumes() {
+    let mut h = HostHarness::new();
+    let (chord_pane, other) = two_panes(&mut h);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    h.write_saved_command_fixture(
+        "label",
+        toml::Table::from_iter([
+            ("args".into(), vec!["x"].into()),
+            (
+                "steps".into(),
+                vec![format!(
+                    "while [ ! -f '{}' ]; do sleep 0.02; done",
+                    gate.display()
+                )]
+                .into(),
+            ),
+            ("on_load".into(), vec!["pane name Ready"].into()),
+        ]),
+    );
+    open_chord_form(&mut h, "label", chord_pane);
+    submit_form(&mut h, "v");
+    for _ in 0..10 {
+        h.run_frames(1);
+    }
+    assert_eq!(h.app.user_command_runs.len(), 1, "the shell step is running");
+
+    h.inject_ipc(plexi_protocol::HostRequest::FocusPane { pane_id: other });
+    h.run_frames(2);
+    assert_eq!(h.app.focused_pane_id(), Some(other), "focus moved to the other pane");
+    std::fs::write(&gate, "").unwrap();
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(10)),
+            "the run never finished"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        pane_title(&h, chord_pane).as_deref(),
+        Some("Ready"),
+        "on_load acts for the chord's pane"
+    );
+    assert_ne!(
+        pane_title(&h, other).as_deref(),
+        Some("Ready"),
+        "on_load renamed the pane focused later"
+    );
+}
+
+/// Review of PR 3495, finding 5: the workspace command a form was opened
+/// for is removed before Enter. The same-named global command never runs
+/// in its place; the form refuses by name.
+#[test]
+fn a_chord_form_never_runs_a_same_named_command_from_another_scope() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_out = dir.path().join("workspace");
+    let global_out = dir.path().join("global");
+    write_recording_command(&h, "greet", &workspace_out, &["name"]);
+    let global = toml::Table::from_iter([(
+        "commands".into(),
+        toml::Value::Table(toml::Table::from_iter([(
+            "greet".into(),
+            toml::Value::Table(toml::Table::from_iter([
+                ("args".into(), vec!["name"].into()),
+                (
+                    "steps".into(),
+                    vec![format!("printf global > '{}'", global_out.display())].into(),
+                ),
+            ])),
+        )])),
+    )]);
+    std::fs::write(
+        crate::config::config_dir().join("commands.toml"),
+        toml::to_string(&global).unwrap(),
+    )
+    .unwrap();
+    open_chord_form(&mut h, "greet", pane);
+
+    std::fs::remove_file(
+        h.workspace_root()
+            .join(crate::config::workspace_channel_dir())
+            .join("commands.toml"),
+    )
+    .unwrap();
+    submit_form(&mut h, "Ada");
+    settle_commands(&mut h);
+    assert!(!global_out.exists(), "the global command ran in the workspace one's place");
+    assert!(!workspace_out.exists());
+    let hint = h
+        .app
+        .attention_queue
+        .transient_hint
+        .as_ref()
+        .map(|(hint, _)| hint.clone())
+        .expect("a named refusal");
+    assert_eq!(
+        hint,
+        "greet did not run because its definition changed after its key chord was pressed; press the chord again."
+    );
+}
