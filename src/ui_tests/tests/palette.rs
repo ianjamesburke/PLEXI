@@ -1869,6 +1869,151 @@ fn seed_palette_waiting_agent(h: &mut PlexiUiHarness) {
     });
 }
 
+/// Output the working agent printed, then an inline TUI's input box and
+/// status lines, as a Claude Code pane draws them.
+const WORKING_AGENT_SCRIPT: &str = "\
+printf 'Reading src/host/pane.rs\\n'; \
+printf 'The preview window was four rows deep, so it only held chrome.\\n'; \
+printf 'I widened it to the newest twenty rows and kept the order.\\n'; \
+printf 'Next: run the palette tests and check the screenshot.\\n'; \
+printf '\\n'; \
+printf '+------------------------------------------------+\\n'; \
+printf '| > ask the agent anything                       |\\n'; \
+printf '+------------------------------------------------+\\n'; \
+printf '  opus | ctx 41%% | 2 background tasks\\n'; \
+printf '  accept edits on (shift+tab to cycle)\\n'; \
+sleep 300";
+
+fn seed_working_agent(h: &mut PlexiUiHarness) -> u64 {
+    add_focused_pane(h);
+    h.with_app_mut(|app| {
+        let id = app.host.alloc_pane_id();
+        let mut term = TerminalPane::fixture(
+            id,
+            app.ctx.clone(),
+            app.pty_event_tx.clone(),
+            egui_term::BackendSettings {
+                shell: "/bin/sh".into(),
+                args: vec!["-c".into(), WORKING_AGENT_SCRIPT.into()],
+                ..Default::default()
+            },
+            14.0,
+        )
+        .unwrap();
+        term.agent_role = Some("working-reviewer".into());
+        term.agent_harness = Some("claude".into());
+        term.agent = Some(plexi_protocol::PaneAgentState {
+            pane_id: id,
+            state: plexi_protocol::AgentState::Working,
+            agent: "claude".into(),
+            detail: None,
+            session_id: None,
+        });
+        let win = &mut app.windows[app.active_window];
+        win.panes
+            .insert(id, Pane::Terminal(Box::new(term)))
+            .unwrap();
+        let agent_tile = win.tree.tiles.insert_pane(id);
+        let root = win.tree.root.expect("fixture pane is laid out");
+        win.tree.root = Some(
+            win.tree
+                .tiles
+                .insert_horizontal_tile(vec![root, agent_tile]),
+        );
+        id
+    })
+}
+
+fn wait_for_working_agent_output(h: &mut PlexiUiHarness, id: u64) {
+    let deadline =
+        std::time::Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    loop {
+        h.run_steps(2);
+        let ready = h.with_app_mut(|app| {
+            app.windows[app.active_window]
+                .panes
+                .get(&id)
+                .and_then(|pane| pane.as_terminal())
+                .is_some_and(|term| {
+                    term.backend
+                        .capture_lines(30)
+                        .iter()
+                        .any(|line| line.contains("background tasks"))
+                })
+        });
+        if ready {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "working agent fixture did not print its output"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn palette_preview_shows_output_above_tui_chrome() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
+    let id = seed_working_agent(&mut h);
+    wait_for_working_agent_output(&mut h, id);
+    let preview = h
+        .with_app_mut(|app| {
+            app.windows[app.active_window]
+                .panes
+                .get(&id)
+                .and_then(|pane| pane.as_terminal())
+                .and_then(|term| term.capture_palette_preview())
+        })
+        .expect("a live pane with output has a preview");
+    assert!(preview.contains("I widened it to the newest twenty rows"));
+    assert!(preview.contains("accept edits on"));
+}
+
+#[test]
+fn palette_preview_keeps_standby_saved_tail() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
+    let id = seed_working_agent(&mut h);
+    let preview = h
+        .with_app_mut(|app| {
+            let term = app.windows[app.active_window]
+                .panes
+                .get_mut(&id)
+                .and_then(|pane| pane.as_terminal_mut())
+                .unwrap();
+            term.standby_session = Some(
+                serde_json::from_value(serde_json::json!({
+                    "harness": "claude",
+                    "session_id": "s1",
+                    "last_state": plexi_protocol::AgentState::Working,
+                    "tail_preview": "Saved standby tail",
+                }))
+                .expect("standby session"),
+            );
+            term.capture_palette_preview()
+        })
+        .expect("standby pane keeps its saved tail");
+    assert_eq!(preview, "Saved standby tail");
+}
+
+#[test]
+fn palette_agents_working_agent_preview_screenshot() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
+    let id = seed_working_agent(&mut h);
+    wait_for_working_agent_output(&mut h, id);
+    reopen_palette(&mut h);
+    for _ in 0..2 {
+        h.harness().key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    assert_eq!(palette_picker(&h).1, "agents");
+    wait_for_palette(&mut h, "Agents snapshot", |app| {
+        app.palette_agents_load_count() == 1
+    });
+    h.harness().get_by_label("working-reviewer");
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
 #[test]
 fn palette_agents_stop_with_preview() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);

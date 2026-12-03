@@ -110,7 +110,7 @@ One stop over the roster the Agents pane already builds; no second roster.
 | Rows | `PlexiApp::agent_inputs`: every live agent pane in every context, `context_name` as secondary text. Named definitions with no pane (`AgentRegistry`) show as "not running" through the 1396 resolver. Closed runs in `fleet_history` stay in the Agents pane. |
 | Name | `AgentRow.role` (`resolve_agent_label`); search text also holds the pane name, harness and task title. |
 | State | `DisplayState` with `AgentRow.needs_you`: waiting on you (`Blocked` with `needs_you`), blocked, working, idle, done (`DoneUnseen`), failed (`Failed`, `Stalled`, `ExitedUnreported`), not running. `needs_you` already folds in `PermissionMonitor::open_needs_you`. |
-| Latest message and preview | `BlockedOn::label` when waiting, else the newest `AgentEvent`, else `tail` (`capture_tail_preview`). |
+| Latest message and preview | `BlockedOn::label` when waiting, else the newest `AgentEvent`, else `tail` (`capture_palette_preview`: the newest `PALETTE_PREVIEW_ROWS` non-blank rows, so output shows above an inline TUI's input box and status lines). |
 | Time | `format_age` of the last interaction (see Missing). |
 
 Actions, listed by Cmd+Enter:

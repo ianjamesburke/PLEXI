@@ -393,7 +393,7 @@ impl PlexiApp {
                             .iter()
                             .find_map(|window| window.panes.get(&agent.pane_id))
                             .and_then(|pane| pane.as_terminal())
-                            .and_then(|terminal| terminal.capture_tail_preview())
+                            .and_then(|terminal| terminal.capture_palette_preview())
                     } else {
                         None
                     };

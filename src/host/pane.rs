@@ -1141,6 +1141,10 @@ pub enum AgentLaunchKind {
     TypedResume { harness: String },
 }
 
+/// Terminal rows the Agents palette preview reads from the bottom of a pane.
+/// Sized to clear an inline TUI's input box and status lines.
+pub const PALETTE_PREVIEW_ROWS: usize = 20;
+
 /// How long a [`AgentLaunchKind::Command`] launch never seen running may sit
 /// at a bare prompt before it counts as ended. A launch seen running ends on
 /// the first bare prompt; this never expires a running agent.
@@ -1677,6 +1681,24 @@ impl TerminalPane {
     /// Capture a compact tail preview from the terminal buffer, falling back to
     /// any previously preserved `tail_preview`.
     pub fn capture_tail_preview(&self) -> Option<String> {
+        self.tail_preview_window(8, 4)
+    }
+
+    /// Capture the newest [`PALETTE_PREVIEW_ROWS`] non-blank rows, bottom
+    /// anchored, so an inline TUI's recent output shows above its input box
+    /// and status lines. Standby panes return their saved `tail_preview`.
+    pub fn capture_palette_preview(&self) -> Option<String> {
+        let preview = self.tail_preview_window(PALETTE_PREVIEW_ROWS, PALETTE_PREVIEW_ROWS);
+        log::info!(
+            "palette agents: pane {} preview captured {} rows",
+            self.id,
+            preview.as_deref().map_or(0, |text| text.lines().count())
+        );
+        preview
+    }
+
+    /// Read `window` terminal rows, drop blanks, keep the newest `keep`.
+    fn tail_preview_window(&self, window: usize, keep: usize) -> Option<String> {
         if self.is_standby() {
             return self.tail_preview.clone().or_else(|| {
                 self.standby_session
@@ -1686,7 +1708,7 @@ impl TerminalPane {
         }
         let lines: Vec<String> = self
             .backend
-            .capture_lines(8)
+            .capture_lines(window)
             .into_iter()
             .map(|l| l.trim_end().to_string())
             .filter(|l| !l.trim().is_empty() && !l.contains("[Plexi Standby]"))
@@ -1694,7 +1716,7 @@ impl TerminalPane {
         if lines.is_empty() {
             self.tail_preview.clone()
         } else {
-            let start = lines.len().saturating_sub(4);
+            let start = lines.len().saturating_sub(keep);
             Some(lines[start..].join("\n"))
         }
     }
