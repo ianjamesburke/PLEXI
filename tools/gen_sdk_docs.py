@@ -37,6 +37,10 @@ EXPAND_CLASSES = {
     "Theme", "PluginPalette", "StateProxy", "LogProxy",
 }
 
+# A fenced signature longer than this many characters is wrapped one item per line.
+# 88 fits the 980px reference column of the website docs layout without scrolling.
+FENCE_WIDTH = 88
+
 # Methods to skip even on expanded classes (internal plumbing).
 SKIP_METHODS = {"__init_subclass__", "__class_getitem__"}
 
@@ -110,6 +114,22 @@ def _sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{node.name}({', '.join(_params(node.args))})"
 
 
+def wrap_signature(head: str, items: list[str], close: str, width: int | None = None) -> str:
+    """Render ``head + items + close``, one item per line when it exceeds ``width``.
+
+    ``items`` are already-split top-level entries (parameters, union members), so
+    nested brackets, commas and string defaults never need re-parsing. Wrapped
+    output is black style: opening line, each item indented with a trailing
+    comma, closing line.
+    """
+    width = FENCE_WIDTH if width is None else width
+    one_line = f"{head}{', '.join(items)}{close}"
+    if len(one_line) <= width or not items:
+        return one_line
+    body = "".join(f"    {item},\n" for item in items)
+    return f"{head}\n{body}{close}"
+
+
 def _dedent(doc: str) -> str:
     return textwrap.dedent(doc).strip()
 
@@ -180,20 +200,17 @@ def _dataclass_params(cls: ast.ClassDef, class_map: dict[str, ast.ClassDef]) -> 
     return [*positional, "*", *keywords] if keywords else positional
 
 
-def _class_constructor_sig(
+def _class_constructor_params(
     cls: ast.ClassDef, class_map: dict[str, ast.ClassDef]
-) -> str | None:
-    """The class's construction signature, or None when it has no public one."""
+) -> list[str] | None:
+    """The class's construction parameters, or None when it has no public ones."""
+    explicit_init = next((m for m in _iter_methods(cls) if m.name == "__init__"), None)
     if _is_dataclass(cls):
         params = _dataclass_params(cls, class_map)
-        if "*" not in params:
-            return f"{cls.name}({', '.join(params)})"
-        explicit_init = next((m for m in _iter_methods(cls) if m.name == "__init__"), None)
-        return f"{cls.name}({', '.join(_params(explicit_init.args) if explicit_init else params)})"
-    for method in _iter_methods(cls):
-        if method.name == "__init__":
-            return f"{cls.name}({', '.join(_params(method.args))})"
-    return None
+        if "*" in params and explicit_init:
+            return _params(explicit_init.args)
+        return params
+    return _params(explicit_init.args) if explicit_init else None
 
 
 def _type_alias_name(node: ast.stmt) -> str | None:
@@ -233,11 +250,11 @@ def render_class(
     lines: list[str] = []
     doc = ast.get_docstring(cls)
     lines.append(f"### `{cls.name}`")
-    constructor = _class_constructor_sig(cls, class_map)
+    constructor = _class_constructor_params(cls, class_map)
     if constructor is not None:
         lines.append("")
         lines.append("```python")
-        lines.append(constructor)
+        lines.append(wrap_signature(f"{cls.name}(", constructor, ")"))
         lines.append("```")
     if doc:
         lines.append("")
@@ -275,7 +292,13 @@ def render_class(
 def render_type_alias(node: ast.AnnAssign, doc: str | None) -> list[str]:
     assert node.value is not None
     name = _type_alias_name(node)
-    lines = [f"### `{name}`", "", "```python", f"{name} = {ast.unparse(node.value)}", "```"]
+    fence = f"{name} = {ast.unparse(node.value)}"
+    value = node.value
+    # `Alias = Literal['a', 'b', ...]` wraps per member; other shapes stay on one line.
+    if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Tuple):
+        members = [ast.unparse(elt) for elt in value.slice.elts]
+        fence = wrap_signature(f"{name} = {ast.unparse(value.value)}[", members, "]")
+    lines = [f"### `{name}`", "", "```python", fence, "```"]
     if doc:
         lines.append("")
         lines.append(_dedent(doc))
