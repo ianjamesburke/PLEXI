@@ -249,7 +249,7 @@ pub(super) fn is_executable(path: &std::path::Path) -> bool {
     }
 }
 
-/// Default starter template written when `Edit commands` creates a missing
+/// Default starter template written when `Open commands: everywhere` or `this repo` creates a missing
 /// workspace (`<repo>/.plexi-<channel>/commands.toml`, or `<repo>/.plexi/commands.toml` on stable)
 /// or global (`~/.plexi-<channel>/commands.toml`, or `~/.plexi/commands.toml` on stable) `commands.toml`.
 pub const COMMANDS_TEMPLATE: &str = "\

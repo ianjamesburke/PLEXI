@@ -882,7 +882,7 @@ impl PlexiApp {
             || matches!(
                 action,
                 PaletteCommand::OpenConfig
-                    | PaletteCommand::EditCommands
+                    | PaletteCommand::OpenWorkspaceCommands
                     | PaletteCommand::UiUpcycle(_)
             ) {
             self.commands_workspace_root_at_focus()
@@ -892,7 +892,9 @@ impl PlexiApp {
         let config_workspace = if opening_palette
             || matches!(
                 action,
-                PaletteCommand::OpenConfig | PaletteCommand::OpenWorkspaceConfig
+                PaletteCommand::OpenConfig
+                    | PaletteCommand::OpenWorkspaceConfig
+                    | PaletteCommand::OpenWorkspaceCommands
             ) {
             self.active_config_workspace_root()
         } else {
@@ -2942,15 +2944,25 @@ impl PlexiApp {
                 let path = crate::config::ensure_workspace_config_file(root);
                 self.open_config_in_editor(path);
             }
-            PaletteCommand::EditCommands => {
-                let ws_root = invocation.commands_workspace.clone();
-                let path = crate::cli::ensure_commands_file(ws_root.as_deref());
-                log::info!(
-                    "palette: opening commands.toml at {} (workspace_root={:?})",
-                    path.display(),
-                    ws_root
-                );
-                self.open_config_in_editor_with_cwd(path, ws_root);
+            PaletteCommand::OpenGlobalCommands => {
+                let path = crate::cli::ensure_commands_file(None);
+                log::info!("palette: opening global commands at {}", path.display());
+                self.open_config_in_editor_with_cwd(path, None);
+            }
+            // The repo is the one the palette runs commands from; a repo with
+            // no channel dir yet resolves to none, so it is the active context
+            // root, the same repo "Open config: this repo" opens.
+            PaletteCommand::OpenWorkspaceCommands => {
+                let Some(root) = invocation
+                    .commands_workspace
+                    .clone()
+                    .or_else(|| invocation.config_workspace.clone())
+                else {
+                    return;
+                };
+                let path = crate::cli::ensure_commands_file(Some(&root));
+                log::info!("palette: opening workspace commands at {}", path.display());
+                self.open_config_in_editor_with_cwd(path, Some(root));
             }
             PaletteCommand::SwitchCommandsScope => {
                 self.switch_commands_editor_scope(
@@ -6940,19 +6952,70 @@ default = true
     }
 
     #[test]
-    fn palette_exposes_edit_commands() {
-        assert_eq!(
-            palette_command_matches("edit commands"),
-            vec![PaletteCommand::EditCommands]
+    fn palette_exposes_both_commands_files() {
+        let both = vec![
+            PaletteCommand::OpenGlobalCommands,
+            PaletteCommand::OpenWorkspaceCommands,
+        ];
+        assert_eq!(palette_command_matches("open commands"), both);
+        assert_eq!(palette_command_matches("commands.toml"), both);
+        assert_eq!(palette_command_matches("edit commands"), both);
+    }
+
+    /// Stint 1970: inside a workspace both rows are available and each opens
+    /// its own file, created from the template when missing.
+    #[test]
+    fn palette_commands_rows_in_workspace_open_their_own_files() {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let ws_commands = h
+            .workspace_root()
+            .join(crate::config::workspace_channel_dir())
+            .join("commands.toml");
+        let global_commands = h.profile_dir().join("commands.toml");
+        assert!(!ws_commands.exists() && !global_commands.exists());
+
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        for command in [
+            PaletteCommand::OpenGlobalCommands,
+            PaletteCommand::OpenWorkspaceCommands,
+        ] {
+            assert_eq!(h.app.registered_command_unavailable(&command), None);
+        }
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
         );
         assert_eq!(
-            palette_command_matches("commands.toml"),
-            vec![PaletteCommand::EditCommands]
+            std::fs::read_to_string(&ws_commands).expect("workspace commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
         );
+        assert!(
+            !global_commands.exists(),
+            "this repo must not touch the global file"
+        );
+
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenGlobalCommands),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&global_commands).expect("global commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
+        );
+        for path in [&ws_commands, &global_commands] {
+            assert!(
+                h.app.find_open_text_editor_pane_any_window(path).is_some(),
+                "{} must be open in a text-editor pane",
+                path.display()
+            );
+        }
     }
 
     #[test]
-    fn palette_edit_commands_creates_template_opens_split_and_hot_reloads_on_save() {
+    fn palette_open_workspace_commands_creates_template_opens_split_and_hot_reloads_on_save() {
         use crate::testing::HostHarness;
 
         let mut h = HostHarness::new();
@@ -6970,7 +7033,7 @@ default = true
         let commands_path = channel_dir.join("commands.toml");
         assert!(
             !commands_path.exists(),
-            "commands.toml starts absent before Edit commands"
+            "commands.toml starts absent before Open commands: this repo"
         );
 
         // Open the palette in this workspace via Cmd+P: no user commands yet.
@@ -6985,12 +7048,15 @@ default = true
             "hello must not exist before editing commands.toml"
         );
 
-        // Select "Edit commands": creates commands.toml from template and opens a split editor.
-        click_row(&mut h, CommandRowId::Command(PaletteCommand::EditCommands));
+        // Select "Open commands: this repo": creates commands.toml from template and opens a split editor.
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
+        );
         assert!(!h.app.command_palette_open());
         assert!(
             commands_path.exists(),
-            "Edit commands must create commands.toml from template when absent"
+            "Open commands: this repo must create commands.toml from template when absent"
         );
         let template_disk =
             std::fs::read_to_string(&commands_path).expect("read created commands.toml");
@@ -6998,7 +7064,7 @@ default = true
         assert_eq!(
             h.app.windows[0].panes.len(),
             2,
-            "Edit commands must open text-editor in a split pane"
+            "Open commands: this repo must open text-editor in a split pane"
         );
 
         let editor_pane_id = h
@@ -7042,29 +7108,46 @@ default = true
         }));
     }
 
+    /// Stint 1970: outside a workspace only "everywhere" is available; it
+    /// creates the global file from the template.
     #[test]
-    fn palette_edit_commands_falls_back_to_global_when_not_in_workspace() {
-        use crate::testing::HostHarness;
-
-        let mut h = HostHarness::new();
-        h.add_test_pane();
+    fn palette_commands_outside_workspace_offers_only_everywhere() {
+        let mut h = crate::testing::HostHarness::new();
+        let root = h.workspace_root().join("does-not-exist");
+        let index = h.app.router.active_idx();
+        h.app.router.get_mut(index).root = root.clone();
         let global_commands = h.profile_dir().join("commands.toml");
         assert!(!global_commands.exists());
 
-        h.app
-            .run_palette_selection(CommandRowId::Command(PaletteCommand::EditCommands));
-
-        assert!(
-            global_commands.exists(),
-            "Edit commands outside a workspace must create global commands.toml from template"
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.palette_config_workspace_root, None);
+        assert_eq!(
+            h.app
+                .registered_command_unavailable(&PaletteCommand::OpenWorkspaceCommands),
+            Some("Open a workspace first")
         );
-        let disk = std::fs::read_to_string(&global_commands).expect("read global commands.toml");
-        assert_eq!(disk, crate::cli::COMMANDS_TEMPLATE);
+        assert_eq!(
+            h.app
+                .registered_command_unavailable(&PaletteCommand::OpenGlobalCommands),
+            None
+        );
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenGlobalCommands),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&global_commands).expect("global commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
+        );
         assert!(
             h.app
                 .find_open_text_editor_pane_any_window(&global_commands)
                 .is_some(),
             "global commands.toml must be opened in a text-editor split"
+        );
+        assert!(
+            !root.exists(),
+            "no repo commands file is created outside a workspace"
         );
     }
 
@@ -7254,7 +7337,7 @@ steps = [
     }
 
     #[test]
-    fn edit_commands_shows_scope_and_path_switches_scope_in_place_and_saves_reloads() {
+    fn open_commands_shows_scope_and_path_switches_scope_in_place_and_saves_reloads() {
         use crate::testing::HostHarness;
 
         let mut h = HostHarness::new();
@@ -7266,9 +7349,12 @@ steps = [
         let ws_commands_path = ws_channel_dir.join("commands.toml");
         let global_commands_path = h.profile_dir().join("commands.toml");
 
-        // Open Edit commands in a workspace: opens workspace commands.toml with `[workspace]` scope.
+        // Open commands: this repo opens workspace commands.toml with `[workspace]` scope.
         h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
-        click_row(&mut h, CommandRowId::Command(PaletteCommand::EditCommands));
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
+        );
         assert_eq!(h.pane_count(), 2);
 
         let editor_pane_id = h

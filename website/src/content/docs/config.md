@@ -266,7 +266,8 @@ Each value is a string like `"cmd+p"` or `"cmd+shift+w"`.
 | `state_preset_okabe_ito` | Apply agent state colors; shapes always identify the state |
 | `state_preset_high_contrast` | Apply agent state colors; shapes always identify the state |
 | `state_preset_mono` | Apply agent state colors; shapes always identify the state |
-| `edit_commands` | Edit commands.toml for the active workspace or global profile |
+| `open_global_commands` | Edit the channel-wide commands.toml |
+| `open_workspace_commands` | Edit commands.toml for the active workspace |
 | `switch_commands_scope` | Switch commands editor between workspace and global scope |
 | `open_attention` | Open the attention queue for approvals, questions and host notices |
 | `setup_cli` | Install the ~/.local/bin launcher, completions, and PATH registration |

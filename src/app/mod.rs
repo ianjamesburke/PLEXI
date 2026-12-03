@@ -5196,7 +5196,8 @@ impl PlexiApp {
             Action::OpenGlobalConfig
             | Action::OpenWorkspaceConfig
             | Action::StatePreset(_)
-            | Action::EditCommands
+            | Action::OpenGlobalCommands
+            | Action::OpenWorkspaceCommands
             | Action::SwitchCommandsScope
             | Action::OpenAttention
             | Action::SetupCli

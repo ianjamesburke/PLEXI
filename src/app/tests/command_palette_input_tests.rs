@@ -164,7 +164,7 @@ fn command_registry_regression_deferred_enter_keeps_pane_authority() {
 }
 
 #[test]
-fn command_registry_regression_edit_commands_uses_open_workspace() {
+fn command_registry_regression_open_workspace_commands_uses_open_workspace() {
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
     h.focus_pane(pane);
@@ -196,20 +196,20 @@ fn command_registry_regression_edit_commands_uses_open_workspace() {
     deliver(
         &mut h,
         vec![
-            Event::Paste("edit commands".into()),
+            Event::Paste("open commands: this repo".into()),
             press(Key::Enter, Modifiers::NONE),
         ],
     );
     h.hidden_frame();
     assert_eq!(
         palette_test_log::take_activations(),
-        ["commands:cmd/edit_commands"]
+        ["commands:cmd/open_workspace_commands"]
     );
     assert!(
         h.app
             .find_open_text_editor_pane_any_window(&path_a)
             .is_some(),
-        "Edit commands must open the commands file from workspace A"
+        "Open commands: this repo must open the commands file from workspace A"
     );
     assert!(
         !path_b.exists(),
