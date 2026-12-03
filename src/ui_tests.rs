@@ -1131,7 +1131,7 @@ mod tests {
         held.release();
 
         if outcome == "saved" {
-            wait_for(&mut h, "Add item");
+            wait_for(&mut h, "Actions");
             assert_eq!(todo_items(&file), [(DRAFT.to_string(), false)]);
         } else {
             wait_for(&mut h, "Retry");
@@ -1155,7 +1155,7 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), winner);
             }
             injected(&mut h, key_tap(egui::Key::Enter));
-            wait_for(&mut h, "Add item");
+            wait_for(&mut h, "Actions");
             let document = std::fs::read_to_string(&file).unwrap();
             assert_eq!(document.matches(DRAFT).count(), 1);
             if outcome == "conflict" {

@@ -70,10 +70,10 @@ def _flatten(component) -> list[dict]:
 def test_add_toggle_and_delete_through_ui_actions() -> None:
     _set_state(_seeded())
 
-    started = _transient(todo.update(UiAction(todo.START)))
+    started = _transient(todo.update(KeyEvent("a")))
     assert started["adding"] is True
     assert not any(
-        isinstance(e, PersistState) for e in todo.update(UiAction(todo.START))
+        isinstance(e, PersistState) for e in todo.update(KeyEvent("a"))
     )
 
     _set_state(_seeded(adding=True))
@@ -376,3 +376,20 @@ def test_item_written_without_an_id_is_minted_at_init_and_hidden_until_then():
                    for n in _flatten(todo.view()))
     minted = _document(todo.init((80, 24), {}))
     assert len(minted[0]["id"]) == 8
+
+
+def test_list_view_has_no_toolbar_buttons_and_keeps_the_footer_keys() -> None:
+    _set_state(_seeded([_item("a", id="aaaaaaaa")]))
+    types = [n.get("type") for n in _flatten(todo.view())]
+    assert "Button" not in types and "Actions" not in types
+    assert "footer_keys" in types
+
+
+def test_delete_selects_the_row_that_took_its_place_then_the_previous_one() -> None:
+    a, b, c = (_item(t, id=t * 8) for t in "abc")
+    _set_state(_seeded([a, b, c], selected_id=a["id"]))
+    assert _transient(todo.update(UiAction(todo.DELETE, item_key=a["id"])))["selected_id"] == b["id"]
+    _set_state(_seeded([a, b, c], selected_id=c["id"]))
+    assert _transient(todo.update(UiAction(todo.DELETE, item_key=c["id"])))["selected_id"] == b["id"]
+    _set_state(_seeded([a], selected_id=a["id"]))
+    assert _transient(todo.update(UiAction(todo.DELETE, item_key=a["id"])))["selected_id"] == ""

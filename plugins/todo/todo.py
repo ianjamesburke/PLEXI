@@ -46,7 +46,6 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 ADD = "todo:add"
 CANCEL = "todo:cancel"
 DRAFT = "todo:draft"
-START = "todo:start"
 TOGGLE = "todo:toggle"
 DELETE = "todo:delete"
 LIST = "todo-items"
@@ -300,12 +299,12 @@ def update(event) -> list:
     if data["adding"]:
         return []
 
-    if action == START or key == "a":
+    if key == "a":
         data["adding"] = True
         data["draft"] = ""
         return _ui_effects(data)
     if action in (TOGGLE, DELETE):
-        # A row action names its item; the toolbar buttons act on the selection.
+        # A row action names its item; the `d` shortcut acts on the selection.
         item_id = event.item_key or data["selected_id"]
         index = _index(data["items"], item_id)
         if index is None:
@@ -385,8 +384,5 @@ def view():
         *error,
         *(listing or [Text("Nothing yet — press a to add an item.", size=13.0)]),
         Spacer(grow=True),
-        Actions([Button("Add item", START, style="primary"),
-                 Button("Toggle", TOGGLE, disabled=not rows),
-                 Button("Delete", DELETE, style="danger", disabled=not rows)]),
         FooterKeys([("↑/↓", "select"), ("↩", "toggle"), ("a", "add"), ("d", "delete")]),
     ], grow=True)
