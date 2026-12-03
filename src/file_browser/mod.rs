@@ -2600,7 +2600,10 @@ impl FileBrowserView {
         );
         list::paint_table_header_background(ui, rect, colors);
         let header_font = egui::FontId::proportional(self.font_size);
-        for (column, cell) in self.details_columns(rect) {
+        let cells = self.details_columns(rect);
+        let divider_xs = Self::header_divider_xs(&cells);
+        for (idx, (column, cell)) in cells.iter().copied().enumerate() {
+            let has_divider = idx < divider_xs.len();
             let handle_rect = egui::Rect::from_min_max(
                 egui::pos2(cell.right() - 5.0, cell.top()),
                 egui::pos2(cell.right() + 5.0, cell.bottom()),
@@ -2610,11 +2613,13 @@ impl FileBrowserView {
                 ui.id().with(("file-browser-header", column.id.key())),
                 egui::Sense::click_and_drag(),
             );
-            let resize_response = ui.interact(
-                handle_rect,
-                ui.id().with(("file-browser-resize", column.id.key())),
-                egui::Sense::drag(),
-            );
+            let resize_response = has_divider.then(|| {
+                ui.interact(
+                    handle_rect,
+                    ui.id().with(("file-browser-resize", column.id.key())),
+                    egui::Sense::drag(),
+                )
+            });
             if header_response.clicked() {
                 self.change_prefs(|prefs| prefs.toggle_sort(column.id));
             }
@@ -2636,7 +2641,7 @@ impl FileBrowserView {
                     );
                 }
             }
-            if resize_response.dragged() {
+            if resize_response.is_some_and(|response| response.dragged()) {
                 let frame_delta = ui.input(|input| input.pointer.delta().x);
                 self.columns
                     .resize_column(column.id, column.width + frame_delta);
@@ -2667,14 +2672,26 @@ impl FileBrowserView {
                 header_font.clone(),
                 colors,
             );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(cell.right(), cell.top() + 5.0),
-                    egui::pos2(cell.right(), cell.bottom() - 5.0),
-                ],
-                Stroke::new(1.0_f32, colors.border),
-            );
+            if has_divider {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(cell.right(), cell.top() + 5.0),
+                        egui::pos2(cell.right(), cell.bottom() - 5.0),
+                    ],
+                    Stroke::new(1.0_f32, colors.border),
+                );
+            }
         }
+    }
+
+    /// X positions of the dividers (and resize handles) between adjacent
+    /// header cells. The last cell ends at the header's right edge, so it has
+    /// none: a divider there has nothing to separate and shows as a stray bar.
+    fn header_divider_xs(cells: &[(ColumnConfig, egui::Rect)]) -> Vec<f32> {
+        cells
+            .split_last()
+            .map(|(_, between)| between.iter().map(|(_, cell)| cell.right()).collect())
+            .unwrap_or_default()
     }
 
     fn paint_details_cells(
@@ -6478,6 +6495,25 @@ mod tests {
                 cell.width() > 0.0,
                 "{} column should remain reachable",
                 column.id.key()
+            );
+        }
+    }
+
+    #[test]
+    fn header_has_one_divider_fewer_than_columns_and_none_at_the_right_edge() {
+        let (mut app, _dir) = make_populated_dir_plugin();
+        for id in ColumnId::ALL {
+            app.columns.prefs.set_column_visible(id, true);
+        }
+        for width in [960.0_f32, 420.0, 300.0] {
+            let rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, DETAILS_HEADER_H));
+            let cells = app.details_columns(rect);
+            let dividers = FileBrowserView::header_divider_xs(&cells);
+            assert_eq!(dividers.len(), cells.len() - 1, "width {width}");
+            assert!(
+                dividers.iter().all(|x| *x < rect.right()),
+                "width {width}: divider at the header's right edge: {dividers:?}"
             );
         }
     }
