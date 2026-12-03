@@ -3583,6 +3583,26 @@ mod tests {
         assert!(message.contains("use `force_reload_view`"), "{message}");
     }
 
+    /// Stint 1970 removed the `edit_commands` binding with no alias: a config
+    /// still naming it gets one warning that names the key and its table.
+    #[test]
+    fn validate_removed_edit_commands_binding_is_a_named_unknown_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keybindings]\nedit_commands = \"cmd+shift+e\"\n").unwrap();
+        let diags = validate_from_path(&path);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(
+            !diags[0].is_error(),
+            "a warning, the rest of the file still loads"
+        );
+        let message = diags[0].to_string();
+        assert!(
+            message.contains("unknown key `edit_commands` in [keybindings]"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn canonical_binding_wins_over_its_alias_in_the_same_scope() {
         let (config, diagnostics) = parse_config_lenient(

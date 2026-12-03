@@ -184,6 +184,8 @@ fn copy(ui: &mut egui::Ui, colors: &Colors, fill: egui::Color32, failure: &Plugi
         Some(button::CopyButtonLabel {
             action: "Copy plugin error",
             surface: fill,
+            visible: false,
+            focusable: true,
         }),
     )
 }

@@ -82,7 +82,7 @@ impl DiscoveredCommand {
         })
     }
 
-    fn saved_command(command: &ResolvedUserCommand) -> Self {
+    pub(crate) fn saved_command(command: &ResolvedUserCommand) -> Self {
         let description = match (&command.description, &command.run) {
             (Some(description), _) => description.clone(),
             (None, Some(run)) => run.clone(),

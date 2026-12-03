@@ -18002,6 +18002,7 @@ mod pane_worktree_tests {
             result_schema: None,
         });
         h.run_frames(1);
+        h.wait_for_launches();
 
         let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {
@@ -18080,6 +18081,7 @@ mod pane_worktree_tests {
             result_schema: None,
         });
         h.run_frames(1);
+        h.wait_for_launches();
 
         let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {
@@ -18154,6 +18156,7 @@ mod pane_worktree_tests {
             result_schema: None,
         });
         h.run_frames(1);
+        h.wait_for_launches();
 
         let reply = crate::testing::reply::json(&spawn_resp);
         let Some(pane_id) = reply["pane_id"].as_u64() else {

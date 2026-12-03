@@ -70,7 +70,8 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `OpenGlobalConfig` | ui-only: Opens the channel config in a host editor. CLI config commands operate on the file directly. |  |
 | `OpenWorkspaceConfig` | ui-only: Opens the active workspace config in a host editor. CLI config commands operate on the file directly. |  |
 | `StatePreset` | ui-only: Applies a visual preset. The persistent equivalent is the theme.state_preset config key. |  |
-| `EditCommands` | ui-only: Opens the commands file in a scoped host editor. |  |
+| `OpenGlobalCommands` | ui-only: Opens the channel commands file in a host editor. CLI run commands read the file directly. |  |
+| `OpenWorkspaceCommands` | ui-only: Opens the active workspace commands file in a host editor. CLI run commands read the file directly. |  |
 | `SwitchCommandsScope` | ui-only: Switches the focused commands editor between workspace and channel files. |  |
 | `OpenAttention` | ui-only: Shows the desktop attention queue. Agents use the existing request and notification records. |  |
 | `SetupCli` | ui-only: Installs the shell launcher and completions from the desktop. |  |

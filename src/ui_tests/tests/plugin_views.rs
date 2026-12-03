@@ -1618,7 +1618,7 @@ fn screenshot_cli_renderer_shared_chrome() {
 }
 
 #[test]
-fn screenshot_edit_commands_header_scope_banner() {
+fn screenshot_commands_editor_header_scope_banner() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 820.0);
     add_focused_pane(&mut h);
     let ws_dir = tempfile::Builder::new()
@@ -1641,15 +1641,15 @@ fn screenshot_edit_commands_header_scope_banner() {
     h.run_steps(3);
     assert!(
         h.host_has_label("WORKSPACE"),
-        "Edit commands header must render WORKSPACE scope badge"
+        "Commands editor header must render WORKSPACE scope badge"
     );
     assert!(
         h.host_has_label("Switch to global"),
-        "Edit commands header must render Switch to global action"
+        "Commands editor header must render Switch to global action"
     );
     let out = evidence_png!();
     h.save_screenshot(&out)
-        .expect("render edit_commands header scope banner");
+        .expect("render commands editor header scope banner");
     let _ = std::fs::remove_file(&out);
 }
 

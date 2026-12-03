@@ -240,6 +240,8 @@ pub(crate) struct PaletteAnswer {
 #[derive(Default)]
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
+    /// What opened this session: a chord-opened form refuses in its own words.
+    opener: PaletteOpener,
     /// View commands and the view instances (and selections) captured by the first Commands answer.
     view_commands: Option<Vec<DiscoveredCommand>>,
     queued_binding_edit: Option<PaletteCommand>,
@@ -464,6 +466,19 @@ pub(crate) struct PaletteFocusTarget {
     pub(crate) pane_id: Option<u64>,
 }
 
+/// What opened a palette session. A form a key chord opened has no palette
+/// behind it, so its refusal tells the person to press the chord again.
+#[derive(Default)]
+pub(crate) enum PaletteOpener {
+    /// Cmd+P or a menu.
+    #[default]
+    Palette,
+    /// A `[keys]` chord on a saved command with arguments (stint 1958): the
+    /// command bound, at the chord, to everything it was opened for. Submit
+    /// fills in its arguments and runs exactly this, or refuses.
+    Chord(Box<PendingUserCommand>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PaletteInvocation {
     pub(crate) focus: PaletteFocusTarget,
@@ -515,22 +530,33 @@ fn plexi_run_line(name: &str, args: &[String]) -> String {
         .join(" ")
 }
 
+/// Why a queued saved command did not start.
+enum UserCommandRefusal {
+    /// No command of its name resolves in its scope, or its window is gone.
+    NotDefined,
+    /// A chord-opened form's bound definition is gone or changed.
+    DefinitionChanged,
+}
+
 /// Saved command execution is serviced by logic, preserving step order and
 /// failure handling while keeping admission I/O out of UI dispatch.
 #[derive(Clone)]
 pub(crate) struct PendingUserCommand {
     pub(super) name: String,
     expected_scope: Option<crate::cli::UserCommandScope>,
-    commands_workspace: Option<std::path::PathBuf>,
-    context_root: std::path::PathBuf,
-    source_window: u64,
-    source_context: u64,
+    /// The pane, window and context the command was invoked on, captured
+    /// once; every later step acts for it and never for current focus.
+    invocation: PaletteInvocation,
     source_tile: Option<egui_tiles::TileId>,
-    caller: Option<u64>,
     /// The input that ran it: who its agent launches act for.
     input: InputOrigin,
     /// `$1`..`$N` for its steps, collected by the palette's fields.
     pub(super) args: Vec<String>,
+    /// The definition a key chord's form was opened for, resolved from
+    /// `invocation.commands_workspace` in `expected_scope`. Set only on a
+    /// chord-opened form's command: it runs only while that is still the
+    /// definition, never a same-named one from another scope.
+    definition: Option<crate::cli::ResolvedUserCommand>,
 }
 
 #[cfg(test)]
@@ -868,7 +894,7 @@ impl PlexiApp {
         }
     }
 
-    fn palette_invocation(&self) -> PaletteInvocation {
+    pub(crate) fn palette_invocation(&self) -> PaletteInvocation {
         self.command_invocation(
             self.palette_workspace_root.clone(),
             self.palette_config_workspace_root.clone(),
@@ -882,7 +908,7 @@ impl PlexiApp {
             || matches!(
                 action,
                 PaletteCommand::OpenConfig
-                    | PaletteCommand::EditCommands
+                    | PaletteCommand::OpenWorkspaceCommands
                     | PaletteCommand::UiUpcycle(_)
             ) {
             self.commands_workspace_root_at_focus()
@@ -892,7 +918,9 @@ impl PlexiApp {
         let config_workspace = if opening_palette
             || matches!(
                 action,
-                PaletteCommand::OpenConfig | PaletteCommand::OpenWorkspaceConfig
+                PaletteCommand::OpenConfig
+                    | PaletteCommand::OpenWorkspaceConfig
+                    | PaletteCommand::OpenWorkspaceCommands
             ) {
             self.active_config_workspace_root()
         } else {
@@ -1299,6 +1327,7 @@ impl PlexiApp {
     pub(crate) fn open_command_palette(&mut self, query: &str) {
         self.palette_sources.view_commands = None;
         self.palette_sources.invocation = Some(self.palette_invocation());
+        self.palette_sources.opener = PaletteOpener::Palette;
         // Usage history loads in the background on the first open.
         self.palette_sources
             .usage
@@ -1315,10 +1344,16 @@ impl PlexiApp {
             .map(|opening| opening.id);
     }
 
-    /// Open the palette straight into `command`'s fields, on the target it
-    /// already captured: the route a menu entry with fields takes, so menus
-    /// and Cmd+P share one form (stint 1394). Esc closes it.
-    pub(crate) fn open_command_palette_form(&mut self, command: DiscoveredCommand) {
+    /// Open the palette straight into `command`'s fields on `invocation`,
+    /// the target its caller captured; the palette captures none of its own.
+    /// The route a menu entry or key chord with fields takes, so they and
+    /// Cmd+P share one form (stints 1394, 1958). Esc closes it.
+    pub(crate) fn open_command_palette_form(
+        &mut self,
+        command: DiscoveredCommand,
+        invocation: PaletteInvocation,
+        opener: PaletteOpener,
+    ) {
         let id = CommandRowId::Command(command.action.clone());
         let shortcut = id
             .registered_command()
@@ -1327,7 +1362,8 @@ impl PlexiApp {
         let key = row.key.clone();
         self.palette_sources.view_commands = None;
         self.palette_sources.form_request = None;
-        self.palette_sources.invocation = Some(self.palette_invocation());
+        self.palette_sources.invocation = Some(invocation);
+        self.palette_sources.opener = opener;
         self.palette_input.reset("");
         self.apply_palette_command(PickerCommand::OpenForm {
             stop: PALETTE_STOPS[0].id,
@@ -1452,6 +1488,7 @@ impl PlexiApp {
             return;
         }
         let mut invocation = None;
+        let mut opener = PaletteOpener::Palette;
         let mut activation = None;
         for HostEffect::Picker(id, effect) in effects {
             match effect {
@@ -1537,6 +1574,7 @@ impl PlexiApp {
                     sources.form_request = None;
                     sources.root = None;
                     invocation = sources.invocation.take();
+                    opener = std::mem::take(&mut sources.opener);
                     sources.asked = None;
                     sources.texture = None;
                     self.palette_agents = Default::default();
@@ -1545,7 +1583,7 @@ impl PlexiApp {
         }
         self.sync_command_palette_focus();
         if let Some((target, input)) = activation {
-            self.run_palette_target(target, invocation.as_ref(), input);
+            self.run_palette_target(target, invocation.as_ref(), opener, input);
         }
     }
 
@@ -2675,8 +2713,13 @@ impl PlexiApp {
         &mut self,
         target: PaletteTarget,
         invocation: Option<&PaletteInvocation>,
+        opener: PaletteOpener,
         input: ActivationInput<crate::host::context::PaneCwd>,
     ) {
+        if let (PaletteOpener::Chord(bound), PaletteTarget::Command(_)) = (opener, &target) {
+            self.submit_chord_form(*bound, input);
+            return;
+        }
         match target {
             PaletteTarget::Command(id) => {
                 // A view command whose view is gone refuses by its own name
@@ -2747,10 +2790,7 @@ impl PlexiApp {
         name: &str,
         invocation: &PaletteInvocation,
     ) -> bool {
-        if invocation.focus == self.command_focus()
-            && invocation.selection.as_ref() == self.host.pane_selection(invocation.focus.window_id)
-            && invocation.context_root == self.router.active().root
-        {
+        if self.palette_invocation_current(invocation) {
             return true;
         }
         let PaletteFocusTarget {
@@ -2767,6 +2807,70 @@ impl PlexiApp {
             std::time::Instant::now(),
         ));
         false
+    }
+
+    /// True when the pane, window, context and selection `invocation`
+    /// captured are still the ones in focus.
+    fn palette_invocation_current(&self, invocation: &PaletteInvocation) -> bool {
+        invocation.focus == self.command_focus()
+            && invocation.selection.as_ref() == self.host.pane_selection(invocation.focus.window_id)
+            && invocation.context_root == self.router.active().root
+    }
+
+    /// Run a chord-opened form's command with the submitted field values.
+    /// The command acts for the pane, window and context the chord captured,
+    /// wherever focus is now; it refuses only when that pane closed or its
+    /// window or context changed. It acts under the restrictions of both the
+    /// input that pressed the chord and the input that submitted, so a form
+    /// injected input opened never runs with a person's authority.
+    fn submit_chord_form(
+        &mut self,
+        mut command: PendingUserCommand,
+        input: ActivationInput<crate::host::context::PaneCwd>,
+    ) {
+        let PaletteFocusTarget {
+            context_id,
+            window_id,
+            pane_id,
+        } = command.invocation.focus;
+        let pane_closed =
+            pane_id.is_some_and(|pane| !self.windows.iter().any(|w| w.panes.contains_key(&pane)));
+        let target_live = self.user_command_window(&command).is_some()
+            && self.context_root_for(context_id).as_ref() == Some(&command.invocation.context_root);
+        if !target_live {
+            let reason = if pane_closed {
+                "the pane its key chord was pressed in has closed"
+            } else {
+                "the pane, window or context its key chord was pressed in changed"
+            };
+            log::info!(
+                "command: rejected id=run/{} context={context_id} window={window_id} pane={pane_id:?} reason=chord form target changed pane_closed={pane_closed}",
+                crate::host::guest_text::shown(&command.name)
+            );
+            self.refuse_chord_form(&command.name, reason);
+            return;
+        }
+        let origin = command.input.joined(input.origin);
+        log::info!(
+            "command: dispatch id=run/{} context={context_id} window={window_id} pane={pane_id:?} chord_origin={:?} submit_origin={:?} origin={origin:?}",
+            crate::host::guest_text::shown(&command.name),
+            command.input,
+            input.origin,
+        );
+        command.input = origin;
+        command.args = input.args;
+        self.pending_user_commands.push(command);
+        self.ctx.request_repaint();
+    }
+
+    /// A chord-opened form's refusal: one sentence naming the command and
+    /// why, telling the person to press the chord again, since no palette is
+    /// behind the form.
+    fn refuse_chord_form(&mut self, name: &str, reason: &str) {
+        self.attention_queue.transient_hint = Some((
+            format!("{name} did not run because {reason}; press the chord again."),
+            std::time::Instant::now(),
+        ));
     }
 
     fn open_binding_config(&mut self, command: &PaletteCommand) {
@@ -2942,15 +3046,25 @@ impl PlexiApp {
                 let path = crate::config::ensure_workspace_config_file(root);
                 self.open_config_in_editor(path);
             }
-            PaletteCommand::EditCommands => {
-                let ws_root = invocation.commands_workspace.clone();
-                let path = crate::cli::ensure_commands_file(ws_root.as_deref());
-                log::info!(
-                    "palette: opening commands.toml at {} (workspace_root={:?})",
-                    path.display(),
-                    ws_root
-                );
-                self.open_config_in_editor_with_cwd(path, ws_root);
+            PaletteCommand::OpenGlobalCommands => {
+                let path = crate::cli::ensure_commands_file(None);
+                log::info!("palette: opening global commands at {}", path.display());
+                self.open_config_in_editor_with_cwd(path, None);
+            }
+            // The repo is the one the palette runs commands from; a repo with
+            // no channel dir yet resolves to none, so it is the active context
+            // root, the same repo "Open config: this repo" opens.
+            PaletteCommand::OpenWorkspaceCommands => {
+                let Some(root) = invocation
+                    .commands_workspace
+                    .clone()
+                    .or_else(|| invocation.config_workspace.clone())
+                else {
+                    return;
+                };
+                let path = crate::cli::ensure_commands_file(Some(&root));
+                log::info!("palette: opening workspace commands at {}", path.display());
+                self.open_config_in_editor_with_cwd(path, Some(root));
             }
             PaletteCommand::SwitchCommandsScope => {
                 self.switch_commands_editor_scope(
@@ -3096,14 +3210,11 @@ impl PlexiApp {
         self.pending_user_commands.push(PendingUserCommand {
             name,
             expected_scope,
-            commands_workspace: invocation.commands_workspace.clone(),
-            context_root: invocation.context_root.clone(),
-            source_window: focus.window_id,
-            source_context: focus.context_id,
+            invocation: invocation.clone(),
             source_tile,
-            caller: focus.pane_id,
             input,
             args,
+            definition: None,
         });
         self.ctx.request_repaint();
     }
@@ -3111,8 +3222,8 @@ impl PlexiApp {
     pub(crate) fn drain_pending_user_commands(&mut self) {
         for command in std::mem::take(&mut self.pending_user_commands) {
             let Some(window) = self.user_command_window(&command).filter(|_| {
-                self.context_root_for(command.source_context).as_ref()
-                    == Some(&command.context_root)
+                self.context_root_for(command.invocation.focus.context_id).as_ref()
+                    == Some(&command.invocation.context_root)
             }) else {
                 self.refuse_saved_command(
                     &command,
@@ -3130,23 +3241,39 @@ impl PlexiApp {
             // deliberate global-only lookup. A keyboard binding can resolve
             // from the captured pane in logic without consulting palette state.
             let workspace_root = if command.expected_scope.is_some() {
-                command.commands_workspace.clone()
+                command.invocation.commands_workspace.clone()
             } else {
                 let win = &self.windows[window];
                 let tile = command
-                    .caller
+                    .invocation.focus.pane_id
                     .and_then(|pane| win.tree.tiles.find_pane(&pane))
                     .or(command.source_tile);
                 tile.and_then(|tile| win.get_focused_pane_cwd(tile))
                     .and_then(|cwd| crate::cli::resolve_commands_workspace_root(&cwd))
-                    .or_else(|| crate::cli::resolve_commands_workspace_root(&command.context_root))
+                    .or_else(|| {
+                        crate::cli::resolve_commands_workspace_root(&command.invocation.context_root)
+                    })
                     .or_else(crate::config::adopted_workspace_root)
             };
-            if !self.run_user_command_at(&command, workspace_root) {
-                self.refuse_saved_command(
+            match self.run_user_command_at(&command, workspace_root) {
+                Ok(()) => {}
+                Err(UserCommandRefusal::NotDefined) => self.refuse_saved_command(
                     &command,
                     "The command is no longer defined in the invoking scope",
-                );
+                ),
+                Err(UserCommandRefusal::DefinitionChanged) => {
+                    log::info!(
+                        "command: rejected id=run/{} context={} window={} pane={:?} reason=chord form definition changed",
+                        crate::host::guest_text::shown(&command.name),
+                        command.invocation.focus.context_id,
+                        command.invocation.focus.window_id,
+                        command.invocation.focus.pane_id,
+                    );
+                    self.refuse_chord_form(
+                        &command.name,
+                        "its definition changed after its key chord was pressed",
+                    );
+                }
             }
         }
     }
@@ -3157,59 +3284,62 @@ impl PlexiApp {
         log::info!(
             "command: rejected id={} context={} window={} pane={:?} reason={reason}",
             crate::host::guest_text::shown(&id),
-            command.source_context,
-            command.source_window,
-            command.caller,
+            command.invocation.focus.context_id,
+            command.invocation.focus.window_id,
+            command.invocation.focus.pane_id,
         );
         self.notify_command_refused(&command.name, reason);
     }
 
     fn user_command_window(&self, command: &PendingUserCommand) -> Option<usize> {
         self.router
-            .position(|context| context.context_id == command.source_context)?;
+            .position(|context| context.context_id == command.invocation.focus.context_id)?;
         self.windows.iter().position(|window| {
-            window.window_id == command.source_window
-                && window.context_id == command.source_context
+            window.window_id == command.invocation.focus.window_id
+                && window.context_id == command.invocation.focus.context_id
                 && command
-                    .caller
+                    .invocation.focus.pane_id
                     .is_none_or(|pane| window.panes.contains_key(&pane))
         })
     }
 
-    pub(super) fn user_command_focused_pane(&self, command: &PendingUserCommand) -> Option<u64> {
-        let window = &self.windows[self.user_command_window(command)?];
-        let tile = window
-            .focused_pane
-            .and_then(|tile| window.find_first_pane_in(tile))?;
-        match window.tree.tiles.get(tile) {
-            Some(egui_tiles::Tile::Pane(pane)) => Some(*pane),
-            _ => None,
-        }
-    }
-
-    /// Start the saved command `command` names. Returns `false` when no such
-    /// command resolves or its invoking window is gone.
+    /// Start the saved command `command` names, or say why it did not.
     fn run_user_command_at(
         &mut self,
         command: &PendingUserCommand,
         ws_root: Option<std::path::PathBuf>,
-    ) -> bool {
+    ) -> Result<(), UserCommandRefusal> {
         let name = command.name.as_str();
-        let invoker_pane_id = command.caller;
+        let invoker_pane_id = command.invocation.focus.pane_id;
         let cmd = crate::cli::resolve_user_commands(ws_root.as_deref())
             .into_iter()
             .find(|c| c.name == name);
+        if command
+            .definition
+            .as_ref()
+            .is_some_and(|bound| cmd.as_ref() != Some(bound))
+        {
+            return Err(UserCommandRefusal::DefinitionChanged);
+        }
         let Some(cmd) = cmd.filter(|cmd| {
             command
                 .expected_scope
                 .is_none_or(|scope| cmd.scope == scope)
         }) else {
-            return false;
+            return Err(UserCommandRefusal::NotDefined);
         };
-        let ws_root = ws_root.or_else(|| Some(command.context_root.clone()));
         let Some(window) = self.user_command_window(command) else {
-            return false;
+            return Err(UserCommandRefusal::NotDefined);
         };
+        // Arguments come only from the palette's fields, one value per field.
+        // A command that arrives without them (a `[keys]` chord) opens those
+        // fields on the invocation the chord captured, so the command acts for
+        // the pane the chord was pressed in (stint 1958).
+        if command.args.len() != cmd.args.len() {
+            self.open_saved_command_form(command, ws_root, cmd);
+            return Ok(());
+        }
+        let ws_root = ws_root.or_else(|| Some(command.invocation.context_root.clone()));
         self.windows[window].clear_zoom();
         let steps: Vec<String> = if !cmd.steps.is_empty() {
             cmd.steps.clone()
@@ -3233,7 +3363,7 @@ impl PlexiApp {
                 );
                 self.mark_workspace_dirty();
                 self.start_on_load_run(command, ws_root, cmd.on_load, focused);
-                return true;
+                return Ok(());
             }
         } else {
             let shell_cmd = plexi_run_line(name, &command.args);
@@ -3245,7 +3375,7 @@ impl PlexiApp {
             );
             self.mark_workspace_dirty();
             self.start_on_load_run(command, ws_root, cmd.on_load, focused);
-            return true;
+            return Ok(());
         };
 
         log::info!(
@@ -3263,7 +3393,37 @@ impl PlexiApp {
             invoker_pane_id,
             cmd.on_load,
         ));
-        true
+        Ok(())
+    }
+
+    /// Open `cmd`'s fields in the palette, bound to `command` as captured:
+    /// its pane, window and context, the input that pressed the chord, and
+    /// `cmd` itself, resolved from `ws_root`. Submit runs exactly that or
+    /// refuses (`submit_chord_form`); Esc closes and runs nothing.
+    fn open_saved_command_form(
+        &mut self,
+        command: &PendingUserCommand,
+        ws_root: Option<std::path::PathBuf>,
+        cmd: crate::cli::ResolvedUserCommand,
+    ) {
+        let form = DiscoveredCommand::saved_command(&cmd);
+        log::info!(
+            "user_command: '{}' needs {} argument(s), opening its fields (context={} window={} pane={:?})",
+            command.name,
+            cmd.args.len(),
+            command.invocation.focus.context_id,
+            command.invocation.focus.window_id,
+            command.invocation.focus.pane_id,
+        );
+        let mut bound = command.clone();
+        bound.expected_scope = Some(cmd.scope);
+        bound.invocation.commands_workspace = ws_root;
+        bound.definition = Some(cmd);
+        self.open_command_palette_form(
+            form,
+            command.invocation.clone(),
+            PaletteOpener::Chord(Box::new(bound)),
+        );
     }
 
     /// Run a single-line command's `on_load` steps against the pane it ran in.
@@ -3277,12 +3437,13 @@ impl PlexiApp {
         if on_load.is_empty() {
             return;
         }
+        // No main steps: the hooks are the run's `on_load` frame.
         self.start_user_command_run(UserCommandRun::new(
             command.clone(),
             ws_root,
-            on_load,
-            pane,
             Vec::new(),
+            pane,
+            on_load,
         ));
     }
 
@@ -3298,7 +3459,7 @@ impl PlexiApp {
         // command is typed into one.
         if !force_split && command.input == InputOrigin::Human {
             if let Some(pane_id) = command
-                .caller
+                .invocation.focus.pane_id
                 .filter(|pane| self.idle_shell_pane_id(*pane).is_some())
             {
                 log::info!(
@@ -3327,7 +3488,7 @@ impl PlexiApp {
         );
         let source = self.input_launch_source(command.input)?;
         let win_idx = self.user_command_window(command)?;
-        let pane = command.caller?;
+        let pane = command.invocation.focus.pane_id?;
         let tile = self.windows[win_idx].tree.tiles.find_pane(&pane)?;
         let target_tile = self.windows[win_idx]
             .find_ancestor_tabs(tile)
@@ -3479,7 +3640,7 @@ impl PlexiApp {
         self.handle_pane_ipc_request(origin, request);
         let step = ReplyStep::new(reply, verb, on_load);
         match step.take() {
-            Some(answer) => self.reply_step_outcome(command, step, &answer),
+            Some(answer) => self.reply_step_outcome(command, step, &answer).0,
             None => {
                 log::info!(
                     "user_command: step waits for the host's answer name={} verb={verb}",
@@ -3490,39 +3651,43 @@ impl PlexiApp {
         }
     }
 
-    /// What a host verb's answer means for the step that sent it.
+    /// What a host verb's answer means for the step that sent it, and the
+    /// pane the answer names.
     pub(crate) fn reply_step_outcome(
         &self,
         command: &PendingUserCommand,
         step: ReplyStep,
         answer: &[u8],
-    ) -> HostStepOutcome {
+    ) -> (HostStepOutcome, Option<u64>) {
         let verb = step.verb();
         let value: serde_json::Value = match serde_json::from_slice(answer) {
             Ok(value) => value,
             Err(error) => {
                 log::error!("user_command: unreadable {verb} answer name={}: {error}", command.name);
-                return step_failed(1, format!("Plexi's answer to {verb} could not be read"));
+                return (
+                    step_failed(1, format!("Plexi's answer to {verb} could not be read")),
+                    None,
+                );
             }
         };
         if let Some(error) = value.get("error") {
             let reason = error
                 .as_str()
                 .map_or_else(|| error.to_string(), str::to_string);
-            return step_failed(1, reason);
+            return (step_failed(1, reason), None);
         }
+        let pane = value.get("pane_id").and_then(serde_json::Value::as_u64);
         let on_load = step.into_on_load();
         if on_load.is_empty() {
-            return HostStepOutcome::Exited(StepExit::ok());
+            return (HostStepOutcome::Exited(StepExit::ok()), pane);
         }
-        let pane = value
-            .get("pane_id")
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| self.user_command_focused_pane(command));
-        HostStepOutcome::Nested {
-            steps: on_load,
-            pane,
+        if pane.is_none() {
+            log::warn!(
+                "user_command: {verb} answered without a pane id for its on-load steps name={}",
+                command.name
+            );
         }
+        (HostStepOutcome::Nested { steps: on_load, pane }, pane)
     }
 
     fn execute_host_cli_step(
@@ -3649,7 +3814,7 @@ impl PlexiApp {
                         }
                         None => None,
                     };
-                    let source_context = command.source_context;
+                    let source_context = command.invocation.focus.context_id;
                     self.host_step_request(command, "spawn_pane", on_load, |token| {
                         plexi_protocol::HostRequest::SpawnPane {
                             type_id,
@@ -3795,7 +3960,7 @@ impl PlexiApp {
                     .as_deref()
                     .map(std::path::PathBuf::from)
                     .or_else(|| ws_root.map(std::path::Path::to_path_buf))
-                    .unwrap_or_else(|| command.context_root.clone());
+                    .unwrap_or_else(|| command.invocation.context_root.clone());
                 let task_str = message.or(prompt);
                 let payload = match crate::cli::agent::agent_start_payload(
                     &agent_name,
@@ -3829,7 +3994,7 @@ impl PlexiApp {
                     .as_deref()
                     .map(std::path::PathBuf::from)
                     .or_else(|| ws_root.map(std::path::Path::to_path_buf))
-                    .unwrap_or_else(|| command.context_root.clone());
+                    .unwrap_or_else(|| command.invocation.context_root.clone());
                 // The entire saved command now runs in logic, so admission
                 // and resolution can finish before the next step executes.
                 match self.open_named_agent(
@@ -3862,7 +4027,7 @@ impl PlexiApp {
                     .as_deref()
                     .map(std::path::PathBuf::from)
                     .or_else(|| ws_root.map(std::path::Path::to_path_buf))
-                    .unwrap_or_else(|| command.context_root.clone());
+                    .unwrap_or_else(|| command.invocation.context_root.clone());
                 let from_id = match from {
                     Some(ref target) => match self.step_pane_target(target) {
                         Ok(id) => Some(id),
@@ -3942,7 +4107,7 @@ impl PlexiApp {
                 } else {
                     return step_failed(1, "view open needs an app, --mcp or --cli");
                 };
-                let source_context = command.source_context;
+                let source_context = command.invocation.focus.context_id;
                 self.host_step_request(command, "spawn_pane", Vec::new(), |token| {
                     plexi_protocol::HostRequest::SpawnPane {
                         type_id: target_type_id,
@@ -4502,6 +4667,10 @@ default = true
         h.focus_pane(pane);
         let panes_before = h.app.windows[0].panes.len();
         run_worktree_command(&mut h, "pee poo");
+        // The branch name is refused by the checkout worker, a pass later.
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
         assert!(h.app.user_command_runs.is_empty(), "the run finished");
         assert_eq!(h.app.windows[0].panes.len(), panes_before, "no pane opened");
         let records = capture.records();
@@ -4526,57 +4695,64 @@ default = true
         );
     }
 
-    /// Stint 1957: the failure sink raises one sticky toast naming the step,
-    /// the command as it ran and the reason.
+    /// Stint 1957: the failure sink raises one toast naming the step, the
+    /// command as it ran and the reason.
     #[test]
-    fn a_failed_run_raises_one_sticky_toast() {
+    fn a_failed_run_raises_one_toast() {
         let mut h = crate::testing::HostHarness::new();
         let pane = h.add_test_pane();
         h.focus_pane(pane);
         run_worktree_command(&mut h, "pee poo");
+        // The branch name is refused by the checkout worker, a pass later.
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        let failure = h.app.command_toasts.get("worktree").expect("a failure toast");
         assert_eq!(
-            h.app.command_failure_toasts.get("worktree"),
-            Some(&crate::ui::command_failure::CommandFailure {
+            failure,
+            &crate::ui::command_toast::CommandFailure {
+                run: failure.run,
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
                 exit: 1,
                 reason: "'pee poo' is not a valid branch name: it contains a space.".into(),
-            })
+            }
         );
-        // Sticky: frames do not expire it.
-        h.run_frames(3);
-        assert!(h.app.command_failure_toasts.get("worktree").is_some());
+        assert!(
+            h.app.command_toasts.finished("worktree").is_none(),
+            "a failed run has no second toast (stint 1960)"
+        );
+        assert!(h.app.running_user_commands().is_empty());
     }
 
     /// Stint 1957: a successful `worktree feature/x` run ends on the new pane
-    /// with no toast and no `error` record.
+    /// with no failure toast and no `error` record; stint 1960 gives it the
+    /// finished toast instead.
     #[test]
-    fn a_successful_worktree_run_ends_on_the_new_pane_without_a_toast() {
+    fn a_successful_worktree_run_ends_on_the_new_pane_with_a_finished_toast() {
         let mut h = crate::testing::HostHarness::new();
-        let root = h.workspace_root();
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &[
-                "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m",
-                "init",
-            ][..],
-        ] {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "git {args:?}");
-        }
+        init_workspace_repo(&h);
         let pane = h.add_test_pane();
         h.focus_pane(pane);
         let capture = crate::testing::test_log::capture();
         let branch = format!("feature/x-{}", std::process::id());
         run_worktree_command(&mut h, &branch);
-        assert!(h.app.user_command_runs.is_empty(), "the run finished");
-        assert!(h.app.command_failure_toasts.is_empty(), "no toast on success");
+        frames_until(&mut h, std::time::Duration::from_secs(60), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert!(
+            h.app.command_toasts.get("worktree").is_none(),
+            "no failure toast on success"
+        );
+        assert_eq!(
+            h.app
+                .command_toasts
+                .finished("worktree")
+                .map(|done| done.summary.as_str()),
+            Some("2 steps"),
+            "one finished toast (stint 1960)"
+        );
         let errors: Vec<_> = capture
             .records()
             .into_iter()
@@ -4591,6 +4767,142 @@ default = true
             .get(&focused)
             .expect("the new pane owns its worktree");
         assert_eq!(created.branch, branch);
+        h.app.close_pane_by_id(focused);
+    }
+
+    /// Run the saved shell command `name` with `steps` from the palette and
+    /// wait for it to finish.
+    fn run_shell_command(h: &mut crate::testing::HostHarness, name: &str, steps: Vec<&str>) {
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        h.write_saved_command_fixture(
+            name,
+            toml::Table::from_iter([("steps".into(), steps.into())]),
+        );
+        h.app.queue_user_command(name, None);
+        h.app.drain_pending_user_commands();
+        frames_until(h, std::time::Duration::from_secs(30), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+    }
+
+    /// Stint 1973: a palette run of `echo hello` ends with a success toast
+    /// showing what it printed.
+    #[test]
+    fn a_run_that_prints_shows_its_output_in_the_finished_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(&mut h, "hello", vec!["echo hello"]);
+        let finished = h
+            .app
+            .command_toasts
+            .finished("hello")
+            .expect("finished toast");
+        assert_eq!(finished.output.as_deref(), Some("hello"));
+        assert_eq!(finished.last_line(), Some("hello"));
+    }
+
+    /// Stint 1973: of several steps, the toast shows the last line of the
+    /// last step that printed anything, and keeps that step's whole output.
+    #[test]
+    fn a_multi_step_run_shows_the_last_line_of_the_last_step_that_printed() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(
+            &mut h,
+            "steps",
+            vec!["echo early", "printf 'one\\ntwo\\n\\n'", "true"],
+        );
+        let finished = h
+            .app
+            .command_toasts
+            .finished("steps")
+            .expect("finished toast");
+        assert_eq!(finished.output.as_deref(), Some("one\ntwo"));
+        assert_eq!(finished.last_line(), Some("two"));
+    }
+
+    /// Stint 1973: a run with no output shows the plain success state.
+    #[test]
+    fn a_run_with_no_output_shows_the_plain_finished_toast() {
+        let mut h = crate::testing::HostHarness::new();
+        run_shell_command(&mut h, "quiet", vec!["true", "printf '  \\n'"]);
+        let finished = h
+            .app
+            .command_toasts
+            .finished("quiet")
+            .expect("finished toast");
+        assert_eq!(finished.output, None);
+        assert_eq!(finished.last_line(), None);
+        assert_eq!(finished.summary, "2 steps");
+    }
+
+    /// A git repository with one commit at the harness workspace root.
+    fn init_workspace_repo(h: &crate::testing::HostHarness) {
+        let root = h.workspace_root();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    /// Stint 1960: the palette's `worktree` run parks on its first step while
+    /// the checkout is prepared, instead of holding the logic pass: the pass
+    /// that started it returns with the run in flight and no new pane.
+    #[test]
+    fn a_worktree_run_waits_for_its_checkout_off_the_logic_pass() {
+        let mut h = crate::testing::HostHarness::new();
+        init_workspace_repo(&h);
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let before = h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
+        let branch = format!("feature/parked-{}", std::process::id());
+        run_worktree_command(&mut h, &branch);
+        assert_eq!(h.app.user_command_runs.len(), 1, "the run is in flight");
+        let running = h.app.running_user_commands();
+        assert_eq!(
+            running,
+            [crate::ui::command_toast::CommandRunning {
+                run: running[0].run,
+                name: "worktree".into(),
+                step: "1/2".into(),
+                command: format!("pane new --worktree {branch} -n {branch}"),
+            }],
+            "the progress toast names the step it waits on"
+        );
+        assert_eq!(
+            h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>(),
+            before,
+            "no pane before its checkout"
+        );
+        frames_until(&mut h, std::time::Duration::from_secs(60), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        let focused = h.app.focused_pane_id().expect("a focused pane");
+        assert_ne!(focused, pane, "the run ends on the new pane");
+        assert_eq!(
+            h.app
+                .pane_worktrees
+                .get(&focused)
+                .map(|wt| wt.branch.as_str()),
+            Some(branch.as_str())
+        );
         h.app.close_pane_by_id(focused);
     }
 
@@ -4609,7 +4921,7 @@ default = true
         frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
             h.app.user_command_runs.is_empty()
         });
-        let failure = h.app.command_failure_toasts.get("slow").expect("a toast");
+        let failure = h.app.command_toasts.get("slow").expect("a toast");
         assert_eq!((failure.step.as_str(), failure.exit), ("1/2", 3));
         assert_eq!(failure.reason, "disk is full");
     }
@@ -4660,6 +4972,270 @@ default = true
             h.run_frames(1);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Two view panes side by side in window 0, the first focused.
+    fn side_by_side(h: &mut crate::testing::HostHarness) -> (u64, u64) {
+        let a = h.add_test_pane();
+        let b = h.add_test_pane();
+        let window = &mut h.app.windows[0];
+        let a_tile = window.tree.tiles.find_pane(&a).expect("a has a tile");
+        let b_tile = window.tree.tiles.find_pane(&b).expect("b has a tile");
+        let root = window.tree.tiles.insert_horizontal_tile(vec![a_tile, b_tile]);
+        window.tree.root = Some(root);
+        window.focused_pane = Some(a_tile);
+        h.app.active_window = 0;
+        (a, b)
+    }
+
+    fn view_title(h: &crate::testing::HostHarness, pane: u64) -> Option<String> {
+        h.app
+            .windows
+            .iter()
+            .find_map(|window| window.panes.get(&pane))
+            .and_then(|pane| pane.as_view())
+            .map(|view| view.name.clone())
+    }
+
+    /// Run saved command `name` with `steps` and `on_load` from the focused
+    /// pane, through the palette's runner, to its end.
+    fn run_steps_then_on_load(
+        h: &mut crate::testing::HostHarness,
+        steps: Vec<String>,
+        on_load: Vec<String>,
+    ) {
+        h.write_saved_command_fixture(
+            "follow",
+            toml::Table::from_iter([
+                ("steps".into(), steps.into()),
+                ("on_load".into(), on_load.into()),
+            ]),
+        );
+        h.app.queue_user_command("follow", None);
+        h.app.drain_pending_user_commands();
+        frames_until(h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty() && h.app.pending_user_commands.is_empty()
+        });
+    }
+
+    /// The boundary of which pane a saved command's steps act for, pinned in
+    /// one place (Ian, PR 3495 review 2). Main steps act for the invoking
+    /// pane throughout, as under `plexi run` and `PLEXI_PANE_ID`, so
+    /// `pane focus B` then `pane name Ready` names the invoker. The same two
+    /// steps in `on_load` name B: `on_load` follows the focus its own steps
+    /// move.
+    #[test]
+    fn main_steps_act_for_the_invoker_while_on_load_follows_the_focus_its_steps_move() {
+        let steps = |b: u64| vec![format!("pane focus {b}"), "pane name Ready".to_string()];
+
+        let mut main = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut main);
+        run_steps_then_on_load(&mut main, steps(b), Vec::new());
+        assert_eq!(main.app.focused_pane_id(), Some(b));
+        assert_eq!(view_title(&main, a).as_deref(), Some("Ready"), "main steps name the invoker");
+        assert_ne!(view_title(&main, b).as_deref(), Some("Ready"));
+
+        let mut on_load = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut on_load);
+        run_steps_then_on_load(&mut on_load, vec!["pane name Start".into()], steps(b));
+        assert_eq!(view_title(&on_load, a).as_deref(), Some("Start"));
+        assert_eq!(view_title(&on_load, b).as_deref(), Some("Ready"), "on_load follows to b");
+    }
+
+    /// Review 3 of PR 3495: an `on_load` step's own `--on-load` steps move
+    /// focus to C; when they finish, the enclosing `on_load` steps act for C
+    /// too, not for the pane the step opened.
+    #[test]
+    fn on_load_resumes_on_the_pane_its_nested_on_load_moved_focus_to() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, c) = side_by_side(&mut h);
+        let before = open_panes(&h);
+        run_steps_then_on_load(
+            &mut h,
+            vec!["pane name Start".into()],
+            vec![
+                format!("pane new --tab --on-load 'pane focus {c}'"),
+                "pane name Ready".into(),
+            ],
+        );
+        let opened = new_pane(&h, &before);
+        assert!(h.app.command_toasts.get("follow").is_none(), "{:?}", h.app.command_toasts.get("follow"));
+        assert_eq!(view_title(&h, a).as_deref(), Some("Start"));
+        assert_eq!(view_title(&h, c).as_deref(), Some("Ready"));
+        assert_ne!(pane_title(&h, opened).as_deref(), Some("Ready"));
+    }
+
+    fn pane_title(h: &crate::testing::HostHarness, pane: u64) -> Option<String> {
+        match h.app.windows.iter().find_map(|window| window.panes.get(&pane))? {
+            crate::host::pane::Pane::Terminal(terminal) => terminal.name.clone(),
+            crate::host::pane::Pane::View(view) => Some(view.name.clone()),
+            crate::host::pane::Pane::Portal(_) => None,
+        }
+    }
+
+    fn open_panes(h: &crate::testing::HostHarness) -> Vec<u64> {
+        h.app
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.keys().copied())
+            .collect()
+    }
+
+    /// Start saved command `boot` (`steps`, then `on_load` = `pane name
+    /// Ready`) from the focused terminal; returns that terminal and the
+    /// panes open before the run.
+    fn start_boot_run(h: &mut crate::testing::HostHarness, steps: Vec<String>) -> (u64, Vec<u64>) {
+        let invoker = h.add_focused_terminal();
+        let before = open_panes(h);
+        h.write_saved_command_fixture(
+            "boot",
+            toml::Table::from_iter([
+                ("steps".into(), steps.into()),
+                ("on_load".into(), vec!["pane name Ready".to_string()].into()),
+            ]),
+        );
+        h.app.queue_user_command("boot", None);
+        h.app.drain_pending_user_commands();
+        (invoker, before)
+    }
+
+    fn new_pane(h: &crate::testing::HostHarness, before: &[u64]) -> u64 {
+        let opened: Vec<u64> = open_panes(h)
+            .into_iter()
+            .filter(|pane| !before.contains(pane))
+            .collect();
+        assert_eq!(opened.len(), 1, "the step opened one pane: {opened:?}");
+        opened[0]
+    }
+
+    /// The agent's pane reports ready, and the run finishes.
+    fn boot_agent(h: &mut crate::testing::HostHarness, pane: u64) {
+        assert_eq!(h.app.user_command_runs.len(), 1, "the run waits for the boot");
+        h.inject_ipc(
+            serde_json::from_value(serde_json::json!({
+                "type": "set_agent_state", "pane_id": pane, "state": "idle",
+                "agent": "test-agent", "event": "Stop"
+            }))
+            .unwrap(),
+        );
+        frames_until(h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert!(h.app.command_toasts.get("boot").is_none(), "{:?}", h.app.command_toasts.get("boot"));
+    }
+
+    /// Review 2 of PR 3495: `pane new --agent` focuses the new pane when it
+    /// is sent and answers once the agent boots. A person focusing another
+    /// pane during the boot does not move the run: `on_load` names the
+    /// agent's pane.
+    #[test]
+    fn on_load_after_pane_new_agent_acts_for_the_agent_pane_whatever_is_focused_during_its_boot() {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, before) =
+            start_boot_run(&mut h, vec!["pane new --tab --agent test-agent".into()]);
+        let agent = new_pane(&h, &before);
+        assert_eq!(h.app.focused_pane_id(), Some(agent));
+        h.focus_pane(invoker);
+        boot_agent(&mut h, agent);
+        assert_eq!(pane_title(&h, agent).as_deref(), Some("Ready"));
+        assert_ne!(pane_title(&h, invoker).as_deref(), Some("Ready"));
+    }
+
+    /// Review 2 of PR 3495, a recorded choice: an answer that arrives later
+    /// is followed when the pane it names holds focus then. So a person who
+    /// focuses a `--no-focus` agent pane during its boot makes the run
+    /// follow it, though the step itself never moved focus.
+    #[test]
+    fn a_person_focusing_a_no_focus_agent_pane_during_its_boot_makes_the_run_follow_it() {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, before) =
+            start_boot_run(&mut h, vec!["pane new --tab --no-focus --agent test-agent".into()]);
+        let agent = new_pane(&h, &before);
+        assert_eq!(h.app.focused_pane_id(), Some(invoker), "--no-focus kept focus");
+        h.focus_pane(agent);
+        boot_agent(&mut h, agent);
+        assert_eq!(pane_title(&h, agent).as_deref(), Some("Ready"));
+    }
+
+    /// Run `boot` with one `pane new` step to its end; true when `on_load`
+    /// named the invoker.
+    fn on_load_named_the_invoker(step: &str) -> bool {
+        let mut h = crate::testing::HostHarness::new();
+        let (invoker, _) = start_boot_run(&mut h, vec![step.to_string()]);
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        assert!(h.app.command_toasts.get("boot").is_none(), "{:?}", h.app.command_toasts.get("boot"));
+        let named = pane_title(&h, invoker).as_deref() == Some("Ready");
+        assert_eq!(named, h.app.focused_pane_id() == Some(invoker), "{step}");
+        named
+    }
+
+    /// Review 2 of PR 3495: `pane new --no-focus` leaves the run on its
+    /// pane, so `on_load` acts for the invoker; without it a tab takes focus
+    /// and `on_load` follows. A split keeps focus on the pane it splits from
+    /// (`keep_focus` when the request names its origin, stint 1632), and a
+    /// saved command's split is from the invoking pane, so `on_load` stays
+    /// on the invoker there too, as on alpha.
+    #[test]
+    fn on_load_after_pane_new_stays_on_the_invoker_unless_the_new_pane_took_focus() {
+        assert!(on_load_named_the_invoker("pane new --tab --no-focus"));
+        assert!(!on_load_named_the_invoker("pane new --tab"));
+        assert!(on_load_named_the_invoker("pane new --right"));
+    }
+
+    /// Review 2 of PR 3495: `pane focus --back` that lands in another window
+    /// is followed there: the next `on_load` step names the pane it landed
+    /// on, not the invoking window's focused pane.
+    #[test]
+    fn an_on_load_step_after_focus_history_across_windows_acts_where_it_landed() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, _b) = side_by_side(&mut h);
+        let context_id = h.app.windows[0].context_id;
+        let window_id = h.app.next_window_id;
+        h.app.next_window_id += 1;
+        h.app.windows.push(crate::host::context::Window {
+            name: "right".into(),
+            path: h.workspace_root(),
+            tree: egui_tiles::Tree::empty("follow_right"),
+            panes: Default::default(),
+            focused_pane: None,
+            zoomed_pane: None,
+            grid_x: 1,
+            grid_y: 0,
+            window_id,
+            context_id,
+            tree_history: Default::default(),
+        });
+        let (c_tile, c) = h.app.add_view_pane_in_window(1, "right");
+        h.app.windows[1].focused_pane = Some(c_tile);
+        assert!(h.app.pane_navigate(c), "focus moves to the other window");
+        assert_eq!(h.app.focused_pane_id(), Some(c));
+        run_steps_then_on_load(
+            &mut h,
+            vec!["pane name Start".into()],
+            vec!["pane focus --back".into(), "pane name Ready".into()],
+        );
+        assert_eq!(h.app.focused_pane_id(), Some(a), "history went back to a");
+        assert_eq!(view_title(&h, a).as_deref(), Some("Ready"));
+        assert_ne!(view_title(&h, c).as_deref(), Some("Ready"));
+    }
+
+    /// Review 2 of PR 3495: closing the focused pane hands focus to its
+    /// neighbour, and a later `on_load` step acts for that neighbour.
+    #[test]
+    fn on_load_after_a_step_closes_the_focused_pane_acts_for_the_pane_focus_moved_to() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, b) = side_by_side(&mut h);
+        run_steps_then_on_load(
+            &mut h,
+            vec![format!("pane focus {b}"), format!("pane close {b}")],
+            vec!["pane name Ready".into()],
+        );
+        assert!(!h.app.windows[0].panes.contains_key(&b), "b closed");
+        assert_eq!(h.app.focused_pane_id(), Some(a));
+        assert!(h.app.command_toasts.get("follow").is_none(), "{:?}", h.app.command_toasts.get("follow"));
+        assert_eq!(view_title(&h, a).as_deref(), Some("Ready"));
     }
 
     /// Stint 1625: a slow shell step must not hold App::logic. Frames keep
@@ -5170,6 +5746,7 @@ default = true
         h.app.run_palette_target(
             PaletteTarget::Command(CommandRowId::Command(PaletteCommand::RenamePane)),
             invocation.as_ref(),
+            PaletteOpener::Palette,
             Default::default(),
         );
         let actions =
@@ -6999,19 +7576,70 @@ default = true
     }
 
     #[test]
-    fn palette_exposes_edit_commands() {
-        assert_eq!(
-            palette_command_matches("edit commands"),
-            vec![PaletteCommand::EditCommands]
+    fn palette_exposes_both_commands_files() {
+        let both = vec![
+            PaletteCommand::OpenGlobalCommands,
+            PaletteCommand::OpenWorkspaceCommands,
+        ];
+        assert_eq!(palette_command_matches("open commands"), both);
+        assert_eq!(palette_command_matches("commands.toml"), both);
+        assert_eq!(palette_command_matches("edit commands"), both);
+    }
+
+    /// Stint 1970: inside a workspace both rows are available and each opens
+    /// its own file, created from the template when missing.
+    #[test]
+    fn palette_commands_rows_in_workspace_open_their_own_files() {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let ws_commands = h
+            .workspace_root()
+            .join(crate::config::workspace_channel_dir())
+            .join("commands.toml");
+        let global_commands = h.profile_dir().join("commands.toml");
+        assert!(!ws_commands.exists() && !global_commands.exists());
+
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        for command in [
+            PaletteCommand::OpenGlobalCommands,
+            PaletteCommand::OpenWorkspaceCommands,
+        ] {
+            assert_eq!(h.app.registered_command_unavailable(&command), None);
+        }
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
         );
         assert_eq!(
-            palette_command_matches("commands.toml"),
-            vec![PaletteCommand::EditCommands]
+            std::fs::read_to_string(&ws_commands).expect("workspace commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
         );
+        assert!(
+            !global_commands.exists(),
+            "this repo must not touch the global file"
+        );
+
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenGlobalCommands),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&global_commands).expect("global commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
+        );
+        for path in [&ws_commands, &global_commands] {
+            assert!(
+                h.app.find_open_text_editor_pane_any_window(path).is_some(),
+                "{} must be open in a text-editor pane",
+                path.display()
+            );
+        }
     }
 
     #[test]
-    fn palette_edit_commands_creates_template_opens_split_and_hot_reloads_on_save() {
+    fn palette_open_workspace_commands_creates_template_opens_split_and_hot_reloads_on_save() {
         use crate::testing::HostHarness;
 
         let mut h = HostHarness::new();
@@ -7029,7 +7657,7 @@ default = true
         let commands_path = channel_dir.join("commands.toml");
         assert!(
             !commands_path.exists(),
-            "commands.toml starts absent before Edit commands"
+            "commands.toml starts absent before Open commands: this repo"
         );
 
         // Open the palette in this workspace via Cmd+P: no user commands yet.
@@ -7044,12 +7672,15 @@ default = true
             "hello must not exist before editing commands.toml"
         );
 
-        // Select "Edit commands": creates commands.toml from template and opens a split editor.
-        click_row(&mut h, CommandRowId::Command(PaletteCommand::EditCommands));
+        // Select "Open commands: this repo": creates commands.toml from template and opens a split editor.
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
+        );
         assert!(!h.app.command_palette_open());
         assert!(
             commands_path.exists(),
-            "Edit commands must create commands.toml from template when absent"
+            "Open commands: this repo must create commands.toml from template when absent"
         );
         let template_disk =
             std::fs::read_to_string(&commands_path).expect("read created commands.toml");
@@ -7057,7 +7688,7 @@ default = true
         assert_eq!(
             h.app.windows[0].panes.len(),
             2,
-            "Edit commands must open text-editor in a split pane"
+            "Open commands: this repo must open text-editor in a split pane"
         );
 
         let editor_pane_id = h
@@ -7101,29 +7732,46 @@ default = true
         }));
     }
 
+    /// Stint 1970: outside a workspace only "everywhere" is available; it
+    /// creates the global file from the template.
     #[test]
-    fn palette_edit_commands_falls_back_to_global_when_not_in_workspace() {
-        use crate::testing::HostHarness;
-
-        let mut h = HostHarness::new();
-        h.add_test_pane();
+    fn palette_commands_outside_workspace_offers_only_everywhere() {
+        let mut h = crate::testing::HostHarness::new();
+        let root = h.workspace_root().join("does-not-exist");
+        let index = h.app.router.active_idx();
+        h.app.router.get_mut(index).root = root.clone();
         let global_commands = h.profile_dir().join("commands.toml");
         assert!(!global_commands.exists());
 
-        h.app
-            .run_palette_selection(CommandRowId::Command(PaletteCommand::EditCommands));
-
-        assert!(
-            global_commands.exists(),
-            "Edit commands outside a workspace must create global commands.toml from template"
+        h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.palette_config_workspace_root, None);
+        assert_eq!(
+            h.app
+                .registered_command_unavailable(&PaletteCommand::OpenWorkspaceCommands),
+            Some("Open a workspace first")
         );
-        let disk = std::fs::read_to_string(&global_commands).expect("read global commands.toml");
-        assert_eq!(disk, crate::cli::COMMANDS_TEMPLATE);
+        assert_eq!(
+            h.app
+                .registered_command_unavailable(&PaletteCommand::OpenGlobalCommands),
+            None
+        );
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenGlobalCommands),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&global_commands).expect("global commands.toml created"),
+            crate::cli::COMMANDS_TEMPLATE
+        );
         assert!(
             h.app
                 .find_open_text_editor_pane_any_window(&global_commands)
                 .is_some(),
             "global commands.toml must be opened in a text-editor split"
+        );
+        assert!(
+            !root.exists(),
+            "no repo commands file is created outside a workspace"
         );
     }
 
@@ -7313,7 +7961,7 @@ steps = [
     }
 
     #[test]
-    fn edit_commands_shows_scope_and_path_switches_scope_in_place_and_saves_reloads() {
+    fn open_commands_shows_scope_and_path_switches_scope_in_place_and_saves_reloads() {
         use crate::testing::HostHarness;
 
         let mut h = HostHarness::new();
@@ -7325,9 +7973,12 @@ steps = [
         let ws_commands_path = ws_channel_dir.join("commands.toml");
         let global_commands_path = h.profile_dir().join("commands.toml");
 
-        // Open Edit commands in a workspace: opens workspace commands.toml with `[workspace]` scope.
+        // Open commands: this repo opens workspace commands.toml with `[workspace]` scope.
         h.press_key(egui::Key::P, egui::Modifiers::COMMAND);
-        click_row(&mut h, CommandRowId::Command(PaletteCommand::EditCommands));
+        click_row(
+            &mut h,
+            CommandRowId::Command(PaletteCommand::OpenWorkspaceCommands),
+        );
         assert_eq!(h.pane_count(), 2);
 
         let editor_pane_id = h

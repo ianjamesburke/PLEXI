@@ -33,6 +33,19 @@ pub(crate) struct AgentCallRequest<'a> {
     pub response_file: &'a str,
 }
 
+/// What an admitted `agent call` still owes its caller once its launch
+/// commits or refuses.
+pub(crate) struct AgentCallFollowUp {
+    child_parent: Option<u64>,
+    /// The caller, closed after a handoff.
+    parent: Option<u64>,
+    role: String,
+    task: String,
+    asynchronous: bool,
+    handoff: bool,
+    response_file: String,
+}
+
 pub(crate) struct AgentToolWait {
     pub pane_id: u64,
     response_file: String,
@@ -444,26 +457,56 @@ impl PlexiApp {
         Ok(root)
     }
 
+    /// Admit an `agent call` and apply it. An admission failure is returned
+    /// for the caller to report; everything after admission, including a
+    /// refused launch, is answered by [`Self::finish_agent_tool_call`], from
+    /// a later logic pass when the worker needs a checkout (stint 1960).
     pub(crate) fn start_agent_tool_call(
         &mut self,
         request: AgentCallRequest<'_>,
     ) -> Result<(), String> {
         super::agent_open::admit_agent_mesh_route("AgentCall")?;
         let plan = self.admit_agent_call(&request)?;
-        let child_parent = plan.child_parent;
-        let parent = plan.authority.parent;
-        let (role, task) = (plan.authority.launch.role.id.clone(), plan.task.clone());
+        let follow_up = AgentCallFollowUp {
+            child_parent: plan.child_parent,
+            parent: plan.authority.parent,
+            role: plan.authority.launch.role.id.clone(),
+            task: plan.task.clone(),
+            asynchronous: request.asynchronous,
+            handoff: request.handoff,
+            response_file: request.response_file.to_string(),
+        };
         // `apply_launch` owns any checkout from preparation to the pane, and
         // reclaims or retains it on refusal (stint 1632).
-        let pane_id = self
-            .apply_launch(super::launch_plan::LaunchPlan::Agent(Box::new(plan)))
-            .map_err(|refused| refused.to_string())?;
+        self.apply_launch(
+            super::launch_plan::LaunchPlan::Agent(Box::new(plan)),
+            super::launch_checkout::LaunchReply::AgentCall(follow_up),
+        );
+        Ok(())
+    }
+
+    /// Answer an applied `agent call`: hand off, reply at once, or park until
+    /// the worker finishes. Every failure writes the caller's error reply.
+    pub(super) fn finish_agent_tool_call(
+        &mut self,
+        call: AgentCallFollowUp,
+        launched: Result<u64, super::launch_plan::LaunchRefused>,
+    ) {
+        let fail = |error: String| {
+            log::warn!("agent_call: {error}");
+            crate::rpc::write_json_response(&call.response_file, json!({"ok":false,"error":error}));
+        };
+        let pane_id = match launched {
+            Ok(pane_id) => pane_id,
+            Err(refused) => return fail(refused.to_string()),
+        };
+        let (role, child_parent) = (&call.role, call.child_parent);
         self.agent_tool_children.insert(pane_id, child_parent);
-        log::info!("agent_call: spawned role={role} parent={child_parent:?} child={pane_id} async={} handoff={}", request.asynchronous, request.handoff);
-        if let (true, Some(old)) = (request.handoff, parent) {
+        log::info!("agent_call: spawned role={role} parent={child_parent:?} child={pane_id} async={} handoff={}", call.asynchronous, call.handoff);
+        if let (true, Some(old)) = (call.handoff, call.parent) {
             // The caller's completion names its successor and is published
             // before the caller closes; the reply carries both ids.
-            let raw = super::launch_plan::handoff_completion(&role, &task, pane_id);
+            let raw = super::launch_plan::handoff_completion(role, &call.task, pane_id);
             let summary = format!("Handed off to {role}");
             let mut reply = self.complete_agent_pane(old, Some(&raw), Some(&summary));
             if reply["ok"] != true {
@@ -472,28 +515,27 @@ impl PlexiApp {
                 );
                 self.reclaim_pane_worktree(pane_id);
                 self.close_pane_by_id(pane_id);
-                return Err(format!(
+                return fail(format!(
                     "handoff completion: {}",
                     reply["error"].as_str().unwrap_or("rejected")
                 ));
             }
             reply["successor_pane_id"] = json!(pane_id);
-            crate::rpc::write_json_response(request.response_file, reply);
+            crate::rpc::write_json_response(&call.response_file, reply);
             // Handoff transfers ownership, independently of ordinary done's
             // optional ephemeral cleanup.
             if self.find_pane_in_any_window(old).is_some() {
                 self.close_pane_by_id(old);
             }
             log::info!("agent_handoff: closed caller={old} successor={pane_id}");
-        } else if request.asynchronous {
+        } else if call.asynchronous {
             crate::rpc::write_json_response(
-                request.response_file,
+                &call.response_file,
                 json!({"ok":true,"status":"working","pane_id":pane_id}),
             );
         } else {
-            self.park_agent_tool_wait(pane_id, request.response_file);
+            self.park_agent_tool_wait(pane_id, &call.response_file);
         }
-        Ok(())
     }
 
     pub(crate) fn park_agent_tool_wait(&mut self, pane_id: u64, response_file: &str) {

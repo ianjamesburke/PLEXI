@@ -358,9 +358,9 @@ pub enum Commands {
     ///
     /// (3) Starting directory by surface: `plexi run` in a terminal uses the shell's `cwd`.
     /// The command palette (`Cmd+P`) uses the focused pane's `cwd`, then falls back to the active
-    /// context root (`effective_commands_workspace_root`); `Edit commands` opens that workspace's
-    /// `commands.toml` (creating it from template if absent), or the global `commands.toml` when
-    /// outside a workspace. `[keys]` `"<chord>" = "run:<name>"` bindings in
+    /// context root (`effective_commands_workspace_root`); `Open commands: this repo` opens that
+    /// workspace's `commands.toml` and `Open commands: everywhere` the global one, each created from
+    /// the template if absent. `[keys]` `"<chord>" = "run:<name>"` bindings in
     /// `~/.plexi-<channel>/config.toml` (or `<repo>/.plexi-<channel>/config.toml`; `~/.plexi/config.toml`
     /// on stable) use the adopted/host workspace root, falling back to the active context root
     /// (`queue_user_command`, validated by `plexi config check` against reserved shortcuts).

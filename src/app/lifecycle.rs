@@ -101,6 +101,7 @@ impl PlexiApp {
         while let Ok(message) = self.pane_ipc_rx.try_recv() {
             self.service_pane_ipc_message(message);
         }
+        self.drain_launch_preparations();
         self.drain_pending_user_commands();
         self.drain_user_command_runs();
         self.drain_event_subscribe_channel();

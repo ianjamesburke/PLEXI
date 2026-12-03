@@ -233,6 +233,7 @@ pub const MODAL_WIDTH_MD: f32 = 640.0; // Compact modals.
 /// so the workspace it edits stays in view.
 pub const FIELD_MODAL_TOP: f32 = 80.0;
 pub const TOAST_MAX_WIDTH: f32 = 480.0;
+pub const TOAST_BAR_MAX_WIDTH: f32 = 680.0; // A one-line toast bar: room for its reason beside its actions.
 pub const PANE_HEADER_TITLE_MIN: f32 = 72.0;
 pub const MODAL_WIDTH_PALETTE: f32 = 576.0; // Command palette — a launcher, not a document.
 pub const MODAL_WIDTH_NOTES_PICKER: f32 = 1040.0; // Notes picker — list left, wrapped preview right.
@@ -343,9 +344,14 @@ const _: () =
     assert!(DURATION_PRESS_MS <= 300 && DURATION_MICRO_MS <= 300 && DURATION_TOAST_MS <= 300);
 
 // How long a transient toast stays on screen (its motion is `DURATION_TOAST_MS`).
-// An undo toast covers noticing a slip; a plain notice only confirms.
+// An undo toast covers noticing a slip; a plain notice only confirms; a
+// failure is read once more and copied, and its attention entry keeps it.
 pub const TOAST_DWELL_UNDO: std::time::Duration = std::time::Duration::from_secs(4);
 pub const TOAST_DWELL_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
+pub const TOAST_DWELL_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
+// The countdown ring a timed toast shows its dwell with (`toast::ToastRing`).
+pub const TOAST_RING_RADIUS: f32 = 9.0;
+pub const TOAST_RING_STROKE: f32 = 2.0;
 
 /// CSS cubic-bezier(0.23, 1, 0.32, 1), evaluated by inverting its x curve.
 pub fn ease_out_cubic(t: f32) -> f32 {

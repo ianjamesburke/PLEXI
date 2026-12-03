@@ -632,6 +632,23 @@ impl HostHarness {
         self
     }
 
+    /// Run hidden passes until no launch is waiting on its checkout worker
+    /// (stint 1960), failing past a load-aware bound.
+    pub fn wait_for_launches(&mut self) -> &mut Self {
+        let limit = load_aware_timeout(std::time::Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        while !self.app.pending_launches.is_empty() {
+            assert!(
+                start.elapsed() < limit,
+                "{} launch(es) still preparing a checkout after {limit:?}",
+                self.app.pending_launches.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.hidden_frame();
+        }
+        self
+    }
+
     /// Run `n` idle frames (no input events).
     pub fn run_frames(&mut self, n: u32) -> &mut Self {
         for _ in 0..n {

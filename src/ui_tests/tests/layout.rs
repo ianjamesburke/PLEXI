@@ -652,7 +652,7 @@ fn launch_plan_tab_drag_and_back_invalidates_a_container_anchor() {
     };
     let apply = |h: &mut PlexiUiHarness, plan: crate::app::launch_plan::TerminalLaunchPlan| {
         h.with_app_mut(|app| {
-            app.apply_launch(crate::app::launch_plan::LaunchPlan::Terminal(Box::new(
+            app.apply_launch_and_wait(crate::app::launch_plan::LaunchPlan::Terminal(Box::new(
                 plan,
             )))
             .map_err(|refused| refused.to_string())

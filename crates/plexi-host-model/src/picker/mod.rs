@@ -369,6 +369,20 @@ pub enum InputOrigin {
     Synthetic(Option<u64>),
 }
 
+impl InputOrigin {
+    /// The origin of an action two inputs took part in, such as a form one
+    /// input opened and another submitted. Either input being injected is
+    /// enough to narrow it, as a view's open is narrowed when either of its
+    /// two frames was injected: it is a person's only when both were, and
+    /// acts for a pane only when every injected input reached that pane.
+    pub fn joined(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Human, origin) | (origin, Self::Human) => origin,
+            (Self::Synthetic(a), Self::Synthetic(b)) => Self::Synthetic(a.filter(|_| a == b)),
+        }
+    }
+}
+
 /// Input and owned arguments captured before a picker activation can wait
 /// for a source answer.
 ///

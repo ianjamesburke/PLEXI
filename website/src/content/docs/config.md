@@ -266,7 +266,8 @@ Each value is a string like `"cmd+p"` or `"cmd+shift+w"`.
 | `state_preset_okabe_ito` | Apply agent state colors; shapes always identify the state |
 | `state_preset_high_contrast` | Apply agent state colors; shapes always identify the state |
 | `state_preset_mono` | Apply agent state colors; shapes always identify the state |
-| `edit_commands` | Edit commands.toml for the active workspace or global profile |
+| `open_global_commands` | Edit the channel-wide commands.toml |
+| `open_workspace_commands` | Edit commands.toml for the active workspace |
 | `switch_commands_scope` | Switch commands editor between workspace and global scope |
 | `open_attention` | Open the attention queue for approvals, questions and host notices |
 | `setup_cli` | Install the ~/.local/bin launcher, completions, and PATH registration |
@@ -289,7 +290,7 @@ Each value is a string like `"cmd+p"` or `"cmd+shift+w"`.
 
 ### User command shortcuts (`[keys]`)
 
-Bind chords to user commands defined in `~/.plexi-<channel>/commands.toml` or `<repo>/.plexi-<channel>/commands.toml` (`~/.plexi/commands.toml` and `<repo>/.plexi/commands.toml` on stable) using `"<chord>" = "run:<name>"` (for example `"cmd+shift+p" = "run:play"`). Keybindings resolve the workspace from the adopted/host workspace root, falling back to the active context root (`run_user_command_by_name`), with precedence workspace `commands.toml` > global `commands.toml` > global `scripts/`, and re-read `commands.toml` on every invocation without a restart. Reserved Plexi shortcuts are rejected by `plexi config check`.
+Bind chords to user commands defined in `~/.plexi-<channel>/commands.toml` or `<repo>/.plexi-<channel>/commands.toml` (`~/.plexi/commands.toml` and `<repo>/.plexi/commands.toml` on stable) using `"<chord>" = "run:<name>"` (for example `"cmd+shift+p" = "run:play"`). Keybindings resolve the workspace from the adopted/host workspace root, falling back to the active context root (`run_user_command_by_name`), with precedence workspace `commands.toml` > global `commands.toml` > global `scripts/`, and re-read `commands.toml` on every invocation without a restart. A chord on a command that takes arguments (`args`, or `$1`..`$N` in its steps) opens the command palette on that command's fields, acting for the pane the chord was pressed in; Enter runs it there, Esc closes and runs nothing, and a pane closed in between refuses instead of running anywhere else. Reserved Plexi shortcuts are rejected by `plexi config check`.
 
 ### CLI (`[cli]`)
 

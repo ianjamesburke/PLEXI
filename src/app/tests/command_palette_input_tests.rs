@@ -164,7 +164,7 @@ fn command_registry_regression_deferred_enter_keeps_pane_authority() {
 }
 
 #[test]
-fn command_registry_regression_edit_commands_uses_open_workspace() {
+fn command_registry_regression_open_workspace_commands_uses_open_workspace() {
     let mut h = HostHarness::new();
     let pane = h.add_test_pane();
     h.focus_pane(pane);
@@ -196,20 +196,20 @@ fn command_registry_regression_edit_commands_uses_open_workspace() {
     deliver(
         &mut h,
         vec![
-            Event::Paste("edit commands".into()),
+            Event::Paste("open commands: this repo".into()),
             press(Key::Enter, Modifiers::NONE),
         ],
     );
     h.hidden_frame();
     assert_eq!(
         palette_test_log::take_activations(),
-        ["commands:cmd/edit_commands"]
+        ["commands:cmd/open_workspace_commands"]
     );
     assert!(
         h.app
             .find_open_text_editor_pane_any_window(&path_a)
             .is_some(),
-        "Edit commands must open the commands file from workspace A"
+        "Open commands: this repo must open the commands file from workspace A"
     );
     assert!(
         !path_b.exists(),
@@ -1011,4 +1011,690 @@ fn command_palette_worktree_command_ends_on_the_new_worktree_pane() {
         Some("feature/1393-poc"),
         "named for the branch"
     );
+}
+
+/// Stint 1958: bind `[keys] "cmd+shift+a" = "run:<name>"` the way config
+/// load does, and return the chord's key events.
+fn bind_saved_command_chord(h: &mut HostHarness, name: &str) -> Vec<Event> {
+    let keys =
+        std::collections::HashMap::from([("cmd+shift+a".to_string(), format!("run:{name}"))]);
+    h.app.key_bindings.apply_user_keys(Some(&keys));
+    h.app.binding_table = crate::host::keys::build_binding_table(&h.app.key_bindings);
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+    vec![press(Key::A, chord), release(Key::A, chord)]
+}
+
+/// Stint 1958: a saved command whose one step writes the pane it acts for,
+/// then `|`, then `$1` when it takes an argument, to `out`. A step that
+/// reads `$1` takes an argument even without `args`, so only one with
+/// `args` reads it.
+fn write_recording_command(h: &HostHarness, name: &str, out: &std::path::Path, args: &[&str]) {
+    let first = if args.is_empty() { "" } else { "\"$1\"" };
+    let mut definition = toml::Table::from_iter([(
+        "steps".into(),
+        vec![format!(
+            "printf '%s|%s' \"$PLEXI_PANE_ID\" {first} > '{}'",
+            out.display()
+        )]
+        .into(),
+    )]);
+    if !args.is_empty() {
+        definition.insert("args".into(), args.to_vec().into());
+    }
+    h.write_saved_command_fixture(name, definition);
+}
+
+fn wait_for_output(h: &mut HostHarness, out: &std::path::Path) -> String {
+    let start = std::time::Instant::now();
+    while !out.exists() || !h.app.user_command_runs.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(10)),
+            "the command never ran"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::read_to_string(out).unwrap()
+}
+
+/// Run frames until no saved command is queued or running.
+fn settle_commands(h: &mut HostHarness) {
+    for _ in 0..20 {
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.pending_user_commands.is_empty() && h.app.user_command_runs.is_empty());
+}
+
+/// Stint 1958: a chord on a saved command with `args` opens the Cmd+P
+/// fields form, alone (no query behind it), and Enter runs it with the typed
+/// value for the pane the chord was pressed in. Before the fix the chord ran
+/// the command at once with an empty `$1`.
+#[test]
+fn a_chord_on_a_command_with_args_opens_its_fields_and_runs_for_the_chord_pane() {
+    let mut h = HostHarness::new();
+    let chord_pane = h.add_test_pane();
+    let _other = h.add_test_pane();
+    h.focus_pane(chord_pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        !out.exists(),
+        "the chord ran the command before its fields were filled"
+    );
+    assert!(h.app.command_palette_open(), "the chord opens the palette");
+    {
+        let picker = h
+            .app
+            .host
+            .picker(PickerId::Palette)
+            .expect("palette picker");
+        let form = picker
+            .form()
+            .expect("the chord opened the command's fields");
+        assert_eq!(
+            form.fields()
+                .iter()
+                .map(|field| field.label.as_str())
+                .collect::<Vec<_>>(),
+            ["name"]
+        );
+        assert_eq!(picker.query(), "", "no query behind a chord-opened form");
+    }
+
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Enter on the last field runs and closes"
+    );
+    assert_eq!(wait_for_output(&mut h, &out), format!("{chord_pane}|Ada"));
+}
+
+/// Stint 1958: the pane the chord was pressed in closes while its form is
+/// open. Submitting refuses by name, with an info trace, and runs nothing on
+/// the pane that took focus.
+#[test]
+fn a_chord_form_refuses_when_its_pane_closed_before_submit() {
+    let capture = crate::testing::test_log::capture();
+    let mut h = HostHarness::new();
+    let chord_pane = h.add_test_pane();
+    let survivor = h.add_test_pane();
+    h.focus_pane(chord_pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+
+    h.app.close_pane_by_id(chord_pane);
+    h.run_frames(2);
+    assert!(h.app.windows[0].panes.contains_key(&survivor));
+    assert!(
+        h.app.command_palette_open(),
+        "the form outlives the pane it acts for"
+    );
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    settle_commands(&mut h);
+    assert!(!out.exists(), "nothing ran on any pane");
+    let hint = h
+        .app
+        .attention_queue
+        .transient_hint
+        .as_ref()
+        .map(|(hint, _)| hint.clone())
+        .expect("a named refusal hint");
+    assert_eq!(
+        hint,
+        "greet did not run because the pane its key chord was pressed in has closed; press the chord again."
+    );
+    assert!(
+        capture
+            .lines()
+            .iter()
+            .any(|line| line.starts_with("command: rejected id=run/greet")
+                && line.contains(&format!("pane=Some({chord_pane})"))),
+        "{:?}",
+        capture.lines()
+    );
+}
+
+/// Stint 1958: Esc on a chord-opened form closes the palette (there is no
+/// query to go back to) and runs nothing.
+#[test]
+fn esc_on_a_chord_opened_form_closes_and_runs_nothing() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+    palette_test_log::take_activations();
+
+    deliver(&mut h, vec![press(Key::Escape, Modifiers::NONE)]);
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Esc closes a chord-opened form"
+    );
+    settle_commands(&mut h);
+    assert!(palette_test_log::take_activations().is_empty());
+    assert!(!out.exists(), "Esc ran nothing");
+}
+
+/// Stint 1958: a chord on a saved command with no arguments still runs at
+/// once, for the pane the chord was pressed in, with no palette.
+#[test]
+fn a_chord_on_a_command_without_args_runs_immediately() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "hello", &out, &[]);
+    let chord = bind_saved_command_chord(&mut h, "hello");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    assert_eq!(wait_for_output(&mut h, &out), format!("{pane}|"));
+    assert!(!h.app.command_palette_open(), "no fields, no palette");
+}
+
+/// Open `name`'s fields form with a chord pressed in `pane`, by a person.
+fn open_chord_form(h: &mut HostHarness, name: &str, pane: PaneId) {
+    let chord = bind_saved_command_chord(h, name);
+    h.focus_pane(pane);
+    h.run_frames(2);
+    deliver(h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+}
+
+/// A view pane and a terminal split beside it, both in the window's tree.
+fn two_panes(h: &mut HostHarness) -> (PaneId, PaneId) {
+    let first = h.add_test_pane();
+    h.focus_pane(first);
+    let second = h.add_focused_terminal();
+    (first, second)
+}
+
+fn pane_title(h: &HostHarness, pane: PaneId) -> Option<String> {
+    match &h.app.windows[0].panes[&pane] {
+        Pane::View(view) => Some(view.name.clone()),
+        Pane::Terminal(terminal) => terminal.name.clone(),
+        Pane::Portal(_) => None,
+    }
+}
+
+fn submit_form(h: &mut HostHarness, value: &str) {
+    deliver(
+        h,
+        vec![
+            Event::Paste(value.into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+}
+
+/// Review of PR 3495, finding 2: a form opened by input injected into a
+/// pane keeps that input's restrictions when a person presses Enter. The
+/// command's shell step is refused for injected input, as it was when the
+/// injected chord ran the command directly before stint 1958.
+#[test]
+fn a_chord_form_opened_by_injected_input_does_not_gain_a_persons_authority() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    h.app.pending_pane_inputs.entry(pane).or_default().push(RawInput {
+        events: chord,
+        ..Default::default()
+    });
+    deliver(&mut h, vec![]);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the injected chord opened the command's fields"
+    );
+
+    submit_form(&mut h, "Ada");
+    settle_commands(&mut h);
+    assert!(!out.exists(), "a person's Enter ran the injected chord's shell step");
+}
+
+/// Review of PR 3495, finding 3: focus moving to another pane while the
+/// form is open is not a refusal; the command runs for the chord's pane.
+#[test]
+fn a_chord_form_runs_for_its_pane_after_focus_moves_elsewhere() {
+    let mut h = HostHarness::new();
+    let (chord_pane, other) = two_panes(&mut h);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    open_chord_form(&mut h, "greet", chord_pane);
+
+    // Another terminal runs `plexi pane focus <other>`.
+    h.inject_ipc(plexi_protocol::HostRequest::FocusPane { pane_id: other });
+    h.run_frames(2);
+    assert_eq!(h.app.focused_pane_id(), Some(other), "focus moved to the other pane");
+    assert!(h.app.command_palette_open(), "the form is still open");
+    submit_form(&mut h, "Ada");
+    assert_eq!(wait_for_output(&mut h, &out), format!("{chord_pane}|Ada"));
+}
+
+/// Review of PR 3495, finding 4: a run started in pane A whose `on_load`
+/// names "the pane" names A, even when focus moves to B while its shell
+/// step runs.
+#[test]
+fn a_chord_runs_on_load_on_its_pane_not_the_one_focused_when_it_resumes() {
+    let mut h = HostHarness::new();
+    let (chord_pane, other) = two_panes(&mut h);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    h.write_saved_command_fixture(
+        "label",
+        toml::Table::from_iter([
+            ("args".into(), vec!["x"].into()),
+            (
+                "steps".into(),
+                vec![format!(
+                    "while [ ! -f '{}' ]; do sleep 0.02; done",
+                    gate.display()
+                )]
+                .into(),
+            ),
+            ("on_load".into(), vec!["pane name Ready"].into()),
+        ]),
+    );
+    open_chord_form(&mut h, "label", chord_pane);
+    submit_form(&mut h, "v");
+    for _ in 0..10 {
+        h.run_frames(1);
+    }
+    assert_eq!(h.app.user_command_runs.len(), 1, "the shell step is running");
+
+    h.inject_ipc(plexi_protocol::HostRequest::FocusPane { pane_id: other });
+    h.run_frames(2);
+    assert_eq!(h.app.focused_pane_id(), Some(other), "focus moved to the other pane");
+    std::fs::write(&gate, "").unwrap();
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(10)),
+            "the run never finished"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        pane_title(&h, chord_pane).as_deref(),
+        Some("Ready"),
+        "on_load acts for the chord's pane"
+    );
+    assert_ne!(
+        pane_title(&h, other).as_deref(),
+        Some("Ready"),
+        "on_load renamed the pane focused later"
+    );
+}
+
+/// Review of PR 3495, finding 5: the workspace command a form was opened
+/// for is removed before Enter. The same-named global command never runs
+/// in its place; the form refuses by name.
+#[test]
+fn a_chord_form_never_runs_a_same_named_command_from_another_scope() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_out = dir.path().join("workspace");
+    let global_out = dir.path().join("global");
+    write_recording_command(&h, "greet", &workspace_out, &["name"]);
+    let global = toml::Table::from_iter([(
+        "commands".into(),
+        toml::Value::Table(toml::Table::from_iter([(
+            "greet".into(),
+            toml::Value::Table(toml::Table::from_iter([
+                ("args".into(), vec!["name"].into()),
+                (
+                    "steps".into(),
+                    vec![format!("printf global > '{}'", global_out.display())].into(),
+                ),
+            ])),
+        )])),
+    )]);
+    std::fs::write(
+        crate::config::config_dir().join("commands.toml"),
+        toml::to_string(&global).unwrap(),
+    )
+    .unwrap();
+    open_chord_form(&mut h, "greet", pane);
+
+    std::fs::remove_file(
+        h.workspace_root()
+            .join(crate::config::workspace_channel_dir())
+            .join("commands.toml"),
+    )
+    .unwrap();
+    submit_form(&mut h, "Ada");
+    settle_commands(&mut h);
+    assert!(!global_out.exists(), "the global command ran in the workspace one's place");
+    assert!(!workspace_out.exists());
+    let hint = h
+        .app
+        .attention_queue
+        .transient_hint
+        .as_ref()
+        .map(|(hint, _)| hint.clone())
+        .expect("a named refusal");
+    assert_eq!(
+        hint,
+        "greet did not run because its definition changed after its key chord was pressed; press the chord again."
+    );
+}
+
+/// Which pane a matrix probe expects to be named.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Named {
+    Invoker,
+    B,
+    /// The one pane the run opened.
+    Opened,
+}
+
+/// How a probe reaches the runner: each saved-command run entry point,
+/// named by the function that starts it.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    /// `run_palette_selection` -> `run_user_command_at`: a Cmd+P row.
+    PaletteRow,
+    /// `submit_palette_form` path: a Cmd+P row with `args`, its fields.
+    PaletteForm,
+    /// `queue_user_command` -> `drain_pending_user_commands`: a `[keys]` chord.
+    Chord,
+    /// `submit_chord_form`: a chord on a command with `args`.
+    ChordForm,
+    /// `start_on_load_run`: a shell `run = "..."` line with `on_load`.
+    ShellRun,
+    /// `HostStepOutcome::Nested` from a main `pane new --on-load` step.
+    PaneNewOnLoad,
+    /// `HostStepOutcome::Nested` from `pane new --on-load` inside `on_load`.
+    NestedOnLoad,
+    // Gap: `plexi run` (`cli::run::run_steps_with`) is a separate runner in
+    // the CLI process, not `UserCommandRun`; main steps take PLEXI_PANE_ID
+    // and the harness cannot drive the CLI process.
+}
+
+/// The three probes: (i) main-position `pane focus B` then `pane name`,
+/// (ii) `on_load` `pane focus B` then `pane name`, (iii) `on_load` step that
+/// moves no focus, then `pane name`. `None` where the entry has no such
+/// position.
+fn probe_definition(entry: Entry, probe: usize, b: PaneId) -> Option<toml::Table> {
+    let focus_b = format!("pane focus {b}");
+    let name = "pane name Ready".to_string();
+    let main_probe = vec![focus_b.clone(), name.clone()];
+    let on_load_probe = if probe == 2 {
+        vec![focus_b.clone(), name.clone()]
+    } else {
+        vec!["true".to_string(), name.clone()]
+    };
+    let nested = |steps: &[String]| {
+        let flags: String = steps.iter().map(|s| format!(" --on-load \"{s}\"")).collect();
+        format!("pane new --tab --no-focus{flags}")
+    };
+    let (steps, on_load): (Option<Vec<String>>, Vec<String>) = match (entry, probe) {
+        (Entry::ShellRun, 1) => return None,
+        (Entry::PaneNewOnLoad, 1) => (
+            Some(vec![nested(&[focus_b.clone()]), name.clone()]),
+            Vec::new(),
+        ),
+        (Entry::PaneNewOnLoad, _) => (Some(vec![nested(&on_load_probe)]), Vec::new()),
+        (Entry::NestedOnLoad, 1) => (
+            Some(vec!["pane name Start".into()]),
+            vec![nested(&[focus_b.clone()]), name.clone()],
+        ),
+        (Entry::NestedOnLoad, _) => (
+            Some(vec!["pane name Start".into()]),
+            vec![nested(&on_load_probe)],
+        ),
+        (Entry::ShellRun, _) => (None, on_load_probe),
+        (_, 1) => (Some(main_probe), Vec::new()),
+        (_, _) => (Some(vec!["pane name Start".into()]), on_load_probe),
+    };
+    let mut definition = match steps {
+        Some(steps) => toml::Table::from_iter([("steps".into(), steps.into())]),
+        None => toml::Table::from_iter([("run".into(), "echo ok".into())]),
+    };
+    if !on_load.is_empty() {
+        definition.insert("on_load".into(), on_load.into());
+    }
+    if matches!(entry, Entry::PaletteForm | Entry::ChordForm) {
+        definition.insert("args".into(), vec!["x"].into());
+    }
+    Some(definition)
+}
+
+fn expected(entry: Entry, probe: usize) -> Named {
+    match (entry, probe) {
+        (Entry::PaneNewOnLoad, 1) => Named::Invoker,
+        (Entry::NestedOnLoad, 1) => Named::B,
+        (Entry::PaneNewOnLoad | Entry::NestedOnLoad, 2) => Named::B,
+        (Entry::PaneNewOnLoad | Entry::NestedOnLoad, _) => Named::Opened,
+        (_, 1) => Named::Invoker,
+        (_, 2) => Named::B,
+        (_, _) => Named::Invoker,
+    }
+}
+
+/// Run one probe through one entry point; returns which pane got named.
+fn run_probe(entry: Entry, probe: usize) -> Option<Result<Named, String>> {
+    let mut h = HostHarness::new();
+    let (b, invoker) = two_panes(&mut h);
+    let definition = probe_definition(entry, probe, b)?;
+    h.write_saved_command_fixture("probe", definition);
+    h.focus_pane(invoker);
+    h.run_frames(3);
+    let before: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    match entry {
+        Entry::PaletteRow | Entry::ShellRun | Entry::PaneNewOnLoad | Entry::NestedOnLoad => {
+            open_palette(&mut h);
+            deliver(&mut h, vec![Event::Paste("probe".into()), press(Key::Enter, Modifiers::NONE)]);
+        }
+        Entry::PaletteForm => {
+            open_palette(&mut h);
+            deliver(&mut h, vec![Event::Paste("probe".into()), press(Key::Enter, Modifiers::NONE)]);
+            h.run_frames(2);
+            submit_form(&mut h, "v");
+        }
+        Entry::Chord => {
+            let chord = bind_saved_command_chord(&mut h, "probe");
+            deliver(&mut h, chord);
+        }
+        Entry::ChordForm => {
+            open_chord_form(&mut h, "probe", invoker);
+            submit_form(&mut h, "v");
+        }
+    }
+    let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+    let start = std::time::Instant::now();
+    loop {
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if h.app.pending_user_commands.is_empty()
+            && h.app.user_command_runs.is_empty()
+            && !h.app.command_palette_open()
+            && start.elapsed() > std::time::Duration::from_millis(100)
+        {
+            break;
+        }
+        if start.elapsed() > limit {
+            return Some(Err("the run never finished".into()));
+        }
+    }
+    if let Some(failure) = h.app.command_toasts.get("probe") {
+        return Some(Err(format!("{failure:?}")));
+    }
+    let panes: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    let opened: Vec<PaneId> = panes.iter().copied().filter(|p| !before.contains(p)).collect();
+    let ready: Vec<PaneId> = panes
+        .iter()
+        .copied()
+        .filter(|&p| {
+            h.app
+                .windows
+                .iter()
+                .find_map(|w| w.panes.get(&p))
+                .and_then(|pane| match pane {
+                    Pane::View(view) => Some(view.name.clone()),
+                    Pane::Terminal(terminal) => terminal.name.clone(),
+                    Pane::Portal(_) => None,
+                })
+                .as_deref()
+                == Some("Ready")
+        })
+        .collect();
+    Some(match ready.as_slice() {
+        [p] if *p == invoker => Ok(Named::Invoker),
+        [p] if *p == b => Ok(Named::B),
+        [p] if opened == [*p] => Ok(Named::Opened),
+        other => Err(format!("named {other:?} (invoker {invoker}, b {b}, opened {opened:?})")),
+    })
+}
+
+/// Review 4 of PR 3495: every entry point that starts a saved-command run,
+/// one row each, through the same three probes. Main steps act for the
+/// invoking pane; `on_load` acts for the pane the run's own steps last moved
+/// focus to; a nested `--on-load` acts for the pane its step opened. A new
+/// entry point needs a row in `Entry`.
+#[test]
+fn every_saved_command_entry_point_names_the_pane_the_rule_says() {
+    let entries = [
+        Entry::PaletteRow,
+        Entry::PaletteForm,
+        Entry::Chord,
+        Entry::ChordForm,
+        Entry::ShellRun,
+        Entry::PaneNewOnLoad,
+        Entry::NestedOnLoad,
+    ];
+    let mut failures = Vec::new();
+    for entry in entries {
+        for probe in 1..=3 {
+            let Some(got) = run_probe(entry, probe) else {
+                continue;
+            };
+            let want = expected(entry, probe);
+            if got.as_ref() != Ok(&want) {
+                failures.push(format!("{entry:?} probe {probe}: want {want:?}, got {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review 4 of PR 3495, item 2: a nested `--on-load` frame whose steps move
+/// no focus leaves its parent `on_load` frame on its own pane. From A, open
+/// background tab B whose `--on-load` opens another background tab with
+/// `--on-load true`, then names "the pane": that is B.
+#[test]
+fn a_nested_on_load_that_moves_no_focus_leaves_its_parent_on_its_pane() {
+    let mut h = HostHarness::new();
+    let (_, invoker) = two_panes(&mut h);
+    h.write_saved_command_fixture(
+        "probe",
+        toml::Table::from_iter([(
+            "steps".into(),
+            vec![
+                "pane new --tab --no-focus --on-load \"pane new --tab --no-focus --on-load true\" --on-load \"pane name Ready\"".to_string(),
+            ]
+            .into(),
+        )]),
+    );
+    h.focus_pane(invoker);
+    h.run_frames(3);
+    let before: Vec<PaneId> = h.app.windows.iter().flat_map(|w| w.panes.keys().copied()).collect();
+    h.app.queue_user_command("probe", None);
+    h.app.drain_pending_user_commands();
+    let start = std::time::Instant::now();
+    while !h.app.user_command_runs.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "run unfinished");
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.command_toasts.get("probe").is_none(), "{:?}", h.app.command_toasts.get("probe"));
+    let mut opened: Vec<PaneId> = h
+        .app
+        .windows
+        .iter()
+        .flat_map(|w| w.panes.keys().copied())
+        .filter(|p| !before.contains(p))
+        .collect();
+    opened.sort_unstable();
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_eq!(pane_title(&h, opened[0]).as_deref(), Some("Ready"), "B is named");
+    assert_ne!(pane_title(&h, invoker).as_deref(), Some("Ready"), "A is not");
+}
+
+/// Review 4 of PR 3495, item 1: a shell `run = "..."` command's `on_load`
+/// is an `on_load` frame: `pane focus B` then `pane name Ready` names B, as
+/// on alpha.
+#[test]
+fn a_shell_run_commands_on_load_follows_the_focus_its_steps_move() {
+    assert_eq!(run_probe(Entry::ShellRun, 2).unwrap(), Ok(Named::B));
 }

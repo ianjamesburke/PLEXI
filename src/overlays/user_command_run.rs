@@ -17,12 +17,16 @@ use super::command_palette::PendingUserCommand;
 use crate::app::PlexiApp;
 use crate::cli::{ParsedStep, StepRunReport};
 
-/// How a finished step ended: its exit code and, when it failed, why in
-/// one sentence. Every step returns one; a failure is never discarded.
+/// How a finished step ended: its exit code, why in one sentence when it
+/// failed, and what a successful shell step printed. Every step returns one;
+/// a failure is never discarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StepExit {
     pub(crate) code: i32,
     pub(crate) reason: Option<String>,
+    /// The end of the step's stdout, escaped (`printed_output`); `None` when
+    /// it printed nothing but whitespace.
+    pub(crate) output: Option<String>,
 }
 
 impl StepExit {
@@ -30,6 +34,14 @@ impl StepExit {
         Self {
             code: 0,
             reason: None,
+            output: None,
+        }
+    }
+
+    fn printed(output: Option<String>) -> Self {
+        Self {
+            output,
+            ..Self::ok()
         }
     }
 
@@ -38,6 +50,7 @@ impl StepExit {
         Self {
             code,
             reason: Some(reason.into()),
+            output: None,
         }
     }
 }
@@ -117,8 +130,9 @@ pub(crate) struct ShellStep {
 /// a launch failure, a kill or a step that could not be stopped is logged
 /// and reported as a non-zero exit. The step gets the same channel identity
 /// a pane shell has (`PLEXI_CHANNEL`, `PLEXI_CONFIG_DIR`, the pane `PATH`),
-/// so a bare `plexi` in it reaches this host's channel, and the last
-/// `STDERR_TAIL` bytes of its stderr name why it failed.
+/// so a bare `plexi` in it reaches this host's channel. The last
+/// `OUTPUT_TAIL` bytes of its stderr name why it failed, and the last
+/// `OUTPUT_TAIL` bytes of its stdout are what the finished toast shows.
 pub(crate) fn spawn_shell_step(
     script: &str,
     cwd: Option<&Path>,
@@ -135,8 +149,9 @@ pub(crate) fn spawn_shell_step(
     )
 }
 
-/// How much of a shell step's stderr is kept for its failure reason.
-const STDERR_TAIL: usize = 4096;
+/// How much of a shell step's stderr (its failure reason) and stdout (what
+/// the finished toast shows) is kept.
+const OUTPUT_TAIL: usize = 4096;
 
 fn spawn_marked_shell_step(
     script: &str,
@@ -153,9 +168,9 @@ fn spawn_marked_shell_step(
         .arg(script)
         .env(crate::host::process_cleanup::SESSION_ENV, marker)
         .env("PLEXI_CONFIG_DIR", crate::config::config_dir())
-        // Output size must not fail the step; only the stderr tail is read.
-        .stdout(plexi_distribution::bounded::OutputPolicy::Discard)
-        .stderr(plexi_distribution::bounded::OutputPolicy::Tail { keep: STDERR_TAIL });
+        // Output size must not fail the step; only the tails are read.
+        .stdout(plexi_distribution::bounded::OutputPolicy::Tail { keep: OUTPUT_TAIL })
+        .stderr(plexi_distribution::bounded::OutputPolicy::Tail { keep: OUTPUT_TAIL });
     if let Some(channel) = crate::config::build_channel() {
         helper.env("PLEXI_CHANNEL", channel);
     }
@@ -194,8 +209,12 @@ fn spawn_marked_shell_step(
                     let stderr = String::from_utf8_lossy(&exited.output.stderr);
                     match exited.status.code() {
                         Some(0) => {
-                            log::info!("user_command: shell step exited pid={pid} code=0");
-                            StepExit::ok()
+                            let output = printed_output(&exited.output.stdout);
+                            log::info!(
+                                "user_command: shell step exited pid={pid} code=0 output_bytes={}",
+                                exited.output.stdout.len()
+                            );
+                            StepExit::printed(output)
                         }
                         Some(code) => {
                             log::info!("user_command: shell step exited pid={pid} code={code}");
@@ -257,18 +276,48 @@ fn shell_failure_reason(stderr: &str, code: i32) -> String {
         )
 }
 
-/// Which pane a frame's steps target.
-enum FramePane {
-    Known(Option<u64>),
-    /// The pane focused when the frame's first step starts (`on_load` after
-    /// the main steps).
-    FocusedWhenStarted,
+/// What a step printed, safe for a host surface: escape sequences (colour,
+/// titles) removed by the terminal's own parser, lossy UTF-8, every other
+/// control character but the line break escaped, trailing blank space
+/// dropped. `None` when nothing but whitespace was printed.
+fn printed_output(stdout: &[u8]) -> Option<String> {
+    /// The printed text, with the C0 controls a terminal would execute
+    /// kept as characters so `escape_untrusted` escapes them.
+    #[derive(Default)]
+    struct Plain(String);
+    impl vte::Perform for Plain {
+        fn print(&mut self, c: char) {
+            self.0.push(c);
+        }
+        fn execute(&mut self, byte: u8) {
+            self.0.push(char::from(byte));
+        }
+    }
+    // A full tail was probably cut from longer output, maybe inside an
+    // escape sequence the parser would read as text: start at its first
+    // complete line when text follows it, else keep the bounded suffix.
+    let stdout = match stdout.iter().position(|&byte| byte == b'\n') {
+        Some(at)
+            if stdout.len() >= OUTPUT_TAIL
+                && stdout[at + 1..]
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace()) =>
+        {
+            &stdout[at + 1..]
+        }
+        _ => stdout,
+    };
+    let mut plain = Plain::default();
+    vte::Parser::new().advance(&mut plain, stdout);
+    let text = plain.0.replace("\r\n", "\n");
+    let text = crate::host::guest_text::escape_untrusted(text.trim_end(), true);
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// What happens when a frame's steps all exit 0.
 enum AfterFrame {
     Finish,
-    /// Run these `on_load` steps against the pane focused then.
+    /// Run these `on_load` steps for the run's pane as the main steps left it.
     OnLoad(Vec<String>),
     /// The frame belongs to a parent step; its result is that step's code.
     ParentStep,
@@ -281,7 +330,14 @@ struct StepFrame {
     next: usize,
     /// Rendered text of the step in progress.
     current: Option<String>,
-    pane: FramePane,
+    /// The pane the frame's steps act for unless a step names another.
+    pane: Option<u64>,
+    /// The command's main steps: they act for the invoking pane throughout,
+    /// as under `plexi run` and `PLEXI_PANE_ID`. Every `on_load` frame
+    /// follows the focus its own steps move.
+    anchored: bool,
+    /// One of this frame's steps, or of a frame nested in it, moved focus.
+    moved_focus: bool,
     after: AfterFrame,
 }
 
@@ -290,16 +346,28 @@ enum Next {
     Finished(StepRunReport),
 }
 
+/// Ids of runs started by this host, so two runs of one command stay apart.
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A saved command whose steps are being run by the host.
 pub(crate) struct UserCommandRun {
+    /// This run's id: its toast's key.
+    id: u64,
     command: PendingUserCommand,
     ws_root: Option<PathBuf>,
     frames: Vec<StepFrame>,
     parked: Option<ParkedStep>,
+    /// The output of the last step that printed anything.
+    last_output: Option<String>,
+    /// The pane the run's `on_load` steps act for: the one it was started
+    /// on, then wherever a step of its own last moved focus. Carried here,
+    /// never read from focus when a step resumes, so a run acts for its own
+    /// pane wherever the person moved focus meanwhile.
+    pane: Option<u64>,
 }
 
 impl UserCommandRun {
-    /// Run `steps` against `pane`, then `on_load` against the pane focused
+    /// Run `steps` against `pane`, then `on_load` against the run's pane
     /// once they all succeed.
     pub(crate) fn new(
         command: PendingUserCommand,
@@ -314,16 +382,21 @@ impl UserCommandRun {
             AfterFrame::OnLoad(on_load)
         };
         Self {
+            id: NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             command,
             ws_root,
             frames: vec![StepFrame {
                 steps,
                 next: 0,
                 current: None,
-                pane: FramePane::Known(pane),
+                pane,
+                anchored: true,
+                moved_focus: false,
                 after,
             }],
             parked: None,
+            last_output: None,
+            pane,
         }
     }
 
@@ -355,16 +428,34 @@ impl UserCommandRun {
             let total = frame.steps.len();
             if frame.next == total {
                 let report = crate::cli::completed_steps_report(total);
-                let finished = self.frames.pop().map(|frame| frame.after);
+                let (finished, moved_focus) = self.frames.pop().map_or((None, false), |frame| {
+                    (Some(frame.after), frame.moved_focus)
+                });
                 match finished {
                     Some(AfterFrame::OnLoad(steps)) => self.frames.push(StepFrame {
                         steps,
                         next: 0,
                         current: None,
-                        pane: FramePane::FocusedWhenStarted,
+                        pane: self.pane,
+                        anchored: false,
+                        moved_focus: false,
                         after: AfterFrame::Finish,
                     }),
-                    Some(AfterFrame::ParentStep) => exit = Some(StepExit::ok()),
+                    Some(AfterFrame::ParentStep) => {
+                        // When the nested steps moved focus, an enclosing
+                        // `on_load` frame resumes where they left it; main
+                        // steps stay anchored.
+                        if moved_focus {
+                            let pane = self.pane;
+                            if let Some(parent) = self.frames.last_mut() {
+                                parent.moved_focus = true;
+                                if !parent.anchored {
+                                    parent.pane = pane;
+                                }
+                            }
+                        }
+                        exit = Some(StepExit::ok());
+                    }
                     Some(AfterFrame::Finish) | None => return Next::Finished(report),
                 }
                 continue;
@@ -398,13 +489,36 @@ impl UserCommandRun {
         }
     }
 
-    fn top_pane(&self) -> Option<&FramePane> {
-        self.frames.last().map(|frame| &frame.pane)
+    /// A step moved focus to `pane`: the run's `on_load` steps act for it
+    /// from now on, and so does the frame it is in unless that frame is the
+    /// command's main steps.
+    fn act_for(&mut self, pane: Option<u64>) {
+        self.pane = pane;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.moved_focus = true;
+            if !frame.anchored {
+                frame.pane = pane;
+            }
+        }
     }
 
-    fn pin_top_pane(&mut self, pane: Option<u64>) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.pane = FramePane::Known(pane);
+    fn top_pane(&self) -> Option<u64> {
+        self.frames.last().and_then(|frame| frame.pane)
+    }
+
+    /// The step the run waits on, for its progress toast.
+    fn progress(&self) -> crate::ui::command_toast::CommandRunning {
+        let (step, command) = self.frames.last().map_or_else(Default::default, |frame| {
+            (
+                format!("{}/{}", frame.next + 1, frame.steps.len()),
+                frame.current.clone().unwrap_or_default(),
+            )
+        });
+        crate::ui::command_toast::CommandRunning {
+            run: self.id,
+            name: self.command.name.clone(),
+            step,
+            command,
         }
     }
 }
@@ -414,14 +528,23 @@ impl PlexiApp {
     /// now; the rest resume from `drain_user_command_runs`.
     pub(crate) fn start_user_command_run(&mut self, run: UserCommandRun) {
         log::info!(
-            "user_command: run started name={} steps={} in_flight={}",
+            "user_command: run started name={} run={} steps={} in_flight={}",
             run.command.name,
+            run.id,
             run.frames.first().map_or(0, |frame| frame.steps.len()),
             self.user_command_runs.len()
         );
         if let Some(parked) = self.advance_user_command_run(run, None) {
             self.user_command_runs.push(parked);
         }
+    }
+
+    /// Every run waiting on a step, for the progress toast.
+    pub(crate) fn running_user_commands(&self) -> Vec<crate::ui::command_toast::CommandRunning> {
+        self.user_command_runs
+            .iter()
+            .map(UserCommandRun::progress)
+            .collect()
     }
 
     /// Resume every run whose parked step has ended. Called from `App::logic`.
@@ -464,7 +587,16 @@ impl PlexiApp {
                             run.command.name,
                             reply.verb()
                         );
-                        self.reply_step_outcome(&run.command, reply, &answer)
+                        let (outcome, named) =
+                            self.reply_step_outcome(&run.command, reply, &answer);
+                        // The answer arrives passes after the step was sent
+                        // (an agent's boot, a checkout), so focus now is not
+                        // the step's alone: follow only the pane the answer
+                        // names, when it holds focus.
+                        if named.is_some() && named == self.focused_pane_id() {
+                            run.act_for(named);
+                        }
+                        outcome
                     }
                 },
                 // A parked run always waits on a step; finish it as failed.
@@ -486,9 +618,21 @@ impl PlexiApp {
         loop {
             let exit = match outcome.take() {
                 None => None,
-                Some(HostStepOutcome::Exited(step)) => Some(step),
+                Some(HostStepOutcome::Exited(step)) => {
+                    if step.output.is_some() {
+                        run.last_output.clone_from(&step.output);
+                    }
+                    Some(step)
+                }
                 Some(HostStepOutcome::Running(parked)) => {
                     run.parked = Some(parked);
+                    let progress = run.progress();
+                    log::info!(
+                        "user_command: progress toast running name={:?} step={}",
+                        progress.name,
+                        progress.step
+                    );
+                    self.ctx.request_repaint();
                     return Some(run);
                 }
                 Some(HostStepOutcome::Nested { steps, pane }) => {
@@ -496,7 +640,9 @@ impl PlexiApp {
                         steps,
                         next: 0,
                         current: None,
-                        pane: FramePane::Known(pane),
+                        pane,
+                        anchored: false,
+                        moved_focus: false,
                         after: AfterFrame::ParentStep,
                     });
                     None
@@ -505,39 +651,71 @@ impl PlexiApp {
             let (rendered, parsed) = match run.advance(exit) {
                 Next::Start(rendered, parsed) => (rendered, parsed),
                 Next::Finished(report) => {
-                    self.finish_user_command_run(&run.command.name, &report);
+                    self.finish_user_command_run(
+                        run.id,
+                        &run.command.name,
+                        &report,
+                        run.last_output,
+                    );
                     self.mark_workspace_dirty();
                     return None;
                 }
             };
-            let pane = match run.top_pane() {
-                Some(FramePane::Known(pane)) => *pane,
-                Some(FramePane::FocusedWhenStarted) | None => {
-                    let pane = self.user_command_focused_pane(&run.command);
-                    run.pin_top_pane(pane);
-                    pane
-                }
-            };
+            // A host step changes focus inside this pass, before it returns.
+            // When the step moved focus, the run follows to wherever it
+            // landed, whatever the step was; anyone else's focus changes,
+            // made between passes, are never sampled.
+            let focus_before = self.focused_pane_id();
             outcome = Some(self.execute_host_step(
                 &run.command,
                 &rendered,
                 &parsed,
                 run.ws_root.as_deref(),
-                pane,
+                run.top_pane(),
             ));
+            let focus_after = self.focused_pane_id();
+            if focus_after != focus_before {
+                log::info!(
+                    "user_command: step moved focus name={} run={} pane={focus_after:?}",
+                    run.command.name,
+                    run.id
+                );
+                run.act_for(focus_after);
+            }
         }
     }
 
-    /// The one sink for a finished palette-launched run. A failure, at any
-    /// step, writes one `error` record and raises one sticky failure toast
-    /// and one attention entry, whatever the command.
-    pub(crate) fn finish_user_command_run(&mut self, name: &str, report: &StepRunReport) {
+    /// The one sink for a finished palette-launched run, and the only place
+    /// its toast ends: a success raises the finished toast; a failure, at
+    /// any step, writes one `error` record and raises one failure toast and
+    /// one attention entry, whatever the command. `output` is what the last
+    /// step that printed anything printed; a success shows it.
+    pub(crate) fn finish_user_command_run(
+        &mut self,
+        run: u64,
+        name: &str,
+        report: &StepRunReport,
+        output: Option<String>,
+    ) {
         if report.exit_code == 0 {
             log::info!(
-                "user_command: run finished name={name} exit=0 completed={}/{}",
+                "user_command: run finished name={name} exit=0 completed={}/{} output_chars={}",
                 report.completed_steps,
-                report.total_steps
+                report.total_steps,
+                output.as_deref().map_or(0, |text| text.chars().count())
             );
+            self.command_toasts
+                .record_finished(crate::ui::command_toast::CommandFinished {
+                    run,
+                    name: name.to_string(),
+                    summary: crate::ui::text::format_count_plural(
+                        report.total_steps,
+                        "step",
+                        "steps",
+                    ),
+                    output,
+                });
+            self.ctx.request_repaint();
             return;
         }
         let step = report
@@ -553,7 +731,8 @@ impl PlexiApp {
             report.total_steps,
             report.exit_code
         );
-        let failure = crate::ui::command_failure::CommandFailure {
+        let failure = crate::ui::command_toast::CommandFailure {
+            run,
             name: name.to_string(),
             step: format!("{step}/{}", report.total_steps),
             command: rendered.to_string(),
@@ -561,7 +740,7 @@ impl PlexiApp {
             reason: reason.to_string(),
         };
         self.notify_command_refused(name, &format!("Step {} failed: {reason}", failure.step));
-        self.command_failure_toasts.record(failure);
+        self.command_toasts.record_failure(failure);
         self.ctx.request_repaint();
     }
 }
@@ -641,6 +820,57 @@ mod tests {
         }
         assert!(survivors.is_empty(), "outlived host quit: {survivors:?}");
         assert!(matches!(code, Some(c) if c != 0), "step reported {code:?}");
+    }
+
+    /// Stint 1973: what a step printed is untrusted text: a terminal escape,
+    /// a bell or a carriage return reaches no host surface raw, and the
+    /// toast row's last line holds no control character at all. Colour and
+    /// other escape sequences are removed, so coloured output reads as its
+    /// plain text.
+    #[test]
+    fn printed_output_escapes_control_characters_and_drops_blank_output() {
+        let output = printed_output(b"\x1b[31mred\x1b[0m\r\nlast\x07 line\x1b]0;title\x07\r\n\n")
+            .expect("printed");
+        assert_eq!(output, "red\nlast\\u{7} line");
+        let finished = crate::ui::command_toast::CommandFinished {
+            run: 1,
+            name: "c".into(),
+            summary: "1 step".into(),
+            output: Some(output),
+        };
+        let line = finished.last_line().expect("a last line");
+        assert_eq!(line, "last\\u{7} line");
+        assert!(
+            !line
+                .chars()
+                .any(crate::host::guest_text::is_unsafe_to_print)
+        );
+        assert_eq!(printed_output(b" \n\t\n"), None);
+        // A tail cut inside a long title starts at its first complete line.
+        let mut cut = b"title text cut mid-OSC\x07\n".to_vec();
+        cut.resize(OUTPUT_TAIL - 5, b'x');
+        cut.extend_from_slice(b"\ndone");
+        let shown = printed_output(&cut).expect("printed");
+        assert!(!shown.contains("title"), "{shown:?}");
+        assert!(shown.ends_with("\ndone"));
+        assert_eq!(printed_output(b""), None);
+    }
+
+    /// Review 3 of PR 3495: one line longer than the kept tail, with no
+    /// newline or only a trailing one, still shows its bounded suffix.
+    #[test]
+    fn printed_output_keeps_a_single_long_line_cut_to_the_tail() {
+        let line = vec![b'y'; OUTPUT_TAIL];
+        assert_eq!(
+            printed_output(&line).map(|text| text.len()),
+            Some(OUTPUT_TAIL)
+        );
+        let mut ended = vec![b'y'; OUTPUT_TAIL - 1];
+        ended.push(b'\n');
+        assert_eq!(
+            printed_output(&ended).map(|text| text.len()),
+            Some(OUTPUT_TAIL - 1)
+        );
     }
 
     /// A step's exit code, its working directory and pane id reach the run.
