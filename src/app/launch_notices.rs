@@ -96,9 +96,6 @@ impl PlexiApp {
         self.pending_notifications
             .retain(|notification| notification.notify_id != notify_id);
         let replaced = before - self.pending_notifications.len();
-        if self.current_notify_id.as_deref() == Some(notify_id.as_str()) {
-            self.current_notify_id = None;
-        }
         let Some(body) = body else {
             if replaced > 0 {
                 log::info!("launch notice: {title:?} cleared, its condition no longer holds");

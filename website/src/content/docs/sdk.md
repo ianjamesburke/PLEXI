@@ -131,7 +131,12 @@ file, so the request carries only how many trailing bytes to read.
 ### `OpenFilePicker`
 
 ```python
-OpenFilePicker(request_id: str, filter: list[str] = list(), multiple: bool = False, mode: str = 'open')
+OpenFilePicker(
+    request_id: str,
+    filter: list[str] = list(),
+    multiple: bool = False,
+    mode: str = 'open',
+)
 ```
 
 Show a host file picker (``fs.pick`` capability).
@@ -150,7 +155,15 @@ denied).
 ### `HttpFetch`
 
 ```python
-HttpFetch(url: str, method: str = 'GET', headers: dict = dict(), body: Optional[bytes] = None, params: Optional[dict[str, Any]] = None, tag: Optional[str] = None, request_id: Optional[str] = None)
+HttpFetch(
+    url: str,
+    method: str = 'GET',
+    headers: dict = dict(),
+    body: Optional[bytes] = None,
+    params: Optional[dict[str, Any]] = None,
+    tag: Optional[str] = None,
+    request_id: Optional[str] = None,
+)
 ```
 
 ### `McpConnect`
@@ -244,7 +257,14 @@ same ``request_id``.
 ### `AiTool`
 
 ```python
-AiTool(name: str, description: str, input_schema: dict[str, Any], output_schema: dict[str, Any], timeout_ms: Optional[int] = None, read_only: bool = False)
+AiTool(
+    name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    output_schema: dict[str, Any],
+    timeout_ms: Optional[int] = None,
+    read_only: bool = False,
+)
 ```
 
 ### `ExposeTools`
@@ -256,7 +276,12 @@ ExposeTools(tools: list[AiTool])
 ### `ToolResult`
 
 ```python
-ToolResult(call_id: str, output_json: Optional[str] = None, error: Optional[str] = None, error_code: Optional[str] = None)
+ToolResult(
+    call_id: str,
+    output_json: Optional[str] = None,
+    error: Optional[str] = None,
+    error_code: Optional[str] = None,
+)
 ```
 
 ### `SetTimer`
@@ -310,13 +335,35 @@ DeclareEventStreams(streams: list)
 ### `EmitEvent`
 
 ```python
-EmitEvent(event: str, actor: str, summary: str, resource_id: str, revision_after: str, actor_id: Optional[str] = None, caused_by: Optional[str] = None, resource_scope: Optional[str] = None, payload_json: Optional[str] = None, state_ref: Optional[str] = None, revision_before: Optional[str] = None, rollback_token: Optional[str] = None, changed_resources: list = list(), suggested_trigger: Optional[str] = None)
+EmitEvent(
+    event: str,
+    actor: str,
+    summary: str,
+    resource_id: str,
+    revision_after: str,
+    actor_id: Optional[str] = None,
+    caused_by: Optional[str] = None,
+    resource_scope: Optional[str] = None,
+    payload_json: Optional[str] = None,
+    state_ref: Optional[str] = None,
+    revision_before: Optional[str] = None,
+    rollback_token: Optional[str] = None,
+    changed_resources: list = list(),
+    suggested_trigger: Optional[str] = None,
+)
 ```
 
 ### `SubscribeEventStreams`
 
 ```python
-SubscribeEventStreams(request_id: str, plugin_id: str, event_names: list[str], payload_mode: str = 'full', trigger_mode: str = 'conversation', resource_id: Optional[str] = None)
+SubscribeEventStreams(
+    request_id: str,
+    plugin_id: str,
+    event_names: list[str],
+    payload_mode: str = 'full',
+    trigger_mode: str = 'conversation',
+    resource_id: Optional[str] = None,
+)
 ```
 
 ### `UnsubscribeEventStreams`
@@ -362,7 +409,12 @@ closed, or the name is not open) is dropped and the app gets
 ### `Modifiers`
 
 ```python
-Modifiers(ctrl: bool = False, shift: bool = False, alt: bool = False, meta: bool = False)
+Modifiers(
+    ctrl: bool = False,
+    shift: bool = False,
+    alt: bool = False,
+    meta: bool = False,
+)
 ```
 
 ### `KeyEvent`
@@ -374,13 +426,27 @@ KeyEvent(key: str, modifiers: Modifiers = Modifiers(), pressed: bool = True)
 ### `MouseEvent`
 
 ```python
-MouseEvent(x: float, y: float, button: Optional[str] = None, pressed: bool = False, scroll_x: float = 0.0, scroll_y: float = 0.0)
+MouseEvent(
+    x: float,
+    y: float,
+    button: Optional[str] = None,
+    pressed: bool = False,
+    scroll_x: float = 0.0,
+    scroll_y: float = 0.0,
+)
 ```
 
 ### `UiAction`
 
 ```python
-UiAction(handler_id: str, *, node_key: str | None = None, action_id: str | None = None, item_key: str | None = None, args: dict[str, Any] = dict())
+UiAction(
+    handler_id: str,
+    *,
+    node_key: str | None = None,
+    action_id: str | None = None,
+    item_key: str | None = None,
+    args: dict[str, Any] = dict(),
+)
 ```
 
 A widget callback or activation of a named view action.
@@ -452,7 +518,15 @@ This pane stopped being visible. A pane that was focused always receives
 ### `FocusChanged`
 
 ```python
-FocusChanged(timestamp: str, duration_secs: int = 0, reason: str = 'focus_changed', pane_id: Optional[int] = None, context_name: Optional[str] = None, context_root: Optional[str] = None, cwd: Optional[str] = None)
+FocusChanged(
+    timestamp: str,
+    duration_secs: int = 0,
+    reason: str = 'focus_changed',
+    pane_id: Optional[int] = None,
+    context_name: Optional[str] = None,
+    context_root: Optional[str] = None,
+    cwd: Optional[str] = None,
+)
 ```
 
 ### `TimerFired`
@@ -494,7 +568,12 @@ on a plain read.
 ### `HostLogResult`
 
 ```python
-HostLogResult(content: Optional[bytes], path: Optional[str], error: Optional[str], refused: Optional[str] = None)
+HostLogResult(
+    content: Optional[bytes],
+    path: Optional[str],
+    error: Optional[str],
+    refused: Optional[str] = None,
+)
 ```
 
 Host reply to an `effects.ReadHostLog` request.
@@ -531,7 +610,16 @@ created.
 ### `HttpResponse`
 
 ```python
-HttpResponse(status: int, headers: list = list(), body: bytes = b'', error: Optional[str] = None, request_id: Optional[str] = None, tag: Optional[str] = None, truncated: bool = False, refused: Optional[str] = None)
+HttpResponse(
+    status: int,
+    headers: list = list(),
+    body: bytes = b'',
+    error: Optional[str] = None,
+    request_id: Optional[str] = None,
+    tag: Optional[str] = None,
+    truncated: bool = False,
+    refused: Optional[str] = None,
+)
 ```
 
 The answer to an ``HttpFetch``. ``refused`` names the capability
@@ -571,7 +659,17 @@ answered; the app must fail them rather than wait.
 ### `CliOperationResult`
 
 ```python
-CliOperationResult(request_id: str, operation_id: str, ok: bool, data: Any = None, error_code: Optional[str] = None, error: Optional[str] = None, exit_code: Optional[int] = None, stderr: Optional[str] = None, data_available: Optional[bool] = None)
+CliOperationResult(
+    request_id: str,
+    operation_id: str,
+    ok: bool,
+    data: Any = None,
+    error_code: Optional[str] = None,
+    error: Optional[str] = None,
+    exit_code: Optional[int] = None,
+    stderr: Optional[str] = None,
+    data_available: Optional[bool] = None,
+)
 ```
 
 Host reply to :class:`effects.CliOperation`, correlated by
@@ -595,19 +693,35 @@ cancellation means the program did not run.
 ### `AiResponse`
 
 ```python
-AiResponse(request_id: str, content: Optional[str], tokens_in: int, tokens_out: int, error: Optional[str])
+AiResponse(
+    request_id: str,
+    content: Optional[str],
+    tokens_in: int,
+    tokens_out: int,
+    error: Optional[str],
+)
 ```
 
 ### `ToolCall`
 
 ```python
-ToolCall(call_id: str, name: str, input_json: str, caller_id: str, authorization: Optional[str] = None)
+ToolCall(
+    call_id: str,
+    name: str,
+    input_json: str,
+    caller_id: str,
+    authorization: Optional[str] = None,
+)
 ```
 
 ### `EventSubscriptionResult`
 
 ```python
-EventSubscriptionResult(request_id: str, subscription_id: Optional[str], error: Optional[str])
+EventSubscriptionResult(
+    request_id: str,
+    subscription_id: Optional[str],
+    error: Optional[str],
+)
 ```
 
 ### `EventUnsubscriptionResult`
@@ -619,7 +733,18 @@ EventUnsubscriptionResult(request_id: str, removed: bool, error: Optional[str])
 ### `PluginEvent`
 
 ```python
-PluginEvent(subscription_id: str, plugin_id: str, event: str, event_id: int, resource_id: str, trigger_mode: str, summary: Optional[str], payload_json: Optional[str], state_ref: Optional[str], created_at: str)
+PluginEvent(
+    subscription_id: str,
+    plugin_id: str,
+    event: str,
+    event_id: int,
+    resource_id: str,
+    trigger_mode: str,
+    summary: Optional[str],
+    payload_json: Optional[str],
+    state_ref: Optional[str],
+    created_at: str,
+)
 ```
 
 ### `DeclareEventStreamsResult`
@@ -655,7 +780,12 @@ PipePayload(binary: Optional[bytes] = None, json: Optional[str] = None)
 ### `PipeMessage`
 
 ```python
-PipeMessage(handle: int = 0, payload: PipePayload = PipePayload(), pipe_id: str = '', data: Optional[object] = None)
+PipeMessage(
+    handle: int = 0,
+    payload: PipePayload = PipePayload(),
+    pipe_id: str = '',
+    data: Optional[object] = None,
+)
 ```
 
 ### `PipeOpened`
@@ -716,7 +846,15 @@ other end's view closed (``reason == "peer_closed"``), its app reloaded
 ### `StateChanged`
 
 ```python
-StateChanged(scope: str, values: dict, source: str = 'external', error: Optional[str] = None, save_id: Optional[int] = None, attempted: Optional[dict] = None, code: Optional[str] = None)
+StateChanged(
+    scope: str,
+    values: dict,
+    source: str = 'external',
+    error: Optional[str] = None,
+    save_id: Optional[int] = None,
+    attempted: Optional[dict] = None,
+    code: Optional[str] = None,
+)
 ```
 
 A confirmed state snapshot or the outcome of a persist.
@@ -752,7 +890,12 @@ A deferred component-state update returned by ``use_state``.
 ### `StateSnapshot`
 
 ```python
-StateSnapshot(values: Mapping[str, Any], raw_values: Mapping[str, bytes], scoped: Mapping[str, Mapping[str, Any]] = dict(), scopes: tuple[str, ...] = ('global',))
+StateSnapshot(
+    values: Mapping[str, Any],
+    raw_values: Mapping[str, bytes],
+    scoped: Mapping[str, Mapping[str, Any]] = dict(),
+    scopes: tuple[str, ...] = ('global',),
+)
 ```
 
 ### `StateProxy`
@@ -830,7 +973,16 @@ Usage::
 ### `BadgeColor`
 
 ```python
-BadgeColor = Literal['accent', 'success', 'warning', 'danger', 'neutral', 'red', 'green', 'yellow']
+BadgeColor = Literal[
+    'accent',
+    'success',
+    'warning',
+    'danger',
+    'neutral',
+    'red',
+    'green',
+    'yellow',
+]
 ```
 
 Semantic color roles accepted by ``Badge`` and ``Banner``.
@@ -838,7 +990,17 @@ Semantic color roles accepted by ``Badge`` and ``Banner``.
 ### `TextColor`
 
 ```python
-TextColor = Literal['accent', 'success', 'warning', 'danger', 'neutral', 'muted', 'red', 'green', 'yellow']
+TextColor = Literal[
+    'accent',
+    'success',
+    'warning',
+    'danger',
+    'neutral',
+    'muted',
+    'red',
+    'green',
+    'yellow',
+]
 ```
 
 Semantic color roles accepted by ``Text``, ``Label`` and ``Heading`` (the
@@ -875,7 +1037,13 @@ Give a component a stable explicit key for lists and local state.
 ### `Action`
 
 ```python
-Action(id: str, label: str, unavailable_reason: str | None = None, selected_list: str | None = None, selected_only: bool = False)
+Action(
+    id: str,
+    label: str,
+    unavailable_reason: str | None = None,
+    selected_list: str | None = None,
+    selected_only: bool = False,
+)
 ```
 
 A named action. An unavailable action displays its reason and cannot activate.
@@ -887,7 +1055,14 @@ A ListItem action with `selected_only` is offered only on the selected row.
 ### `ViewRoot`
 
 ```python
-ViewRoot(body: list[Component], *, key: str, title: str | None = None, subtitle: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+ViewRoot(
+    body: list[Component],
+    *,
+    key: str,
+    title: str | None = None,
+    subtitle: str | None = None,
+    actions: tuple[Action, ...] | list[Action] = (),
+)
 ```
 
 A view with a scrolling body and a fixed region for named actions.
@@ -900,7 +1075,15 @@ Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 ### `Column`
 
 ```python
-Column(children: Sequence[Component] | None = None, gap: float | None = None, padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0, *, align: str = 'start', justify: str = 'start', grow: bool = False)
+Column(
+    children: Sequence[Component] | None = None,
+    gap: float | None = None,
+    padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0,
+    *,
+    align: str = 'start',
+    justify: str = 'start',
+    grow: bool = False,
+)
 ```
 
 Vertical stack of child components.
@@ -916,7 +1099,14 @@ the column then fills the height it is given.
 ### `HStack`
 
 ```python
-HStack(children: Sequence[Component] | None = None, gap: float | None = None, *, align: str = 'center', justify: str = 'start', grow: bool = False)
+HStack(
+    children: Sequence[Component] | None = None,
+    gap: float | None = None,
+    *,
+    align: str = 'center',
+    justify: str = 'start',
+    grow: bool = False,
+)
 ```
 
 Horizontal stack of child components (`Row` alias).
@@ -934,7 +1124,15 @@ later siblings leave.
 ### `Card`
 
 ```python
-Card(children: Sequence[Component] | None = None, padding: float = SPACE_MD, gap: float | None = SPACE_SM, *, bg_color: str | None = None, border_color: str | None = None, radius: float = RADIUS_MD)
+Card(
+    children: Sequence[Component] | None = None,
+    padding: float = SPACE_MD,
+    gap: float | None = SPACE_SM,
+    *,
+    bg_color: str | None = None,
+    border_color: str | None = None,
+    radius: float = RADIUS_MD,
+)
 ```
 
 Elevated surface container with rounded border and inner padding.
@@ -966,7 +1164,12 @@ Top application header bar with title and optional subtitle.
 ### `Section`
 
 ```python
-Section(title: str, children: Sequence[Component] | Component | None = None, *more_children, gap: float = SPACE_SM)
+Section(
+    title: str,
+    children: Sequence[Component] | Component | None = None,
+    *more_children,
+    gap: float = SPACE_SM,
+)
 ```
 
 Titled section header with a divider, optionally wrapping body children.
@@ -974,7 +1177,14 @@ Titled section header with a divider, optionally wrapping body children.
 ### `Heading`
 
 ```python
-Heading(text: str = '', size: float = TEXT_HEADING, color: str | None = None, *, align: str = 'left', truncate: bool = False)
+Heading(
+    text: str = '',
+    size: float = TEXT_HEADING,
+    color: str | None = None,
+    *,
+    align: str = 'left',
+    truncate: bool = False,
+)
 ```
 
 Bold section or view heading.
@@ -982,7 +1192,17 @@ Bold section or view heading.
 ### `Label`
 
 ```python
-Label(text: str = '', size: float | None = None, color: str | None = None, bold: bool = False, elide: bool = False, *, tone: str = 'body', align: str = 'left', truncate: bool = False)
+Label(
+    text: str = '',
+    size: float | None = None,
+    color: str | None = None,
+    bold: bool = False,
+    elide: bool = False,
+    *,
+    tone: str = 'body',
+    align: str = 'left',
+    truncate: bool = False,
+)
 ```
 
 Single-line or body text label with optional semantic ``tone`` or ``color``.
@@ -990,7 +1210,17 @@ Single-line or body text label with optional semantic ``tone`` or ``color``.
 ### `Text`
 
 ```python
-Text(text: str = '', size: float = 13.0, color: str = '', bold: bool = False, italic: bool = False, monospace: bool = False, truncate: bool = False, align: str = 'left', tone: str = '')
+Text(
+    text: str = '',
+    size: float = 13.0,
+    color: str = '',
+    bold: bool = False,
+    italic: bool = False,
+    monospace: bool = False,
+    truncate: bool = False,
+    align: str = 'left',
+    tone: str = '',
+)
 ```
 
 Readable text with optional semantic tone.
@@ -1020,7 +1250,12 @@ Horizontal rule separating vertical sections.
 ### `Badge`
 
 ```python
-Badge(label: str = '', color: BadgeColor = 'neutral', text: str = '', tone: BadgeColor | None = None)
+Badge(
+    label: str = '',
+    color: BadgeColor = 'neutral',
+    text: str = '',
+    tone: BadgeColor | None = None,
+)
 ```
 
 Semantic status pill (`accent`, `success`, `warning`, `danger`, `neutral`).
@@ -1044,7 +1279,13 @@ Interactive button dispatching ``UiAction(on_click)`` when activated.
 ### `Actions`
 
 ```python
-Actions(buttons: Sequence[Button | Keyed] | None = None, *, actions: Sequence[Button | Keyed] | None = None, gap: float = SPACE_SM, align: str = 'center')
+Actions(
+    buttons: Sequence[Button | Keyed] | None = None,
+    *,
+    actions: Sequence[Button | Keyed] | None = None,
+    gap: float = SPACE_SM,
+    align: str = 'center',
+)
 ```
 
 Horizontal row of ``Button`` components (`ActionBar` alias).
@@ -1057,7 +1298,18 @@ whole buttons; a label never breaks inside a word.
 ### `TextInput`
 
 ```python
-TextInput(id: str = '', value: str = '', placeholder: str = '', on_change: str = '', on_submit: str = '', password: bool = False, *, autofocus: bool = False, multiline: bool = False, node_id: str = '')
+TextInput(
+    id: str = '',
+    value: str = '',
+    placeholder: str = '',
+    on_change: str = '',
+    on_submit: str = '',
+    password: bool = False,
+    *,
+    autofocus: bool = False,
+    multiline: bool = False,
+    node_id: str = '',
+)
 ```
 
 Editable text input rendered natively by the host (`TextEdit` alias).
@@ -1074,7 +1326,18 @@ A multiline input cannot be a password field.
 ### `FormField`
 
 ```python
-FormField(id: str, label: str, *, value: str = '', placeholder: str = '', required: bool = False, password: bool = False, autofocus: bool = False, on_change: str = '', on_submit: str = '')
+FormField(
+    id: str,
+    label: str,
+    *,
+    value: str = '',
+    placeholder: str = '',
+    required: bool = False,
+    password: bool = False,
+    autofocus: bool = False,
+    on_change: str = '',
+    on_submit: str = '',
+)
 ```
 
 Labeled ``TextInput`` column with optional required indicator.
@@ -1090,7 +1353,14 @@ Boolean checkbox control dispatching ``UiAction(node_id)`` on click.
 ### `Toggle`
 
 ```python
-Toggle(node_id: str, value: bool | None = None, label: str = '', *, on: bool | None = None, disabled: bool = False)
+Toggle(
+    node_id: str,
+    value: bool | None = None,
+    label: str = '',
+    *,
+    on: bool | None = None,
+    disabled: bool = False,
+)
 ```
 
 Boolean toggle control (`Switch` alias).
@@ -1098,7 +1368,12 @@ Boolean toggle control (`Switch` alias).
 ### `Radio`
 
 ```python
-Radio(node_id: str, options: list[str] | None = None, selected: int = 0, disabled: bool = False)
+Radio(
+    node_id: str,
+    options: list[str] | None = None,
+    selected: int = 0,
+    disabled: bool = False,
+)
 ```
 
 Single-choice radio group dispatching ``UiAction(f"{node_id}:{idx}")``.
@@ -1106,7 +1381,14 @@ Single-choice radio group dispatching ``UiAction(f"{node_id}:{idx}")``.
 ### `Slider`
 
 ```python
-Slider(node_id: str, value: float = 0.0, min: float = 0.0, max: float = 1.0, step: float = 0.01, disabled: bool = False)
+Slider(
+    node_id: str,
+    value: float = 0.0,
+    min: float = 0.0,
+    max: float = 1.0,
+    step: float = 0.01,
+    disabled: bool = False,
+)
 ```
 
 Numeric range slider control with decrement/increment buttons and progress bar.
@@ -1114,7 +1396,13 @@ Numeric range slider control with decrement/increment buttons and progress bar.
 ### `Select`
 
 ```python
-Select(node_id: str, options: list[str] | None = None, selected: int | None = None, placeholder: str = 'Select…', disabled: bool = False)
+Select(
+    node_id: str,
+    options: list[str] | None = None,
+    selected: int | None = None,
+    placeholder: str = 'Select…',
+    disabled: bool = False,
+)
 ```
 
 Single-choice option selector.
@@ -1122,7 +1410,12 @@ Single-choice option selector.
 ### `DateTimePicker`
 
 ```python
-DateTimePicker(node_id: str, value: str = '', mode: str = 'date', disabled: bool = False)
+DateTimePicker(
+    node_id: str,
+    value: str = '',
+    mode: str = 'date',
+    disabled: bool = False,
+)
 ```
 
 Date/time input field.
@@ -1130,7 +1423,12 @@ Date/time input field.
 ### `ListItem`
 
 ```python
-ListItem(key: str, label: str, detail: str | None = None, actions: tuple[Action, ...] | list[Action] = ())
+ListItem(
+    key: str,
+    label: str,
+    detail: str | None = None,
+    actions: tuple[Action, ...] | list[Action] = (),
+)
 ```
 
 A keyed item with a label, optional detail, and named actions.
@@ -1141,7 +1439,18 @@ and unique within a list. Keep the key when an item moves or changes label.
 ### `SelectList`
 
 ```python
-SelectList(items: list[Any], selected_idx: int = 0, scroll_height: float = 0, *, selected: int | None = None, on_select: str | None = None, key: str | None = None, initial_selection: str | None = None, on_selection_change: str | None = None, shortcuts: dict[str, str] | None = None)
+SelectList(
+    items: list[Any],
+    selected_idx: int = 0,
+    scroll_height: float = 0,
+    *,
+    selected: int | None = None,
+    on_select: str | None = None,
+    key: str | None = None,
+    initial_selection: str | None = None,
+    on_selection_change: str | None = None,
+    shortcuts: dict[str, str] | None = None,
+)
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
@@ -1201,7 +1510,14 @@ Prev / page-indicator / Next pagination bar.
 ### `DataTable`
 
 ```python
-DataTable(columns: list[str] | None = None, rows: list[list[Any]] | None = None, *, selected: int | None = None, selected_idx: int | None = None, on_select: str | None = None)
+DataTable(
+    columns: list[str] | None = None,
+    rows: list[list[Any]] | None = None,
+    *,
+    selected: int | None = None,
+    selected_idx: int | None = None,
+    on_select: str | None = None,
+)
 ```
 
 Structured multi-column table with header row, selection, and row-click action (`Table` alias).
@@ -1212,7 +1528,13 @@ When ``on_select`` is set, clicking row ``i`` dispatches
 ### `Banner`
 
 ```python
-Banner(text: str, tone: BadgeColor = 'neutral', title: str = '', dismissible: bool = False, node_id: str = '')
+Banner(
+    text: str,
+    tone: BadgeColor = 'neutral',
+    title: str = '',
+    dismissible: bool = False,
+    node_id: str = '',
+)
 ```
 
 Status banner with semantic ``tone`` badge and message.
@@ -1220,7 +1542,13 @@ Status banner with semantic ``tone`` badge and message.
 ### `ProgressBar`
 
 ```python
-ProgressBar(value: float = 0.0, max_value: float = 1.0, *, label: str = '', indeterminate: bool = False)
+ProgressBar(
+    value: float = 0.0,
+    max_value: float = 1.0,
+    *,
+    label: str = '',
+    indeterminate: bool = False,
+)
 ```
 
 Horizontal progress indicator (`Progress` alias).
@@ -1316,7 +1644,14 @@ Framed modal dialog block.
 ### `CanvasRect`
 
 ```python
-CanvasRect(x: float, y: float, width: float, height: float, fill: str, radius: float = 0.0)
+CanvasRect(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    fill: str,
+    radius: float = 0.0,
+)
 ```
 
 ### `CanvasCircle`
@@ -1328,13 +1663,29 @@ CanvasCircle(x: float, y: float, radius: float, fill: str)
 ### `CanvasLine`
 
 ```python
-CanvasLine(x1: float, y1: float, x2: float, y2: float, color: str = '#cdd6f4', width: float = 1.0)
+CanvasLine(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    color: str = '#cdd6f4',
+    width: float = 1.0,
+)
 ```
 
 ### `CanvasText`
 
 ```python
-CanvasText(x: float, y: float, text: str, size: float = 14.0, color: str = '#ffffff', bold: bool = False, align: str = 'left_top', monospace: bool = False)
+CanvasText(
+    x: float,
+    y: float,
+    text: str,
+    size: float = 14.0,
+    color: str = '#ffffff',
+    bold: bool = False,
+    align: str = 'left_top',
+    monospace: bool = False,
+)
 ```
 
 ### `CanvasCommand`
@@ -1348,7 +1699,15 @@ Any one drawing command accepted by ``Canvas``.
 ### `Canvas`
 
 ```python
-Canvas(commands: Sequence[CanvasCommand] | None = None, width: float = 640.0, height: float = 360.0, grow: bool = True, fit: str = 'fill', key: str = '', on_click: str = '')
+Canvas(
+    commands: Sequence[CanvasCommand] | None = None,
+    width: float = 640.0,
+    height: float = 360.0,
+    grow: bool = True,
+    fit: str = 'fill',
+    key: str = '',
+    on_click: str = '',
+)
 ```
 
 2D vector drawing surface rendered natively by the host.
@@ -1417,7 +1776,13 @@ Write PNG bytes to path. Creates parent directories as needed.
 ### `PluginHarness`
 
 ```python
-PluginHarness(plugin_path: 'str | Path', width: int = 800, height: int = 600, timeout: float = 5.0, host_log_path: 'str | Path | None' = None)
+PluginHarness(
+    plugin_path: 'str | Path',
+    width: int = 800,
+    height: int = 600,
+    timeout: float = 5.0,
+    host_log_path: 'str | Path | None' = None,
+)
 ```
 
 Headless runner for Plexi Python apps.
@@ -1444,7 +1809,14 @@ so apps can catch the gate-denial path explicitly.
 ### `VideoHandle`
 
 ```python
-VideoHandle(handle_id: int, width: int, height: int, fps: float, duration_ms: int, pipe: 'object')
+VideoHandle(
+    handle_id: int,
+    width: int,
+    height: int,
+    fps: float,
+    duration_ms: int,
+    pipe: 'object',
+)
 ```
 
 Video handle. ``handle_id`` is opaque, passed back to video control
@@ -1462,7 +1834,19 @@ Typed constructor for ctx.rect(). Validates geometry at construction.
 ### `TextCommand`
 
 ```python
-TextCommand(x: float, y: float, text: str, size: float, color: str, monospace: bool = False, bold: bool = False, align: str = 'left_top', max_width: Optional[float] = None, elide: bool = True, selectable: bool = False)
+TextCommand(
+    x: float,
+    y: float,
+    text: str,
+    size: float,
+    color: str,
+    monospace: bool = False,
+    bold: bool = False,
+    align: str = 'left_top',
+    max_width: Optional[float] = None,
+    elide: bool = True,
+    selectable: bool = False,
+)
 ```
 
 Typed constructor for ctx.text(). Validates align at construction.
@@ -1470,7 +1854,15 @@ Typed constructor for ctx.text(). Validates align at construction.
 ### `BadgeCommand`
 
 ```python
-BadgeCommand(x: float, y_center: float, label: str, fill: str = '', fg: str = '', font_size: float = 11.0, radius: float = 8.0)
+BadgeCommand(
+    x: float,
+    y_center: float,
+    label: str,
+    fill: str = '',
+    fg: str = '',
+    font_size: float = 11.0,
+    radius: float = 8.0,
+)
 ```
 
 Typed constructor for ctx.badge().
@@ -1553,7 +1945,12 @@ Return hex_color with the given alpha (0-255). Strips existing alpha.
 ### `AiResponse`
 
 ```python
-AiResponse(tokens_in: int, tokens_out: int, content: Optional[str] = None, error: Optional[str] = None)
+AiResponse(
+    tokens_in: int,
+    tokens_out: int,
+    content: Optional[str] = None,
+    error: Optional[str] = None,
+)
 ```
 
 Result of Emitter.ai_query. tokens_in/tokens_out are zero on error.

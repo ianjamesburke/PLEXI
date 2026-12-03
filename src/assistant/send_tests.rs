@@ -3,8 +3,8 @@
 //! The command's JSON reply is the file the CLI prints for `--json`. A stub
 //! broker stands in for the model provider. A desktop turn that is still
 //! running must not become the phone's reply. A permission ask writes
-//! `waiting_for_permission` immediately; the finished outcome overwrites
-//! that same file and is also available from `--status-for`.
+//! `waiting_for_permission` immediately, and that ack is the turn's only
+//! reply; the finished outcome is read from `--status-for`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -409,6 +409,35 @@ fn assistant_send_status_poll_returns_the_reply_after_desktop_approval() {
         .turns
         .iter()
         .all(|turn| !turn.text.contains("approved-reply")));
+}
+
+#[test]
+fn assistant_send_permission_ack_is_the_turns_only_reply() {
+    let logs = crate::testing::test_log::capture();
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane_with_broker(0, Arc::new(AskingBroker));
+    let token = response_token();
+    submit(&h, &token, "phone-one-reply", "write a file");
+    let body = pump_until_reply(&mut h, &token);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let turn_id = value["turn_id"].as_str().unwrap().to_string();
+
+    h.assistant_mut(pane)
+        .resolve_permission(PermissionChoice::AllowOnce);
+    let outcome = poll_until_settled(&mut h, &turn_id);
+    assert_eq!(outcome["state"], "succeeded");
+
+    let records = logs.records();
+    assert!(
+        !records
+            .iter()
+            .any(|(level, line)| *level == log::Level::Error || line.contains("reply dropped")),
+        "{records:#?}"
+    );
+    assert_eq!(
+        crate::testing::reply::json(&token)["state"],
+        "waiting_for_permission"
+    );
 }
 
 struct HistoryBroker {

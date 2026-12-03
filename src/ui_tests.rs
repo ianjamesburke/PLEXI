@@ -907,6 +907,36 @@ mod tests {
         }
     }
 
+    /// Stint 1893: opening To-do by id with a pane focused leaves that pane on
+    /// screen and puts To-do in a split beside it.
+    #[test]
+    fn screenshot_todo_opens_beside_the_focused_pane() {
+        let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
+        let calc = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/calc");
+        let original = h.open_view_at(&calc, &[]).unwrap();
+        h.wait_for_view_frame(original, Duration::from_secs(10))
+            .unwrap();
+        h.focus_pane(original).unwrap();
+        let root = h.workspace_root().to_path_buf();
+
+        let todo = h
+            .with_app_mut(|app| crate::testing::open_bundled_view(app, "todo", &[], root))
+            .unwrap();
+        h.wait_for_view_frame(todo, Duration::from_secs(10))
+            .unwrap();
+
+        assert_ne!(todo, original, "To-do reused the focused pane's id");
+        h.with_app(|app| {
+            let window = &app.windows[app.active_window];
+            assert!(
+                window.tree.tiles.find_pane(&original).is_some()
+                    && window.tree.tiles.find_pane(&todo).is_some(),
+                "both panes must be in the layout"
+            );
+        });
+        h.save_screenshot(&evidence_png!()).unwrap();
+    }
+
     #[test]
     fn todo_failed_add_remains_visible_beside_new_typing() {
         todo_failed_add_with_new_typing(None);

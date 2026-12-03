@@ -5,6 +5,9 @@ python_compat = true
 kind = "python"
 entry = "todo.py"
 
+[launch]
+placement = "split_right"
+
 [state]
 scopes = ["context"]
 format = "markdown"

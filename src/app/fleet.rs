@@ -1718,9 +1718,6 @@ impl PlexiApp {
         self.pending_notifications
             .retain(|n| n.notify_id != notify_id);
         if self.pending_notifications.len() != before {
-            if self.current_notify_id.as_deref() == Some(notify_id.as_str()) {
-                self.current_notify_id = None;
-            }
             self.save_notifications();
             self.sync_attention_queue();
         }

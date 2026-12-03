@@ -202,7 +202,6 @@ impl PlexiApp {
             crate::platform::logging::UiPhase::PreambleFocusSync,
         );
         self.auto_dismiss_sender_focused_notifications();
-        self.resurface_in_view_notifications();
         if let Some(pid) = self.focused_pane_id() {
             let active_ctx_id = self.router.active().context_id;
             self.zoom.context_last_pane.insert(active_ctx_id, pid);

@@ -74,14 +74,6 @@ pub(crate) struct PendingNotification {
     /// When `Some(t)`, the notification is invisible and exempt from timeout
     /// until `t` has elapsed (snooze). `None` means deliver immediately.
     pub deliver_after: Option<std::time::Instant>,
-    /// Session-only (never persisted — see `PersistedNotification`): whether
-    /// `sender_pane_id` was in view (per `PlexiApp::pane_is_in_view`) as of
-    /// the last frame. Drives the resurface-on-navigation-into-view policy in
-    /// `PlexiApp::resurface_in_view_notifications` — a rising edge (false →
-    /// true) re-opens the modal once; it stays flat while the pane remains in
-    /// view, so an explicit dismissal in that state is final until the pane
-    /// leaves view and returns. Restored notifications always start `false`.
-    pub origin_in_view: bool,
 }
 
 impl PendingNotification {
@@ -145,7 +137,6 @@ impl Default for PendingNotification {
             delivery_unknown: false,
             host_integrity: false,
             deliver_after: None,
-            origin_in_view: false,
         }
     }
 }
@@ -314,7 +305,6 @@ pub(crate) fn load_pending_notifications_from(path: &std::path::Path) -> Vec<Pen
                 delivery_unknown: p.delivery_unknown,
                 host_integrity: p.host_integrity,
                 deliver_after: None,   // snooze is session-only
-                origin_in_view: false, // session-only, re-derived each frame
             })
         })
         .collect();
@@ -607,9 +597,6 @@ impl PlexiApp {
             return Err("notification not found or not owned by caller");
         }
         self.pending_notifications.remove(position);
-        if self.current_notify_id.as_deref() == Some(notify_id) {
-            self.current_notify_id = None;
-        }
         self.save_notifications();
         self.sync_attention_queue();
         log::info!(
@@ -696,12 +683,6 @@ impl PlexiApp {
             return false;
         }
 
-        // Stamp the arrival-time in-view state so the very act of raising a
-        // notification is never itself counted as a resurface — only a later
-        // transition from out-of-view to in-view fires
-        // `resurface_in_view_notifications`.
-        notification.origin_in_view = self.pane_is_in_view(notification.sender_pane_id);
-
         let notify_id = notification.notify_id.clone();
         let title = notification.title.clone();
 
@@ -720,55 +701,27 @@ impl PlexiApp {
         );
 
         let is_visible = self.notification_is_visible(&notification);
-        let may_interrupt = self.notification_may_interrupt(&notification);
         let cue_played = !notification.notify_id.starts_with("agent-attention-")
             && self.play_notification_cue(&notification);
         self.pending_notifications.push(notification);
         self.save_notifications();
 
-        if may_interrupt && self.current_notify_id.is_none() {
-            self.current_notify_id = Some(notify_id.clone());
-        }
         self.sync_attention_queue();
 
         log::info!(
-            "notify: queued source={} id={} title='{}' visible={} interrupt={} cue={}",
+            "notify: queued source={} id={} title='{}' visible={} cue={}",
             source.as_str(),
             crate::host::guest_text::shown(&notify_id),
             crate::host::guest_text::shown(&title),
             is_visible,
-            may_interrupt,
             cue_played
         );
         true
     }
 
-    /// Whether this notification needs an intentional human response rather
-    /// than ordinary review. Choice and input notifications always need a path
-    /// back to their producer; a required message is an explicit prompt too.
-    pub(crate) fn notification_requires_response(n: &PendingNotification) -> bool {
-        n.required || !matches!(n.kind, plexi_protocol::NotifyKind::Message)
-    }
-
-    /// The one decision-interruption policy for a notification. Informational
-    /// messages deliberately stay in the queue and update its badges; only
-    /// visible decisions open the review modal. Gates, in order:
-    ///   1. Visibility — Global always; Window/Context only when the source
-    ///      matches the active window/context (and the entry is not snoozed).
-    ///   2. focus_mode off — the global mute gate.
-    ///   3. the notification requires a response.
-    ///
-    /// A notification that fails either gate still queues and only updates the
-    /// badge.
-    pub(crate) fn notification_may_interrupt(&self, n: &PendingNotification) -> bool {
-        self.notification_is_visible(n)
-            && !self.notifications_focus_mode
-            && Self::notification_requires_response(n)
-    }
-
-    /// Optional sound is an arrival cue, not a modal takeover. Visible
-    /// informational messages therefore remain audible when configured while
-    /// continuing to arrive quietly in the review queue.
+    /// Optional sound is an arrival cue. Visible informational messages
+    /// therefore remain audible when configured while continuing to arrive
+    /// quietly in the review queue.
     fn notification_may_play_cue(&self, n: &PendingNotification) -> bool {
         self.notification_is_visible(n) && !self.notifications_focus_mode
     }
@@ -835,14 +788,9 @@ impl PlexiApp {
 
     // ── Notification-queue helpers ──────────────────────────────────────────
     //
-    // The notification modal tracks the currently-displayed entry by
-    // `notify_id`, not by index. These helpers centralise the
-    // selection logic so callers can't accidentally reach
-    // past the end of the Vec or pick by stale offset.
-    //
-    // Sort order: `required DESC, arrival-index ASC`. Arrival index is the
-    // entry's current position in `pending_notifications`, which reflects
-    // push order (we never reorder the Vec; dismissal removes by id).
+    // The queue is addressed by `notify_id`, never by index. Arrival order is
+    // the entry's position in `pending_notifications` (we never reorder the
+    // Vec; dismissal removes by id).
     //
     // Visibility by scope:
     //   Window  — only when source_context == active context (default; most restrictive).
@@ -895,50 +843,10 @@ impl PlexiApp {
             .is_some_and(|deliver_after| deliver_after > std::time::Instant::now())
     }
 
-    /// Return ids of all *visible* notifications (for the current context),
-    /// ordered by (required desc, arrival asc). Empty Vec when none visible.
-    pub(crate) fn sorted_notification_ids(&self) -> Vec<String> {
-        let mut indexed: Vec<(usize, bool, &str)> = self
-            .pending_notifications
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| self.notification_is_visible(n))
-            .map(|(i, n)| (i, n.required, n.notify_id.as_str()))
-            .collect();
-        // Required notifications stay first; otherwise the oldest arrival wins.
-        indexed.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        indexed
-            .into_iter()
-            .map(|(_, _, id)| id.to_string())
-            .collect()
-    }
-
-    /// Return the first *visible* notification by required then arrival order.
-    pub(crate) fn select_next_notification(&self) -> Option<String> {
-        self.sorted_notification_ids().into_iter().next()
-    }
-
-    /// Revalidate the pinned queue id whenever the modal is about to render.
-    /// A context/window switch can leave a still-existing id outside the
-    /// current visibility scope; existence alone is not a valid selection.
-    #[cfg(test)]
-    pub(crate) fn revalidate_notification_selection(&mut self) {
-        let current_is_visible = self.current_notify_id.as_ref().is_some_and(|id| {
-            self.pending_notifications
-                .iter()
-                .find(|notification| notification.notify_id == *id)
-                .is_some_and(|notification| self.notification_is_visible(notification))
-        });
-        if !current_is_visible {
-            self.current_notify_id = self.select_next_notification();
-        }
-    }
-
     /// Check every pending notification for expiry. For each that has exceeded
     /// its `timeout_secs`, deliver a `NotifyAction` dismiss event and remove it.
-    /// Also wakes snoozed notifications whose `deliver_after` has elapsed and
-    /// auto-reopens the modal when one may interrupt. Called once per
-    /// second from `update()`.
+    /// Also wakes snoozed notifications whose `deliver_after` has elapsed.
+    /// Called once per second from `update()`.
     pub(crate) fn tick_notification_timeouts(&mut self) {
         let now = std::time::Instant::now();
         let mut expired_ids: Vec<String> = Vec::new();
@@ -962,17 +870,6 @@ impl PlexiApp {
                     expired_ids.push(n.notify_id.clone());
                 }
             }
-        }
-        // A wake is a second arrival for interruption purposes, so it takes
-        // the same single decision as enqueue — a snoozed notification from an
-        // inactive context no longer reopens the modal where it isn't visible.
-        let woken_notification_may_interrupt = self
-            .pending_notifications
-            .iter()
-            .filter(|n| woken_ids.contains(&n.notify_id))
-            .any(|n| self.notification_may_interrupt(n));
-        if woken_notification_may_interrupt && self.current_notify_id.is_none() {
-            self.current_notify_id = self.select_next_notification();
         }
         if !woken_ids.is_empty() {
             self.sync_attention_queue();
@@ -1006,11 +903,6 @@ impl PlexiApp {
                     host_action: None,
                 }];
                 self.dispatch_notify_action_cmds(cmds);
-            }
-            // If this was the pinned notification, clear it so the next highest
-            // becomes current on the next frame.
-            if self.current_notify_id.as_deref() == Some(&n.notify_id) {
-                self.current_notify_id = None;
             }
         }
         if !expired_ids.is_empty() {
@@ -1134,95 +1026,10 @@ impl PlexiApp {
                 crate::host::guest_text::shown(&n.notify_id),
                 crate::host::guest_text::shown(&n.title)
             );
-            if self.current_notify_id.as_deref() == Some(&n.notify_id) {
-                self.current_notify_id = None;
-            }
         }
 
         self.save_notifications();
         self.sync_attention_queue();
-    }
-
-    /// True when `pane_id` is a pane a person would actually be looking at
-    /// right now: it sits in the currently-displayed context of the
-    /// currently-focused window. This is a *layout* predicate — it does not
-    /// consult focus, keyboard input, or paint/occlusion state, so it answers
-    /// the same way on a hidden/occluded frame as on a visible one.
-    ///
-    /// `pane_id == 0` (CLI-raised notifications have no origin pane) is
-    /// always out of view — there is no pane to resurface toward.
-    pub(crate) fn pane_is_in_view(&self, pane_id: u64) -> bool {
-        if pane_id == 0 {
-            return false;
-        }
-        let win = &self.windows[self.active_window];
-        if win.context_id != self.router.active().context_id {
-            return false;
-        }
-        if let Some(zoomed_tile) = win.zoomed_pane {
-            // Zoomed fullscreen hides every sibling pane from view — only the
-            // zoomed pane itself counts.
-            return Self::find_pane_in_tile(&win.tree, zoomed_tile) == Some(pane_id);
-        }
-        let Some(root) = win.tree.root else {
-            return false;
-        };
-        crate::spatial::tiling::collect_pane_ids_spatial(&win.tree.tiles, root).contains(&pane_id)
-    }
-
-    /// Resurface any notification whose origin pane has just come into view
-    /// (a rising edge on `pane_is_in_view`). Called once per frame from
-    /// `update_preamble`, which runs from `App::logic` — this must never move
-    /// into a `ui`-only path, or a hidden/occluded host would never resurface
-    /// a notification for a pane the user just navigated to.
-    ///
-    /// One resurface per navigation-into-view: `origin_in_view` is the policy
-    /// state itself, not just a cache. It only re-fires after the pane leaves
-    /// view (edge goes low) and returns (edge goes high again), so an
-    /// explicit dismissal while the pane stays in view is final.
-    pub(crate) fn resurface_in_view_notifications(&mut self) {
-        // Read-only pass first — collecting rising-edge ids avoids mutating
-        // `self.pending_notifications` while borrowing `self` immutably for
-        // `pane_is_in_view` / `notification_may_interrupt`.
-        let mut rising_edges: Vec<(String, u64, bool)> = Vec::new();
-        for n in &self.pending_notifications {
-            let in_view = self.pane_is_in_view(n.sender_pane_id);
-            let rose = in_view && !n.origin_in_view;
-            rising_edges.push((n.notify_id.clone(), n.sender_pane_id, rose));
-        }
-
-        let active_window_id = self.windows[self.active_window].window_id;
-        let active_context_id = self.router.active().context_id;
-
-        for (notify_id, sender_pane_id, rose) in rising_edges {
-            let Some(pos) = self
-                .pending_notifications
-                .iter()
-                .position(|n| n.notify_id == notify_id)
-            else {
-                continue;
-            };
-            // Always track the latest in-view state, whether or not this pass
-            // fires a resurface.
-            let in_view = self.pane_is_in_view(sender_pane_id);
-            self.pending_notifications[pos].origin_in_view = in_view;
-
-            if !rose {
-                continue;
-            }
-            if !self.notification_may_interrupt(&self.pending_notifications[pos]) {
-                continue;
-            }
-
-            if self.current_notify_id.is_none() {
-                self.current_notify_id = Some(notify_id.clone());
-            }
-
-            log::info!(
-                "notify:resurface: notify_id={notify_id} title='{}' origin_pane={sender_pane_id} window_id={active_window_id} context_id={active_context_id}",
-                crate::host::guest_text::shown(&self.pending_notifications[pos].title), notify_id = crate::host::guest_text::shown(&notify_id)
-            );
-        }
     }
 }
 
