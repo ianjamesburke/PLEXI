@@ -130,6 +130,10 @@ struct ExternalWait {
     request_id: String,
     response_file: String,
     conversation_id: String,
+    /// The caller already got its one reply, the `waiting_for_permission`
+    /// ack. It reads the outcome by turn id, so the finished turn writes
+    /// nothing to this waiter.
+    acked: bool,
 }
 
 /// Isolated external turn that opened the desktop permission sheet.
@@ -4674,7 +4678,7 @@ impl AssistantView {
             .map(str::to_string)
             .or_else(|| waiters.first().map(|waiter| waiter.conversation_id.clone()));
         self.remember_external_outcome(turn_id, conversation_id.as_deref(), result);
-        for waiter in waiters {
+        for waiter in waiters.into_iter().filter(|waiter| !waiter.acked) {
             let body = match result {
                 Ok(text) => serde_json::json!({
                     "request_id": waiter.request_id,
@@ -4713,15 +4717,17 @@ impl AssistantView {
 
     fn release_external_waiters_for_turn(&mut self, turn_id: &str) {
         self.note_permission_wait(turn_id);
-        // Leave the waiter registered so the finished turn overwrites this
-        // file with the outcome. The first write is the fast acknowledgement.
-        let Some(waiters) = self.external_replies.get(turn_id) else {
+        // A reply stream takes one reply. The ack is that reply; the waiter
+        // stays registered, marked acked, so the turn's conversation id
+        // survives for the outcome that `--status-for` reads.
+        let Some(waiters) = self.external_replies.get_mut(turn_id) else {
             return;
         };
-        let files: Vec<(String, String)> = waiters
-            .iter()
-            .map(|waiter| (waiter.request_id.clone(), waiter.response_file.clone()))
-            .collect();
+        let mut files = Vec::new();
+        for waiter in waiters.iter_mut().filter(|waiter| !waiter.acked) {
+            waiter.acked = true;
+            files.push((waiter.request_id.clone(), waiter.response_file.clone()));
+        }
         for (request_id, response_file) in files {
             log::info!(
                 "assistant: external turn waiting for desktop approval request_id={request_id} turn_id={turn_id} pending_request_id={turn_id}"
@@ -4780,6 +4786,7 @@ impl AssistantView {
                 request_id: request_id.clone(),
                 response_file,
                 conversation_id: conversation_id.clone(),
+                acked: false,
             });
         log::info!(
             "assistant: external turn joined desktop conversation_id={conversation_id} request_id={request_id} turn_id={turn_id}"
@@ -4857,6 +4864,7 @@ impl AssistantView {
                 request_id: request_id.clone(),
                 response_file,
                 conversation_id: conversation_id.clone(),
+                acked: false,
             });
         log::info!(
             "assistant: isolated turn accepted request_id={request_id} turn_id={turn_id} conversation_id={conversation_id} messages={}",
