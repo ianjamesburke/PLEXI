@@ -27,6 +27,11 @@ pub(crate) fn action_args(
     Ok(args)
 }
 
+/// The most bytes a `Markdown` node may carry. Unlike a `Text` label, whose
+/// galley egui caches, markdown is parsed again on every frame it is drawn,
+/// so its size is bounded where the tree is admitted.
+pub(crate) const MAX_MARKDOWN_BYTES: usize = crate::host::guest_text::MAX_BLOCK_BYTES;
+
 pub(crate) fn admit(tree: &UiTree) -> Result<(), String> {
     let result = validate(tree);
     if let Err(reason) = &result {
@@ -54,6 +59,14 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 "ui tree node {} references a missing child",
                 node.id
             ));
+        }
+        if let UiNodeData::Markdown(markdown) = &node.data {
+            if markdown.text.len() > MAX_MARKDOWN_BYTES {
+                return Err(format!(
+                    "Markdown text is {} bytes; a Markdown node carries at most {MAX_MARKDOWN_BYTES}",
+                    markdown.text.len()
+                ));
+            }
         }
         if let UiNodeData::TextInput(input) = &node.data {
             if input.multiline && input.password {

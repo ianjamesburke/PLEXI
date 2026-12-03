@@ -537,3 +537,10 @@ def test_select_list_mutes_secondary_and_trailing_and_empty_state_uses_card_chro
     assert desc_nodes[0]["align"] == "center"
 
 
+
+
+def test_markdown_emits_its_source_text_unchanged():
+    from plexi_sdk.ui import Markdown
+
+    body = "## Scope\n- `ui.py` gains `Markdown`\n- [ ] Native fixture"
+    assert Markdown(body).to_node() == {"type": "markdown", "text": body}

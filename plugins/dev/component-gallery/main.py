@@ -34,6 +34,7 @@ from plexi_sdk.ui import (
     Icon,
     KeyValue,
     Label,
+    Markdown,
     Modal,
     Pagination,
     Progress,
@@ -207,6 +208,8 @@ def view():
                     ["Lin", "Editor", "invited"],
                     ["Sam", "Viewer", "active"]]),
         CodeBlock(code="def view():\n    return Column([...])", language="python"),
+        Markdown("## Task body\n\n- Bullets with `inline code`\n- [x] Task items\n"
+                 "- A [link](https://plexiapp.com) draws as text\n\n1. Numbered\n2. Lists"),
 
         Section("Media & misc"),
         Card(children=[

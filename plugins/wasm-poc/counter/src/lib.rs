@@ -8,9 +8,9 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
-    ListItem, RowNode, SelectList, StateSnapshot, TextInputNode, TextNode, TextTone, UiNodeData, UiTree,
-    ViewRoot,
+    Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
+    Justify, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
+    TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
 
 const INCREMENT_HANDLER: &str = "increment";
@@ -29,9 +29,29 @@ struct Counter {
     submitted: String,
     /// `chips` mode: the chips that are on, `None` in every other mode.
     chips: Option<Vec<&'static str>>,
+    markdown: bool,
 }
 
 const CHIPS: [&str; 3] = ["Running", "Ready", "Blocked"];
+
+/// `markdown` mode: a Stint task body, the same text node-click-probe shows.
+const TASK_BODY: &str = r#"## Scope
+
+- A `Markdown(text)` component in both SDKs and a matching WIT node, drawn through the host's shared markdown style so every plugin that shows a task body gets the same rendering.
+- Inert by construction: see [the spec](https://plexiapp.com/docs) and ![diagram](file:///etc/hosts), drawn as text.
+
+## Done When
+
+1. A test written first proves an image and a link open nothing.
+2. Oversized input is refused at admission.
+
+- [x] Python fixture
+- [ ] Native fixture
+
+```sh
+plexi pane state 3
+```
+"#;
 
 impl Counter {
     fn new() -> Self {
@@ -47,6 +67,7 @@ impl Counter {
             body: None,
             submitted: String::new(),
             chips: None,
+            markdown: false,
         }
     }
 
@@ -304,7 +325,22 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    fn markdown_tree(&mut self) -> UiTree {
+        self.next_id = 0;
+        let body = self.node("task-body", UiNodeData::Markdown(MarkdownNode { text: TASK_BODY.into() }));
+        let scroll = self.node("task-scroll", UiNodeData::Scroll(ScrollNode { child: body.id, horizontal: false }));
+        let root = self.node("root", UiNodeData::Column(ColumnNode {
+            children: vec![scroll.id], gap: 10.0,
+            align: Alignment::Stretch, justify: Justify::Start, grow: true,
+        }));
+        let root_id = root.id;
+        UiTree { root: root_id, nodes: vec![body, scroll, root] }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if self.markdown {
+            return self.markdown_tree();
+        }
         if let Some(on) = self.chips.clone() {
             return self.chips_tree(on);
         }
@@ -397,6 +433,7 @@ impl Guest for Component {
         unsafe {
             let mut counter = Counter::new();
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
+            counter.markdown = args.first().is_some_and(|arg| arg == "markdown");
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }

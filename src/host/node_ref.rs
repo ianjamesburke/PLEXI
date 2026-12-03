@@ -13,9 +13,10 @@
 //! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
-    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItem, ListItemNode, ListNode,
-    PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode,
-    SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode, TextInputNode, TextNode,
+    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItem, ListItemNode,
+    ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
+    SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode,
+    TextInputNode, TextNode,
 };
 use super::wasm_view::{Action, IndexedNode, UiNodeData, UiTree};
 use sha2::{Digest, Sha256};
@@ -762,6 +763,10 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
         UiNodeData::Spinner(SpinnerNode { label }) => {
             h.tag(18);
             h.str(label);
+        }
+        UiNodeData::Markdown(MarkdownNode { text }) => {
+            h.tag(25);
+            h.str(text);
         }
         UiNodeData::ViewRoot(root) => {
             h.tag(23);

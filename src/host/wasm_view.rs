@@ -158,6 +158,7 @@ impl UiTree {
                         .map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 UiNodeData::Text(t) => Some(t.text.clone()),
+                UiNodeData::Markdown(m) => Some(m.text.clone()),
                 UiNodeData::Button(b) => Some(b.label.clone()),
                 UiNodeData::Badge(b) => Some(b.text.clone()),
                 UiNodeData::Table(t) if !t.columns.is_empty() => Some(t.columns.join("\n")),
@@ -199,6 +200,7 @@ pub(crate) fn children(data: &UiNodeData) -> &[u32] {
         | UiNodeData::SurfaceHeader(_)
         | UiNodeData::FooterKeys(_)
         | UiNodeData::Spinner(_)
+        | UiNodeData::Markdown(_)
         | UiNodeData::SelectList(_)
         | UiNodeData::TableRow(_) => &[],
     }

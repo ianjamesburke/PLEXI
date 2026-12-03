@@ -148,6 +148,7 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
             "type": "Pinned", "edge": format!("{:?}", p.edge).to_ascii_lowercase(), "child": p.child
         }),
         UiNodeData::Spinner(s) => serde_json::json!({"type": "Spinner", "label": s.label}),
+        UiNodeData::Markdown(m) => serde_json::json!({"type": "Markdown", "text": m.text}),
     };
     serde_json::json!({"id": node.id, "key": node.key, "data": data})
 }
@@ -1034,6 +1035,7 @@ fn describe_node(node: &crate::host::wasm_view::IndexedNode) -> String {
         UiNodeData::FooterKeys(_) => ("FooterKeys", None),
         UiNodeData::Pinned(_) => ("Pinned", None),
         UiNodeData::Spinner(s) => ("Spinner", Some(s.label.as_str())),
+        UiNodeData::Markdown(m) => ("Markdown", Some(m.text.as_str())),
     };
     match text.filter(|text| !text.is_empty()) {
         Some(text) => format!("{kind} \"{}\"", clip_text(text)),
@@ -1095,6 +1097,7 @@ fn layout_findings(
         };
         let paints = match &node.data {
             UiNodeData::Text(t) => !t.text.trim().is_empty(),
+            UiNodeData::Markdown(m) => !m.text.trim().is_empty(),
             UiNodeData::Button(_)
             | UiNodeData::TextInput(_)
             | UiNodeData::Badge(_)

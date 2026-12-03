@@ -503,6 +503,11 @@ interface types {
 
     record spinner-node { label: string }
 
+    // A markdown string the host draws: headings, paragraphs, lists, task
+    // items, emphasis, inline and fenced code. Inert: images never load and
+    // links draw as plain text with no navigation.
+    record markdown-node { text: string }
+
     record space-node { size: f32, grow: bool }
 
     record canvas-rect {
@@ -589,6 +594,7 @@ interface types {
         table-row(table-row-node),
         view-root(view-root),
         select-list(select-list),
+        markdown(markdown-node),
     }
 
     record indexed-node {

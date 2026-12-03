@@ -1832,3 +1832,62 @@ fn selected_button_chips_report_state_and_toggle_in_both_runtimes() {
         );
     }
 }
+
+/// The source text of every `markdown` node `plexi pane state` reports.
+fn markdown_sources(h: &mut PlexiUiHarness, pane: u64) -> Vec<String> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "markdown")
+            .filter_map(|node| node.label)
+            .collect()
+    })
+}
+
+/// Stint 1995: both runtimes send the same task body as a `Markdown` node;
+/// pane state reports its source text and the host draws it as markdown, with
+/// the link and image as plain text.
+#[test]
+fn markdown_task_body_reports_source_and_draws_in_both_runtimes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    for native in [true, false] {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let args = vec!["markdown".to_owned()];
+        let pane = if native {
+            h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+        } else {
+            h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+        }
+        .expect("open the markdown fixture through its pane runtime");
+        h.wait_for_view_frame(pane, Duration::from_secs(15))
+            .expect("first markdown frame");
+        h.run_steps(3);
+        let reported = markdown_sources(&mut h, pane);
+        assert_eq!(reported.len(), 1, "native={native}: one markdown node");
+        assert!(
+            reported[0].starts_with("## Scope\n"),
+            "native={native}: source text"
+        );
+        for drawn in [
+            "Scope",
+            "Done When",
+            "Python fixture",
+            "the spec",
+            "diagram",
+        ] {
+            h.harness().get_by_label(drawn);
+        }
+        sources.extend(reported);
+    }
+    assert_eq!(
+        sources[0], sources[1],
+        "both runtimes carry the same task body"
+    );
+}
