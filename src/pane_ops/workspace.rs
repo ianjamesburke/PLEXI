@@ -37,7 +37,7 @@ pub(crate) struct NewContextTiming {
 ///
 /// Idempotent — skips if the channel dir already has workspace.toml.
 /// Non-fatal — logs warn on failure but never prevents the root from being set.
-/// Ensure `<root>/.plexi/.gitignore` covers `app_states/` so a user can never
+/// Ensure `<root>/.plexi/.gitignore` covers `plugin_states/` so a user can never
 /// accidentally commit their plugin state with a project (standing ruling: plugin
 /// state is personal, single-user, local data). Idempotent; preserves any
 /// existing user rules. Every path that creates or rewrites a context root
@@ -45,7 +45,7 @@ pub(crate) struct NewContextTiming {
 pub(super) fn ensure_context_state_ignore(root: &std::path::Path) {
     if let Err(error) = crate::workspace::secrets::ensure_plugin_state_gitignore(root) {
         log::warn!(
-            "could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
+            "could not ensure {}/.plexi/.gitignore covers plugin_states/: {error}",
             root.display()
         );
     }
@@ -2595,7 +2595,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(neutral_dir.join(".gitignore")).expect("read gitignore"),
-            "# user rule\nbuild/\napp_states/\n"
+            "# user rule\nbuild/\nplugin_states/\n"
         );
     }
 }

@@ -643,23 +643,17 @@ scopes = ["global", "context"]
 ```
 
 Omitting `[state]` gives `["global"]`. The host owns path construction:
-`global` state lives in `~/.plexi/app_states/<plugin_id>.<ext>` (channel-neutral,
-cross-project), `context` state in `<context_root>/.plexi/app_states/`,
+`global` state lives in `~/.plexi/plugin_states/<plugin_id>.json` (channel-neutral,
+cross-project), `context` state in `<context_root>/.plexi/plugin_states/`,
 resolved against the pane's context root at call time — so
 `plexi context set-root` immediately redirects where context-scoped state
 lands. Context-scoped state is gitignored by the host (`.plexi/.gitignore`
-gains `app_states/` automatically): plugin state is personal, single-user, local
+gains `plugin_states/` automatically): plugin state is personal, single-user, local
 data — never committed. An unknown or empty scope list fails install loudly.
 
-`[state] format` selects the on-disk shape: `"json"` (default, `.json`
-extension) or `"markdown"` (`.md`). Markdown keeps the host format-blind:
-your state must carry the whole document as a string under the single key
-`document` — `PersistState({"document": text})` writes those bytes verbatim
-(a non-string `document` is a loud error and nothing is written), and reads
-arrive back as `{"document": "<file text>"}`. For checklist documents use
-the blessed codec in `plexi_sdk.state_format` (`ChecklistItem`,
-`parse_checklist`, `render_checklist`): tolerant reader, canonical writer.
-An unknown format fails install loudly.
+Plugin state is always one JSON object per scope. Keep text, such as a
+Markdown document, as a string value inside it. A manifest that still declares
+`[state] format` is refused at install with the fix.
 
 The host and CLI share a directory lock and check the base revision before
 atomically replacing a state file. Older Plexi builds and ordinary editors

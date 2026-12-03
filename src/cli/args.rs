@@ -2708,7 +2708,7 @@ pub enum PaneResultCmd {
 
 #[derive(Subcommand)]
 pub enum PluginStateCmd {
-    /// Print a plugin's current state document to stdout.
+    /// Print a plugin's current state, a JSON object, to stdout.
     ///
     /// Use --json to return the document as a string alongside its revision.
     Get {
@@ -2719,7 +2719,7 @@ pub enum PluginStateCmd {
         #[arg(long, value_parser = ["global", "context"])]
         scope: Option<String>,
     },
-    /// Replace a plugin's state document, reading from a file or stdin.
+    /// Replace a plugin's state with a JSON object, reading from a file or stdin.
     Set {
         /// Plugin id (from `plexi plugin list`)
         plugin: String,

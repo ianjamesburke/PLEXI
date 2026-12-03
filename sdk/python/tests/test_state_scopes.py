@@ -126,22 +126,22 @@ def test_todo_write_error_restores_the_durable_checklist(monkeypatch):
 
     todo = Path(__file__).resolve().parents[3] / "plugins/todo/todo.py"
     runtime = _v3_runtime.PluginRuntime(todo)
-    unchecked = "- [ ] buy milk\n"
+    unchecked = {"items": [{"id": "0000beef", "text": "buy milk", "done": False}]}
     runtime._handle_init({
         "protocol": "pgap/5",
         "state_scopes": ["context"],
-        "states": {"context": {"document": unchecked}},
+        "states": {"context": unchecked},
     })
     runtime._apply_effects([SetState({"draft": "pane only"})])
-    runtime._handle_key_events({"events": [{"key": "space", "pressed": True}]})
-    assert runtime._module._items() == [{"text": "buy milk", "done": True}]
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000beef"))
+    assert runtime._module._items() == [{"id": "0000beef", "text": "buy milk", "done": True}]
 
     observed = []
     todo_update = runtime._module.update
 
     def update(event):
         if isinstance(event, events.StateChanged):
-            observed.append((event.values["document"], state.get("document")))
+            observed.append((event.values["items"], state.get("items")))
         return todo_update(event)
 
     runtime._module.update = update
@@ -151,10 +151,10 @@ def test_todo_write_error_restores_the_durable_checklist(monkeypatch):
         "error": "state directory is busy",
         "save_id": _find_events(messages, "save_plugin_state")[0]["save_id"],
         "state_generation": 0,
-        "payload": {"document": unchecked},
+        "payload": unchecked,
     })
-    assert observed == [(unchecked, unchecked)]
-    assert runtime._module._items() == [{"text": "buy milk", "done": False}]
+    assert observed == [(unchecked["items"], unchecked["items"])]
+    assert runtime._module._items() == [{"id": "0000beef", "text": "buy milk", "done": False}]
     assert state.get("draft") == "pane only"
 
 
@@ -227,6 +227,13 @@ def test_undeclared_scope_never_persists(tmp_path):
         proc.kill()
 
 
+def _todo(a_done: bool, b_done: bool) -> dict:
+    return {"items": [
+        {"id": "0000000a", "text": "A", "done": a_done},
+        {"id": "0000000b", "text": "B", "done": b_done},
+    ]}
+
+
 def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     from plexi_sdk import events, state, tools
     from plexi_sdk import _v3_runtime
@@ -236,11 +243,11 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     monkeypatch.setattr(_v3_runtime, "_emit", messages.append)
     todo = Path(__file__).resolve().parents[3] / "plugins/todo/todo.py"
     runtime = _v3_runtime.PluginRuntime(todo)
-    initial = "- [ ] A\n- [ ] B\n"
+    initial = _todo(False, False)
     runtime._handle_init({
         "protocol": "pgap/5",
         "state_scopes": ["context"],
-        "states": {"context": {"document": initial}},
+        "states": {"context": initial},
         "state_bindings": {"context": "binding"},
         "state_revisions": {"context": "initial"},
         "state_generations": {"context": 3},
@@ -254,45 +261,43 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
         return update(event)
 
     runtime._module.update = record
-    runtime._dispatch(events.KeyEvent("space"))
-    runtime._dispatch(events.KeyEvent("down"))
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000a"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000b"))
     saves = _find_events(messages, "save_plugin_state")
     assert len(saves) == 2
     assert saves[0]["expected_revision"] == saves[1]["expected_revision"] == "initial"
-    assert saves[0]["payload"] == {"document": "- [x] A\n- [ ] B\n"}
+    assert saves[0]["payload"] == _todo(True, False)
     assert saves[1]["predecessor_save_id"] == saves[0]["save_id"]
 
     def reply(save, source, document, generation, revision, error=None):
         runtime._handle_state_changed({
             "scope": "context", "binding": "binding", "source": source,
             "save_id": save["save_id"], "error": error, "revision": revision,
-            "state_generation": generation, "payload": {"document": document},
+            "state_generation": generation, "payload": document,
         })
 
     reply(saves[0], "write_error", initial, 3, "initial", "disk full")
     assert [event.source for event in outcomes] == ["write_error"]
-    assert state.get("document") == initial
+    assert state.get("items") == initial["items"]
 
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000b"))
     retry = _find_events(messages, "save_plugin_state")[-1]
     assert "predecessor_save_id" not in retry
     reply(saves[1], "conflict", initial, 3, "initial", "previous save failed")
     assert [event.source for event in outcomes] == ["write_error", "conflict"]
-    assert outcomes[1].attempted == {"document": "- [x] A\n- [x] B\n"}
-    second_saved = "- [ ] A\n- [x] B\n"
+    assert outcomes[1].attempted == _todo(True, True)
+    second_saved = _todo(False, True)
     assert retry["expected_revision"] == "initial"
-    assert retry["payload"] == {"document": second_saved}
+    assert retry["payload"] == second_saved
     reply(retry, "saved", second_saved, 4, "saved")
     reply(saves[0], "write_error", initial, 3, "initial", "disk full")
     assert len(outcomes) == 3
-    assert state.get("document") == second_saved
+    assert state.get("items") == second_saved["items"]
 
-    runtime._dispatch(events.KeyEvent("up"))
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000a"))
     next_save = _find_events(messages, "save_plugin_state")[-1]
     assert next_save["expected_revision"] == "saved"
-    assert next_save["payload"] == {"document": "- [x] A\n- [x] B\n"}
+    assert next_save["payload"] == _todo(True, True)
 
 
 def test_busy_result_resolves_by_id_and_keeps_earlier_optimistic_save(tmp_path, monkeypatch):

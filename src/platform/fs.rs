@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn atomic_write_leaves_no_temp_residue() {
         let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("app_states").join("todo.json");
+        let path = dir.path().join("plugin_states").join("todo.json");
         atomic_write(&path, b"{\"k\":1}").expect("atomic write");
         assert_eq!(std::fs::read(&path).expect("read back"), b"{\"k\":1}");
         let residue: Vec<_> = std::fs::read_dir(path.parent().unwrap())

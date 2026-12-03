@@ -10,7 +10,6 @@ placement = "split_right"
 
 [state]
 scopes = ["context"]
-format = "markdown"
 
 [marketplace]
 visibility = "public"
@@ -21,7 +20,7 @@ publisher = "plexi"
 id = "todo"
 name = "Todo"
 version = "0.1.0"
-description = "Context-scoped todo list, backed by a markdown checklist file a human or agent can edit directly."
+description = "Context-scoped todo list, stored as JSON a human or agent can edit directly."
 
 [plugin.capabilities]
 capabilities = []

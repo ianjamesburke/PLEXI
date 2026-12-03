@@ -4,7 +4,7 @@
 //! including between the revision check and atomic rename.
 
 use super::state_scope::{
-    assert_within_scope, resolve_existing_prefix, state_file, StateFormat, StateScope, UserDataKind,
+    assert_within_scope, resolve_existing_prefix, state_file, StateScope, UserDataKind,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
@@ -42,7 +42,9 @@ impl std::str::FromStr for Revision {
             .and_then(|digest| URL_SAFE_NO_PAD.decode(digest).ok())
             .and_then(|digest| digest.try_into().ok())
             .map(Self::Present)
-            .ok_or("invalid expected revision. Use the revision from `plexi plugin state get --json`")
+            .ok_or(
+                "invalid expected revision. Use the revision from `plexi plugin state get --json`",
+            )
     }
 }
 
@@ -66,25 +68,23 @@ pub(crate) enum CommitError {
 pub(crate) struct PluginState {
     pub(crate) path: PathBuf,
     pub(crate) scope: StateScope,
-    pub(crate) format: StateFormat,
     context_root: PathBuf,
     directory: PathBuf,
 }
 
 impl PluginState {
+    /// Resolve `plugin_id`'s state file in `scope`.
     pub(crate) fn resolve(
         scope: StateScope,
         plugin_id: &str,
-        format: StateFormat,
         context_root: &Path,
     ) -> Result<Self, String> {
-        let path = state_file(scope, plugin_id, format, context_root)?;
+        let path = state_file(scope, plugin_id, context_root)?;
         let directory =
             assert_within_scope(&path, scope, UserDataKind::PluginStates, context_root)?;
         Ok(Self {
             path,
             scope,
-            format,
             context_root: context_root.to_path_buf(),
             directory,
         })
@@ -159,7 +159,7 @@ impl PluginState {
 
     /// Success means the temporary file synced and its rename succeeded.
     pub(crate) fn commit(&self, expected: Revision, bytes: &[u8]) -> Result<Revision, CommitError> {
-        decode(bytes, self.format).map_err(CommitError::Failed)?;
+        decode(bytes).map_err(CommitError::Failed)?;
         self.check_parent().map_err(CommitError::Failed)?;
         let parent = self.directory();
         fs::create_dir_all(parent).map_err(|error| {
@@ -342,45 +342,24 @@ pub(crate) fn warn_unsettled_saves() {
 fn ensure_context_gitignore(root: &Path) {
     if let Err(error) = crate::workspace::secrets::ensure_plugin_state_gitignore(root) {
         log::warn!(
-            "plugin_state: ensure {}/.plexi/.gitignore covers app_states/: {error}",
+            "plugin_state: ensure {}/.plexi/.gitignore covers plugin_states/: {error}",
             root.display()
         );
     }
 }
 
-pub(crate) fn encode(values: &Map<String, Value>, format: StateFormat) -> Result<Vec<u8>, String> {
-    match format {
-        StateFormat::Json => serde_json::to_vec_pretty(values)
-            .map_err(|error| format!("serialize state JSON: {error}")),
-        StateFormat::Markdown => match values.get("document") {
-            Some(Value::String(document)) => Ok(document.as_bytes().to_vec()),
-            Some(other) => Err(format!(
-                "markdown state requires a string 'document' value, got {}",
-                value_kind(other)
-            )),
-            None => Err("markdown state requires a 'document' key carrying the file text".into()),
-        },
-    }
+pub(crate) fn encode(values: &Map<String, Value>) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(values).map_err(|error| format!("serialize state JSON: {error}"))
 }
 
-pub(crate) fn decode(bytes: &[u8], format: StateFormat) -> Result<Map<String, Value>, String> {
-    match format {
-        StateFormat::Json => match serde_json::from_slice::<Value>(bytes) {
-            Ok(Value::Object(state)) => Ok(state),
-            Ok(other) => Err(format!(
-                "state file is not a JSON object (got {})",
-                value_kind(&other)
-            )),
-            Err(error) => Err(format!("parse state JSON: {error}")),
-        },
-        StateFormat::Markdown => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|error| format!("markdown state is not valid UTF-8: {error}"))?;
-            Ok(Map::from_iter([(
-                "document".into(),
-                Value::String(text.into()),
-            )]))
-        }
+pub(crate) fn decode(bytes: &[u8]) -> Result<Map<String, Value>, String> {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(state)) => Ok(state),
+        Ok(other) => Err(format!(
+            "state file is not a JSON object (got {})",
+            value_kind(&other)
+        )),
+        Err(error) => Err(format!("parse state JSON: {error}")),
     }
 }
 
@@ -411,13 +390,7 @@ pub(crate) mod tests {
     #[test]
     fn state_read_follows_a_symlinked_filename() {
         let root = tempfile::tempdir().unwrap();
-        let resource = PluginState::resolve(
-            StateScope::Context,
-            "test.link",
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
+        let resource = PluginState::resolve(StateScope::Context, "test.link", root.path()).unwrap();
         let parent = resource.path.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
         let target = parent.join("target.json");
@@ -437,14 +410,9 @@ pub(crate) mod tests {
     fn state_refuses_a_symlinked_scope_directory_escape() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let resource = PluginState::resolve(
-            StateScope::Context,
-            "test.escape",
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
-        fs::create_dir(outside.path().join("app_states")).unwrap();
+        let resource =
+            PluginState::resolve(StateScope::Context, "test.escape", root.path()).unwrap();
+        fs::create_dir(outside.path().join("plugin_states")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join(".plexi")).unwrap();
 
         assert!(resource.read().is_err());
@@ -452,7 +420,25 @@ pub(crate) mod tests {
             resource.commit(Revision::Missing, b"{}"),
             Err(CommitError::Failed(_))
         ));
-        assert!(!outside.path().join("app_states/test.escape.json").exists());
+        assert!(!outside
+            .path()
+            .join("plugin_states/test.escape.json")
+            .exists());
+    }
+
+    #[test]
+    fn resolve_refuses_a_symlinked_plugin_states_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let plexi = root.path().join(".plexi");
+        fs::create_dir_all(&plexi).unwrap();
+        std::os::unix::fs::symlink(outside.path(), plexi.join("plugin_states")).unwrap();
+
+        assert!(PluginState::resolve(StateScope::Context, "x", root.path()).is_err());
+        assert!(
+            fs::read_dir(outside.path()).unwrap().next().is_none(),
+            "nothing may be written through the symlink"
+        );
     }
 
     #[test]
@@ -516,13 +502,7 @@ pub(crate) mod tests {
     #[test]
     fn commit_waits_for_a_held_directory_lock() {
         let root = tempfile::tempdir().unwrap();
-        let resource = PluginState::resolve(
-            StateScope::Context,
-            "test.lock",
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
+        let resource = PluginState::resolve(StateScope::Context, "test.lock", root.path()).unwrap();
         let parent = resource.path.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
         let held = hold_directory_lock(parent);
@@ -624,13 +604,8 @@ pub(crate) mod tests {
     #[test]
     fn simultaneous_commits_from_the_same_revision_have_one_winner() {
         let root = tempfile::tempdir().unwrap();
-        let resource = PluginState::resolve(
-            StateScope::Context,
-            "test.state",
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
+        let resource =
+            PluginState::resolve(StateScope::Context, "test.state", root.path()).unwrap();
         let expected = resource.read().unwrap().revision;
         let barrier = Barrier::new(2);
         let first = br#"{"writer":1}"#;

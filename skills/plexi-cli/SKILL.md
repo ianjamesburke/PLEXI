@@ -498,8 +498,8 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi plugin test`: Run a plugin's PluginHarness tests with `uv run --with pytest pytest tests/`
 - `plexi plugin info`: Show details about an installed plugin: manifest fields and tool status
 - `plexi plugin state`: Read or replace a file-backed plugin's state document
-- `plexi plugin state get`: Print a plugin's current state document to stdout
-- `plexi plugin state set`: Replace a plugin's state document, reading from a file or stdin
+- `plexi plugin state get`: Print a plugin's current state, a JSON object, to stdout
+- `plexi plugin state set`: Replace a plugin's state with a JSON object, reading from a file or stdin
 - `plexi plugin guide`: Read the plugin authoring guide this build carries
 - `plexi plugin init`: Create a new plugin from a template, or adopt an existing plugin directory
 - `plexi plugin validate`: Check a Plexi plugin directory or .plexipkg package for errors before publishing or installing

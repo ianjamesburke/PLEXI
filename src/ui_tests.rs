@@ -864,14 +864,43 @@ mod tests {
         }
     }
 
-    fn open_seeded_todo(initial: &str) -> (PlexiUiHarness, PaneId, std::path::PathBuf) {
-        use crate::host::state_scope::{state_file, StateFormat, StateScope};
+    /// A Todo state file holding `items` as (text, done) pairs.
+    fn todo_json(items: &[(&str, bool)]) -> String {
+        let items: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(index, (text, done))| {
+                serde_json::json!({"id": format!("{index:08x}"), "text": text, "done": done})
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({ "items": items })).unwrap()
+    }
+
+    /// The (text, done) pairs in a Todo state file, ids aside.
+    fn todo_items(file: &Path) -> Vec<(String, bool)> {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        state["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["text"].as_str().unwrap().to_string(),
+                    item["done"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn open_seeded_todo(initial: &[(&str, bool)]) -> (PlexiUiHarness, PaneId, std::path::PathBuf) {
+        use crate::host::state_scope::{state_file, StateScope};
 
         let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
         let root = h.workspace_root().to_path_buf();
-        let file = state_file(StateScope::Context, "todo", StateFormat::Markdown, &root).unwrap();
+        let file = state_file(StateScope::Context, "todo", &root).unwrap();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, initial).unwrap();
+        std::fs::write(&file, todo_json(initial)).unwrap();
         h.with_app_mut(|app| {
             let context = app.windows[app.active_window].context_id;
             app.set_context_root(root, Some(context));
@@ -950,7 +979,7 @@ mod tests {
     fn todo_failed_add_with_new_typing(screenshot: Option<&str>) {
         use crate::host::plugin_state::tests::hold_directory_lock;
 
-        let (mut h, pane, file) = open_seeded_todo("- [ ] Existing item\n");
+        let (mut h, pane, file) = open_seeded_todo(&[("Existing item", false)]);
         let held = hold_directory_lock(file.parent().unwrap());
         injected(&mut h, key_tap(egui::Key::A));
         wait_for_todo_label(&mut h, "Cancel");
@@ -966,7 +995,7 @@ mod tests {
         edit.push(egui::Event::Text("Call Sam".into()));
         injected(&mut h, edit);
         wait_for_todo_draft(&mut h, pane, "Call Sam");
-        let winner = "- [x] Existing item\n";
+        let winner = todo_json(&[("Existing item", true)]);
         crate::platform::fs::atomic_write(&file, winner.as_bytes()).unwrap();
         held.release();
 
@@ -984,48 +1013,50 @@ mod tests {
         h.harness().get_by_label("Retry").click();
         wait_for_todo_label(&mut h, "Buy milk");
         wait_for_todo_draft(&mut h, pane, "Call Sam");
-        wait_for_todo_document(&file, "- [x] Existing item\n- [ ] Buy milk\n");
+        wait_for_todo_document(&file, &[("Existing item", true), ("Buy milk", false)]);
     }
 
     #[test]
     fn todo_toggle_and_add_commit_after_pane_closes() {
         use crate::host::plugin_state::tests::hold_directory_lock;
 
-        let (mut h, pane, file) = open_seeded_todo("- [ ] Existing item\n");
+        let (mut h, pane, file) = open_seeded_todo(&[("Existing item", false)]);
         let held = hold_directory_lock(file.parent().unwrap());
-        injected(&mut h, key_tap(egui::Key::Space));
-        wait_for_todo_label(&mut h, "done");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_todo_label(&mut h, "✓ Existing item");
         injected(&mut h, key_tap(egui::Key::A));
         wait_for_todo_label(&mut h, "Cancel");
         injected(&mut h, vec![egui::Event::Text("Buy milk".into())]);
         wait_for_todo_draft(&mut h, pane, "Buy milk");
         injected(&mut h, key_tap(egui::Key::Enter));
         wait_for_todo_label(&mut h, "Saving…");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "- [ ] Existing item\n"
-        );
+        assert_eq!(todo_items(&file), [("Existing item".to_string(), false)]);
         h.close_pane(pane).unwrap();
         held.release();
 
-        wait_for_todo_document(&file, "- [x] Existing item\n- [ ] Buy milk\n");
+        wait_for_todo_document(&file, &[("Existing item", true), ("Buy milk", false)]);
     }
 
-    fn wait_for_todo_document(file: &Path, expected: &str) {
+    fn wait_for_todo_document(file: &Path, expected: &[(&str, bool)]) {
         let deadline = Instant::now() + Duration::from_secs(2);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(text, done)| (text.to_string(), *done))
+            .collect();
         loop {
-            let document = std::fs::read_to_string(file).unwrap();
-            if document == expected {
+            let items = todo_items(file);
+            if items == expected {
                 break;
             }
-            assert!(Instant::now() < deadline, "Todo on disk: {document:?}");
+            assert!(Instant::now() < deadline, "Todo on disk: {items:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
     fn todo_add_with_locked_state(outcome: &str, screenshot: Option<&str>) {
         use crate::host::plugin_state::tests::hold_directory_lock;
-        use crate::host::state_scope::{state_file, StateFormat, StateScope};
+        use crate::host::state_scope::{state_file, StateScope};
         use std::os::unix::fs::PermissionsExt;
 
         #[track_caller]
@@ -1047,10 +1078,9 @@ mod tests {
         }
 
         const DRAFT: &str = "Keep this draft";
-        const DRAFT_BYTES: &str = "- [ ] Keep this draft\n";
         let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
         let root = h.workspace_root().to_path_buf();
-        let file = state_file(StateScope::Context, "todo", StateFormat::Markdown, &root).unwrap();
+        let file = state_file(StateScope::Context, "todo", &root).unwrap();
         let directory = file.parent().unwrap();
         std::fs::create_dir_all(directory).unwrap();
         h.with_app_mut(|app| {
@@ -1091,7 +1121,7 @@ mod tests {
         wait_for(&mut h, "Saving…");
         assert!(painted_texts(&mut h).iter().any(|(_, text)| text == DRAFT));
 
-        let winner = "- [x] Changed elsewhere\n";
+        let winner = todo_json(&[("Changed elsewhere", true)]);
         if outcome == "conflict" {
             // Model an editor that writes while the lock holder is active.
             crate::platform::fs::atomic_write(&file, winner.as_bytes()).unwrap();
@@ -1101,8 +1131,8 @@ mod tests {
         held.release();
 
         if outcome == "saved" {
-            wait_for(&mut h, "Add item");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), DRAFT_BYTES);
+            wait_for(&mut h, "Actions");
+            assert_eq!(todo_items(&file), [(DRAFT.to_string(), false)]);
         } else {
             wait_for(&mut h, "Retry");
             let reason = if outcome == "conflict" {
@@ -1125,11 +1155,11 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), winner);
             }
             injected(&mut h, key_tap(egui::Key::Enter));
-            wait_for(&mut h, "Add item");
+            wait_for(&mut h, "Actions");
             let document = std::fs::read_to_string(&file).unwrap();
             assert_eq!(document.matches(DRAFT).count(), 1);
             if outcome == "conflict" {
-                assert!(document.contains(winner));
+                assert!(todo_items(&file).contains(&("Changed elsewhere".to_string(), true)));
             }
         }
     }

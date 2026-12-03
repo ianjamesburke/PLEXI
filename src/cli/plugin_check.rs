@@ -24,7 +24,6 @@ pub(crate) fn python_launch_config(
         manifest
             .state_scopes()
             .map_err(|e| format!("manifest [state] scopes: {e}"))?,
-        manifest.state_format()?,
     ))
 }
 
@@ -38,12 +37,10 @@ pub(crate) fn python_launch_config_from_parts(
     capabilities: &[String],
     allowed_hosts: &[String],
     state_scopes: Vec<crate::host::state_scope::StateScope>,
-    state_format: crate::host::state_scope::StateFormat,
 ) -> PythonLaunchConfig {
     log::info!(
-        "plugin_check[{plugin_id}]: headless launch declares state scopes {:?} format {}",
-        state_scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        state_format.as_str()
+        "plugin_check[{plugin_id}]: headless launch declares state scopes {:?}",
+        state_scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>()
     );
     PythonLaunchConfig {
         plugin_id: plugin_id.to_string(),
@@ -69,7 +66,6 @@ pub(crate) fn python_launch_config_from_parts(
         // must be the manifest's. Headless runs never persist state; the
         // plugin-dir anchor only gives the scopes somewhere to resolve.
         state_scopes,
-        state_format,
         context_root: plugin_dir.to_path_buf(),
     }
 }

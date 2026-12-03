@@ -30,6 +30,14 @@ pub(super) fn render(
     let mut selected = old_key
         .as_ref()
         .and_then(|key| list.items.iter().position(|item| item.key == *key));
+    // The selected row was removed: the row that took its place (or the new
+    // last row) is selected, so the list is unselected only when it is empty.
+    if selected.is_none() && old_key.is_some() && !list.items.is_empty() {
+        selected = previous
+            .as_ref()
+            .and_then(|selection| selection.index)
+            .map(|index| index.min(list.items.len() - 1));
+    }
     let keyboard_owned = !sizing
         && match env.surface_key {
             Some(SurfaceKey::Pane(pane)) => {

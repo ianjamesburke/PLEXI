@@ -1767,136 +1767,126 @@ pub fn view_render(
     // A path is detected by prefix (./  ../  /) or by existing as a directory.
     // Path: more than one component (./foo, ../foo, /abs/path) OR an existing directory.
     // Using components() instead of prefix checks is portable across platforms.
-    let (
-        plugin_id,
-        plugin_dir,
-        plugin_bin,
-        capabilities,
-        allowed_hosts,
-        state_scopes,
-        state_format,
-    ) = if std::path::Path::new(plugin).components().count() > 1
-        || std::path::Path::new(plugin).is_dir()
-    {
-        let plugin_dir = match std::path::Path::new(plugin).canonicalize() {
-            Ok(p) => p,
-            Err(e) => {
-                log::warn!("view_render: could not resolve '{plugin}': {e}");
-                eprintln!("error: could not resolve '{plugin}': {e}");
+    let (plugin_id, plugin_dir, plugin_bin, capabilities, allowed_hosts, state_scopes) =
+        if std::path::Path::new(plugin).components().count() > 1
+            || std::path::Path::new(plugin).is_dir()
+        {
+            let plugin_dir = match std::path::Path::new(plugin).canonicalize() {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("view_render: could not resolve '{plugin}': {e}");
+                    eprintln!("error: could not resolve '{plugin}': {e}");
+                    return 1;
+                }
+            };
+            if !plugin_dir.is_dir() {
+                eprintln!("error: '{plugin}' is not a directory — expected a plugin directory containing manifest.toml");
                 return 1;
             }
-        };
-        if !plugin_dir.is_dir() {
-            eprintln!("error: '{plugin}' is not a directory — expected a plugin directory containing manifest.toml");
-            return 1;
-        }
-        let manifest_path = plugin_dir.join("manifest.toml");
-        let manifest_str = match std::fs::read_to_string(&manifest_path) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!(
-                    "view_render: no manifest.toml in {}: {e}",
-                    plugin_dir.display()
-                );
-                eprintln!("error: no manifest.toml in {}: {e}", plugin_dir.display());
-                eprintln!(
+            let manifest_path = plugin_dir.join("manifest.toml");
+            let manifest_str = match std::fs::read_to_string(&manifest_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(
+                        "view_render: no manifest.toml in {}: {e}",
+                        plugin_dir.display()
+                    );
+                    eprintln!("error: no manifest.toml in {}: {e}", plugin_dir.display());
+                    eprintln!(
                     "  Is this a Plexi plugin directory? Run `plexi plugin init <name>` to scaffold one."
                 );
-                return 1;
-            }
-        };
-        let manifest = match crate::app::registry::PluginManifest::parse(&manifest_str) {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!(
-                    "view_render: invalid manifest.toml in {}: {e}",
-                    plugin_dir.display()
-                );
-                eprintln!("error: invalid manifest.toml: {e}");
-                return 1;
-            }
-        };
-        if manifest.schema_version > crate::app::registry::MANIFEST_SCHEMA_VERSION {
-            eprintln!(
+                    return 1;
+                }
+            };
+            let manifest = match crate::app::registry::PluginManifest::parse(&manifest_str) {
+                Ok(m) => m,
+                Err(e) => {
+                    log::warn!(
+                        "view_render: invalid manifest.toml in {}: {e}",
+                        plugin_dir.display()
+                    );
+                    eprintln!("error: invalid manifest.toml: {e}");
+                    return 1;
+                }
+            };
+            if manifest.schema_version > crate::app::registry::MANIFEST_SCHEMA_VERSION {
+                eprintln!(
                 "error: manifest.toml schema_version {} is newer than supported (max {}); update Plexi to render this plugin",
                 manifest.schema_version,
                 crate::app::registry::MANIFEST_SCHEMA_VERSION
             );
-            return 1;
-        }
-        if let Err(error) = manifest
-            .contributes
-            .resolve_view(&manifest.plugin.id, &manifest.plugin.id)
-        {
-            eprintln!("error: {error}");
-            return 1;
-        }
-        let entry = plugin_dir.join(&manifest.plugin.entry);
-        if !entry.exists() {
-            eprintln!(
-                "error: plugin entry '{}' not found in {}",
-                manifest.plugin.entry,
-                plugin_dir.display()
-            );
-            return 1;
-        }
-        let state = manifest
-            .state_scopes()
-            .map_err(|e| format!("[state] scopes: {e}"))
-            .and_then(|scopes| Ok((scopes, manifest.state_format()?)));
-        let (state_scopes, state_format) = match state {
-            Ok(state) => state,
-            Err(e) => {
-                eprintln!("error: {}: {e}", manifest_path.display());
                 return 1;
             }
-        };
-        log::info!(
-            "view_render[{}]: loaded from path '{plugin}'",
-            manifest.plugin.id
-        );
-        (
-            manifest.plugin.id,
-            plugin_dir,
-            entry,
-            manifest.plugin.capabilities.capabilities,
-            manifest.plugin.capabilities.allowed_hosts,
-            state_scopes,
-            state_format,
-        )
-    } else {
-        // ID-based: registry lookup
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let registry = crate::app::registry::PluginRegistry::load(&cwd);
-        match registry.list().into_iter().find(|a| {
-            a.manifest.id == plugin || a.contributes.views.iter().any(|view| view.id == plugin)
-        }) {
-            Some(a) => {
-                if let Err(error) = a.contributes.resolve_view(&a.manifest.id, plugin) {
-                    eprintln!("error: {error}");
+            if let Err(error) = manifest
+                .contributes
+                .resolve_view(&manifest.plugin.id, &manifest.plugin.id)
+            {
+                eprintln!("error: {error}");
+                return 1;
+            }
+            let entry = plugin_dir.join(&manifest.plugin.entry);
+            if !entry.exists() {
+                eprintln!(
+                    "error: plugin entry '{}' not found in {}",
+                    manifest.plugin.entry,
+                    plugin_dir.display()
+                );
+                return 1;
+            }
+            let state_scopes = match manifest
+                .state_scopes()
+                .map_err(|e| format!("[state] scopes: {e}"))
+            {
+                Ok(state) => state,
+                Err(e) => {
+                    eprintln!("error: {}: {e}", manifest_path.display());
                     return 1;
                 }
-                let plugin_dir = a
-                    .bin_path
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| a.bin_path.clone());
-                (
-                    a.manifest.id.clone(),
-                    plugin_dir,
-                    a.bin_path.clone(),
-                    a.manifest.capabilities.capabilities.clone(),
-                    a.manifest.capabilities.allowed_hosts.clone(),
-                    a.state_scopes.clone(),
-                    a.state_format,
-                )
+            };
+            log::info!(
+                "view_render[{}]: loaded from path '{plugin}'",
+                manifest.plugin.id
+            );
+            (
+                manifest.plugin.id,
+                plugin_dir,
+                entry,
+                manifest.plugin.capabilities.capabilities,
+                manifest.plugin.capabilities.allowed_hosts,
+                state_scopes,
+            )
+        } else {
+            // ID-based: registry lookup
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let registry = crate::app::registry::PluginRegistry::load(&cwd);
+            match registry.list().into_iter().find(|a| {
+                a.manifest.id == plugin || a.contributes.views.iter().any(|view| view.id == plugin)
+            }) {
+                Some(a) => {
+                    if let Err(error) = a.contributes.resolve_view(&a.manifest.id, plugin) {
+                        eprintln!("error: {error}");
+                        return 1;
+                    }
+                    let plugin_dir = a
+                        .bin_path
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| a.bin_path.clone());
+                    (
+                        a.manifest.id.clone(),
+                        plugin_dir,
+                        a.bin_path.clone(),
+                        a.manifest.capabilities.capabilities.clone(),
+                        a.manifest.capabilities.allowed_hosts.clone(),
+                        a.state_scopes.clone(),
+                    )
+                }
+                None => {
+                    eprintln!("error: {}", plugin_lookup_error(&registry, plugin));
+                    return 1;
+                }
             }
-            None => {
-                eprintln!("error: {}", plugin_lookup_error(&registry, plugin));
-                return 1;
-            }
-        }
-    };
+        };
 
     if plugin_bin.extension().and_then(|ext| ext.to_str()) != Some("py") {
         eprintln!(
@@ -1912,7 +1902,6 @@ pub fn view_render(
         &capabilities,
         &allowed_hosts,
         state_scopes,
-        state_format,
     );
     let seed_state = if seed_state.is_none() && plugin_id == "permissions" {
         // Permission rows live in the running host (stint 1291). This command

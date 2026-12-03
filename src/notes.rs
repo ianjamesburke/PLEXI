@@ -1245,7 +1245,7 @@ mod tests {
             "a channel-suffixed dir must never be a notes tier"
         );
         assert!(
-            !is_notes_tier_root(&env.root.join(".plexi").join("app_states")),
+            !is_notes_tier_root(&env.root.join(".plexi").join("plugin_states")),
             "a sibling user-data kind is not a notes tier"
         );
         assert!(

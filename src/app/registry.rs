@@ -315,9 +315,9 @@ pub struct StateSection {
     /// Required within the section: a present-but-empty `[state]` table is a
     /// manifest error, not a default.
     pub scopes: Vec<String>,
-    /// Optional `[state] format` — `"json"` (default) or `"markdown"`.
-    /// Validated at install and launch via [`PluginManifest::state_format`];
-    /// an unknown value fails loudly.
+    /// Plugin state is always a JSON object (stint 1864). The key is parsed
+    /// only so [`PluginManifest::state_scopes`] can refuse a manifest that
+    /// still declares it, with the fix, instead of silently ignoring it.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -325,21 +325,25 @@ pub struct StateSection {
 impl PluginManifest {
     /// The validated `[state] scopes` list. An omitted `[state]` section
     /// yields the default scope list; any invalid declaration is an error.
+    /// A `[state] format` key is refused: plugin state is always JSON.
     pub fn state_scopes(&self) -> Result<Vec<crate::host::state_scope::StateScope>, String> {
-        match &self.state {
-            Some(section) => crate::host::state_scope::parse_scopes(&section.scopes),
-            None => Ok(crate::host::state_scope::default_scopes()),
+        let Some(section) = &self.state else {
+            return Ok(crate::host::state_scope::default_scopes());
+        };
+        if let Some(format) = &section.format {
+            let markdown = if format == "markdown" {
+                " Keep the text under a JSON key instead: Plexi moves existing Markdown \
+                 state to {\"document\": \"<text>\"}."
+            } else {
+                ""
+            };
+            return Err(format!(
+                "manifest [state] format = \"{format}\" is no longer supported: plugin state \
+                 is always a JSON object. Delete the format line from [state] in \
+                 manifest.toml.{markdown}"
+            ));
         }
-    }
-
-    /// The validated `[state] format`. Omitted → JSON. An unknown value is a
-    /// loud install/launch error, never a silent fallback to JSON.
-    pub fn state_format(&self) -> Result<crate::host::state_scope::StateFormat, String> {
-        match self.state.as_ref().and_then(|s| s.format.as_deref()) {
-            Some(raw) => crate::host::state_scope::StateFormat::parse(raw)
-                .map_err(|error| format!("manifest [state] format: {error}")),
-            None => Ok(crate::host::state_scope::StateFormat::default()),
-        }
+        crate::host::state_scope::parse_scopes(&section.scopes)
     }
 }
 
@@ -646,8 +650,6 @@ pub struct InstalledPlugin {
     /// is the plugin's default scope. The default scope list when `[state]` is
     /// omitted.
     pub state_scopes: Vec<crate::host::state_scope::StateScope>,
-    /// Validated `[state] format` from the manifest; JSON when omitted.
-    pub state_format: crate::host::state_scope::StateFormat,
     /// Whether the manifest declared a `[state]` section at all — lets
     /// tooling distinguish an explicit `scopes = ["global"]` from the
     /// implicit default.
@@ -878,14 +880,13 @@ impl PluginRegistry {
                         continue;
                     }
                     log::debug!(
-                        "PluginRegistry: contract id={} python_compat={:?} min_size={:?}x{:?} secrets={} state_scopes={:?} state_format={} state_declared={}",
+                        "PluginRegistry: contract id={} python_compat={:?} min_size={:?}x{:?} secrets={} state_scopes={:?} state_declared={}",
                         id,
                         installed.runtime.python_compat,
                         installed.launch.min_width,
                         installed.launch.min_height,
                         installed.secrets.len(),
                         installed.state_scopes,
-                        installed.state_format.as_str(),
                         installed.state_declared,
                     );
                     if let Some(existing) = self.plugins.get(&id) {
@@ -1012,13 +1013,12 @@ impl PluginRegistry {
             }
         }
 
-        // An invalid `[state]` declaration (scopes or format) fails install
+        // An invalid `[state]` declaration fails install
         // loudly, same discipline as capabilities and on_launch above: a typo
         // silently creating an unreachable scope would orphan the plugin's data.
         // The launch path reuses these validated values from the resolver's
         // parse (`PythonLaunchConfig::from_resolved`, stint 1733).
         let state_scopes = manifest.state_scopes()?;
-        let state_format = manifest.state_format()?;
         let state_declared = manifest.state.is_some();
 
         let bin_path = resolve_entry(
@@ -1048,7 +1048,6 @@ impl PluginRegistry {
             source: RegistrySource::Global,
             workspace_root: None,
             state_scopes,
-            state_format,
             state_declared,
         })
     }
@@ -2334,7 +2333,7 @@ mod tests {
     /// the plugin cannot keep: the host owns path construction, so a plugin has no
     /// way to guarantee the file it advertises is the one that gets written.
     /// Todo shipped `<workspace_root>/.plexi/todos.json` while persisting
-    /// through `PersistState` to `app_states/todo.json` (stint 0646).
+    /// through `PersistState` to `plugin_states/todo.json` (stint 0646).
     #[test]
     fn shipped_plugin_descriptions_do_not_claim_a_host_owned_state_path() {
         for (path, manifest) in shipped_plugin_manifests() {
@@ -2708,25 +2707,21 @@ default = true
     }
 
     #[test]
-    fn installed_plugin_carries_declared_scopes_format_and_declared_flag() {
+    fn installed_plugin_carries_declared_scopes_and_declared_flag() {
         let global = tempfile::tempdir().unwrap();
         let bare = tempfile::tempdir().unwrap();
         write_plugin_with_state_section(
             global.path(),
             "md-app",
-            "\n[state]\nscopes = [\"context\"]\nformat = \"markdown\"\n",
+            "\n[state]\nscopes = [\"context\"]\n",
         );
         write_plugin_with_state_section(global.path(), "plain-app", "");
         let registry = PluginRegistry::load_with_global(bare.path(), global.path());
 
-        let md = registry.get("md-app").expect("markdown plugin installs");
+        let md = registry.get("md-app").expect("context plugin installs");
         assert_eq!(
             md.state_scopes,
             vec![crate::host::state_scope::StateScope::Context]
-        );
-        assert_eq!(
-            md.state_format,
-            crate::host::state_scope::StateFormat::Markdown
         );
         assert!(md.state_declared, "explicit [state] must set the flag");
 
@@ -2735,26 +2730,38 @@ default = true
             plain.state_scopes,
             crate::host::state_scope::default_scopes()
         );
-        assert_eq!(
-            plain.state_format,
-            crate::host::state_scope::StateFormat::Json
-        );
         assert!(!plain.state_declared, "omitted [state] must clear the flag");
     }
 
     #[test]
-    fn manifest_with_unknown_state_format_fails_install_loudly() {
+    fn manifest_declaring_a_state_format_is_refused_with_the_fix() {
+        let parse = |format: &str| -> PluginManifest {
+            toml::from_str(&format!(
+                "schema_version = 2\n\n[plugin]\nid = \"md\"\nname = \"Md\"\n\n[runtime]\nkind = \"python\"\nentry = \"run.sh\"\n\n[[contributes.views]]\nid = \"md.main\"\ndefault = true\n\n[state]\nscopes = [\"context\"]\nformat = \"{format}\"\n"
+            ))
+            .unwrap()
+        };
+        let error = parse("markdown").state_scopes().unwrap_err();
+        assert!(
+            error.contains("format = \"markdown\" is no longer supported")
+                && error.contains("Delete the format line from [state]")
+                && error.contains("{\"document\": \"<text>\"}"),
+            "{error}"
+        );
+        let error = parse("json").state_scopes().unwrap_err();
+        assert!(error.contains("Delete the format line"), "{error}");
+
         let global = tempfile::tempdir().unwrap();
         let bare = tempfile::tempdir().unwrap();
         write_plugin_with_state_section(
             global.path(),
-            "typo-format-app",
-            "\n[state]\nscopes = [\"global\"]\nformat = \"yaml\"\n",
+            "md-format-app",
+            "\n[state]\nscopes = [\"global\"]\nformat = \"markdown\"\n",
         );
         let registry = PluginRegistry::load_with_global(bare.path(), global.path());
         assert!(
-            registry.get("typo-format-app").is_none(),
-            "an unknown state format must refuse to install, never silently fall back to json"
+            registry.get("md-format-app").is_none(),
+            "a manifest declaring markdown state must refuse to install"
         );
     }
 

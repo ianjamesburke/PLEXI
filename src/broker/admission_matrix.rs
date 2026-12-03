@@ -1442,7 +1442,6 @@ def view():
             allowed_hosts: vec![],
             theme: Default::default(),
             state_scopes: vec![crate::host::state_scope::StateScope::Context],
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: ws.to_path_buf(),
         })
         .expect("launch CPython guest");

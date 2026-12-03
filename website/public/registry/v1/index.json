@@ -82,7 +82,7 @@
       "id": "todo",
       "name": "Todo",
       "version": "0.1.0",
-      "description": "Context-scoped todo list, backed by a markdown checklist file a human or agent can edit directly.",
+      "description": "Context-scoped todo list, stored as JSON a human or agent can edit directly.",
       "publisher": "plexi",
       "capabilities": [],
       "tags": [
@@ -94,7 +94,7 @@
       "reviewed_native": true,
       "visibility": "public",
       "price": "free",
-      "checksum": "f31bdeb9c45d0c68f39ba1b0ec48555f9a34acc6a321bfdc121c4321fd0f59db"
+      "checksum": "be568d34173d8ad13dfa5bd51cbde20f9fe98492aff4623e6a7f03a68f7c497b"
     },
     {
       "id": "wikipedia",

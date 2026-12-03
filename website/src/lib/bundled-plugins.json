@@ -21,7 +21,7 @@
   {
     "id": "todo",
     "name": "Todo",
-    "description": "Context-scoped todo list, backed by a markdown checklist file a human or agent can edit directly.",
+    "description": "Context-scoped todo list, stored as JSON a human or agent can edit directly.",
     "capabilities": [],
     "source": "plugins/todo"
   },

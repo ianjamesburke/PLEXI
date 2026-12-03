@@ -50,6 +50,15 @@ struct Frame {
 }
 
 fn run_frame(ctx: &egui::Context, tree: &UiTree, events: Vec<egui::Event>) -> Frame {
+    run_frame_with(ctx, tree, events, &ListSelections::default())
+}
+
+fn run_frame_with(
+    ctx: &egui::Context,
+    tree: &UiTree,
+    events: Vec<egui::Event>,
+    selections: &ListSelections,
+) -> Frame {
     let colors =
         Colors::from_config(&crate::ui::theme::preset_colors("catppuccin-mocha").expect("preset"));
     let mut out = RenderResult::default();
@@ -73,7 +82,7 @@ fn run_frame(ctx: &egui::Context, tree: &UiTree, events: Vec<egui::Event>) -> Fr
                         None,
                         None,
                         0,
-                        &ListSelections::default(),
+                        selections,
                         0,
                         RenderResult {
                             node_paint: Some(Vec::new()),
@@ -251,4 +260,62 @@ fn a_row_outside_its_container_still_delivers_its_own_action() {
     .expect("decode");
     assert_eq!(node_click(&tree, 1), vec!["item".to_string()]);
     assert_eq!(node_click(&tree, 3), vec!["row".to_string()]);
+}
+
+fn keyed_list(keys: &[&str], initial: &str) -> UiTree {
+    let items: Vec<_> = keys
+        .iter()
+        .map(|key| serde_json::json!({"key": key, "label": key, "actions": []}))
+        .collect();
+    let mut data = serde_json::json!({
+        "type": "select_list", "items": items, "on_selection_change": "sel"});
+    if !initial.is_empty() {
+        data["initial_selection"] = initial.into();
+    }
+    crate::host::wasm_python::decode_ui_tree(
+        &serde_json::json!({"root": 0, "nodes": [{"id": 0, "key": "list", "data": data}]})
+            .to_string(),
+    )
+    .expect("select list decodes")
+}
+
+/// Deleting the selected row moves the selection onto the row that took its
+/// place, or the previous row when the last one went; the host never leaves the
+/// list unselected while rows remain.
+#[test]
+fn removing_the_selected_row_selects_its_neighbour() {
+    for (before, selected, after, expected) in [
+        (&["a", "b", "c"][..], "b", &["a", "c"][..], "c"),
+        (&["a", "b", "c"][..], "c", &["a", "b"][..], "b"),
+        (&["a", "b"][..], "a", &["b"][..], "b"),
+    ] {
+        let ctx = new_ctx();
+        let selections = ListSelections::default();
+        run_frame_with(&ctx, &keyed_list(before, selected), Vec::new(), &selections);
+        let frame = run_frame_with(&ctx, &keyed_list(after, selected), Vec::new(), &selections);
+        let values: Vec<_> = frame
+            .out
+            .selection_changes
+            .iter()
+            .map(|event| event.value.as_str())
+            .collect();
+        assert_eq!(values, [expected], "{before:?} minus {selected}");
+        let settled = run_frame_with(&ctx, &keyed_list(after, expected), Vec::new(), &selections);
+        assert!(settled.out.selection_changes.is_empty());
+    }
+}
+
+#[test]
+fn an_emptied_list_reports_no_selection() {
+    let ctx = new_ctx();
+    let selections = ListSelections::default();
+    run_frame_with(&ctx, &keyed_list(&["a"], "a"), Vec::new(), &selections);
+    let frame = run_frame_with(&ctx, &keyed_list(&[], ""), Vec::new(), &selections);
+    let values: Vec<_> = frame
+        .out
+        .selection_changes
+        .iter()
+        .map(|e| e.value.as_str())
+        .collect();
+    assert_eq!(values, [""]);
 }

@@ -12,7 +12,7 @@
 
 use crate::app::registry::InstalledPlugin;
 use crate::host::plugin_state::{decode, encode, CommitError, PluginState, Revision};
-use crate::host::state_scope::{StateFormat, StateScope};
+use crate::host::state_scope::StateScope;
 use crate::host::wasm_view::StateSnapshot;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{Map, Value};
@@ -66,18 +66,11 @@ impl StateStore {
         context_root: &Path,
     ) -> Result<Self, String> {
         let plugin_id = &installed.manifest.id;
-        if installed.state_format != StateFormat::Json {
-            return Err(format!(
-                "plugin '{plugin_id}' is native WASM and declares [state] format = \"{}\"; \
-                 set format = \"json\" in its manifest",
-                installed.state_format.as_str()
-            ));
-        }
         let scope = *installed
             .state_scopes
             .first()
             .ok_or_else(|| format!("plugin '{plugin_id}' declares an empty state scope list"))?;
-        let resource = PluginState::resolve(scope, plugin_id, StateFormat::Json, context_root)?;
+        let resource = PluginState::resolve(scope, plugin_id, context_root)?;
         copy_in(
             profile_dir,
             &legacy_state_path(profile_dir, plugin_id, workspace_root),
@@ -91,7 +84,7 @@ impl StateStore {
         scope: StateScope,
         context_root: &Path,
     ) -> Result<Self, String> {
-        let resource = PluginState::resolve(scope, plugin_id, StateFormat::Json, context_root)?;
+        let resource = PluginState::resolve(scope, plugin_id, context_root)?;
         let (seen, _) = load(&resource)?;
         log::info!(
             "wasm_state: opened plugin={plugin_id} scope={} entries={} path={}",
@@ -141,8 +134,7 @@ impl StateStore {
             context_root.display()
         );
         file.context_root = context_root.to_path_buf();
-        file.resource =
-            PluginState::resolve(file.scope, &file.plugin_id, StateFormat::Json, context_root);
+        file.resource = PluginState::resolve(file.scope, &file.plugin_id, context_root);
         if let Err(error) = &file.resource {
             log::error!("wasm_state: plugin={}: {error}", file.plugin_id);
         }
@@ -257,7 +249,7 @@ impl FileState {
                 return Ok(());
             }
             remember(&mut values, key, value.as_ref());
-            match resource.commit(revision, &encode(&values, StateFormat::Json)?) {
+            match resource.commit(revision, &encode(&values)?) {
                 Ok(_) => {
                     remember(&mut self.seen, key, value.as_ref());
                     return Ok(());
@@ -284,7 +276,7 @@ fn remember(values: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
 fn load(resource: &PluginState) -> Result<(Map<String, Value>, Revision), String> {
     let snapshot = resource.read()?;
     let values = match &snapshot.bytes {
-        Some(bytes) => decode(bytes, StateFormat::Json)
+        Some(bytes) => decode(bytes)
             .map_err(|error| format!("read plugin state {}: {error}", resource.path.display()))?,
         None => Map::new(),
     };
@@ -386,7 +378,7 @@ fn copy_in(profile_dir: &Path, source: &Path, resource: &PluginState) -> Result<
             .iter()
             .map(|(key, bytes)| (key.clone(), bytes_to_value(bytes)))
             .collect();
-        match resource.commit(Revision::Missing, &encode(&values, StateFormat::Json)?) {
+        match resource.commit(Revision::Missing, &encode(&values)?) {
             Ok(_) => log::info!(
                 "wasm_state: copied {} entries from {} to {}",
                 values.len(),
@@ -416,7 +408,7 @@ mod tests {
     }
 
     fn resource(root: &Path) -> PluginState {
-        PluginState::resolve(StateScope::Context, ID, StateFormat::Json, root).unwrap()
+        PluginState::resolve(StateScope::Context, ID, root).unwrap()
     }
 
     fn external_write(root: &Path, json: &str) {
