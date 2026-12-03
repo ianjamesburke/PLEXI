@@ -376,18 +376,55 @@ pub mod ui {
         /// Declare a keyed list whose selection and navigation are owned by the host.
         /// Shortcuts target the selected item. Row actions with `selected_only`
         /// are offered only for the selected item.
+        ///
+        /// An outline travels flat: an item's `parent` names the key it nests
+        /// under and its `group` the `ListGroup` header it sits beneath. When
+        /// the list declares groups, every item names one, and a child names
+        /// its parent's. `folded` applies at first appearance; the host owns
+        /// folding after that, and Left/Right and `h`/`l` are its fold keys.
         pub fn select_list(&mut self, key: impl Into<String>, list: SelectList) -> Result<u32, String> {
             let key = key.into();
             if key.trim().is_empty() {
                 return Err("SelectList requires a nonblank key".into());
             }
-            let mut seen = std::collections::HashSet::new();
+            let mut items = std::collections::HashMap::new();
             for item in &list.items {
                 if item.key.trim().is_empty() {
                     return Err("ListItem requires a nonblank key".into());
                 }
-                if !seen.insert(&item.key) {
+                if items.insert(item.key.as_str(), item).is_some() {
                     return Err(format!("SelectList has duplicate item key {:?}", item.key));
+                }
+            }
+            let mut groups = std::collections::HashSet::new();
+            for group in &list.groups {
+                if !groups.insert(group.key.as_str()) {
+                    return Err(format!("SelectList has duplicate group key {:?}", group.key));
+                }
+            }
+            for item in &list.items {
+                match &item.group {
+                    Some(group) if !groups.contains(group.as_str()) => {
+                        return Err(format!("ListItem {:?} names unknown group {group:?}", item.key));
+                    }
+                    None if !groups.is_empty() => {
+                        return Err(format!("ListItem {:?} needs a group: the list declares groups", item.key));
+                    }
+                    _ => {}
+                }
+                let mut seen = std::collections::HashSet::from([item.key.as_str()]);
+                let mut at = item;
+                while let Some(parent) = &at.parent {
+                    let Some(next) = items.get(parent.as_str()) else {
+                        return Err(format!("ListItem {:?} names unknown parent {parent:?}", at.key));
+                    };
+                    if next.group != at.group {
+                        return Err(format!("ListItem {:?} is not in its parent {parent:?}'s group", at.key));
+                    }
+                    if !seen.insert(parent.as_str()) {
+                        return Err(format!("ListItem {parent:?} is its own ancestor"));
+                    }
+                    at = next;
                 }
             }
             Ok(self.push(key, UiNodeData::SelectList(list)))
@@ -689,10 +726,14 @@ mod tests {
             actions: Vec::new(),
             status: None,
             badges: Vec::new(),
+            parent: None,
+            group: None,
+            folded: false,
         };
         let mut tree = Tree::default();
         let result = tree.select_list("grants", SelectList {
             items: vec![item.clone(), item],
+            groups: Vec::new(),
             initial_selection: None,
             on_selection_change: None,
             shortcuts: Vec::new(),
@@ -700,5 +741,42 @@ mod tests {
         assert!(result.unwrap_err().contains("duplicate item key \"grant:1\""));
         let root = tree.text("root", "Still empty");
         assert_eq!(root, 0);
+    }
+
+    fn item(key: &str, parent: Option<&str>) -> ListItem {
+        ListItem {
+            key: key.into(),
+            label: format!("Task {key}"),
+            detail: None,
+            actions: Vec::new(),
+            status: None,
+            badges: Vec::new(),
+            parent: parent.map(Into::into),
+            group: None,
+            folded: false,
+        }
+    }
+
+    fn outline(items: Vec<ListItem>) -> Result<u32, String> {
+        Tree::default().select_list("tasks", SelectList {
+            items,
+            groups: Vec::new(),
+            initial_selection: None,
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn select_list_refuses_a_malformed_outline_naming_the_key() {
+        outline(vec![item("a", None), item("a1", Some("a")), item("a1x", Some("a1"))]).expect("three levels");
+        for (items, key) in [
+            (vec![item("a", None), item("a1", Some("a")), item("a1", Some("a"))], "\"a1\""),
+            (vec![item("a", Some("zz"))], "\"zz\""),
+            (vec![item("x", Some("y")), item("y", Some("x"))], "own ancestor"),
+        ] {
+            let error = outline(items).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
     }
 }

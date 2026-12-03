@@ -20,6 +20,16 @@ The `task-rows` arg shows a keyed list of Stint-style task rows, each with a
 status mark and trailing badges, the same rows the native counter fixture shows
 in its `task-rows` mode.
 
+The `keyed-list outline` args show a keyed list nested three levels deep under
+three groups (Running, Up next, Backlog). Task B and the Backlog group are
+declared folded at first appearance. `s` reorders every level, `d` removes two
+rows and `m` repeats a nested key; `Changes:` counts delivered selection changes.
+The native counter fixture shows the same outline in its `keyed-list outline` mode.
+
+The `task-outline` arg shows that outline alone, every item open and only the
+Backlog group folded, with status marks and badges and no row actions: the rows
+the Stint board draws, at the dense single-line height.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -28,7 +38,7 @@ from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
 from plexi_sdk.ui import (
-    Action, Button, Column, ListBadge, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
+    Action, Button, Column, ListBadge, ListGroup, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
     ViewRoot,
 )
 
@@ -58,6 +68,7 @@ def init(_size, args):
             **({"chips": ["Running", "Blocked"]} if args[:1] == ["chips"] else {}),
             "markdown": args[:1] == ["markdown"],
             "task_rows": args[:1] == ["task-rows"],
+            "task_outline": args[:1] == ["task-outline"],
         }),
     ]
 
@@ -72,6 +83,44 @@ TASK_ROWS = [
     ("1996", "ViewRoot detail region", "danger", [("blocked", "danger"), ("p1", "danger")]),
     ("2001", "Stale SDK multiline test", "neutral", [("p3", "neutral")]),
 ]
+
+OUTLINE = [
+    ("running", "Running", False, [
+        ("a", "Task A", False, [
+            ("a1", "Task A1", False, [("a1x", "Task A1x", False, [])]),
+            ("a2", "Task A2", False, []),
+        ]),
+        ("b", "Task B", True, [("b1", "Task B1", False, [])]),
+    ]),
+    ("next", "Up next", False, [("c", "Task C", False, []), ("d", "Task D", False, [])]),
+    ("backlog", "Backlog", True, [("e", "Task E", False, [])]),
+]
+
+
+def _outline(mode):
+    groups = OUTLINE
+    if mode == "outline-reorder":
+        def flip(nodes):
+            return [(key, label, folded, flip(children)) for key, label, folded, children in reversed(nodes)]
+        groups = [(key, label, folded, flip(items)) for key, label, folded, items in (groups[1], groups[0], groups[2])]
+    elif mode == "outline-remove":
+        def drop(nodes):
+            return [(key, label, folded, drop(children)) for key, label, folded, children in nodes
+                    if key not in {"a2", "d"}]
+        groups = [(key, label, folded, drop(items)) for key, label, folded, items in groups]
+    elif mode == "outline-duplicate":
+        groups = [groups[0], ("next", "Up next", False, [
+            ("c", "Task C", False, [("a1x", "Task C copy", False, [])]), ("d", "Task D", False, []),
+        ]), groups[2]]
+
+    def item(key, label, folded, children):
+        return ListItem(key, label, actions=[Action("open", "Open")], folded=folded,
+                        status="accent" if key == "a" else None,
+                        badges=[ListBadge("p2", "warning")] if key in {"a", "c"} else (),
+                        children=[item(*child) for child in children])
+    return [ListGroup(key, label, items=[item(*child) for child in items], folded=folded)
+            for key, label, folded, items in groups]
+
 
 TASK_BODY = '''## Scope
 
@@ -109,7 +158,7 @@ def update(event):
         return []
     if state.get("keyed_list", False):
         if isinstance(event, UiValueChange) and event.handler_id == "selection":
-            changes = {"selected_key": event.value}
+            changes = {"selected_key": event.value, "changes": state.get("changes", 0) + 1}
             if state.get("list_mode") == "remove-on-select" and event.value == "b":
                 changes["list_mode"] = "remove"
             return [SetState(changes)]
@@ -124,9 +173,11 @@ def update(event):
             })]
         if isinstance(event, KeyEvent) and event.pressed:
             mode = {"s": "reorder", "d": "remove", "m": "duplicate", "p": "reparent"}.get(event.key)
+            if mode and state.get("list_mode", "").startswith("outline"):
+                mode = None if mode == "reparent" else f"outline-{mode}"
             if mode:
                 return [SetState({"list_mode": mode})]
-            if event.key in {"enter", "space", "up", "down"}:
+            if event.key in {"enter", "space", "up", "down", "left", "right", "h", "l"}:
                 return [SetState({"activation": "unexpected raw key"})]
         return []
     if state.get("recovery", False):
@@ -149,7 +200,18 @@ def update(event):
     return []
 
 
+def _task_outline():
+    def item(key, label, _folded, children):
+        return ListItem(key, label, status={"a": "accent", "b": "danger", "c": "success"}.get(key),
+                        badges=[ListBadge("p2", "warning")] if key in {"a", "c"} else (),
+                        children=[item(*child) for child in children])
+    return [ListGroup(key, label, items=[item(*child) for child in items], folded=folded)
+            for key, label, folded, items in OUTLINE]
+
+
 def view():
+    if state.get("task_outline", False):
+        return Column([SelectList(groups=_task_outline(), key="tasks", initial_selection="a")], grow=True)
     if state.get("markdown", False):
         return Column([Scrollable(Markdown(TASK_BODY))], grow=True)
     if state.get("task_rows", False):
@@ -171,6 +233,16 @@ def view():
             TextInput("body", value=state.get("body", ""), placeholder="Write a note",
                       on_submit="commit", multiline=True),
         ], grow=True)
+    if state.get("keyed_list", False) and state.get("list_mode", "").startswith("outline"):
+        mode = state.get("list_mode")
+        return ViewRoot([
+            Text(f"Selection: {state.get('selected_key', '')}"),
+            Text(f"Changes: {state.get('changes', 0)}"),
+            Text(f"Activations: {state.get('activation', '')}"),
+            Text(f"Inventory: {mode}"),
+            SelectList(groups=_outline(mode), key="grants", initial_selection="a",
+                       on_selection_change="selection"),
+        ], key="keyed-list", title="Task outline")
     if state.get("keyed_list", False):
         mode = state.get("list_mode", "normal")
         keys = [f"{index:04}" for index in range(4000)] if mode == "large" else {

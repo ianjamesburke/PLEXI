@@ -3,6 +3,11 @@ use egui::{Align2, Color32, Pos2, Response, Stroke, StrokeKind, Vec2};
 use crate::ui::style;
 use crate::ui::theme::Colors;
 
+/// Codicon chevron-down: the fold mark of an open outline parent or group.
+pub(crate) const FOLD_OPEN_GLYPH: &str = "\u{eab4}";
+/// Codicon chevron-right: the fold mark of a folded outline parent or group.
+pub(crate) const FOLD_CLOSED_GLYPH: &str = "\u{eab6}";
+
 pub struct ListDropdownHeader<'a> {
     label: &'a str,
     expanded: bool,
@@ -80,6 +85,71 @@ impl<'a> ListDropdownHeader<'a> {
             rect.center().y,
         );
 
+        response
+    }
+}
+
+/// A non-selectable outline group header: a fold mark, the group's label
+/// and how many items it holds. A click anywhere on it folds or unfolds.
+pub(crate) struct ListGroupHeader<'a> {
+    pub label: &'a str,
+    pub count: usize,
+    pub folded: bool,
+}
+
+impl ListGroupHeader<'_> {
+    pub(crate) fn show(self, ui: &mut egui::Ui, id: egui::Id, colors: &Colors) -> Response {
+        let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), style::LIST_DROPDOWN_HEADER_H));
+        let response = ui.interact(rect, id, egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.label)
+        });
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let background = if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(selection_inset(rect), style::RADIUS_SM, colors.bg_hover);
+            colors.bg_hover
+        } else {
+            colors.bg_sidebar
+        };
+        let surface = super::foreground::Surface::over(colors.bg_sidebar, background);
+        let section = surface.foreground(colors.text_section, super::foreground::Role::SmallText);
+        let muted = surface.foreground(colors.text_dim, super::foreground::Role::SmallText);
+        let mark_left = rect.left() + style::LIST_ROW_PAD_H;
+        paint_text_centered(
+            ui,
+            if self.folded { FOLD_CLOSED_GLYPH } else { FOLD_OPEN_GLYPH },
+            egui::FontId::proportional(style::TEXT_CAPTION),
+            surface.foreground(colors.text_dim, super::foreground::Role::ControlMark),
+            Pos2::new(mark_left + style::LIST_FOLD_MARK_W / 2.0, rect.center().y),
+        );
+        let font = crate::ui::theme::font_medium(style::TEXT_CAPTION);
+        let label_left = mark_left + style::LIST_FOLD_MARK_W + style::SPACE_XS;
+        let count = crate::ui::text::elided_galley(
+            ui,
+            &self.count.to_string(),
+            font.clone(),
+            f32::INFINITY,
+            crate::ui::text::Side::Trailing,
+        );
+        let label = crate::ui::text::elided_galley(
+            ui,
+            self.label,
+            font,
+            (rect.right() - TRAILING_PAD_H - count.size().x - style::SPACE_SM - label_left).max(0.0),
+            crate::ui::text::Side::Trailing,
+        );
+        let label_w = label.size().x;
+        crate::ui::snap::galley_snapped(
+            ui.painter(),
+            Pos2::new(label_left, rect.center().y - label.size().y / 2.0),
+            label,
+            section,
+        );
+        let count_pos = Pos2::new(label_left + label_w + style::SPACE_SM, rect.center().y - count.size().y / 2.0);
+        crate::ui::snap::galley_snapped(ui.painter(), count_pos, count, muted);
         response
     }
 }
@@ -304,6 +374,17 @@ pub struct ListRow<'a> {
     body_color: Option<Color32>,
     status: Option<Color32>,
     badges: &'a [RowBadge<'a>],
+    depth: usize,
+    fold: Option<RowFold>,
+}
+
+/// The fold slot in front of an outline row's status mark. A leaf in an
+/// outline keeps the slot empty so labels at one depth share a left edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowFold {
+    Leaf,
+    Open(egui::Id),
+    Folded(egui::Id),
 }
 
 impl<'a> ListRow<'a> {
@@ -328,7 +409,18 @@ impl<'a> ListRow<'a> {
             body_color: None,
             status: None,
             badges: &[],
+            depth: 0,
+            fold: None,
         }
+    }
+
+    /// An outline row: indented `depth` levels, with a fold slot before the
+    /// status mark. A click on an open or folded mark answers on
+    /// [`ListRowResponse::fold_response`], never on the row.
+    pub(crate) fn outline(mut self, depth: usize, fold: RowFold) -> Self {
+        self.depth = depth;
+        self.fold = Some(fold);
+        self
     }
 
     /// A mark before the label, in a theme-role colour. It is a control mark:
@@ -511,10 +603,13 @@ impl<'a> ListRow<'a> {
                 egui::Sense::click(),
             )
         });
+        let fold = self.fold_mark(primary_rect).map(|(rect, id, folded)| {
+            (ui.interact(rect, id, egui::Sense::click()), folded)
+        });
         if self.id.is_some() && !ui.is_rect_visible(rect) {
             // The response still exists for a press on a row that moved out
             // of the viewport and for scrolling a keyboard target into view.
-            return ListRowResponse { row: response, trailing };
+            return ListRowResponse { row: response, trailing, fold: fold.map(|(fold, _)| fold) };
         }
         let mut capture = super::layout_report::Capture::begin(ui.painter(), "list");
         capture.scrolling();
@@ -652,10 +747,27 @@ impl<'a> ListRow<'a> {
                     metrics.primary_center_y,
                 );
             }
+            if let Some((fold, folded)) = &fold {
+                fold.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        if *folded { "Unfold" } else { "Fold" },
+                    )
+                });
+                let preferred = if fold.hovered() { colors.text_primary } else { colors.text_dim };
+                paint_text_centered(
+                    ui,
+                    if *folded { FOLD_CLOSED_GLYPH } else { FOLD_OPEN_GLYPH },
+                    egui::FontId::proportional(style::TEXT_CAPTION),
+                    surface.foreground(preferred, super::foreground::Role::ControlMark),
+                    fold.rect.center(),
+                );
+            }
             if let Some(color) = self.status {
                 let mark = surface.foreground(color, super::foreground::Role::ControlMark);
                 let center = Pos2::new(
-                    self.lane_bounds(primary_rect).left() + STATUS_MARK_RADIUS,
+                    self.lane_bounds(primary_rect).left() + self.outline_width() + STATUS_MARK_RADIUS,
                     primary_rect.center().y,
                 );
                 ui.painter().circle_filled(center, STATUS_MARK_RADIUS, mark);
@@ -713,7 +825,34 @@ impl<'a> ListRow<'a> {
         ListRowResponse {
             row: response,
             trailing,
+            fold: fold.map(|(fold, _)| fold),
         }
+    }
+
+    /// Indent plus the fold slot, in front of the status mark.
+    fn outline_width(&self) -> f32 {
+        match self.fold {
+            Some(_) => (self.depth + 1) as f32 * style::LIST_FOLD_MARK_W,
+            None => 0.0,
+        }
+    }
+
+    /// The fold mark's hit rect, id and folded state; `None` for a leaf.
+    fn fold_mark(&self, rect: egui::Rect) -> Option<(egui::Rect, egui::Id, bool)> {
+        let (id, folded) = match self.fold? {
+            RowFold::Leaf => return None,
+            RowFold::Open(id) => (id, false),
+            RowFold::Folded(id) => (id, true),
+        };
+        let left = self.lane_bounds(rect).left() + self.depth as f32 * style::LIST_FOLD_MARK_W;
+        Some((
+            egui::Rect::from_min_size(
+                Pos2::new(left, rect.top()),
+                Vec2::new(style::LIST_FOLD_MARK_W, rect.height()),
+            ),
+            id,
+            folded,
+        ))
     }
 
     /// The row's content box, before anything is reserved inside it.
@@ -727,14 +866,17 @@ impl<'a> ListRow<'a> {
         )
     }
 
-    /// Width reserved before the label, in front of the text lane. Today only
-    /// the status mark and its gap; indentation and a fold mark belong here too.
+    /// Width reserved before the label, in front of the text lane: outline
+    /// indent and fold slot, then the status mark and its gap.
     fn leading_width(&self) -> f32 {
-        if self.status.is_some() {
-            STATUS_MARK_RADIUS * 2.0 + style::LIST_ROW_GAP
-        } else {
-            0.0
-        }
+        self.outline_width()
+            + if self.status.is_some() {
+                STATUS_MARK_RADIUS * 2.0 + style::LIST_ROW_GAP
+            } else if self.fold.is_some() {
+                style::SPACE_XS
+            } else {
+                0.0
+            }
     }
 
     /// Allocate the row, then report how many leading badges fit. Badges are
@@ -931,9 +1073,14 @@ impl<'a> ListRow<'a> {
 pub struct ListRowResponse {
     row: Response,
     trailing: Option<Response>,
+    fold: Option<Response>,
 }
 
 impl ListRowResponse {
+    pub(crate) fn fold_response(&self) -> Option<&Response> {
+        self.fold.as_ref()
+    }
+
     pub(crate) fn response(&self) -> egui::Response {
         self.row.clone()
     }

@@ -312,6 +312,20 @@
       "count": 1,
       "surface": "src/ui/search_bar.rs",
       "rationale": "A clickable scope label is hit-tested on the status slot bounded::allocate gave it, the same rectangle its text is painted in. The Explorer filter hint fixture asserts the label stays inside the pane at wide and narrow widths and that a click in the slot widens the search."
+    },
+    {
+      "source": "src/ui/list.rs",
+      "site": "show | let response = ui.interact(rect, id, egui::Sense::click());",
+      "count": 1,
+      "surface": "src/ui/list.rs",
+      "rationale": "Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600."
+    },
+    {
+      "source": "src/ui/list.rs",
+      "site": "show | (ui.interact(rect, id, egui::Sense::click()), folded)",
+      "count": 1,
+      "surface": "src/ui/list.rs",
+      "rationale": "Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600."
     }
   ]
 }

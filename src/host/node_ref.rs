@@ -13,7 +13,7 @@
 //! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
-    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListBadge, ListItem,
+    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListBadge, ListGroup, ListItem,
     ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
     SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode,
     TextInputNode, TextNode,
@@ -60,6 +60,8 @@ pub(crate) enum Activation {
     /// A pointer-equivalent click that changes a keyed list's selection.
     SelectListItem(ListItemClick),
     TargetedAction(super::wasm_view::list_input::TargetedAction),
+    /// Fold or unfold an outline item or group header.
+    Fold(super::wasm_view::FoldClick),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +400,57 @@ pub(crate) fn list_item_ref(
     }
 }
 
+/// A fold toggle's ref names the target and the state it will leave, so a
+/// ref read before someone else folded the same row is stale.
+pub(crate) fn fold_ref(
+    node: &IndexedNode,
+    target: &super::wasm_view::outline::FoldKey,
+    fold: bool,
+    epoch: u128,
+) -> NodeRef {
+    use super::wasm_view::outline::FoldKey;
+    let mut h = FieldHasher::default();
+    h.0.update(epoch.to_le_bytes());
+    h.tag(b'F');
+    h.str(&node.key);
+    match target {
+        FoldKey::Item(key) => {
+            h.tag(b'I');
+            h.str(key);
+        }
+        FoldKey::Group(key) => {
+            h.tag(b'G');
+            h.str(key);
+        }
+    }
+    h.bool(fold);
+    NodeRef {
+        id: node.id,
+        digest: u64::from_le_bytes(h.0.finalize()[..8].try_into().expect("SHA-256 prefix")),
+    }
+}
+
+/// Every fold toggle a list offers now: each visible parent's and each group
+/// header's, with the state a click leaves it in.
+pub(crate) fn fold_targets(
+    list: &SelectList,
+    outline: &super::wasm_view::outline::Outline,
+) -> Vec<(super::wasm_view::outline::FoldKey, bool)> {
+    use super::wasm_view::outline::{FoldKey, Row};
+    outline
+        .visible_rows()
+        .filter_map(|row| match row {
+            Row::Group(group) => Some((
+                FoldKey::Group(list.groups[group].key.clone()),
+                !outline.group_folded(group),
+            )),
+            Row::Item(item) => outline
+                .folded(item)
+                .map(|folded| (FoldKey::Item(list.items[item].key.clone()), !folded)),
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_activation(
     tree: &UiTree,
     epoch: u128,
@@ -409,6 +462,7 @@ pub(crate) fn resolve_activation(
     let index = TreeIndex::new(tree.root, &tree.nodes);
     let mut matched_row = None;
     let mut matched_action = None;
+    let mut matched_fold = None;
     for node in index.nodes.values() {
         let UiNodeData::SelectList(list) = &node.data else {
             continue;
@@ -416,7 +470,25 @@ pub(crate) fn resolve_activation(
         if index.ambiguous.contains(&node.id) {
             continue;
         }
-        for item in &list.items {
+        let outline = selections.outline(&node.key, list);
+        for (target, fold) in fold_targets(list, &outline) {
+            if fold_ref(node, &target, fold, epoch).digest == reference.digest
+                && matched_fold
+                    .replace(super::wasm_view::FoldClick {
+                        list_key: node.key.clone(),
+                        target,
+                        fold,
+                    })
+                    .is_some()
+            {
+                return Err(format!("ref {reference} is ambiguous. Re-read pane state."));
+            }
+        }
+        for (position, item) in list.items.iter().enumerate() {
+            // A row inside a fold is not shown, so nothing may act on it.
+            if outline.hidden(position) {
+                continue;
+            }
             if list_item_ref(node, list, item, epoch).digest == reference.digest
                 && matched_row.replace((*node, list, item)).is_some()
             {
@@ -450,6 +522,12 @@ pub(crate) fn resolve_activation(
                 }
             }
         }
+    }
+    if let Some(fold) = matched_fold {
+        return match (find_indexed_ref(&index, epoch, reference)?, matched_row, matched_action) {
+            (None, None, None) => Ok(Activation::Fold(fold)),
+            _ => Err(format!("ref {reference} is ambiguous. Re-read pane state.")),
+        };
     }
     match (find_indexed_ref(&index, epoch, reference)?, matched_row, matched_action) {
         (Some(id), None, None) => activation_indexed(&index, id),
@@ -786,6 +864,12 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
                 h.str(key);
                 h.str(action);
             }
+            h.u32(list.groups.len() as u32);
+            for ListGroup { key, label, folded } in &list.groups {
+                h.str(key);
+                h.str(label);
+                h.bool(*folded);
+            }
             h.u32(list.items.len() as u32);
             for item in &list.items {
                 hash_list_item(h, item);
@@ -802,10 +886,16 @@ fn hash_list_item(h: &mut FieldHasher, item: &ListItem) {
         actions,
         status,
         badges,
+        parent,
+        group,
+        folded,
     } = item;
     h.str(key);
     h.str(label);
     h.opt(detail.as_deref(), FieldHasher::str);
+    h.opt(parent.as_deref(), FieldHasher::str);
+    h.opt(group.as_deref(), FieldHasher::str);
+    h.bool(*folded);
     h.opt(status.as_ref(), |h, color| h.tag(*color as u8));
     h.u32(badges.len() as u32);
     for ListBadge { text, color } in badges {

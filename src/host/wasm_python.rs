@@ -40,7 +40,7 @@ use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListBadge, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
+    ListBadge, ListGroup, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
     ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
     TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
@@ -7183,6 +7183,18 @@ impl LivePythonPane {
                         })
                 })?;
             }
+            Activation::Fold(click) => {
+                self.list_selections.fold_by_ref(click, &tree.tree, |event| {
+                    self.runtime
+                        .send(&ui_value_change_message(event))
+                        .map_err(|error| {
+                            format!(
+                                "plugin {}: sending list selection to the guest failed: {error}",
+                                self.plugin_id
+                            )
+                        })
+                })?;
+            }
             Activation::Focus(_) => self.focus_request = Some(*reference),
             Activation::TargetedAction(action) => {
                 self.check_list_action(action.clone(), response_file)?;
@@ -9255,6 +9267,14 @@ fn decode_list_badges(item: &Value) -> Result<Vec<ListBadge>, WasmPythonError> {
     })).collect()
 }
 
+fn decode_folded(value: &Value, owner: &str) -> Result<bool, WasmPythonError> {
+    match value.get("folded") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(folded)) => Ok(*folded),
+        _ => Err(WasmPythonError::BridgeJson(format!("{owner} folded must be a boolean"))),
+    }
+}
+
 fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
     let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
         WasmPythonError::BridgeJson("SelectList requires an items array".into())
@@ -9269,10 +9289,24 @@ fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
                 .map(|color| decode_badge_color(&color))
                 .transpose()?,
             badges: decode_list_badges(item)?,
+            parent: optional_ui_text(item, "parent")?,
+            group: optional_ui_text(item, "group")?,
+            folded: decode_folded(item, "ListItem")?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
+    let groups = match value.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(groups) => groups.as_array().ok_or_else(|| {
+            WasmPythonError::BridgeJson("SelectList groups must be an array".into())
+        })?.iter().map(|group| Ok(ListGroup {
+            key: required_string(group, "key")?,
+            label: required_string(group, "label")?,
+            folded: decode_folded(group, "ListGroup")?,
+        })).collect::<Result<Vec<_>, WasmPythonError>>()?,
+    };
     Ok(SelectList {
         items,
+        groups,
         initial_selection: optional_ui_text(value, "initial_selection")?,
         on_selection_change: optional_ui_text(value, "on_selection_change")?,
         shortcuts: value.get("shortcuts").map(|shortcuts| {

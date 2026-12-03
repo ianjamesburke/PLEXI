@@ -1462,6 +1462,8 @@ ListItem(
     actions: tuple[Action, ...] | list[Action] = (),
     status: BadgeColor | None = None,
     badges: tuple[ListBadge, ...] | list[ListBadge] = (),
+    children: tuple['ListItem', ...] | list['ListItem'] = (),
+    folded: bool = False,
 )
 ```
 
@@ -1474,11 +1476,33 @@ and unique within a list. Keep the key when an item moves or changes label.
 are ``ListBadge`` pills drawn after it, in order. The label elides first;
 when the row is still too narrow the host drops badges from the right.
 
+``children`` are ``ListItem`` rows drawn indented beneath this one. Keys
+are unique across every depth. ``folded`` folds the item the first time it
+appears; after that the host owns folding (Left/Right, ``h``/``l``, the
+fold mark) and keeps it by key across refreshes.
+
+### `ListGroup`
+
+```python
+ListGroup(
+    key: str,
+    label: str,
+    items: tuple[ListItem, ...] | list[ListItem] = (),
+    folded: bool = False,
+)
+```
+
+A named, non-selectable header over ``items`` in a keyed ``SelectList``.
+
+The host draws the label with a count of the group's items at every depth
+and folds the group like a parent item; ``folded`` applies at first
+appearance only.
+
 ### `SelectList`
 
 ```python
 SelectList(
-    items: list[Any],
+    items: list[Any] | None = None,
     selected_idx: int = 0,
     scroll_height: float = 0,
     *,
@@ -1488,13 +1512,17 @@ SelectList(
     initial_selection: str | None = None,
     on_selection_change: str | None = None,
     shortcuts: dict[str, str] | None = None,
+    groups: list[ListGroup] | None = None,
 )
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
 
 Pass ``ListItem`` values with a stable list ``key`` to let the host own
-selection and keyboard movement. ``initial_selection`` seeds a new list.
+selection and keyboard movement. Items nest through ``ListItem.children``;
+pass ``groups=[ListGroup(...)]`` instead of ``items`` to draw them under
+named headers. Left/Right and ``h``/``l`` fold and unfold, and are not
+available as ``shortcuts``. ``initial_selection`` seeds a new list.
 Clicking a row selects it. Enter on a row invokes its first action.
 ``on_selection_change`` receives a ``UiValueChange`` with the selected
 item key as its value (empty when cleared). Activating a named item

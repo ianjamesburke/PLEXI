@@ -116,6 +116,7 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 }
                 validate_actions(&item.actions, "ListItem")?;
             }
+            super::outline::validate(list)?;
         }
     }
     validate_acyclic(&nodes)?;

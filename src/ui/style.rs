@@ -276,6 +276,9 @@ pub const LIST_ROW_GAP: f32 = 8.0;
 /// Monospace line boxes sit optically low inside compact row chips.
 pub const LIST_CHIP_TEXT_OFFSET_Y: f32 = -1.0;
 pub const LIST_DROPDOWN_HEADER_H: f32 = 28.0;
+/// Width of an outline row's fold mark slot, and of one level of indent, so a
+/// child's mark sits under its parent's status mark.
+pub const LIST_FOLD_MARK_W: f32 = 16.0;
 /// Minimum sidebar width: fits the context row's index gutter, elided title,
 /// close action, and pane-state pips without clipping their fixed chrome.
 pub const SIDEBAR_MIN_W: f32 = 140.0;

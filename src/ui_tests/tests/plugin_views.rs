@@ -1087,6 +1087,289 @@ fn screenshot_keyed_select_list_at_normal_and_narrow_width() {
     }
 }
 
+/// Pane state for the outline fixture's rows and group headers, read as the
+/// JSON `plexi pane state` prints, keyed by label.
+fn outline_state(h: &PlexiUiHarness, pane: u64) -> std::collections::HashMap<String, serde_json::Value> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state()
+            .nodes
+            .iter()
+            .map(|node| serde_json::to_value(node).expect("pane state node serializes"))
+            .filter(|node| matches!(node["role"].as_str(), Some("list_item" | "list_group")))
+            .filter_map(|node| Some((node["label"].as_str()?.to_owned(), node)))
+            .collect()
+    })
+}
+
+fn press_outline_key(h: &mut PlexiUiHarness, pane: u64, key: egui::Key, label: &str) {
+    h.harness().key_press(key);
+    h.step();
+    wait_for_keyed_list_label(h, pane, label);
+}
+
+fn wait_for_outline_row(h: &mut PlexiUiHarness, pane: u64, label: &str, shown: bool) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while h.pane_has_label(pane, label) != shown {
+        assert!(Instant::now() < deadline, "row {label:?} never became shown={shown}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `plexi pane click --node` on `reference`, returning its JSON reply.
+fn click_outline_ref(h: &mut PlexiUiHarness, pane: u64, reference: &str) -> serde_json::Value {
+    let response = crate::testing::reply::expect("outline-node-click");
+    h.with_app_mut(|app| {
+        app.handle_pane_ipc_request(
+            crate::broker::caller::RequestOrigin::HostSystem,
+            plexi_protocol::HostRequest::ClickPaneNode {
+                pane_id: pane,
+                node_ref: reference.to_owned(),
+                response_file: Some(response.clone()),
+            },
+        );
+    });
+    crate::testing::reply::json(&response)
+}
+
+/// The ref of the fold toggle on the row labelled `label`.
+fn fold_ref(h: &PlexiUiHarness, pane: u64, label: &str) -> String {
+    h.with_app(|app| {
+        let state = app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state();
+        let row = state
+            .nodes
+            .iter()
+            .find(|node| node.role == "list_item" && node.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no row {label:?}"));
+        state
+            .nodes
+            .iter()
+            .find(|node| row.children.contains(&node.id) && node.role == "disclosure")
+            .and_then(|node| node.r#ref.clone())
+            .unwrap_or_else(|| panic!("row {label:?} has no fold toggle ref"))
+    })
+}
+
+#[test]
+fn outline_first_appearance_folds_and_reports_depth_folded_and_group_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+        for (label, shown) in [
+            ("Task A", true), ("Task A1", true), ("Task A1x", true), ("Task B", true),
+            ("Task B1", false), ("Task C", true), ("Task E", false),
+        ] {
+            assert_eq!(h.pane_has_label(pane, label), shown, "{label} native={native}");
+        }
+        let state = outline_state(&h, pane);
+        let row = |label: &str| &state[label];
+        assert_eq!(row("Task A")["depth"], 0, "native={native}");
+        assert_eq!(row("Task A1")["depth"], 1);
+        assert_eq!(row("Task A1x")["depth"], 2);
+        assert_eq!(row("Task A")["folded"], false);
+        assert_eq!(row("Task B")["folded"], true, "an item folded at first appearance");
+        assert_eq!(row("Task B")["hides"], 1, "a folded parent says how many rows it hides");
+        assert_eq!(row("Task B1")["hidden"], true);
+        assert!(row("Task B1").get("ref").is_none(), "a hidden row has no ref");
+        assert!(row("Task A1x").get("folded").is_none(), "a leaf has no fold state");
+        assert_eq!(row("Task A1x")["group"], "running");
+        assert_eq!(row("Task C")["group"], "next");
+        assert_eq!(row("Backlog")["folded"], true, "a group folded at first appearance");
+        assert_eq!(row("Backlog")["value"], "1");
+        assert_eq!(row("Running")["value"], "6");
+        assert_eq!(row("Running")["folded"], false);
+        assert_eq!(row("Task E")["hidden"], true);
+    }
+}
+
+#[test]
+fn outline_folding_hides_descendants_and_movement_skips_them_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", false);
+        assert!(h.pane_has_label(pane, "Selection: a1"), "Left folds an open parent in place");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a2");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+        h.harness().key_press(egui::Key::ArrowRight);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        assert!(h.pane_has_label(pane, "Selection: b"), "Right unfolds a folded parent in place");
+        press_outline_key(&mut h, pane, egui::Key::ArrowRight, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::ArrowLeft, "Selection: b");
+        h.harness().key_press(egui::Key::H);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", false);
+        h.harness().key_press(egui::Key::L);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        press_outline_key(&mut h, pane, egui::Key::L, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::H, "Selection: b");
+        press_outline_key(&mut h, pane, egui::Key::End, "Selection: d");
+        press_outline_key(&mut h, pane, egui::Key::K, "Selection: c");
+        press_outline_key(&mut h, pane, egui::Key::K, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::Home, "Selection: a");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
+        assert!(h.pane_has_label(pane, "Task A1"), "Enter activates a parent and never folds it");
+        assert!(h.pane_has_label(pane, "Task A2"));
+        assert!(!h.pane_has_label(pane, "Activations: unexpected raw key"), "native={native}");
+    }
+}
+
+#[test]
+fn outline_refresh_that_reorders_or_removes_rows_keeps_fold_and_selection_by_key() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", false);
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a2");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+        h.harness().key_press(egui::Key::ArrowRight);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        press_outline_key(&mut h, pane, egui::Key::ArrowUp, "Selection: a2");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 4");
+
+        press_outline_key(&mut h, pane, egui::Key::S, "Inventory: outline-reorder");
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Task A2"], "native={native}");
+        assert!(h.pane_has_label(pane, "Selection: a2"));
+        assert!(h.pane_has_label(pane, "Changes: 4"), "a reorder delivers no selection change");
+        assert!(!h.pane_has_label(pane, "Task A1x"), "the folded item stays folded");
+        assert!(h.pane_has_label(pane, "Task B1"), "an unfolded first-appearance fold stays open");
+        assert!(!h.pane_has_label(pane, "Task E"), "the folded group stays folded");
+        // Reordered, A's children run A2 then A1: movement follows the new order.
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+
+        press_outline_key(&mut h, pane, egui::Key::D, "Inventory: outline-remove");
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Task A1"], "native={native}");
+        assert!(!h.pane_has_label(pane, "Task A1x"));
+        assert!(!h.pane_has_label(pane, "Task A2"));
+        assert!(h.pane_has_label(pane, "Task B1"));
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+    }
+}
+
+#[test]
+fn outline_selection_inside_a_fold_moves_to_the_visible_ancestor_once_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1x");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 2");
+
+        // Folding A hides A1 and A1x: selection lands on A, the nearest
+        // visible ancestor, and the guest hears about it once.
+        let fold_a = fold_ref(&h, pane, "Task A");
+        assert_eq!(click_outline_ref(&mut h, pane, &fold_a), serde_json::json!({"ok": true}));
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        wait_for_outline_row(&mut h, pane, "Task A1", false);
+        h.run_steps(5);
+        assert!(h.pane_has_label(pane, "Changes: 3"), "exactly one selection change, native={native}");
+        assert_eq!(selected_list_rows(&h, pane), ["Task A"]);
+        assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+        let stale = click_outline_ref(&mut h, pane, &fold_a);
+        assert_eq!(stale["delivered"], false, "a fold ref read before the fold is stale");
+        assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+        assert!(h.pane_has_label(pane, "Activations: "), "folding never activates");
+
+        // The same toggle unfolds, and selection stays where it is.
+        let unfold_a = fold_ref(&h, pane, "Task A");
+        assert_eq!(click_outline_ref(&mut h, pane, &unfold_a), serde_json::json!({"ok": true}));
+        wait_for_outline_row(&mut h, pane, "Task A1x", true);
+        h.run_steps(3);
+        assert!(h.pane_has_label(pane, "Changes: 3"));
+
+        // A group header folds by its own ref. Its rows have no visible
+        // ancestor, so the selection inside it clears, once.
+        press_outline_key(&mut h, pane, egui::Key::End, "Selection: d");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 4");
+        let group = outline_state(&h, pane)["Up next"]["ref"]
+            .as_str()
+            .expect("group header ref")
+            .to_owned();
+        assert_eq!(click_outline_ref(&mut h, pane, &group), serde_json::json!({"ok": true}));
+        wait_for_outline_row(&mut h, pane, "Task D", false);
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        h.run_steps(5);
+        assert!(h.pane_has_label(pane, "Changes: 5"), "native={native}");
+        assert!(selected_list_rows(&h, pane).is_empty());
+    }
+}
+
+#[test]
+fn outline_duplicate_nested_key_is_refused_naming_the_key_in_both_runtimes() {
+    for native in [true, false] {
+        let capture = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+        h.harness().key_press(egui::Key::M);
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !capture
+            .lines()
+            .iter()
+            .any(|line| line.contains("duplicate item key") && line.contains("a1x"))
+        {
+            assert!(Instant::now() < deadline, "the nested duplicate was never refused, native={native}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.pane_has_label(pane, "Inventory: outline"), "the last good outline stays");
+    }
+}
+
+#[test]
+fn screenshot_outline_folded_and_unfolded_at_two_sizes() {
+    for (width, height) in [(800.0, 600.0), (320.0, 240.0)] {
+        for native in [true, false] {
+            let mut h = PlexiUiHarness::new_sized(width, height);
+            let pane = keyed_list_fixture(&mut h, native, "outline");
+            wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+            assert_layout_surface(&mut h, "list");
+            let runtime = if native { "native" } else { "python" };
+            h.save_screenshot(&evidence_png!(&format!("_{runtime}_initial_{width}x{height}")))
+                .expect("outline screenshot");
+            for fold in ["Task A", "Task B"] {
+                let reference = fold_ref(&h, pane, fold);
+                assert_eq!(click_outline_ref(&mut h, pane, &reference), serde_json::json!({"ok": true}));
+            }
+            // At 320x240 B1 may sit below the viewport, so read pane state.
+            let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            while outline_state(&h, pane)["Task B1"].get("hidden").is_some() {
+                assert!(Instant::now() < deadline, "Task B1 never unfolded");
+                h.step();
+            }
+            h.run_steps(3);
+            assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+            assert_layout_surface(&mut h, "list");
+            h.save_screenshot(&evidence_png!(&format!("_{runtime}_toggled_{width}x{height}")))
+                .expect("outline screenshot");
+        }
+    }
+}
+
 /// A plugin view of rows that hand out their width (stints 1358, 1363),
 /// decoded from the wire as a Python plugin's view arrives.
 struct RowLayoutFixture;

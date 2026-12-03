@@ -6659,3 +6659,7 @@ mod markdown_tests;
 #[cfg(test)]
 #[path = "wasm_render/list_badge_tests.rs"]
 mod list_badge_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/outline_tests.rs"]
+mod outline_tests;

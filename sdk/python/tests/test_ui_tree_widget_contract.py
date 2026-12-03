@@ -71,6 +71,7 @@ _NOT_A_WIDGET = {
     "Action",  # described inside ViewRoot, with no standalone node
     "ListItem",  # described inside SelectList, with no standalone node
     "ListBadge",  # described inside ListItem, with no standalone node
+    "ListGroup",  # a header described inside SelectList, with no standalone node
     "Component",  # abstract base; never instantiated directly, to_node() is None by design
     "ensure_visible",  # scroll-math helper function
     "move_cursor",  # list-cursor helper function

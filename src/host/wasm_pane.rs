@@ -2702,6 +2702,11 @@ impl LiveWasmPane {
                     self.inner.deliver_ui_input(InputEvent::UiValueChange(event), now)
                 })
                 .map(|_| ()),
+            Activation::Fold(click) => self
+                .list_selections
+                .fold_by_ref(click, &tree, |event| {
+                    self.inner.deliver_ui_input(InputEvent::UiValueChange(event), now)
+                }),
             Activation::Focus(_) => {
                 self.focus_request = Some(*reference);
                 return Ok(activation);

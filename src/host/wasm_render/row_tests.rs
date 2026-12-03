@@ -319,3 +319,225 @@ fn an_emptied_list_reports_no_selection() {
         .collect();
     assert_eq!(values, [""]);
 }
+
+// Stint 1994: keyed outlines. A row is named by its key, never by where it
+// was drawn, so a refresh or a fold between drawing and activation can only
+// activate the row that was shown, or nothing.
+
+/// One outline row as the Python SDK flattens it: key, parent, declared fold.
+type OutlineRow<'a> = (&'a str, Option<&'a str>, bool);
+
+/// A keyed list of outline rows, each labelled `Task <key>` with one `Open`
+/// action, decoded from the wire exactly as a Python plugin's view arrives.
+fn outline_tree(rows: &[OutlineRow<'_>], selected: Option<&str>) -> UiTree {
+    let items: Vec<_> = rows
+        .iter()
+        .map(|(key, parent, folded)| {
+            serde_json::json!({
+                "key": key, "label": format!("Task {key}"), "detail": null,
+                "actions": [{"id": "open", "label": "Open"}],
+                "parent": parent, "group": null, "folded": folded,
+            })
+        })
+        .collect();
+    decode(
+        &serde_json::json!({"root": 0, "nodes": [
+            {"id": 0, "key": "root", "data": {"type": "column", "children": [1]}},
+            {"id": 1, "key": "tasks", "data": {
+                "type": "select_list", "items": items, "groups": [],
+                "initial_selection": selected, "on_selection_change": "selection",
+            }},
+        ]})
+        .to_string(),
+    )
+}
+
+/// A frame of a keyed tree whose host list state lives across frames, the
+/// way a pane keeps it between paints.
+fn run_keyed_frame(
+    ctx: &egui::Context,
+    tree: &UiTree,
+    lists: &ListSelections,
+    events: Vec<egui::Event>,
+) -> Frame {
+    let colors =
+        Colors::from_config(&crate::ui::theme::preset_colors("catppuccin-mocha").expect("preset"));
+    let mut out = RenderResult::default();
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show_inside(ui, |ui| {
+                    out = render_ui_tree_into(
+                        ui, tree, &colors, None, None, None, None, None, 0, lists, 0,
+                        RenderResult::default(),
+                    );
+                });
+        },
+    );
+    Frame {
+        out,
+        shapes: output.shapes,
+    }
+}
+
+/// Every painted text run whose text is exactly `text`, as screen rects.
+fn painted_rects(frame: &Frame, text: &str) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(run) if run.galley.job.text == text => {
+                out.push(run.galley.rect.translate(run.pos.to_vec2()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &frame.shapes {
+        walk(&clipped.shape, text, &mut out);
+    }
+    out
+}
+
+/// The center of a text run `text` painted on the same line as `label`.
+fn beside(frame: &Frame, label: &str, text: &str) -> egui::Pos2 {
+    let row = painted_rects(frame, label)
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("no painted row {label:?}"));
+    painted_rects(frame, text)
+        .into_iter()
+        .find(|rect| (rect.center().y - row.center().y).abs() < row.height())
+        .unwrap_or_else(|| panic!("no {text:?} painted beside {label:?}"))
+        .center()
+}
+
+fn press(at: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        },
+    ]
+}
+
+fn release(at: egui::Pos2) -> Vec<egui::Event> {
+    vec![egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    }]
+}
+
+fn activated_keys(frame: &Frame) -> Vec<String> {
+    frame
+        .out
+        .targeted_actions
+        .iter()
+        .map(|action| action.item_key().to_owned())
+        .collect()
+}
+
+const OUTLINE: &[OutlineRow<'static>] = &[
+    ("a", None, false),
+    ("a1", Some("a"), false),
+    ("b", None, false),
+    ("c", None, false),
+];
+
+/// Press on B's `Open`, swap in `refreshed`, release at the same point.
+fn press_open_b_then_refresh(refreshed: &UiTree) -> Vec<String> {
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let tree = outline_tree(OUTLINE, Some("a"));
+    let warm = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let _ = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let at = beside(&warm, "Task b", "Open");
+    let pressed = run_keyed_frame(&ctx, &tree, &lists, press(at));
+    assert!(activated_keys(&pressed).is_empty(), "a press alone activates nothing");
+    activated_keys(&run_keyed_frame(&ctx, refreshed, &lists, release(at)))
+}
+
+#[test]
+fn outline_press_then_unchanged_tree_activates_the_row_drawn_under_it() {
+    assert_eq!(press_open_b_then_refresh(&outline_tree(OUTLINE, Some("a"))), ["b"]);
+}
+
+#[test]
+fn outline_refresh_that_reorders_rows_between_press_and_release_never_activates_another_row() {
+    let reordered = outline_tree(
+        &[("c", None, false), ("b", None, false), ("a", None, false), ("a1", Some("a"), false)],
+        Some("a"),
+    );
+    let keys = press_open_b_then_refresh(&reordered);
+    assert!(keys.iter().all(|key| key == "b"), "activated {keys:?}");
+}
+
+#[test]
+fn outline_refresh_that_folds_the_pressed_row_away_never_activates_another_row() {
+    // B moves under a new parent declared folded at first appearance, so the
+    // row under the pointer is now C's, and B is not drawn at all.
+    let folded = outline_tree(
+        &[
+            ("a", None, false),
+            ("a1", Some("a"), false),
+            ("n", None, true),
+            ("b", Some("n"), false),
+            ("c", None, false),
+        ],
+        Some("a"),
+    );
+    let keys = press_open_b_then_refresh(&folded);
+    assert!(keys.is_empty(), "a row folded away cannot be activated: {keys:?}");
+}
+
+#[test]
+fn outline_fold_mark_click_folds_and_unfolds_without_selecting_or_activating() {
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let tree = outline_tree(OUTLINE, Some("b"));
+    let warm = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let _ = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let mark = beside(&warm, "Task a", crate::ui::list::FOLD_OPEN_GLYPH);
+    let mut frames = vec![run_keyed_frame(&ctx, &tree, &lists, press(mark))];
+    frames.push(run_keyed_frame(&ctx, &tree, &lists, release(mark)));
+    frames.push(run_keyed_frame(&ctx, &tree, &lists, Vec::new()));
+    let folded = frames.last().expect("frame");
+    assert!(painted_rects(folded, "Task a1").is_empty(), "the child folds away");
+    assert!(!painted_rects(folded, "Task a").is_empty());
+    for frame in &frames {
+        assert!(activated_keys(frame).is_empty(), "a fold mark never activates");
+        assert!(frame.out.selection_changes.is_empty(), "a fold mark never selects");
+    }
+    let mark = beside(folded, "Task a", crate::ui::list::FOLD_CLOSED_GLYPH);
+    let _ = run_keyed_frame(&ctx, &tree, &lists, press(mark));
+    let _ = run_keyed_frame(&ctx, &tree, &lists, release(mark));
+    let unfolded = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    assert!(!painted_rects(&unfolded, "Task a1").is_empty(), "the same mark unfolds");
+}
+
+#[test]
+fn outline_fold_mark_over_the_selected_child_moves_selection_to_the_parent_once() {
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let tree = outline_tree(OUTLINE, Some("a1"));
+    let warm = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let _ = run_keyed_frame(&ctx, &tree, &lists, Vec::new());
+    let mark = beside(&warm, "Task a", crate::ui::list::FOLD_OPEN_GLYPH);
+    let mut changes = Vec::new();
+    for events in [press(mark), release(mark), Vec::new(), Vec::new()] {
+        let frame = run_keyed_frame(&ctx, &tree, &lists, events);
+        assert!(activated_keys(&frame).is_empty());
+        changes.extend(frame.out.selection_changes.into_iter().map(|change| change.value));
+    }
+    assert_eq!(changes, ["a"], "exactly one selection change, to the visible ancestor");
+}
