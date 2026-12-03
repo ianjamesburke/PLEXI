@@ -1,6 +1,13 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.8] — 2026-12-03
+
+### Changes
+- feat(explorer): Explorer overhaul (#3485)
+- fix(run): saved-command steps starting with open, close or focus run again
+- Palette-launched commands report every step's real result and show failures in one place (#3492)
+- fix(release): register pip and glyph draw sites, shrink deliver_file_open's arguments
 ## [0.6.7] — 2026-12-02
 
 ### Changes
