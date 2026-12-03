@@ -15,7 +15,7 @@ The things you do every day live on shortcuts. The palette is for everything pas
 |---|---|---|---|
 | Commands (Cmd+P) | Today's rows: host commands, user commands, contexts, plugins, notes, update ready. Plugin commands from stint 1151 join, labelled with their plugin. Files and agents never appear here. | as today (`score_candidate`, group order) | none |
 | Files (Tab) | Files under the active context root, respecting Git ignore rules and the shared search prune list | filename relevance and depth, then match score and usage. Empty query: usage, then newest modified | always: `text` or `image` |
-| Agents (Tab again) | Every agent, waiting on you first | waiting on you, then last interaction | always: `text` |
+| Agents (Tab again) | Every agent, waiting on you first | waiting on you, then last interaction; a query puts printed-text-only matches last (see Agents) | always: `text` |
 
 Tab past Agents returns to Commands; Shift+Tab goes back. The query is kept across stops. Nothing here is configured: no palette table in `config.toml`, no pins, no per-view settings. The Explorer, the notes picker and Cmd+O are untouched in 0.6.
 
@@ -108,7 +108,7 @@ One stop over the roster the Agents pane already builds; no second roster.
 | Field | Comes from |
 |---|---|
 | Rows | `PlexiApp::agent_inputs`: every live agent pane in every context, `context_name` as secondary text. Named definitions with no pane (`AgentRegistry`) show as "not running" through the 1396 resolver. Closed runs in `fleet_history` stay in the Agents pane. |
-| Name | `AgentRow.role` (`resolve_agent_label`); search text also holds the pane name, harness and task title. |
+| Name | `AgentRow.role` (`resolve_agent_label`); search text also holds the pane name, harness and task title. A query also matches a live pane's printed text (scrollback plus screen, capped by `max_scroll_limit`), copied once per pane when the snapshot refreshes so queries never take the terminal lock. A name, harness or task-title match outranks a printed-text-only match; printed-text-only matches rank by matching rows and preview the newest matched lines with a row of context. Standby panes are not searched. |
 | State | `DisplayState` with `AgentRow.needs_you`: waiting on you (`Blocked` with `needs_you`), blocked, working, idle, done (`DoneUnseen`), failed (`Failed`, `Stalled`, `ExitedUnreported`), not running. `needs_you` already folds in `PermissionMonitor::open_needs_you`. |
 | Latest message and preview | `BlockedOn::label` when waiting, else the newest `AgentEvent`, else `tail` (`capture_palette_preview`: the newest `PALETTE_PREVIEW_ROWS` non-blank rows, so output shows above an inline TUI's input box and status lines). |
 | Time | `format_age` of the last interaction (see Missing). |

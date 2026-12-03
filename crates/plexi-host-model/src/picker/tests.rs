@@ -922,12 +922,12 @@ fn cmd_enter_during_files_walk_cancels_when_the_requested_row_disappears() {
 
 #[test]
 fn agents_waiting_on_you_sort_first() {
-    let mut waiting = row("agents", "waiting", 0, Some(1));
+    let mut waiting = row("agents", "waiting", 0, None);
     waiting.attention = Some(AttentionRank {
         waiting_on_you: true,
         last_interaction_at: 1,
     });
-    let mut recent = row("agents", "recent", 0, Some(100));
+    let mut recent = row("agents", "recent", 0, None);
     recent.attention = Some(AttentionRank {
         waiting_on_you: false,
         last_interaction_at: 10,
@@ -939,6 +939,40 @@ fn agents_waiting_on_you_sort_first() {
     });
     answer(&mut state, vec![recent, waiting]);
     assert_eq!(selected(&state), Some("agents:waiting"));
+}
+
+#[test]
+fn agents_match_tier_leads_then_score_then_attention() {
+    let attended = |mut row: PickerRow, at: u64| {
+        row.attention = Some(AttentionRank {
+            waiting_on_you: false,
+            last_interaction_at: at,
+        });
+        row
+    };
+    let named_old = attended(row("agents", "named-old", 0, None), 1);
+    let named_new = attended(row("agents", "named-new", 0, None), 5);
+    let printed_once = attended(row("agents", "printed-once", 1, Some(1)), 100);
+    let printed_often = attended(row("agents", "printed-often", 1, Some(3)), 2);
+    let mut state = PickerState::new(PALETTE_STOPS);
+    state.apply(PickerCommand::Open {
+        stop: "agents",
+        query: "3485".into(),
+    });
+    answer(
+        &mut state,
+        vec![printed_once, named_old, printed_often, named_new],
+    );
+    let order: Vec<_> = state.rows().iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "agents:named-new",
+            "agents:named-old",
+            "agents:printed-often",
+            "agents:printed-once"
+        ]
+    );
 }
 
 #[test]

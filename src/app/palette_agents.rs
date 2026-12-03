@@ -10,11 +10,11 @@ use super::attention_queue::QueueCategory;
 use super::PlexiApp;
 use crate::agent::fleet::{self, AgentInput, BlockedOn, DisplayState};
 use crate::broker::gate::{NeedsYouRecord, PermissionMonitor};
+use plexi_host_model::model::PaneId;
 use plexi_host_model::picker::{
     AttentionRank, InputOrigin, PickerRow, PreviewBody, RowAction, RowKey, AGENTS_SOURCE,
 };
 use plexi_protocol::AgentState;
-use plexi_host_model::model::PaneId;
 
 const FOCUS: RowAction = RowAction {
     id: "focus",
@@ -41,6 +41,8 @@ pub(crate) struct PaletteAgents {
     load_gate: Option<Receiver<Result<(), String>>>,
     #[cfg(test)]
     loads: usize,
+    #[cfg(test)]
+    terminal_copies: usize,
 }
 
 #[derive(Clone)]
@@ -69,7 +71,67 @@ struct AgentSnapshot {
 struct AgentEntry {
     row: PickerRow,
     search_text: String,
+    printed: PrintedText,
     target: AgentTarget,
+}
+
+/// Rows shown around each matched printed line in the preview.
+const PRINTED_CONTEXT_ROWS: usize = 1;
+/// The newest matched printed lines the preview shows.
+const PRINTED_PREVIEW_MATCHES: usize = 5;
+
+/// A live pane's terminal text (scrollback plus screen), copied when the
+/// snapshot refreshes. The terminal lock is shared with the thread parsing
+/// agent output, so queries search this copy and never the terminal.
+#[derive(Default)]
+struct PrintedText {
+    rows: Vec<String>,
+    folded: Vec<String>,
+}
+
+impl PrintedText {
+    fn new(rows: Vec<String>) -> Self {
+        let folded = rows.iter().map(|row| row.to_lowercase()).collect();
+        Self { rows, folded }
+    }
+
+    fn bytes(&self) -> usize {
+        self.rows.iter().map(String::len).sum()
+    }
+
+    /// Indices of the rows holding `query`, case-insensitively.
+    fn matching_rows(&self, query: &str) -> Vec<usize> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        (0..self.folded.len())
+            .filter(|&index| self.folded[index].contains(&needle))
+            .collect()
+    }
+
+    /// The newest matched rows with their neighbours, oldest first; separate
+    /// runs are split by an ellipsis row.
+    fn excerpt(&self, matched: &[usize]) -> String {
+        let newest = &matched[matched.len().saturating_sub(PRINTED_PREVIEW_MATCHES)..];
+        let mut lines: Vec<&str> = Vec::new();
+        let mut next = 0;
+        for &index in newest {
+            let start = index.saturating_sub(PRINTED_CONTEXT_ROWS).max(next);
+            let end = (index + PRINTED_CONTEXT_ROWS + 1).min(self.rows.len());
+            if start > next && !lines.is_empty() {
+                lines.push("…");
+            }
+            lines.extend(
+                self.rows[start..end]
+                    .iter()
+                    .map(|row| row.trim_end())
+                    .filter(|row| !row.trim().is_empty()),
+            );
+            next = end;
+        }
+        lines.join("\n")
+    }
 }
 
 impl LoadedAgentSource {
@@ -153,6 +215,7 @@ impl AgentEntry {
                 modified: None,
             },
             search_text: String::new(),
+            printed: PrintedText::default(),
             target,
         }
     }
@@ -161,6 +224,7 @@ impl AgentEntry {
         agent: &AgentInput,
         display: DisplayState,
         tail: Option<String>,
+        printed: PrintedText,
         task_title: &str,
     ) -> Self {
         let waiting_on_you =
@@ -214,17 +278,33 @@ impl AgentEntry {
         }
         entry.row.actions.extend([FOCUS, CLOSE]);
         entry.row.actions[0].chord = Some("Enter");
+        entry.printed = printed;
         entry
     }
 
+    /// A name, harness or task-title match keeps the attention order; a
+    /// match only in printed text ranks after every such match, by the
+    /// number of matching rows, and previews those rows.
     fn matches(&self, query: &str) -> Option<PickerRow> {
         let mut row = self.row.clone();
-        if !query.trim().is_empty() {
-            let candidate =
-                crate::search::CandidateInput::new(&row.title).with_secondary(&self.search_text);
-            let score = crate::search::score_candidate(query, &candidate, std::time::UNIX_EPOCH)?;
-            row.score = Some(score.total);
+        if query.trim().is_empty() {
+            return Some(row);
         }
+        let candidate =
+            crate::search::CandidateInput::new(&row.title).with_secondary(&self.search_text);
+        if crate::search::score_candidate(query, &candidate, std::time::UNIX_EPOCH).is_some() {
+            return Some(row);
+        }
+        let matched = self.printed.matching_rows(query);
+        if matched.is_empty() {
+            return None;
+        }
+        row.group_rank = 1;
+        row.score = Some(i64::try_from(matched.len()).unwrap_or(i64::MAX));
+        row.inline_preview = Some(PreviewBody::plain_text(
+            self.printed.excerpt(&matched),
+            false,
+        ));
         Some(row)
     }
 }
@@ -372,6 +452,7 @@ impl PlexiApp {
                 .iter()
                 .map(|(agent, _)| (agent.pane_id, agent))
                 .collect();
+            let (mut copied, mut bytes) = (0, 0);
             snapshot.live = inputs
                 .iter()
                 .map(|(agent, display)| {
@@ -388,18 +469,33 @@ impl PlexiApp {
                         &agent.role,
                         &agent.context_name,
                     );
+                    let terminal = self
+                        .windows
+                        .iter()
+                        .find_map(|window| window.panes.get(&agent.pane_id))
+                        .and_then(|pane| pane.as_terminal());
                     let tail = if agent.state != AgentState::NeedsYou && agent.events.is_empty() {
-                        self.windows
-                            .iter()
-                            .find_map(|window| window.panes.get(&agent.pane_id))
-                            .and_then(|pane| pane.as_terminal())
-                            .and_then(|terminal| terminal.capture_palette_preview())
+                        terminal.and_then(|terminal| terminal.capture_palette_preview())
                     } else {
                         None
                     };
-                    AgentEntry::live(agent, *display, tail, &task)
+                    let printed = terminal
+                        .filter(|terminal| !terminal.is_standby())
+                        .map_or_else(PrintedText::default, |terminal| {
+                            let printed =
+                                PrintedText::new(terminal.backend.capture_lines(usize::MAX));
+                            copied += 1;
+                            bytes += printed.bytes();
+                            printed
+                        });
+                    AgentEntry::live(agent, *display, tail, printed, &task)
                 })
                 .collect();
+            log::info!("palette agents: copied terminal text of {copied} panes ({bytes} bytes)");
+            #[cfg(test)]
+            {
+                self.palette_agents.terminal_copies += copied;
+            }
             snapshot.inputs = inputs;
             snapshot.needs_you = needs_you;
             log::info!(
@@ -519,6 +615,11 @@ impl PlexiApp {
     #[cfg(test)]
     pub(crate) fn palette_agents_load_count(&self) -> usize {
         self.palette_agents.loads
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_agents_terminal_copies(&self) -> usize {
+        self.palette_agents.terminal_copies
     }
 
     #[cfg(test)]

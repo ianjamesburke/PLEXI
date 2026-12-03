@@ -1886,6 +1886,11 @@ sleep 300";
 
 fn seed_working_agent(h: &mut PlexiUiHarness) -> u64 {
     add_focused_pane(h);
+    seed_running_agent(h, "working-reviewer", WORKING_AGENT_SCRIPT)
+}
+
+/// A working Claude agent pane named `role` whose shell runs `script`.
+fn seed_running_agent(h: &mut PlexiUiHarness, role: &str, script: &str) -> u64 {
     h.with_app_mut(|app| {
         let id = app.host.alloc_pane_id();
         let mut term = TerminalPane::fixture(
@@ -1894,13 +1899,13 @@ fn seed_working_agent(h: &mut PlexiUiHarness) -> u64 {
             app.pty_event_tx.clone(),
             egui_term::BackendSettings {
                 shell: "/bin/sh".into(),
-                args: vec!["-c".into(), WORKING_AGENT_SCRIPT.into()],
+                args: vec!["-c".into(), script.into()],
                 ..Default::default()
             },
             14.0,
         )
         .unwrap();
-        term.agent_role = Some("working-reviewer".into());
+        term.agent_role = Some(role.into());
         term.agent_harness = Some("claude".into());
         term.agent = Some(plexi_protocol::PaneAgentState {
             pane_id: id,
@@ -1924,7 +1929,9 @@ fn seed_working_agent(h: &mut PlexiUiHarness) -> u64 {
     })
 }
 
-fn wait_for_working_agent_output(h: &mut PlexiUiHarness, id: u64) {
+/// Wait until pane `id` shows `marker`; markers stay short so a narrow pane
+/// cannot wrap them.
+fn wait_for_agent_output(h: &mut PlexiUiHarness, id: u64, marker: &str) {
     let deadline =
         std::time::Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
     loop {
@@ -1938,7 +1945,7 @@ fn wait_for_working_agent_output(h: &mut PlexiUiHarness, id: u64) {
                     term.backend
                         .capture_lines(30)
                         .iter()
-                        .any(|line| line.contains("background tasks"))
+                        .any(|line| line.contains(marker))
                 })
         });
         if ready {
@@ -1956,7 +1963,7 @@ fn wait_for_working_agent_output(h: &mut PlexiUiHarness, id: u64) {
 fn palette_preview_shows_output_above_tui_chrome() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let id = seed_working_agent(&mut h);
-    wait_for_working_agent_output(&mut h, id);
+    wait_for_agent_output(&mut h, id, "background tasks");
     let preview = h
         .with_app_mut(|app| {
             app.windows[app.active_window]
@@ -2000,7 +2007,7 @@ fn palette_preview_keeps_standby_saved_tail() {
 fn palette_agents_working_agent_preview_screenshot() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
     let id = seed_working_agent(&mut h);
-    wait_for_working_agent_output(&mut h, id);
+    wait_for_agent_output(&mut h, id, "background tasks");
     reopen_palette(&mut h);
     for _ in 0..2 {
         h.harness().key_press(egui::Key::Tab);
@@ -2011,6 +2018,63 @@ fn palette_agents_working_agent_preview_screenshot() {
         app.palette_agents_load_count() == 1
     });
     h.harness().get_by_label("working-reviewer");
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
+/// A lead agent that opened a PR earlier, then kept working: the PR number
+/// is far above its tail, so only a scrollback match can find it.
+const PR_LEAD_SCRIPT: &str = "\
+printf 'Claiming stints 1955 and 1956\\n'; \
+printf 'Pushed feature/stint-1956-1955-agents-preview-search\\n'; \
+printf 'Opened PR #3485: Agents search matches what agents printed\\n'; \
+printf 'https://github.com/example/plexi/pull/3485\\n'; \
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do \
+printf 'cargo test palette: step %s ok\\n' $i; done; \
+printf 'CI on PR #3485 is green, waiting for review\\n'; \
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do \
+printf 'Reviewing follow-up item %s\\n' $i; done; \
+printf '  opus | ctx 63%% | 1 background tasks\\n'; \
+sleep 300";
+
+#[test]
+fn palette_agents_printed_match_preview() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
+    let working = seed_working_agent(&mut h);
+    let lead = seed_running_agent(&mut h, "stint-lead", PR_LEAD_SCRIPT);
+    wait_for_agent_output(&mut h, working, "accept edits");
+    wait_for_agent_output(&mut h, lead, "item 25");
+    reopen_palette(&mut h);
+    for _ in 0..2 {
+        h.harness().key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    assert_eq!(palette_picker(&h).1, "agents");
+    wait_for_palette(&mut h, "Agents snapshot", |app| {
+        app.palette_agents_load_count() == 1
+    });
+    deliver(&mut h, vec![egui::Event::Paste("3485".into())]);
+    h.run_steps(3);
+    assert_eq!(palette_picker(&h).0, "3485");
+    let rows: Vec<String> = h.with_app(|app| {
+        app.host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .unwrap()
+            .rows()
+            .iter()
+            .map(|row| row.key.as_str().to_owned())
+            .collect()
+    });
+    assert_eq!(rows, [format!("agents:pane/{lead}")]);
+    assert!(h
+        .harness()
+        .query_all_by_label_contains("Opened PR #3485")
+        .next()
+        .is_some());
+    assert!(h
+        .harness()
+        .query_all_by_label_contains("CI on PR #3485 is green")
+        .next()
+        .is_some());
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
 
