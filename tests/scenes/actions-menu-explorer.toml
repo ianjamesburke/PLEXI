@@ -1,0 +1,49 @@
+# Stint 1940: Ctrl+Enter on the selected Explorer row opens the host actions
+# menu with each command's chord; disabled rows show their reason. Stint 1938:
+# the row menu lists the selection's commands (Rename among them) and the
+# toolbar carries the Actions button. Dispatch, Esc, right-click parity,
+# refusals and the Actions menu are asserted in Rust
+# (`src/ui_tests/tests/actions_menu.rs`, `explorer_menus.rs`).
+sizes = [[520.0, 720.0], [1168.0, 720.0]]
+
+[[steps]]
+open = { kind = "builtin", id = "file_browser", cwd = "tests/fixtures/file-browser-tree", as = "files" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+key = { target = "files", value = "ctrl+enter" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+assert_label = { target = "host", label = "Copy Path" }
+
+[[steps]]
+assert_label = { target = "host", label = "Move to Trash" }
+
+[[steps]]
+assert_label = { target = "host", label = "Rename" }
+
+[[steps]]
+assert_label = { target = "host", label = "Actions \u2304" }
+
+[[steps]]
+key = { target = "host", value = "down" }
+
+[[steps]]
+run_steps = 2
+
+[[steps]]
+shot = "actions-menu-explorer.png"
+
+[[steps]]
+key = { target = "host", value = "escape" }
+
+[[steps]]
+run_steps = 2
+
+[[steps]]
+assert = { target = "files", focused = true }

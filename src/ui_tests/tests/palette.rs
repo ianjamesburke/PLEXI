@@ -771,7 +771,13 @@ fn screenshot_command_palette_argument_fields() {
             .picker(plexi_host_model::picker::PickerId::Palette)
             .unwrap();
         let form = picker.form().expect("Enter moved into the fields");
-        assert_eq!(form.labels(), ["branch"]);
+        assert_eq!(
+            form.fields()
+                .iter()
+                .map(|field| field.label.as_str())
+                .collect::<Vec<_>>(),
+            ["branch"]
+        );
         assert_eq!(form.values(), ["feature/1393-demo"]);
         assert_eq!(picker.query(), "worktree");
     });
@@ -1469,7 +1475,7 @@ fn palette_keyboard_shortcuts_row_paints_chord_symbol() {
 
 /// Root the active context in the harness's own workspace, so the Files
 /// stop walks a tempdir rather than the system temp dir.
-fn root_context_in_workspace(h: &mut PlexiUiHarness) -> std::path::PathBuf {
+pub(super) fn root_context_in_workspace(h: &mut PlexiUiHarness) -> std::path::PathBuf {
     let root = h.workspace_root().to_path_buf();
     h.with_app_mut(|app| {
         let idx = app.router.active_idx();
@@ -1623,10 +1629,16 @@ fn palette_scope_switcher_preserves_focus_and_query() {
     wait_for_palette(&mut h, "Commands results restored", |app| {
         app.palette_selected_key().as_deref() == Some("commands:cmd/toggle_shortcuts")
     });
+    // The Explorer behind the palette also shows an "Esc back" hint.
+    let backs = h.harness().query_all_by_label("back").count();
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
-    h.harness().get_by_label("back");
+    assert_eq!(
+        h.harness().query_all_by_label("back").count(),
+        backs + 1,
+        "the actions list shows its back hint"
+    );
     assert!(h.harness().query_by_label("Scope").is_none());
 }
 
@@ -1934,7 +1946,7 @@ const CLOSED_SPELL_COMMAND_MESSAGE: &str =
     "This command is unavailable because the plugin view was closed. Reopen the view and try again.";
 
 /// Install a workspace plugin that contributes one manifest command.
-fn install_spell_plugin(root: &std::path::Path) {
+pub(super) fn install_spell_plugin(root: &std::path::Path) {
     let plugin = crate::app::registry::workspace_plugins_dir(root).join(SPELL_PLUGIN);
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -2001,6 +2013,16 @@ fn open_spell_view(
     std::sync::Arc<std::sync::Mutex<Vec<plexi_protocol::PlexiEvent>>>,
 ) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pane_id = open_spell_view_with(h, root, Box::new(PluginCommandRecorder(events.clone())));
+    (pane_id, events)
+}
+
+/// Open `view` as a spell plugin view beside the root and focus it.
+pub(super) fn open_spell_view_with(
+    h: &mut PlexiUiHarness,
+    root: &std::path::Path,
+    view: Box<dyn crate::app::view_trait::View>,
+) -> PaneId {
     let pane_id = h.with_app_mut(|app| {
         let pane_id = app.host.alloc_pane_id();
         let win = &mut app.windows[app.active_window];
@@ -2011,7 +2033,7 @@ fn open_spell_view(
                     incarnation: Default::default(),
                     pip_status: None,
                     id: pane_id,
-                    runtime: ViewRuntime::Builtin(Box::new(PluginCommandRecorder(events.clone()))),
+                    runtime: ViewRuntime::Builtin(view),
                     workspace_root: root.to_path_buf(),
                     permissions: PluginPermissions::builtin(),
                     manifest_id: SPELL_PLUGIN.to_string(),
@@ -2032,7 +2054,7 @@ fn open_spell_view(
         pane_id
     });
     h.step();
-    (pane_id, events)
+    pane_id
 }
 
 fn spell_actions(
@@ -2152,17 +2174,17 @@ fn closed_plugin_palette_command_toast() -> PlexiUiHarness {
     h.with_app_mut(|app| {
         let context = app.windows[app.active_window].context_id;
         let target = app
-            .context_plugin_commands(context, Some(pane))
+            .context_view_commands(context, Some(pane))
             .into_iter()
             .find_map(|entry| match entry.action {
-                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                Action::RunViewCommand(target) if target.command == "palette-spell.check" => {
                     Some(target)
                 }
                 _ => None,
             })
             .expect("the palette captured this command while the plugin was open");
         app.close_pane_by_id(pane);
-        app.run_plugin_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human, Vec::new());
     });
     h.run_steps(2);
     assert_eq!(
@@ -2516,17 +2538,17 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
     h.with_app_mut(|app| {
         let context = app.windows[app.active_window].context_id;
         let mut target = app
-            .context_plugin_commands(context, Some(pane))
+            .context_view_commands(context, Some(pane))
             .into_iter()
             .find_map(|entry| match entry.action {
-                Action::RunPluginCommand(target) if target.command == "palette-spell.check" => {
+                Action::RunViewCommand(target) if target.command == "palette-spell.check" => {
                     Some(target)
                 }
                 _ => None,
             })
             .expect("discovered command");
         target.command = "palette-spell.missing".into();
-        app.run_plugin_command(target, InputOrigin::Human);
+        app.run_view_command(target, InputOrigin::Human, Vec::new());
     });
     assert!(logs.lines().iter().any(|line| {
         line.contains("palette-spell.missing") && line.contains("manifest does not declare")

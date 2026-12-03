@@ -36,6 +36,13 @@ pub(crate) fn field_height(ui: &egui::Ui) -> f32 {
     ui.fonts_mut(|f| f.row_height(&font_id)) + f32::from(FIELD_MARGIN_Y) * 2.0
 }
 
+/// Height of a single-line field whose text is `size` points, the owner's own
+/// font size (see [`TextField::font_size`]).
+pub(crate) fn field_height_at(ui: &egui::Ui, size: f32) -> f32 {
+    let font_id = egui::FontId::proportional(size);
+    ui.fonts_mut(|f| f.row_height(&font_id)) + f32::from(FIELD_MARGIN_Y) * 2.0
+}
+
 fn styled_text_input_inner(
     ui: &mut egui::Ui,
     buf: &mut String,
@@ -51,6 +58,16 @@ fn styled_text_input_inner(
     } = options;
     let hint: egui::WidgetText = hint.into();
     let hint = hint.color(colors.text_primary.gamma_multiply(0.5));
+    // The placeholder follows the field's own size, not the global body size.
+    let hint = match (font_size, hint) {
+        (Some(size), egui::WidgetText::Text(text)) => {
+            egui::WidgetText::RichText(std::sync::Arc::new(egui::RichText::new(text).size(size)))
+        }
+        (Some(size), egui::WidgetText::RichText(rich)) => egui::WidgetText::RichText(
+            std::sync::Arc::new(std::sync::Arc::unwrap_or_clone(rich).size(size)),
+        ),
+        (_, hint) => hint,
+    };
     ui.scope(|ui| {
         // egui's caret is hidden (transparent, non-blinking); draw_text_caret
         // paints a glyph-height replacement on top.

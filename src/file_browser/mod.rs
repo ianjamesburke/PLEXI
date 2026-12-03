@@ -1,24 +1,36 @@
+mod commands;
+mod copy;
+mod history;
 pub(crate) mod helpers;
 mod icons;
+mod jobs;
+mod listing;
+#[cfg(test)]
+mod perf_tests;
 mod preview;
-pub mod intent;
+mod task;
+#[cfg(test)]
+mod split_tests;
+#[cfg(test)]
+mod pending_tests;
+#[cfg(test)]
+mod state_tests;
+#[cfg(test)]
+mod worker_tests;
 
 /// Re-exported so the host open resolver (`plugin::canvas_bindings`) can use the
 /// same media classification the File Explorer does (#2283).
 pub(crate) use helpers::MediaKind;
 pub use helpers::{ColumnId, Entry, ExplorerPrefs, SortDirection};
-pub use intent::{
-    parse_file_explorer_intent, rank_file_explorer_candidates, CandidateResolution,
-    FileExplorerContext, FileExplorerIntent, PaletteCandidate,
-};
 
 use crate::app::view_trait::{View, ViewCommand, ViewRenderContext};
+use crate::host::keys::ViewCommandSet;
+use plexi_host_model::picker::InputOrigin;
 use plexi_protocol::ArtifactOpenMode;
 use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::list;
 use crate::ui::overlay::ModalShell;
 use crate::ui::style;
-use crate::ui::text_field::TextField;
 use crate::ui::theme::Colors;
 use egui::{Color32, Stroke, StrokeKind};
 use std::collections::BTreeSet;
@@ -30,7 +42,9 @@ use helpers::{
     ColumnConfig, ColumnModel, DirStats, TextPreview,
 };
 use icons::paint_entry_icon;
-use preview::PreviewTask;
+use jobs::{FileJob, JobKind, JobOutcome};
+use listing::Listing;
+use task::BackgroundTask;
 
 const DETAILS_TABLE_MIN_WIDTH: f32 = 560.0;
 const INSPECTOR_MIN_WIDTH: f32 = 920.0;
@@ -49,13 +63,19 @@ const INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
 const INSPECTOR_MIN_PANEL_WIDTH: f32 = 220.0;
 const INSPECTOR_SPLITTER_W: f32 = 7.0;
 const QUICK_LOOK_TEXT_LINES: usize = 24;
-const PALETTE_MAX_VISIBLE_CANDIDATES: usize = 5;
+const VIEW_LABEL: &str = "View \u{2304}";
+const ACTIONS_LABEL: &str = "Actions \u{2304}";
+/// Characters of the current folder's name the breadcrumb keeps before the
+/// View and Actions menus move to their own row.
+const BREADCRUMB_MIN_CHARS: usize = 8;
+/// Codicons `arrow-left` and `arrow-right` from the bundled Nerd Font.
+const BACK_GLYPH: &str = "\u{ea9b}";
+const FORWARD_GLYPH: &str = "\u{ea9c}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
     Search,
-    Palette,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,8 +91,6 @@ enum FileBrowserAction {
     Backspace,
     Escape,
     EnterSearch,
-    EnterPaletteSlash,
-    TabComplete,
     ToggleQuickLook,
     ToggleHidden,
     SelectAll,
@@ -82,6 +100,9 @@ enum FileBrowserAction {
     Cut,
     Paste,
     MoveToTrash,
+    Duplicate,
+    Back,
+    Forward,
     AppendText(String),
 }
 
@@ -146,10 +167,34 @@ fn cmd_key_pressed_no_repeat(
     })
 }
 
-// text_entry_active (search or palette) gates the bare keys so that
-// j/k/slash/space fall through to AppendText instead of firing navigation or
-// action commands while the user is typing a query. Arrow keys, Enter, Escape,
-// and Backspace always work.
+/// A Ctrl chord (no Cmd, Shift or Alt). On macOS Ctrl is its own modifier, so
+/// Cmd+[ and Cmd+] stay the host's tab chords.
+fn ctrl_key_pressed_no_repeat(
+    input: &crate::app::input_router::PlexiInput,
+    key: egui::Key,
+) -> bool {
+    input.events().iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: k,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if *k == key
+                && (modifiers.ctrl || input.modifiers().ctrl)
+                && !(modifiers.command || input.modifiers().command)
+                && !(modifiers.shift || input.modifiers().shift)
+                && !(modifiers.alt || input.modifiers().alt)
+        )
+    })
+}
+
+// text_entry_active (the filter has text) gates the bare keys so that
+// j/k/space fall through to AppendText instead of firing navigation or
+// action commands while the user is typing a query. Arrow keys, Enter and
+// Escape always work; Backspace only edits typed text.
 fn classify_key(
     input: &crate::app::input_router::PlexiInput,
     text_entry_active: bool,
@@ -179,18 +224,21 @@ fn classify_key(
 enum KeyMods {
     /// Cmd held; Shift held exactly when `shift`.
     Cmd { shift: bool },
+    /// Ctrl held, with no Cmd, Shift or Alt.
+    Ctrl,
     /// No modifier held.
     Bare,
-    /// Anything but Cmd.
-    NoCmd,
+    /// Shift or Alt, never Cmd or Ctrl (Ctrl+Enter and Ctrl+arrows are the
+    /// host's and macOS's).
+    NoCmdOrCtrl,
     /// Any modifiers.
     Any,
 }
 
-/// When a row applies. While typing (search or palette), bare keys fall
+/// When a row applies. While typing in the filter, bare keys fall
 /// through to the query instead of firing navigation or actions; arrows,
-/// Enter, Escape and Backspace always work. While browsing, every letter
-/// except j and k starts the filter.
+/// Enter and Escape always work. While browsing, every letter except j and k
+/// starts the filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyMode {
     Always,
@@ -262,10 +310,11 @@ impl ExplorerKey {
         let held = input.modifiers();
         let pressed = match self.mods {
             KeyMods::Cmd { shift } => cmd_key_pressed_no_repeat(input, self.key, shift),
+            KeyMods::Ctrl => ctrl_key_pressed_no_repeat(input, self.key),
             mods => {
                 let mods_ok = match mods {
                     KeyMods::Bare => !held.any(),
-                    KeyMods::NoCmd => !held.command,
+                    KeyMods::NoCmdOrCtrl => !held.command && !held.ctrl,
                     _ => true,
                 };
                 mods_ok
@@ -290,11 +339,15 @@ impl ExplorerKey {
     /// The chips the shortcuts sheet draws for this row.
     pub(crate) fn chips(&self) -> Vec<&'static str> {
         let mut chips = Vec::new();
-        if let KeyMods::Cmd { shift } = self.mods {
-            chips.push("cmd");
-            if shift {
-                chips.push("shift");
+        match self.mods {
+            KeyMods::Cmd { shift } => {
+                chips.push("cmd");
+                if shift {
+                    chips.push("shift");
+                }
             }
+            KeyMods::Ctrl => chips.push("ctrl"),
+            KeyMods::Bare | KeyMods::NoCmdOrCtrl | KeyMods::Any => {}
         }
         chips.push(key_chip(self.key));
         chips
@@ -330,7 +383,7 @@ const fn cmd(shift: bool) -> KeyMods {
 pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
     use FileBrowserAction as A;
     use KeyMode::{Always, Browsing, Typing};
-    use KeyMods::{Any, Bare, NoCmd};
+    use KeyMods::{Any, Bare, Ctrl, NoCmdOrCtrl};
     &[
         ExplorerKey::new(
             A::ToggleHidden,
@@ -349,6 +402,15 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ),
         ExplorerKey::new(A::EnterSearch, egui::Key::F, cmd(false), Always, "Search"),
         ExplorerKey::new(A::Rename, egui::Key::F2, Bare, Browsing, "Rename"),
+        ExplorerKey::new(A::Duplicate, egui::Key::D, Ctrl, Browsing, "Duplicate"),
+        ExplorerKey::new(A::Back, egui::Key::OpenBracket, Ctrl, Browsing, "Back"),
+        ExplorerKey::new(
+            A::Forward,
+            egui::Key::CloseBracket,
+            Ctrl,
+            Browsing,
+            "Forward",
+        ),
         ExplorerKey::new(A::Copy, egui::Key::C, cmd(false), Browsing, "Copy")
             .or_clipboard(ClipEvent::Copy),
         ExplorerKey::new(A::Cut, egui::Key::X, cmd(false), Browsing, "Cut")
@@ -362,20 +424,13 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
             Browsing,
             "Move to Trash",
         ),
-        ExplorerKey::new(A::Escape, egui::Key::Escape, Any, Always, "Cancel / close"),
-        ExplorerKey::new(
-            A::TabComplete,
-            egui::Key::Tab,
-            Bare,
-            Typing,
-            "Complete path",
-        ),
+        ExplorerKey::new(A::Escape, egui::Key::Escape, Any, Always, "Back"),
         ExplorerKey::new(
             A::Backspace,
             egui::Key::Backspace,
             Any,
-            Always,
-            "Up a folder (in search: delete character)",
+            Typing,
+            "Delete character",
         ),
         ExplorerKey::new(
             A::SelectNext,
@@ -399,21 +454,20 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
         ExplorerKey::new(A::SelectLast, egui::Key::End, Any, Always, "Last item").repeating(),
         ExplorerKey::new(A::PageDown, egui::Key::PageDown, Any, Always, "Page down").repeating(),
         ExplorerKey::new(A::PageUp, egui::Key::PageUp, Any, Always, "Page up").repeating(),
-        ExplorerKey::new(A::Activate, egui::Key::Enter, NoCmd, Always, "Open"),
-        ExplorerKey::new(A::Activate, egui::Key::ArrowRight, NoCmd, Browsing, "Open"),
+        ExplorerKey::new(A::Activate, egui::Key::Enter, NoCmdOrCtrl, Always, "Open"),
+        ExplorerKey::new(
+            A::Activate,
+            egui::Key::ArrowRight,
+            NoCmdOrCtrl,
+            Browsing,
+            "Open",
+        ),
         ExplorerKey::new(
             A::NavigateUp,
             egui::Key::ArrowLeft,
-            NoCmd,
+            NoCmdOrCtrl,
             Browsing,
             "Up a folder",
-        ),
-        ExplorerKey::new(
-            A::EnterPaletteSlash,
-            egui::Key::Slash,
-            NoCmd,
-            Browsing,
-            "Actions",
         ),
         ExplorerKey::new(
             A::ToggleQuickLook,
@@ -428,10 +482,9 @@ pub(crate) const EXPLORER_KEYS: &[ExplorerKey] = {
 /// The footer's hints while browsing, least important first (the front drops
 /// when the pane is narrow). Each shows its action's first `EXPLORER_KEYS` row.
 const BROWSING_HINTS: &[(FileBrowserAction, &str)] = &[
-    (FileBrowserAction::EnterPaletteSlash, "actions"),
     (FileBrowserAction::ToggleQuickLook, "quick look"),
     (FileBrowserAction::Activate, "open"),
-    (FileBrowserAction::Escape, "close"),
+    (FileBrowserAction::Escape, "back"),
 ];
 
 /// The Explorer's keys for the shortcuts sheet, one entry per label in table
@@ -447,9 +500,50 @@ pub(crate) fn explorer_shortcut_rows() -> Vec<(&'static str, Vec<Vec<&'static st
     rows
 }
 
+/// How long a folder may be read before the toolbar shows a spinner (stint 1975).
+const SPINNER_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A folder asked for and not yet read. `cwd`, the rows and the breadcrumb
+/// stay on the folder shown until its listing lands (stint 1975).
+struct PendingFolder {
+    dir: PathBuf,
+    /// Where the selection goes once `dir` is shown.
+    select: Option<ListingSelect>,
+    since: std::time::Instant,
+    spinner_shown: bool,
+}
+
+impl PendingFolder {
+    fn new(dir: PathBuf, select: Option<ListingSelect>) -> Self {
+        Self {
+            dir,
+            select,
+            since: std::time::Instant::now(),
+            spinner_shown: false,
+        }
+    }
+}
+
 pub struct FileBrowserView {
     pub cwd: PathBuf,
+    /// `raw_entries` filtered and sorted for the preferences: the rows.
     entries: Vec<Entry>,
+    /// Every entry of `listed_dir`, as the listing worker read it.
+    raw_entries: Vec<Entry>,
+    /// The folder `raw_entries` lists. Not `cwd` while its listing loads.
+    listed_dir: Option<PathBuf>,
+    /// Reads folders off the UI thread (stint 1935); the latest request wins.
+    listing_task: BackgroundTask<PathBuf, Listing>,
+    /// The folder being read to replace `cwd`; its answer commits it.
+    pending_folder: Option<PendingFolder>,
+    /// Where the selection goes when the requested listing lands.
+    listing_select: Option<ListingSelect>,
+    /// Paste, cut and duplicate, one at a time, off the UI thread.
+    operation_task: BackgroundTask<FileJob, JobOutcome>,
+    /// The operation running now and its item count, for the status bar.
+    running_job: Option<(JobKind, usize)>,
+    /// What the last finished operation did, for the status bar.
+    operation_note: Option<String>,
     selected: usize,
     multi_selected: BTreeSet<PathBuf>,
     selection_anchor: Option<usize>,
@@ -465,17 +559,17 @@ pub struct FileBrowserView {
     preview_texture_path: Option<PathBuf>,
     preview_size: Option<[usize; 2]>,
     preview_error: Option<String>,
-    image_preview_task: PreviewTask<egui::ColorImage>,
+    image_preview_task: BackgroundTask<PathBuf, egui::ColorImage>,
     image_preview_ctx: Option<egui::Context>,
     // Dir preview
     dir_preview_path: Option<PathBuf>,
     dir_preview_stats: Option<DirStats>,
-    dir_preview_task: PreviewTask<DirStats>,
+    dir_preview_task: BackgroundTask<PathBuf, DirStats>,
     // Text preview
     text_preview_path: Option<PathBuf>,
     text_preview: Option<TextPreview>,
     text_preview_error: Option<String>,
-    text_preview_task: PreviewTask<TextPreview>,
+    text_preview_task: BackgroundTask<PathBuf, TextPreview>,
     inspector_open: bool,
     inspector_width: f32,
     quick_look_open: bool,
@@ -489,9 +583,17 @@ pub struct FileBrowserView {
     pending_cmds: Vec<ViewCommand>,
     /// When true, the next draw_list pass will scroll the selected row into view.
     pending_scroll: bool,
+    /// Where the selected row was last drawn: the actions menu's keyboard
+    /// anchor (stint 1940).
+    selected_row_rect: Option<egui::Rect>,
+    /// Where the toolbar's Actions button was last drawn: the keyboard
+    /// anchor with nothing selected (stint 1938).
+    actions_button_rect: Option<egui::Rect>,
     /// Remembers which entry was selected when leaving a directory,
     /// so navigating back restores the selection.
     directory_selection_memory: std::collections::HashMap<PathBuf, String>,
+    /// The folders visited, for Back and Forward (stint 1939).
+    history: history::FolderHistory,
     // Fuzzy + deep search (stint 0814)
     in_search: bool,
     pending_search_open: Option<String>,
@@ -504,14 +606,16 @@ pub struct FileBrowserView {
     /// selected wherever it ranks; without it the selection follows the top
     /// result. A query change clears it.
     search_pinned_path: Option<PathBuf>,
-    // Slash action palette
-    in_palette: bool,
-    palette_query: String,
-    palette_selected: usize,
-    palette_focus_pending: bool,
-    palette_cursor_to_end: bool,
-    palette_suppress_initial_slash: bool,
-    should_close: bool,
+    /// The name the pane carried before `cwd` moved, until the host takes it
+    /// (`View::take_renamed_from`).
+    renamed_from: Option<String>,
+    /// The context root the host last showed (`View::show_context_root`),
+    /// as given. Never read from launch: the host re-shows it when it moves.
+    context_root: Option<PathBuf>,
+    /// Whether `cwd` is the context root once both are canonical, so a
+    /// symlinked path to the root counts. Kept in step by `show_folder` and
+    /// `show_context_root`, the only places either side changes.
+    at_context_root: bool,
     /// Watch on `cwd`, armed lazily from `service_external` and re-armed when
     /// `cwd` moves, so files an agent creates, deletes or renames show up.
     watch: Option<(PathBuf, crate::host::path_watch::PathWatch)>,
@@ -524,6 +628,36 @@ pub struct FileBrowserView {
     /// In tests: captures the last rendered status-bar geometry for alignment assertions.
     #[cfg(test)]
     pub(crate) last_status_bar_layout: Option<StatusBarLayout>,
+    /// In tests: the thread that read the last listing applied.
+    #[cfg(test)]
+    last_listing_thread: Option<std::thread::ThreadId>,
+    /// In tests: the thread that ran the last operation applied.
+    #[cfg(test)]
+    last_operation_thread: Option<std::thread::ThreadId>,
+    /// In tests: what the last operation applied returned.
+    #[cfg(test)]
+    last_operation_result: Option<Result<Vec<PathBuf>, String>>,
+    /// In tests: the rename the next operation's cut uses.
+    #[cfg(test)]
+    rename_for_jobs: fn(&Path, &Path) -> std::io::Result<()>,
+    /// In tests: how the next operation copies a file's bytes.
+    #[cfg(test)]
+    bytes_for_jobs: copy::ByteCopy,
+    /// In tests: holds the next operation until the test opens it.
+    #[cfg(test)]
+    job_gate: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Where the selection goes when a requested listing lands.
+enum ListingSelect {
+    /// The entry the user had selected; its row may move.
+    Keep(PathBuf),
+    /// The entry with this name: the folder the Explorer came up from.
+    Name(String),
+    /// What an operation created: the first is selected, all if several.
+    Created(Vec<PathBuf>),
+    /// A restored row.
+    Index(usize),
 }
 
 #[cfg(test)]
@@ -558,6 +692,9 @@ enum PasteStepError {
     /// Another writer took the chosen name first; nothing was written.
     NameTaken,
     Failed(String),
+    /// A cross-volume move copied and verified the item but could not
+    /// remove the original (stint 1935).
+    CopiedNotRemoved(String),
 }
 
 impl PasteStepError {
@@ -566,7 +703,7 @@ impl PasteStepError {
             Self::NameTaken => format!(
                 "Every free name was taken while pasting ({PASTE_NAME_ATTEMPTS} tried); nothing was overwritten"
             ),
-            Self::Failed(message) => message,
+            Self::Failed(message) | Self::CopiedNotRemoved(message) => message,
         }
     }
 }
@@ -692,9 +829,11 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Moves `paths` to the user's real Trash, so Finder's Put Back and Empty
-/// Trash see them. `NSFileManager` is chosen over the crate's Finder default
-/// because it needs no Automation permission prompt.
+/// Moves `paths` to the user's real Trash, where Empty Trash sees them.
+/// `NSFileManager` is chosen over the crate's Finder default because it
+/// needs no Automation permission prompt. The trash crate documents that
+/// this method does not show Finder's Put Back on some systems (a macOS
+/// bug), so an item is restored by dragging it out of the Trash.
 fn move_to_system_trash(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let context = {
@@ -713,17 +852,28 @@ fn move_to_system_trash(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 impl FileBrowserView {
+    /// An Explorer on `cwd` with its first listing applied.
     #[cfg(test)]
     pub fn new(cwd: PathBuf) -> Self {
-        Self::with_prefs(cwd, &ExplorerPrefs::default())
+        let mut app = Self::with_prefs(cwd, &ExplorerPrefs::default());
+        app.settle();
+        app
     }
 
     /// An Explorer on `cwd` showing the host's current preferences.
     pub fn with_prefs(cwd: PathBuf, prefs: &ExplorerPrefs) -> Self {
         log::info!("file_browser: opened with middle-elided filenames and tabular counts");
         let mut app = Self {
+            pending_folder: Some(PendingFolder::new(cwd.clone(), None)),
             cwd,
             entries: Vec::new(),
+            raw_entries: Vec::new(),
+            listed_dir: None,
+            listing_task: BackgroundTask::new("listing", listing::list_dir),
+            listing_select: None,
+            operation_task: BackgroundTask::new("operation", FileJob::work),
+            running_job: None,
+            operation_note: None,
             selected: 0,
             multi_selected: BTreeSet::new(),
             selection_anchor: None,
@@ -739,15 +889,15 @@ impl FileBrowserView {
             preview_texture_path: None,
             preview_size: None,
             preview_error: None,
-            image_preview_task: PreviewTask::default(),
+            image_preview_task: BackgroundTask::new("preview", preview::read_image),
             image_preview_ctx: None,
             dir_preview_path: None,
             dir_preview_stats: None,
-            dir_preview_task: PreviewTask::default(),
+            dir_preview_task: BackgroundTask::new("preview", preview::read_dir),
             text_preview_path: None,
             text_preview: None,
             text_preview_error: None,
-            text_preview_task: PreviewTask::default(),
+            text_preview_task: BackgroundTask::new("preview", preview::read_text),
             inspector_open: false,
             inspector_width: INSPECTOR_DEFAULT_WIDTH,
             quick_look_open: false,
@@ -759,21 +909,20 @@ impl FileBrowserView {
             rename_session: crate::ui::text_field::OpenSession::new(),
             pending_cmds: Vec::new(),
             pending_scroll: false,
+            selected_row_rect: None,
+            actions_button_rect: None,
             directory_selection_memory: std::collections::HashMap::new(),
+            history: history::FolderHistory::default(),
             in_search: false,
             pending_search_open: None,
             search_query: String::new(),
             search_indices: Vec::new(),
             search_session: crate::search::SearchSession::new(),
             search_focus_pending: false,
+            renamed_from: None,
+            context_root: None,
+            at_context_root: false,
             search_pinned_path: None,
-            in_palette: false,
-            palette_query: String::new(),
-            palette_selected: 0,
-            palette_focus_pending: false,
-            palette_cursor_to_end: false,
-            palette_suppress_initial_slash: false,
-            should_close: false,
             watch: None,
             #[cfg(test)]
             opened_files: Vec::new(),
@@ -781,13 +930,20 @@ impl FileBrowserView {
             last_copied_path: None,
             #[cfg(test)]
             last_status_bar_layout: None,
+            #[cfg(test)]
+            last_listing_thread: None,
+            #[cfg(test)]
+            last_operation_thread: None,
+            #[cfg(test)]
+            last_operation_result: None,
+            #[cfg(test)]
+            rename_for_jobs: rename_no_replace,
+            #[cfg(test)]
+            bytes_for_jobs: copy::ByteCopy::PRODUCTION,
+            #[cfg(test)]
+            job_gate: None,
         };
-        app.refresh();
-        log::info!(
-            "file_browser: initial listing populated cwd={} entries={}",
-            app.cwd.display(),
-            app.entries.len()
-        );
+        app.request_listing();
         app
     }
 
@@ -803,73 +959,234 @@ impl FileBrowserView {
         (DETAILS_HEADER_H * self.font_scale()).round()
     }
 
+    /// Re-read `cwd` on the listing worker. What is shown stays until the
+    /// new listing lands, with the same entry selected.
     fn refresh(&mut self) {
-        self.entries.clear();
-        self.listing_error = None;
         self.error = None;
-        match fs::read_dir(&self.cwd) {
-            Ok(dir) => {
-                let mut entries: Vec<Entry> = dir
-                    .filter_map(|e| {
-                        let e = e.ok()?;
-                        let name = e.file_name().to_string_lossy().to_string();
-                        let path = e.path();
-                        let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                        if name.starts_with('.') && !self.columns.prefs.show_hidden {
-                            return None;
-                        }
-                        let meta = e.metadata().ok();
-                        let size_bytes =
-                            meta.as_ref()
-                                .and_then(|m| if is_dir { None } else { Some(m.len()) });
-                        let modified = meta.as_ref().and_then(|m| m.modified().ok());
-                        let created = meta.as_ref().and_then(|m| m.created().ok());
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase());
-                        let permissions = meta
-                            .as_ref()
-                            .map(|m| {
-                                if m.permissions().readonly() {
-                                    "ro"
-                                } else {
-                                    "rw"
-                                }
-                            })
-                            .unwrap_or("?");
-                        let is_image = ext.as_deref().is_some_and(helpers::is_image_extension);
-                        Some(Entry {
-                            name,
-                            path,
-                            is_dir,
-                            is_image,
-                            size_bytes,
-                            modified,
-                            created,
-                            extension: ext,
-                            permissions: permissions.to_string(),
-                        })
-                    })
-                    .collect();
+        self.request_listing();
+    }
 
-                let prefs = &self.columns.prefs;
-                sort_entries(&mut entries, prefs.sort, prefs.folders_first);
-                self.entries = entries;
-                self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-                let live_paths = self
-                    .entries
-                    .iter()
-                    .map(|entry| entry.path.clone())
-                    .collect::<BTreeSet<_>>();
-                self.multi_selected.retain(|path| live_paths.contains(path));
+    /// `refresh`, then select `paths` (something just created) once listed.
+    fn refresh_selecting(&mut self, paths: Vec<PathBuf>) {
+        self.refresh();
+        if !paths.is_empty() {
+            self.listing_select = Some(ListingSelect::Created(paths));
+        }
+    }
+
+    fn request_listing(&mut self) {
+        log::debug!(
+            "file_browser: listing requested dir={}",
+            self.requested_dir().display()
+        );
+        // Every event that refreshes the listing (watcher, the Explorer's own
+        // jobs, navigation) also retires the walk search ranks over.
+        self.search_session.invalidate_cache();
+        self.listing_task.request(self.requested_dir().clone());
+    }
+
+    /// The folder the listing worker is asked for: the pending one, so a
+    /// refresh of the folder shown never replaces it, else `cwd`.
+    fn requested_dir(&self) -> &PathBuf {
+        self.pending_folder.as_ref().map_or(&self.cwd, |pending| &pending.dir)
+    }
+
+    /// Ask for `dir`. The folder shown stays on screen until its listing
+    /// lands (`apply_listing`), then `select` places the selection.
+    fn show_folder(&mut self, dir: PathBuf, select: Option<ListingSelect>) {
+        log::info!(
+            "file_browser: navigation pending to '{}' from '{}'",
+            dir.display(),
+            self.cwd.display()
+        );
+        self.pending_folder = Some(PendingFolder::new(dir, select));
+        self.refresh();
+    }
+
+    /// The pending folder's listing landed: it becomes the folder shown.
+    fn commit_folder(&mut self, pending: PendingFolder) {
+        log::info!(
+            "file_browser: navigation committed to '{}' after {}ms",
+            pending.dir.display(),
+            pending.since.elapsed().as_millis()
+        );
+        if pending.dir != self.cwd && self.renamed_from.is_none() {
+            self.renamed_from = Some(self.display_name());
+        }
+        self.cwd = pending.dir;
+        self.refresh_at_context_root();
+        self.entries.clear();
+        self.raw_entries.clear();
+        self.listed_dir = None;
+        self.operation_note = None;
+        self.selected = 0;
+        self.listing_select = pending.select;
+        self.pending_scroll = true;
+        self.clear_multi_selection();
+    }
+
+    /// What `plexi pane state` shows: the folder, the selection, the mode and
+    /// the operation in flight. Read-only; paths are absolute and unfiltered,
+    /// as the text editor's `path` is (`socket_policy::VerbPolicy::Operator`).
+    fn explorer_state(&self) -> serde_json::Value {
+        let mode = if self.pending_operation.is_some() {
+            "confirm_trash"
+        } else if self.rename_path.is_some() {
+            "rename"
+        } else if self.in_search {
+            "searching"
+        } else {
+            "browsing"
+        };
+        let pending_trash = self.pending_operation.as_ref().map(|operation| match operation {
+            PendingFileOperation::MoveToTrash { paths } => paths,
+        });
+        let selected = self.selected_paths();
+        serde_json::json!({
+            "kind": "file_browser",
+            "folder": self.cwd,
+            "mode": mode,
+            "search_query": self.in_search.then_some(&self.search_query),
+            "loading": self.is_loading(),
+            "pending_folder": self.pending_folder.as_ref().map(|pending| &pending.dir),
+            "entry_count": self.entries.len(),
+            "selected_count": selected.len(),
+            "selected_paths": selected,
+            "pending_trash": pending_trash,
+            "operation": {
+                "running": self.operation_running().map(JobKind::as_str),
+                "items": self.running_job.map(|(_, count)| count),
+                "note": self.status_note(),
+            },
+            "error": self.listing_error.as_ref().or(self.error.as_ref()),
+        })
+    }
+
+    /// A folder is being read to replace the one shown.
+    fn is_loading(&self) -> bool {
+        self.pending_folder.is_some()
+    }
+
+    /// Drain the listing worker. True when a listing was applied.
+    fn service_listing(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let Some(answer) = self.listing_task.service(wake) else {
+            return false;
+        };
+        let listing = answer.unwrap_or_else(|error| Listing {
+            dir: self.requested_dir().clone(),
+            entries: Err(error),
+            #[cfg(test)]
+            read_on: std::thread::current().id(),
+        });
+        self.apply_listing(listing);
+        true
+    }
+
+    fn apply_listing(&mut self, listing: Listing) {
+        if listing.dir != *self.requested_dir() {
+            log::info!(
+                "file_browser: dropped a listing of '{}'; the Explorer wants '{}'",
+                listing.dir.display(),
+                self.requested_dir().display()
+            );
+            return;
+        }
+        if let Some(pending) = self.pending_folder.take() {
+            self.commit_folder(pending);
+        }
+        #[cfg(test)]
+        {
+            self.last_listing_thread = Some(listing.read_on);
+        }
+        let same_folder = self.listed_dir.as_ref() == Some(&listing.dir);
+        let keep = if same_folder {
+            self.selected_entry_or_hit().map(|entry| entry.path)
+        } else {
+            None
+        };
+        self.listed_dir = Some(listing.dir);
+        match listing.entries {
+            Ok(entries) => {
+                self.listing_error = None;
+                self.raw_entries = entries;
             }
-            Err(e) => {
-                log::info!(
-                    "file_browser: listing failed to read directory cwd={}: {e}",
-                    self.cwd.display()
-                );
-                self.listing_error = Some(format!("Cannot read directory: {e}"));
+            Err(error) => {
+                self.listing_error = Some(error);
+                self.raw_entries.clear();
+            }
+        }
+        let select = self.listing_select.take().or(keep.map(ListingSelect::Keep));
+        self.rebuild_entries(select);
+        log::info!(
+            "file_browser: listing applied cwd={} entries={}",
+            self.cwd.display(),
+            self.entries.len()
+        );
+    }
+
+    /// Filter and sort the listed entries for the preferences, refresh the
+    /// filter's results, then place the selection by `select`.
+    fn rebuild_entries(&mut self, select: Option<ListingSelect>) {
+        let scroll = self.pending_scroll;
+        let prefs = &self.columns.prefs;
+        let mut entries: Vec<Entry> = self
+            .raw_entries
+            .iter()
+            .filter(|entry| prefs.show_hidden || !entry.name.starts_with('.'))
+            .cloned()
+            .collect();
+        sort_entries(&mut entries, prefs.sort, prefs.folders_first);
+        self.entries = entries;
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        if !self.multi_selected.is_empty() {
+            let live_paths = self
+                .entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<BTreeSet<_>>();
+            self.multi_selected.retain(|path| live_paths.contains(path));
+        }
+        if self.in_search {
+            // Search rows are ordered hits, not entries: pin the kept file so
+            // this rewalk and its background phases keep it selected.
+            if let Some(ListingSelect::Keep(path)) = &select {
+                self.search_pinned_path = Some(path.clone());
+            }
+            let shallow = self.shallow_walk_entries();
+            let hidden =
+                crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
+            self.search_session
+                .update_query(&self.cwd, hidden, &self.search_query, &shallow, true);
+            self.apply_search_results_update();
+        }
+        match select {
+            None => {}
+            Some(ListingSelect::Keep(path)) => {
+                if !self.in_search {
+                    self.select_path(&path);
+                }
+                // Keeping a selection never scrolls: the user may be
+                // looking elsewhere.
+                self.pending_scroll = scroll;
+            }
+            Some(ListingSelect::Name(name)) => {
+                if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+                    self.selected = index;
+                }
+            }
+            Some(ListingSelect::Created(paths)) => {
+                if let Some(first) = paths.first() {
+                    self.select_path(first);
+                }
+                if paths.len() > 1 {
+                    self.multi_selected = paths.into_iter().collect();
+                }
+            }
+            Some(ListingSelect::Index(index)) => {
+                self.selected = index.min(self.entries.len().saturating_sub(1));
             }
         }
     }
@@ -896,18 +1213,6 @@ impl FileBrowserView {
             .iter()
             .filter_map(|hit| self.entries.iter().position(|e| e.path == hit.path))
             .collect();
-    }
-
-    fn refresh_preserving_filter(&mut self) {
-        self.refresh();
-        if self.in_search {
-            let shallow = self.shallow_walk_entries();
-            let hidden =
-                crate::search::HiddenPolicy::from_show_hidden(self.columns.prefs.show_hidden);
-            self.search_session
-                .update_query(&self.cwd, hidden, &self.search_query, &shallow, true);
-            self.apply_search_results_update();
-        }
     }
 
     /// Place the selection after the hits for the unchanged query were
@@ -976,38 +1281,21 @@ impl FileBrowserView {
             return false;
         }
         log::info!("file_browser: preferences {:?} -> {prefs:?}", self.columns.prefs);
+        let keep = self.selected_entry_or_hit().map(|entry| entry.path);
         self.columns.prefs = prefs.clone();
-        self.refresh_keeping_selection();
+        // The listing holds hidden entries too: no read is needed.
+        self.rebuild_entries(keep.map(ListingSelect::Keep));
         true
     }
 
+    /// Something outside the Explorer changed `cwd`. Unlike `refresh`, an
+    /// error on screen stays: it may be what the change was about.
     fn refresh_after_external_change(&mut self) {
-        self.refresh_keeping_selection();
         log::info!(
-            "file_browser: listing refreshed after external change cwd={} entries={}",
-            self.cwd.display(),
-            self.entries.len()
+            "file_browser: relisting after external change cwd={}",
+            self.cwd.display()
         );
-    }
-
-    /// Refresh, keeping the selected path selected (the index alone would
-    /// drift when a row lands above it) and the filter intact. Does not
-    /// scroll: the user may be looking elsewhere.
-    fn refresh_keeping_selection(&mut self) {
-        let selected_path = self.selected_entry_or_hit().map(|entry| entry.path);
-        let scroll = self.pending_scroll;
-        if self.in_search {
-            // Search rows are ordered hits, not directory entries: pin the
-            // file so this rewalk and its background phases keep it selected.
-            self.search_pinned_path = selected_path;
-            self.refresh_preserving_filter();
-        } else {
-            self.refresh_preserving_filter();
-            if let Some(path) = selected_path {
-                self.select_path(&path);
-            }
-        }
-        self.pending_scroll = scroll;
+        self.request_listing();
     }
 
     fn navigate_into(&mut self, path: PathBuf) {
@@ -1017,11 +1305,56 @@ impl FileBrowserView {
             self.directory_selection_memory
                 .insert(self.cwd.clone(), entry.name.clone());
         }
-        self.cwd = path;
-        self.selected = 0;
-        self.refresh();
-        self.pending_scroll = true;
-        self.clear_multi_selection();
+        if path != self.cwd {
+            self.history.visit(self.cwd.clone());
+        }
+        self.show_folder(path, None);
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.history.can_forward()
+    }
+
+    /// Return to the folder visited before this one. False when there is none.
+    fn go_back(&mut self) -> bool {
+        self.history.drop_gone_back(Path::is_dir);
+        let Some(target) = self.history.back(self.requested_dir().clone()) else {
+            return false;
+        };
+        log::info!("file_browser: back to '{}'", target.display());
+        self.show_visited_folder(target);
+        true
+    }
+
+    /// Return to the folder Back left. False when there is none.
+    fn go_forward(&mut self) -> bool {
+        self.history.drop_gone_forward(Path::is_dir);
+        let Some(target) = self.history.forward(self.requested_dir().clone()) else {
+            return false;
+        };
+        log::info!("file_browser: forward to '{}'", target.display());
+        self.show_visited_folder(target);
+        true
+    }
+
+    /// Show a folder from the history, with the row that was selected when
+    /// the Explorer last left it.
+    fn show_visited_folder(&mut self, target: PathBuf) {
+        if self.in_search {
+            self.exit_search();
+        }
+        self.open_outside_folder = false;
+        self.pending_search_open = None;
+        if let Some(entry) = self.selected_entry() {
+            self.directory_selection_memory
+                .insert(self.cwd.clone(), entry.name.clone());
+        }
+        let restore_name = self.directory_selection_memory.get(&target).cloned();
+        self.show_folder(target, restore_name.map(ListingSelect::Name));
     }
 
     /// Open a file the user activated (Enter, double-click, search-Enter).
@@ -1044,6 +1377,39 @@ impl FileBrowserView {
             sender_pane_id: 0, // dispatch.rs stamps the real pane_id
             path: path.to_string_lossy().to_string(),
             mode: ArtifactOpenMode::OpenInPane,
+            origin: InputOrigin::Synthetic(None), // dispatch.rs stamps the frame's origin
+        });
+    }
+
+    /// In tests: whether the outside-the-context notice is showing.
+    #[cfg(test)]
+    pub(crate) fn outside_notice_shown(&self) -> bool {
+        self.open_outside_folder
+    }
+
+    /// Ask the host to reveal `path` in Finder or open it with its default
+    /// app.
+    fn open_artifact(&mut self, path: &Path, mode: ArtifactOpenMode) {
+        log::info!("file_browser: {mode:?} '{}'", path.display());
+        self.pending_cmds.push(ViewCommand::OpenArtifact {
+            sender_pane_id: 0, // dispatch.rs stamps the real pane_id
+            path: path.to_string_lossy().to_string(),
+            mode,
+            origin: InputOrigin::Synthetic(None), // dispatch.rs stamps the frame's origin
+        });
+    }
+
+    /// Change the terminal this Explorer opened beside to `folder`: the only
+    /// path that writes a `cd` into that terminal (#2145). Browsing must
+    /// never inject keystrokes there, where a coding agent may be running.
+    fn request_terminal_cd(&mut self, folder: &Path) {
+        log::info!(
+            "file_browser: explicit cd handoff to linked terminal: '{}'",
+            folder.display()
+        );
+        self.pending_cmds.push(ViewCommand::CdRequest {
+            cwd: folder.to_string_lossy().to_string(),
+            sender_pane_id: 0,
         });
     }
 
@@ -1053,6 +1419,24 @@ impl FileBrowserView {
             self.pending_search_open = Some(path.to_string_lossy().into_owned());
         }
         self.open_file(path);
+    }
+
+    fn refresh_at_context_root(&mut self) {
+        self.at_context_root = self.context_root.as_deref().is_some_and(|root| {
+            crate::platform::path::canonical_or_self(root)
+                == crate::platform::path::canonical_or_self(&self.cwd)
+        });
+    }
+
+    /// Whether Esc has anything left to do: a layer to peel (filter, Quick
+    /// Look, dialog, multi-selection), or a folder above that it may go up to. At the context root with nothing
+    /// to peel it does nothing, and the footer does not promise otherwise.
+    fn escape_hint_offered(&self) -> bool {
+        !self.at_context_root
+            || self.in_search
+            || self.quick_look_open
+            || self.dialog_open()
+            || !self.multi_selected.is_empty()
     }
 
     fn navigate_up(&mut self) {
@@ -1066,19 +1450,12 @@ impl FileBrowserView {
                 .cwd
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string());
-            self.cwd = parent;
-            self.selected = 0;
-            self.refresh();
+            self.history.visit(self.cwd.clone());
             let restore_name = self
                 .directory_selection_memory
-                .remove(&self.cwd)
+                .remove(&parent)
                 .or(leaving_name);
-            if let Some(name) = restore_name {
-                if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                    self.selected = idx;
-                }
-            }
-            self.pending_scroll = true;
+            self.show_folder(parent, restore_name.map(ListingSelect::Name));
         }
     }
 
@@ -1136,26 +1513,29 @@ impl FileBrowserView {
         }
     }
 
+    /// The selection's entry indices in row order. Walks the rows only for a
+    /// multi-selection; a single selection is one lookup.
     fn selected_visible_entry_indices(&self) -> Vec<usize> {
-        let mut indices = self
-            .visible_entry_indices()
-            .into_iter()
-            .filter(|idx| {
-                self.entries
-                    .get(*idx)
-                    .map(|entry| self.multi_selected.contains(&entry.path))
-                    .unwrap_or(false)
-            })
-            .collect::<Vec<_>>();
+        let mut indices = Vec::new();
+        if !self.multi_selected.is_empty() {
+            indices = self
+                .visible_entry_indices()
+                .into_iter()
+                .filter(|idx| {
+                    self.entries
+                        .get(*idx)
+                        .map(|entry| self.multi_selected.contains(&entry.path))
+                        .unwrap_or(false)
+                })
+                .collect();
+        }
         if indices.is_empty() {
-            if let Some(actual_idx) = self.visible_entry_indices().get(self.selected).copied() {
-                indices.push(actual_idx);
-            }
+            indices.extend(self.visible_entry_index(self.selected));
         }
         indices
     }
 
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
         if self.in_search {
             self.selected_search_hit()
                 .map(|hit| vec![hit.path.clone()])
@@ -1205,7 +1585,7 @@ impl FileBrowserView {
     }
 
     fn toggle_selection(&mut self, visible_idx: usize) {
-        let Some(actual_idx) = self.visible_entry_indices().get(visible_idx).copied() else {
+        let Some(actual_idx) = self.visible_entry_index(visible_idx) else {
             return;
         };
         let Some(path) = self.entries.get(actual_idx).map(|entry| entry.path.clone()) else {
@@ -1276,6 +1656,8 @@ impl FileBrowserView {
 
     fn enter_search(&mut self) {
         if !self.in_search {
+            // Subfolders send no events, so each search starts on a fresh walk.
+            self.search_session.invalidate_cache();
             self.in_search = true;
             self.search_focus_pending = true;
             log::info!("file_browser: entering search mode");
@@ -1298,223 +1680,9 @@ impl FileBrowserView {
         }
     }
 
-    pub fn open_palette(&mut self, initial_query: &str) {
-        if self.in_search {
-            self.exit_search();
-        }
-        self.in_palette = true;
-        self.palette_query = initial_query.to_string();
-        self.palette_selected = 0;
-        self.palette_focus_pending = true;
-        self.palette_cursor_to_end = true;
-        self.palette_suppress_initial_slash = initial_query == "/";
-        log::info!(
-            "file_browser: entering action palette initial_query={:?}",
-            initial_query
-        );
-    }
-
-    pub fn exit_palette(&mut self) {
-        self.in_palette = false;
-        self.palette_focus_pending = false;
-        self.palette_cursor_to_end = false;
-        self.palette_suppress_initial_slash = false;
-        self.palette_query.clear();
-        self.palette_selected = 0;
-    }
-
-    pub fn intent_context<'a>(&'a self, selected_paths: &'a [PathBuf]) -> FileExplorerContext<'a> {
-        FileExplorerContext::new(
-            &self.cwd,
-            self.selected_entry(),
-            selected_paths,
-            &self.entries,
-            self.columns.prefs.show_hidden,
-            self.columns.prefs.folders_first,
-        )
-    }
-
-    pub fn parse_intent(&self, input: &str) -> Option<FileExplorerIntent> {
-        let selected_paths = self.selected_paths();
-        let ctx = self.intent_context(&selected_paths);
-        parse_file_explorer_intent(input, &ctx)
-    }
-
-    pub fn rank_palette_candidates(&self) -> Vec<PaletteCandidate> {
-        let selected_paths = self.selected_paths();
-        let ctx = self.intent_context(&selected_paths);
-        rank_file_explorer_candidates(&self.palette_query, &ctx)
-    }
-
-    fn tab_complete_palette(&mut self) {
-        let candidates = self.rank_palette_candidates();
-        let Some(chosen) = candidates
-            .get(self.palette_selected)
-            .or_else(|| candidates.first())
-        else {
-            return;
-        };
-        match &chosen.resolution {
-            CandidateResolution::NeedsSlot { prompt_prefix, .. } => {
-                self.palette_query = (*prompt_prefix).to_string();
-                self.palette_selected = 0;
-                self.palette_focus_pending = true;
-                self.palette_cursor_to_end = true;
-            }
-            CandidateResolution::Ready(_) => {
-                let cmd = chosen
-                    .slash_syntax
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(chosen.slash_syntax);
-                self.palette_query = cmd.to_string();
-                self.palette_selected = 0;
-                self.palette_focus_pending = true;
-                self.palette_cursor_to_end = true;
-            }
-        }
-    }
-
-    fn submit_palette(&mut self) {
-        let candidates = self.rank_palette_candidates();
-        if let Some(chosen) = candidates
-            .get(self.palette_selected)
-            .or_else(|| candidates.first())
-            .cloned()
-        {
-            match chosen.resolution {
-                CandidateResolution::Ready(intent) => {
-                    self.exit_palette();
-                    if let Err(err) = self.execute_intent(intent) {
-                        self.error = Some(err);
-                    }
-                }
-                CandidateResolution::NeedsSlot { prompt_prefix, .. } => {
-                    self.palette_query = prompt_prefix.to_string();
-                    self.palette_selected = 0;
-                    self.palette_focus_pending = true;
-                    self.palette_cursor_to_end = true;
-                    log::info!(
-                        "file_browser: palette prompting for slot prefix={:?}",
-                        prompt_prefix
-                    );
-                }
-            }
-            return;
-        }
-
-        if let Some(intent) = self.parse_intent(&self.palette_query) {
-            self.exit_palette();
-            if let Err(err) = self.execute_intent(intent) {
-                self.error = Some(err);
-            }
-        }
-    }
-
-    pub fn execute_intent(&mut self, intent: FileExplorerIntent) -> Result<(), String> {
-        log::info!("file_browser: palette intent={:?}", intent);
-        match intent {
-            FileExplorerIntent::CreateFile {
-                name,
-                open_in_editor,
-            } => {
-                self.create_named_file(&name, open_in_editor)?;
-                Ok(())
-            }
-            FileExplorerIntent::CreateFolder { name } => {
-                self.create_named_folder(&name)?;
-                Ok(())
-            }
-            FileExplorerIntent::Rename { target, new_name } => {
-                self.rename_path = Some(target);
-                let result = self.rename_selected(&new_name);
-                self.rename_path = None;
-                self.rename_buffer.clear();
-                result.map(|_| ())
-            }
-            FileExplorerIntent::MoveToTrash { targets } => {
-                if targets.is_empty() {
-                    return Err("No items selected to move to Trash".to_string());
-                }
-                log::info!(
-                    "file_browser: requested move to trash confirmation count={}",
-                    targets.len()
-                );
-                self.pending_operation = Some(PendingFileOperation::MoveToTrash { paths: targets });
-                Ok(())
-            }
-            FileExplorerIntent::OpenInEditor { path } => {
-                if path.is_dir() {
-                    self.navigate_into(path);
-                } else {
-                    self.open_file(&path);
-                }
-                Ok(())
-            }
-            FileExplorerIntent::OpenWithDefault { path } => {
-                log::info!("file_browser: open with default '{}'", path.display());
-                self.pending_cmds.push(ViewCommand::OpenArtifact {
-                    sender_pane_id: 0,
-                    path: path.to_string_lossy().to_string(),
-                    mode: plexi_protocol::ArtifactOpenMode::OpenWithDefault,
-                });
-                Ok(())
-            }
-            FileExplorerIntent::Reveal { path } => {
-                log::info!("file_browser: reveal '{}'", path.display());
-                self.pending_cmds.push(ViewCommand::OpenArtifact {
-                    sender_pane_id: 0,
-                    path: path.to_string_lossy().to_string(),
-                    mode: plexi_protocol::ArtifactOpenMode::RevealInFinder,
-                });
-                Ok(())
-            }
-            FileExplorerIntent::CdTerminal { path } => {
-                let target_dir = if path.is_dir() {
-                    path
-                } else {
-                    path.parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.cwd.clone())
-                };
-                // The only path that writes a `cd` into the linked terminal
-                // (#2145): browsing must never inject keystrokes there, where
-                // a coding agent may be running.
-                log::info!(
-                    "file_browser: explicit cd handoff to linked terminal: '{}'",
-                    target_dir.display()
-                );
-                self.pending_cmds.push(ViewCommand::CdRequest {
-                    cwd: target_dir.to_string_lossy().to_string(),
-                    sender_pane_id: 0,
-                });
-                self.should_close = true;
-                Ok(())
-            }
-            FileExplorerIntent::SortBy { column, direction } => {
-                self.change_prefs(|prefs| {
-                    prefs.sort = helpers::SortDescriptor { column, direction };
-                });
-                Ok(())
-            }
-            FileExplorerIntent::ToggleHidden { enabled } => {
-                self.change_prefs(|prefs| {
-                    prefs.show_hidden = enabled.unwrap_or(!prefs.show_hidden);
-                });
-                Ok(())
-            }
-            FileExplorerIntent::ToggleFoldersFirst { enabled } => {
-                self.change_prefs(|prefs| {
-                    prefs.folders_first = enabled.unwrap_or(!prefs.folders_first);
-                });
-                Ok(())
-            }
-        }
-    }
-
     /// Called by the host when the linked terminal's CWD changes.
     pub fn sync_cwd(&mut self, new_cwd: PathBuf) {
-        if new_cwd == self.cwd {
+        if new_cwd == *self.requested_dir() {
             return;
         }
         self.open_outside_folder = false;
@@ -1524,15 +1692,10 @@ impl FileBrowserView {
                 .insert(self.cwd.clone(), entry.name.clone());
         }
         let restore_name = self.directory_selection_memory.get(&new_cwd).cloned();
-        self.cwd = new_cwd;
-        self.selected = 0;
-        self.refresh();
-        if let Some(name) = restore_name {
-            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                self.selected = idx;
-            }
+        if new_cwd != self.cwd {
+            self.history.visit(self.cwd.clone());
         }
-        self.pending_scroll = true;
+        self.show_folder(new_cwd, restore_name.map(ListingSelect::Name));
     }
 
     // ─── Preview ensure methods ──────────────────────────────────────────────
@@ -1547,7 +1710,7 @@ impl FileBrowserView {
         self.preview_error = None;
 
         self.image_preview_ctx = Some(ctx.clone());
-        self.image_preview_task.request(path);
+        self.image_preview_task.request(path.to_path_buf());
         ctx.request_repaint();
     }
 
@@ -1557,7 +1720,7 @@ impl FileBrowserView {
         }
         self.dir_preview_path = Some(path.to_path_buf());
         self.dir_preview_stats = None;
-        self.dir_preview_task.request(path);
+        self.dir_preview_task.request(path.to_path_buf());
         ctx.request_repaint();
     }
 
@@ -1568,7 +1731,7 @@ impl FileBrowserView {
         self.text_preview_path = Some(path.to_path_buf());
         self.text_preview = None;
         self.text_preview_error = None;
-        self.text_preview_task.request(path);
+        self.text_preview_task.request(path.to_path_buf());
         true
     }
 
@@ -1577,7 +1740,7 @@ impl FileBrowserView {
         wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
     ) -> bool {
         let mut changed = false;
-        if let Some(result) = self.image_preview_task.service(wake, preview::read_image) {
+        if let Some(result) = self.image_preview_task.service(wake) {
             let ctx = self.image_preview_ctx.take();
             match result {
                 Ok(image) => {
@@ -1594,11 +1757,11 @@ impl FileBrowserView {
             }
             changed = true;
         }
-        if let Some(result) = self.dir_preview_task.service(wake, preview::read_dir) {
+        if let Some(result) = self.dir_preview_task.service(wake) {
             self.dir_preview_stats = result.ok();
             changed = true;
         }
-        if let Some(result) = self.text_preview_task.service(wake, preview::read_text) {
+        if let Some(result) = self.text_preview_task.service(wake) {
             match result {
                 Ok(preview) => self.text_preview = Some(preview),
                 Err(error) => self.text_preview_error = Some(error),
@@ -1674,54 +1837,36 @@ impl FileBrowserView {
         }
     }
 
-    fn create_named_folder(&mut self, name: &str) -> Result<PathBuf, String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
-            return Err("Folder name must be a non-empty single name".to_string());
-        }
-        let path = self.cwd.join(trimmed);
-        fs::create_dir(&path).map_err(|err| {
-            let msg = format!("Unable to create folder '{}': {err}", path.display());
+    /// Create the empty file or folder `path`, never replacing what is
+    /// there, and select it once the relisting lands.
+    fn create_entry(&mut self, path: &Path, folder: bool) -> Result<(), String> {
+        let created = if folder {
+            fs::create_dir(path)
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(drop)
+        };
+        created.map_err(|err| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let msg = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{name} already exists.")
+            } else {
+                format!("Unable to create '{}': {err}", path.display())
+            };
             log::warn!("file_browser: {msg}");
             msg
         })?;
-        log::info!("file_browser: created folder '{}'", path.display());
-        self.show_hidden_for(trimmed);
-        self.refresh_preserving_filter();
-        self.select_path(&path);
-        Ok(path)
-    }
-
-    fn create_named_file(&mut self, name: &str, open_in_editor: bool) -> Result<PathBuf, String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
-            return Err("File name must be a non-empty single name".to_string());
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            self.show_hidden_for(name);
         }
-        let path = self.cwd.join(trimmed);
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| {
-                let msg = if err.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "Unable to create file '{}': a file or folder with that name already exists",
-                        path.display()
-                    )
-                } else {
-                    format!("Unable to create file '{}': {err}", path.display())
-                };
-                log::warn!("file_browser: {msg}");
-                msg
-            })?;
-        self.show_hidden_for(trimmed);
-        log::info!("file_browser: created file '{}'", path.display());
-        self.refresh_preserving_filter();
-        self.select_path(&path);
-        if open_in_editor {
-            self.open_file(&path);
-        }
-        Ok(path)
+        self.refresh_selecting(vec![path.to_path_buf()]);
+        Ok(())
     }
 
     fn rename_selected(&mut self, new_name: &str) -> Result<PathBuf, String> {
@@ -1775,13 +1920,12 @@ impl FileBrowserView {
             source.display(),
             target.display()
         );
-        self.refresh_preserving_filter();
-        self.select_path(&target);
+        self.refresh_selecting(vec![target.clone()]);
         Ok(target)
     }
 
     /// Move to Trash or Rename is open. While one is, the dialog owns the
-    /// pane's keys and focus: the search bar and palette register no text
+    /// pane's keys and focus: the search bar registers no text
     /// surface, so the focus reconciler cannot hand focus behind the dialog.
     fn dialog_open(&self) -> bool {
         self.pending_operation.is_some() || self.rename_path.is_some()
@@ -1818,6 +1962,10 @@ impl FileBrowserView {
 
     fn copy_selected(&mut self, operation: FileOperation) {
         let paths = self.selected_paths();
+        self.stage_paths(operation, paths);
+    }
+
+    fn stage_paths(&mut self, operation: FileOperation, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -1832,282 +1980,10 @@ impl FileBrowserView {
         );
     }
 
-    /// Copy `source` to `target`. A symlink is copied as a link, never
-    /// followed, so a link back to an ancestor cannot make the copy recurse.
-    /// Copy `source` to `target`. `created` is set once `target` itself
-    /// exists because this call made it, so a failure further down knows
-    /// whether there is a partial copy of its own to remove.
-    ///
-    /// Every create is exclusive (stint 1496): a folder with `create_dir`, a
-    /// link with `symlink`, a file with `create_new`. None replaces, truncates
-    /// or follows anything already at `target`; a name taken in the meantime
-    /// fails with `AlreadyExists`.
-    fn copy_path_recursive(
-        source: &Path,
-        target: &Path,
-        created: &mut bool,
-    ) -> Result<(), CopyError> {
-        let file_type = fs::symlink_metadata(source)
-            .map_err(|err| CopyError::new(format!("Unable to read '{}'", source.display()), err))?
-            .file_type();
-        if file_type.is_symlink() {
-            Self::copy_symlink(source, target)?;
-            *created = true;
-        } else if file_type.is_dir() {
-            fs::create_dir(target).map_err(|err| {
-                CopyError::new(
-                    format!("Unable to create copied folder '{}'", target.display()),
-                    err,
-                )
-            })?;
-            *created = true;
-            let entries = fs::read_dir(source).map_err(|err| {
-                CopyError::new(format!("Unable to read folder '{}'", source.display()), err)
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|err| {
-                    CopyError::new("Unable to read folder entry".to_string(), err)
-                })?;
-                Self::copy_path_recursive(
-                    &entry.path(),
-                    &target.join(entry.file_name()),
-                    &mut false,
-                )?;
-            }
-        } else {
-            Self::copy_file_new(source, target, created)?;
-        }
-        Ok(())
-    }
-
-    /// Copy a file's bytes into a file this call creates with `create_new`,
-    /// so nothing already at `target` (a file, or a symlink to one) is ever
-    /// opened. `created` is set as soon as `target` exists.
-    fn copy_file_new(source: &Path, target: &Path, created: &mut bool) -> Result<(), CopyError> {
-        #[cfg(target_os = "macos")]
-        match Self::clone_file_new(source, target) {
-            Ok(()) => {
-                *created = true;
-                return Ok(());
-            }
-            Err(error) if error.kind == std::io::ErrorKind::AlreadyExists => return Err(error),
-            // Not clonable here (another volume, not APFS, not a regular
-            // file): copy into an exclusively created file instead. Never
-            // `fs::copy`, whose fallback opens an existing target and
-            // truncates it.
-            Err(error) => log::debug!(
-                "file_browser: clone unavailable, copying: {}",
-                error.message
-            ),
-        }
-        Self::copy_file_new_with(source, target, created, Self::copy_file_contents)
-    }
-
-    /// An APFS clone of `source` at `target`, as `fs::copy` makes one. Like
-    /// every create here it is exclusive: `fclonefileat` fails with `EEXIST`
-    /// when anything (a symlink included) is at `target`.
-    #[cfg(target_os = "macos")]
-    fn clone_file_new(source: &Path, target: &Path) -> Result<(), CopyError> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let clone_error = |err| {
-            CopyError::new(
-                format!(
-                    "Unable to clone '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        };
-        let input = Self::open_regular_file(source).map_err(clone_error)?;
-        let to = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|err| {
-            clone_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
-        })?;
-        // SAFETY: the descriptor is open for the call and `to` is a valid
-        // NUL-terminated path; flags 0 asks for a plain clone.
-        let status =
-            unsafe { libc::fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, to.as_ptr(), 0) };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(clone_error(std::io::Error::last_os_error()))
-        }
-    }
-
-    /// Open `source` for reading, refusing anything but a regular file, as
-    /// `fs::copy` does.
-    fn open_regular_file(source: &Path) -> std::io::Result<fs::File> {
-        let input = fs::File::open(source)?;
-        if !input.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the source is not a regular file",
-            ));
-        }
-        Ok(input)
-    }
-
-    /// `copy_file_new` with the byte copy supplied, so a test can fail it
-    /// after `target` exists.
-    fn copy_file_new_with(
-        source: &Path,
-        target: &Path,
-        created: &mut bool,
-        copy_contents: fn(&mut fs::File, &mut fs::File) -> std::io::Result<()>,
-    ) -> Result<(), CopyError> {
-        let copy_error = |err| {
-            CopyError::new(
-                format!(
-                    "Unable to copy '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        };
-        let mut input = Self::open_regular_file(source).map_err(copy_error)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // Created with the source's mode from the start, so a private file is
-        // never readable by others while it copies (the umask still applies).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mode = input.metadata().map_err(copy_error)?.permissions().mode();
-            options.mode(mode & 0o7777);
-        }
-        let mut output = options.open(target).map_err(copy_error)?;
-        *created = true;
-        copy_contents(&mut input, &mut output).map_err(copy_error)
-    }
-
-    /// Data and metadata, as `fs::copy` copies them, between open files.
-    #[cfg(target_os = "macos")]
-    fn copy_file_contents(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: both descriptors are open for the duration of the call and
-        // owned by `input` and `output`; a null state asks fcopyfile for none.
-        let status = unsafe {
-            libc::fcopyfile(
-                input.as_raw_fd(),
-                output.as_raw_fd(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_DATA | libc::COPYFILE_METADATA,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-
-    /// Data and permissions, as `fs::copy` copies them, between open files.
-    #[cfg(not(target_os = "macos"))]
-    fn copy_file_contents(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-        std::io::copy(input, output)?;
-        output.set_permissions(input.metadata()?.permissions())
-    }
-
-    /// A single-file paste: `copy_path_recursive`'s file step with
-    /// `copy_to_new_path`'s cleanup.
+    /// The production copy chain on one item, for tests.
     #[cfg(test)]
-    fn copy_file_to_new_path(
-        source: &Path,
-        target: &Path,
-        copy_contents: fn(&mut fs::File, &mut fs::File) -> std::io::Result<()>,
-    ) -> Result<(), String> {
-        let mut created = false;
-        let result = Self::copy_file_new_with(source, target, &mut created, copy_contents);
-        Self::finish_copy(target, created, result).map_err(PasteStepError::into_message)
-    }
-
-    /// Copy `source` to `target`, a path no entry held when the paste chose
-    /// it. If the copy fails after creating `target`, remove that partial
-    /// copy (and only it) and say so in the error (stint 1468).
-    fn copy_to_new_path(source: &Path, target: &Path) -> Result<(), PasteStepError> {
-        let mut created = false;
-        let result = Self::copy_path_recursive(source, target, &mut created);
-        Self::finish_copy(target, created, result)
-    }
-
-    /// Turn a copy's outcome into the paste's: a name another writer took
-    /// first is `NameTaken` (nothing was written), and a failure after this
-    /// copy created `target` removes that partial copy and says so.
-    fn finish_copy(
-        target: &Path,
-        created: bool,
-        result: Result<(), CopyError>,
-    ) -> Result<(), PasteStepError> {
-        let Err(error) = result else {
-            return Ok(());
-        };
-        if !created {
-            if error.kind == std::io::ErrorKind::AlreadyExists {
-                return Err(PasteStepError::NameTaken);
-            }
-            return Err(PasteStepError::Failed(error.message));
-        }
-        let err = error.message;
-        let message = match Self::remove_partial_copy(target) {
-            Ok(()) => {
-                log::info!(
-                    "file_browser: removed partial copy '{}' after a failed paste",
-                    target.display()
-                );
-                format!("{err}. Removed the partial copy '{}'.", target.display())
-            }
-            Err(remove_err) => {
-                log::error!(
-                    "file_browser: could not remove partial copy '{}': {remove_err}",
-                    target.display()
-                );
-                format!(
-                    "{err}. The partial copy '{}' could not be removed: {remove_err}",
-                    target.display()
-                )
-            }
-        };
-        Err(PasteStepError::Failed(message))
-    }
-
-    /// Remove a partial copy this paste created. Never follows a symlink: a
-    /// copied link is removed as a link, and `remove_dir_all` does not
-    /// descend through links inside the folder.
-    fn remove_partial_copy(target: &Path) -> Result<(), String> {
-        let meta = fs::symlink_metadata(target).map_err(|err| err.to_string())?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(target)
-        } else {
-            fs::remove_file(target)
-        }
-        .map_err(|err| err.to_string())
-    }
-
-    /// Recreate the symlink at `source` as `target`, pointing at the same path.
-    fn copy_symlink(source: &Path, target: &Path) -> Result<(), CopyError> {
-        let link = fs::read_link(source).map_err(|err| {
-            CopyError::new(format!("Unable to read link '{}'", source.display()), err)
-        })?;
-        #[cfg(unix)]
-        let result = std::os::unix::fs::symlink(&link, target);
-        #[cfg(windows)]
-        let result = if source.is_dir() {
-            std::os::windows::fs::symlink_dir(&link, target)
-        } else {
-            std::os::windows::fs::symlink_file(&link, target)
-        };
-        result.map_err(|err| {
-            CopyError::new(
-                format!(
-                    "Unable to copy link '{}' to '{}'",
-                    source.display(),
-                    target.display()
-                ),
-                err,
-            )
-        })
+    fn copy_to_new_path(source: &Path, target: &Path) -> Result<copy::Copied, PasteStepError> {
+        copy::copy_to_new_path(copy::ByteCopy::PRODUCTION, source, target)
     }
 
     /// Refuse to paste a folder into itself or one of its descendants. Copying
@@ -2138,113 +2014,199 @@ impl FileBrowserView {
         Ok(())
     }
 
-    fn paste_into_current_dir(&mut self) -> Result<Vec<PathBuf>, String> {
-        self.paste_into_current_dir_with(&mut |_| {})
+    /// A source's name split for numbering: folders and extensionless files
+    /// keep the whole name as the stem.
+    fn name_parts<'a>(source: &'a Path, file_name: &'a str) -> (&'a str, Option<&'a str>) {
+        if source.is_dir() {
+            return (file_name, None);
+        }
+        match (
+            source.file_stem().and_then(|s| s.to_str()),
+            source.extension().and_then(|e| e.to_str()),
+        ) {
+            (Some(s), Some(e)) if !s.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        }
     }
 
-    /// `paste_into_current_dir`, with `target_chosen` called after each free
-    /// name is chosen and before anything is written there. Tests use it to
-    /// race another writer into that name (stint 1496).
-    fn paste_into_current_dir_with(
-        &mut self,
-        target_chosen: &mut dyn FnMut(&Path),
-    ) -> Result<Vec<PathBuf>, String> {
+    /// The first free "stem copy.ext", then "stem copy 2.ext", "stem copy 3.ext".
+    fn duplicate_child_path(parent: &Path, stem: &str, extension: Option<&str>) -> PathBuf {
+        let mut number = 1usize;
+        loop {
+            let base = if number == 1 {
+                format!("{stem} copy")
+            } else {
+                format!("{stem} copy {number}")
+            };
+            let name = match extension {
+                Some(ext) if !ext.is_empty() => format!("{base}.{ext}"),
+                _ => base,
+            };
+            let path = parent.join(name);
+            // `symlink_metadata`, not `exists`: a dangling symlink still
+            // occupies its name.
+            if fs::symlink_metadata(&path).is_err() {
+                return path;
+            }
+            number += 1;
+        }
+    }
+
+    /// The operation running now.
+    fn operation_running(&self) -> Option<JobKind> {
+        self.running_job.map(|(kind, _)| kind)
+    }
+
+    /// What the status bar says about operations: the one running, or what
+    /// the last one did.
+    fn status_note(&self) -> Option<String> {
+        match self.running_job {
+            Some((kind, count)) => Some(format!(
+                "{} {}\u{2026}",
+                kind.running(),
+                crate::ui::text::format_count_plural(count, "item", "items")
+            )),
+            None => self.operation_note.clone(),
+        }
+    }
+
+    /// One file operation runs at a time: `title` waits for it.
+    fn refuse_while_running(&self, title: &str) -> Result<(), String> {
+        match self.running_job {
+            Some((kind, _)) => {
+                log::info!("file_browser: {title} refused while {kind:?} runs");
+                Err(format!(
+                    "{title} is unavailable: {}.",
+                    commands::OPERATION_RUNNING
+                ))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Paste what Copy or Cut staged into `cwd`, on the operation worker.
+    /// Returns at once; the status bar shows it running until it lands.
+    fn start_paste(&mut self) -> Result<(), String> {
         let Some(clipboard) = self.operation_clipboard.clone() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        for source in &clipboard.paths {
-            Self::ensure_not_pasting_into_itself(source, &self.cwd)?;
+        self.refuse_while_running("Paste")?;
+        let job = FileJob::paste(clipboard.operation, clipboard.paths, self.cwd.clone());
+        self.start_job(job);
+        Ok(())
+    }
+
+    /// Copy each of `paths` beside itself under a free name, on the
+    /// operation worker; the copies are selected when it lands.
+    fn start_duplicate(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
         }
-        let mut created = Vec::new();
-        let mut moved = Vec::new();
-        let mut failure = None;
-        for source in &clipboard.paths {
-            let Some(file_name) = source.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let (stem, ext) = if source.is_dir() {
-                (file_name, None)
-            } else {
-                match (
-                    source.file_stem().and_then(|s| s.to_str()),
-                    source.extension().and_then(|e| e.to_str()),
-                ) {
-                    (Some(s), Some(e)) if !s.is_empty() => (s, Some(e)),
-                    _ => (file_name, None),
-                }
-            };
-            // Every write below is exclusive: if another writer takes the
-            // chosen name first, nothing is replaced and the next free name
-            // is tried (stint 1496).
-            let mut attempts = 0;
-            let (target, result) = loop {
-                let target = Self::unique_child_path(&self.cwd, stem, ext);
-                target_chosen(&target);
-                let result = match clipboard.operation {
-                    FileOperation::Copy => Self::copy_to_new_path(source, &target),
-                    FileOperation::Cut => match rename_no_replace(source, &target) {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            Err(PasteStepError::NameTaken)
-                        }
-                        Err(err) => Err(PasteStepError::Failed(format!(
-                            "Unable to move '{}' to '{}': {err}",
-                            source.display(),
-                            target.display()
-                        ))),
-                    },
-                };
-                attempts += 1;
-                match result {
-                    Err(PasteStepError::NameTaken) if attempts < PASTE_NAME_ATTEMPTS => {
-                        log::info!(
-                            "file_browser: '{}' was taken before the paste wrote it; trying the next name",
-                            target.display()
-                        );
-                    }
-                    other => break (target, other.map_err(PasteStepError::into_message)),
-                }
-            };
-            if let Err(err) = result {
-                failure = Some(err);
-                break;
-            }
-            if clipboard.operation == FileOperation::Cut {
-                moved.push(source.clone());
-            }
-            created.push(target);
-        }
-        if clipboard.operation == FileOperation::Cut {
-            // Keep only the sources that did not move, so a retry after a
-            // failure does not reach for paths that already moved.
-            let remaining: Vec<PathBuf> = clipboard
-                .paths
-                .iter()
-                .filter(|path| !moved.contains(path))
-                .cloned()
-                .collect();
-            self.operation_clipboard = (!remaining.is_empty()).then_some(FileOperationClipboard {
-                operation: FileOperation::Cut,
-                paths: remaining,
-            });
-        }
+        self.refuse_while_running("Duplicate")?;
+        self.start_job(FileJob::duplicate(paths, self.cwd.clone()));
+        Ok(())
+    }
+
+    fn start_job(&mut self, job: FileJob) {
+        let job = self.prepare_job(job);
         log::info!(
-            "file_browser: pasted {} path(s) into '{}'{}",
-            created.len(),
-            self.cwd.display(),
-            if failure.is_some() {
-                " before a failure"
-            } else {
-                ""
-            }
+            "file_browser: {:?} started items={} folder='{}'",
+            job.kind,
+            job.sources.len(),
+            job.folder.display()
         );
-        self.refresh_preserving_filter();
-        if let Some(path) = created.first() {
-            self.select_path(path);
+        self.error = None;
+        self.operation_note = None;
+        self.running_job = Some((job.kind, job.sources.len()));
+        self.operation_task.request(job);
+    }
+
+    #[cfg(not(test))]
+    fn prepare_job(&mut self, job: FileJob) -> FileJob {
+        job
+    }
+
+    #[cfg(test)]
+    fn prepare_job(&mut self, mut job: FileJob) -> FileJob {
+        job.rename = self.rename_for_jobs;
+        job.bytes = self.bytes_for_jobs;
+        job.gate = self.job_gate.take();
+        job
+    }
+
+    /// Drain the operation worker. True when an operation finished.
+    fn service_operation(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let Some(answer) = self.operation_task.service(wake) else {
+            return false;
+        };
+        let result = match answer {
+            Ok(outcome) => self.apply_job_outcome(outcome),
+            Err(error) => {
+                self.running_job = None;
+                Err(format!(
+                    "{error}. The operation may have finished in part; check the folder."
+                ))
+            }
+        };
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
         }
-        match failure {
+        #[cfg(test)]
+        {
+            self.last_operation_result = Some(result);
+        }
+        true
+    }
+
+    /// Show what a finished operation did: the clipboard loses what moved,
+    /// the folder is relisted with the new items selected, and a failure
+    /// names what was already done.
+    fn apply_job_outcome(&mut self, outcome: JobOutcome) -> Result<Vec<PathBuf>, String> {
+        #[cfg(test)]
+        {
+            self.last_operation_thread = Some(outcome.ran_on);
+        }
+        let JobOutcome {
+            kind,
+            folder,
+            sources,
+            created,
+            done_sources,
+            failure,
+            ..
+        } = outcome;
+        self.running_job = None;
+        if kind == JobKind::Cut {
+            self.trim_clipboard_after_cut(&sources, &done_sources);
+        }
+        if kind == JobKind::Duplicate {
+            for path in &created {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    self.show_hidden_for(name);
+                }
+            }
+        }
+        if folder == self.cwd {
+            let select = if kind == JobKind::Duplicate {
+                self.clear_multi_selection();
+                created.clone()
+            } else {
+                created.first().cloned().into_iter().collect()
+            };
+            self.refresh_selecting(select);
+        }
+        let result = match failure {
             None => Ok(created),
             Some(err) if created.is_empty() => Err(err),
+            Some(err) if kind == JobKind::Duplicate => Err(format!(
+                "{}. Already duplicated {} of {}.",
+                err.trim_end_matches('.'),
+                created.len(),
+                sources.len()
+            )),
             Some(err) => {
                 let names: Vec<String> = created
                     .iter()
@@ -2257,12 +2219,124 @@ impl FileBrowserView {
                     names.join(", ")
                 ))
             }
+        };
+        self.operation_note = result.as_ref().ok().map(|created| {
+            format!(
+                "{} {}",
+                kind.finished(),
+                crate::ui::text::format_count_plural(created.len(), "item", "items")
+            )
+        });
+        result
+    }
+
+    /// After a cut, keep only the sources that did not move, so a retry does
+    /// not reach for paths that already moved. A Copy or Cut staged while
+    /// the cut ran is the user's newer choice and stays as it is.
+    fn trim_clipboard_after_cut(&mut self, sources: &[PathBuf], done: &[PathBuf]) {
+        let unchanged = self.operation_clipboard.as_ref().is_some_and(|clipboard| {
+            clipboard.operation == FileOperation::Cut && clipboard.paths == sources
+        });
+        if !unchanged {
+            log::info!("file_browser: a new Copy or Cut was staged during the move; keeping it");
+            return;
+        }
+        let remaining: Vec<PathBuf> = sources
+            .iter()
+            .filter(|path| !done.contains(path))
+            .cloned()
+            .collect();
+        self.operation_clipboard = (!remaining.is_empty()).then_some(FileOperationClipboard {
+            operation: FileOperation::Cut,
+            paths: remaining,
+        });
+    }
+
+    /// Paste through the production worker and wait for its result.
+    #[cfg(test)]
+    fn paste_into_current_dir(&mut self) -> Result<Vec<PathBuf>, String> {
+        self.last_operation_result = None;
+        self.start_paste()?;
+        self.settle();
+        self.last_operation_result.take().unwrap_or(Ok(Vec::new()))
+    }
+
+    /// Duplicate through the production worker and wait for its result.
+    #[cfg(test)]
+    fn duplicate_paths(&mut self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        self.last_operation_result = None;
+        self.start_duplicate(paths)?;
+        self.settle();
+        self.last_operation_result.take().unwrap_or(Ok(Vec::new()))
+    }
+
+    /// `paste_into_current_dir` with the production job run on this thread,
+    /// so `target_chosen` can race another writer into each chosen name
+    /// before it is written (stint 1496).
+    #[cfg(test)]
+    fn paste_into_current_dir_with(
+        &mut self,
+        target_chosen: &mut dyn FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        let Some(clipboard) = self.operation_clipboard.clone() else {
+            return Ok(Vec::new());
+        };
+        self.refuse_while_running("Paste")?;
+        let job = self.prepare_job(FileJob::paste(
+            clipboard.operation,
+            clipboard.paths,
+            self.cwd.clone(),
+        ));
+        let result = self.apply_job_outcome(job.run(target_chosen));
+        self.settle();
+        result
+    }
+
+    /// `duplicate_paths` with the production job run on this thread; see
+    /// `paste_into_current_dir_with`.
+    #[cfg(test)]
+    fn duplicate_paths_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_chosen: &mut dyn FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        self.refuse_while_running("Duplicate")?;
+        let job = self.prepare_job(FileJob::duplicate(paths, self.cwd.clone()));
+        let result = self.apply_job_outcome(job.run(target_chosen));
+        self.settle();
+        result
+    }
+
+    /// Drain the listing and operation workers until neither has work,
+    /// blocking on each answer instead of sleeping.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) {
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
+            std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
+        loop {
+            self.service_operation(&wake);
+            self.service_listing(&wake);
+            let waited_operation = self.operation_task.wait();
+            let waited_listing = self.listing_task.wait();
+            if !waited_operation && !waited_listing {
+                return;
+            }
         }
     }
 
     fn request_move_selected_to_trash(&mut self) {
         let paths = self.selected_paths();
+        self.request_move_to_trash(paths);
+    }
+
+    /// Open the Move to Trash confirmation for `paths`: the one path for the
+    /// key and the registry command.
+    fn request_move_to_trash(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            return;
+        }
+        if let Err(err) = self.refuse_while_running("Move to Trash") {
+            self.error = Some(err);
             return;
         }
         log::info!(
@@ -2276,6 +2350,7 @@ impl FileBrowserView {
         let Some(operation) = self.pending_operation.take() else {
             return Ok(());
         };
+        self.refuse_while_running("Move to Trash")?;
         match operation {
             PendingFileOperation::MoveToTrash { paths } => {
                 move_to_system_trash(&paths)?;
@@ -2287,7 +2362,7 @@ impl FileBrowserView {
                 }
             }
         }
-        self.refresh_preserving_filter();
+        self.refresh();
         self.clear_multi_selection();
         Ok(())
     }
@@ -2301,6 +2376,10 @@ impl FileBrowserView {
 
     fn copy_selected_path(&mut self) {
         let paths = self.selected_paths();
+        self.copy_paths(&paths);
+    }
+
+    fn copy_paths(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
@@ -2347,6 +2426,15 @@ impl FileBrowserView {
             self.search_session.hits().len()
         } else {
             self.entries.len()
+        }
+    }
+
+    /// The entry index of row `visible_idx`.
+    fn visible_entry_index(&self, visible_idx: usize) -> Option<usize> {
+        if self.in_search {
+            self.search_indices.get(visible_idx).copied()
+        } else {
+            (visible_idx < self.entries.len()).then_some(visible_idx)
         }
     }
 
@@ -2418,6 +2506,45 @@ impl FileBrowserView {
         None
     }
 
+    /// Ask the host for the menu of `set` at the right-clicked point.
+    fn request_actions_menu(&mut self, response: &egui::Response, set: ViewCommandSet) {
+        let at = response
+            .interact_pointer_pos()
+            .unwrap_or_else(|| response.rect.left_bottom());
+        self.pending_cmds.push(ViewCommand::ShowActions {
+            pane_id: None,
+            at,
+            set,
+        });
+    }
+
+    /// Where the Actions menu opens under the toolbar button: right-aligned
+    /// to it, so it stays over this pane.
+    fn actions_button_anchor(button: egui::Rect) -> egui::Pos2 {
+        egui::pos2(button.right() - style::ACTIONS_MENU_W, button.bottom())
+    }
+
+    fn row_id(ui: &egui::Ui, index: usize) -> egui::Id {
+        ui.id().with(("file-browser-row", index))
+    }
+
+    /// Record where the selected row is, on screen or not, and scroll it into
+    /// view when the selection just moved.
+    fn place_selected_row(
+        &mut self,
+        ui: &egui::Ui,
+        rows: &list::VirtualRows,
+        count: usize,
+        should_scroll: bool,
+    ) {
+        if self.selected >= count {
+            return;
+        }
+        let rect = rows.row_rect(self.selected);
+        self.selected_row_rect = Some(rect);
+        list::scroll_rect_into_view(ui, rect, should_scroll);
+    }
+
     fn draw_details_table(
         &mut self,
         ui: &mut egui::Ui,
@@ -2425,13 +2552,14 @@ impl FileBrowserView {
     ) -> Option<(PathBuf, bool)> {
         let should_scroll = self.pending_scroll;
         self.pending_scroll = false;
+        self.selected_row_rect = None;
         self.draw_details_header(ui, colors);
 
         let row_h = self.row_height();
         let mut navigate_to = None;
         if self.in_search {
-            let hits = self.search_session.hits().to_vec();
-            if hits.is_empty() {
+            let hit_count = self.search_session.hits().len();
+            if hit_count == 0 {
                 let empty_msg = if self.search_session.is_scanning() {
                     "Scanning workspace\u{2026}"
                 } else {
@@ -2444,22 +2572,24 @@ impl FileBrowserView {
                 );
                 return None;
             }
-            for (idx, hit) in hits.iter().enumerate() {
+            let rows = list::VirtualRows::allocate(ui, row_h, hit_count);
+            self.place_selected_row(ui, &rows, hit_count, should_scroll);
+            let shown = self.search_session.hits()[rows.visible.clone()].to_vec();
+            for (idx, hit) in rows.visible.clone().zip(&shown) {
                 let entry = Self::entry_from_search_hit(hit);
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), row_h),
-                    egui::Sense::click(),
-                );
+                let rect = rows.row_rect(idx);
+                let response = ui.interact(rect, Self::row_id(ui, idx), egui::Sense::click());
                 let selected = self.selected == idx;
-                if selected {
-                    crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
-                }
                 list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
                 self.paint_search_hit_cells(ui, colors, rect, hit, &entry, selected);
 
                 if response.clicked() {
                     self.set_single_selection(idx);
+                }
+                if response.secondary_clicked() {
+                    self.set_single_selection(idx);
+                    self.request_actions_menu(&response, ViewCommandSet::Selection);
                 }
                 if response.double_clicked() {
                     self.set_single_selection(idx);
@@ -2468,16 +2598,14 @@ impl FileBrowserView {
             }
             return navigate_to;
         }
-        for (idx, actual_idx) in self.visible_entry_indices().into_iter().enumerate() {
-            let entry = self.entries[actual_idx].clone();
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), row_h),
-                egui::Sense::click(),
-            );
+        // Browsing: row `idx` is `entries[idx]` (search rows are hits, above).
+        let rows = list::VirtualRows::allocate(ui, row_h, self.entries.len());
+        self.place_selected_row(ui, &rows, self.entries.len(), should_scroll);
+        for idx in rows.visible.clone() {
+            let entry = self.entries[idx].clone();
+            let rect = rows.row_rect(idx);
+            let response = ui.interact(rect, Self::row_id(ui, idx), egui::Sense::click());
             let selected = self.is_entry_selected(idx, &entry);
-            if self.selected == idx {
-                crate::ui::list::scroll_row_into_view(ui, &response, should_scroll);
-            }
             list::paint_table_row_background(ui, rect, selected, response.hovered(), colors);
 
             self.paint_details_cells(ui, colors, rect, &entry, selected);
@@ -2491,6 +2619,26 @@ impl FileBrowserView {
             ) {
                 navigate_to = Some(target);
             }
+            if response.secondary_clicked() {
+                // Right-click on a selected row keeps the selection; on
+                // another row it targets that row.
+                if !selected {
+                    self.set_single_selection(idx);
+                }
+                self.request_actions_menu(&response, ViewCommandSet::Selection);
+            }
+        }
+        // Right-click below the last row opens the Actions menu: nothing
+        // there is a selection, and Sort by is one click away.
+        let rest = ui.available_height();
+        if rest > 0.0 {
+            let (_, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), rest),
+                egui::Sense::click(),
+            );
+            if response.secondary_clicked() {
+                self.request_actions_menu(&response, ViewCommandSet::All);
+            }
         }
         navigate_to
     }
@@ -2502,7 +2650,10 @@ impl FileBrowserView {
         );
         list::paint_table_header_background(ui, rect, colors);
         let header_font = egui::FontId::proportional(self.font_size);
-        for (column, cell) in self.details_columns(rect) {
+        let cells = self.details_columns(rect);
+        let divider_xs = Self::header_divider_xs(&cells);
+        for (idx, (column, cell)) in cells.iter().copied().enumerate() {
+            let has_divider = idx < divider_xs.len();
             let handle_rect = egui::Rect::from_min_max(
                 egui::pos2(cell.right() - 5.0, cell.top()),
                 egui::pos2(cell.right() + 5.0, cell.bottom()),
@@ -2512,11 +2663,13 @@ impl FileBrowserView {
                 ui.id().with(("file-browser-header", column.id.key())),
                 egui::Sense::click_and_drag(),
             );
-            let resize_response = ui.interact(
-                handle_rect,
-                ui.id().with(("file-browser-resize", column.id.key())),
-                egui::Sense::drag(),
-            );
+            let resize_response = has_divider.then(|| {
+                ui.interact(
+                    handle_rect,
+                    ui.id().with(("file-browser-resize", column.id.key())),
+                    egui::Sense::drag(),
+                )
+            });
             if header_response.clicked() {
                 self.change_prefs(|prefs| prefs.toggle_sort(column.id));
             }
@@ -2538,7 +2691,7 @@ impl FileBrowserView {
                     );
                 }
             }
-            if resize_response.dragged() {
+            if resize_response.is_some_and(|response| response.dragged()) {
                 let frame_delta = ui.input(|input| input.pointer.delta().x);
                 self.columns
                     .resize_column(column.id, column.width + frame_delta);
@@ -2569,14 +2722,26 @@ impl FileBrowserView {
                 header_font.clone(),
                 colors,
             );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(cell.right(), cell.top() + 5.0),
-                    egui::pos2(cell.right(), cell.bottom() - 5.0),
-                ],
-                Stroke::new(1.0_f32, colors.border),
-            );
+            if has_divider {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(cell.right(), cell.top() + 5.0),
+                        egui::pos2(cell.right(), cell.bottom() - 5.0),
+                    ],
+                    Stroke::new(1.0_f32, colors.border),
+                );
+            }
         }
+    }
+
+    /// X positions of the dividers (and resize handles) between adjacent
+    /// header cells. The last cell ends at the header's right edge, so it has
+    /// none: a divider there has nothing to separate and shows as a stray bar.
+    fn header_divider_xs(cells: &[(ColumnConfig, egui::Rect)]) -> Vec<f32> {
+        cells
+            .split_last()
+            .map(|(_, between)| between.iter().map(|(_, cell)| cell.right()).collect())
+            .unwrap_or_default()
     }
 
     fn paint_details_cells(
@@ -2962,10 +3127,12 @@ impl FileBrowserView {
                 }
                 text.push('\u{2026}');
             }
+            let content_width = list::scroll_content_width(ui);
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_width(content_width);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
@@ -3064,7 +3231,7 @@ impl FileBrowserView {
         let response = ActionModal::new("file_browser_move_to_trash", "Move to Trash", &actions)
             .focus_surface(crate::ui::focus::SurfaceKey::Pane(pane_key))
             .width(style::MODAL_WIDTH_SM)
-            .destructive_input(synthetic_input, paths)
+            .destructive_input(synthetic_input)
             .show(ctx, colors, |ui| {
                 crate::ui::typography::modal_body(ui, &question, colors);
             });
@@ -3253,10 +3420,6 @@ impl FileBrowserView {
             .collect()
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy controls await kit replacements"
-    )]
     fn draw_toolbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -3264,134 +3427,72 @@ impl FileBrowserView {
     ) {
         let mut navigate_target: Option<PathBuf> = None;
         let font_size = self.font_size;
-        let font_id = egui::FontId::monospace(font_size);
-
+        // Required actions first: Back and Forward on the left, View and
+        // Actions on the right, each at its natural width; the breadcrumb
+        // gets only the width between them. When that leaves the breadcrumb
+        // too little, View and Actions move to a row of their own (stint
+        // 1965).
+        let menus_w = toolbar_menu_button(VIEW_LABEL, colors).natural_width(ui)
+            + toolbar_menu_button(ACTIONS_LABEL, colors).natural_width(ui)
+            + ui.spacing().item_spacing.x * 2.0;
+        let mut menus_on_own_row = false;
         ui.horizontal(|ui| {
-            let view_reserve = 72.0 * self.font_scale();
-            let max_breadcrumb_w = (ui.available_width() - view_reserve).max(48.0);
-            let segments = Self::breadcrumb_segments(&self.cwd);
-
-            let measure = |ui: &egui::Ui, s: &str| -> f32 {
-                ui.fonts_mut(|f| {
-                    f.layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x
-                })
-            };
-            let sep_w = measure(ui, "/") + style::SPACE_XS * 2.0;
-            let ellipsis_w = measure(ui, "\u{2026}") + sep_w;
-
-            let mut start = 0usize;
-            while start + 1 < segments.len() {
-                let prefix_w = if start > 0 { ellipsis_w } else { 0.0 };
-                let segs_w: f32 = segments[start..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (label, _))| {
-                        let w = measure(ui, label) + style::SPACE_XS * 2.0;
-                        if i > 0 && segments[start + i - 1].0 != "/" {
-                            w + sep_w
-                        } else {
-                            w
-                        }
+            for (glyph, name, id, enabled, keys) in [
+                (
+                    BACK_GLYPH,
+                    "Back",
+                    commands::BACK,
+                    self.can_go_back(),
+                    ["ctrl", "["],
+                ),
+                (
+                    FORWARD_GLYPH,
+                    "Forward",
+                    commands::FORWARD,
+                    self.can_go_forward(),
+                    ["ctrl", "]"],
+                ),
+            ] {
+                let hover = format!("{name} ({})", crate::ui::shortcuts::key_text(&keys));
+                let clicked = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        crate::ui::button::toolbar_button(
+                            ui,
+                            crate::ui::button::KitButton::new(glyph, colors)
+                                .text_size(font_size)
+                                .text_color(colors.text_primary),
+                            &hover,
+                        )
+                        .clicked()
                     })
-                    .sum();
-                if prefix_w + segs_w <= max_breadcrumb_w {
-                    break;
-                }
-                start += 1;
-            }
-
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if start > 0 {
-                ui.label(
-                    egui::RichText::new("\u{2026}")
-                        .size(font_size)
-                        .monospace()
-                        .color(colors.text_dim),
-                );
-                ui.label(
-                    egui::RichText::new("/")
-                        .size(font_size)
-                        .monospace()
-                        .color(colors.text_dim),
-                );
-            }
-
-            let visible_slice = &segments[start..];
-            for (idx, (label, seg_path)) in visible_slice.iter().enumerate() {
-                let is_last = idx + 1 == visible_slice.len();
-                if idx > 0 && visible_slice[idx - 1].0 != "/" {
-                    ui.label(
-                        egui::RichText::new("/")
-                            .size(font_size)
-                            .monospace()
-                            .color(colors.text_dim),
-                    );
-                }
-                let display_label = if visible_slice.len() == 1 {
-                    crate::ui::text::elide(
-                        ui,
-                        label,
-                        font_id.clone(),
-                        max_breadcrumb_w,
-                        crate::ui::text::Side::Leading,
-                    )
-                } else {
-                    label.clone()
-                };
-                let btn = breadcrumb_segment(ui, &display_label, is_last, font_size, colors);
-                if btn.clicked() {
-                    navigate_target = Some(seg_path.clone());
+                    .inner;
+                if clicked {
+                    self.run_key_command(id);
                 }
             }
 
+            menus_on_own_row =
+                ui.available_width() < menus_w + self.breadcrumb_min_width(ui, colors);
+            if menus_on_own_row {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                navigate_target = self.draw_breadcrumb(ui, colors);
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Hand-rolled expansion of `ui.menu_button` (egui's
-                // `stationary_menu_impl`): a kit button toggles the popup.
-                let bar_id = ui.id().with("view_menu");
-                let menu_button = ui.add(
-                    crate::ui::button::KitButton::new("View \u{2304}", colors)
-                        .kind(crate::ui::button::ButtonKind::Secondary)
-                        .size(crate::ui::button::ButtonSize::Sm),
-                );
-                let set_open = menu_button
-                    .clicked()
-                    .then_some(egui::SetOpenCommand::Toggle);
-                egui::Popup::menu(&menu_button)
-                    .id(bar_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .open_memory(set_open)
-                    .show(|ui| {
-                        let mut folders_first = self.columns.prefs.folders_first;
-                        if ui.checkbox(&mut folders_first, "Folders first").changed() {
-                            self.change_prefs(|prefs| prefs.folders_first = folders_first);
-                        }
-                        let mut show_hidden = self.columns.prefs.show_hidden;
-                        if ui.checkbox(&mut show_hidden, "Show hidden files").changed() {
-                            self.change_prefs(|prefs| prefs.show_hidden = show_hidden);
-                        }
-                        let mut inspector = self.inspector_open;
-                        if ui.checkbox(&mut inspector, "Inspector").changed() {
-                            self.toggle_inspector();
-                        }
-                        ui.separator();
-                        for id in [
-                            ColumnId::Kind,
-                            ColumnId::Size,
-                            ColumnId::Modified,
-                            ColumnId::Created,
-                            ColumnId::Extension,
-                            ColumnId::Permissions,
-                        ] {
-                            let mut visible = self.columns.prefs.columns.contains(&id);
-                            if ui.checkbox(&mut visible, id.label()).changed() {
-                                self.change_prefs(|prefs| prefs.set_column_visible(id, visible));
-                            }
-                        }
-                    });
+                self.draw_toolbar_menus(ui, colors);
+                self.draw_pending_spinner(ui, colors);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    navigate_target = self.draw_breadcrumb(ui, colors);
+                });
             });
         });
+        if menus_on_own_row {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                self.draw_toolbar_menus(ui, colors);
+                self.draw_pending_spinner(ui, colors);
+            });
+        }
 
         if let Some(target) = navigate_target {
             if self.in_search {
@@ -3399,6 +3500,209 @@ impl FileBrowserView {
             }
             self.navigate_into(target);
         }
+    }
+
+    /// A spinner beside the breadcrumb once the folder asked for has taken
+    /// longer than `SPINNER_DELAY`; sooner, nothing changes on screen.
+    fn draw_pending_spinner(&mut self, ui: &mut egui::Ui, colors: &Colors) {
+        let size = self.font_size;
+        let Some(pending) = &mut self.pending_folder else {
+            return;
+        };
+        let elapsed = pending.since.elapsed();
+        if elapsed < SPINNER_DELAY {
+            ui.ctx().request_repaint_after(SPINNER_DELAY - elapsed);
+            return;
+        }
+        if !pending.spinner_shown {
+            pending.spinner_shown = true;
+            log::info!(
+                "file_browser: spinner shown for '{}' after {}ms",
+                pending.dir.display(),
+                elapsed.as_millis()
+            );
+        }
+        ui.add(egui::Spinner::new().size(size).color(colors.text_dim));
+    }
+
+    /// The View and Actions menu buttons, laid out right to left.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy controls await kit replacements"
+    )]
+    fn draw_toolbar_menus(&mut self, ui: &mut egui::Ui, colors: &Colors) {
+        // Hand-rolled expansion of `ui.menu_button` (egui's
+        // `stationary_menu_impl`): a kit button toggles the popup.
+        let bar_id = ui.id().with("view_menu");
+        let menu_button = ui.add(toolbar_menu_button(VIEW_LABEL, colors));
+        let set_open = menu_button
+            .clicked()
+            .then_some(egui::SetOpenCommand::Toggle);
+        egui::Popup::menu(&menu_button)
+            .id(bar_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .open_memory(set_open)
+            .show(|ui| {
+                let mut folders_first = self.columns.prefs.folders_first;
+                if ui.checkbox(&mut folders_first, "Folders first").changed() {
+                    self.change_prefs(|prefs| prefs.folders_first = folders_first);
+                }
+                let mut show_hidden = self.columns.prefs.show_hidden;
+                if ui.checkbox(&mut show_hidden, "Show hidden files").changed() {
+                    self.change_prefs(|prefs| prefs.show_hidden = show_hidden);
+                }
+                let mut inspector = self.inspector_open;
+                if ui.checkbox(&mut inspector, "Inspector").changed() {
+                    self.toggle_inspector();
+                }
+                ui.separator();
+                for id in [
+                    ColumnId::Kind,
+                    ColumnId::Size,
+                    ColumnId::Modified,
+                    ColumnId::Created,
+                    ColumnId::Extension,
+                    ColumnId::Permissions,
+                ] {
+                    let mut visible = self.columns.prefs.columns.contains(&id);
+                    if ui.checkbox(&mut visible, id.label()).changed() {
+                        self.change_prefs(|prefs| prefs.set_column_visible(id, visible));
+                    }
+                }
+            });
+        // Every Explorer command in the host actions menu (stint
+        // 1938), there even in an empty folder.
+        let actions_button = ui.add(toolbar_menu_button(ACTIONS_LABEL, colors));
+        self.actions_button_rect = Some(actions_button.rect);
+        if actions_button.clicked() {
+            log::info!("file_browser: Actions button pressed");
+            self.pending_cmds.push(ViewCommand::ShowActions {
+                pane_id: None,
+                at: Self::actions_button_anchor(actions_button.rect),
+                set: ViewCommandSet::All,
+            });
+        }
+    }
+
+    /// The least width the breadcrumb is laid out in beside the menus: an
+    /// ellipsis and the current folder's name, or a short front-elided part
+    /// of a long name.
+    fn breadcrumb_min_width(&self, ui: &egui::Ui, colors: &Colors) -> f32 {
+        let label = self
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".to_string());
+        let short: String = label.chars().rev().take(BREADCRUMB_MIN_CHARS).collect();
+        let short: String = short.chars().rev().collect();
+        let shown = if short.len() < label.len() {
+            format!("\u{2026}{short}")
+        } else {
+            label
+        };
+        let gap = ui.spacing().item_spacing.x;
+        breadcrumb_button(&format!("\u{2026}/{shown}"), true, self.font_size, colors)
+            .natural_width(ui)
+            + gap * 3.0
+    }
+
+    /// The folder path as clickable segments in exactly `ui`'s width: the
+    /// leading segments drop behind an ellipsis first, then the current
+    /// folder's name elides from the front, then nothing is shown. Returns
+    /// the folder of a clicked segment.
+    fn draw_breadcrumb(&self, ui: &mut egui::Ui, colors: &Colors) -> Option<PathBuf> {
+        let font_size = self.font_size;
+        let font_id = egui::FontId::monospace(font_size);
+        let budget = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let segments = Self::breadcrumb_segments(&self.cwd);
+        let text_w = |ui: &egui::Ui, s: &str| -> f32 {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            })
+        };
+        let segment_w = |ui: &egui::Ui, label: &str| {
+            breadcrumb_button(label, false, font_size, colors).natural_width(ui) + gap
+        };
+        let sep_w = text_w(ui, "/") + gap;
+        let ellipsis_w = text_w(ui, "\u{2026}") + gap + sep_w;
+        let needs_sep = |i: usize| i > 0 && segments[i - 1].0 != "/";
+
+        let mut start = 0usize;
+        while start + 1 < segments.len() {
+            let prefix_w = if start > 0 { ellipsis_w } else { 0.0 };
+            let segs_w: f32 = (start..segments.len())
+                .map(|i| {
+                    let sep = if i > start && needs_sep(i) {
+                        sep_w
+                    } else {
+                        0.0
+                    };
+                    segment_w(ui, &segments[i].0) + sep
+                })
+                .sum();
+            if prefix_w + segs_w <= budget {
+                break;
+            }
+            start += 1;
+        }
+        // Only the current folder is left: elide its name from the front to
+        // the room after the ellipsis, or to the whole room without one.
+        let mut last_label = None;
+        let mut show_prefix = start > 0;
+        if let Some((label, _)) = segments.last() {
+            let padding = segment_w(ui, label) - text_w(ui, label);
+            let mut room = budget - padding - if show_prefix { ellipsis_w } else { 0.0 };
+            if show_prefix && room < text_w(ui, "\u{2026}x") {
+                show_prefix = false;
+                room = budget - padding;
+            }
+            if room < text_w(ui, "\u{2026}x") {
+                return None;
+            }
+            if text_w(ui, label) > room {
+                last_label = Some(crate::ui::text::elide(
+                    ui,
+                    label,
+                    font_id.clone(),
+                    room,
+                    crate::ui::text::Side::Leading,
+                ));
+            }
+        }
+
+        let dim = |ui: &mut egui::Ui, text: &str| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(font_size)
+                    .monospace()
+                    .color(colors.text_dim),
+            );
+        };
+        if show_prefix {
+            dim(ui, "\u{2026}");
+            dim(ui, "/");
+        }
+        let mut clicked = None;
+        let last = segments.len().saturating_sub(1);
+        for (i, (label, path)) in segments.iter().enumerate().skip(start) {
+            if i > start && needs_sep(i) {
+                dim(ui, "/");
+            }
+            let label = match (&last_label, i == last) {
+                (Some(elided), true) => elided.as_str(),
+                _ => label.as_str(),
+            };
+            if ui
+                .add(breadcrumb_button(label, i == last, font_size, colors))
+                .clicked()
+            {
+                clicked = Some(path.clone());
+            }
+        }
+        clicked
     }
 
     fn draw_search_bar(
@@ -3436,265 +3740,6 @@ impl FileBrowserView {
         } else if (out.clicked || out.gained_focus) && !self.in_search {
             self.enter_search();
         }
-    }
-
-    fn draw_action_palette(
-        &mut self,
-        ui: &mut egui::Ui,
-        colors: &Colors,
-        pane_id: u64,
-    ) {
-        let claim = std::mem::take(&mut self.palette_focus_pending);
-        let cursor_to_end = std::mem::take(&mut self.palette_cursor_to_end);
-        let suppress_slash = std::mem::take(&mut self.palette_suppress_initial_slash);
-        let input_id = ui.make_persistent_id(("file_browser_palette", pane_id));
-
-        let set_cursor_end = |ctx: &egui::Context, text: &str| {
-            let mut state = egui::TextEdit::load_state(ctx, input_id).unwrap_or_default();
-            let end = egui::text::CCursor::new(text.chars().count());
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ctx, input_id);
-        };
-
-        let mut clicked_candidate: Option<usize> = None;
-        let mut close_clicked = false;
-        let mut submitted_from_widget = false;
-
-        ui.add_space(style::SPACE_XS);
-        egui::Frame::new()
-            .fill(colors.bg_toolbar)
-            .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.65)))
-            .corner_radius(style::RADIUS_MD)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    crate::ui::badge::badge(ui, "ACTION", colors.accent, colors);
-
-                    if !self.dialog_open() {
-                        crate::ui::focus::register_default_text_surface(
-                            ui.ctx(),
-                            crate::ui::focus::SurfaceKey::Pane(pane_id),
-                            input_id,
-                        );
-                        if claim {
-                            crate::ui::focus::claim_text_surface(
-                                ui.ctx(),
-                                crate::ui::focus::SurfaceKey::Pane(pane_id),
-                                input_id,
-                            );
-                        }
-                    }
-                    if cursor_to_end {
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    }
-
-                    let before = self.palette_query.clone();
-                    let clear_reserve = 28.0;
-                    let field_w = (ui.available_width() - clear_reserve).max(80.0);
-                    let resp = ui
-                        .allocate_ui(egui::vec2(field_w, 28.0), |ui| {
-                            TextField::singleline(
-                                input_id,
-                                "Type a /command or intent (e.g. /new file notes.md, /hidden, rename to \u{2026})",
-                            )
-                            .font_size(self.font_size)
-                            .log_name("file_browser_palette")
-                            .show(ui, &mut self.palette_query, colors)
-                        })
-                        .inner;
-
-                    if suppress_slash && self.palette_query.starts_with("//") {
-                        self.palette_query =
-                            format!("/{}", self.palette_query.trim_start_matches('/'));
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    } else if cursor_to_end {
-                        set_cursor_end(ui.ctx(), &self.palette_query);
-                    }
-
-                    if self.palette_query != before {
-                        self.palette_selected = 0;
-                    }
-
-                    let enter_event = ui.input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Key {
-                                    key: egui::Key::Enter,
-                                    pressed: true,
-                                    ..
-                                }
-                            )
-                        })
-                    });
-                    if resp.lost_focus() && enter_event {
-                        submitted_from_widget = true;
-                    }
-
-                    let close_btn = ui.add(
-                        crate::ui::button::KitButton::new("\u{00d7}", colors)
-                            .kind(crate::ui::button::ButtonKind::Ghost)
-                            .compact()
-                            .text_size(self.font_size)
-                            .text_color(colors.text_dim),
-                    );
-                    if close_btn.clicked() {
-                        close_clicked = true;
-                    }
-                });
-
-                let candidates = self.rank_palette_candidates();
-                if !candidates.is_empty() {
-                    self.palette_selected =
-                        self.palette_selected.min(candidates.len().saturating_sub(1));
-                }
-
-                // Structured intent preview chip
-                ui.add_space(style::SPACE_XS);
-                if let Some((badge_label, chip_text, is_ready)) =
-                    self.palette_preview_chip(&candidates)
-                {
-                    let chip_bg = if is_ready {
-                        colors.accent.gamma_multiply(0.14)
-                    } else {
-                        colors.bg_sidebar
-                    };
-                    let chip_border = if is_ready {
-                        colors.accent.gamma_multiply(0.55)
-                    } else {
-                        colors.border
-                    };
-                    egui::Frame::new()
-                        .fill(chip_bg)
-                        .stroke(Stroke::new(1.0_f32, chip_border))
-                        .corner_radius(style::RADIUS_SM)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let badge_fill = if is_ready {
-                                    colors.accent
-                                } else {
-                                    colors.bg_hover
-                                };
-                                crate::ui::badge::badge(ui, badge_label, badge_fill, colors);
-                                ui.label(
-                                    egui::RichText::new(chip_text)
-                                        .size(style::TEXT_META)
-                                        .monospace()
-                                        .color(colors.text_primary),
-                                );
-                            });
-                        });
-                }
-
-                // Ranked candidate list
-                ui.add_space(style::SPACE_XS);
-                let row_h = (22.0 * self.font_scale()).round().max(20.0);
-                // Row text scales with the pane font like the row height does.
-                let row_text_size = style::TEXT_META * self.font_scale();
-                for (idx, candidate) in candidates
-                    .iter()
-                    .take(PALETTE_MAX_VISIBLE_CANDIDATES)
-                    .enumerate()
-                {
-                    let (row_rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), row_h),
-                        egui::Sense::click(),
-                    );
-                    let selected = idx == self.palette_selected;
-                    list::paint_table_row_background(
-                        ui,
-                        row_rect,
-                        selected,
-                        resp.hovered(),
-                        colors,
-                    );
-                    let inner = row_rect.shrink2(egui::vec2(style::SPACE_SM, 0.0));
-                    let cmd_font = egui::FontId::monospace(row_text_size);
-                    let cmd_color = colors.accent;
-                    let cmd_galley = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            candidate.slash_syntax.to_string(),
-                            cmd_font.clone(),
-                            cmd_color,
-                        )
-                    });
-                    let cmd_pos = egui::pos2(
-                        inner.left(),
-                        inner.center().y - cmd_galley.size().y * 0.5,
-                    );
-                    let cmd_w = cmd_galley.size().x;
-                    ui.painter()
-                        .with_clip_rect(inner)
-                        .galley(cmd_pos, cmd_galley, cmd_color);
-
-                    let title_left = (inner.left() + cmd_w + style::SPACE_MD).min(inner.right());
-                    let title_font = egui::FontId::proportional(row_text_size);
-                    let title_color = colors.text_primary;
-                    let title_galley = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            candidate.title.to_string(),
-                            title_font.clone(),
-                            title_color,
-                        )
-                    });
-                    let title_pos = egui::pos2(
-                        title_left,
-                        inner.center().y - title_galley.size().y * 0.5,
-                    );
-                    let title_w = title_galley.size().x;
-                    ui.painter()
-                        .with_clip_rect(inner)
-                        .galley(title_pos, title_galley, title_color);
-
-                    let subtitle_left = (title_left + title_w).min(inner.right());
-                    if subtitle_left < inner.right() {
-                        let subtitle_rect = egui::Rect::from_min_max(
-                            egui::pos2(subtitle_left, inner.top()),
-                            inner.max,
-                        );
-                        list::paint_table_cell_text(
-                            ui,
-                            subtitle_rect,
-                            format!(" \u{2014} {}", candidate.subtitle),
-                            title_font,
-                            colors.text_secondary(colors.bg_toolbar),
-                        );
-                    }
-
-                    if resp.clicked() {
-                        clicked_candidate = Some(idx);
-                    }
-                }
-            });
-
-        if close_clicked {
-            self.exit_palette();
-        } else if let Some(idx) = clicked_candidate {
-            self.palette_selected = idx;
-            self.submit_palette();
-        } else if submitted_from_widget && self.in_palette {
-            self.submit_palette();
-        }
-    }
-
-    pub(crate) fn palette_preview_chip<'a>(
-        &self,
-        candidates: &'a [PaletteCandidate],
-    ) -> Option<(&'static str, &'a str, bool)> {
-        if self.palette_query.trim() == "/" && self.palette_selected == 0 {
-            return Some((
-                "CMD",
-                "Type a command or use \u{2191}\u{2193} to choose an action \u{2014} Enter to run",
-                false,
-            ));
-        }
-        let active = candidates.get(self.palette_selected)?;
-        let is_ready = matches!(active.resolution, CandidateResolution::Ready(_));
-        let badge_label = if is_ready { "INTENT" } else { "SLOT" };
-        Some((badge_label, active.preview_chip.as_str(), is_ready))
     }
 
     fn draw_status_bar(&mut self, ui: &mut egui::Ui, colors: &Colors, show_inspector: bool) {
@@ -3753,6 +3798,13 @@ impl FileBrowserView {
                     },
                 );
                 let item_count_resp = ui.label(count_job);
+                if let Some(note) = self.status_note() {
+                    ui.label(
+                        egui::RichText::new(format!("\u{00b7} {note}"))
+                            .size(style::TEXT_HINT)
+                            .color(colors.text_dim),
+                    );
+                }
                 if show_inspector {
                     ui.label(
                         egui::RichText::new("\u{00b7} inspector visible")
@@ -3769,8 +3821,10 @@ impl FileBrowserView {
                     HintGroup::new(&["Enter"], "open"),
                     HintGroup::new(&["\u{2191}", "\u{2193}"], "navigate"),
                 ];
+                let escape_offered = self.escape_hint_offered();
                 let browsing_hints = BROWSING_HINTS
                     .iter()
+                    .filter(|(action, _)| escape_offered || *action != FileBrowserAction::Escape)
                     .filter_map(|(action, label)| {
                         let row = EXPLORER_KEYS.iter().find(|row| row.action == *action)?;
                         Some((row.chips(), *label))
@@ -3790,24 +3844,31 @@ impl FileBrowserView {
                         + style::SPACE_MD * groups.len().saturating_sub(1) as f32;
                     total + style::SPACE_XL <= rem
                 };
+                // With too little room for even one group, none is drawn:
+                // a hint is whole or absent, never clipped.
                 let mut start = 0;
-                while start < all.len() - 1 && !fits(&all[start..]) {
+                while start < all.len() && !fits(&all[start..]) {
                     start += 1;
                 }
-                let hint_resp = HintBar::new(&all[start..])
-                    .inline_status_bar()
-                    .show_measured(ui, colors);
+                let (chip_rects, label_rects) = if start < all.len() {
+                    let shown = HintBar::new(&all[start..])
+                        .inline_status_bar()
+                        .show_measured(ui, colors);
+                    (shown.chip_rects, shown.label_rects)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 #[cfg(test)]
                 {
                     self.last_status_bar_layout = Some(StatusBarLayout {
                         row_rect,
                         item_count_rect: item_count_resp.rect,
-                        chip_rects: hint_resp.chip_rects,
-                        label_rects: hint_resp.label_rects,
+                        chip_rects,
+                        label_rects,
                     });
                 }
                 #[cfg(not(test))]
-                let _ = (item_count_resp, hint_resp);
+                let _ = (item_count_resp, chip_rects, label_rects);
             },
         );
     }
@@ -3820,24 +3881,86 @@ impl FileBrowserView {
         self.columns.prefs.show_hidden
     }
 
+    /// The paths an open Move to Trash confirmation would trash.
+    #[cfg(test)]
+    pub(crate) fn pending_trash_paths(&self) -> Option<Vec<PathBuf>> {
+        match &self.pending_operation {
+            Some(PendingFileOperation::MoveToTrash { paths }) => Some(paths.clone()),
+            None => None,
+        }
+    }
+
+    /// The entry an open Rename dialog renames.
+    #[cfg(test)]
+    pub(crate) fn rename_target(&self) -> Option<PathBuf> {
+        self.rename_path.clone()
+    }
+
+    /// The paths a Copy or Cut staged for Paste.
+    #[cfg(test)]
+    pub(crate) fn staged_paths(&self) -> Option<Vec<PathBuf>> {
+        self.operation_clipboard
+            .as_ref()
+            .map(|clipboard| clipboard.paths.clone())
+    }
+
     /// Queue the same `OpenArtifact` a user activation (Enter / double-click)
     /// queues. The host stamps `sender_pane_id` when it drains the command.
     #[cfg(test)]
     pub(crate) fn request_open_for_test(&mut self, path: &Path) {
         self.open_file(path);
     }
+
+    /// Hold listings unstarted (true) or let them run (false), so a test
+    /// can show the loading state.
+    #[cfg(test)]
+    pub(crate) fn hold_listing_for_test(&mut self, held: bool) {
+        self.listing_task.held = held;
+    }
+
+    /// Pretend the folder asked for was asked `age` ago, to drive the
+    /// spinner's delay without sleeping.
+    #[cfg(test)]
+    pub(crate) fn age_pending_folder_for_test(&mut self, age: std::time::Duration) {
+        let pending = self.pending_folder.as_mut().expect("a folder is pending");
+        pending.since -= age;
+    }
+
+    /// Whether the toolbar has shown the spinner for the pending folder.
+    #[cfg(test)]
+    pub(crate) fn pending_spinner_shown_for_test(&self) -> bool {
+        self.pending_folder.as_ref().is_some_and(|pending| pending.spinner_shown)
+    }
+
+    /// Hold the next operation until `gate` opens.
+    #[cfg(test)]
+    pub(crate) fn gate_next_operation_for_test(&mut self, gate: std::sync::mpsc::Receiver<()>) {
+        self.job_gate = Some(gate);
+    }
+
+    /// Stage `paths` for Paste, as Copy does.
+    #[cfg(test)]
+    pub(crate) fn stage_copy_for_test(&mut self, paths: Vec<PathBuf>) {
+        self.stage_paths(FileOperation::Copy, paths);
+    }
+
+    /// Select the listed entry named `name`; false when none is listed.
+    #[cfg(test)]
+    pub(crate) fn select_entry_named_for_test(&mut self, name: &str) -> bool {
+        match self.entries.iter().position(|e| e.name == name) {
+            Some(index) => {
+                self.set_single_selection(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
-impl View for FileBrowserView {
-    fn service_external(
-        &mut self,
-        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
-    ) -> bool {
-        let mut changed = self.search_session.service_external(wake);
-        if changed && self.in_search {
-            self.apply_search_results_update();
-        }
-        changed |= self.service_previews(wake);
+impl FileBrowserView {
+    /// Arm the watch on `cwd` (again when `cwd` moved), and relist when it
+    /// reports a change.
+    fn service_watch(&mut self, wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>) -> bool {
         if self.watch.as_ref().map(|(dir, _)| dir) != Some(&self.cwd) {
             self.watch = None;
             match crate::host::path_watch::PathWatch::new(
@@ -3850,21 +3973,39 @@ impl View for FileBrowserView {
                     log::info!("file_browser: watcher armed for cwd={}", self.cwd.display());
                     self.watch = Some((self.cwd.clone(), watch));
                 }
-                Err(e) => {
-                    log::warn!("file_browser: cannot watch {}: {e}", self.cwd.display());
-                    return changed;
-                }
+                Err(e) => log::warn!("file_browser: cannot watch {}: {e}", self.cwd.display()),
             }
-            return changed;
+            return false;
         }
         match &self.watch {
             Some((_, watch)) if watch.take_changed() => {
-                self.search_session.invalidate_cache();
                 self.refresh_after_external_change();
-                changed = true;
+                true
             }
-            _ => {}
+            _ => false,
         }
+    }
+}
+
+impl View for FileBrowserView {
+    fn semantic_state(&self) -> Option<serde_json::Value> {
+        Some(self.explorer_state())
+    }
+
+    fn service_external(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        let mut changed = self.search_session.service_external(wake);
+        if changed && self.in_search {
+            self.apply_search_results_update();
+        }
+        changed |= self.service_previews(wake);
+        // An operation that lands requests a listing, and so may the
+        // watcher: both before the listing drain, so it starts this pass.
+        changed |= self.service_operation(wake);
+        changed |= self.service_watch(wake);
+        changed |= self.service_listing(wake);
         changed
     }
 
@@ -3882,6 +4023,10 @@ impl View for FileBrowserView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/".to_string())
+    }
+
+    fn take_renamed_from(&mut self) -> Option<String> {
+        self.renamed_from.take()
     }
 
     #[cfg(test)]
@@ -3919,16 +4064,12 @@ impl View for FileBrowserView {
                 let show_inspector = self.should_show_inspector(ui.available_width());
                 self.draw_toolbar(ui, colors);
 
-                if self.in_palette {
-                    self.draw_action_palette(ui, colors, ctx.pane_id);
-                } else {
-                    self.draw_search_bar(ui, colors, ctx.pane_id);
-                }
+                self.draw_search_bar(ui, colors, ctx.pane_id);
 
                 ui.add_space(style::SPACE_XS);
                 let outside_folder = self
                     .open_outside_folder
-                    .then_some("The selected file is outside this folder");
+                    .then_some("The selected file is outside this context");
                 for notice in [outside_folder, self.error.as_deref()].into_iter().flatten() {
                     ui.colored_label(
                         colors.warning,
@@ -3939,26 +4080,28 @@ impl View for FileBrowserView {
                 let mut navigate_to: Option<(PathBuf, bool)> = None;
                 let body_height = (ui.available_height() - STATUS_BAR_H).max(0.0);
 
-                if let Some(err) = &self.listing_error.clone() {
+                let notice = match &self.listing_error {
+                    Some(err) => Some(err.as_str()),
+                    // Before the first listing there is nothing to say yet.
+                    None if self.entries.is_empty() && !self.in_search => {
+                        Some(if self.listed_dir.is_none() {
+                            ""
+                        } else {
+                            "Empty directory"
+                        })
+                    }
+                    None => None,
+                };
+                if let Some(notice) = notice {
+                    let notice = egui::RichText::new(notice).size(self.font_size);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), body_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.colored_label(
-                                colors.text_dim,
-                                egui::RichText::new(err).size(self.font_size),
-                            );
-                        },
-                    );
-                } else if self.entries.is_empty() && !self.in_search {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.colored_label(
-                                colors.text_dim,
-                                egui::RichText::new("Empty directory").size(self.font_size),
-                            );
+                            // Fill the body, so the status bar stays where the
+                            // rows end and nothing moves when they arrive.
+                            ui.set_min_size(ui.available_size());
+                            ui.colored_label(colors.text_dim, notice);
                         },
                     );
                 } else if show_inspector {
@@ -3978,6 +4121,7 @@ impl View for FileBrowserView {
                             egui::vec2(list_width, body_height),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
+                                let content_width = list::scroll_content_width(ui);
                                 egui::ScrollArea::vertical()
                                     // animated(false): required by scroll_row_into_view —
                                     // see src/ui/list.rs.
@@ -3986,6 +4130,7 @@ impl View for FileBrowserView {
                                     .auto_shrink([false, false])
                                     .max_height(body_height)
                                     .show(ui, |ui| {
+                                        ui.set_width(content_width);
                                         navigate_to = self.draw_details_table(ui, colors);
                                     });
                             },
@@ -4021,6 +4166,7 @@ impl View for FileBrowserView {
                         );
                     });
                 } else {
+                    let content_width = list::scroll_content_width(ui);
                     egui::ScrollArea::vertical()
                         // animated(false): required by scroll_row_into_view —
                         // see src/ui/list.rs.
@@ -4029,6 +4175,7 @@ impl View for FileBrowserView {
                         .auto_shrink([false, false])
                         .max_height(body_height)
                         .show(ui, |ui| {
+                            ui.set_width(content_width);
                             navigate_to = self.draw_details_table(ui, colors);
                         });
                 }
@@ -4055,14 +4202,12 @@ impl View for FileBrowserView {
         input: &crate::app::input_router::PlexiInput,
     ) -> crate::app::view_trait::KeyDisposition {
         use crate::app::view_trait::KeyDisposition;
-        let mode = if self.in_palette {
-            Mode::Palette
-        } else if self.in_search {
+        let mode = if self.in_search {
             Mode::Search
         } else {
             Mode::Normal
         };
-        let action = classify_key(input, self.in_search || self.in_palette);
+        let action = classify_key(input, self.in_search);
         log::debug!("file_browser: handle_key mode={mode:?} action={action:?}");
 
         // An open Move to Trash or Rename dialog is an `ActionModal`: it owns
@@ -4078,6 +4223,25 @@ impl View for FileBrowserView {
                 return KeyDisposition::Consumed;
             }
             return KeyDisposition::Passthrough;
+        }
+
+        // Esc steps back one layer per press. A held Esc's repeats do
+        // nothing, and are claimed so they never reach the host's close-view
+        // fallback: the Explorer split closes only through close-pane.
+        if action.is_none()
+            && input.events().iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            })
+        {
+            return KeyDisposition::Consumed;
         }
 
         if self.quick_look_open {
@@ -4102,73 +4266,26 @@ impl View for FileBrowserView {
         }
 
         match (mode, action) {
-            // Palette mode actions
-            (Mode::Palette, Some(FileBrowserAction::Escape)) => {
-                self.exit_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::Activate)) => {
-                for event in input.events() {
-                    match event {
-                        egui::Event::Text(t) => self.palette_query.push_str(t),
-                        egui::Event::Paste(p) => self.palette_query.push_str(p),
-                        _ => {}
-                    }
-                }
-                self.submit_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::TabComplete)) => {
-                self.tab_complete_palette();
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::SelectNext)) => {
-                let count = self
-                    .rank_palette_candidates()
-                    .len()
-                    .min(PALETTE_MAX_VISIBLE_CANDIDATES);
-                if count > 0 {
-                    self.palette_selected = (self.palette_selected + 1).min(count - 1);
-                }
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::SelectPrev)) => {
-                self.palette_selected = self.palette_selected.saturating_sub(1);
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::Backspace)) => {
-                self.palette_query.pop();
-                self.palette_selected = 0;
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::AppendText(text))) => {
-                if std::mem::take(&mut self.palette_suppress_initial_slash) && text == "/" {
-                    return KeyDisposition::Consumed;
-                }
-                self.palette_query.push_str(&text);
-                if self.palette_query.starts_with("//") {
-                    self.palette_query = format!("/{}", self.palette_query.trim_start_matches('/'));
-                }
-                self.palette_selected = 0;
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, Some(FileBrowserAction::EnterSearch)) => {
-                self.exit_palette();
-                self.in_search = true;
-                self.search_focus_pending = true;
-                self.search_query.clear();
-                self.refilter();
-                log::info!("file_browser: entering search mode");
-                KeyDisposition::Consumed
-            }
-            (Mode::Palette, _) => KeyDisposition::Consumed,
-            // Escape: closes browser in normal mode, exits search in search mode
+            // Escape steps back one layer per press: dialogs and Quick Look
+            // are handled above; then the filter, then a
+            // multi-selection, then up one folder, except at the context root,
+            // where it stays (stint 1934). It never closes the pane.
             (Mode::Search, Some(FileBrowserAction::Escape)) => {
                 self.exit_search();
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::Escape)) => {
-                self.should_close = true;
+                if !self.multi_selected.is_empty() {
+                    self.clear_multi_selection();
+                    log::info!("file_browser: Esc cleared the multi-selection");
+                } else if self.at_context_root {
+                    log::info!(
+                        "file_browser: Esc stays at the context root '{}'",
+                        self.cwd.display()
+                    );
+                } else {
+                    self.navigate_up();
+                }
                 KeyDisposition::Consumed
             }
             (Mode::Normal | Mode::Search, Some(FileBrowserAction::ToggleHidden)) => {
@@ -4180,14 +4297,9 @@ impl View for FileBrowserView {
                 self.navigate_up();
                 KeyDisposition::Consumed
             }
-            // Backspace: delete char in search, navigate up elsewhere
             (Mode::Search, Some(FileBrowserAction::Backspace)) => {
                 self.search_query.pop();
                 self.refilter();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::Backspace)) => {
-                self.navigate_up();
                 KeyDisposition::Consumed
             }
             // Search mode actions
@@ -4231,14 +4343,19 @@ impl View for FileBrowserView {
                 self.refilter();
                 KeyDisposition::Consumed
             }
+            // `/` cannot begin a file name, so it starts no filter; once the
+            // filter has text it types like any other character.
+            (Mode::Normal, Some(FileBrowserAction::AppendText(text)))
+                if text.trim_start_matches('/').is_empty() =>
+            {
+                log::debug!("file_browser: '/' starts no filter");
+                KeyDisposition::Consumed
+            }
             (Mode::Normal, Some(FileBrowserAction::AppendText(text))) => {
+                let text = text.trim_start_matches('/').to_owned();
                 self.enter_search();
                 self.search_query.push_str(&text);
                 self.refilter();
-                KeyDisposition::Consumed
-            }
-            (Mode::Normal, Some(FileBrowserAction::EnterPaletteSlash)) => {
-                self.open_palette("/");
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::SelectNext)) if !self.entries.is_empty() => {
@@ -4316,7 +4433,7 @@ impl View for FileBrowserView {
                 KeyDisposition::Consumed
             }
             (Mode::Normal, Some(FileBrowserAction::Paste)) => {
-                if let Err(err) = self.paste_into_current_dir() {
+                if let Err(err) = self.start_paste() {
                     self.error = Some(err);
                 }
                 KeyDisposition::Consumed
@@ -4329,6 +4446,18 @@ impl View for FileBrowserView {
                 self.copy_selected_path();
                 KeyDisposition::Consumed
             }
+            (Mode::Normal, Some(FileBrowserAction::Duplicate)) => {
+                self.run_key_command(commands::DUPLICATE);
+                KeyDisposition::Consumed
+            }
+            (Mode::Normal, Some(FileBrowserAction::Back)) => {
+                self.run_key_command(commands::BACK);
+                KeyDisposition::Consumed
+            }
+            (Mode::Normal, Some(FileBrowserAction::Forward)) => {
+                self.run_key_command(commands::FORWARD);
+                KeyDisposition::Consumed
+            }
             _ => KeyDisposition::Passthrough,
         }
     }
@@ -4337,8 +4466,61 @@ impl View for FileBrowserView {
         std::mem::take(&mut self.pending_cmds)
     }
 
+    fn commands(&self) -> Option<crate::host::keys::ViewCommands> {
+        Some(self.explorer_commands())
+    }
+
+    fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, ViewCommandSet)> {
+        match self.selected_row_rect {
+            Some(rect) => Some((
+                egui::pos2(rect.left() + style::SPACE_XL, rect.bottom()),
+                ViewCommandSet::Selection,
+            )),
+            None => self
+                .actions_button_rect
+                .map(|button| (Self::actions_button_anchor(button), ViewCommandSet::All)),
+        }
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.run_explorer_command(id, scope, args)
+    }
+
+    fn check_command(
+        &self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.check_explorer_command(id, scope, args)
+    }
+
+    fn complete_command_field(
+        &self,
+        id: &str,
+        scope: &crate::host::keys::ViewCommandScope,
+        field: usize,
+        values: &[String],
+    ) -> Option<String> {
+        self.complete_explorer_field(id, scope, field, values)
+    }
+
     fn apply_explorer_prefs(&mut self, prefs: &ExplorerPrefs) {
         self.show_prefs(prefs);
+    }
+
+    fn show_context_root(&mut self, root: Option<&Path>) {
+        if root == self.context_root.as_deref() {
+            return;
+        }
+        log::info!("file_browser: context root is now {root:?}");
+        self.context_root = root.map(Path::to_path_buf);
+        self.refresh_at_context_root();
     }
 
     fn artifact_guard_finished(&mut self, path: &str, mode: ArtifactOpenMode, allowed: bool) {
@@ -4362,11 +4544,7 @@ impl View for FileBrowserView {
     }
 
     fn submit_on_focused_text_input_enter(&self) -> bool {
-        (self.in_search || self.in_palette) && !self.dialog_open()
-    }
-
-    fn wants_close(&self) -> bool {
-        self.should_close
+        self.in_search && !self.dialog_open()
     }
 
     fn sync_cwd(&mut self, new_cwd: &std::path::Path) {
@@ -4383,15 +4561,21 @@ impl View for FileBrowserView {
     }
 
     fn restore_state(&mut self, state: &serde_json::Value) {
-        if let Some(cwd) = state["cwd"].as_str() {
-            let path = PathBuf::from(cwd);
-            if path.is_dir() {
-                self.cwd = path;
-                self.refresh();
+        let select = state["selected"]
+            .as_u64()
+            .map(|sel| ListingSelect::Index(sel as usize));
+        match state["cwd"].as_str().map(PathBuf::from) {
+            Some(path) if path.is_dir() => self.show_folder(path, select),
+            _ if self.is_loading() => {
+                if let Some(pending) = &mut self.pending_folder {
+                    pending.select = select.or(pending.select.take());
+                }
             }
-        }
-        if let Some(sel) = state["selected"].as_u64() {
-            self.selected = (sel as usize).min(self.entries.len().saturating_sub(1));
+            _ => {
+                if let Some(ListingSelect::Index(sel)) = select {
+                    self.selected = sel.min(self.entries.len().saturating_sub(1));
+                }
+            }
         }
         self.columns.restore_layout(&state["columns"]);
         if let Some(size) = state["font_size"].as_f64() {
@@ -4403,26 +4587,32 @@ impl View for FileBrowserView {
 /// One breadcrumb segment: a compact Ghost kit button in monospace at the
 /// browser font size. The current (last) segment is emphasised with the accent
 /// colour, the others use the primary text colour.
-fn breadcrumb_segment(
-    ui: &mut egui::Ui,
-    label: &str,
+fn toolbar_menu_button<'a>(
+    label: &'a str,
+    colors: &crate::ui::theme::Colors,
+) -> crate::ui::button::KitButton<'a> {
+    crate::ui::button::KitButton::new(label, colors)
+        .kind(crate::ui::button::ButtonKind::Secondary)
+        .size(crate::ui::button::ButtonSize::Sm)
+}
+
+fn breadcrumb_button<'a>(
+    label: &'a str,
     is_last: bool,
     font_size: f32,
     colors: &crate::ui::theme::Colors,
-) -> egui::Response {
+) -> crate::ui::button::KitButton<'a> {
     let text_color = if is_last {
         colors.accent
     } else {
         colors.text_primary
     };
-    ui.add(
-        crate::ui::button::KitButton::new(label, colors)
-            .kind(crate::ui::button::ButtonKind::Ghost)
-            .compact()
-            .text_size(font_size)
-            .monospace()
-            .text_color(text_color),
-    )
+    crate::ui::button::KitButton::new(label, colors)
+        .kind(crate::ui::button::ButtonKind::Ghost)
+        .compact()
+        .text_size(font_size)
+        .monospace()
+        .text_color(text_color)
 }
 
 #[cfg(test)]
@@ -4445,7 +4635,7 @@ mod tests {
                     },
                     |ui| {
                         egui::CentralPanel::default().show_inside(ui, |ui| {
-                            breadcrumb_segment(ui, label, is_last, 19.0, &colors);
+                            ui.add(breadcrumb_button(label, is_last, 19.0, &colors));
                         });
                     },
                 ));
@@ -4537,8 +4727,40 @@ mod tests {
                 shift,
                 ..Default::default()
             },
-            KeyMods::Bare | KeyMods::NoCmd | KeyMods::Any => Modifiers::default(),
+            KeyMods::Ctrl => Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            KeyMods::Bare | KeyMods::NoCmdOrCtrl | KeyMods::Any => Modifiers::default(),
         }
+    }
+
+    /// Ctrl+Enter is the host's open-a-link chord, and Ctrl+arrows belong to
+    /// macOS; the Explorer's open and up-a-folder rows must not take them
+    /// (stint 1965 item 3). Shift still activates.
+    #[test]
+    fn ctrl_does_not_activate_or_navigate_through_the_explorer_key_table() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for key in [Key::Enter, Key::ArrowRight, Key::ArrowLeft] {
+            for typing in [false, true] {
+                let got = classify_events(vec![key_event(key, ctrl)], ctrl, typing);
+                assert!(
+                    !matches!(
+                        got,
+                        Some(FileBrowserAction::Activate | FileBrowserAction::NavigateUp)
+                    ),
+                    "Ctrl+{key:?} (typing={typing}) classified as {got:?}"
+                );
+            }
+        }
+        let shift = Modifiers::SHIFT;
+        assert_eq!(
+            classify_events(vec![key_event(Key::Enter, shift)], shift, false),
+            Some(FileBrowserAction::Activate)
+        );
     }
 
     /// Stint 1555: the shortcuts sheet is read from EXPLORER_KEYS, and
@@ -4583,8 +4805,6 @@ mod tests {
                 | A::Backspace
                 | A::Escape
                 | A::EnterSearch
-                | A::EnterPaletteSlash
-                | A::TabComplete
                 | A::ToggleQuickLook
                 | A::ToggleHidden
                 | A::SelectAll
@@ -4593,7 +4813,10 @@ mod tests {
                 | A::CopyPath
                 | A::Cut
                 | A::Paste
-                | A::MoveToTrash => true,
+                | A::MoveToTrash
+                | A::Duplicate
+                | A::Back
+                | A::Forward => true,
             }
         }
         use FileBrowserAction as A;
@@ -4609,8 +4832,6 @@ mod tests {
             A::Backspace,
             A::Escape,
             A::EnterSearch,
-            A::EnterPaletteSlash,
-            A::TabComplete,
             A::ToggleQuickLook,
             A::ToggleHidden,
             A::SelectAll,
@@ -4620,6 +4841,9 @@ mod tests {
             A::Cut,
             A::Paste,
             A::MoveToTrash,
+            A::Duplicate,
+            A::Back,
+            A::Forward,
             A::AppendText(String::new()),
         ];
         for action in all.iter().filter(|a| keyed(a)) {
@@ -4699,16 +4923,19 @@ mod tests {
                 .any(|c| matches!(c, ViewCommand::CdRequest { .. })),
             "browsing must not write cd into the linked terminal"
         );
-        assert!(!app.should_close);
+        assert!(!app.wants_close());
     }
 
+    /// Ported from the slash bar's `/cd` (stint 1394): the command is the
+    /// one explicit hand-off; the Explorer split stays open.
     #[test]
-    fn slash_cd_hands_off_cwd_and_closes() {
+    fn cd_terminal_command_hands_off_the_folder() {
         let (mut app, dir) = make_populated_dir_plugin();
-        let intent = app.parse_intent("/cd").expect("/cd is an action");
-        app.execute_intent(intent).expect("/cd runs");
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/cd-terminal", &scope, &[])
+            .expect("cd Terminal Here runs");
 
-        assert!(app.should_close);
+        assert!(!app.wants_close());
         let cd_cwd = app
             .take_pending_commands()
             .into_iter()
@@ -4742,7 +4969,7 @@ mod tests {
 
         assert!(consumed);
         assert!(!app.quick_look_open);
-        assert!(!app.should_close);
+        assert!(!app.wants_close());
     }
 
     #[test]
@@ -4760,15 +4987,15 @@ mod tests {
     // The empty-dir guard previously swallowed Escape, H, and ← without acting.
 
     #[test]
-    fn empty_dir_escape_closes() {
+    fn empty_dir_escape_goes_up() {
         let (mut app, _dir) = make_empty_dir_plugin();
         assert!(app.entries.is_empty());
+        let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
         let consumed = run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(consumed, "Escape must be consumed in empty dir");
-        assert!(
-            app.should_close,
-            "Escape must set should_close in empty dir"
-        );
+        app.settle();
+        assert_eq!(app.cwd, parent, "Escape goes up one folder in empty dir");
+        assert!(!app.wants_close(), "Escape never closes the Explorer");
     }
 
     #[test]
@@ -4780,19 +5007,19 @@ mod tests {
             vec![key_event(Key::ArrowLeft, Modifiers::default())],
         );
         assert!(consumed, "← must be consumed in empty dir");
+        app.settle();
         assert_eq!(app.cwd, parent, "← must navigate to parent in empty dir");
     }
 
     #[test]
-    fn empty_dir_backspace_navigates_up() {
+    fn empty_dir_backspace_stays_put() {
         let (mut app, _dir) = make_empty_dir_plugin();
-        let parent = app.cwd.parent().map(|p| p.to_path_buf()).unwrap();
-        let consumed = run_handle_key(
+        let cwd = app.cwd.clone();
+        run_handle_key(
             &mut app,
             vec![key_event(Key::Backspace, Modifiers::default())],
         );
-        assert!(consumed);
-        assert_eq!(app.cwd, parent);
+        assert_eq!(app.cwd, cwd, "Backspace only edits filter text");
     }
 
     #[test]
@@ -4808,21 +5035,17 @@ mod tests {
     // ── Normal mode smoke tests ───────────────────────────────────────────────
 
     #[test]
-    fn normal_mode_escape_closes() {
-        let (mut app, _dir) = make_populated_dir_plugin();
+    fn normal_mode_escape_goes_up_and_never_closes() {
+        let (mut app, dir) = make_populated_dir_plugin();
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
-        assert!(app.should_close);
+        app.settle();
+        assert_eq!(Some(app.cwd.as_path()), dir.path().parent());
+        assert!(!app.wants_close());
     }
 
     #[test]
-    fn normal_mode_slash_enters_palette_and_cmd_f_enters_search() {
+    fn normal_mode_cmd_f_enters_search() {
         let (mut app, _dir) = make_populated_dir_plugin();
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
-        assert!(!app.in_palette);
-
         run_handle_key(
             &mut app,
             vec![key_event(
@@ -4846,7 +5069,7 @@ mod tests {
         run_handle_key(&mut app, vec![key_event(Key::Escape, Modifiers::default())]);
         assert!(!app.in_search);
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "Escape in search must not close the browser"
         );
     }
@@ -4940,7 +5163,7 @@ mod tests {
             column: ColumnId::Name,
             direction: SortDirection::Asc,
         };
-        app.refresh();
+        app.rebuild_entries(None);
         (app, dir)
     }
 
@@ -5009,6 +5232,356 @@ mod tests {
         assert!(!dir.path().join("alpha copy.txt").exists());
     }
 
+    fn ctrl_key(key: Key) -> Vec<Event> {
+        vec![key_event(
+            key,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )]
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn duplicate(app: &mut FileBrowserView, paths: &[PathBuf]) -> Vec<PathBuf> {
+        app.duplicate_paths(paths.to_vec()).expect("duplicate")
+    }
+
+    #[test]
+    fn duplicate_names_the_copy_beside_the_file_and_never_overwrites() {
+        let (mut app, dir) = make_three_file_plugin();
+        let alpha = dir.path().join("alpha.txt");
+
+        let first = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(first, [dir.path().join("alpha copy.txt")]);
+        assert_eq!(std::fs::read(&first[0]).expect("copy"), b"a");
+
+        // The first copy is edited; a second duplicate must leave it alone.
+        std::fs::write(&first[0], b"edited").expect("edit copy");
+        let second = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(second, [dir.path().join("alpha copy 2.txt")]);
+        let third = duplicate(&mut app, &[alpha.clone()]);
+        assert_eq!(third, [dir.path().join("alpha copy 3.txt")]);
+        assert_eq!(std::fs::read(&first[0]).expect("copy"), b"edited");
+        assert_eq!(std::fs::read(&alpha).expect("source"), b"a");
+        // Duplicating a copy names it from the copy, not a copy of a copy.
+        let again = duplicate(&mut app, &[first[0].clone()]);
+        assert_eq!(again, [dir.path().join("alpha copy copy.txt")]);
+    }
+
+    #[test]
+    fn duplicate_names_files_without_an_extension_and_dotfiles() {
+        let (mut app, dir) = make_three_file_plugin();
+        std::fs::write(dir.path().join("Makefile"), b"m").expect("write");
+        std::fs::write(dir.path().join(".env"), b"e").expect("write");
+        let made = duplicate(
+            &mut app,
+            &[dir.path().join("Makefile"), dir.path().join(".env")],
+        );
+        assert_eq!(
+            made,
+            [
+                dir.path().join("Makefile copy"),
+                dir.path().join(".env copy")
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_copies_a_folder_with_its_contents() {
+        let (mut app, dir) = make_three_file_plugin();
+        let folder = dir.path().join("pics");
+        std::fs::create_dir_all(folder.join("inner")).expect("mkdir");
+        std::fs::write(folder.join("inner").join("a.png"), b"png").expect("write");
+
+        let made = duplicate(&mut app, &[folder.clone()]);
+        assert_eq!(made, [dir.path().join("pics copy")]);
+        assert_eq!(
+            std::fs::read(dir.path().join("pics copy/inner/a.png")).expect("copied file"),
+            b"png"
+        );
+        let again = duplicate(&mut app, &[folder]);
+        assert_eq!(again, [dir.path().join("pics copy 2")]);
+    }
+
+    #[test]
+    fn duplicate_a_multi_selection_copies_each_and_selects_the_copies() {
+        let (mut app, dir) = make_three_file_plugin();
+        let sources = vec![dir.path().join("alpha.txt"), dir.path().join("charlie.txt")];
+
+        let made = duplicate(&mut app, &sources);
+
+        assert_eq!(
+            made,
+            [
+                dir.path().join("alpha copy.txt"),
+                dir.path().join("charlie copy.txt")
+            ]
+        );
+        assert_eq!(
+            names(dir.path()),
+            [
+                "alpha copy.txt",
+                "alpha.txt",
+                "bravo.txt",
+                "charlie copy.txt",
+                "charlie.txt"
+            ]
+        );
+        let mut selected = app.selected_paths();
+        selected.sort();
+        assert_eq!(selected, made);
+    }
+
+    #[test]
+    fn duplicate_a_single_file_selects_the_copy() {
+        let (mut app, dir) = make_three_file_plugin();
+        let made = duplicate(&mut app, &[dir.path().join("bravo.txt")]);
+        assert_eq!(app.selected_paths(), made);
+    }
+
+    #[test]
+    fn duplicate_skips_a_name_taken_after_it_was_chosen() {
+        let (mut app, dir) = make_three_file_plugin();
+        let alpha = dir.path().join("alpha.txt");
+        let taken = dir.path().join("alpha copy.txt");
+        let racer = taken.clone();
+        let made = app
+            .duplicate_paths_with(vec![alpha], &mut |chosen| {
+                if chosen == racer {
+                    std::fs::write(chosen, b"racer").expect("racer write");
+                }
+            })
+            .expect("duplicate");
+        assert_eq!(made, [dir.path().join("alpha copy 2.txt")]);
+        assert_eq!(std::fs::read(&taken).expect("racer kept"), b"racer");
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_the_selection() {
+        let (mut app, dir) = make_three_file_plugin();
+
+        let consumed = run_handle_key(&mut app, ctrl_key(Key::D));
+        app.settle();
+
+        assert!(consumed);
+        assert!(dir.path().join("alpha copy.txt").exists());
+    }
+
+    fn history_fixture() -> (FileBrowserView, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for sub in ["a", "a/b", "c"] {
+            std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+        }
+        (FileBrowserView::new(dir.path().to_path_buf()), dir)
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_visited_folders() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        assert!(!app.can_go_back() && !app.can_go_forward());
+
+        app.navigate_into(root.join("a"));
+        app.settle();
+        app.navigate_into(root.join("a/b"));
+        app.settle();
+        app.navigate_up();
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a/b"));
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root);
+        assert!(!app.can_go_back());
+        assert!(!app.go_back());
+
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a/b"));
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(!app.can_go_forward());
+        assert!(!app.go_forward());
+    }
+
+    /// Stint 1966: Back skips a folder that was deleted since the visit and
+    /// lands on the nearest earlier one that exists, with no error state.
+    #[test]
+    fn back_skips_a_visited_folder_that_no_longer_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        app.navigate_into(root.join("a/b"));
+        app.settle();
+        app.navigate_into(root.join("c"));
+        app.settle();
+        std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
+
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.listing_error.is_none(), "{:?}", app.listing_error);
+        assert!(app.error.is_none(), "{:?}", app.error);
+
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("c"), "Forward does not revisit a/b");
+    }
+
+    #[test]
+    fn forward_skips_a_folder_that_no_longer_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        app.navigate_into(root.join("a/b"));
+        app.settle();
+        app.navigate_into(root.join("c"));
+        app.settle();
+        for _ in 0..3 {
+            assert!(app.go_back());
+            app.settle();
+        }
+        assert_eq!(app.cwd, root);
+        std::fs::remove_dir(root.join("a/b")).expect("delete a visited folder");
+
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.go_forward());
+        app.settle();
+        assert_eq!(app.cwd, root.join("c"), "Forward steps over the deleted a/b");
+        assert!(app.listing_error.is_none(), "{:?}", app.listing_error);
+    }
+
+    #[test]
+    fn back_over_only_deleted_folders_lands_on_one_that_exists() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        app.navigate_into(root.join("a/b"));
+        app.settle();
+        std::fs::remove_dir(root.join("a/b")).expect("delete cwd");
+        std::fs::remove_dir(root.join("a")).ok();
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root, "lands on the nearest existing folder");
+        assert!(app.listing_error.is_none());
+        assert!(!app.can_go_back());
+    }
+
+    #[test]
+    fn a_new_navigation_clears_forward() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        assert!(app.go_back());
+        app.settle();
+        assert!(app.can_go_forward());
+
+        app.navigate_into(root.join("c"));
+        app.settle();
+
+        assert!(!app.can_go_forward());
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.cwd, root);
+    }
+
+    #[test]
+    fn going_back_returns_to_the_row_that_was_selected() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.select_path(&root.join("c"));
+        app.navigate_into(root.join("c"));
+        app.settle();
+        assert!(app.go_back());
+        app.settle();
+        assert_eq!(app.selected_paths(), [root.join("c")]);
+    }
+
+    #[test]
+    fn ctrl_brackets_go_back_and_forward() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+
+        assert!(run_handle_key(&mut app, ctrl_key(Key::OpenBracket)));
+        app.settle();
+        assert_eq!(app.cwd, root);
+        assert!(run_handle_key(&mut app, ctrl_key(Key::CloseBracket)));
+        app.settle();
+        assert_eq!(app.cwd, root.join("a"));
+    }
+
+    #[test]
+    fn ctrl_chords_do_nothing_while_text_is_being_edited() {
+        let (mut app, dir) = make_three_file_plugin();
+        let before = names(dir.path());
+        app.in_search = true;
+        run_handle_key(&mut app, ctrl_key(Key::D));
+        assert_eq!(names(dir.path()), before);
+        app.in_search = false;
+
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        app.in_search = true;
+        run_handle_key(&mut app, ctrl_key(Key::OpenBracket));
+        assert_eq!(
+            app.cwd,
+            root.join("a"),
+            "Ctrl+[ must not go back while searching"
+        );
+    }
+
+    #[test]
+    fn cmd_brackets_stay_the_hosts_tab_chords() {
+        let (mut app, dir) = history_fixture();
+        let root = dir.path().to_path_buf();
+        app.navigate_into(root.join("a"));
+        app.settle();
+        let cmd = Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        assert!(!run_handle_key(
+            &mut app,
+            vec![key_event(Key::OpenBracket, cmd)]
+        ));
+        assert_eq!(app.cwd, root.join("a"));
+    }
+
     #[test]
     fn rename_prompt_confirms_selected_file_rename() {
         let (mut app, dir) = make_three_file_plugin();
@@ -5016,6 +5589,7 @@ mod tests {
         app.open_rename_modal();
         app.rename_buffer = "renamed.txt".to_string();
         app.confirm_rename_modal();
+        app.settle();
 
         assert!(!dir.path().join("alpha.txt").exists());
         assert!(dir.path().join("renamed.txt").exists());
@@ -5174,6 +5748,7 @@ mod tests {
             direction: SortDirection::Asc,
         };
         app.refresh();
+        app.settle();
 
         assert_eq!(app.entries.len(), 3);
         assert!(
@@ -5197,6 +5772,7 @@ mod tests {
         // Toggle show_hidden
         app.columns.prefs.show_hidden = true;
         app.refresh();
+        app.settle();
         assert_eq!(app.entries.len(), 4);
         assert!(app.entries.iter().any(|e| e.name == ".hidden.txt"));
     }
@@ -5624,6 +6200,7 @@ mod tests {
 
         // Trigger refresh
         app.refresh_after_external_change();
+        app.settle();
         assert!(
             app.entries.is_empty(),
             "entries must be cleared when directory is deleted"
@@ -5757,7 +6334,7 @@ mod tests {
             "must open the selected file"
         );
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "browser must stay open after opening a file"
         );
     }
@@ -6001,7 +6578,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_preserving_filter_rebuilds_search_indices_after_sort_change() {
+    fn relisting_rebuilds_search_indices_after_sort_change() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("aaa.txt"), b"a").expect("write a");
         std::fs::write(dir.path().join("bbb.txt"), b"b").expect("write b");
@@ -6011,6 +6588,7 @@ mod tests {
             direction: SortDirection::Asc,
         };
         app.refresh();
+        app.settle();
         app.in_search = true;
         app.search_query = "b".to_string();
         app.refilter();
@@ -6023,7 +6601,8 @@ mod tests {
             column: ColumnId::Name,
             direction: SortDirection::Desc,
         };
-        app.refresh_preserving_filter();
+        app.refresh();
+        app.settle();
 
         assert_eq!(
             app.selected_entry().map(|entry| entry.name.as_str()),
@@ -6047,6 +6626,25 @@ mod tests {
                 cell.width() > 0.0,
                 "{} column should remain reachable",
                 column.id.key()
+            );
+        }
+    }
+
+    #[test]
+    fn header_has_one_divider_fewer_than_columns_and_none_at_the_right_edge() {
+        let (mut app, _dir) = make_populated_dir_plugin();
+        for id in ColumnId::ALL {
+            app.columns.prefs.set_column_visible(id, true);
+        }
+        for width in [960.0_f32, 420.0, 300.0] {
+            let rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, DETAILS_HEADER_H));
+            let cells = app.details_columns(rect);
+            let dividers = FileBrowserView::header_divider_xs(&cells);
+            assert_eq!(dividers.len(), cells.len() - 1, "width {width}");
+            assert!(
+                dividers.iter().all(|x| *x < rect.right()),
+                "width {width}: divider at the header's right edge: {dividers:?}"
             );
         }
     }
@@ -6088,6 +6686,112 @@ mod tests {
         panic!(
             "search worker did not settle for query {:?}",
             app.search_query
+        );
+    }
+
+    /// Run one search the way the search bar does, to its final phase, and
+    /// return the hit paths relative to the folder.
+    fn search_hits(
+        app: &mut FileBrowserView,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+        query: &str,
+    ) -> Vec<String> {
+        app.enter_search();
+        app.search_query = query.to_string();
+        app.refilter();
+        settle_search(app, wake, |_| true);
+        let hits = app
+            .search_session
+            .hits()
+            .iter()
+            .map(|hit| hit.rel_path.clone())
+            .collect();
+        app.exit_search();
+        hits
+    }
+
+    fn stale_search_app() -> (
+        FileBrowserView,
+        tempfile::TempDir,
+        std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
+        std::fs::write(dir.path().join("sub").join("old.txt"), b"oldtoken here\n")
+            .expect("write old.txt");
+        let mut app = FileBrowserView::new(dir.path().to_path_buf());
+        app.settle();
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
+            std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
+        // The first search builds the walk that later searches must not trust.
+        assert_eq!(search_hits(&mut app, &wake, "old"), vec!["sub/old.txt"]);
+        (app, dir, wake)
+    }
+
+    #[test]
+    fn search_finds_files_and_folders_created_after_the_first_search() {
+        let (mut app, dir, wake) = stale_search_app();
+        std::fs::write(dir.path().join("zebra.txt"), b"z").expect("write zebra");
+        std::fs::create_dir(dir.path().join("cutdst")).expect("mkdir cutdst");
+        // Production learns of the change from the watcher, then relists.
+        app.refresh_after_external_change();
+        app.settle();
+
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.txt"]);
+        assert_eq!(search_hits(&mut app, &wake, "cutd"), vec!["cutdst"]);
+    }
+
+    #[test]
+    fn search_follows_a_relist_without_the_watcher() {
+        // The Explorer's own jobs (New File, paste, duplicate) relist through
+        // `refresh`; nothing else tells the search.
+        let (mut app, dir, wake) = stale_search_app();
+        std::fs::write(dir.path().join("zebra.txt"), b"z").expect("write zebra");
+        app.refresh();
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.txt"]);
+    }
+
+    #[test]
+    fn search_finds_files_made_by_the_explorers_own_new_file_and_duplicate() {
+        let (mut app, _dir, wake) = stale_search_app();
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/new-file", &scope, &["zebra.rs".to_owned()])
+            .expect("New File");
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "zebra"), vec!["zebra.rs"]);
+
+        let zebra = app.cwd.join("zebra.rs");
+        let copies = app.duplicate_paths(vec![zebra]).expect("duplicate");
+        assert_eq!(copies.len(), 1);
+        let copy_name = copies[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(search_hits(&mut app, &wake, "zebra").contains(&copy_name));
+    }
+
+    #[test]
+    fn search_uses_new_contents_and_forgets_deleted_files() {
+        let (mut app, dir, wake) = stale_search_app();
+        let old = dir.path().join("sub").join("old.txt");
+        std::fs::write(&old, b"freshtoken only\n").expect("rewrite old.txt");
+        app.refresh_after_external_change();
+        app.settle();
+        assert_eq!(search_hits(&mut app, &wake, "freshtoken"), vec!["sub/old.txt"]);
+        assert!(search_hits(&mut app, &wake, "oldtoken").is_empty());
+
+        std::fs::remove_file(&old).expect("remove old.txt");
+        app.refresh();
+        app.settle();
+        assert!(search_hits(&mut app, &wake, "old").is_empty());
+    }
+
+    #[test]
+    fn search_entered_again_walks_subfolders_nobody_watches() {
+        let (mut app, dir, wake) = stale_search_app();
+        // A change below the watched folder produces no event and no relist.
+        std::fs::write(dir.path().join("sub").join("deepzebra.txt"), b"z").expect("write deep");
+        assert_eq!(
+            search_hits(&mut app, &wake, "deepzebra"),
+            vec!["sub/deepzebra.txt"]
         );
     }
 
@@ -6214,6 +6918,7 @@ mod tests {
         // add a second file so there's something to move to
         std::fs::write(app.cwd.join("other.txt"), b"x").expect("write");
         app.refresh();
+        app.settle();
         app.in_search = true;
         app.refilter();
         assert!(
@@ -6277,51 +6982,15 @@ mod tests {
             )],
         );
         assert!(consumed_paste, "Cmd+V must work in an empty directory");
+        empty_plugin.settle();
         assert!(empty_dir.path().join("alpha.txt").exists());
 
         let (mut empty_app2, empty_dir2) = make_empty_dir_plugin();
-        run_handle_key(
-            &mut empty_app2,
-            vec![key_event(Key::Slash, Modifiers::NONE)],
-        );
-        let consumed_mkdir = run_handle_key(
-            &mut empty_app2,
-            vec![
-                Event::Text("new folder created_dir".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(consumed_mkdir);
+        let scope = empty_app2.explorer_commands().scope;
+        empty_app2
+            .run_explorer_command("explorer/new-folder", &scope, &["created_dir".to_owned()])
+            .expect("New Folder runs in an empty folder");
         assert!(empty_dir2.path().join("created_dir").is_dir());
-    }
-
-    #[test]
-    fn slash_reveal_and_open_with_default_emit_os_modes() {
-        use plexi_protocol::ArtifactOpenMode;
-
-        let (mut app, dir) = make_file_only_dir_plugin();
-        app.take_pending_commands();
-        let target = dir.path().join("readme.txt").display().to_string();
-        for (query, expected_mode) in [
-            ("reveal", ArtifactOpenMode::RevealInFinder),
-            ("open-default", ArtifactOpenMode::OpenWithDefault),
-        ] {
-            run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::NONE)]);
-            let consumed = run_handle_key(
-                &mut app,
-                vec![
-                    Event::Text(query.to_string()),
-                    key_event(Key::Enter, Modifiers::NONE),
-                ],
-            );
-            assert!(consumed);
-            let cmds = app.take_pending_commands();
-            assert!(matches!(
-                cmds.as_slice(),
-                [ViewCommand::OpenArtifact { path, mode, .. }]
-                    if path == &target && *mode == expected_mode
-            ));
-        }
     }
 
     #[test]
@@ -6711,32 +7380,6 @@ mod tests {
         }
     }
 
-    /// The new file has the source's mode from the moment it exists, so a
-    /// private file is never readable by others while it copies.
-    #[cfg(unix)]
-    #[test]
-    fn exclusive_copy_creates_the_file_with_the_source_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        fn check_mode_then_copy(
-            input: &mut fs::File,
-            output: &mut fs::File,
-        ) -> std::io::Result<()> {
-            let mode = output.metadata()?.permissions().mode() & 0o777;
-            if mode != 0o600 {
-                return Err(std::io::Error::other(format!("created with mode {mode:o}")));
-            }
-            FileBrowserView::copy_file_contents(input, output)
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("secret.txt");
-        std::fs::write(&source, b"private").expect("write");
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let target = dir.path().join("copy.txt");
-        FileBrowserView::copy_file_to_new_path(&source, &target, check_mode_then_copy)
-            .expect("copy with the mode checked at create");
-        assert_eq!(std::fs::read(&target).unwrap(), b"private");
-    }
-
     /// Like `fs::copy`, a source that is not a regular file is refused before
     /// anything is created.
     #[cfg(unix)]
@@ -6744,16 +7387,16 @@ mod tests {
     fn copy_refuses_a_source_that_is_not_a_regular_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("copy");
-        let mut created = false;
-        let err = FileBrowserView::copy_file_new(Path::new("/dev/null"), &target, &mut created)
-            .err()
-            .expect("a device is not a regular file");
+        let Err(PasteStepError::Failed(message)) =
+            FileBrowserView::copy_to_new_path(Path::new("/dev/null"), &target)
+        else {
+            panic!("a device is not a regular file");
+        };
+        assert!(message.contains("not a regular file"), "{message}");
         assert!(
-            err.message.contains("not a regular file"),
-            "{}",
-            err.message
+            !message.contains("partial copy"),
+            "refused before anything was created: {message}"
         );
-        assert!(!created);
         assert!(!target.exists());
     }
 
@@ -6792,26 +7435,6 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o750
         );
-    }
-
-    /// A single-file copy that fails after creating its target leaves no
-    /// truncated file and says what it removed. The byte copy writes part of
-    /// the file, then fails, as a full disk or an I/O error would.
-    #[test]
-    fn single_file_copy_failing_mid_write_removes_its_partial_file() {
-        fn half_then_fail(_: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
-            use std::io::Write;
-            output.write_all(b"half")?;
-            Err(std::io::Error::other("disk full"))
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("source.txt");
-        std::fs::write(&source, b"the whole file").expect("write source");
-        let target = dir.path().join("copy.txt");
-        let err = FileBrowserView::copy_file_to_new_path(&source, &target, half_then_fail)
-            .expect_err("the byte copy fails part way");
-        assert!(!target.exists(), "no partial file is left behind");
-        assert!(err.contains("Removed the partial copy"), "{err}");
     }
 
     /// The cleanup guard: when the copy fails before creating its target
@@ -7008,57 +7631,6 @@ mod tests {
         );
     }
 
-    /// Cmd+/- changes the pane `font_size`; the action palette's typed query
-    /// and its command rows must scale with it (stint 1110 PR 1).
-    #[test]
-    fn action_palette_query_and_rows_follow_pane_font_size() {
-        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
-        let text_sizes = |font_size: f32| {
-            let (mut app, _dir) = make_three_file_plugin();
-            app.font_size = font_size;
-            app.open_palette("/hid");
-            let title = app
-                .rank_palette_candidates()
-                .first()
-                .expect("a candidate for /hid")
-                .title
-                .clone();
-            let ctx = egui::Context::default();
-            crate::ui::theme::setup_fonts(&ctx);
-            let mut output = None;
-            for frame in 0..2 {
-                output = Some(ctx.run_ui(
-                    RawInput {
-                        time: Some(frame as f64),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        app.draw_action_palette(ui, &colors, 42);
-                    },
-                ));
-            }
-            let shapes = output.unwrap().shapes;
-            let size_of = |text: &str| {
-                shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == text => {
-                            Some(t.galley.job.sections[0].format.font_id.size)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("no painted text {text:?}"))
-            };
-            (size_of("/hid"), size_of(&title))
-        };
-        let (query_default, row_default) = text_sizes(FONT_SIZE_DEFAULT);
-        let (query_large, row_large) = text_sizes(FONT_SIZE_DEFAULT * 2.0);
-        assert_eq!(query_default, FONT_SIZE_DEFAULT);
-        assert_eq!(query_large, FONT_SIZE_DEFAULT * 2.0);
-        assert_eq!(row_default, style::TEXT_META);
-        assert_eq!(row_large, style::TEXT_META * 2.0);
-    }
-
     #[test]
     fn search_mode_supports_paste_and_backspace_without_parent_navigation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7179,6 +7751,7 @@ mod tests {
             !app.in_search,
             "activating directory result must exit search mode"
         );
+        app.settle();
         assert_eq!(
             app.cwd, nested_dir,
             "activating directory result must navigate cwd into that directory"
@@ -7303,128 +7876,72 @@ mod tests {
         }
     }
 
+    /// Stint 1966: footer hints fit or drop whole. At no width from 200 pt up
+    /// does a chip or label cross the row's right edge or the item count.
     #[test]
-    fn parse_file_explorer_intent_resolves_slash_and_natural_language_phrases() {
+    fn status_bar_hints_fit_or_drop_whole_down_to_200_pt() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let main_rs = dir.path().join("main.rs");
-        let docs_dir = dir.path().join("docs");
-        std::fs::write(&main_rs, b"fn main() {}\n").expect("write main.rs");
-        std::fs::create_dir(&docs_dir).expect("mkdir docs");
+        std::fs::write(dir.path().join("alpha.rs"), b"fn main() {}\n").expect("write alpha.rs");
 
-        let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        // Select main.rs explicitly for selection-contextual phrases like "rename to main_v2.rs".
-        let main_idx = app
-            .entries
-            .iter()
-            .position(|e| e.path == main_rs)
-            .expect("main.rs entry");
-        app.selected = main_idx;
+        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
+        let ctx = egui::Context::default();
+        crate::ui::theme::setup_fonts(&ctx);
 
-        let selected_paths = app.selected_paths();
-        let ctx = app.intent_context(&selected_paths);
-
-        assert_eq!(
-            parse_file_explorer_intent("/hidden", &ctx),
-            Some(FileExplorerIntent::ToggleHidden { enabled: None })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/new file notes.md", &ctx),
-            Some(FileExplorerIntent::CreateFile {
-                name: "notes.md".to_string(),
-                open_in_editor: true,
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/new folder specs", &ctx),
-            Some(FileExplorerIntent::CreateFolder {
-                name: "specs".to_string(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("rename to main_v2.rs", &ctx),
-            Some(FileExplorerIntent::Rename {
-                target: main_rs.clone(),
-                new_name: "main_v2.rs".to_string(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/sort size asc", &ctx),
-            Some(FileExplorerIntent::SortBy {
-                column: ColumnId::Size,
-                direction: SortDirection::Asc,
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("show hidden files", &ctx),
-            Some(FileExplorerIntent::ToggleHidden {
-                enabled: Some(true),
-            })
-        );
-
-        // Verify additional variants and serde round-trip on FileExplorerIntent.
-        assert_eq!(
-            parse_file_explorer_intent("/trash", &ctx),
-            Some(FileExplorerIntent::MoveToTrash {
-                targets: vec![main_rs.clone()],
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/open", &ctx),
-            Some(FileExplorerIntent::OpenInEditor {
-                path: main_rs.clone(),
-            })
-        );
-        let open_with_default = FileExplorerIntent::OpenWithDefault {
-            path: main_rs.clone(),
-        };
-        for phrase in ["/default", "open in default app", "open with default app"] {
-            assert_eq!(
-                parse_file_explorer_intent(phrase, &ctx),
-                Some(open_with_default.clone()),
-                "{phrase}"
-            );
+        for search in [false, true] {
+            for width in (200..=330).map(|w| w as f32) {
+                let mut app = FileBrowserView::new(dir.path().to_path_buf());
+                app.in_search = search;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 520.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        let render_ctx = ViewRenderContext {
+                            colors: &colors,
+                            pane_id: 1,
+                            synthetic_input: false,
+                        };
+                        app.ui(ui, &render_ctx);
+                    });
+                });
+                let layout = app.last_status_bar_layout.as_ref().expect("status bar");
+                let tag = format!("search={search} width={width}");
+                for rect in layout.chip_rects.iter().chain(&layout.label_rects) {
+                    assert!(
+                        rect.max.x <= layout.row_rect.max.x + 0.5,
+                        "{tag}: hint {rect:?} crosses the row's right edge {:?}",
+                        layout.row_rect
+                    );
+                    assert!(
+                        rect.min.x >= layout.item_count_rect.max.x,
+                        "{tag}: hint {rect:?} overlaps the item count {:?}",
+                        layout.item_count_rect
+                    );
+                }
+                assert_eq!(
+                    layout.chip_rects.is_empty(),
+                    layout.label_rects.is_empty(),
+                    "{tag}: a hint is whole or absent"
+                );
+            }
         }
-        assert_eq!(
-            open_with_default.preview_chip(&ctx),
-            "Open with default app: main.rs [Enter]"
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/reveal", &ctx),
-            Some(FileExplorerIntent::Reveal {
-                path: main_rs.clone(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/cd", &ctx),
-            Some(FileExplorerIntent::CdTerminal {
-                path: dir.path().to_path_buf(),
-            })
-        );
-        assert_eq!(
-            parse_file_explorer_intent("/folders-first", &ctx),
-            Some(FileExplorerIntent::ToggleFoldersFirst { enabled: None })
-        );
-
-        let intent = FileExplorerIntent::CreateFile {
-            name: "hello.rs".to_string(),
-            open_in_editor: true,
-        };
-        let encoded = serde_json::to_string(&intent).expect("serialize intent");
-        let decoded: FileExplorerIntent =
-            serde_json::from_str(&encoded).expect("deserialize intent");
-        assert_eq!(decoded, intent);
     }
 
+    /// Ported from the slash bar's `/new file` (stint 1394): New File
+    /// creates, selects once listed, and queues the open beside the Explorer.
     #[test]
-    fn execute_create_file_intent_creates_selects_and_queues_open_artifact() {
+    fn new_file_command_creates_selects_and_queues_open_artifact() {
         let (mut app, dir) = make_three_file_plugin();
         app.take_pending_commands();
 
-        app.execute_intent(FileExplorerIntent::CreateFile {
-            name: "hello.rs".to_string(),
-            open_in_editor: true,
-        })
-        .expect("CreateFile intent must execute cleanly");
+        let scope = app.explorer_commands().scope;
+        app.run_explorer_command("explorer/new-file", &scope, &["hello.rs".to_owned()])
+            .expect("New File must run cleanly");
+        app.settle();
 
         let expected_path = dir.path().join("hello.rs");
         assert!(expected_path.is_file(), "hello.rs must be created in cwd");
@@ -7436,11 +7953,7 @@ mod tests {
         assert_eq!(app.opened_files.last(), Some(&expected_path));
 
         let cmds = app.take_pending_commands();
-        assert_eq!(
-            cmds.len(),
-            1,
-            "CreateFile with open_in_editor must queue OpenArtifact"
-        );
+        assert_eq!(cmds.len(), 1, "New File must queue OpenArtifact");
         assert!(matches!(
             &cmds[0],
             ViewCommand::OpenArtifact {
@@ -7451,24 +7964,31 @@ mod tests {
         ));
     }
 
-    /// Stint 1894: creating a file whose name is taken (by a file, a folder or
-    /// a dangling link) says so, opens nothing and leaves the entry alone.
+    /// Stint 1894, ported to New File (stint 1394): a name taken by a file, a
+    /// folder or a dangling link is refused at the check and at the run,
+    /// opens nothing and leaves the entry alone.
     #[test]
     fn create_file_with_a_taken_name_is_refused_and_opens_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("taken.txt"), b"keep").expect("write taken");
         std::fs::write(dir.path().join(".taken"), b"keep").expect("write hidden taken");
-        std::fs::create_dir(dir.path().join("folder")).expect("create folder");
-        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link"))
+        std::fs::create_dir(dir.path().join("folder.md")).expect("create folder");
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link.md"))
             .expect("create dangling link");
         let mut app = FileBrowserView::new(dir.path().to_path_buf());
         app.take_pending_commands();
+        let scope = app.explorer_commands().scope;
+        // `folder` and `link` mean `folder.md` and `link.md`: no extension
+        // is Markdown.
         for name in ["taken.txt", ".taken", "folder", "link"] {
-            let result = app.execute_intent(FileExplorerIntent::CreateFile {
-                name: name.to_string(),
-                open_in_editor: true,
-            });
-            let err = result.expect_err(name);
+            let args = [name.to_owned()];
+            let err = app
+                .check_explorer_command("explorer/new-file", &scope, &args)
+                .expect_err(name);
+            assert!(err.contains("already exists"), "{err}");
+            let err = app
+                .run_explorer_command("explorer/new-file", &scope, &args)
+                .expect_err(name);
             assert!(err.contains("already exists"), "{err}");
         }
         assert!(app.opened_files.is_empty(), "nothing may open");
@@ -7478,252 +7998,6 @@ mod tests {
             assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
         }
         assert!(!dir.path().join("gone").exists(), "the link target stays absent");
-    }
-
-    #[test]
-    fn palette_slash_hidden_toggles_show_hidden_and_claims_text_surface() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("visible.rs"), b"fn main() {}\n").expect("write visible");
-        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("write hidden");
-
-        let mut app = FileBrowserView::new(dir.path().to_path_buf());
-        assert!(!app.columns.prefs.show_hidden);
-
-        // Press `/` to open the action palette pre-filled with `/`.
-        let entered = run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(entered);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        assert!(app.submit_on_focused_text_input_enter());
-
-        // Render one UI pass of the action palette and verify SurfaceKey::Pane(pane_id) is claimed.
-        let ctx = egui::Context::default();
-        // Kit buttons label in the medium UI family, which a bare context does not bind.
-        crate::ui::theme::setup_fonts(&ctx);
-        let colors = Colors::from_config(&crate::config::ThemeConfig::default());
-        let _ = ctx.run_ui(RawInput::default(), |ui| {
-            app.draw_action_palette(ui, &colors, 77);
-        });
-        let registry = crate::ui::focus::drain_text_surfaces(&ctx);
-        let key = crate::ui::focus::SurfaceKey::Pane(77);
-        assert!(
-            registry.default_for(key).is_some() && registry.claim_for(key).is_some(),
-            "Action palette must register its TextInput under SurfaceKey::Pane(pane_id) and claim focus"
-        );
-
-        // Type `hidden` (completing `/hidden`) and press Enter.
-        let toggled = run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("hidden".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(toggled);
-        assert!(
-            !app.in_palette,
-            "palette must close after executing /hidden"
-        );
-        assert!(
-            app.columns.prefs.show_hidden,
-            "/hidden + Enter must toggle show_hidden on"
-        );
-        assert!(
-            app.entries.iter().any(|e| e.name == ".env"),
-            "hidden file must appear in entries after /hidden executes"
-        );
-    }
-
-    #[test]
-    fn slash_new_folder_prompts_for_a_name_before_creating() {
-        let (mut app, dir) = make_three_file_plugin();
-
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert_eq!(app.palette_query, "/");
-        run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("new folder".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(
-            app.in_palette,
-            "selecting /new folder without an argument must stay in palette for slot entry"
-        );
-        assert_eq!(app.palette_query, "/new folder ");
-        assert!(!dir.path().join("Untitled Folder").exists());
-
-        run_handle_key(
-            &mut app,
-            vec![
-                Event::Text("design_docs".to_string()),
-                key_event(Key::Enter, Modifiers::default()),
-            ],
-        );
-        assert!(!app.in_palette);
-        assert!(dir.path().join("design_docs").is_dir());
-        assert_eq!(
-            app.selected_entry().map(|e| e.name.as_str()),
-            Some("design_docs")
-        );
-    }
-
-    #[test]
-    fn bare_slash_palette_query_shows_neutral_command_mode_hint_chip() {
-        let (mut app, _dir) = make_three_file_plugin();
-        run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
-        assert_eq!(app.palette_selected, 0);
-
-        let candidates = app.rank_palette_candidates();
-        let (badge_label, chip_text, is_ready) = app
-            .palette_preview_chip(&candidates)
-            .expect("palette preview chip");
-        assert_eq!(badge_label, "CMD");
-        assert!(
-            chip_text.contains("Type a command"),
-            "bare `/` at index 0 must show neutral command-mode hint instead of SLOT prompt, got: {chip_text}"
-        );
-        assert!(!is_ready);
-
-        // Moving down with ↓ switches the preview chip to the selected candidate's SLOT/INTENT preview.
-        run_handle_key(
-            &mut app,
-            vec![key_event(Key::ArrowDown, Modifiers::default())],
-        );
-        assert_eq!(app.palette_selected, 1);
-        let (moved_badge, _moved_text, _moved_ready) = app
-            .palette_preview_chip(&candidates)
-            .expect("palette preview chip after arrow down");
-        assert!(matches!(moved_badge, "INTENT" | "SLOT"));
-    }
-
-    #[test]
-    fn sort_candidates_have_concrete_slash_syntax_and_human_readable_subtitles() {
-        let (_plugin, dir) = make_three_file_plugin();
-        let ctx = intent::FileExplorerContext::new(dir.path(), None, &[], &[], false, true);
-        let candidates = intent::rank_file_explorer_candidates("/sort", &ctx);
-        assert!(!candidates.is_empty());
-
-        let size_desc = candidates
-            .iter()
-            .find(|c| c.slash_syntax == "/sort size desc")
-            .expect("expected `/sort size desc` candidate");
-        assert_eq!(size_desc.subtitle, "Largest files first");
-        assert_ne!(size_desc.subtitle, size_desc.slash_syntax);
-
-        for candidate in candidates
-            .iter()
-            .filter(|c| c.slash_syntax.starts_with("/sort"))
-        {
-            assert_ne!(
-                candidate.slash_syntax, "/sort <column> [asc|desc]",
-                "sort candidate must have concrete slash_syntax, not template placeholder"
-            );
-            assert_ne!(
-                candidate.subtitle, candidate.slash_syntax,
-                "sort candidate subtitle must be human-readable, not identical to slash_syntax"
-            );
-        }
-    }
-
-    #[test]
-    fn host_harness_file_browser_palette_executes_hidden_and_create_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("existing.rs"), b"pub fn existing() {}\n")
-            .expect("write existing.rs");
-        std::fs::write(dir.path().join(".secret"), b"hidden\n").expect("write .secret");
-
-        let mut h = crate::testing::HostHarness::new();
-        h.app.open_builtin_view_pane(
-            Box::new(FileBrowserView::new(dir.path().to_path_buf())),
-            crate::app::permissions::PluginPermissions::builtin(),
-            dir.path().to_path_buf(),
-            None,
-            None,
-            None,
-        );
-        h.run_frames(2);
-
-        let tap_key = |h: &mut crate::testing::HostHarness, key: Key, modifiers: Modifiers| {
-            h.frame(RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
-                modifiers,
-                events: vec![
-                    egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    },
-                    egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: false,
-                        repeat: false,
-                        modifiers,
-                    },
-                ],
-                ..Default::default()
-            });
-        };
-
-        // 1. Press `/` in the File Explorer pane, type `hidden`, and press Enter.
-        tap_key(&mut h, Key::Slash, Modifiers::NONE);
-        h.frame(RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            events: vec![egui::Event::Text("hidden".to_string())],
-            ..Default::default()
-        });
-        tap_key(&mut h, Key::Enter, Modifiers::NONE);
-        h.run_frames(1);
-
-        let show_hidden = h.app.windows[0]
-            .panes
-            .values_mut()
-            .find_map(|p| {
-                let crate::host::pane::ViewRuntime::Builtin(b) = &mut p.as_view_mut()?.runtime
-                else {
-                    return None;
-                };
-                b.as_any_mut().downcast_ref::<FileBrowserView>()
-            })
-            .map(|fb| fb.columns.prefs.show_hidden)
-            .expect("file_browser runtime");
-        assert!(
-            show_hidden,
-            "HostHarness `/` -> `hidden` -> `Enter` must toggle show_hidden"
-        );
-
-        // 2. Press `/` again, type `new file hello.rs`, and press Enter: creates hello.rs, selects it, and opens in editor.
-        tap_key(&mut h, Key::Slash, Modifiers::NONE);
-        h.frame(RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            events: vec![egui::Event::Text("new file hello.rs".to_string())],
-            ..Default::default()
-        });
-        tap_key(&mut h, Key::Enter, Modifiers::NONE);
-        h.run_frames(2);
-        h.app.wait_for_file_opens_for_test();
-
-        let hello_path = dir.path().join("hello.rs");
-        assert!(hello_path.is_file(), "hello.rs must exist on disk");
-        assert!(
-            h.pane_count() >= 2,
-            "CreateFile with open_in_editor must open hello.rs in a sibling editor pane"
-        );
     }
 
     #[test]
@@ -7779,9 +8053,10 @@ mod tests {
         h.press_key(Key::N, new_context_modifiers).run_frames(2);
 
         let (_, browser) = explorer_in_harness(&mut h);
-        assert!(
-            !browser.in_palette,
-            "Cmd+Shift+N must leave Explorer Actions closed"
+        assert_eq!(
+            browser.semantic_state().expect("state")["mode"],
+            "browsing",
+            "Cmd+Shift+N must leave the Explorer as it was"
         );
         assert_eq!(h.app.router.len(), context_count + 1);
         assert_ne!(h.app.router.active().context_id, original_context);
@@ -7798,9 +8073,15 @@ mod tests {
 
         assert!(h.app.pane_navigate(explorer));
         h.run_frames(2);
-        h.press_key(Key::Slash, Modifiers::NONE);
-        type_frame(&mut h, "new file t.md");
-        h.press_key(Key::Enter, Modifiers::NONE);
+        // New File is the palette's (stint 1394): Cmd+P, its title, Enter,
+        // the name, Enter.
+        h.press_key(Key::P, Modifiers::COMMAND).run_frames(2);
+        type_frame(&mut h, "new file");
+        h.run_frames(2);
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        type_frame(&mut h, "t.md");
+        h.run_frames(1);
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(3);
 
         assert!(root.join("t.md").is_file(), "Explorer must create t.md");
     }
@@ -7808,6 +8089,8 @@ mod tests {
     /// A File Explorer pane in a real host, settled until it owns input.
     fn explorer_harness(dir: &Path) -> crate::testing::HostHarness {
         let mut h = crate::testing::HostHarness::new();
+        // Explorer opens are judged against the context root.
+        h.app.set_context_root(dir.to_path_buf(), None);
         h.app.open_builtin_view_pane(
             Box::new(FileBrowserView::new(dir.to_path_buf())),
             crate::app::permissions::PluginPermissions::builtin(),
@@ -7839,13 +8122,15 @@ mod tests {
     #[test]
     fn search_enter_refusal_keeps_query_row_and_folder_and_hides_paths() {
         let mut h = crate::testing::HostHarness::new();
-        let context_root = h.workspace_root().canonicalize().unwrap();
-        let launch_dir = context_root.join("launch-dir");
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let launch_dir = parent.join("launch-dir");
         fs::create_dir(&launch_dir).unwrap();
         for name in ["match-a.md", "match-b.md"] {
-            fs::write(context_root.join(name), "outside the launch folder").unwrap();
+            fs::write(parent.join(name), "outside the context").unwrap();
         }
-        h.app.set_context_root(context_root.clone(), None);
+        // The context is the launch folder, so the matches above it are
+        // outside the context (opens are judged against the context root).
+        h.app.set_context_root(launch_dir.clone(), None);
         h.app.open_builtin_view_pane(
             Box::new(FileBrowserView::new(launch_dir.clone())),
             crate::app::permissions::PluginPermissions::builtin(),
@@ -7858,7 +8143,7 @@ mod tests {
         h.press_key(Key::ArrowLeft, Modifiers::NONE);
         type_frame(&mut h, "match-");
         let (pane, browser) = explorer_in_harness(&mut h);
-        assert_eq!(browser.cwd, context_root);
+        assert_eq!(browser.cwd, parent);
         assert_eq!(browser.search_query, "match-");
         assert_eq!(browser.search_session.hits().len(), 2);
         h.press_key(Key::ArrowDown, Modifiers::NONE);
@@ -7881,7 +8166,7 @@ mod tests {
         let (_, browser) = explorer_in_harness(&mut h);
         assert!(browser.in_search, "refusal must leave search active");
         assert_eq!(browser.search_query, "match-");
-        assert_eq!(browser.cwd, context_root);
+        assert_eq!(browser.cwd, parent);
         assert_eq!(browser.selected, row);
         assert_eq!(browser.selected_search_hit().unwrap().path, selected);
         assert_painted_open_refusal(&h, [&selected, &launch_dir]);
@@ -7907,9 +8192,311 @@ mod tests {
         assert_painted_open_refusal(&h, [&resolved, &folder]);
     }
 
+    /// `parent/root/{sub,other/readme.md}` plus `parent/outside-note.md`,
+    /// with the context rooted at `root` and an Explorer launched in `sub`.
+    fn context_root_fixture() -> (crate::testing::HostHarness, PathBuf, PathBuf) {
+        let mut h = crate::testing::HostHarness::new();
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let root = parent.join("root");
+        let launch_dir = root.join("sub");
+        fs::create_dir_all(&launch_dir).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other").join("readme.md"), "inside the context").unwrap();
+        fs::write(parent.join("outside-note.md"), "outside the context").unwrap();
+        h.app.set_context_root(root.clone(), None);
+        h.app.open_builtin_view_pane(
+            Box::new(FileBrowserView::new(launch_dir.clone())),
+            crate::app::permissions::PluginPermissions::builtin(),
+            launch_dir,
+            None,
+            None,
+            None,
+        );
+        h.run_frames(2);
+        (h, parent, root)
+    }
+
+    /// The pane and window title follow the Explorer's folder after it
+    /// navigates (stint 1965 item 6); a name the person gave the pane stays.
+    #[test]
+    fn explorer_title_follows_its_folder_unless_renamed() {
+        let (mut h, parent, root) = context_root_fixture();
+        let (explorer, _) = explorer_in_harness(&mut h);
+        h.run_frames(1);
+        let title = |h: &crate::testing::HostHarness| h.app.last_sent_window_title.clone().unwrap();
+        assert!(title(&h).ends_with("— sub"), "{}", title(&h));
+
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        h.run_frames(1);
+        assert!(title(&h).ends_with("— root"), "{}", title(&h));
+        let view = |h: &crate::testing::HostHarness| {
+            h.app.windows[0].panes[&explorer].as_view().unwrap().name.clone()
+        };
+        assert_eq!(view(&h), "root");
+
+        h.inject_ipc(plexi_protocol::HostRequest::SetPaneTitle {
+            pane_id: explorer,
+            name: "Mine".into(),
+        });
+        h.run_frames(1);
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        h.run_frames(1);
+        assert_eq!(view(&h), "Mine", "a person's name for the pane stays");
+        assert!(title(&h).ends_with("— Mine"), "{}", title(&h));
+    }
+
+    /// Explorer opens are judged against the context root, not the folder
+    /// the Explorer was launched in (stint 1965 item 1): navigated above its
+    /// launch folder, the Explorer opens a sibling file inside the context.
+    #[test]
+    fn explorer_above_its_launch_folder_opens_a_file_inside_the_context() {
+        let (mut h, _, root) = context_root_fixture();
+        let sibling = root.join("other").join("readme.md");
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        type_frame(&mut h, "readme");
+        frames_until(&mut h, |b| {
+            b.selected_search_hit()
+                .is_some_and(|hit| hit.path == sibling)
+        });
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+
+        let editor = h
+            .app
+            .windows
+            .iter()
+            .flat_map(|w| w.panes.iter())
+            .find_map(|(id, pane)| {
+                (pane.as_view()?.runtime.type_id() == "text-editor").then_some(*id)
+            })
+            .expect("a file inside the context root opens from above the launch folder");
+        let buffer = h.text_editor_mut(editor).open_buffer();
+        assert_eq!(Path::new(&buffer.path), sibling);
+        assert_eq!(buffer.text, "inside the context");
+    }
+
+    /// Above the context root the Explorer still refuses, says the file is
+    /// outside the context, and keeps query, row and folder.
+    #[test]
+    fn explorer_above_the_context_root_refuses_with_the_context_reason() {
+        let (mut h, parent, root) = context_root_fixture();
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        // egui reads a second press of a held key as a repeat.
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        type_frame(&mut h, "outside-note");
+        let outside = parent.join("outside-note.md");
+        frames_until(&mut h, |b| {
+            !b.search_session.is_scanning()
+                && b.selected_search_hit()
+                    .is_some_and(|hit| hit.path == outside)
+        });
+        let row = explorer_in_harness(&mut h).1.selected;
+        let before = h.pane_count();
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+
+        assert_eq!(
+            h.pane_count(),
+            before,
+            "a file outside the context is refused"
+        );
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert!(browser.in_search, "refusal must leave search active");
+        assert_eq!(browser.search_query, "outside-note");
+        assert_eq!(browser.cwd, parent);
+        assert_eq!(browser.selected, row);
+        assert_painted_open_refusal(&h, [&outside, &root.join("sub")]);
+    }
+
+    /// One Esc press: egui reads a second press of a held key as a repeat,
+    /// so the key is released first.
+    fn tap_esc(h: &mut crate::testing::HostHarness) {
+        release_key(h, Key::Escape);
+        h.press_key(Key::Escape, Modifiers::NONE).run_frames(3);
+    }
+
+    fn explorer_cwd(h: &mut crate::testing::HostHarness) -> PathBuf {
+        explorer_in_harness(h).1.cwd.clone()
+    }
+
+    /// Esc stops at the context root (stint 1934): from one level below it
+    /// lands on the root, and the next Esc stays put and closes nothing.
+    #[test]
+    fn esc_goes_up_to_the_context_root_and_stops_there() {
+        let (mut h, _, root) = context_root_fixture();
+        let panes = h.pane_count();
+
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        tap_esc(&mut h);
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), root, "Esc at the root stays");
+        assert_eq!(h.pane_count(), panes, "Esc at the root closes nothing");
+    }
+
+    /// The stop applies only at the root itself: above it Esc keeps going up.
+    #[test]
+    fn esc_above_the_context_root_still_goes_up() {
+        let (mut h, parent, _) = context_root_fixture();
+        explorer_in_harness(&mut h).1.navigate_into(parent.clone());
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+
+        tap_esc(&mut h);
+        let above = parent.parent().unwrap().to_path_buf();
+        frames_until(&mut h, |b| b.cwd == above && !b.is_loading());
+    }
+
+    /// Every other way up and out still crosses the root: Left, and a
+    /// folder chosen outright (the breadcrumb and Go to Folder both use it).
+    #[test]
+    fn left_and_chosen_folders_can_still_leave_the_context_root() {
+        let (mut h, parent, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        release_key(&mut h, Key::ArrowLeft);
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+
+        explorer_in_harness(&mut h).1.navigate_into(root.join("other"));
+        frames_until(&mut h, |b| b.cwd == root.join("other") && !b.is_loading());
+        explorer_in_harness(&mut h).1.navigate_into(parent.clone());
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+    }
+
+    /// A symlinked path to the root is the root.
+    #[test]
+    fn esc_at_a_symlink_to_the_context_root_stays() {
+        let mut h = crate::testing::HostHarness::new();
+        let parent = h.workspace_root().canonicalize().unwrap();
+        let root = parent.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let link = parent.join("link-to-root");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        h.app.set_context_root(root, None);
+        h.app.open_builtin_view_pane(
+            Box::new(FileBrowserView::new(link.clone())),
+            crate::app::permissions::PluginPermissions::builtin(),
+            link.clone(),
+            None,
+            None,
+            None,
+        );
+        h.run_frames(2);
+
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), link, "the link is the root");
+    }
+
+    /// The root is not snapshotted at launch: a root set while the Explorer
+    /// is open moves where Esc stops.
+    #[test]
+    fn esc_follows_a_context_root_set_while_the_explorer_is_open() {
+        let (mut h, parent, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        h.app.set_context_root(parent.clone(), None);
+        h.run_frames(2);
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == parent && !b.is_loading());
+        tap_esc(&mut h);
+        assert_eq!(explorer_cwd(&mut h), parent, "the new root stops Esc");
+    }
+
+    /// The footer offers Esc "back" only while Esc would do something.
+    #[test]
+    fn footer_drops_the_esc_hint_at_the_context_root() {
+        let (mut h, _, root) = context_root_fixture();
+        assert!(explorer_in_harness(&mut h).1.escape_hint_offered());
+
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+        assert!(!explorer_in_harness(&mut h).1.escape_hint_offered());
+
+        // A multi-selection is a layer Esc still peels.
+        explorer_in_harness(&mut h)
+            .1
+            .multi_selected
+            .insert(root.join("sub"));
+        assert!(explorer_in_harness(&mut h).1.escape_hint_offered());
+    }
+
+    /// At the root the Esc hint stays while Esc has a layer to peel, and
+    /// Esc peels the filter without leaving the root.
+    #[test]
+    fn esc_at_the_context_root_still_peels_a_filter_and_quick_look() {
+        let (mut h, _, root) = context_root_fixture();
+        tap_esc(&mut h);
+        frames_until(&mut h, |b| b.cwd == root && !b.is_loading());
+
+        type_frame(&mut h, "oth");
+        h.run_frames(2);
+        {
+            let b = explorer_in_harness(&mut h).1;
+            assert!(b.in_search && b.escape_hint_offered());
+        }
+        tap_esc(&mut h);
+        let b = explorer_in_harness(&mut h).1;
+        assert!(!b.in_search, "Esc clears the filter");
+        assert_eq!(b.cwd, root, "and stays at the root");
+        assert!(!b.escape_hint_offered(), "nothing left to peel");
+
+        b.quick_look_open = true;
+        assert!(b.escape_hint_offered(), "Quick Look is a layer");
+    }
+
+    fn release_key(h: &mut crate::testing::HostHarness, key: Key) {
+        h.frame(RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+    }
+
+    /// Run host frames until the Explorer satisfies `done`; listing and
+    /// deep search answer from workers.
+    fn frames_until(h: &mut crate::testing::HostHarness, done: impl Fn(&FileBrowserView) -> bool) {
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
+        while !done(explorer_in_harness(h).1) {
+            if std::time::Instant::now() >= deadline {
+                let b = explorer_in_harness(h).1;
+                panic!(
+                    "Explorer did not settle: cwd={:?} loading={} query={:?} hit={:?}",
+                    b.cwd,
+                    b.is_loading(),
+                    b.search_query,
+                    b.selected_search_hit().map(|hit| hit.path.clone())
+                );
+            }
+            h.run_frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn assert_painted_open_refusal(h: &crate::testing::HostHarness, paths: [&Path; 2]) {
         let output = h.last_full_output.as_ref().unwrap();
-        let reason = "The selected file is outside this folder";
+        let reason = "The selected file is outside this context";
         let mut painted_reason = false;
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape {
@@ -7951,6 +8538,103 @@ mod tests {
         assert_eq!(Path::new(&buffer.path), path);
         assert_eq!(buffer.text, "inside the launch folder");
         assert!(!explorer_in_harness(&mut h).1.in_search);
+    }
+
+    /// Stint 1966: a query typed key by key lands in the focused filter field,
+    /// and Enter from that field opens the selected file beside the Explorer.
+    fn explorer_with_readme_and_real() -> (tempfile::TempDir, PathBuf, crate::testing::HostHarness)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        fs::write(folder.join("README.md"), "readme text").unwrap();
+        fs::write(folder.join("real.md"), "real text").unwrap();
+        fs::write(folder.join("other.txt"), "x").unwrap();
+        let h = explorer_harness(&folder);
+        (dir, folder, h)
+    }
+
+    fn opened_editor_path(h: &mut crate::testing::HostHarness) -> Option<String> {
+        h.app.wait_for_file_opens_for_test();
+        h.run_frames(1);
+        let editor = h.app.windows[0].panes.iter().find_map(|(id, pane)| {
+            (pane.as_view()?.runtime.type_id() == "text-editor").then_some(*id)
+        })?;
+        Some(h.text_editor_mut(editor).open_buffer().path.clone())
+    }
+
+    #[test]
+    fn enter_in_the_focused_filter_field_opens_the_selected_file() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        for key in [Key::R, Key::E, Key::A] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        let (pane_id, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "rea");
+        let first = browser.selected_search_hit().unwrap().path.clone();
+        assert!(
+            crate::app::input_owner::focused_pane_text_surface(&h.app.ctx, pane_id),
+            "the filter field must hold focus while typing"
+        );
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), first);
+    }
+
+    #[test]
+    fn down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        for key in [Key::R, Key::E] {
+            press_letter_frame(&mut h, key);
+            h.run_frames(1);
+        }
+        h.press_key(Key::ArrowDown, Modifiers::NONE).run_frames(1);
+        let (_, browser) = explorer_in_harness(&mut h);
+        let second = browser.selected_search_hit().unwrap().path.clone();
+        assert_eq!(browser.selected, 1, "Down must move to the second hit");
+        h.press_key(Key::Enter, Modifiers::NONE).run_frames(2);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), second);
+    }
+
+    /// `plexi pane key <id> <key>` for each key, a frame after each.
+    fn pane_keys(h: &mut crate::testing::HostHarness, pane_id: u64, keys: &[&str]) {
+        for key in keys {
+            h.inject_ipc(plexi_protocol::HostRequest::KeyPane {
+                pane_id,
+                key: (*key).into(),
+                response_file: None,
+            });
+            h.run_frames(2);
+        }
+    }
+
+    /// Stint 1966: `pane key enter` takes the same route a physical Enter
+    /// does while the filter field holds focus, so the file opens.
+    #[test]
+    fn pane_key_enter_in_the_focused_filter_field_opens_the_selected_file() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        let (pane_id, _) = explorer_in_harness(&mut h);
+        pane_keys(&mut h, pane_id, &["r", "e", "a"]);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.search_query, "rea");
+        let first = browser.selected_search_hit().unwrap().path.clone();
+        pane_keys(&mut h, pane_id, &["enter"]);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), first);
+    }
+
+    #[test]
+    fn pane_key_down_then_enter_in_the_focused_filter_field_opens_the_next_hit() {
+        let (_dir, _folder, mut h) = explorer_with_readme_and_real();
+        let (pane_id, _) = explorer_in_harness(&mut h);
+        pane_keys(&mut h, pane_id, &["r", "e", "down"]);
+        let (_, browser) = explorer_in_harness(&mut h);
+        assert_eq!(browser.selected, 1, "Down must move to the second hit");
+        let second = browser.selected_search_hit().unwrap().path.clone();
+        pane_keys(&mut h, pane_id, &["enter"]);
+        let opened = opened_editor_path(&mut h).expect("Enter must open the selected file");
+        assert_eq!(Path::new(&opened), second);
     }
 
     /// The egui id `draw_search_bar` gives the search TextEdit.
@@ -8150,10 +8834,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for intent in ["/hidden", "/folders", "/sort name asc"] {
-            let parsed = app.parse_intent(intent).expect(intent);
-            app.execute_intent(parsed).expect(intent);
-            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{intent}");
+        let run = |app: &mut FileBrowserView, id: &str, arg: Option<&str>| {
+            let scope = app.explorer_commands().scope;
+            let args: Vec<String> = arg.map(str::to_owned).into_iter().collect();
+            app.run_explorer_command(id, &scope, &args)
+        };
+        for id in [
+            "explorer/toggle-hidden",
+            "explorer/toggle-folders-first",
+            "explorer/sort-by-name",
+        ] {
+            run(&mut app, id, None).expect(id);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{id}");
         }
         assert_ne!(app.columns.prefs, ExplorerPrefs::default());
         assert!(app.columns.prefs.show_hidden && app.columns.prefs.folders_first);
@@ -8166,17 +8858,19 @@ mod tests {
         assert_eq!(app.columns.prefs, pushed);
         assert!(sent(&mut app).is_empty(), "a value from the host is not sent back");
 
-        for create in ["/new file .one", "/hidden", "/new folder .two"] {
-            let parsed = app.parse_intent(create).expect(create);
-            app.execute_intent(parsed).expect(create);
-            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{create}");
+        // A created dotfile shows hidden files, so the new entry is listed.
+        for (id, arg) in [
+            ("explorer/new-file", Some(".one")),
+            ("explorer/toggle-hidden", None),
+            ("explorer/new-folder", Some(".two")),
+        ] {
+            run(&mut app, id, arg).expect(id);
+            assert_eq!(sent(&mut app), [app.columns.prefs.clone()], "{id}");
         }
         assert!(app.columns.prefs.show_hidden);
-        let parsed = app.parse_intent("/hidden").expect("/hidden");
-        app.execute_intent(parsed).expect("/hidden");
+        run(&mut app, "explorer/toggle-hidden", None).expect("toggle hidden");
         sent(&mut app);
-        let taken = app.parse_intent("/new folder .two").expect("new folder");
-        app.execute_intent(taken).expect_err("the name is taken");
+        run(&mut app, "explorer/new-folder", Some(".two")).expect_err("the name is taken");
         assert!(sent(&mut app).is_empty(), "a refusal changes no setting");
     }
 
@@ -8185,7 +8879,7 @@ mod tests {
     fn only_j_and_k_are_bare_letter_bindings() {
         let letters: Vec<_> = EXPLORER_KEYS
             .iter()
-            .filter(|row| !matches!(row.mods, KeyMods::Cmd { .. }))
+            .filter(|row| !matches!(row.mods, KeyMods::Cmd { .. } | KeyMods::Ctrl))
             .filter(|row| row.mode != KeyMode::Typing)
             .map(|row| row.key)
             .filter(|key| {
@@ -8327,16 +9021,24 @@ mod tests {
         assert_eq!(app.search_query, "alp");
     }
 
+    /// Stint 1394: with the slash bar gone, `/` cannot begin a file name,
+    /// so it starts no filter; inside a filter it is typed.
     #[test]
-    fn slash_enters_action_palette() {
+    fn slash_starts_no_filter_and_types_inside_one() {
         let (mut app, _dir) = make_three_file_plugin();
+        let slash = vec![
+            key_event(Key::Slash, Modifiers::default()),
+            Event::Text("/".to_string()),
+        ];
 
-        let consumed_slash =
-            run_handle_key(&mut app, vec![key_event(Key::Slash, Modifiers::default())]);
-        assert!(consumed_slash);
-        assert!(app.in_palette);
-        assert_eq!(app.palette_query, "/");
+        assert!(run_handle_key(&mut app, slash.clone()), "`/` is claimed");
         assert!(!app.in_search);
+        assert_eq!(app.search_query, "");
+
+        run_handle_key(&mut app, vec![Event::Text("a".to_string())]);
+        run_handle_key(&mut app, slash);
+        assert!(app.in_search);
+        assert_eq!(app.search_query, "a/");
     }
 
     #[test]
@@ -8352,7 +9054,7 @@ mod tests {
         assert!(!app.in_search, "Escape must exit search mode");
         assert_eq!(app.search_query, "", "search query must be cleared on exit");
         assert!(
-            !app.should_close,
+            !app.wants_close(),
             "Escape from search mode must not close the browser"
         );
     }

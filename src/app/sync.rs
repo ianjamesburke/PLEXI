@@ -11,6 +11,29 @@ impl PlexiApp {
     /// the egui-focused tile. Synchronization is a direct
     /// `workspace_root` reassignment plus `ViewRuntime::sync_cwd`; no event is
     /// emitted, and `sync_cwd` is a no-op for Python and WASM panes.
+    /// A view that renamed itself (the Explorer moved to another folder)
+    /// renames its pane, which the pane title, sidebar and window title
+    /// read, unless the person gave the pane another name.
+    pub(super) fn sync_view_names(&mut self) {
+        let mut renamed = false;
+        for (pane_id, pane) in self.windows.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            let Some(view) = pane.as_view_mut() else {
+                continue;
+            };
+            let Some(previous) = view.runtime.take_renamed_from() else {
+                continue;
+            };
+            if view.name == previous {
+                view.name = view.runtime.display_name();
+                log::info!("view pane {pane_id} renamed itself to {:?}", view.name);
+                renamed = true;
+            }
+        }
+        if renamed {
+            self.mark_workspace_dirty();
+        }
+    }
+
     pub(super) fn sync_plugin_cwd(&mut self) {
         self.sync_file_browser_cwd();
         let active = self.active_window;

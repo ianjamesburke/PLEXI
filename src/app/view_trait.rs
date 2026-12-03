@@ -35,6 +35,14 @@ pub struct ViewEmitter {
 /// Commands a plugin can issue back to the system.
 pub enum ViewCommand {
     Fleet(crate::app::agents_view::FleetAction),
+    /// A right-click on an item asks for the host actions menu at `at`
+    /// (stint 1940). The host stamps the pane when it drains the command.
+    ShowActions {
+        pane_id: Option<u64>,
+        at: egui::Pos2,
+        /// The item menu or the view's whole Actions menu (stint 1938).
+        set: crate::host::keys::ViewCommandSet,
+    },
     /// The person changed the shared Explorer preferences in one Explorer.
     SetExplorerPrefs(crate::file_browser::ExplorerPrefs),
     /// A capability-gated effect returned by a WASM component. The plugin model
@@ -257,6 +265,11 @@ pub enum ViewCommand {
         sender_pane_id: u64,
         path: String,
         mode: plexi_protocol::ArtifactOpenMode,
+        /// Whether a person's own input asked for this. A view emits the
+        /// narrow `Synthetic(None)` placeholder; the host overwrites it when
+        /// it drains the command, from the frame that carried the input
+        /// (stint 1979), so a view can never claim a person's authority.
+        origin: plexi_host_model::picker::InputOrigin,
     },
     /// Query rolled-up ContextState for a context (#1518).
     /// Forwarded to the host because only it has the full context tree.
@@ -271,6 +284,7 @@ impl ViewCommand {
     pub(crate) fn verb(&self) -> &'static str {
         match self {
             Self::Fleet(_) => "Fleet",
+            Self::ShowActions { .. } => "ShowActions",
             Self::SetExplorerPrefs(_) => "SetExplorerPrefs",
             Self::WasmHostEffect { .. } => "WasmHostEffect",
             Self::ExposeTools { .. } => "ExposeTools",
@@ -484,6 +498,11 @@ pub trait View: Send {
     /// Show the host's current Explorer preferences. Only the Explorer does.
     fn apply_explorer_prefs(&mut self, _prefs: &crate::file_browser::ExplorerPrefs) {}
 
+    /// Show the root of the context this view lives in, given again whenever
+    /// it changes or the view moves to another context. Only the Explorer
+    /// uses it, to stop Esc at the root.
+    fn show_context_root(&mut self, _root: Option<&std::path::Path>) {}
+
     /// The plugin's current internal font size in points, if supported.
     #[cfg(test)]
     fn font_size(&self) -> Option<f32> {
@@ -507,6 +526,13 @@ pub trait View: Send {
     /// Called when the user renames this plugin's pane. TextEditorView persists
     /// the new name into the note's frontmatter `title`.
     fn on_pane_renamed(&mut self, _name: &str) {}
+
+    /// The `display_name` this view had before its own name changed (the
+    /// Explorer moving to another folder), once per change. The host then
+    /// renames a pane that still carries that name.
+    fn take_renamed_from(&mut self) -> Option<String> {
+        None
+    }
 
     /// The note this plugin currently has open, if any. The command palette
     /// lists notes that are open in a pane, so it asks every builtin plugin
@@ -579,6 +605,59 @@ pub trait View: Send {
     /// `Cmd+/` (toggle line comment) so the host does not intercept them.
     fn captures_editor_shortcuts(&self) -> bool {
         false
+    }
+
+    /// The registry commands this view offers for its current state, with
+    /// the scope they act on (stint 1937). Captured when a palette or menu
+    /// opens; `run_command` receives that scope back.
+    fn commands(&self) -> Option<crate::host::keys::ViewCommands> {
+        None
+    }
+
+    /// Run one of [`Self::commands`] on the scope captured with it, with the
+    /// values its fields collected (empty for a command without fields).
+    /// Refuses, naming the command and why, when that scope or those values
+    /// no longer hold.
+    fn run_command(
+        &mut self,
+        id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+        _args: &[String],
+    ) -> Result<(), String> {
+        Err(format!("{id} is not a command of this view."))
+    }
+
+    /// Whether `run_command` would accept `args` for `id` on `scope`, checked
+    /// when the palette's form is submitted so a refusal stays in the form
+    /// (stint 1394). Changes nothing.
+    fn check_command(
+        &self,
+        _id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+        _args: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The completion of field `field` of `id`'s form, given every field's
+    /// current value; `None` when nothing completes it. Reads only.
+    fn complete_command_field(
+        &self,
+        _id: &str,
+        _scope: &crate::host::keys::ViewCommandScope,
+        _field: usize,
+        _values: &[String],
+    ) -> Option<String> {
+        None
+    }
+
+    /// Where the actions menu opens for the keyboard route, and which of
+    /// the view's commands it lists: at the selected item with the commands
+    /// that act on it (stint 1940), or, with nothing selected, the view's
+    /// whole menu at its Actions control (stint 1938). `None` opens every
+    /// command at the pane's top-left corner.
+    fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, crate::host::keys::ViewCommandSet)> {
+        None
     }
 
     /// Concrete-type access for host tests that assert on plugin-internal state

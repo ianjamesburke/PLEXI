@@ -2846,8 +2846,8 @@ impl PlexiApp {
                 context_id,
                 response_file,
             } => {
-                let reply = match self.close_context_action(*context_id) {
-                    Ok(pending) => serde_json::json!({"ok":true, "pending_confirmation":pending}),
+                let reply = match self.close_context_for_cli(*context_id) {
+                    Ok(()) => serde_json::json!({"ok":true}),
                     Err(error) => serde_json::json!({"error":error}),
                 };
                 write_json_response(response_file, reply);
@@ -3822,6 +3822,12 @@ impl PlexiApp {
                 ) {
                     // Sheet keys from the socket never reach the approval widget.
                 } else {
+                    // A native view is driven here, in `logic`, past
+                    // `raw_input_hook`: mark the pass injected, as host-key
+                    // IPC does, so what the view queues is never read as the
+                    // person's own input (stint 1979).
+                    self.synthetic_input_frame = true;
+                    self.synthetic_input_pane = Some(*pane_id);
                     let mut passthrough_raw = None;
                     // Mirror the live dispatch gate (stint 0456): while this
                     // pane's TextInput holds egui focus, keys belong to the
@@ -3889,6 +3895,35 @@ impl PlexiApp {
                                         Ok(serde_json::json!({
                                             "ok": true,
                                             "disposition": "text_input_escape",
+                                        }))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else if pane.as_view_mut().is_some()
+                                && text_input_focused
+                                && key.eq_ignore_ascii_case("enter")
+                                && pane
+                                    .as_view_mut()
+                                    .is_some_and(|view| view.runtime.submit_on_focused_text_input_enter())
+                            {
+                                // Bare Enter parity with a live keypress
+                                // (stint 1966): a view that submits from its
+                                // focused field gets the key before the
+                                // TextEdit can swallow it, as in dispatch.
+                                let view_pane = pane.as_view_mut().expect("checked above");
+                                match super::drive_native_pane_key(&mut view_pane.runtime, key) {
+                                    Ok(disposition) => {
+                                        log::info!(
+                                            "pane_ipc: key_pane: pane {pane_id} Enter submitted from its focused TextInput (result={disposition:?})"
+                                        );
+                                        if disposition
+                                            == crate::app::view_trait::KeyDisposition::Passthrough
+                                        {
+                                            passthrough_raw = super::key_str_to_egui_raw_input(key);
+                                        }
+                                        Ok(serde_json::json!({
+                                            "ok": true,
+                                            "disposition": "text_input_submit",
                                         }))
                                     }
                                     Err(e) => Err(e),

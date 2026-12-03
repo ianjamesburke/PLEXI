@@ -10,7 +10,8 @@ use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
 
 /// Prints 200 lines, optionally after pushing kitty keyboard flags (as
-/// Claude Code and pi do; `kitty-types` also requests release events) and
+/// Claude Code and pi do; `kitty-types` also requests release events,
+/// `kitty-all` reports every key as an escape code) and
 /// optionally on the alternate screen, then idles so the grid stays put.
 const FIXTURE: &str = r#"
 import sys, time
@@ -20,6 +21,8 @@ if sys.argv[1] in ("kitty", "kitty-alt"):
     sys.stdout.write("\x1b[>1u")
 if sys.argv[1] == "kitty-types":
     sys.stdout.write("\x1b[>3u")
+if sys.argv[1] == "kitty-all":
+    sys.stdout.write("\x1b[>9u")
 for i in range(200):
     print(f"line{i}")
 print("FILL_DONE", flush=True)

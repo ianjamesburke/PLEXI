@@ -24,6 +24,7 @@ reports are stored under that profile's `sessions/teams/` directory.
 | `agent-sandbox-profile.md` | Per-harness agent sandbox profile (Claude Code, Codex, Pi): launch profile, no-native-sandbox policy, user-visible contract (v1.1) | 1273, 1378–1380 |
 | `app-framework-marketplace.md` | v1 app platform + marketplace | see file |
 | `assistant-authority-model.md` | Assistant threat model, reference monitor, grant binding, runtime boundary | see file |
+| `explorer.md` | Explorer Finder jobs, v1 cut line, Later list, settled decisions | 1554 |
 | `specs/agents-api-and-permission-gate.md` | Agents API and the one permission gate. P1 is the monitor, exact grants, and host-approved chess | none yet |
 | `prm/permissions-broker.md` | Thin core, public plugin capability API, broker consolidation and core-plugin extraction | see file |
 | `wasm-runtime.md` | WASM runtime architecture | see file |

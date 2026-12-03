@@ -295,7 +295,7 @@ pub(crate) struct ModalResponse {
 mod tests {
     use super::*;
 
-    /// One real frame: `Context::run` is a single frame, so a pass the modal
+    /// One real frame: `Context::run_ui` is a single frame, so a pass the modal
     /// asks to discard is the only second look it gets. Returns the body's
     /// rect as drawn by the pass that was kept.
     fn frame(ctx: &egui::Context, screen: egui::Rect, width: f32) -> egui::Rect {
@@ -305,11 +305,11 @@ mod tests {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let _ = ctx.run_ui(input, |ui| {
             ModalShell::centered("test_modal")
                 .own_scroll()
                 .width(width)
-                .show(ctx, &colors, |ui| {
+                .show(ui.ctx(), &colors, |ui| {
                     ui.set_height(100.0);
                     ui.set_width(ui.available_width());
                     body = ui.min_rect();

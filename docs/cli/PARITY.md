@@ -25,6 +25,7 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `Quit` | `plexi host stop` |  |
 | `ToggleSidebar` | ui-only: Toggles host chrome only. |  |
 | `ToggleShortcuts` | ui-only: Displays the keyboard reference overlay; agents use CLI help. |  |
+| `ShowActions` | ui-only: Opens a menu of the focused view's commands; agents run those command ids directly. |  |
 | `OpenChangelog` | ui-only: Opens the changelog overlay; release notes are available in CHANGELOG.md. |  |
 | `ToggleZoom` | `plexi pane zoom 42` |  |
 | `ToggleCommandPalette` | ui-only: Displays a human command chooser; agents invoke the selected command directly. |  |
@@ -65,7 +66,7 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `SetContextRootFromCwd` | `plexi context set-root .` |  |
 | `ParkContext` | `plexi context park 42` | Use context unpark to restore and focus; the shortcut toggles. |
 | `OpenNotesPicker` | `plexi note open` | CLI opens its terminal picker instead of the desktop overlay. |
-| `CloseContext` | `plexi context close 42` | Honors desktop confirmation; response reports pending_confirmation. |
+| `CloseContext` | `plexi context close 42` | Closes an empty context; refuses one with panes (only the person confirms that, in Plexi). |
 | `OpenGlobalConfig` | ui-only: Opens the channel config in a host editor. CLI config commands operate on the file directly. |  |
 | `OpenWorkspaceConfig` | ui-only: Opens the active workspace config in a host editor. CLI config commands operate on the file directly. |  |
 | `StatePreset` | ui-only: Applies a visual preset. The persistent equivalent is the theme.state_preset config key. |  |
@@ -79,4 +80,4 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `CloseSelectedPanes` | ui-only: Uses the current desktop pane selection and its individual close confirmations. |  |
 | `LaunchApp` | `plexi view open assistant` | Any installed app id; the palette carries the invoking workspace scope. |
 | `RunUserCommand` | `plexi run name` |  |
-| `RunPluginCommand` | ui-only: Targets the open view pane the palette was invoked from; no CLI verb addresses a plugin command by pane yet. |  |
+| `RunViewCommand` | ui-only: Targets the open view captured when the palette opened (for a built-in view, also its folder and selection); no CLI verb addresses a view command by pane yet. |  |

@@ -1957,13 +1957,6 @@ impl PlexiApp {
             .backdate(crate::broker::consent::ARM_DELAY * 2);
     }
 
-    /// Test hook: every destructive dialog on screen has waited out its arm
-    /// delay (stint 1513).
-    #[cfg(test)]
-    pub(crate) fn arm_destructive_dialogs_for_test(&self) {
-        crate::ui::dialog::arm_destructive_dialogs_for_test(&self.ctx);
-    }
-
     /// Test hook: the refusal or failure the overlay is showing.
     #[cfg(test)]
     pub(crate) fn decision_overlay_error_for_test(&self) -> Option<String> {

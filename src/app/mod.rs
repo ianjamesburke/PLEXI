@@ -1,4 +1,5 @@
 pub mod account;
+pub(crate) mod actions_menu;
 pub(crate) mod agent_open;
 mod agent_tools;
 pub mod agents_dashboard_view;
@@ -47,7 +48,7 @@ pub(crate) mod pane_wait;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
-mod plugin_commands;
+mod view_commands;
 pub(crate) mod retired_layout;
 pub(crate) mod python_env;
 pub(crate) mod quit;
@@ -146,6 +147,20 @@ pub(crate) fn nested_folder_secret_shadows(
         crate::workspace::secrets::folder_store(&host),
     );
     crate::workspace::secrets::binding_isolates(&bindings, pane_root, &target)
+}
+
+/// What stops the person's own real-input open of `target` under
+/// `pane_root`: leaving the root, or a folder secret that isolates it. The
+/// nested-context and nested-workspace rules of `scope_denial` do not apply
+/// to a person (stint 1979).
+pub(crate) fn person_open_denial(
+    pane_root: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<ScopeDenial> {
+    if !crate::platform::path::canonical_or_self(target).starts_with(pane_root) {
+        return Some(ScopeDenial::OutsideRoot);
+    }
+    nested_folder_secret_shadows(pane_root, target).then_some(ScopeDenial::FolderSecret)
 }
 
 /// Build a shell command string from an args list for passing to `zsh -c <cmd>`.
@@ -288,6 +303,8 @@ pub struct PlexiApp {
     pub(crate) active_window: usize,
     pub(crate) sidebar_visible: bool,
     pub(crate) show_shortcuts: bool,
+    /// The open actions menu and its captured target (stint 1940).
+    pub(crate) actions_menu: Option<actions_menu::ActionsMenu>,
     pub(crate) show_changelog: bool,
     pub(crate) show_ui_gallery: bool,
     /// The core-only refusal notice and when it was raised. It expires after
@@ -334,6 +351,10 @@ pub struct PlexiApp {
     /// This frame's raw input includes socket-injected pane events.
     pub(crate) synthetic_input_frame: bool,
     pub(crate) synthetic_input_pane: Option<PaneId>,
+    /// `synthetic_input_frame` as the previous pass left it. A view queues a
+    /// command from `ui`; it drains in the next pass's `logic`, after
+    /// `raw_input_hook` has reset the flag. This is the frame that queued it.
+    pub(crate) prior_frame_synthetic_input: bool,
     /// `plexi pane slot wait` requests parked until the watched slot's
     /// value matches, or their caller-supplied deadline passes (stint 0585).
     pub(crate) pending_slot_waits: Vec<crate::app::pane_wait::PendingSlotWait>,
@@ -1975,6 +1996,7 @@ impl PlexiApp {
                     active_window: restored.active_window,
                     sidebar_visible: restored.sidebar_visible,
                     show_shortcuts: false,
+                    actions_menu: None,
                     show_changelog: false,
                     show_ui_gallery: false,
                     plugin_notice: None,
@@ -2002,6 +2024,7 @@ impl PlexiApp {
                     approval_buttons: Vec::new(),
                     synthetic_input_frame: false,
                     synthetic_input_pane: None,
+                    prior_frame_synthetic_input: false,
                     pending_slot_waits: Vec::new(),
                     pane_mailboxes: HashMap::new(),
                     pending_message_recvs: Vec::new(),
@@ -2268,6 +2291,7 @@ impl PlexiApp {
             active_window: 0,
             sidebar_visible: true,
             show_shortcuts: false,
+            actions_menu: None,
             show_changelog: false,
             show_ui_gallery: false,
             plugin_notice: None,
@@ -2295,6 +2319,7 @@ impl PlexiApp {
             approval_buttons: Vec::new(),
             synthetic_input_frame: false,
             synthetic_input_pane: None,
+            prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
             pane_mailboxes: HashMap::new(),
             pending_message_recvs: Vec::new(),
@@ -3267,6 +3292,7 @@ impl PlexiApp {
             active_window: 0,
             sidebar_visible: false,
             show_shortcuts: false,
+            actions_menu: None,
             show_changelog: false,
             show_ui_gallery: false,
             plugin_notice: None,
@@ -3294,6 +3320,7 @@ impl PlexiApp {
             approval_buttons: Vec::new(),
             synthetic_input_frame: false,
             synthetic_input_pane: None,
+            prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
@@ -3754,6 +3781,7 @@ impl eframe::App for PlexiApp {
         if self.quit_coordinator.blocks_input() {
             return;
         }
+        self.prior_frame_synthetic_input = self.synthetic_input_frame;
         self.synthetic_input_frame = false;
         self.synthetic_input_pane = None;
         self.fulfill_screenshot_events(ctx, raw_input);
@@ -4306,6 +4334,7 @@ impl eframe::App for PlexiApp {
                 self.sync_command_palette_focus();
                 self.sync_rename_pane_focus();
                 self.sync_shortcuts_focus();
+                self.sync_actions_menu_focus();
                 self.sync_context_rename_focus();
                 self.sync_text_input_focus();
                 self.sync_capability_modal_focus();
@@ -4341,10 +4370,14 @@ impl eframe::App for PlexiApp {
         let has_selection = self.host
             .pane_selection(self.windows[self.active_window].window_id)
             .is_some();
-        let filtered_bindings = (skip_toggle_shortcuts || tool_children || has_selection).then(|| {
+        // Ctrl+Enter reaches a terminal's program, an editor or a text field
+        // being edited instead of opening the actions menu (stint 1940).
+        let skip_show_actions = self.show_actions_exempt(ctx);
+        let filtered_bindings = (skip_toggle_shortcuts || skip_show_actions || tool_children || has_selection).then(|| {
             let mut table: Vec<_> = self.binding_table
                 .iter()
                 .filter(|entry| !skip_toggle_shortcuts || entry.action != Action::ToggleShortcuts)
+                .filter(|entry| !skip_show_actions || entry.action != Action::ShowActions)
                 .cloned()
                 .collect();
             if tool_children {
@@ -4432,6 +4465,7 @@ impl eframe::App for PlexiApp {
         // `service_view_commands`. Only the modal-render follow-up stays here,
         // because `early_modal_cmds` is produced by this pass's overlay draw.
         self.sync_plugin_cwd();
+        self.sync_view_names();
 
         // Dispatch any DeliverNotifyAction commands the early modal render
         // produced. Routes back to the originating pane as NotifyAction events.
@@ -4700,8 +4734,8 @@ impl PlexiApp {
             self.attention_queue.transient_hint = Some((reason.into(), std::time::Instant::now()));
             return;
         }
-        // Plugin delivery records its own outcome after validating the live view.
-        if !matches!(&action, Action::RunPluginCommand(_)) {
+        // View command delivery records its own outcome after validating the live view.
+        if !matches!(&action, Action::RunViewCommand(_)) {
             log::info!("command: dispatch id={command_id} context={context_id} window={window_id} pane={pane_id:?}");
         }
         // A wildcard arm is forbidden here. The palette routes every host row
@@ -4913,6 +4947,14 @@ impl PlexiApp {
                 self.show_shortcuts = !self.show_shortcuts;
                 self.sync_shortcuts_focus();
             }
+            Action::ShowActions => match pane_id {
+                Some(pane) => self.open_actions_menu(
+                    pane,
+                    actions_menu::MenuRoute::Keyboard,
+                    None,
+                ),
+                None => log::info!("actions_menu: not opened reason=no focused pane"),
+            },
             Action::OpenChangelog => {
                 if !self.show_changelog {
                     self.toggle_changelog();
@@ -5174,7 +5216,7 @@ impl PlexiApp {
                     input.args,
                 );
             }
-            Action::RunPluginCommand(target) => self.run_plugin_command(target, input.origin),
+            Action::RunViewCommand(target) => self.run_view_command(target, input.origin, input.args),
         }
     }
 

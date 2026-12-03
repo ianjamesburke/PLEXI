@@ -38,6 +38,9 @@ pub enum Action {
     Quit,
     ToggleSidebar,
     ToggleShortcuts,
+    /// Open the actions menu for the focused view's selection: the keyboard
+    /// right-click (stint 1940). Bound to Ctrl+Enter.
+    ShowActions,
     OpenChangelog,
     ToggleZoom,
     ToggleCommandPalette,
@@ -136,13 +139,17 @@ pub enum Action {
     /// Run a user-authored command from `commands.toml` (bound via `[keys]` `"<chord>" = "run:<name>"`).
     /// A discovered row also carries the scope of the definition it displayed.
     RunUserCommand(String, Option<UserCommandScope>),
-    /// Run a plugin's `[[contributes.commands]]` handler on the live view that
-    /// offered it. Discovery captures the view; dispatch revalidates it.
-    RunPluginCommand(PluginCommandTarget),
+    /// Run a view's command (a plugin manifest handler or a built-in view's
+    /// command) on the live view that offered it. Discovery captures the
+    /// view; dispatch revalidates it.
+    RunViewCommand(ViewCommandTarget),
 }
 
 const fn cmd() -> egui::Modifiers {
     egui::Modifiers::COMMAND
+}
+const fn ctrl() -> egui::Modifiers {
+    egui::Modifiers::CTRL
 }
 const fn cmd_shift() -> egui::Modifiers {
     egui::Modifiers {
@@ -189,7 +196,9 @@ pub(crate) use command_registry::commands;
 #[path = "command_discovery.rs"]
 mod command_discovery;
 pub(crate) use command_discovery::{
-    discover_commands, plugin_view_commands, DiscoveredCommand, PluginCommandTarget,
+    builtin_view_commands, discover_commands, plugin_view_commands, CommandMark, DiscoveredCommand,
+    ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandSet, ViewCommandTarget,
+    ViewCommands,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +369,18 @@ impl Action {
         })
     }
 
+    /// What a person calls this command in a refusal: a built-in view
+    /// command's title, the registry name, or else its command id.
+    pub(crate) fn display_name(&self) -> std::borrow::Cow<'static, str> {
+        if let Self::RunViewCommand(target) = self {
+            if let ViewCommandKind::Builtin { title, .. } = &target.kind {
+                return (*title).into();
+            }
+        }
+        self.command_label()
+            .map_or_else(|| self.command_id(), std::borrow::Cow::Borrowed)
+    }
+
     pub(crate) fn command_id(&self) -> std::borrow::Cow<'static, str> {
         if let Some(id) = self.dynamic_command_id() {
             return id.into();
@@ -375,7 +396,7 @@ impl Action {
         match self {
             Self::LaunchApp(id, _) => Some(format!("view/{id}")),
             Self::RunUserCommand(name, _) => Some(format!("run/{name}")),
-            Self::RunPluginCommand(target) => Some(format!("plugin/{}", target.command)),
+            Self::RunViewCommand(target) => Some(target.command_id()),
             _ => None,
         }
     }
@@ -1040,13 +1061,15 @@ mod tests {
         let dynamic = [
             Action::LaunchApp("sample".into(), RegistrySource::Global),
             Action::RunUserCommand("sample".into(), Some(UserCommandScope::Global)),
-            Action::RunPluginCommand(PluginCommandTarget {
+            Action::RunViewCommand(ViewCommandTarget {
                 command: "sample".into(),
-                handler: "sample".into(),
-                plugin: "sample".into(),
-                plugin_name: "Sample".into(),
                 pane_id: 1,
                 incarnation: Default::default(),
+                kind: ViewCommandKind::Plugin {
+                    handler: "sample".into(),
+                    plugin: "sample".into(),
+                    plugin_name: "Sample".into(),
+                },
             }),
         ];
         assert!(dynamic

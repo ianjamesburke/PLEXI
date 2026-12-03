@@ -3522,8 +3522,14 @@ impl super::PlexiApp {
         let started = std::time::Instant::now();
         let mut changed = false;
         for window in &mut self.windows {
+            let root = self
+                .router
+                .iter()
+                .find(|context| context.context_id == window.context_id)
+                .map(|context| context.root.as_path());
             for pane in window.panes.values_mut() {
                 if let Some(app) = pane.as_view_mut() {
+                    app.runtime.show_context_root(root);
                     changed |= app.runtime.service_external(&self.ui_wake);
                 }
             }

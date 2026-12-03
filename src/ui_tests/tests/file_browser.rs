@@ -28,10 +28,11 @@ fn check_shift_down_open_refusal(screenshot: Option<&str>) {
         .expect("sort the local file below the link");
 
     let mut h = PlexiUiHarness::new_sized(720.0, 520.0);
+    h.with_app_mut(|app| app.set_context_root(folder.clone(), None));
     h.open_file_browser(folder);
     h.run_steps(3);
 
-    let warning = "The selected file is outside this folder";
+    let warning = "The selected file is outside this context";
     h.harness().key_press(egui::Key::Enter);
     h.run_steps(3);
     let paints = |h: &mut PlexiUiHarness, label| {
@@ -168,15 +169,27 @@ fn pane_key_ipc_drives_native_file_browser_handle_key() {
 
     // Enter on the selected directory (dirs sort first, selected=0) runs
     // the plugin's real Activate flow — cwd must now be the subdirectory.
-    let cwd = h.with_app(|app| {
-        app.windows[app.active_window]
-            .panes
-            .get(&pane_id)
-            .and_then(|p| p.as_view())
-            .and_then(|a| a.runtime.serialize_state())
-            .and_then(|s| s["cwd"].as_str().map(str::to_string))
-            .expect("file browser must serialize cwd")
-    });
+    let read_cwd = |h: &PlexiUiHarness| {
+        h.with_app(|app| {
+            app.windows[app.active_window]
+                .panes
+                .get(&pane_id)
+                .and_then(|p| p.as_view())
+                .and_then(|a| a.runtime.serialize_state())
+                .and_then(|s| s["cwd"].as_str().map(str::to_string))
+                .expect("file browser must serialize cwd")
+        })
+    };
+    // The folder shown changes when its listing lands, off the UI thread.
+    let mut cwd = read_cwd(&h);
+    for _ in 0..200 {
+        if cwd.ends_with("inner") {
+            break;
+        }
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cwd = read_cwd(&h);
+    }
     assert!(
         cwd.ends_with("inner"),
         "Enter must navigate into the selected directory; cwd={cwd}"
@@ -318,7 +331,6 @@ fn explorer_trash_takes_only_a_fresh_real_enter() {
     });
     let open = |h: &mut PlexiUiHarness| h.harness().query_by_label("Cancel").is_some();
     open_explorer_trash(&mut h);
-    arm_destructive(&mut h);
     for _ in 0..3 {
         h.harness().key_down(egui::Key::Enter);
         h.step();
@@ -401,7 +413,6 @@ fn explorer_trash_tab_enters_at_cancel_and_wraps() {
     let labels = ["Cancel", "Move to Trash"];
     let (mut h, _dir, file, _pane) = explorer_with_one_file(900.0, 600.0);
     open_explorer_trash(&mut h);
-    arm_destructive(&mut h);
     let mut seen = Vec::new();
     for _ in 0..3 {
         tab(&mut h, false);
@@ -482,8 +493,9 @@ fn explorer_rename_button_commits_and_esc_cancels() {
     assert!(dir.path().join("renamed.txt").exists());
 }
 
-/// Stint 1894: New file with a taken name shows the refusal on the Explorer's
-/// error line, above the file list, and opens no editor.
+/// Stint 1894, moved to the palette by stint 1394: New File with a taken
+/// name keeps its form open with the refusal under the field; the file list
+/// stays visible behind it and no editor opens.
 #[test]
 fn screenshot_explorer_new_file_name_taken() {
     for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
@@ -493,10 +505,10 @@ fn screenshot_explorer_new_file_name_taken() {
             h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())
         };
         let before = panes(&mut h);
-        h.harness().key_press(egui::Key::Slash);
+        super::view_commands::open_palette_with_query(&mut h, "new file");
+        h.harness().key_press(egui::Key::Enter);
         h.run_steps(2);
-        h.harness()
-            .event(egui::Event::Text(format!("new file {name}")));
+        h.harness().event(egui::Event::Text(name.clone()));
         h.run_steps(2);
         h.harness().key_press(egui::Key::Enter);
         h.run_steps(3);
@@ -513,11 +525,8 @@ fn screenshot_explorer_new_file_name_taken() {
             "{tag}: the refusal must be visible"
         );
         assert!(
-            h.harness().output().shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text().starts_with("plexi-1557-"))
-            }),
-            "{tag}: the file list must stay visible under the refusal"
+            h.with_app(|app| app.command_palette_open()),
+            "{tag}: the form stays open"
         );
         assert_eq!(panes(&mut h), before, "{tag}: no editor may open");
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
@@ -545,7 +554,8 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
         for gone in ["sort", "inspector", "cd terminal"] {
             assert!(!paints(&mut h, gone), "{tag}: footer hint {gone:?}");
         }
-        assert!(paints(&mut h, "close"), "{tag}: the footer keeps Esc close");
+        assert!(paints(&mut h, "back"), "{tag}: the footer reads Esc back");
+        assert!(!paints(&mut h, "close"), "{tag}: no Esc close hint");
         h.save_screenshot(&evidence_png!(format!("_{tag}_browsing")))
             .expect("browsing screenshot");
 
@@ -891,6 +901,7 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
     let root_clone = root.clone();
     h.with_app_mut(|app| {
         app.sidebar_visible = false;
+        app.set_context_root(root_clone.clone(), None);
         app.open_builtin_view_pane(
             Box::new(crate::file_browser::FileBrowserView::new(
                 root_clone.clone(),
@@ -1118,7 +1129,7 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .expect("wide status bar layout");
         assert_eq!(
             layout.label_rects.len(),
-            4,
+            3,
             "wide 1100x720 pane must fit every status bar hint group"
         );
         for label_rect in &layout.label_rects {
@@ -1192,7 +1203,7 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
             .as_ref()
             .expect("narrow status bar layout");
         assert!(
-            !layout.label_rects.is_empty() && layout.label_rects.len() < 4,
+            !layout.label_rects.is_empty() && layout.label_rects.len() < 3,
             "narrow 400x520 pane must drop leading low-priority hints to fit cleanly"
         );
         for label_rect in &layout.label_rects {
@@ -1222,21 +1233,336 @@ fn screenshot_file_browser_status_bar_shortcuts_wide_and_narrow() {
         .expect("render narrow 400x520 status bar");
 }
 
+/// Stint 1394: New File's name field in the palette, under the command it
+/// runs; the Explorer behind keeps its list.
 #[test]
-fn screenshot_file_browser_action_palette_and_intent_preview_chip() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("workspace-root");
-    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
-    std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
-    std::fs::write(root.join("Cargo.toml"), b"[package]\nname = \"plexi\"\n")
-        .expect("write Cargo.toml");
-    std::fs::write(root.join("main.rs"), b"fn main() { // todo: wire up }\n")
-        .expect("write main.rs");
+fn screenshot_file_browser_new_file_prompt() {
+    let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
+    let root = h.workspace_root().to_path_buf();
+    std::fs::write(root.join("plan.md"), "# Plan\n").expect("seed plan.md");
+    h.open_file_browser(root);
+    h.run_steps(3);
 
-    let mut h = PlexiUiHarness::new_sized_ppp(880.0, 560.0, 2.0);
+    super::view_commands::open_palette_with_query(&mut h, "new file");
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+
+    assert!(h.host_has_label("New File"));
+    assert!(h.host_has_label("Name"));
+    h.save_screenshot(&evidence_png!())
+        .expect("render the New File form");
+}
+
+/// Stint 1934: Cmd+E from a terminal opens the Explorer as a right split
+/// beside it; Enter on a file opens the editor beside the Explorer, which
+/// stays; the browsing footer reads "Esc back".
+#[test]
+fn screenshot_explorer_right_split_beside_terminal_and_editor() {
+    let panes = |h: &mut PlexiUiHarness| {
+        h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())
+    };
+    let mut h = PlexiUiHarness::new_sized(1400.0, 760.0);
+    let root = h.workspace_root().canonicalize().expect("canonical root");
+    std::fs::create_dir(root.join("src")).expect("mkdir");
+    for (name, body) in [
+        ("README.md", "# Workbench\n\nNotes for the walkthrough.\n"),
+        ("notes.txt", "x"),
+    ] {
+        std::fs::write(root.join(name), body).expect("write fixture");
+    }
+    let seeded = h.with_app_mut(|app| {
+        app.set_context_root(root.clone(), None);
+        let context = app.pane_context_env_for_window(0);
+        let launch = app.desktop_terminal_launch(context, Some(root.clone()), None);
+        app.seed_window_root_pane(0, launch)
+    });
+    assert!(seeded.is_some(), "a terminal pane must start");
+    h.run_steps(5);
+
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::E);
+    h.run_steps(4);
+    let explorer = h.with_app(|app| {
+        app.windows[app.active_window]
+            .panes
+            .iter()
+            .find(|(_, pane)| {
+                pane.as_view()
+                    .is_some_and(|v| v.manifest_id == "file_browser")
+            })
+            .map(|(id, _)| *id)
+            .expect("Cmd+E opened the Explorer")
+    });
+    assert_eq!(panes(&mut h), 2, "terminal plus Explorer, side by side");
+    assert!(
+        !h.host_has_label("back"),
+        "at the context root the footer offers no Esc hint"
+    );
+    h.save_screenshot(&evidence_png!("_terminal_and_explorer"))
+        .expect("split screenshot");
+
+    let readme = h.with_app_mut(|app| {
+        let view = app.windows[app.active_window]
+            .panes
+            .get_mut(&explorer)
+            .and_then(|p| p.as_view_mut())
+            .expect("Explorer pane");
+        let crate::host::pane::ViewRuntime::Builtin(b) = &mut view.runtime else {
+            panic!("builtin Explorer");
+        };
+        let browser = b
+            .as_any_mut()
+            .downcast_mut::<crate::file_browser::FileBrowserView>()
+            .expect("FileBrowserView");
+        browser.select_entry_named_for_test("README.md")
+    });
+    assert!(readme, "README.md is listed");
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.with_app_mut(|app| app.wait_for_file_opens_for_test());
+    h.run_steps(4);
+    assert_eq!(panes(&mut h), 3, "the editor opens and the Explorer stays");
+    h.save_screenshot(&evidence_png!("_editor_beside_explorer"))
+        .expect("editor screenshot");
+}
+
+/// The Explorer view in the harness.
+fn with_explorer<R>(
+    h: &mut PlexiUiHarness,
+    f: impl FnOnce(&mut crate::file_browser::FileBrowserView) -> R,
+) -> R {
+    h.with_app_mut(|app| {
+        let view = app
+            .windows
+            .iter_mut()
+            .flat_map(|w| w.panes.values_mut())
+            .find_map(|pane| match &mut pane.as_view_mut()?.runtime {
+                crate::host::pane::ViewRuntime::Builtin(view) => {
+                    view.as_any_mut()
+                        .downcast_mut::<crate::file_browser::FileBrowserView>()
+                }
+                _ => None,
+            })
+            .expect("an Explorer pane");
+        f(view)
+    })
+}
+
+fn paints(h: &mut PlexiUiHarness, label: &str) -> bool {
+    h.harness()
+        .output()
+        .shapes
+        .iter()
+        .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+}
+
+/// Stint 1975: a folder asked for stays pending; under 500 ms the Explorer
+/// keeps showing the folder it has, with no spinner and no loading text.
+#[test]
+fn screenshot_file_browser_pending_folder_keeps_the_current_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photos = dir.path().join("photos");
+    std::fs::create_dir(&photos).expect("mkdir photos");
+    std::fs::write(photos.join("harbour.jpg"), b"x").expect("write photo");
+    std::fs::write(dir.path().join("notes.txt"), b"x").expect("write notes");
+
+    let mut h = PlexiUiHarness::new_sized(680.0, 420.0);
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(3);
+    with_explorer(&mut h, |view| {
+        view.hold_listing_for_test(true);
+        assert!(view.select_entry_named_for_test("photos"));
+    });
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!paints(&mut h, "Loading\u{2026}"), "no loading text");
+    assert!(paints(&mut h, "notes.txt"), "the folder shown keeps its rows");
+    assert!(!paints(&mut h, "harbour.jpg"));
+    assert!(!with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()));
+    h.save_screenshot(&evidence_png!())
+        .expect("render the pending folder");
+
+    with_explorer(&mut h, |view| {
+        view.hold_listing_for_test(false);
+        view.settle();
+    });
+    h.run_steps(2);
+    assert!(!paints(&mut h, "Loading\u{2026}"));
+    assert!(paints(&mut h, "harbour.jpg"), "the listing landed");
+    assert!(!paints(&mut h, "notes.txt"), "rows switched with the folder");
+}
+
+/// Stint 1975: past 500 ms pending, the toolbar shows a spinner beside the
+/// breadcrumb, at the default width and narrow.
+#[test]
+fn screenshot_file_browser_pending_folder_shows_a_spinner_after_500ms() {
+    for (width, suffix) in [(680.0, "_default"), (360.0, "_narrow")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).expect("mkdir photos");
+        std::fs::write(dir.path().join("notes.txt"), b"x").expect("write notes");
+
+        let mut h = PlexiUiHarness::new_sized(width, 420.0);
+        h.open_file_browser(dir.path().to_path_buf());
+        h.run_steps(3);
+        with_explorer(&mut h, |view| {
+            view.hold_listing_for_test(true);
+            assert!(view.select_entry_named_for_test("photos"));
+        });
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(
+            !with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()),
+            "no spinner before 500 ms"
+        );
+
+        with_explorer(&mut h, |view| {
+            view.age_pending_folder_for_test(std::time::Duration::from_millis(600));
+        });
+        h.run_steps(2);
+        assert!(
+            with_explorer(&mut h, |view| view.pending_spinner_shown_for_test()),
+            "the spinner shows after 500 ms"
+        );
+        assert!(!paints(&mut h, "Loading\u{2026}"));
+        assert!(paints(&mut h, "notes.txt"));
+        h.save_screenshot(&evidence_png!(suffix))
+            .expect("render the spinner");
+    }
+}
+
+/// Stint 1935: a paste shows its progress in the status bar at once and
+/// its result when the worker finishes.
+#[test]
+fn screenshot_file_browser_paste_in_progress() {
+    let src = tempfile::tempdir().expect("src");
+    let dst = tempfile::tempdir().expect("dst");
+    let folder = src.path().join("Project Assets");
+    std::fs::create_dir(&folder).expect("mkdir folder");
+    std::fs::write(folder.join("logo.png"), b"x").expect("write logo");
+    std::fs::write(src.path().join("brief.pdf"), b"x").expect("write brief");
+    std::fs::write(dst.path().join("notes.txt"), b"x").expect("write notes");
+
+    let mut h = PlexiUiHarness::new_sized(680.0, 420.0);
+    h.open_file_browser(dst.path().to_path_buf());
+    h.run_steps(3);
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    with_explorer(&mut h, |view| {
+        view.stage_copy_for_test(vec![folder.clone(), src.path().join("brief.pdf")]);
+        view.gate_next_operation_for_test(gate);
+    });
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::V);
+    h.run_steps(3);
+    assert!(
+        paints(&mut h, "\u{00b7} Pasting 2 items\u{2026}"),
+        "the paste shows it is running"
+    );
+    h.save_screenshot(&evidence_png!())
+        .expect("render the paste in progress");
+
+    open_gate.send(()).expect("the paste waits on the gate");
+    with_explorer(&mut h, |view| view.settle());
+    h.run_steps(2);
+    assert!(
+        paints(&mut h, "\u{00b7} Pasted 2 items"),
+        "the result shows"
+    );
+    assert!(
+        paints(&mut h, "Project Assets/"),
+        "the pasted folder is listed"
+    );
+    h.save_screenshot(&evidence_png!("-done"))
+        .expect("render the finished paste");
+}
+
+/// A narrow Explorer keeps its toolbar actions whole (stint 1965 item 4):
+/// Back, Forward, View and Actions are required, so each label paints
+/// unclipped and the breadcrumb takes only the width left.
+#[test]
+fn screenshot_file_browser_narrow_toolbar_keeps_its_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir
+        .path()
+        .join("a-rather-long-parent-folder")
+        .join("another-long-folder")
+        .join("work");
+    std::fs::create_dir_all(&folder).expect("fixture folder");
+    std::fs::write(folder.join("readme.md"), b"# r\n").expect("fixture file");
+
+    for (width, tag) in [(260.0, "_260"), (200.0, "_200")] {
+        let mut h = PlexiUiHarness::new_sized(width, 520.0);
+        h.with_app_mut(|app| app.sidebar_visible = false);
+        h.open_file_browser(folder.clone());
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(tag))
+            .expect("render narrow Explorer toolbar");
+        for label in ["Actions \u{2304}", "View \u{2304}"] {
+            let whole = h.harness().output().shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && clipped
+                            .clip_rect
+                            .contains_rect(text.visual_bounding_rect()))
+            });
+            assert!(whole, "{tag}: {label:?} must paint whole, unclipped");
+        }
+    }
+}
+
+/// Visual review (stint 1965 item 6): after the Explorer goes up a folder,
+/// the title names the folder it shows, not the one it opened in.
+#[test]
+fn screenshot_file_browser_title_follows_navigation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path().join("parent-folder");
+    let launch = parent.join("launch-folder");
+    std::fs::create_dir_all(&launch).expect("fixture folders");
+    let mut h = PlexiUiHarness::new_sized(900.0, 520.0);
+    h.with_app_mut(|app| app.sidebar_visible = false);
+    h.open_file_browser(launch);
+    h.run_steps(3);
+    let painted = |h: &mut PlexiUiHarness, label: &str| {
+        h.harness().output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().ends_with(label))
+        })
+    };
+    assert!(painted(&mut h, "\u{2014} launch-folder"));
+    h.harness().key_press(egui::Key::ArrowLeft);
+    for _ in 0..40 {
+        h.step();
+        if painted(&mut h, "\u{2014} parent-folder") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    h.save_screenshot(&evidence_png!())
+        .expect("render the title after navigating");
+    assert!(
+        painted(&mut h, "\u{2014} parent-folder"),
+        "the title names the folder shown"
+    );
+}
+
+/// Stint 1905: End in a long folder scrolls the list to the last row while the
+/// breadcrumb and the search bar stay where they were, inside the pane.
+#[test]
+fn file_browser_header_stays_pinned_when_end_scrolls_a_long_folder() {
+    use egui_kittest::kittest::Queryable;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("long-folder");
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    for i in 0..300 {
+        std::fs::write(root.join(format!("file_{i:03}.txt")), b"x").expect("write file");
+    }
+
+    let mut h = PlexiUiHarness::new_sized_ppp(640.0, 480.0, 2.0);
     let root_clone = root.clone();
     h.with_app_mut(|app| {
         app.sidebar_visible = false;
+        app.set_context_root(root_clone.clone(), None);
         app.open_builtin_view_pane(
             Box::new(crate::file_browser::FileBrowserView::new(
                 root_clone.clone(),
@@ -1250,125 +1576,178 @@ fn screenshot_file_browser_action_palette_and_intent_preview_chip() {
     });
     h.run_steps(3);
 
-    let tap_key = |h: &mut PlexiUiHarness, key: egui::Key, modifiers: egui::Modifiers| {
-        h.harness().input_mut().events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
-        h.harness().input_mut().events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers,
-        });
+    let pane_id = h
+        .with_app(|app| app.windows[app.active_window].panes.keys().copied().next())
+        .expect("opened pane id");
+    let pane_rect = h.with_app(|app| {
+        let window = &app.windows[app.active_window];
+        let tile_id = window
+            .tree
+            .tiles
+            .iter()
+            .find_map(|(tile_id, tile)| {
+                matches!(tile, egui_tiles::Tile::Pane(id) if *id == pane_id).then_some(tile_id)
+            })
+            .expect("pane tile");
+        window.tree.tiles.rect(*tile_id).expect("painted pane rect")
+    });
+
+    let header_rects = |h: &mut PlexiUiHarness| {
+        let crumb = h.harness().get_by_label("long-folder").rect() / 2.0;
+        let search = h.harness().get_by_label("Search files and contents…").rect() / 2.0;
+        (crumb, search)
     };
+    let (crumb_before, search_before) = header_rects(&mut h);
+    // The selected entry's name: the first row before End, the last after.
+    let selected_name = |h: &mut PlexiUiHarness| {
+        h.with_app_mut(|app| {
+            let fb = app.windows[app.active_window]
+                .panes
+                .values_mut()
+                .find_map(|p| {
+                    let ViewRuntime::Builtin(b) = &mut p.as_view_mut()?.runtime else {
+                        return None;
+                    };
+                    b.as_any_mut()
+                        .downcast_mut::<crate::file_browser::FileBrowserView>()
+                })
+                .expect("FileBrowserView pane");
+            let paths = fb.selected_paths();
+            assert_eq!(paths.len(), 1, "one row is selected");
+            paths[0].file_name().expect("file name").to_string_lossy().into_owned()
+        })
+    };
+    let painted = |h: &mut PlexiUiHarness, name: &str| {
+        h.harness().output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == name)
+        })
+    };
+    let first_name = selected_name(&mut h);
+    assert!(painted(&mut h, &first_name), "the first row starts on screen");
 
-    // Press `/` to open the inline action palette pre-filled with `/`.
-    tap_key(&mut h, egui::Key::Slash, egui::Modifiers::NONE);
-    h.run_steps(2);
+    h.harness().key_press(egui::Key::End);
+    h.run_steps(4);
+
+    let last_name = selected_name(&mut h);
+    assert_ne!(last_name, first_name, "End selects the last row");
     assert!(
-        h.host_has_label(
-            "Type a command or use \u{2191}\u{2193} to choose an action \u{2014} Enter to run"
-        ),
-        "bare `/` palette open must show neutral command-mode hint chip"
+        painted(&mut h, &last_name),
+        "End must scroll the list to the last row"
     );
-    h.save_screenshot(&evidence_png!("_slash_open"))
-        .expect("render file_browser action palette on `/`");
-
-    // Type `sort by size` so `/sort by size` candidates and preview chip render.
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("sort by size".to_string()));
-    h.run_steps(2);
-    h.save_screenshot(&evidence_png!("_sort_by_size"))
-        .expect("render file_browser action palette on `/sort by size`");
-
-    // Escape and re-open `/` to type `new file notes.md` so the structured INTENT preview chip resolves `CreateFile`.
-    tap_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
-    h.run_steps(2);
-    tap_key(&mut h, egui::Key::Slash, egui::Modifiers::NONE);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("new file notes.md".to_string()));
-    h.run_steps(2);
     assert!(
-        h.host_has_label("Create file: notes.md \u{2014} open in editor [Enter]"),
-        "structured intent preview chip must render resolved CreateFile preview"
+        !painted(&mut h, &first_name),
+        "the first row has scrolled off after End"
     );
-    h.save_screenshot(&evidence_png!("_resolved_intent"))
-        .expect("render file_browser action palette with resolved intent preview chip");
-
-    // Escape palette, open `Cmd+F` search, and type `todo`.
-    tap_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
-    h.run_steps(2);
-    tap_key(
-        &mut h,
-        egui::Key::F,
-        egui::Modifiers {
-            command: true,
-            ..Default::default()
-        },
-    );
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("todo".to_string()));
-    h.run_steps(2);
-    h.save_screenshot(&evidence_png!("_search_todo"))
-        .expect("render file_browser search with `todo`");
+    let (crumb_after, search_after) = header_rects(&mut h);
+    for (name, before, after) in [
+        ("breadcrumb", crumb_before, crumb_after),
+        ("search bar", search_before, search_after),
+    ] {
+        assert_eq!(before, after, "{name} must not move when the list scrolls");
+        assert!(
+            pane_rect.contains_rect(after),
+            "{name} {after:?} must stay inside the pane {pane_rect:?}"
+        );
+    }
 }
 
+/// Stint 1905 review shot: at a large pane font size the search placeholder
+/// grows with the field and sits on its vertical centre.
 #[test]
-fn screenshot_file_browser_open_with_default_app_hint() {
+fn screenshot_file_browser_search_field_at_large_font() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("scaled-search");
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    std::fs::write(root.join("alpha.rs"), b"fn alpha() {}\n").expect("write alpha");
+
+    let mut h = PlexiUiHarness::new_sized_ppp(640.0, 400.0, 2.0);
+    let root_clone = root.clone();
+    h.with_app_mut(|app| {
+        app.sidebar_visible = false;
+        app.set_context_root(root_clone.clone(), None);
+        app.open_builtin_view_pane(
+            Box::new(crate::file_browser::FileBrowserView::new(
+                root_clone.clone(),
+            )),
+            PluginPermissions::builtin(),
+            root_clone,
+            None,
+            None,
+            None,
+        );
+    });
+    h.run_steps(3);
+    h.with_app_mut(|app| app.adjust_focused_pane_font_size(10.0));
+    h.run_steps(4);
+    h.save_screenshot(&evidence_png!())
+        .expect("render scaled search field");
+}
+
+/// Stint 1966 visual review: at 200 pt the footer hints drop whole instead of
+/// clipping at the pane edge.
+#[test]
+fn screenshot_explorer_footer_at_200_pt() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().join("project-notes");
-    std::fs::create_dir(&root).expect("create project folder");
-    std::fs::write(root.join("meeting-notes.txt"), b"Project meeting notes\n")
-        .expect("write selected file");
-
-    let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
-    h.open_file_browser(root);
+    std::fs::write(dir.path().join("alpha.txt"), b"x").expect("write fixture");
+    let mut h = PlexiUiHarness::new_sized(200.0, 560.0);
+    h.open_file_browser(dir.path().to_path_buf());
     h.run_steps(3);
-    h.harness().key_press(egui::Key::Slash);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("open-default".to_string()));
-    h.run_steps(2);
-
-    assert!(h.host_has_label("Open with default app: meeting-notes.txt [Enter]"));
     h.save_screenshot(&evidence_png!())
-        .expect("render the default app intent hint");
+        .expect("footer screenshot");
+}
+
+/// Stint 1976: the Explorer's column header and rows keep one width whether or
+/// not the list scrolls. egui reserves the scrollbar gutter only once content
+/// overflows, so a list laid out at `available_width` shifts its columns when
+/// it grows past the pane.
+fn explorer_column_edges(entries: usize, screenshot: Option<&str>) -> (f32, f32) {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..entries {
+        std::fs::write(dir.path().join(format!("entry-{index:03}.txt")), "x").unwrap();
+    }
+    let mut h = PlexiUiHarness::new_sized(720.0, 520.0);
+    h.open_file_browser(dir.path().to_path_buf());
+    h.run_steps(4);
+    let texts: Vec<(egui::Pos2, String)> = h
+        .harness()
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.pos, text.galley.text().to_owned())),
+            _ => None,
+        })
+        .collect();
+    let header = texts
+        .iter()
+        .find(|(_, text)| text.starts_with("Modified"))
+        .expect("the header paints the Modified column");
+    // The first row's modified cell: the rightmost text within the row band
+    // just below the header.
+    let row_cell = texts
+        .iter()
+        .filter(|(pos, _)| pos.y > header.0.y + 8.0 && pos.y < header.0.y + 60.0)
+        .map(|(pos, _)| pos.x)
+        .fold(f32::MIN, f32::max);
+    if let Some(path) = screenshot {
+        h.save_screenshot(path).expect("render the Explorer list");
+    }
+    (header.0.x, row_cell)
 }
 
 #[test]
-fn screenshot_file_browser_new_file_prompt() {
-    let mut h = PlexiUiHarness::new_sized(880.0, 560.0);
-    let root = h.workspace_root().to_path_buf();
-    std::fs::write(root.join("plan.md"), "# Plan\n").expect("seed plan.md");
-    h.open_file_browser(root);
-    h.run_steps(3);
+fn explorer_columns_do_not_shift_when_the_list_starts_to_scroll() {
+    let (short_header, short_row) = explorer_column_edges(3, None);
+    let (long_header, long_row) = explorer_column_edges(300, None);
+    assert_eq!(
+        short_header, long_header,
+        "header column moved with overflow"
+    );
+    assert_eq!(short_row, long_row, "row column moved with overflow");
+}
 
-    h.harness().key_press(egui::Key::Slash);
-    h.run_steps(2);
-    h.harness()
-        .input_mut()
-        .events
-        .push(egui::Event::Text("new file".to_string()));
-    h.run_steps(2);
-    h.harness().key_press(egui::Key::Enter);
-    h.run_steps(2);
-
-    assert!(h.host_has_label("Create file: <name> — type filename and press Enter"));
-    h.save_screenshot(&evidence_png!())
-        .expect("render file_browser filename prompt");
+#[test]
+fn screenshot_explorer_short_and_long_list_share_one_width() {
+    explorer_column_edges(3, Some(&evidence_png!("-short")));
+    explorer_column_edges(300, Some(&evidence_png!("-long")));
 }

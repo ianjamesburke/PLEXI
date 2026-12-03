@@ -1,4 +1,5 @@
 pub mod activity;
+pub(crate) mod actions_menu;
 pub mod badge;
 pub(crate) mod bounded;
 pub mod button;

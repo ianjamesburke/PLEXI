@@ -219,7 +219,7 @@
       "source": "src/ui/plugin_failure.rs",
       "site": "toast | ui.horizontal_wrapped(|ui| {",
       "count": 1,
-      "surface": "src/app/plugin_commands.rs::draw_plugin_failure_toasts",
+      "surface": "src/app/view_commands.rs::draw_plugin_failure_toasts",
       "rationale": "The toast puts copy and dismiss in a shared action row that wraps whole controls on narrow widths."
     },
     {

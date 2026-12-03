@@ -309,7 +309,6 @@ fn close_selected_cancel_on_unsaved_editor_stops_and_keeps_the_rest_selected() {
 #[test]
 fn close_selected_discard_on_unsaved_editor_continues_the_batch() {
     let (_dir, path, mut h, _, keep) = editor_batch();
-    h.app.arm_destructive_dialogs_for_test();
     h.press_key(egui::Key::D, egui::Modifiers::NONE);
     h.run_frames(2);
     assert_eq!(open(&h), vec![keep]);
@@ -345,8 +344,7 @@ fn tap_enter(h: &mut HostHarness) {
 }
 
 /// With `confirm_close` on, each selected pane asks its own "Close pane?",
-/// and each waits out its own arm delay (stint 1513): a quick second Enter
-/// after confirming one pane never closes the next.
+/// and each Enter closes exactly one pane (stint 1978).
 #[test]
 fn close_selected_asks_confirm_close_once_per_pane() {
     let mut h = HostHarness::new();
@@ -363,22 +361,14 @@ fn close_selected_asks_confirm_close_once_per_pane() {
     assert_eq!(open(&h), vec![a, b, c, d]);
     for which in ["second", "third"] {
         let before = open(&h).len();
-        h.app.arm_destructive_dialogs_for_test();
         tap_enter(&mut h);
         assert_eq!(
             open(&h).len(),
             before - 1,
-            "the armed Enter closes one pane"
+            "one Enter closes one pane"
         );
         assert!(h.app.confirm_close_wanted(), "{which} pane asks");
     }
-    let before = open(&h);
-    tap_enter(&mut h);
-    assert_eq!(
-        open(&h),
-        before,
-        "a quick Enter closed the third pane before its own delay"
-    );
     assert!(h.app.confirm_close_wanted(), "the third pane still asks");
     let third = h
         .app

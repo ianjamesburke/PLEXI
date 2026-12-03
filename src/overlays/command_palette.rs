@@ -108,7 +108,7 @@ impl CommandRowId {
                 }
             }
             CommandRowId::Command(PaletteCommand::RunUserCommand(..))
-            | CommandRowId::Command(PaletteCommand::RunPluginCommand(..))
+            | CommandRowId::Command(PaletteCommand::RunViewCommand(..))
             | CommandRowId::UpdateReady(_) => RowAction {
                 id: "run",
                 label: "run",
@@ -207,6 +207,22 @@ fn command_targets(
         .collect()
 }
 
+/// What the open form asked its row's runner, waiting for `App::logic`.
+#[derive(Debug)]
+enum FormRequest {
+    Check {
+        row: RowKey,
+        generation: u64,
+        values: Vec<String>,
+    },
+    Complete {
+        row: RowKey,
+        generation: u64,
+        field: usize,
+        values: Vec<String>,
+    },
+}
+
 /// One answer of the open stop's source: its rows' pane pips and the owned
 /// target behind every row key, installed together with the rows of
 /// `generation`. Activation takes its target from here before close cleanup
@@ -224,9 +240,12 @@ pub(crate) struct PaletteAnswer {
 #[derive(Default)]
 pub(crate) struct PaletteSources {
     invocation: Option<PaletteInvocation>,
-    /// Plugin commands and their view instances captured by the first Commands answer.
-    plugin_commands: Option<Vec<DiscoveredCommand>>,
+    /// View commands and the view instances (and selections) captured by the first Commands answer.
+    view_commands: Option<Vec<DiscoveredCommand>>,
     queued_binding_edit: Option<PaletteCommand>,
+    /// The open form's check or Tab completion, answered from `App::logic`
+    /// because a view's answer reads the disk (stint 1394).
+    form_request: Option<FormRequest>,
     pub(crate) files: Option<FileIndex>,
     /// The context root this session's Files stop lists, fixed at its first
     /// Files query.
@@ -374,6 +393,8 @@ impl PaletteEntry {
             PaletteEntry::Command(entry, chips) => {
                 fields = entry.fields;
                 let description = entry.description;
+                unavailable = entry.unavailable;
+                let shortcut = shortcut.or_else(|| entry.chord.map(shortcut_label));
                 let secondary = match shortcut {
                     Some(shortcut) => format!("{description} · {shortcut}"),
                     None => description.into_owned(),
@@ -1165,26 +1186,37 @@ impl PlexiApp {
             .or(home.as_deref())
             .unwrap_or(std::path::Path::new("/"));
 
-        if self.palette_sources.plugin_commands.is_none() {
+        if self.palette_sources.view_commands.is_none() {
             let invoking = self.palette_sources.invocation.as_ref().map(|i| i.focus);
-            self.palette_sources.plugin_commands = Some(self.context_plugin_commands(
+            self.palette_sources.view_commands = Some(self.context_view_commands(
                 invoking.map_or(active_ctx_id, |focus| focus.context_id),
                 invoking.and_then(|focus| focus.pane_id),
             ));
         }
-        let registered = discover_commands(
+        let host_commands: Vec<_> = discover_commands(
             self.registries.view_for_root(rescan_cwd),
             focused_workspace_root.as_deref(),
             &self.palette_commands,
         )
-        .chain(self.palette_sources.plugin_commands.iter().flatten().cloned());
+        .collect();
+        let view_commands = self.palette_sources.view_commands.iter().flatten().cloned();
+        // Ranking is stable, so insertion order breaks ties. With a query the
+        // invoking view's commands lead, so an equal match for what the
+        // person is looking at comes first: `rename` in an Explorer lists
+        // Rename file above Rename pane (stint 1938). The empty palette keeps
+        // the host's commands first.
+        let registered: Vec<_> = if query.is_empty() {
+            host_commands.into_iter().chain(view_commands).collect()
+        } else {
+            view_commands.chain(host_commands).collect()
+        };
         // A ready build has a pinned, versioned row. An explicit search can
         // still explain why the restart command is unavailable before then.
         let show_restart = !query.is_empty() && self.update_status.ready().is_none();
         let missing_workspace_config =
             self.palette_config_workspace_root.is_some() && !self.palette_workspace_config_exists;
 
-        entries.extend(registered.filter_map(|mut entry| {
+        entries.extend(registered.into_iter().filter_map(|mut entry| {
             if entry.action == PaletteCommand::RestartToUpdate && !show_restart {
                 return None;
             }
@@ -1232,7 +1264,9 @@ impl PlexiApp {
                 .and_then(|command| self.palette_shortcut(command));
             let (mut row, row_pips) = entry.into_row(&query, shortcut);
             if let CommandRowId::Command(command) = &target {
-                row.unavailable = self.registered_command_unavailable(command);
+                row.unavailable = self
+                    .registered_command_unavailable(command)
+                    .or(row.unavailable);
                 if let Some(entry) = command.palette_entry() {
                     let target_label = match entry.target {
                         CommandTarget::Pane => invoking_pane_label.as_deref(),
@@ -1263,7 +1297,7 @@ impl PlexiApp {
     /// the open-time caches (`palette_workspace_root`, notes, user commands)
     /// first.
     pub(crate) fn open_command_palette(&mut self, query: &str) {
-        self.palette_sources.plugin_commands = None;
+        self.palette_sources.view_commands = None;
         self.palette_sources.invocation = Some(self.palette_invocation());
         // Usage history loads in the background on the first open.
         self.palette_sources
@@ -1279,6 +1313,117 @@ impl PlexiApp {
             .focus_stack
             .opening(crate::app::FocusKind::CommandPalette)
             .map(|opening| opening.id);
+    }
+
+    /// Open the palette straight into `command`'s fields, on the target it
+    /// already captured: the route a menu entry with fields takes, so menus
+    /// and Cmd+P share one form (stint 1394). Esc closes it.
+    pub(crate) fn open_command_palette_form(&mut self, command: DiscoveredCommand) {
+        let id = CommandRowId::Command(command.action.clone());
+        let shortcut = id
+            .registered_command()
+            .and_then(|command| self.palette_shortcut(command));
+        let (row, _) = PaletteEntry::Command(command, vec!["cmd"]).into_row("", shortcut);
+        let key = row.key.clone();
+        self.palette_sources.view_commands = None;
+        self.palette_sources.form_request = None;
+        self.palette_sources.invocation = Some(self.palette_invocation());
+        self.palette_input.reset("");
+        self.apply_palette_command(PickerCommand::OpenForm {
+            stop: PALETTE_STOPS[0].id,
+            row: Box::new(row),
+        });
+        let Some(generation) = self
+            .host
+            .picker(PickerId::Palette)
+            .filter(|picker| picker.form().is_some())
+            .map(|picker| picker.generation())
+        else {
+            log::warn!("palette: the form for {} did not open", key.as_str());
+            self.palette_sources.invocation = None;
+            return;
+        };
+        log::info!("palette: opened the form of {}", key.as_str());
+        self.palette_answer = Some(PaletteAnswer {
+            generation,
+            pips: Default::default(),
+            targets: std::collections::HashMap::from([(key, PaletteTarget::Command(id))]),
+            agent_targets: Default::default(),
+        });
+        self.sync_command_palette_focus();
+        self.palette_input.opening = self
+            .focus_stack
+            .opening(crate::app::FocusKind::CommandPalette)
+            .map(|opening| opening.id);
+        self.ctx.request_repaint();
+    }
+
+    /// Answer the open form's check or Tab completion from its row's
+    /// target: a view command asks its view; any other row has nothing to
+    /// check or complete.
+    fn service_palette_form(&mut self) {
+        let Some(request) = self.palette_sources.form_request.take() else {
+            return;
+        };
+        let target = |app: &Self, row: &RowKey, generation: u64| {
+            app.palette_answer
+                .as_ref()
+                .filter(|answer| answer.generation == generation)
+                .and_then(|answer| answer.targets.get(row))
+                .cloned()
+        };
+        match request {
+            FormRequest::Check {
+                row,
+                generation,
+                values,
+            } => {
+                let result = match target(self, &row, generation) {
+                    Some(PaletteTarget::Command(CommandRowId::Command(
+                        PaletteCommand::RunViewCommand(command),
+                    ))) => self.check_view_command(&command, &values),
+                    Some(_) => Ok(()),
+                    None => Err(
+                        "This command is no longer listed. Reopen the command palette to try again."
+                            .to_owned(),
+                    ),
+                };
+                if let Err(reason) = &result {
+                    log::info!("palette: form refused row={} reason={reason}", row.as_str());
+                }
+                self.apply_palette_command(PickerCommand::FormChecked(result));
+            }
+            FormRequest::Complete {
+                row,
+                generation,
+                field,
+                values,
+            } => {
+                let Some(PaletteTarget::Command(CommandRowId::Command(
+                    PaletteCommand::RunViewCommand(command),
+                ))) = target(self, &row, generation)
+                else {
+                    return;
+                };
+                let Some(to) = self.complete_view_command_field(&command, field, &values) else {
+                    log::info!(
+                        "palette: nothing completes field {field} of {}",
+                        row.as_str()
+                    );
+                    return;
+                };
+                log::info!("palette: completed field {field} of {}", row.as_str());
+                self.apply_palette_command(PickerCommand::FieldCompleted {
+                    field,
+                    from: values[field].clone(),
+                    to,
+                });
+                if let Some(picker) = self.host.picker(PickerId::Palette) {
+                    self.palette_input.draft = picker.field_text().to_owned();
+                    self.palette_input.caret_to_end = true;
+                }
+            }
+        }
     }
 
     pub(crate) fn close_command_palette(&mut self) {
@@ -1359,11 +1504,37 @@ impl PlexiApp {
                     }
                 }
                 PickerEffect::LoadPreview { row, kind } => self.load_palette_preview(row, kind),
+                PickerEffect::CheckForm {
+                    stamp, row, values, ..
+                } => {
+                    self.palette_sources.form_request = Some(FormRequest::Check {
+                        row,
+                        generation: stamp.generation,
+                        values,
+                    });
+                    self.ctx.request_repaint();
+                }
+                PickerEffect::CompleteField {
+                    stamp,
+                    row,
+                    field,
+                    values,
+                    ..
+                } => {
+                    self.palette_sources.form_request = Some(FormRequest::Complete {
+                        row,
+                        generation: stamp.generation,
+                        field,
+                        values,
+                    });
+                    self.ctx.request_repaint();
+                }
                 PickerEffect::Closed => {
                     self.palette_input.reset("");
                     self.palette_answer = None;
                     let sources = &mut self.palette_sources;
-                    sources.plugin_commands = None;
+                    sources.view_commands = None;
+                    sources.form_request = None;
                     sources.root = None;
                     invocation = sources.invocation.take();
                     sources.asked = None;
@@ -1563,10 +1734,13 @@ impl PlexiApp {
         self.drain_palette_previews();
         self.drain_palette_agents_load();
         self.service_palette_agent_activation();
+        self.service_palette_form();
         let Some((source, query, generation)) = self
             .host
             .picker(PickerId::Palette)
             .filter(|picker| picker.is_open())
+            // A form a menu opened has its one row and target already.
+            .filter(|picker| !picker.form().is_some_and(|form| form.alone()))
             .map(|picker| {
                 (
                     picker.active_stop().source,
@@ -2373,13 +2547,19 @@ impl PlexiApp {
             .as_ref()
             .filter(|(key, _)| picker.selected() == Some(key))
             .map(|(_, texture)| texture);
-        let draft = &mut self.palette_input.draft;
+        let input = &mut self.palette_input;
         let mut rows = crate::ui::picker::RowsResponse::default();
         #[cfg(test)]
         let mut modal_rect = egui::Rect::NOTHING;
         // Escape is a picker key routed in order; the shell reports only the
         // scrim's click-away.
-        let form = picker.form().map(|form| form.focused() + 1 < form.labels().len());
+        let form = picker.form().map(|form| {
+            (
+                form.focused() + 1 < form.fields().len(),
+                form.focused_completes(),
+                form.alone(),
+            )
+        });
         let dismissed = ModalShell::centered("command_palette")
             .own_scroll()
             .width(width)
@@ -2389,26 +2569,32 @@ impl PlexiApp {
                         crate::app::FocusKind::CommandPalette,
                     ),
                 );
-                if let Some(more_fields) = form {
+                if let Some((more_fields, completes, alone)) = form {
                     let id = palette_field_id();
-                    crate::ui::picker::form(ui, picker, draft, id, surface, &colors);
+                    crate::ui::picker::form(ui, picker, input, id, surface, &colors);
                     ui.add_space(style::SPACE_MD);
                     let enter = if more_fields { "next field" } else { "run" };
-                    HintBar::new(&[
-                        HintGroup::new(&["\u{21b5}"], enter),
-                        HintGroup::alternatives(
+                    let mut hints = vec![HintGroup::new(&["\u{21b5}"], enter)];
+                    if completes {
+                        hints.push(HintGroup::new(&["tab"], "complete"));
+                    }
+                    if more_fields || picker.form().is_some_and(|form| form.focused() > 0) {
+                        hints.push(HintGroup::alternatives(
                             &[&["\u{2318}", "j"], &["\u{2318}", "k"]],
                             "fields",
-                        ),
-                        HintGroup::new(&["esc"], "back"),
-                    ])
-                    .show(ui, &colors);
+                        ));
+                    }
+                    hints.push(HintGroup::new(
+                        &["esc"],
+                        if alone { "cancel" } else { "back" },
+                    ));
+                    HintBar::new(&hints).show(ui, &colors);
                     return;
                 }
                 let stop = crate::ui::picker::field(
                     ui,
                     picker,
-                    draft,
+                    &mut input.draft,
                     palette_field_id(),
                     surface,
                     &colors,
@@ -2493,9 +2679,17 @@ impl PlexiApp {
     ) {
         match target {
             PaletteTarget::Command(id) => {
+                // A view command whose view is gone refuses by its own name
+                // before the invocation check would refuse generically.
+                if let CommandRowId::Command(PaletteCommand::RunViewCommand(target)) = &id {
+                    if !self.view_command_target_live(target) {
+                        self.run_view_command(target.clone(), input.origin, input.args);
+                        return;
+                    }
+                }
                 if id.registered_command().is_some_and(|command| {
                     invocation.is_none_or(|invocation| {
-                        !self.revalidate_palette_invocation(&command.command_id(), invocation)
+                        !self.revalidate_palette_invocation(command, invocation)
                     })
                 }) {
                     return;
@@ -2509,7 +2703,7 @@ impl PlexiApp {
                 let Some(invocation) = invocation else {
                     return;
                 };
-                if self.revalidate_palette_invocation(&command.command_id(), invocation) {
+                if self.revalidate_palette_invocation(&command, invocation) {
                     log::info!("palette: queued binding edit id={}", command.command_id());
                     self.palette_sources.queued_binding_edit = Some(command);
                     self.ctx.request_repaint();
@@ -2527,7 +2721,7 @@ impl PlexiApp {
                 let Some(invocation) = invocation else {
                     return;
                 };
-                if self.revalidate_palette_invocation("file.open", invocation) {
+                if self.check_palette_invocation("file.open", "Open File", invocation) {
                     log::info!("palette: queued file.open pane={:?}", invocation.focus.pane_id);
                     self.palette_sources.queued_opens.push((path, invocation.clone()));
                     self.ctx.request_repaint();
@@ -2538,7 +2732,19 @@ impl PlexiApp {
 
     fn revalidate_palette_invocation(
         &mut self,
+        command: &PaletteCommand,
+        invocation: &PaletteInvocation,
+    ) -> bool {
+        self.check_palette_invocation(&command.command_id(), &command.display_name(), invocation)
+    }
+
+    /// True when the pane, window, context and selection the palette was
+    /// opened on are still current. Otherwise refuses `name` visibly, as a
+    /// closed target refuses.
+    fn check_palette_invocation(
+        &mut self,
         id: &str,
+        name: &str,
         invocation: &PaletteInvocation,
     ) -> bool {
         if invocation.focus == self.command_focus()
@@ -2555,7 +2761,9 @@ impl PlexiApp {
         let id = crate::host::guest_text::shown(id);
         log::info!("command: rejected id={id} context={context_id} window={window_id} pane={pane_id:?} reason=invoking target changed");
         self.attention_queue.transient_hint = Some((
-            "The pane, window, context or selection changed. Reopen the command palette to try again.".into(),
+            format!(
+                "{name} is unavailable: the pane, window, context or selection changed. Reopen the command palette to try again."
+            ),
             std::time::Instant::now(),
         ));
         false
@@ -2803,7 +3011,11 @@ impl PlexiApp {
         invocation: &PaletteInvocation,
     ) {
         let command_id = format!("view/{}", crate::host::guest_text::shown(id));
-        if !self.revalidate_palette_invocation(&command_id, invocation) {
+        if !self.check_palette_invocation(
+            &command_id,
+            crate::host::guest_text::shown(id).as_ref(),
+            invocation,
+        ) {
             return;
         }
         if let Err(reason) = self.launch_discovered_app(
@@ -3981,6 +4193,12 @@ mod tests {
                 name: name.to_string().into(),
                 description: description.to_string().into(),
                 search_text: search_text.to_string().into(),
+                chord: None,
+                unavailable: None,
+                menu_name: None,
+                group: None,
+                mark: None,
+                on_selection: false,
                 fields: Vec::new(),
             },
             vec![chip],

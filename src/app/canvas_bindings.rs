@@ -282,18 +282,16 @@ impl PlexiApp {
         sender_pane_id: PaneId,
         path: String,
         mode: ArtifactOpenMode,
+        origin: plexi_host_model::picker::InputOrigin,
     ) {
-        // The sender may live in any window, not only the active one.
-        let workspace_root = self
-            .find_pane_in_any_window(sender_pane_id)
-            .and_then(|(window, _)| self.windows[window].panes.get(&sender_pane_id))
-            .and_then(|p| p.as_view())
-            .map(|a| a.workspace_root.clone());
+        let scope = self.artifact_scope(sender_pane_id, origin);
         if mode == ArtifactOpenMode::OpenInPane {
-            self.queue_artifact_file_open(sender_pane_id, path, workspace_root);
+            self.queue_artifact_file_open(sender_pane_id, path, scope);
             return;
         }
-        let Some(target) = resolve_artifact_target(sender_pane_id, &path, workspace_root.as_deref()) else {
+        let Some(target) = resolve_artifact_target(sender_pane_id, &path, scope.as_ref())
+            .filter(|target| self.artifact_scope_admits(sender_pane_id, scope.as_ref(), target))
+        else {
             self.report_artifact_guard_to_explorer(sender_pane_id, &path, mode, false);
             return;
         };
@@ -308,6 +306,71 @@ impl PlexiApp {
             }
         }
         self.report_artifact_guard_to_explorer(sender_pane_id, &path, mode, true);
+    }
+
+    /// What an `OpenArtifact` from `sender_pane_id` is judged against. A
+    /// builtin view (the Explorer) acts for the person in its context, so it
+    /// gets the context authority `file.open` gives `plexi open`, wherever it
+    /// was launched or has navigated. A plugin view stays inside its own
+    /// workspace root. `None` when the sender is no view pane.
+    ///
+    /// A builtin view acting on the person's own input (`origin` is `Human`,
+    /// stamped by the host) is judged by containment and folder secrets alone;
+    /// injected input keeps every context rule (stint 1979).
+    pub(super) fn artifact_scope(
+        &self,
+        sender_pane_id: PaneId,
+        origin: plexi_host_model::picker::InputOrigin,
+    ) -> Option<ArtifactScope> {
+        // The sender may live in any window, not only the active one.
+        let view = self
+            .find_pane_in_any_window(sender_pane_id)
+            .and_then(|(window, _)| self.windows[window].panes.get(&sender_pane_id))
+            .and_then(|p| p.as_view())?;
+        if matches!(view.runtime, crate::host::pane::ViewRuntime::Builtin(_)) {
+            let person = origin == plexi_host_model::picker::InputOrigin::Human;
+            return self
+                .pane_context_authority_root(sender_pane_id)
+                .map(|root| {
+                    if person {
+                        ArtifactScope::PersonContext(root)
+                    } else {
+                        ArtifactScope::Context(root)
+                    }
+                });
+        }
+        Some(ArtifactScope::Workspace(view.workspace_root.clone()))
+    }
+
+    /// The context rules `resolve_artifact_target`'s containment does not
+    /// cover (nested workspaces, folder secrets), applied to a canonical
+    /// `target` for a context-judged sender, the same check `file.open` runs.
+    pub(super) fn artifact_scope_admits(
+        &self,
+        sender_pane_id: PaneId,
+        scope: Option<&ArtifactScope>,
+        target: &std::path::Path,
+    ) -> bool {
+        let (root, denial) = match scope {
+            Some(ArtifactScope::Context(root)) => (root, self.scope_denial(root, target)),
+            Some(ArtifactScope::PersonContext(root)) => {
+                let denial = super::person_open_denial(root, target);
+                if denial.is_none() {
+                    log::info!(
+                        "OpenArtifact: pane {sender_pane_id} admitted by person open under root {root:?}: {target:?}"
+                    );
+                }
+                (root, denial)
+            }
+            _ => return true,
+        };
+        let Some(denial) = denial else {
+            return true;
+        };
+        log::info!(
+            "OpenArtifact: pane {sender_pane_id} refused — {target:?} {denial} (context root {root:?})"
+        );
+        false
     }
 
     pub(super) fn report_artifact_guard_to_explorer(
@@ -347,11 +410,16 @@ impl PlexiApp {
         }
     }
 
-    /// Internal: open the file browser plugin rooted at `cwd`.
-    /// Mirror of `open_file_browser` but driven by an explicit path
-    /// instead of the focused-pane cwd, since OpenArtifact specifies the
-    /// directory it wants browsed.
+    /// Test helper: open the file browser rooted at `cwd` in the active window.
+    #[cfg(test)]
     pub(crate) fn open_file_browser_at(&mut self, cwd: std::path::PathBuf) {
+        self.open_file_browser_in(self.active_window, cwd);
+    }
+
+    /// Open the file browser rooted at `cwd` in `window`, whatever is active.
+    /// OpenArtifact specifies the directory it wants browsed, not the
+    /// focused-pane cwd.
+    pub(super) fn open_file_browser_in(&mut self, window: usize, cwd: std::path::PathBuf) {
         if self.plugin_blocked("file_browser") {
             return;
         }
@@ -360,7 +428,9 @@ impl PlexiApp {
             crate::file_browser::FileBrowserView::with_prefs(cwd.clone(), &self.explorer_prefs),
         );
         let perms = crate::app::permissions::PluginPermissions::builtin();
-        self.open_builtin_view_pane(
+        log::info!("open: directory {cwd:?} → file_browser in window {window}");
+        self.open_builtin_view_pane_in(
+            window,
             app,
             perms,
             cwd,
@@ -461,7 +531,10 @@ impl PlexiApp {
                     log::info!("open: {target:?} → OS default ({matched_by})");
                     let _logged = shell_open(target, false);
                 }
-                OpenHandler::Explorer => self.open_file_browser_at(target.to_path_buf()),
+                OpenHandler::Explorer => {
+                    let window = self.launch_window_beside(sender_pane_id);
+                    self.open_file_browser_in(window, target.to_path_buf());
+                }
                 OpenHandler::TextEditor => {
                     let Some(path) = arg("text-editor") else {
                         return;
@@ -477,7 +550,8 @@ impl PlexiApp {
                     let Some(path) = arg(&id) else {
                         return;
                     };
-                    if self.at_anchor(sender_pane_id, |app| app.launch_view_with_path(&id, &path)) {
+                    let window = self.launch_window_beside(sender_pane_id);
+                    if self.launch_view_with_path(window, &id, &path) {
                         log::info!("open: '{path}' → plugin '{id}' ({matched_by})");
                     } else if chosen.matched_by == MatchedBy::Manifest {
                         if let Some(next) = fallback.take() {
@@ -541,43 +615,45 @@ impl PlexiApp {
         // Built directly, so no `on_launch` dedup can swap in an editor on
         // another file: opening a specific file must always load THAT file.
         let app = crate::pane_ops::create::text_editor_from_read(path.into(), read);
-        let placed = self.at_anchor(anchor_pane_id, |host| {
-            host.open_built_text_editor(host.active_window, Some("split_h".to_string()), app, cwd)
-        });
+        let window = self.launch_window_beside(anchor_pane_id);
+        let placed = self.open_built_text_editor(window, Some("split_h".to_string()), app, cwd);
         if let Err(e) = placed {
             log::warn!("open: text-editor launch for '{path}' failed — {e}; OS fallback");
             let _logged = shell_open(std::path::Path::new(path), false);
         }
     }
 
-    /// Run a launch from `anchor_pane_id`: its window becomes the launch
-    /// target and its tile the split point, whatever is focused now; the
-    /// active window is restored afterwards. A missing anchor launches in
-    /// the active window.
-    fn at_anchor<R>(&mut self, anchor_pane_id: PaneId, launch: impl FnOnce(&mut Self) -> R) -> R {
-        let original_active_window = self.active_window;
+    /// The window a launch requested by `anchor_pane_id` lands in, with the
+    /// anchor's tile made that window's split point, whatever is focused now.
+    /// The active window is never touched. A missing anchor answers the
+    /// active window.
+    pub(super) fn launch_window_beside(&mut self, anchor_pane_id: PaneId) -> usize {
         match self.find_pane_in_any_window(anchor_pane_id) {
-            Some((win_idx, tile)) => {
-                self.active_window = win_idx;
-                self.set_window_focused_pane(win_idx, tile);
+            Some((window, tile)) => {
+                self.set_window_focused_pane(window, tile);
+                window
             }
             None => {
-                log::warn!("open: anchor pane {anchor_pane_id} not found — using active window")
+                log::warn!("open: anchor pane {anchor_pane_id} not found — using active window");
+                self.active_window
             }
         }
-        let launched = launch(self);
-        self.active_window = original_active_window;
-        launched
     }
 
     /// Launch plugin `id` with `path` as its sole arg, using the plugin's natural
     /// placement (`None` layout → manifest `[launch] placement` → `overlay`).
     /// Returns `true` on a successful launch; `false` when the plugin is not
     /// available, so the resolver can fall through to the OS opener.
-    fn launch_view_with_path(&mut self, id: &str, path: &str) -> bool {
+    fn launch_view_with_path(&mut self, window: usize, id: &str, path: &str) -> bool {
         let layout = matches!(id, "image-viewer" | "video-player" | "audio-player")
             .then(|| "split_h".to_string());
-        match self.launch_view_by_id_with_layout(id, layout, &[path.to_string()], None) {
+        let options = crate::pane_ops::create::IdViewLaunchOptions {
+            target_win: window,
+            bypass_on_launch: false,
+            follow_file_browser_cwd: true,
+        };
+        match self.launch_view_by_id_with_layout_at(options, id, layout, &[path.to_string()], None)
+        {
             Ok(_) => true,
             Err(e) => {
                 log::warn!("open: launch of plugin '{id}' for '{path}' failed — {e}");
@@ -738,48 +814,70 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
     }
 }
 
+/// The root an `OpenArtifact` sender's paths must stay inside.
+#[derive(Debug, Clone)]
+pub(super) enum ArtifactScope {
+    /// The sender's canonical context authority root, plus `file.open`'s
+    /// nested-scope rules.
+    Context(std::path::PathBuf),
+    /// The same root, for the person's own real-input open: containment and
+    /// folder secrets only, not the nested-workspace rules (stint 1979).
+    PersonContext(std::path::PathBuf),
+    /// A plugin view's own workspace root.
+    Workspace(std::path::PathBuf),
+}
+
+impl ArtifactScope {
+    pub(super) fn root(&self) -> &std::path::Path {
+        match self {
+            Self::Context(root) | Self::PersonContext(root) | Self::Workspace(root) => root,
+        }
+    }
+}
+
 pub(super) fn resolve_artifact_target(
     sender_pane_id: PaneId,
     path: &str,
-    workspace_root: Option<&std::path::Path>,
+    scope: Option<&ArtifactScope>,
 ) -> Option<std::path::PathBuf> {
-    // Two gates, both must pass:
+    // Gates by scope:
     //   1. Lexical (normalize_path collapses ".." without I/O) — a cheap
-    //      first reject for obvious `../` traversal.
+    //      first reject for obvious `../` traversal. Workspace scope only: a
+    //      context root is canonical, and an Explorer path may name the same
+    //      folder through an alias (`/var` for `/private/var`), so a lexical
+    //      prefix test would refuse a file inside the context.
     //   2. Canonical (resolves symlinks via the filesystem) — a symlink that
-    //      lives inside the workspace but points outside passes the lexical
+    //      lives inside the root but points outside passes the lexical
     //      check, so `open` would follow it out of the sandbox (#2242). The
     //      canonical gate rejects targets whose *real* path escapes the root.
     // The canonical path the second gate checked is the only one any mode
     // opens, so check and use name the same file.
-    let target = match workspace_root {
-        Some(root) => {
-            let p = std::path::Path::new(path);
-            let absolute = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.join(p)
-            };
-            if !normalize_path(&absolute).starts_with(root) {
-                log::warn!(
-                    "OpenArtifact: pane {sender_pane_id} rejected — path {path:?} outside \
-                     workspace {root:?}"
-                );
-                return None;
-            }
-            let checked = canonicalize_existing_prefix(&absolute);
-            if !within_canonical_root(root, &checked) {
-                log::warn!(
-                    "OpenArtifact: pane {sender_pane_id} rejected — {path:?} resolves to \
-                     {checked:?} outside workspace {root:?}"
-                );
-                return None;
-            }
-            checked
-        }
-        None => std::path::PathBuf::from(path),
+    let Some(scope) = scope else {
+        return Some(std::path::PathBuf::from(path));
     };
-    Some(target)
+    let root = scope.root();
+    let p = std::path::Path::new(path);
+    let absolute = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
+    if matches!(scope, ArtifactScope::Workspace(_)) && !normalize_path(&absolute).starts_with(root)
+    {
+        log::warn!(
+            "OpenArtifact: pane {sender_pane_id} rejected — path {path:?} outside root {root:?}"
+        );
+        return None;
+    }
+    let checked = canonicalize_existing_prefix(&absolute);
+    if !within_canonical_root(root, &checked) {
+        log::warn!(
+            "OpenArtifact: pane {sender_pane_id} rejected — {path:?} resolves to {checked:?} \
+             outside root {root:?}"
+        );
+        return None;
+    }
+    Some(checked)
 }
 
 /// True when an already-canonical `checked` path stays inside the

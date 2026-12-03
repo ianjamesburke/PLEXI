@@ -903,6 +903,18 @@ impl PlexiApp {
                     }
                 }
                 ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
+                ViewCommand::ShowActions {
+                    pane_id: Some(pane_id),
+                    at,
+                    set,
+                } => self.open_actions_menu(
+                    pane_id,
+                    crate::app::actions_menu::MenuRoute::Pointer,
+                    Some((at, set)),
+                ),
+                ViewCommand::ShowActions { pane_id: None, .. } => {
+                    log::warn!("actions_menu: right-click request missing source pane")
+                }
                 // Capability-gated pane read/control request from a PGAP plugin
                 // (stint 0013/0014). routing.rs already checked panes.read /
                 // panes.control; execute it through the same handler CLI
@@ -1051,6 +1063,11 @@ impl PlexiApp {
                                 sender_pane_id,
                                 cwd
                             );
+                            self.attention_queue.transient_hint = Some((
+                                "No terminal to change: this view was not opened beside one."
+                                    .to_owned(),
+                                std::time::Instant::now(),
+                            ));
                         }
                     }
                 }
@@ -1276,8 +1293,9 @@ impl PlexiApp {
                     sender_pane_id,
                     path,
                     mode,
+                    origin,
                 } => {
-                    self.dispatch_open_artifact(sender_pane_id, path, mode);
+                    self.dispatch_open_artifact(sender_pane_id, path, mode, origin);
                 }
                 ViewCommand::QueryContextState {
                     sender_pane_id,
@@ -1470,6 +1488,13 @@ impl PlexiApp {
                             pane_id: Some(pane_id),
                         });
                     }
+                    ViewCommand::ShowActions { at, set, .. } => {
+                        deferred.push(ViewCommand::ShowActions {
+                            pane_id: Some(pane_id),
+                            at,
+                            set,
+                        });
+                    }
                     ViewCommand::Fleet(_)
                     | ViewCommand::SetExplorerPrefs(_)
                     | ViewCommand::ToolResult { .. } => deferred.push(cmd),
@@ -1535,11 +1560,28 @@ impl PlexiApp {
                     // Stamp the real id here so `open_text_file_in_split` anchors
                     // the editor on the requesting pane instead of logging
                     // "anchor pane 0 not found".
+                    //
+                    // The input origin is stamped here too, from the frame
+                    // that carried the input: a view only ever emits the
+                    // narrow placeholder (stint 1979).
                     ViewCommand::OpenArtifact { path, mode, .. } => {
+                        // A view queues from `ui`; this drain is the next
+                        // pass, so the frame that carried the input is the
+                        // previous one. Either frame being injected is enough
+                        // to narrow the open.
+                        let origin =
+                            if self.synthetic_input_frame || self.prior_frame_synthetic_input {
+                                plexi_host_model::picker::InputOrigin::Synthetic(
+                                    self.synthetic_input_pane,
+                                )
+                            } else {
+                                plexi_host_model::picker::InputOrigin::Human
+                            };
                         deferred.push(ViewCommand::OpenArtifact {
                             sender_pane_id: pane_id,
                             path,
                             mode,
+                            origin,
                         });
                     }
                     // Every SDK bridge that constructs these emits a

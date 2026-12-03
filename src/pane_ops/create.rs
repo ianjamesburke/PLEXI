@@ -2009,9 +2009,32 @@ impl PlexiApp {
         hint: Option<&str>,
         share: Option<f32>,
     ) {
+        self.open_builtin_view_pane_in(
+            self.active_window,
+            app,
+            permissions,
+            workspace_root,
+            group,
+            hint,
+            share,
+        );
+    }
+
+    /// [`Self::open_builtin_view_pane`] placed in `window`, not the active one.
+    #[expect(clippy::too_many_arguments, reason = "mirrors open_builtin_view_pane plus the window")]
+    pub(crate) fn open_builtin_view_pane_in(
+        &mut self,
+        window: usize,
+        app: Box<dyn View>,
+        permissions: crate::app::permissions::PluginPermissions,
+        workspace_root: PathBuf,
+        group: Option<String>,
+        hint: Option<&str>,
+        share: Option<f32>,
+    ) {
         if let Err(reason) = self.open_builtin_view_pane_at(
             BuiltinPlacement {
-                window: self.active_window,
+                window,
                 hint,
                 share,
             },
@@ -3113,30 +3136,27 @@ impl PlexiApp {
         Ok((new_id, target_ctx_id))
     }
 
-    /// Toggle the file browser: if the focused pane has a file browser open,
-    /// close it. Otherwise, open one.
+    /// Cmd+E: one persistent Explorer per context. When the active context
+    /// already has one, focus it; otherwise open it as a right split beside
+    /// the focused pane, at that pane's terminal directory. The Explorer is
+    /// closed only by the host's close-pane command.
     pub(crate) fn open_file_browser(&mut self) {
         if self.plugin_blocked("file_browser") {
             return;
         }
-        // Check if the focused pane (or its linked view pane above) already has
-        // a file browser open. If so, close it.
-        let ctx = &self.windows[self.active_window];
-        if let Some(focused) = ctx.focused_pane {
-            if let Some(egui_tiles::Tile::Pane(pane_id)) = ctx.tree.tiles.get(focused) {
-                let pane_id = *pane_id;
-                if let Some(pane) = ctx.panes.get(&pane_id) {
-                    if let Some(a) = pane.as_view() {
-                        if a.runtime.type_id() == "file_browser" {
-                            self.close_focused_view();
-                            return;
-                        }
-                    }
-                }
-            }
+        let active = self.active_window;
+        let context_id = self.windows[active].context_id;
+        if let Some((win_idx, slot, overlay_depth)) =
+            self.locate_view_instance("file_browser", Some(context_id), OriginQuery::Builtin)
+        {
+            log::info!(
+                "file_browser: Cmd+E focuses the existing Explorer pane={slot} context={context_id}"
+            );
+            self.reveal_and_focus_instance(win_idx, slot, overlay_depth);
+            return;
         }
 
-        // Bind the invoking pane and its owning context before opening the overlay.
+        let ctx = &self.windows[active];
         let caller = ctx
             .focused_pane
             .and_then(|tile| ctx.find_first_pane_in(tile))
@@ -3144,22 +3164,28 @@ impl PlexiApp {
                 Some(egui_tiles::Tile::Pane(id)) => Some(*id),
                 _ => None,
             });
-        let cwd = self.file_browser_start_directory(caller, ctx.context_id);
-
-        let app: Box<dyn View> = Box::new(
-            crate::file_browser::FileBrowserView::with_prefs(cwd.clone(), &self.explorer_prefs),
-        );
-
-        // Track only the invoking terminal, including its overlay replacement.
-        let perms = crate::app::permissions::PluginPermissions::builtin();
-        self.open_builtin_view_pane(
+        let cwd = self.file_browser_start_directory(caller, context_id);
+        let app: Box<dyn View> = Box::new(crate::file_browser::FileBrowserView::with_prefs(
+            cwd.clone(),
+            &self.explorer_prefs,
+        ));
+        match self.open_builtin_view_pane_at(
+            BuiltinPlacement {
+                window: active,
+                hint: Some("split_right"),
+                share: None,
+            },
             app,
-            perms,
-            cwd,
+            crate::app::permissions::PluginPermissions::builtin(),
+            cwd.clone(),
             Some(FILE_BROWSER_CWD_GROUP.to_string()),
-            Some("overlay"),
-            None,
-        );
+        ) {
+            Ok(pane) => log::info!(
+                "file_browser: Cmd+E opened Explorer pane={pane} as a right split of caller={caller:?} context={context_id} cwd={}",
+                cwd.display()
+            ),
+            Err(reason) => log::info!("file_browser: Cmd+E did not open the Explorer: {reason}"),
+        }
     }
 
     /// Fresh Explorer launches follow the invoking live terminal's current cwd.

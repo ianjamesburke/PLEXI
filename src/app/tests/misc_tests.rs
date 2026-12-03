@@ -674,7 +674,12 @@ fn file_handler_config_routes_extension_to_plugin() {
     let path = dir.path().join("note.md");
     std::fs::write(&path, "# note").expect("write note");
     let path = path.to_string_lossy().to_string();
-    app.dispatch_open_artifact(0, path, plexi_protocol::ArtifactOpenMode::OpenInPane);
+    app.dispatch_open_artifact(
+        0,
+        path,
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
     app.wait_for_file_opens_for_test();
 
     let panes_after: usize = app.windows.iter().map(|w| w.panes.len()).sum();
@@ -717,7 +722,12 @@ fn stable_routes_only_images_to_native_viewer_apps() {
         std::fs::write(&path, b"media bytes").expect("write media");
         let path = path.to_string_lossy().to_string();
 
-        app.dispatch_open_artifact(0, path, plexi_protocol::ArtifactOpenMode::OpenInPane);
+        app.dispatch_open_artifact(
+            0,
+            path,
+            plexi_protocol::ArtifactOpenMode::OpenInPane,
+            plexi_host_model::picker::InputOrigin::Synthetic(None),
+        );
         app.wait_for_file_opens_for_test();
 
         let panes_after: usize = app.windows.iter().map(|w| w.panes.len()).sum();
@@ -754,6 +764,7 @@ fn explorer_media_viewer_close_returns_focus_and_preserves_selection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let selected_path = dir.path().join("photo.png");
     std::fs::write(&selected_path, b"not decoded in this test").expect("write image");
+    app.set_context_root(dir.path().to_path_buf(), None);
 
     let browser: Box<dyn crate::app::view_trait::View> = Box::new(
         crate::file_browser::FileBrowserView::new(dir.path().to_path_buf()),
@@ -784,6 +795,7 @@ fn explorer_media_viewer_close_returns_focus_and_preserves_selection() {
         browser_pane_id,
         selected_path.to_string_lossy().to_string(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     app.wait_for_file_opens_for_test();
 
@@ -1360,15 +1372,24 @@ fn file_browser_fresh_open_tracks_terminal_cd() {
         );
         h.app.open_file_browser();
         h.run_frames(3);
-        // Overlay replacement retains the invoking terminal slot. The harness
-        // seed is also a FileBrowser runtime, so never pick an arbitrary runtime.
-        let browser = h.app.windows[0].panes[&terminal].as_view().unwrap();
-        assert_eq!(browser.manifest_id, "file_browser");
+        // The Explorer opens as its own split pane beside the terminal. The
+        // harness seed is also a FileBrowser runtime, so match the manifest.
+        let (explorer, browser) = h.app.windows[0]
+            .panes
+            .iter()
+            .find_map(|(id, pane)| {
+                pane.as_view()
+                    .filter(|v| v.manifest_id == "file_browser")
+                    .map(|v| (*id, v))
+            })
+            .expect("Explorer pane");
+        assert_ne!(explorer, terminal, "a split, not an overlay");
         assert_eq!(
             browser.workspace_root.canonicalize().unwrap(),
             directory.canonicalize().unwrap()
         );
-        h.app.open_file_browser(); // focused Explorer toggles closed, restoring the terminal
+        // Closing is the host's close-pane command; the next Cmd+E opens fresh.
+        h.app.close_pane_by_id(explorer);
         h.focus_pane(terminal);
     }
 }
@@ -1711,6 +1732,7 @@ fn file_browser_explicit_directory_artifact_keeps_requested_root() {
                     sender,
                     directory.display().to_string(),
                     plexi_protocol::ArtifactOpenMode::OpenInPane,
+                    plexi_host_model::picker::InputOrigin::Synthetic(None),
                 );
                 h.app.wait_for_file_opens_for_test();
             }

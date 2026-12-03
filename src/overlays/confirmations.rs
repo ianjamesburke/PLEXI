@@ -31,7 +31,7 @@ impl PlexiApp {
     fn draw_quit_save_failure(&mut self, ctx: &egui::Context, cause: &str) {
         let actions = quit_save_failure_actions();
         let response = quit_save_failure_modal(&actions)
-            .destructive_input(self.synthetic_input_frame, "quit_save_failure")
+            .destructive_input(self.synthetic_input_frame)
             .show(ctx, &self.colors, |ui| {
                 crate::ui::typography::caption(ui, cause, &self.colors);
                 crate::ui::typography::caption(
@@ -101,13 +101,7 @@ impl PlexiApp {
                         crate::app::FocusKind::ConfirmClose,
                     ),
                 ))
-                .destructive_input(
-                    self.synthetic_input_frame,
-                    (
-                        agents_quit,
-                        self.pane_close_dialog.as_ref().map(|target| target.pane),
-                    ),
-                )
+                .destructive_input(self.synthetic_input_frame)
                 .width(super::MODAL_WIDTH)
                 .show(ctx, &self.colors, |ui| {
                     crate::ui::typography::caption(
@@ -128,7 +122,7 @@ impl PlexiApp {
             self.resolve_quit_confirmation(confirmed);
         } else if confirmed {
             // Taken first: a batch installs the next pane's target, which
-            // must survive to name that dialog and key its own arm delay.
+            // must survive to name that dialog.
             let asked = self.pane_close_dialog.take();
             if !self.confirm_close_batch_pane() {
                 self.confirm_single_close(asked);
@@ -228,7 +222,7 @@ impl PlexiApp {
                         crate::app::FocusKind::ContextCloseConfirm,
                     ),
                 ))
-                .destructive_input(self.synthetic_input_frame, state.context_id)
+                .destructive_input(self.synthetic_input_frame)
                 .width(super::MODAL_WIDTH)
                 .show(ctx, &colors, |ui| {
                     for item in &state.items {

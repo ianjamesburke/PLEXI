@@ -1273,7 +1273,7 @@ fn parse_size(raw: &str) -> Option<(u32, u32)> {
 }
 
 /// The line printed for a declared command. The palette offers it only while
-/// the plugin has a view open (`context_plugin_commands`).
+/// the plugin has a view open (`context_view_commands`).
 fn command_line(command: &crate::app::registry::CommandDeclaration) -> String {
     format!(
         "✓ command — {} → {} (in the command palette while this plugin has a view open)",

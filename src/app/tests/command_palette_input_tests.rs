@@ -764,7 +764,13 @@ fn command_palette_saved_command_collects_its_argument_before_running() {
     let form = picker
         .form()
         .expect("Enter moved into the command's fields");
-    assert_eq!(form.labels(), ["Argument 1"]);
+    assert_eq!(
+        form.fields()
+            .iter()
+            .map(|field| field.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Argument 1"]
+    );
     assert_eq!(picker.query(), "greet", "the query is kept");
 
     deliver(
@@ -881,7 +887,13 @@ fn command_palette_argument_fields_step_forward_and_back() {
             .picker(PickerId::Palette)
             .expect("palette picker");
         let form = picker.form().expect("fields stay open until the last one");
-        assert_eq!(form.labels(), ["first", "second"]);
+        assert_eq!(
+            form.fields()
+                .iter()
+                .map(|field| field.label.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
         assert_eq!(form.values(), ["one", ""]);
         assert_eq!(form.focused(), 1, "Enter moved to the next field");
     }

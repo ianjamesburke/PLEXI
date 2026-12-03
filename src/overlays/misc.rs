@@ -174,6 +174,7 @@ impl PlexiApp {
                             ui.set_width(column_width);
                             shortcut_section(ui, "PLUGINS & TOOLS", &[
                                 (&[ToggleCommandPalette], None),
+                                (&[ShowActions], Some("Actions for the selection")),
                                 (&[OpenFileBrowser], None),
                                 (&[OpenQuickNote], None),
                                 (&[OpenNotesPicker], None),

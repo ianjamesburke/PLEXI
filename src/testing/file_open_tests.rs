@@ -568,6 +568,7 @@ fn open_artifact_checks_and_opens_the_root_joined_path_from_a_background_window(
         sender,
         "../escape.md".into(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     h.app.wait_for_file_opens_for_test();
     assert_eq!(pane_count(&h), before, "a path outside the root is refused");
@@ -576,6 +577,7 @@ fn open_artifact_checks_and_opens_the_root_joined_path_from_a_background_window(
         sender,
         "inside.md".into(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     h.app.wait_for_file_opens_for_test();
     let editor = h
@@ -634,6 +636,12 @@ fn second_context(h: &mut HostHarness) -> (tempfile::TempDir, PaneId) {
 
 /// Register a plugin in the caller context's registry from a real manifest.
 fn install_plugin(h: &mut HostHarness, id: &str, extra: &str) -> tempfile::TempDir {
+    let root = h.app.router.get(0).root.clone();
+    install_plugin_at(h, &root, id, extra)
+}
+
+/// Like [`install_plugin`], registered for the context rooted at `root`.
+fn install_plugin_at(h: &mut HostHarness, root: &Path, id: &str, extra: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let global = tmp.path().join("global-apps");
     let dir = global.join(id);
@@ -649,9 +657,71 @@ fn install_plugin(h: &mut HostHarness, id: &str, extra: &str) -> tempfile::TempD
     let registry = crate::app::registry::PluginRegistry::load_with_global(tmp.path(), &global);
     assert!(registry.get(id).is_some(), "{id} loads");
     h.trust_plugin_folder(&global);
-    let root = h.app.router.get(0).root.clone();
-    h.app.registries.set_view_for_test(&root, registry);
+    h.app.registries.set_view_for_test(root, registry);
     tmp
+}
+
+/// Panes of `type_id` per window.
+fn views_per_window(h: &HostHarness, type_id: &str) -> Vec<usize> {
+    h.app
+        .windows
+        .iter()
+        .map(|w| {
+            w.panes
+                .values()
+                .filter(|p| p.as_view().is_some_and(|v| v.runtime.type_id() == type_id))
+                .count()
+        })
+        .collect()
+}
+
+/// Stint 1672: a directory opened from an Explorer in a background window
+/// lands a browser in that Explorer's window, not the active one.
+#[test]
+fn explorer_directory_open_lands_in_the_requesters_window() {
+    let mut h = HostHarness::new();
+    let (root_b, explorer) = second_context(&mut h);
+    std::fs::create_dir(root_b.path().join("sub")).unwrap();
+    assert_eq!(h.app.active_window, 0);
+    let before = views_per_window(&h, "file_browser");
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root_b.path().join("sub").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
+    h.app.wait_for_file_opens_for_test();
+
+    let after = views_per_window(&h, "file_browser");
+    assert_eq!(after[1], before[1] + 1, "the new browser is in window B");
+    assert_eq!(after[0], before[0], "the active window gained nothing");
+    assert_eq!(h.app.active_window, 0, "the active window is untouched");
+}
+
+/// Stint 1672: a plugin handler opened from an Explorer in a background
+/// window lands in that Explorer's window, not the active one.
+#[test]
+fn explorer_plugin_handler_open_lands_in_the_requesters_window() {
+    let mut h = HostHarness::new();
+    let (root_b, explorer) = second_context(&mut h);
+    let _plugin = install_plugin_at(&mut h, root_b.path(), "image-viewer", "");
+    std::fs::write(root_b.path().join("a.png"), b"png").unwrap();
+    assert_eq!(h.app.active_window, 0);
+    let before: Vec<usize> = h.app.windows.iter().map(|w| w.panes.len()).collect();
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root_b.path().join("a.png").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
+    h.app.wait_for_file_opens_for_test();
+
+    let after: Vec<usize> = h.app.windows.iter().map(|w| w.panes.len()).collect();
+    assert_eq!(after[1], before[1] + 1, "the viewer is in window B");
+    assert_eq!(after[0], before[0], "the active window gained nothing");
+    assert_eq!(h.app.active_window, 0, "the active window is untouched");
 }
 
 /// Finding 1: OpenArtifact authorizes the canonical path and opens exactly
@@ -671,6 +741,7 @@ fn open_artifact_opens_the_canonical_file_it_checked() {
         sender,
         "sub/../x.md".into(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     h.app.wait_for_file_opens_for_test();
     let editor = h
@@ -687,6 +758,60 @@ fn open_artifact_opens_the_canonical_file_it_checked() {
     let (path, text) = editor_buffer(&mut h, editor);
     assert_eq!(text, "canonical");
     assert_eq!(path, root.join("a/x.md").canonicalize().unwrap());
+}
+
+/// An Explorer open runs `file.open`'s context rules (stint 1965 item 1): a
+/// file under a nested context is refused like `plexi open` refuses it, and
+/// the context's own files open.
+#[test]
+fn explorer_open_artifact_refuses_a_nested_context_like_plexi_open() {
+    let mut h = HostHarness::new();
+    let root = h.workspace_root().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("n.md"), "nested").unwrap();
+    std::fs::write(root.join("ok.md"), "ok").unwrap();
+    h.app.router.push(crate::host::context::Context {
+        name: "Nested".into(),
+        root: nested.clone(),
+        description: None,
+        context_id: h.app.windows[0].context_id + 2_000,
+        parent_id: None,
+        depth: 1,
+        parked: false,
+    });
+    h.app.open_builtin_view_pane(
+        Box::new(crate::file_browser::FileBrowserView::new(root.clone())),
+        crate::app::permissions::PluginPermissions::builtin(),
+        root.clone(),
+        None,
+        None,
+        None,
+    );
+    let explorer = h.app.windows[0]
+        .panes
+        .iter()
+        .find_map(|(id, pane)| (pane.as_view()?.runtime.type_id() == "file_browser").then_some(*id))
+        .expect("explorer");
+
+    let before = pane_count(&h);
+    h.app.dispatch_open_artifact(
+        explorer,
+        nested.join("n.md").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
+    h.app.wait_for_file_opens_for_test();
+    assert_eq!(pane_count(&h), before, "a nested context's file is refused");
+
+    h.app.dispatch_open_artifact(
+        explorer,
+        root.join("ok.md").display().to_string(),
+        plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
+    );
+    h.app.wait_for_file_opens_for_test();
+    assert_eq!(pane_count(&h), before + 1, "the context's own file opens");
 }
 
 /// Finding 2: the canonical target must be inside the calling pane's
@@ -928,6 +1053,7 @@ fn explorer_falls_through_a_failed_manifest_handler_to_the_editor() {
         sender,
         "notes.md".into(),
         plexi_protocol::ArtifactOpenMode::OpenInPane,
+        plexi_host_model::picker::InputOrigin::Synthetic(None),
     );
     h.app.wait_for_file_opens_for_test();
     let editor = h
@@ -1489,5 +1615,160 @@ fn a_builtin_placement_failure_reaches_file_open_with_its_reason() {
         );
         assert_eq!(pane_count(&h), panes, "{placement:?}");
         assert_eq!(h.app.windows.len(), windows, "{placement:?}");
+    }
+}
+
+/// Stint 1979: the Explorer's open is the person's own act. A file in a
+/// nested workspace under the context root opens on real input; injected
+/// input and every other caller keep the full scope check.
+mod person_open {
+    use super::*;
+    use crate::workspace::secrets;
+
+    struct Fixture {
+        h: HostHarness,
+        root: PathBuf,
+        explorer: PaneId,
+    }
+
+    /// A context rooted at a temp folder, a nested workspace under it (its own
+    /// channel folder) holding `n.md`, and an Explorer showing that folder.
+    fn fixture() -> Fixture {
+        let mut h = HostHarness::new();
+        let root = h.workspace_root().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir_all(nested.join(crate::config::workspace_channel_dir())).unwrap();
+        std::fs::write(nested.join("n.md"), "nested").unwrap();
+        h.app.open_builtin_view_pane(
+            Box::new(crate::file_browser::FileBrowserView::new(nested)),
+            crate::app::permissions::PluginPermissions::builtin(),
+            root.clone(),
+            None,
+            None,
+            None,
+        );
+        let explorer = h.app.windows[0]
+            .panes
+            .iter()
+            .find_map(|(id, pane)| {
+                (pane.as_view()?.runtime.type_id() == "file_browser").then_some(*id)
+            })
+            .expect("explorer");
+        h.focus_pane(explorer);
+        h.run_frames(3);
+        Fixture { h, root, explorer }
+    }
+
+    fn editors(h: &HostHarness) -> usize {
+        h.app
+            .windows
+            .iter()
+            .flat_map(|w| w.panes.values())
+            .filter(|p| {
+                p.as_view()
+                    .is_some_and(|v| v.runtime.type_id() == "text-editor")
+            })
+            .count()
+    }
+
+    fn outside_notice(f: &mut Fixture) -> bool {
+        let view = f.h.app.windows[0]
+            .panes
+            .get_mut(&f.explorer)
+            .and_then(|p| p.as_view_mut())
+            .expect("explorer view");
+        let ViewRuntime::Builtin(app) = &mut view.runtime else {
+            panic!("explorer is a builtin view");
+        };
+        app.as_any_mut()
+            .downcast_mut::<crate::file_browser::FileBrowserView>()
+            .expect("file browser")
+            .outside_notice_shown()
+    }
+
+    fn settle(f: &mut Fixture) {
+        f.h.run_frames(4);
+        f.h.app.wait_for_file_opens_for_test();
+        f.h.run_frames(2);
+    }
+
+    #[test]
+    fn a_real_enter_opens_a_file_in_a_nested_workspace() {
+        let mut f = fixture();
+        let before = editors(&f.h);
+        f.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        settle(&mut f);
+        assert_eq!(editors(&f.h), before + 1, "the editor opened");
+        assert!(!outside_notice(&mut f));
+    }
+
+    #[test]
+    fn a_synthetic_enter_is_refused_in_a_nested_workspace() {
+        let mut f = fixture();
+        let before = editors(&f.h);
+        f.h.inject_socket(
+            HostRequest::KeyPane {
+                pane_id: f.explorer,
+                key: "enter".into(),
+                response_file: None,
+            },
+            Some(PeerWitness::capture(std::process::id())),
+        );
+        settle(&mut f);
+        assert_eq!(editors(&f.h), before, "injected input opens nothing");
+        assert!(outside_notice(&mut f), "the Explorer shows its notice");
+    }
+
+    #[test]
+    fn a_synthetic_host_key_enter_is_refused_in_a_nested_workspace() {
+        let mut f = fixture();
+        let before = editors(&f.h);
+        f.h.inject_socket(
+            HostRequest::HostKey {
+                key: "enter".into(),
+                response_file: String::new(),
+            },
+            Some(PeerWitness::capture(std::process::id())),
+        );
+        settle(&mut f);
+        assert_eq!(editors(&f.h), before, "injected input opens nothing");
+    }
+
+    #[test]
+    fn a_real_open_outside_the_root_is_still_refused() {
+        let mut f = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().canonicalize().unwrap().join("o.md");
+        std::fs::write(&file, "o").unwrap();
+        let before = editors(&f.h);
+        f.h.app.synthetic_input_frame = false;
+        f.h.app.dispatch_open_artifact(
+            f.explorer,
+            file.display().to_string(),
+            plexi_protocol::ArtifactOpenMode::OpenInPane,
+            plexi_host_model::picker::InputOrigin::Human,
+        );
+        f.h.app.wait_for_file_opens_for_test();
+        assert_eq!(editors(&f.h), before);
+        assert!(f.root.is_dir());
+    }
+
+    #[test]
+    fn a_real_open_under_a_nested_folder_secret_is_still_refused() {
+        let _on =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
+        let mut f = fixture();
+        let nested = f.root.join("nested");
+        let name = format!("HIDDEN_{}", uuid::Uuid::new_v4().simple());
+        let host = crate::broker::custody::TEST_HOST;
+        secrets::set_folder_secret(secrets::folder_store(host), &name, &nested, "fixture").unwrap();
+        let before = editors(&f.h);
+        f.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        settle(&mut f);
+        let opened = editors(&f.h);
+        let notice = outside_notice(&mut f);
+        secrets::remove_folder_secret(secrets::folder_store(host), &name, &nested).unwrap();
+        assert_eq!(opened, before, "a folder secret still isolates the file");
+        assert!(notice);
     }
 }

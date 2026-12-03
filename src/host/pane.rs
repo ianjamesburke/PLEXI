@@ -2631,6 +2631,15 @@ impl ViewRuntime {
         }
     }
 
+    /// Where the actions menu opens for the keyboard route, and which
+    /// commands it lists.
+    pub fn keyboard_actions_menu(&self) -> Option<(egui::Pos2, crate::host::keys::ViewCommandSet)> {
+        match self {
+            ViewRuntime::Builtin(app) => app.keyboard_actions_menu(),
+            ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,
+        }
+    }
+
     pub fn captures_editor_shortcuts(&self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.captures_editor_shortcuts(),
@@ -3048,6 +3057,13 @@ impl ViewRuntime {
         }
     }
 
+    /// Show a built-in view the root of its context ([`View::show_context_root`]).
+    pub(crate) fn show_context_root(&mut self, root: Option<&std::path::Path>) {
+        if let ViewRuntime::Builtin(app) = self {
+            app.show_context_root(root);
+        }
+    }
+
     pub(crate) fn sync_change_set(&mut self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.sync_change_set(),
@@ -3142,6 +3158,14 @@ impl ViewRuntime {
             ViewRuntime::Builtin(app) => app.rename_seed(),
             ViewRuntime::Python(_) => None,
             ViewRuntime::Wasm(_) => None,
+        }
+    }
+
+    /// See [`crate::app::view_trait::View::take_renamed_from`].
+    pub fn take_renamed_from(&mut self) -> Option<String> {
+        match self {
+            ViewRuntime::Builtin(app) => app.take_renamed_from(),
+            ViewRuntime::Python(_) | ViewRuntime::Wasm(_) => None,
         }
     }
 
