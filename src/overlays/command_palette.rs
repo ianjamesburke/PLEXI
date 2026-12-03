@@ -4985,6 +4985,29 @@ default = true
         assert_eq!(view_title(&on_load, b).as_deref(), Some("Ready"), "on_load follows to b");
     }
 
+    /// Review 3 of PR 3495: an `on_load` step's own `--on-load` steps move
+    /// focus to C; when they finish, the enclosing `on_load` steps act for C
+    /// too, not for the pane the step opened.
+    #[test]
+    fn on_load_resumes_on_the_pane_its_nested_on_load_moved_focus_to() {
+        let mut h = crate::testing::HostHarness::new();
+        let (a, c) = side_by_side(&mut h);
+        let before = open_panes(&h);
+        run_steps_then_on_load(
+            &mut h,
+            vec!["pane name Start".into()],
+            vec![
+                format!("pane new --tab --on-load 'pane focus {c}'"),
+                "pane name Ready".into(),
+            ],
+        );
+        let opened = new_pane(&h, &before);
+        assert!(h.app.command_toasts.get("follow").is_none(), "{:?}", h.app.command_toasts.get("follow"));
+        assert_eq!(view_title(&h, a).as_deref(), Some("Start"));
+        assert_eq!(view_title(&h, c).as_deref(), Some("Ready"));
+        assert_ne!(pane_title(&h, opened).as_deref(), Some("Ready"));
+    }
+
     fn pane_title(h: &crate::testing::HostHarness, pane: u64) -> Option<String> {
         match h.app.windows.iter().find_map(|window| window.panes.get(&pane))? {
             crate::host::pane::Pane::Terminal(terminal) => terminal.name.clone(),

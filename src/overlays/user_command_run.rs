@@ -435,7 +435,15 @@ impl UserCommandRun {
                         anchored: false,
                         after: AfterFrame::Finish,
                     }),
-                    Some(AfterFrame::ParentStep) => exit = Some(StepExit::ok()),
+                    Some(AfterFrame::ParentStep) => {
+                        // An enclosing `on_load` frame resumes where the
+                        // nested steps left focus; main steps stay anchored.
+                        let pane = self.pane;
+                        if let Some(parent) = self.frames.last_mut().filter(|f| !f.anchored) {
+                            parent.pane = pane;
+                        }
+                        exit = Some(StepExit::ok());
+                    }
                     Some(AfterFrame::Finish) | None => return Next::Finished(report),
                 }
                 continue;
