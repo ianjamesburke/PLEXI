@@ -30,9 +30,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directory name shared by both tiers. Renamed from `app_states` once, by
-/// `plugin_state_migration` (stint 1864); do not rename it again — one migration
-/// of a user-data address is enough.
+/// The directory name shared by both tiers. Do not rename it: user-data
+/// directory names are addresses.
 const PLUGIN_STATES_DIR: &str = "plugin_states";
 
 /// The directory name holding kept notes in either tier. Same no-rename rule as

@@ -36,9 +36,7 @@ Three rules follow from the table, and each one has been violated at least once:
 
 Add a `UserDataKind` variant and route every path through `user_data_dir`. Do not
 build a parallel resolver, and do not rename an existing kind's directory — those
-names are user-data addresses. The one exception took a one-time migration
-(`plugin_state_migration.rs`, `app_states` to `plugin_states`) shipped to every
-channel on the same day. `assert_within_scope` is kind-aware and must be
+names are user-data addresses. `assert_within_scope` is kind-aware and must be
 called before any write: it rejects a symlinked `.plexi/` or `<kind>/` that would
 redirect writes outside the scope.
 

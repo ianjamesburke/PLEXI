@@ -4,8 +4,7 @@
 //! including between the revision check and atomic rename.
 
 use super::state_scope::{
-    assert_within_scope, resolve_existing_prefix, state_file, user_data_dir, StateScope,
-    UserDataKind,
+    assert_within_scope, resolve_existing_prefix, state_file, StateScope, UserDataKind,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
@@ -74,24 +73,15 @@ pub(crate) struct PluginState {
 }
 
 impl PluginState {
-    /// Resolve `plugin_id`'s state file in `scope`. The first resolve in a
-    /// tier runs the one `app_states` → `plugin_states` migration there, so
-    /// nothing ever reads plugin state before its folder is migrated.
+    /// Resolve `plugin_id`'s state file in `scope`.
     pub(crate) fn resolve(
         scope: StateScope,
         plugin_id: &str,
         context_root: &Path,
     ) -> Result<Self, String> {
         let path = state_file(scope, plugin_id, context_root)?;
-        // Scope check first: migration writes, and a symlinked `.plexi` or
-        // `plugin_states` must be refused before anything is written through it.
         let directory =
             assert_within_scope(&path, scope, UserDataKind::PluginStates, context_root)?;
-        if let Some(plexi_dir) =
-            user_data_dir(scope, UserDataKind::PluginStates, context_root).parent()
-        {
-            super::plugin_state_migration::migrate(plexi_dir)?;
-        }
         Ok(Self {
             path,
             scope,
@@ -437,22 +427,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resolve_refuses_a_symlinked_scope_directory_before_migrating() {
+    fn resolve_refuses_a_symlinked_plugin_states_dir() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let plexi = root.path().join(".plexi");
-        fs::create_dir_all(plexi.join("app_states")).unwrap();
-        fs::write(plexi.join("app_states/x.json"), b"{}").unwrap();
+        fs::create_dir_all(&plexi).unwrap();
         std::os::unix::fs::symlink(outside.path(), plexi.join("plugin_states")).unwrap();
 
         assert!(PluginState::resolve(StateScope::Context, "x", root.path()).is_err());
         assert!(
             fs::read_dir(outside.path()).unwrap().next().is_none(),
             "nothing may be written through the symlink"
-        );
-        assert!(
-            plexi.join("app_states/x.json").exists(),
-            "the old folder must stay in place"
         );
     }
 

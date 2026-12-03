@@ -1102,27 +1102,6 @@ mod tests {
         );
     }
 
-    /// Stint 1864: `get` in a context still holding old Markdown state runs
-    /// the migration first and prints JSON.
-    #[test]
-    fn get_migrates_old_markdown_state_and_reads_json() {
-        let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
-        let root = tempdir().expect("context root");
-        let old = root.path().join(".plexi/app_states");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("test.state.md"), "- [ ] buy milk\n").unwrap();
-        with_context_root(root.path(), || {
-            let resolved =
-                resolve("test.state", None, &registry, OutputMode::Text).expect("resolves");
-            let (document, _) = read_document(&resolved).expect("reads");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&document).unwrap(),
-                serde_json::json!({ "document": "- [ ] buy milk\n" })
-            );
-        });
-        assert!(!old.exists(), "the old folder moved into the backup");
-    }
-
     #[test]
     fn a_symlinked_plugin_states_dir_is_refused() {
         let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));

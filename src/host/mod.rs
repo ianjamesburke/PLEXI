@@ -37,7 +37,6 @@ pub(crate) mod plugin_admission;
 pub(crate) mod plugin_ai_query;
 pub(crate) mod plugin_failure;
 pub(crate) mod plugin_state;
-mod plugin_state_migration;
 pub mod plugin_timeline;
 pub(crate) mod resource_leases;
 pub mod scheduler;
