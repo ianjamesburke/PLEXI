@@ -15581,27 +15581,29 @@ mod pane_send_submit_tests {
         });
     }
 
-    /// Start a silent consumer without login-shell startup, prompt hooks or
-    /// completion plugins. Waiting for an echoed `stty -echo; cat` command and
-    /// then a quiet interval does not prove stty ran: the PTY can echo queued
+    /// Start a `cat > /dev/null` consumer without login-shell startup, prompt
+    /// hooks or completion plugins, with the PTY's own echo on or off. Typing
+    /// `cat > /dev/null` into a real shell and waiting for its echo plus a
+    /// quiet interval does not prove the command ran: the PTY echoes queued
     /// input while shell startup is still blocked. Late startup output after
     /// Enter then legitimately satisfies the host's screen-change confirmation.
-    fn silent_terminal(h: &mut HostHarness, dir: &std::path::Path) -> PaneId {
+    fn consumer_terminal(h: &mut HostHarness, dir: &std::path::Path, echo: bool) -> PaneId {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let script = dir.join("silent-consumer.sh");
+        let script = dir.join("consumer.sh");
+        let stty = if echo { "echo" } else { "-echo" };
         std::fs::write(
             &script,
-            "#!/bin/sh\nset -e\nstty -echo\nprintf 'silent-consumer-ready\\n'\nexec cat > /dev/null\n",
+            format!("#!/bin/sh\nset -e\nstty {stty}\nprintf 'consumer-ready\\n'\nexec cat > /dev/null\n"),
         )
-        .expect("write silent consumer");
+        .expect("write consumer");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make silent consumer executable");
+            .expect("make consumer executable");
         let _shell = crate::host::shell::set_test_shell_override(script.to_string_lossy());
         let pane = h.add_focused_terminal();
         // This marker is emitted by the fixture only after stty succeeds; no
         // typed command can echo it before the consumer is ready.
-        wait_for_output(h, pane, "silent-consumer-ready");
+        wait_for_output(h, pane, "consumer-ready");
         settle_terminal(h, pane);
         pane
     }
@@ -15695,7 +15697,7 @@ mod pane_send_submit_tests {
     fn pane_send_submit_unconfirmed_reports_observed_input_line() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
-        let term = silent_terminal(&mut h, tmp.path());
+        let term = consumer_terminal(&mut h, tmp.path(), false);
         // The same read the host confirms against, so the assertion below is
         // about the host's own view rather than a parallel reimplementation.
         let before = h.app.pane_tail(term);
@@ -15857,13 +15859,9 @@ mod pane_send_submit_tests {
     /// accepted, and must never be reported as a confirmed submission.
     #[test]
     fn pane_send_submit_does_not_confirm_on_the_echo_of_its_own_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
         let mut h = HostHarness::new();
-        let term = h.add_focused_terminal();
-        settle_terminal(&mut h, term);
-
-        type_only(&h, term, "cat > /dev/null\n", None);
-        wait_for_output(&mut h, term, "cat > /dev/null");
-        settle_terminal(&mut h, term);
+        let term = consumer_terminal(&mut h, tmp.path(), true);
 
         let response = crate::testing::reply::expect("submit-echo-only");
         submit(&h, term, "typed-not-accepted", Some(response.clone()));
@@ -16033,7 +16031,7 @@ mod pane_send_submit_tests {
         // A shell state where nothing typed from here on ever reaches the
         // tail — the same setup `pane_send_submit_unconfirmed_reports_observed_input_line`
         // uses to prove the new shape reports this as unconfirmed.
-        let term = silent_terminal(&mut h, tmp.path());
+        let term = consumer_terminal(&mut h, tmp.path(), false);
 
         let response = crate::testing::reply::expect("pane-command-old-shape");
         type_only(&h, term, "never-ran\n", Some(response.clone()));
