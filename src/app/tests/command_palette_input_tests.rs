@@ -1012,3 +1012,227 @@ fn command_palette_worktree_command_ends_on_the_new_worktree_pane() {
         "named for the branch"
     );
 }
+
+/// Stint 1958: bind `[keys] "cmd+shift+a" = "run:<name>"` the way config
+/// load does, and return the chord's key events.
+fn bind_saved_command_chord(h: &mut HostHarness, name: &str) -> Vec<Event> {
+    let keys =
+        std::collections::HashMap::from([("cmd+shift+a".to_string(), format!("run:{name}"))]);
+    h.app.key_bindings.apply_user_keys(Some(&keys));
+    h.app.binding_table = crate::host::keys::build_binding_table(&h.app.key_bindings);
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+    vec![press(Key::A, chord), release(Key::A, chord)]
+}
+
+/// Stint 1958: a saved command whose one step writes the pane it acts for,
+/// then `|`, then `$1` when it takes an argument, to `out`. A step that
+/// reads `$1` takes an argument even without `args`, so only one with
+/// `args` reads it.
+fn write_recording_command(h: &HostHarness, name: &str, out: &std::path::Path, args: &[&str]) {
+    let first = if args.is_empty() { "" } else { "\"$1\"" };
+    let mut definition = toml::Table::from_iter([(
+        "steps".into(),
+        vec![format!(
+            "printf '%s|%s' \"$PLEXI_PANE_ID\" {first} > '{}'",
+            out.display()
+        )]
+        .into(),
+    )]);
+    if !args.is_empty() {
+        definition.insert("args".into(), args.to_vec().into());
+    }
+    h.write_saved_command_fixture(name, definition);
+}
+
+fn wait_for_output(h: &mut HostHarness, out: &std::path::Path) -> String {
+    let start = std::time::Instant::now();
+    while !out.exists() || !h.app.user_command_runs.is_empty() {
+        assert!(
+            start.elapsed()
+                < crate::testing::load_aware_timeout(std::time::Duration::from_secs(10)),
+            "the command never ran"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::read_to_string(out).unwrap()
+}
+
+/// Run frames until no saved command is queued or running.
+fn settle_commands(h: &mut HostHarness) {
+    for _ in 0..20 {
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.pending_user_commands.is_empty() && h.app.user_command_runs.is_empty());
+}
+
+/// Stint 1958: a chord on a saved command with `args` opens the Cmd+P
+/// fields form, alone (no query behind it), and Enter runs it with the typed
+/// value for the pane the chord was pressed in. Before the fix the chord ran
+/// the command at once with an empty `$1`.
+#[test]
+fn a_chord_on_a_command_with_args_opens_its_fields_and_runs_for_the_chord_pane() {
+    let mut h = HostHarness::new();
+    let chord_pane = h.add_test_pane();
+    let _other = h.add_test_pane();
+    h.focus_pane(chord_pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        !out.exists(),
+        "the chord ran the command before its fields were filled"
+    );
+    assert!(h.app.command_palette_open(), "the chord opens the palette");
+    {
+        let picker = h
+            .app
+            .host
+            .picker(PickerId::Palette)
+            .expect("palette picker");
+        let form = picker
+            .form()
+            .expect("the chord opened the command's fields");
+        assert_eq!(
+            form.fields()
+                .iter()
+                .map(|field| field.label.as_str())
+                .collect::<Vec<_>>(),
+            ["name"]
+        );
+        assert_eq!(picker.query(), "", "no query behind a chord-opened form");
+    }
+
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Enter on the last field runs and closes"
+    );
+    assert_eq!(wait_for_output(&mut h, &out), format!("{chord_pane}|Ada"));
+}
+
+/// Stint 1958: the pane the chord was pressed in closes while its form is
+/// open. Submitting refuses by name, with an info trace, and runs nothing on
+/// the pane that took focus.
+#[test]
+fn a_chord_form_refuses_when_its_pane_closed_before_submit() {
+    let capture = crate::testing::test_log::capture();
+    let mut h = HostHarness::new();
+    let chord_pane = h.add_test_pane();
+    let survivor = h.add_test_pane();
+    h.focus_pane(chord_pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+
+    h.app.close_pane_by_id(chord_pane);
+    h.run_frames(2);
+    assert!(h.app.windows[0].panes.contains_key(&survivor));
+    assert!(
+        h.app.command_palette_open(),
+        "the form outlives the pane it acts for"
+    );
+    deliver(
+        &mut h,
+        vec![
+            Event::Paste("Ada".into()),
+            press(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    settle_commands(&mut h);
+    assert!(!out.exists(), "nothing ran on any pane");
+    let hint = h
+        .app
+        .attention_queue
+        .transient_hint
+        .as_ref()
+        .map(|(hint, _)| hint.clone())
+        .expect("a named refusal hint");
+    assert!(hint.starts_with("run/greet is unavailable:"), "{hint}");
+    assert!(
+        capture
+            .lines()
+            .iter()
+            .any(|line| line.starts_with("command: rejected id=run/greet")
+                && line.contains(&format!("pane=Some({chord_pane})"))),
+        "{:?}",
+        capture.lines()
+    );
+}
+
+/// Stint 1958: Esc on a chord-opened form closes the palette (there is no
+/// query to go back to) and runs nothing.
+#[test]
+fn esc_on_a_chord_opened_form_closes_and_runs_nothing() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "greet", &out, &["name"]);
+    let chord = bind_saved_command_chord(&mut h, "greet");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    h.run_frames(3);
+    assert!(
+        h.app
+            .host
+            .picker(PickerId::Palette)
+            .and_then(|p| p.form())
+            .is_some(),
+        "the chord opened the command's fields"
+    );
+    palette_test_log::take_activations();
+
+    deliver(&mut h, vec![press(Key::Escape, Modifiers::NONE)]);
+    h.run_frames(2);
+    assert!(
+        !h.app.command_palette_open(),
+        "Esc closes a chord-opened form"
+    );
+    settle_commands(&mut h);
+    assert!(palette_test_log::take_activations().is_empty());
+    assert!(!out.exists(), "Esc ran nothing");
+}
+
+/// Stint 1958: a chord on a saved command with no arguments still runs at
+/// once, for the pane the chord was pressed in, with no palette.
+#[test]
+fn a_chord_on_a_command_without_args_runs_immediately() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ran");
+    write_recording_command(&h, "hello", &out, &[]);
+    let chord = bind_saved_command_chord(&mut h, "hello");
+    h.run_frames(2);
+    deliver(&mut h, chord);
+    assert_eq!(wait_for_output(&mut h, &out), format!("{pane}|"));
+    assert!(!h.app.command_palette_open(), "no fields, no palette");
+}

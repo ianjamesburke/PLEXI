@@ -530,7 +530,7 @@ impl PlexiApp {
                 "actions_menu: form id={id} pane={pane_id} route={}",
                 menu.route.name()
             );
-            self.open_command_palette_form(command);
+            self.open_command_palette_form(command, self.palette_invocation());
             return;
         }
         log::info!(

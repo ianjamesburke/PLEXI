@@ -2710,3 +2710,50 @@ fn palette_spell_host_refuses_a_command_missing_from_the_manifest() {
     click_spell_button(&mut h, pane, 1);
     assert_spell_runs(&mut h, pane, 0, 1);
 }
+
+/// Stint 1958: a `[keys]` chord on a saved command with arguments opens the
+/// palette straight into its fields, with no query behind them.
+#[test]
+fn screenshot_chord_opens_saved_command_fields() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    add_focused_pane(&mut h);
+    std::fs::write(
+        crate::config::config_dir().join("commands.toml"),
+        "[commands.worktree]\ndescription = \"Create a worktree and open it in a new pane\"\nargs = [\"branch\"]\nsteps = [\"true $1\"]\n",
+    )
+    .expect("write commands.toml");
+    h.with_app_mut(|app| {
+        app.key_bindings
+            .apply_user_keys(Some(&std::collections::HashMap::from([(
+                "cmd+shift+a".into(),
+                "run:worktree".into(),
+            )])));
+        app.binding_table = crate::host::keys::build_binding_table(&app.key_bindings);
+    });
+    h.run_steps(2);
+    h.harness().key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::A,
+    );
+    h.run_steps(4);
+    h.harness()
+        .event(egui::Event::Text("feature/1958-demo".into()));
+    h.run_steps(3);
+    h.with_app(|app| {
+        let picker = app
+            .host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .expect("the chord opened the palette");
+        let form = picker.form().expect("the chord opened the fields");
+        assert_eq!(form.values(), ["feature/1958-demo"]);
+        assert_eq!(picker.query(), "");
+    });
+    let texts = painted_texts(&mut h);
+    for label in ["branch", "worktree"] {
+        assert!(
+            texts.iter().any(|(_, text)| text == label),
+            "{label:?} painted, got {texts:?}"
+        );
+    }
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
