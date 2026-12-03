@@ -720,9 +720,42 @@ const CODICON_COPY: &str = "\u{ebcc}";
 const CODICON_CHECK: &str = "\u{eab2}";
 
 /// A copy button on a colored surface with room for a visible confirmation.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyButtonLabel {
     pub(crate) action: &'static str,
     pub(crate) surface: Color32,
+    /// Whether the button paints `action`; otherwise a copy glyph stands in
+    /// and `action` is only its accessible name.
+    pub(crate) visible: bool,
+    /// Whether Tab can focus it; a toast that never takes focus turns it off.
+    pub(crate) focusable: bool,
+}
+
+impl CopyButtonLabel {
+    fn contents(&self) -> &'static str {
+        if self.visible {
+            self.action
+        } else {
+            CODICON_COPY
+        }
+    }
+
+    fn button<'a>(&self, contents: &'a str, colors: &Colors) -> KitButton<'a> {
+        KitButton::new(contents, colors)
+            .kind(ButtonKind::Ghost)
+            .surface(self.surface)
+            .focusable(self.focusable)
+            .min_size(egui::Vec2::splat(style::BUTTON_H_MD))
+    }
+
+    /// The width of the wider of its two states, so a row that reserves it
+    /// never shifts when the label turns to the confirmation.
+    pub(crate) fn natural_width(&self, ui: &egui::Ui, colors: &Colors) -> f32 {
+        let copied = format!("{CODICON_CHECK} Copied");
+        self.button(self.contents(), colors)
+            .natural_width(ui)
+            .max(self.button(&copied, colors).natural_width(ui))
+    }
 }
 
 pub(crate) fn copy_button(
@@ -754,13 +787,9 @@ pub(crate) fn copy_button_with_label(
         let (contents, name) = if just_copied {
             (copied_label.as_str(), "Copied")
         } else {
-            (CODICON_COPY, label.action)
+            (label.contents(), label.action)
         };
-        let button = KitButton::new(contents, colors)
-            .kind(ButtonKind::Ghost)
-            .surface(label.surface)
-            .min_size(egui::Vec2::splat(style::BUTTON_H_MD));
-        (button, name, name.to_string())
+        (label.button(contents, colors), name, name.to_string())
     } else {
         let button = KitButton::new("", colors)
             .kind(ButtonKind::Ghost)

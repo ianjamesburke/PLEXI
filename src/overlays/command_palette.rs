@@ -4470,10 +4470,10 @@ default = true
         );
     }
 
-    /// Stint 1957: the failure sink raises one sticky toast naming the step,
-    /// the command as it ran and the reason.
+    /// Stint 1957: the failure sink raises one toast naming the step, the
+    /// command as it ran and the reason.
     #[test]
-    fn a_failed_run_raises_one_sticky_toast() {
+    fn a_failed_run_raises_one_toast() {
         let mut h = crate::testing::HostHarness::new();
         let pane = h.add_test_pane();
         h.focus_pane(pane);
@@ -4488,9 +4488,6 @@ default = true
                 reason: "'pee poo' is not a valid branch name: it contains a space.".into(),
             })
         );
-        // Sticky: frames do not expire it.
-        h.run_frames(3);
-        assert!(h.app.command_failure_toasts.get("worktree").is_some());
     }
 
     /// Stint 1957: a successful `worktree feature/x` run ends on the new pane

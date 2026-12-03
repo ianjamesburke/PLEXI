@@ -2268,8 +2268,14 @@ fn screenshot_plugin_error_toast() {
         .expect("plugin error toast copied state");
 }
 
+const FAILURE_REASON: &str = "'pee poo' is not a valid branch name: it contains a space.";
+const DANGER_MARK: &str = "\u{ea87}";
+const DISMISS_X: &str = "\u{ea76}";
+
 /// The failure toast a palette-launched saved command raises when its first
 /// step fails: the `worktree` command run with a branch name git rejects.
+/// Stint 1967: one compact row with a labelled Copy error and a countdown
+/// ring that turns into an X on hover.
 #[test]
 fn screenshot_command_failure_toast() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -2286,17 +2292,163 @@ fn screenshot_command_failure_toast() {
         app.queue_user_command_with_args("worktree", None, vec!["pee poo".into()]);
     });
     h.run_steps(3);
-    for label in [
-        "\u{201c}worktree\u{201d} failed at step 1/2",
-        "pane new --worktree 'pee poo' -n 'pee poo'",
-        "'pee poo' is not a valid branch name: it contains a space.",
-    ] {
-        assert_eq!(h.harness().query_all_by_label(label).count(), 1, "{label}");
+    // Spend part of the dwell so the ring shows a drained arc.
+    h.with_app_mut(|app| {
+        app.command_failure_toasts
+            .age(std::time::Duration::from_secs(2))
+    });
+    h.run_steps(1);
+    // Park the pointer on the toast's padding: hovering pauses the dwell, so
+    // a slow frame cannot expire the toast before the captures.
+    let toast = failure_toast_rect(&mut h);
+    h.harness().hover_at(toast.min + egui::vec2(2.0, 2.0));
+    h.run_steps(2);
+    let texts = painted_texts(&mut h);
+    let row = |label: &str| {
+        texts
+            .iter()
+            .find(|(rect, text)| text == label && toast.contains_rect(*rect))
+            .unwrap_or_else(|| panic!("{label:?} painted in the toast: {texts:#?}"))
+            .0
+    };
+    let copy = row("Copy error");
+    for label in [DANGER_MARK, "worktree \u{b7} step 1/2", FAILURE_REASON] {
+        let rect = row(label);
+        assert!(
+            (rect.center().y - copy.center().y).abs() < 2.0,
+            "{label:?} shares one row with Copy error: {rect:?} vs {copy:?}"
+        );
     }
-    h.save_screenshot(&evidence_png!()).expect("command failure toast");
+    assert!(
+        !texts.iter().any(|(_, text)| text == DISMISS_X),
+        "the ring shows until it is hovered"
+    );
+    assert_eq!(
+        h.harness().query_all_by_label("Dismiss").count(),
+        1,
+        "the ring"
+    );
+    let reports = crate::ui::layout_report::snapshot(&h.harness().ctx);
+    let violations: Vec<String> = reports
+        .iter()
+        .filter(|report| report.surface == "command_failure_toast")
+        .flat_map(|report| report.violations())
+        .collect();
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.surface == "command_failure_toast"),
+        "the toast reports its layout"
+    );
+    assert!(violations.is_empty(), "{violations:#?}");
+    h.save_screenshot(&evidence_png!())
+        .expect("command failure toast");
+    // Hover the ring's corner so the cursor does not cover the X.
+    let ring = h.harness().get_by_label("Dismiss").rect();
+    h.harness()
+        .hover_at(ring.right_bottom() - egui::vec2(2.0, 2.0));
+    h.run_steps(2);
+    assert!(
+        painted_texts(&mut h)
+            .iter()
+            .any(|(_, text)| text == DISMISS_X),
+        "hovering the ring swaps it for an X"
+    );
+    h.save_screenshot(&evidence_png!("_ring_hover"))
+        .expect("command failure toast ring hover");
     h.harness().get_by_label("Dismiss").click();
     h.run_steps(2);
-    assert_eq!(h.harness().query_all_by_label("Copy error").count(), 0, "dismissed");
+    assert_eq!(
+        h.harness().query_all_by_label("Copy error").count(),
+        0,
+        "dismissed"
+    );
+}
+
+fn failure_toast_rect(h: &mut PlexiUiHarness) -> egui::Rect {
+    h.harness()
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::new("command_failures")))
+        .expect("the failure toast is up")
+}
+
+fn record_worktree_failure(h: &mut PlexiUiHarness) {
+    h.with_app_mut(|app| {
+        app.command_failure_toasts
+            .record(crate::ui::command_failure::CommandFailure {
+                name: "worktree".into(),
+                step: "1/2".into(),
+                command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
+                exit: 1,
+                reason: FAILURE_REASON.into(),
+            });
+    });
+    h.run_steps(2);
+}
+
+fn failure_toast_up(h: &PlexiUiHarness) -> bool {
+    h.with_app(|app| app.command_failure_toasts.get("worktree").is_some())
+}
+
+/// Stint 1967: the failure toast leaves on its own after its dwell of
+/// unhovered time, holds while hovered, and leaves at once on a ring click.
+#[test]
+fn command_failure_toast_expires_holds_on_hover_and_dismisses_from_the_ring() {
+    let capture = crate::testing::test_log::capture();
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    add_focused_pane(&mut h);
+    let dwell = crate::ui::style::TOAST_DWELL_FAILURE;
+    let past_dwell = dwell + std::time::Duration::from_millis(50);
+
+    record_worktree_failure(&mut h);
+    assert!(failure_toast_up(&h));
+    h.with_app_mut(|app| app.command_failure_toasts.age(past_dwell));
+    h.run_steps(1);
+    assert!(
+        !failure_toast_up(&h),
+        "gone after its dwell of unhovered time"
+    );
+    assert!(
+        capture
+            .records()
+            .iter()
+            .any(|(level, line)| *level == log::Level::Info
+                && line == "user_command: failure toast expired name=\"worktree\" dwell=5s"),
+        "{:#?}",
+        capture.records()
+    );
+
+    record_worktree_failure(&mut h);
+    h.harness().get_by_label("Copy error").hover();
+    h.run_steps(2);
+    h.with_app_mut(|app| app.command_failure_toasts.age(past_dwell));
+    h.run_steps(2);
+    assert!(failure_toast_up(&h), "hovered time does not count down");
+
+    h.harness().get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(!failure_toast_up(&h), "a ring click dismisses at once");
+}
+
+/// Stint 1967: the failure toast never takes keyboard focus, on arrival or
+/// when its Copy error button is clicked.
+#[test]
+fn command_failure_toast_never_takes_focus() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let pane = add_focused_pane(&mut h);
+    h.run_steps(2);
+    let focus = |h: &mut PlexiUiHarness| {
+        let egui_focus = h.harness().ctx.memory(|m| m.focused());
+        h.with_app(|app| (app.focused_pane_id(), app.host_input_owner(), egui_focus))
+    };
+    let before = focus(&mut h);
+    assert_eq!(before.0, Some(pane));
+    record_worktree_failure(&mut h);
+    assert!(failure_toast_up(&h));
+    assert_eq!(focus(&mut h), before, "a toast appearing");
+    h.harness().get_by_label("Copy error").click();
+    h.run_steps(2);
+    assert_eq!(focus(&mut h), before, "a click on Copy error");
 }
 
 fn open_python_spell_view(h: &mut PlexiUiHarness) -> PaneId {

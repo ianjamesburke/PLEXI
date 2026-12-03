@@ -203,10 +203,10 @@
     },
     {
       "source": "src/ui/command_failure.rs",
-      "site": "show | ui.horizontal_wrapped(|ui| {",
+      "site": "row | ui.interact(lane, ui.id().with(\"text\"), egui::Sense::hover())",
       "count": 1,
       "surface": "src/ui/command_failure.rs",
-      "rationale": "The toast puts dismiss and copy in a shared action row that wraps whole controls on narrow widths."
+      "rationale": "A hover-only sense over the row's allocated text lane shows the whole failure, whose reason may be elided. The command failure toast fixture exercises the lane beside its actions."
     },
     {
       "source": "src/ui/plugin_failure.rs",

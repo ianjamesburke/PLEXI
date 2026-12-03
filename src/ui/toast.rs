@@ -9,6 +9,7 @@ pub(crate) struct ToastShell<'a> {
     id: &'a str,
     anchor: Align2,
     offset: egui::Vec2,
+    max_width: f32,
 }
 
 impl<'a> ToastShell<'a> {
@@ -17,7 +18,14 @@ impl<'a> ToastShell<'a> {
             id,
             anchor: Align2::CENTER_BOTTOM,
             offset: egui::vec2(0.0, -40.0),
+            max_width: style::TOAST_MAX_WIDTH,
         }
+    }
+
+    /// A one-line bar (`TOAST_BAR_MAX_WIDTH`) is wider than a stacked notice.
+    pub(crate) fn max_width(mut self, max_width: f32) -> Self {
+        self.max_width = max_width;
+        self
     }
 
     pub(crate) fn offset(mut self, offset: egui::Vec2) -> Self {
@@ -31,8 +39,8 @@ impl<'a> ToastShell<'a> {
         colors: &Colors,
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
-        let width = (ctx.content_rect().width() - style::SPACE_MD * 2.0 - 32.0)
-            .clamp(0.0, style::TOAST_MAX_WIDTH);
+        let width =
+            (ctx.content_rect().width() - style::SPACE_MD * 2.0 - 32.0).clamp(0.0, self.max_width);
         let inner_width = (width - 34.0).max(0.0);
         egui::Area::new(egui::Id::new(self.id))
             .anchor(self.anchor, self.offset)
@@ -279,6 +287,86 @@ impl ProgressDots {
             ui.painter().circle_filled(center, 4.0, color);
         }
 
+        response
+    }
+}
+
+/// A timed toast's countdown: a ring that drains clockwise from twelve
+/// o'clock as the toast's dwell runs out. Hovering it swaps the ring for an X,
+/// and a click on it dismisses the toast. It never takes keyboard focus.
+pub(crate) struct CountdownRing {
+    remaining: f32,
+}
+
+/// cod-close in the bundled JetBrainsMono Nerd Font.
+const CODICON_CLOSE: char = '\u{ea76}';
+
+impl CountdownRing {
+    /// The square the ring occupies: the minimum hit target of a toast action.
+    pub(crate) const SIZE: f32 = style::BUTTON_H_MD;
+
+    /// `remaining` is the share of the dwell left: 1.0 full, 0.0 spent.
+    pub(crate) fn new(remaining: f32) -> Self {
+        Self {
+            remaining: remaining.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Paint the ring on the toast's `surface`. `clicked()` on the response is
+    /// the dismissal.
+    pub(crate) fn show(
+        self,
+        ui: &mut egui::Ui,
+        colors: &Colors,
+        surface: egui::Color32,
+    ) -> egui::Response {
+        let response = ui
+            .add(
+                crate::ui::button::KitButton::new("", colors)
+                    .kind(crate::ui::button::ButtonKind::Ghost)
+                    .compact()
+                    .surface(surface)
+                    .focusable(false)
+                    .min_size(egui::Vec2::splat(Self::SIZE)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Dismiss")
+        });
+        let painter = ui.painter();
+        let center = response.rect.center();
+        if response.hovered() {
+            let fill = crate::ui::foreground::Surface::over(surface, colors.bg_hover);
+            crate::ui::snap::glyph_ink_centered(
+                painter,
+                center,
+                CODICON_CLOSE,
+                egui::FontId::proportional(style::TEXT_CAPTION),
+                fill.foreground(colors.text_primary, crate::ui::foreground::Role::SmallText),
+            );
+            return response;
+        }
+        let fill = crate::ui::foreground::Surface::over(colors.bg_darkest, surface);
+        painter.circle_stroke(
+            center,
+            style::TOAST_RING_RADIUS,
+            egui::Stroke::new(style::TOAST_RING_STROKE, colors.border),
+        );
+        let arc = fill.foreground(colors.text_dim, crate::ui::foreground::Role::ControlMark);
+        let sweep = self.remaining * std::f32::consts::TAU;
+        let segments = (self.remaining * 48.0).ceil().max(1.0) as usize;
+        let points: Vec<egui::Pos2> = (0..=segments)
+            .map(|i| {
+                let angle = -std::f32::consts::FRAC_PI_2 + sweep * i as f32 / segments as f32;
+                center + style::TOAST_RING_RADIUS * egui::vec2(angle.cos(), angle.sin())
+            })
+            .collect();
+        if self.remaining > 0.0 {
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(style::TOAST_RING_STROKE, arc),
+            ));
+        }
         response
     }
 }
