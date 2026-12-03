@@ -296,14 +296,24 @@ impl PlexiApp {
             }
         }
 
-        // Grant the owner its surface: explicit claim, else keep a focused
-        // owner surface, else the owner's default.
+        // Grant the owner its surface: explicit claim, else a default that
+        // appeared this frame, else keep a focused owner surface, else the
+        // owner's default. A default that appears (a field revealed with
+        // `autofocus`, or one whose autofocus just turned on) takes focus
+        // from a focused list row or button, so revealing an entry field
+        // and typing into it is one keypress (stint 2033).
         if let Some(key) = owner_key {
             let current = ctx.memory(|m| m.focused());
             let owner_changed = ctx.data(|data| {
                 data.get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID)) != Some(owner)
             });
-            let target = registry.claim_for(key).or_else(|| {
+            let appeared_default = registry
+                .default_for(key)
+                .filter(|id| previous.default_for(key) != Some(*id) && current != Some(*id));
+            if let Some(id) = appeared_default {
+                log::info!("input_owner: default text surface {id:?} appeared for {owner:?}, granting focus");
+            }
+            let target = registry.claim_for(key).or(appeared_default).or_else(|| {
                 if current.is_some_and(|id| registry.is_surface_of(key, id)) {
                     current
                 } else {

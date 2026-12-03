@@ -42,13 +42,26 @@ struct Counter {
     chips: Option<Vec<&'static str>>,
     markdown: bool,
     task_rows: bool,
-    /// `keyboard` mode: `Some(plain)`, where `plain` drops on_cancel, on_find
-    /// and the footer; `None` in every other mode. The filter is `board_filter`.
-    keyboard: Option<bool>,
+    /// `keyboard` mode, `None` in every other mode. The filter is `board_filter`.
+    keyboard: Option<KeyboardMode>,
+    /// `keyboard search`: whether the filter field is open.
+    searching: bool,
     cancels: u32,
     finds: u32,
     /// Every action and key event the `keyboard` view received.
     events: Vec<String>,
+}
+
+/// The `keyboard` views node-click-probe also shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardMode {
+    /// An autofocus field with on_cancel, on_find and a footer.
+    Full,
+    /// The same view without on_cancel, on_find or the footer.
+    Plain,
+    /// The Stint board's shape: the field exists only while searching, find
+    /// opens it empty and cancel closes it.
+    Search,
 }
 
 const CHIPS: [&str; 3] = ["Running", "Ready", "Blocked"];
@@ -106,6 +119,7 @@ impl Counter {
             board_filter: String::new(),
             changes: 0,
             keyboard: None,
+            searching: false,
             cancels: 0,
             finds: 0,
             events: Vec::new(),
@@ -131,6 +145,16 @@ impl Counter {
                         "cancel" => self.cancels += 1,
                         "find" => self.finds += 1,
                         _ => {}
+                    }
+                    if self.keyboard == Some(KeyboardMode::Search) {
+                        match action.handler_id.as_str() {
+                            "cancel" => self.searching = false,
+                            "find" => {
+                                self.searching = true;
+                                self.board_filter.clear();
+                            }
+                            _ => {}
+                        }
                     }
                     self.events.push(format!("a:{}", action.handler_id));
                 }
@@ -623,19 +647,22 @@ impl Counter {
 
     /// `keyboard`: an autofocus filter field, a long keyed list, on_find and a
     /// trailing FooterKeys beside two actions; the view node-click-probe shows.
-    fn keyboard_tree(&mut self, plain: bool) -> UiTree {
+    fn keyboard_tree(&mut self, mode: KeyboardMode) -> UiTree {
         self.next_id = 0;
+        let plain = mode == KeyboardMode::Plain;
         let mut nodes = vec![
             self.text("filter-label", format!("Filter: {}", self.board_filter)),
             self.text("cancels", format!("Cancels: {}", self.cancels)),
             self.text("finds", format!("Finds: {}", self.finds)),
             self.text("events", format!("Events: {}", self.events.join(","))),
         ];
-        nodes.push(self.node("filter", UiNodeData::TextInput(TextInputNode {
-            value: self.board_filter.clone(), placeholder: "Filter rows".into(), on_change: "filter".into(),
-            on_submit: "filter".into(), password: false, autofocus: true, multiline: false,
-            on_cancel: (!plain).then(|| "cancel".into()),
-        })));
+        if mode != KeyboardMode::Search || self.searching {
+            nodes.push(self.node("filter", UiNodeData::TextInput(TextInputNode {
+                value: self.board_filter.clone(), placeholder: "Filter rows".into(), on_change: "filter".into(),
+                on_submit: "filter".into(), password: false, autofocus: true, multiline: false,
+                on_cancel: (!plain).then(|| "cancel".into()),
+            })));
+        }
         let keys = ["a", "b", "c"].map(String::from).into_iter().chain((4..=40).map(|n| format!("{n:02}")));
         nodes.push(self.node("rows", UiNodeData::SelectList(SelectList {
             items: keys.map(|key| ListItem {
@@ -675,8 +702,8 @@ impl Counter {
     }
 
     fn build_tree(&mut self) -> UiTree {
-        if let Some(plain) = self.keyboard {
-            return self.keyboard_tree(plain);
+        if let Some(mode) = self.keyboard {
+            return self.keyboard_tree(mode);
         }
         if self.task_board {
             return self.task_board_tree();
@@ -818,7 +845,11 @@ impl Guest for Component {
                 args.first().is_some_and(|arg| arg == "task-board" || arg == "task-board-short");
             counter.board_short = args.first().is_some_and(|arg| arg == "task-board-short");
             if args.first().is_some_and(|arg| arg == "keyboard") {
-                counter.keyboard = Some(args.get(1).is_some_and(|arg| arg == "plain"));
+                counter.keyboard = Some(match args.get(1).map(String::as_str) {
+                    Some("plain") => KeyboardMode::Plain,
+                    Some("search") => KeyboardMode::Search,
+                    _ => KeyboardMode::Full,
+                });
             }
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);

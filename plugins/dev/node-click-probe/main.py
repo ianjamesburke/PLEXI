@@ -43,8 +43,10 @@ The `keyboard` arg shows a view drivable by keys alone: an `autofocus` filter
 field with `on_cancel`, a long keyed list, `on_find` and a trailing `FooterKeys`
 the host draws beside two actions. `Cancels:` and `Finds:` count those actions
 and `Events:` lists every action and key event the view received.
-`keyboard plain` is the same view without `on_cancel`, `on_find` or the footer. The native counter fixture shows the
-same view in its `keyboard` mode.
+`keyboard plain` is the same view without `on_cancel`, `on_find` or the footer.
+`keyboard search` is the Stint board's shape: the field exists only while
+searching, Cmd+F opens it empty and Escape closes it. The native counter
+fixture shows the same views in its `keyboard` mode.
 
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
@@ -90,6 +92,8 @@ def init(_size, args):
             "filter": "",
             "keyboard": args[:1] == ["keyboard"],
             "kb_plain": args[1:2] == ["plain"],
+            "kb_search": args[1:2] == ["search"],
+            "searching": False,
             "cancels": 0,
             "finds": 0,
             "events": [],
@@ -177,6 +181,10 @@ def update(event):
             if event.handler_id in ("cancel", "find"):
                 field = {"cancel": "cancels", "find": "finds"}[event.handler_id]
                 changes[field] = state.get(field, 0) + 1
+                if state.get("kb_search", False):
+                    changes["searching"] = event.handler_id == "find"
+                    if event.handler_id == "find":
+                        changes["filter"] = ""
         elif isinstance(event, KeyEvent) and event.pressed:
             changes["events"] = [*state.get("events", []), f"k:{event.key}"]
         return [SetState(changes)] if changes else []
@@ -304,8 +312,9 @@ def _keyboard():
             Text(f"Cancels: {state.get('cancels', 0)}"),
             Text(f"Finds: {state.get('finds', 0)}"),
             Text("Events: " + ",".join(state.get("events", []))),
-            TextInput("filter", value=state.get("filter", ""), placeholder="Filter rows", on_change="filter",
-                      autofocus=True, on_cancel="" if plain else "cancel"),
+            *([TextInput("filter", value=state.get("filter", ""), placeholder="Filter rows", on_change="filter",
+                         autofocus=True, on_cancel="" if plain else "cancel")]
+              if state.get("searching", False) or not state.get("kb_search", False) else []),
             SelectList([ListItem(key, f"Row {key}") for key in ROW_KEYS], key="rows", initial_selection="a"),
             *([] if plain else [FooterKeys(KEYBOARD_KEYS)]),
         ],

@@ -2441,11 +2441,14 @@ fn board_actions_stay_visible_in_wide_and_narrow_panes() {
 /// list and a trailing FooterKeys) in `native` or Python, `plain` without
 /// on_cancel, on_find or the footer, and focus its pane.
 fn keyboard_fixture(h: &mut PlexiUiHarness, native: bool, plain: bool) -> u64 {
+    keyboard_fixture_variant(h, native, plain.then_some("plain"))
+}
+
+/// [`keyboard_fixture`] with the variant arg (`plain`, `search`) spelled out.
+fn keyboard_fixture_variant(h: &mut PlexiUiHarness, native: bool, variant: Option<&str>) -> u64 {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut args = vec!["keyboard".to_owned()];
-    if plain {
-        args.push("plain".to_owned());
-    }
+    args.extend(variant.map(str::to_owned));
     let _experiments =
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
     let pane = if native {
@@ -2576,6 +2579,30 @@ fn cmd_f_sends_on_find_once_and_nothing_without_it_in_both_runtimes() {
             wait_for_fixture_line(&mut h, pane, "Finds: 2", &context);
             h.run_steps(6);
             assert_eq!(fixture_line(&h, pane, "Finds").as_deref(), Some("Finds: 2"), "{context}: once per press");
+        }
+    }
+}
+
+/// Stint 2033, from Ian driving the Stint board: Cmd+F opens a field that
+/// appears with `autofocus` while its pane owns input, and the field takes
+/// focus that frame even though a list row held it, so one keypress is
+/// enough to type. Escape closes it; the next Cmd+F works the same way.
+#[test]
+fn cmd_f_opens_an_autofocus_field_that_takes_the_caret_every_time_in_both_runtimes() {
+    for native in [true, false] {
+        let context = format!("native={native}");
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyboard_fixture_variant(&mut h, native, Some("search"));
+        assert!(h.harness().query_by_role(egui::accesskit::Role::TextInput).is_none(), "{context}: no field until find");
+        for (round, text) in [(1, "ab"), (2, "c")] {
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            wait_for_fixture_line(&mut h, pane, &format!("Finds: {round}"), &context);
+            h.run_steps(3);
+            send_events(&mut h, vec![egui::Event::Text(text.into())]);
+            wait_for_fixture_line(&mut h, pane, &format!("Filter: {text}"), &format!("{context} round {round}"));
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            wait_for_fixture_line(&mut h, pane, &format!("Cancels: {round}"), &context);
+            h.run_steps(3);
         }
     }
 }
