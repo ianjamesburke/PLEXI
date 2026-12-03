@@ -86,14 +86,13 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         UiNodeData::Empty => serde_json::json!({"type": "Empty"}),
         UiNodeData::ViewRoot(root) => serde_json::json!({
             "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body, "detail": root.detail,
-            "actions": root.actions.iter().map(|action| serde_json::json!({
-                "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
-            })).collect::<Vec<_>>(),
+            "actions": root.actions.iter().map(action_to_json).collect::<Vec<_>>(),
         }),
         UiNodeData::Text(t) => serde_json::json!({"type": "Text", "text": t.text}),
-        UiNodeData::Button(b) => {
-            serde_json::json!({"type": "Button", "label": b.label, "on_click": b.on_click})
-        }
+        UiNodeData::Button(b) => serde_json::json!({
+            "type": "Button", "label": b.label, "on_click": b.on_click,
+            "style": button_style_name(b.style), "disabled": b.disabled, "selected": b.selected,
+        }),
         UiNodeData::TextInput(t) => serde_json::json!({
             "type": "TextInput", "value": t.value, "placeholder": t.placeholder
         }),
@@ -107,12 +106,19 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         }),
         UiNodeData::SelectList(list) => serde_json::json!({
             "type": "select_list", "initial_selection": list.initial_selection,
-            "on_selection_change": list.on_selection_change,
+            "on_selection_change": list.on_selection_change, "shortcuts": list.shortcuts,
             "items": list.items.iter().map(|item| serde_json::json!({
                 "key": item.key, "label": item.label, "detail": item.detail,
-                "actions": item.actions.iter().map(|action| serde_json::json!({
-                    "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
+                "actions": item.actions.iter().map(action_to_json).collect::<Vec<_>>(),
+                "status": item.status.map(crate::host::pane::badge_tone),
+                "badges": item.badges.iter().map(|badge| serde_json::json!({
+                    "text": badge.text, "color": crate::host::pane::badge_tone(badge.color),
                 })).collect::<Vec<_>>(),
+                // `folded` is the first-appearance fold; the host owns it after.
+                "parent": item.parent, "group": item.group, "folded": item.folded,
+            })).collect::<Vec<_>>(),
+            "groups": list.groups.iter().map(|group| serde_json::json!({
+                "key": group.key, "label": group.label, "folded": group.folded,
             })).collect::<Vec<_>>(),
         }),
         UiNodeData::Table(t) => {
@@ -151,6 +157,26 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         UiNodeData::Markdown(m) => serde_json::json!({"type": "Markdown", "text": m.text}),
     };
     serde_json::json!({"id": node.id, "key": node.key, "data": data})
+}
+
+fn action_to_json(
+    action: &crate::host::wasm_view::bindings::plexi::platform::types::Action,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
+        "selected_list": action.selected_list, "selected_only": action.selected_only,
+    })
+}
+
+/// The style name a button goes by on the wire.
+fn button_style_name(style: crate::host::wasm_view::ButtonStyle) -> &'static str {
+    use crate::host::wasm_view::ButtonStyle;
+    match style {
+        ButtonStyle::Primary => "primary",
+        ButtonStyle::Secondary => "secondary",
+        ButtonStyle::Danger => "danger",
+        ButtonStyle::Ghost => "ghost",
+    }
 }
 
 const DEFAULT_CHECK_SIZES: &[(u32, u32)] = &[(320, 240), (480, 320), (800, 600), (1200, 800)];
@@ -2685,6 +2711,62 @@ mod gauntlet_probe_tests {
             serde_json::json!(["Score 42"]),
             "{frame}"
         );
+    }
+
+    /// `wire` reappears in `out`: every key with an equal value, recursively.
+    fn assert_carries(wire: &serde_json::Value, out: &serde_json::Value, path: &str) {
+        match wire {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    let field = format!("{path}.{key}");
+                    let shown = out
+                        .get(key)
+                        .unwrap_or_else(|| panic!("{field} is missing from the frame JSON: {out}"));
+                    assert_carries(value, shown, &field);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                let shown = out.as_array().unwrap_or_else(|| panic!("{path} is not an array: {out}"));
+                assert_eq!(values.len(), shown.len(), "{path}: {out}");
+                for (index, (value, shown)) in values.iter().zip(shown).enumerate() {
+                    assert_carries(value, shown, &format!("{path}[{index}]"));
+                }
+            }
+            scalar => assert_eq!(scalar, out, "{path}"),
+        }
+    }
+
+    /// `plexi view render --output x.json` and the action probe compare these
+    /// frames, so every wire field of the outline primitives must reach them.
+    /// The tree is the Python SDK's own encoding, pinned by its
+    /// `test_row_nodes.py`, so a field the SDK starts emitting fails here
+    /// until the frame carries it.
+    #[test]
+    fn frame_json_carries_every_wire_field_of_the_outline_primitives() {
+        let golden: serde_json::Value = serde_json::from_str(include_str!(
+            "../../sdk/python/tests/golden/rows/outline_primitives.json"
+        ))
+        .expect("golden parses");
+        let frame = super::ui_tree_to_json(&tree(&golden.to_string()));
+        let checked = ["view_root", "Button", "select_list", "markdown"];
+        let mut seen = std::collections::HashSet::new();
+        for node in golden["nodes"].as_array().expect("nodes") {
+            let mut wire = node["data"].clone();
+            let kind = wire["type"].as_str().expect("type").to_owned();
+            if !checked.contains(&kind.as_str()) {
+                continue;
+            }
+            seen.insert(kind.clone());
+            wire.as_object_mut().expect("data").remove("type");
+            let out = frame["nodes"]
+                .as_array()
+                .expect("frame nodes")
+                .iter()
+                .find(|out| out["id"] == node["id"])
+                .expect("node in frame");
+            assert_carries(&wire, &out["data"], &format!("{kind}#{}", node["id"]));
+        }
+        assert_eq!(seen.len(), checked.len(), "the golden covers every checked type: {seen:?}");
     }
 
     fn text(value: &str) -> super::SeedValue {

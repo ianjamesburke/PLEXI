@@ -16,7 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from plexi_sdk._adapter import _encode_uitree
 from plexi_sdk._v3_delta import child_refs
-from plexi_sdk.ui import Button, Column, DataTable, Keyed, Label, SelectList, Text
+from plexi_sdk.ui import (
+    Action, Button, Column, DataTable, Keyed, Label, ListBadge, ListGroup, ListItem, Markdown, Row,
+    SelectList, Text, ViewRoot,
+)
 
 GOLDEN = Path(__file__).resolve().parent / "golden" / "rows"
 
@@ -45,6 +48,22 @@ CASES = {
         ),
         DataTable(rows=[["A", "first"], ["B", "second"]], on_select="bare"),
     ]),
+    # Every field the outline primitives put on the wire. `plexi view render`
+    # JSON must carry each of them (plugin_check's headless frame test).
+    "outline_primitives": lambda: ViewRoot([
+        Row([Button("Ready", "chip:ready", selected=True), Button("Blocked", "chip:blocked")]),
+        SelectList(groups=[
+            ListGroup("run", "Running", [
+                ListItem("a", "Task A", "detail", actions=[Action("open", "Open"),
+                                                           Action("done", "Done", selected_only=True)],
+                         status="accent", badges=[ListBadge("p2", "warning")], folded=True,
+                         children=[ListItem("a1", "Task A1")]),
+            ]),
+            ListGroup("later", "Later", folded=True),
+        ], key="tasks", initial_selection="a", on_selection_change="select", shortcuts={"x": "done"}),
+    ], key="board", title="Board", subtitle="Outline",
+       detail=[Markdown("# Task A\n\nBody")],
+       actions=[Action("open-selected", "Open", selected_list="tasks")]),
 }
 
 
@@ -54,7 +73,8 @@ def _data(tree: dict, node_id: int) -> dict:
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_encoding_matches_golden_fixture_shared_with_host(name: str) -> None:
-    encoded = _encode_uitree(CASES[name]())
+    # Compared as the JSON that crosses the bridge, where a tuple is a list.
+    encoded = json.loads(json.dumps(_encode_uitree(CASES[name]())))
     golden = json.loads((GOLDEN / f"{name}.json").read_text())
     assert encoded == golden
 
