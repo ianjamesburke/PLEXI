@@ -212,6 +212,9 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
         return {
             **data,
             "body": [flatten(child, f"{key}/{idx}") for idx, child in enumerate(data["body"])],
+            "detail": [
+                flatten(child, f"{key}/detail/{idx}") for idx, child in enumerate(data.get("detail", []))
+            ],
         }
     if node_type == "pinned":
         child = data.get("child")

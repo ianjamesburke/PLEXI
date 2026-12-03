@@ -9250,6 +9250,7 @@ fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
         title: optional_ui_text(value, "title")?,
         subtitle: optional_ui_text(value, "subtitle")?,
         body: u32_list(value, "body")?,
+        detail: if value.get("detail").is_some() { u32_list(value, "detail")? } else { Vec::new() },
         actions: decode_ui_actions(value, "ViewRoot")?,
     })
 }

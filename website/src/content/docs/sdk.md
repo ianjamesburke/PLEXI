@@ -1061,6 +1061,7 @@ ViewRoot(
     key: str,
     title: str | None = None,
     subtitle: str | None = None,
+    detail: list[Component] | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
 )
 ```
@@ -1069,6 +1070,13 @@ A view with a scrolling body and a fixed region for named actions.
 
 Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
 keyword. The host preserves the action names as available space changes.
+
+`detail` is a second region, such as the task a list row opens. The host
+draws it beside the body when the pane is wide and under the body in one
+scrolling column when narrow; beside the body each region scrolls on its
+own. Keyboard focus and list keys stay with the body, and Ctrl+D and
+Ctrl+U scroll the detail by half a page. Authors set no width and read no
+pane width. An empty `detail` leaves the single column.
 
 Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 

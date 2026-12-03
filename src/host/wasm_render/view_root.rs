@@ -180,22 +180,138 @@ pub(super) fn render(
     }
     capture.finish(ui.painter(), outer, backdrop, action_reports, Vec::new());
 
-    if !root.body.is_empty() {
-        let bottom =
-            inner.bottom() - action_height - if action_height > 0.0 { action_gap } else { 0.0 };
-        let rect = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), bottom));
-        in_band(ui, rect, ("body", key), |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .animated(false)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = style::SPACE_SM;
-                    for &child in &root.body {
-                        render_node(ui, env, child, out, 1);
-                    }
-                });
-        });
+    if root.body.is_empty() && root.detail.is_empty() {
+        return;
     }
+    let bottom =
+        inner.bottom() - action_height - if action_height > 0.0 { action_gap } else { 0.0 };
+    let region = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), bottom));
+    let keys = !(env.in_row_measure || ui.is_sizing_pass())
+        && match env.surface_key {
+            // A focused TextInput keeps Ctrl+D (delete forward) for itself.
+            Some(focus::SurfaceKey::Pane(pane)) => {
+                crate::app::input_owner::published_frame_owner_is_pane(ui.ctx(), pane)
+                    .unwrap_or(true)
+                    && !crate::app::input_owner::focused_pane_text_surface(ui.ctx(), pane)
+            }
+            _ => true,
+        };
+    match detail_split(root, region.width()) {
+        Some((body_width, detail_width)) => {
+            log::info!("plugin view detail beside body: body={body_width} detail={detail_width}");
+            let body_rect = Rect::from_min_size(region.min, vec2(body_width, region.height()));
+            let detail_rect = Rect::from_min_max(
+                pos2(region.right() - detail_width, region.top()),
+                region.right_bottom(),
+            );
+            let divider = Rect::from_min_max(
+                pos2(body_rect.right(), region.top()),
+                pos2(detail_rect.left(), region.bottom()),
+            );
+            scroll_region(ui, body_rect, ("body", key), false, |ui| {
+                nodes(ui, env, &root.body, out);
+            });
+            in_divider(ui, divider, ("divider", key));
+            scroll_region(ui, detail_rect, ("detail", key), keys, |ui| {
+                nodes(ui, env, &root.detail, out);
+            });
+        }
+        None => {
+            // One column. A detail follows the body under a rule, and the
+            // half-page keys scroll the column.
+            scroll_region(
+                ui,
+                region,
+                ("body", key),
+                keys && !root.detail.is_empty(),
+                |ui| {
+                    nodes(ui, env, &root.body, out);
+                    if !root.body.is_empty() && !root.detail.is_empty() {
+                        ui.separator();
+                    }
+                    nodes(ui, env, &root.detail, out);
+                },
+            );
+        }
+    }
+}
+
+/// Body and detail widths when the detail sits beside the body, `None` when
+/// the view has no detail, no body, or the region is under the split token.
+fn detail_split(root: &ViewRoot, width: f32) -> Option<(f32, f32)> {
+    if root.body.is_empty() || root.detail.is_empty() || width < style::VIEW_SPLIT_MIN_W {
+        return None;
+    }
+    let detail = (width * style::VIEW_DETAIL_SHARE)
+        .clamp(style::VIEW_DETAIL_MIN_W, style::VIEW_DETAIL_MAX_W)
+        .round();
+    Some((width - style::SPACE_XL - detail, detail))
+}
+
+fn nodes(ui: &mut egui::Ui, env: TreeRenderEnv<'_>, ids: &[u32], out: &mut RenderResult) {
+    ui.spacing_mut().item_spacing.y = style::SPACE_SM;
+    for &child in ids {
+        render_node(ui, env, child, out, 1);
+    }
+}
+
+/// One vertical scroll region. With `half_page_keys`, Ctrl+D and Ctrl+U scroll
+/// it by half its height, unless a text field is editing or another pane owns
+/// the keyboard. The offset is applied the frame the key arrives.
+fn scroll_region(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: (&str, &str),
+    half_page_keys: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    in_band(ui, rect, id, |ui| {
+        let state_id = ui.id().with("half-page");
+        let mut area = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .animated(false);
+        if half_page_keys {
+            if let Some(direction) = half_page_key(ui) {
+                let (offset, height) = ui
+                    .data(|data| data.get_temp::<(f32, f32)>(state_id))
+                    .unwrap_or_default();
+                area = area.vertical_scroll_offset((offset + direction * height / 2.0).max(0.0));
+                log::info!("plugin view detail scrolled by half a page: direction={direction}");
+            }
+        }
+        let shown = area.show(ui, contents);
+        if half_page_keys {
+            ui.data_mut(|data| {
+                data.insert_temp(state_id, (shown.state.offset.y, shown.inner_rect.height()));
+            });
+        }
+    });
+}
+
+/// Consume Ctrl+D (down, 1.0) or Ctrl+U (up, -1.0).
+fn half_page_key(ui: &egui::Ui) -> Option<f32> {
+    ui.input_mut(|input| {
+        let down = input.consume_key(egui::Modifiers::CTRL, egui::Key::D);
+        let up = input.consume_key(egui::Modifiers::CTRL, egui::Key::U);
+        match (down, up) {
+            (true, false) => Some(1.0),
+            (false, true) => Some(-1.0),
+            _ => None,
+        }
+    })
+}
+
+fn in_divider(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash) {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect));
+            ui.separator();
+        },
+    );
 }
 
 fn in_band<R>(
@@ -310,5 +426,55 @@ fn report_action(
         hit: response.rect,
         minimum,
         inactive: !response.enabled(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(body: &[u32], detail: &[u32]) -> ViewRoot {
+        ViewRoot {
+            title: None,
+            subtitle: None,
+            body: body.to_vec(),
+            detail: detail.to_vec(),
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn detail_goes_beside_the_body_only_at_the_split_token() {
+        let both = root(&[1], &[2]);
+        assert_eq!(detail_split(&both, style::VIEW_SPLIT_MIN_W - 1.0), None);
+        assert!(detail_split(&both, style::VIEW_SPLIT_MIN_W).is_some());
+        assert_eq!(
+            detail_split(&root(&[1], &[]), 2000.0),
+            None,
+            "no detail, one column"
+        );
+        assert_eq!(
+            detail_split(&root(&[], &[2]), 2000.0),
+            None,
+            "no body, one column"
+        );
+    }
+
+    #[test]
+    fn the_split_keeps_the_detail_in_its_clamp_and_the_body_above_a_usable_width() {
+        let both = root(&[1], &[2]);
+        for width in [style::VIEW_SPLIT_MIN_W, 800.0, 1200.0, 3000.0] {
+            let (body, detail) = detail_split(&both, width).expect("wide");
+            assert!((style::VIEW_DETAIL_MIN_W..=style::VIEW_DETAIL_MAX_W).contains(&detail));
+            assert_eq!(
+                body + style::SPACE_XL + detail,
+                width,
+                "the regions fill the width"
+            );
+            assert!(
+                body >= detail,
+                "the body is never the narrower region at {width}"
+            );
+        }
     }
 }

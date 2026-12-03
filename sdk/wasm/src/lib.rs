@@ -368,6 +368,9 @@ pub mod ui {
         }
 
         /// Declare the root. The body scrolls independently of its actions.
+        /// A non-empty `detail` is drawn beside the body when the pane is wide
+        /// and under it when narrow; the host picks the width, and Ctrl+D and
+        /// Ctrl+U scroll it by half a page.
         /// A root action's `selected_list` binds its input to that list's selection.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
             self.push(key, UiNodeData::ViewRoot(root))

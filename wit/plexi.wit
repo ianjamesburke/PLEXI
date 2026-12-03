@@ -408,6 +408,9 @@ interface types {
         title: option<string>,
         subtitle: option<string>,
         body: list<node-id>,
+        /// Nodes the host draws beside the body when the pane is wide and under
+        /// it when narrow. Empty draws the single column.
+        detail: list<node-id>,
         actions: list<action>,
     }
 

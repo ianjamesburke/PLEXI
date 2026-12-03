@@ -15,6 +15,7 @@ from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import UiAction, UiValueChange
 from plexi_sdk.ui import (
     Accordion,
+    Action,
     ActionBar,
     SurfaceHeader,
     Avatar,
@@ -55,6 +56,7 @@ from plexi_sdk.ui import (
     Text,
     TextEdit,
     Tooltip,
+    ViewRoot,
 )
 
 # State keys for the interactive controls.
@@ -71,6 +73,7 @@ NOTE = "note"
 CHIPS = "chips"
 CHIP_LABELS = ["Running", "Ready", "Blocked"]
 LIST = "list"
+DETAIL = "detail"
 
 
 def init(size, args) -> list:
@@ -90,6 +93,7 @@ def init(size, args) -> list:
             NOTE: state.get(NOTE, ""),
             CHIPS: state.get(CHIPS, [True, False, True]),
             LIST: state.get(LIST, 0),
+            DETAIL: args[:1] == ["detail"],
         }),
     ]
 
@@ -148,7 +152,28 @@ def update(event) -> list:
     return []
 
 
+def _detail_view():
+    """`detail` arg: a ViewRoot with a body list and a detail region. The host
+    puts the detail beside the list when the pane is wide and under it when
+    narrow; the plugin never reads the pane width."""
+    return ViewRoot(
+        [SelectList([
+            ListItem("1996", "ViewRoot detail region", status="accent"),
+            ListItem("2001", "Stale SDK multiline test", status="success", badges=[ListBadge("p3")]),
+        ], key="detail-tasks", initial_selection="1996")],
+        detail=[
+            Label("ViewRoot detail region", tone="caption"),
+            Markdown("## Scope\n\nBeside the list when wide, under it when narrow. "
+                     "Ctrl+D and Ctrl+U scroll this region."),
+        ],
+        key="gallery-detail", title="Component Gallery",
+        actions=[Action("open", "Open", selected_list="detail-tasks")],
+    )
+
+
 def view():
+    if state.get(DETAIL, False):
+        return _detail_view()
     children = [
         Label("Every host-rendered SDK primitive (stint 0328). "
               "Scroll with j/k.", tone="caption"),

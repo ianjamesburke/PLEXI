@@ -266,17 +266,19 @@ impl UiTree {
 /// pane state), so a new container kind is wired everywhere by one match.
 /// Container arms come first; the leaf arm opens with `Empty` (the SDK's
 /// `test_container_table_covers_host_decoder` reads that boundary).
-pub(crate) fn children(data: &UiNodeData) -> &[u32] {
+pub(crate) fn children(data: &UiNodeData) -> std::borrow::Cow<'_, [u32]> {
+    use std::borrow::Cow::{Borrowed, Owned};
     match data {
-        UiNodeData::ViewRoot(root) => &root.body,
-        UiNodeData::Row(row) => &row.children,
-        UiNodeData::Column(column) => &column.children,
-        UiNodeData::ListView(list) => &list.items,
-        UiNodeData::Table(table) => &table.rows,
-        UiNodeData::ListItem(item) => std::slice::from_ref(&item.child),
-        UiNodeData::Scroll(scroll) => std::slice::from_ref(&scroll.child),
-        UiNodeData::Padding(padding) => std::slice::from_ref(&padding.child),
-        UiNodeData::Pinned(pinned) => std::slice::from_ref(&pinned.child),
+        UiNodeData::ViewRoot(root) if root.detail.is_empty() => Borrowed(&root.body),
+        UiNodeData::ViewRoot(root) => Owned([root.body.as_slice(), &root.detail].concat()),
+        UiNodeData::Row(row) => Borrowed(&row.children),
+        UiNodeData::Column(column) => Borrowed(&column.children),
+        UiNodeData::ListView(list) => Borrowed(&list.items),
+        UiNodeData::Table(table) => Borrowed(&table.rows),
+        UiNodeData::ListItem(item) => Borrowed(std::slice::from_ref(&item.child)),
+        UiNodeData::Scroll(scroll) => Borrowed(std::slice::from_ref(&scroll.child)),
+        UiNodeData::Padding(padding) => Borrowed(std::slice::from_ref(&padding.child)),
+        UiNodeData::Pinned(pinned) => Borrowed(std::slice::from_ref(&pinned.child)),
         UiNodeData::Empty
         | UiNodeData::Text(_)
         | UiNodeData::Button(_)
@@ -292,7 +294,7 @@ pub(crate) fn children(data: &UiNodeData) -> &[u32] {
         | UiNodeData::Spinner(_)
         | UiNodeData::Markdown(_)
         | UiNodeData::SelectList(_)
-        | UiNodeData::TableRow(_) => &[],
+        | UiNodeData::TableRow(_) => Borrowed(&[]),
     }
 }
 

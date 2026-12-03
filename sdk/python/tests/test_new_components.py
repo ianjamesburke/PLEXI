@@ -607,3 +607,21 @@ def test_markdown_emits_its_source_text_unchanged():
 
     body = "## Scope\n- `ui.py` gains `Markdown`\n- [ ] Native fixture"
     assert Markdown(body).to_node() == {"type": "markdown", "text": body}
+
+
+def test_view_root_detail_travels_beside_body_and_is_optional():
+    from plexi_sdk._adapter import _encode_uitree as encode_ui_tree
+    from plexi_sdk._v3_delta import child_refs
+    from plexi_sdk.ui import Text, ViewRoot
+
+    plain = ViewRoot([Text("body")], key="board").to_node()
+    assert plain["detail"] == []
+    with pytest.raises(TypeError, match="ViewRoot detail"):
+        ViewRoot([Text("body")], detail=[object()], key="board")
+
+    tree = encode_ui_tree(ViewRoot([Text("list")], detail=[Text("task"), Text("more")], key="board"))
+    root = next(node for node in tree["nodes"] if node["id"] == tree["root"])["data"]
+    texts = {node["id"]: node["data"]["text"] for node in tree["nodes"] if node["data"].get("type") == "text"}
+    assert [texts[i] for i in root["body"]] == ["list"]
+    assert [texts[i] for i in root["detail"]] == ["task", "more"]
+    assert child_refs(root) == [*root["body"], *root["detail"]]

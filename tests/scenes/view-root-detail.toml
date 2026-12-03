@@ -1,0 +1,66 @@
+# Stint 1996: ViewRoot(body, detail=[...]) is the Stint board layout. A long
+# nested list and filter chips are the body; one task, with a long Markdown
+# body, is the detail. The host draws the detail beside the body when the pane
+# is wide (1200x800, 800x600) and under it in the one scrolling column when
+# narrow (320x240); the named actions Open and Close stay visible at every
+# size. Ctrl+D then scrolls the detail by half a page while the list stays
+# put. The same view on the CPython-WASM runtime (node-click-probe) and the
+# native WASM runtime (counter).
+sizes = [[1200.0, 800.0], [800.0, 600.0], [320.0, 240.0]]
+themes = ["plexi-night", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["task-board"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-py.png"
+
+[[steps]]
+key = { target = "py", value = "ctrl+d" }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-scrolled-py.png"
+
+[[steps]]
+close = "py"
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["task-board"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-native.png"
+
+[[steps]]
+key = { target = "native", value = "ctrl+d" }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-scrolled-native.png"

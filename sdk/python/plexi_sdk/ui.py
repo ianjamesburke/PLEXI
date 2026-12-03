@@ -216,6 +216,13 @@ class ViewRoot(Component):
     Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
     keyword. The host preserves the action names as available space changes.
 
+    `detail` is a second region, such as the task a list row opens. The host
+    draws it beside the body when the pane is wide and under the body in one
+    scrolling column when narrow; beside the body each region scrolls on its
+    own. Keyboard focus and list keys stay with the body, and Ctrl+D and
+    Ctrl+U scroll the detail by half a page. Authors set no width and read no
+    pane width. An empty `detail` leaves the single column.
+
     Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
     """
 
@@ -226,9 +233,12 @@ class ViewRoot(Component):
         key: str,
         title: str | None = None,
         subtitle: str | None = None,
+        detail: list[Component] | None = None,
         actions: tuple[Action, ...] | list[Action] = (),
     ) -> None:
         _validate_component_list(body, "ViewRoot")
+        detail = [] if detail is None else detail
+        _validate_component_list(detail, "ViewRoot detail")
         if not isinstance(key, str) or not key.strip():
             raise ValueError("ViewRoot key must be a nonblank string")
         if any(not isinstance(action, Action) for action in actions):
@@ -237,6 +247,7 @@ class ViewRoot(Component):
         self.key = key
         self.title = title
         self.subtitle = subtitle
+        self.detail = detail
         self.actions = actions
 
     def to_node(self) -> dict:
@@ -245,6 +256,7 @@ class ViewRoot(Component):
             "title": self.title,
             "subtitle": self.subtitle,
             "body": [child for component in self.body if (child := component.to_node()) is not None],
+            "detail": [child for component in self.detail if (child := component.to_node()) is not None],
             "actions": [asdict(action) for action in self.actions],
         }
 

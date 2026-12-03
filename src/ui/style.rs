@@ -279,6 +279,15 @@ pub const LIST_DROPDOWN_HEADER_H: f32 = 28.0;
 /// Width of an outline row's fold mark slot, and of one level of indent, so a
 /// child's mark sits under its parent's status mark.
 pub const LIST_FOLD_MARK_W: f32 = 16.0;
+/// Content width at which a plugin ViewRoot draws its detail region beside the
+/// body. Below it the detail stacks under the body in the one scrolling column.
+/// At this width the body keeps `VIEW_SPLIT_MIN_W - SPACE_XL - VIEW_DETAIL_MIN_W`.
+pub const VIEW_SPLIT_MIN_W: f32 = 640.0;
+/// Share of the content width a side-by-side detail region takes, before the
+/// clamp to [`VIEW_DETAIL_MIN_W`] and [`VIEW_DETAIL_MAX_W`].
+pub const VIEW_DETAIL_SHARE: f32 = 0.42;
+pub const VIEW_DETAIL_MIN_W: f32 = 280.0;
+pub const VIEW_DETAIL_MAX_W: f32 = 520.0;
 /// Minimum sidebar width: fits the context row's index gutter, elided title,
 /// close action, and pane-state pips without clipping their fixed chrome.
 pub const SIDEBAR_MIN_W: f32 = 140.0;

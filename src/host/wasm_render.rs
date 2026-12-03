@@ -6663,3 +6663,7 @@ mod list_badge_tests;
 #[cfg(test)]
 #[path = "wasm_render/outline_tests.rs"]
 mod outline_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/view_detail_tests.rs"]
+mod view_detail_tests;
