@@ -3437,12 +3437,13 @@ impl PlexiApp {
         if on_load.is_empty() {
             return;
         }
+        // No main steps: the hooks are the run's `on_load` frame.
         self.start_user_command_run(UserCommandRun::new(
             command.clone(),
             ws_root,
-            on_load,
-            pane,
             Vec::new(),
+            pane,
+            on_load,
         ));
     }
 
