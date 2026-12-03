@@ -29,7 +29,9 @@ pub(super) fn render(
     );
     let sizing = env.in_row_measure || ui.is_sizing_pass();
     let previous = env.list_selections.get(&node.key);
-    if list.items.is_empty() && previous.is_none() {
+    // A declared group always draws its header, so only a list with neither
+    // items nor groups has nothing to show.
+    if list.items.is_empty() && list.groups.is_empty() && previous.is_none() {
         return;
     }
     let old_key = env.list_selections.selected_key(&node.key, list);

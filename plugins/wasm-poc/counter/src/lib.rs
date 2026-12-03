@@ -405,6 +405,7 @@ impl Counter {
             }
             "outline-remove" => rows.retain(|(key, ..)| !matches!(*key, "a2" | "d")),
             "outline-duplicate" => rows.insert(7, ("a1x", Some("c"), "next", false)),
+            "outline-empty" => rows.clear(),
             _ => {}
         }
         let summary = [

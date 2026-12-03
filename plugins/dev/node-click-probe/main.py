@@ -25,6 +25,7 @@ three groups (Running, Up next, Backlog). Task B and the Backlog group are
 declared folded at first appearance. `s` reorders every level, `d` removes two
 rows and `m` repeats a nested key; `Changes:` counts delivered selection changes.
 The native counter fixture shows the same outline in its `keyed-list outline` mode.
+`keyed-list outline-empty` declares the same three groups with no items.
 
 The `task-outline` arg shows that outline alone, every item open and only the
 Backlog group folded, with status marks and badges and no row actions: the rows
@@ -123,6 +124,8 @@ def _outline(mode):
         groups = [groups[0], ("next", "Up next", False, [
             ("c", "Task C", False, [("a1x", "Task C copy", False, [])]), ("d", "Task D", False, []),
         ]), groups[2]]
+    elif mode == "outline-empty":
+        groups = [(key, label, folded, []) for key, label, folded, _ in groups]
 
     def item(key, label, folded, children):
         return ListItem(key, label, actions=[Action("open", "Open")], folded=folded,

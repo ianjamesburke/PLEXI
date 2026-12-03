@@ -386,3 +386,45 @@ fn a_large_mostly_folded_outline_lays_out_and_paints_only_its_visible_rows() {
         );
     }
 }
+
+/// Tester finding on PR 3503: a declared group always draws its header with
+/// its count, including zero, whether or not any group has items.
+#[test]
+fn declared_groups_draw_their_headers_with_a_zero_count_when_the_list_is_empty() {
+    let tree = outline(&[], &[("run", "Running", false), ("backlog", "Backlog", true)], &[])
+        .expect("an empty grouped list");
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let (_, first) = paint(&ctx, &tree, &lists, 320.0, Vec::new());
+    let (_, second) = paint(&ctx, &tree, &lists, 320.0, Vec::new());
+    for texts in [&first, &second] {
+        let painted: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            painted.contains(&"Running") && painted.contains(&"Backlog"),
+            "both headers draw on every paint: {painted:?}"
+        );
+        assert_eq!(
+            painted.iter().filter(|t| **t == "0").count(),
+            2,
+            "each header counts zero: {painted:?}"
+        );
+    }
+    let state = crate::host::pane::SemanticPaneState::from_wasm_tree(&tree, 7, &lists);
+    let groups: Vec<_> = state
+        .nodes
+        .iter()
+        .filter(|node| node.role == "list_group")
+        .map(|node| (node.label.as_deref(), node.value.as_deref()))
+        .collect();
+    assert_eq!(groups, [(Some("Running"), Some("0")), (Some("Backlog"), Some("0"))]);
+}
+
+#[test]
+fn an_empty_list_without_groups_still_draws_nothing() {
+    let tree = outline(&[], &[], &[]).expect("an empty flat list");
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let _ = paint(&ctx, &tree, &lists, 320.0, Vec::new());
+    let (_, texts) = paint(&ctx, &tree, &lists, 320.0, Vec::new());
+    assert!(texts.is_empty(), "nothing paints: {texts:?}");
+}

@@ -1370,6 +1370,30 @@ fn screenshot_outline_folded_and_unfolded_at_two_sizes() {
     }
 }
 
+/// A declared group draws its header with its count, zero included, when the
+/// list has no items at all (tester finding on PR 3503).
+#[test]
+fn outline_with_no_items_still_draws_every_group_header_with_a_zero_count_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline-empty");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline-empty");
+        for header in ["Running", "Up next", "Backlog"] {
+            assert!(h.pane_has_label(pane, header), "{header} draws, native={native}");
+        }
+        let state = outline_state(&h, pane);
+        for header in ["Running", "Up next", "Backlog"] {
+            assert_eq!(state[header]["value"], "0", "{header} counts zero, native={native}");
+        }
+        // Headers alone lay out no list rows; the ViewRoot around them still
+        // reports and must stay clean.
+        assert_layout_surface(&mut h, "view_root");
+        let runtime = if native { "native" } else { "python" };
+        h.save_screenshot(&evidence_png!(&format!("_{runtime}")))
+            .expect("empty outline screenshot");
+    }
+}
+
 /// A plugin view of rows that hand out their width (stints 1358, 1363),
 /// decoded from the wire as a Python plugin's view arrives.
 struct RowLayoutFixture;
