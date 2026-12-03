@@ -156,3 +156,58 @@ fn a_view_with_an_absent_or_empty_detail_is_one_column_at_every_width() {
         );
     }
 }
+
+/// Tester finding on PR 3503: the layout trace is edge-triggered. One line
+/// when the view first lays out, one each time the mode or widths change,
+/// none for repaints of the same layout.
+#[test]
+fn the_layout_trace_logs_once_per_layout_not_once_per_frame() {
+    let capture = crate::testing::test_log::capture();
+    let tree = board("some");
+    let ctx = egui::Context::default();
+    crate::ui::theme::setup_fonts(&ctx);
+    let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    let colors =
+        Colors::from_config(&crate::ui::theme::preset_colors("catppuccin-mocha").expect("preset"));
+    let lists = ListSelections::default();
+    let frame = |width: f32| {
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let _ = render_ui_tree_into(
+                            ui, &tree, &colors, None, None, None, None, None, 0, &lists, 0,
+                            RenderResult::default(),
+                        );
+                    });
+            },
+        );
+    };
+    let traces = || {
+        capture
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("plugin view") && (line.contains("body=") || line.contains("stacked")))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..5 {
+        frame(900.0);
+    }
+    assert_eq!(traces().len(), 1, "five wide frames: {:?}", traces());
+    for _ in 0..3 {
+        frame(480.0);
+    }
+    assert_eq!(traces().len(), 2, "narrowing switches to stacked once: {:?}", traces());
+    for _ in 0..3 {
+        frame(1000.0);
+    }
+    assert_eq!(traces().len(), 3, "widening goes beside again once: {:?}", traces());
+}

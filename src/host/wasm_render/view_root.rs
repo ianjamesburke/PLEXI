@@ -196,9 +196,12 @@ pub(super) fn render(
             }
             _ => true,
         };
-    match detail_split(root, region.width()) {
+    let split = detail_split(root, region.width());
+    if !(env.in_row_measure || ui.is_sizing_pass()) {
+        trace_layout(ui, key, split, region.width());
+    }
+    match split {
         Some((body_width, detail_width)) => {
-            log::info!("plugin view detail beside body: body={body_width} detail={detail_width}");
             let body_rect = Rect::from_min_size(region.min, vec2(body_width, region.height()));
             let detail_rect = Rect::from_min_max(
                 pos2(region.right() - detail_width, region.top()),
@@ -233,6 +236,30 @@ pub(super) fn render(
                 },
             );
         }
+    }
+}
+
+/// Edge-triggered: one line when the view first lays out and one whenever
+/// the mode (beside or stacked) or a width changes, never per repaint.
+fn trace_layout(ui: &egui::Ui, key: &str, split: Option<(f32, f32)>, width: f32) {
+    let layout = match split {
+        Some((body, detail)) => (true, body.round() as i32, detail.round() as i32),
+        None => (false, width.round() as i32, 0),
+    };
+    let logged = ui.id().with(("view_root_layout", key));
+    let changed = ui.ctx().memory_mut(|m| {
+        let changed = m.data.get_temp::<(bool, i32, i32)>(logged) != Some(layout);
+        m.data.insert_temp(logged, layout);
+        changed
+    });
+    if !changed {
+        return;
+    }
+    match layout {
+        (true, body, detail) => {
+            log::info!("plugin view layout: detail beside body, body={body} detail={detail}")
+        }
+        (false, width, _) => log::info!("plugin view layout: stacked, width={width}"),
     }
 }
 
