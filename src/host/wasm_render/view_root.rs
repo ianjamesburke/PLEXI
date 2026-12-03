@@ -188,7 +188,7 @@ pub(super) fn render(
     let region = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), bottom));
     let keys = !(env.in_row_measure || ui.is_sizing_pass())
         && match env.surface_key {
-            // A focused TextInput keeps Ctrl+D (delete forward) for itself.
+            // A focused TextInput keeps the Ctrl keys for itself.
             Some(focus::SurfaceKey::Pane(pane)) => {
                 crate::app::input_owner::published_frame_owner_is_pane(ui.ctx(), pane)
                     .unwrap_or(true)

@@ -1183,7 +1183,7 @@ fn outline_first_appearance_folds_and_reports_depth_folded_and_group_in_both_run
         assert_eq!(row("Task C")["group"], "next");
         assert_eq!(row("Backlog")["folded"], true, "a group folded at first appearance");
         assert_eq!(row("Backlog")["value"], "1");
-        assert_eq!(row("Running")["value"], "6");
+        assert_eq!(row("Running")["value"], "2", "top-level items only");
         assert_eq!(row("Running")["folded"], false);
         assert_eq!(row("Task E")["hidden"], true);
     }
@@ -2328,6 +2328,70 @@ fn wide_detail_scrolls_on_its_own_and_list_keys_still_work_in_both_runtimes() {
         assert!(
             h.harness().query_by_label(BOARD_FIRST_ROW).is_none_or(|node| node.rect().min.y < row.min.y - 100.0),
             "native={native}: the list scrolled under the wheel"
+        );
+    }
+}
+
+/// The text the board's filter field holds, as the accessibility tree says it.
+fn board_filter_value(h: &mut PlexiUiHarness) -> String {
+    h.harness()
+        .get_by_role(egui::accesskit::Role::TextInput)
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn wait_for_board_filter(h: &mut PlexiUiHarness, want: &str, native: bool) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while board_filter_value(h) != want {
+        assert!(
+            Instant::now() < deadline,
+            "native={native}: filter field holds {:?}, want {want:?}",
+            board_filter_value(h)
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stint 1996: a focused TextInput keeps the Ctrl keys for itself, so Ctrl+D
+/// does not scroll the detail (egui's text field has no Ctrl+D binding, so the
+/// key is inert there) and Ctrl+U edits the field instead of scrolling; once
+/// focus is back on the list the same keys scroll the detail.
+#[test]
+fn a_focused_text_field_keeps_ctrl_d_and_ctrl_u_and_the_list_scrolls_the_detail_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(1200.0, 800.0);
+        let _pane = task_board_fixture(&mut h, native);
+        let title = label_rect(&mut h, BOARD_DETAIL_TITLE);
+
+        h.harness().get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(3);
+        send_events(&mut h, vec![egui::Event::Text("abc".into())]);
+        wait_for_board_filter(&mut h, "abc", native);
+        press_ctrl(&mut h, egui::Key::D);
+        assert_eq!(
+            label_rect(&mut h, BOARD_DETAIL_TITLE),
+            title,
+            "native={native}: Ctrl+D in the focused field must not scroll the detail"
+        );
+        assert_eq!(board_filter_value(&mut h), "abc", "native={native}: Ctrl+D is inert in the field");
+        press_ctrl(&mut h, egui::Key::U);
+        wait_for_board_filter(&mut h, "", native);
+        assert_eq!(
+            label_rect(&mut h, BOARD_DETAIL_TITLE),
+            title,
+            "native={native}: Ctrl+U in the focused field edits the field and must not scroll the detail"
+        );
+
+        // Focus returns to the list: the same key now scrolls the detail.
+        h.harness().get_by_label(BOARD_FIRST_ROW).click();
+        h.run_steps(3);
+        press_ctrl(&mut h, egui::Key::D);
+        let scrolled = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            scrolled.min.y < title.min.y - 100.0,
+            "native={native}: Ctrl+D with the list focused moved the detail title from {title:?} to {scrolled:?}"
         );
     }
 }

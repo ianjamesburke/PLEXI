@@ -20,6 +20,10 @@ struct Counter {
     task_outline: bool,
     /// `task-board` mode: the Stint board layout with a detail region.
     task_board: bool,
+    /// `task-board-short` mode: `task-board` with one parent and one child per group.
+    board_short: bool,
+    /// What the `task-board` text filter holds; the host sends every edit back.
+    board_filter: String,
     /// Selection changes the host delivered (keyed outline modes).
     changes: u32,
     count: u32,
@@ -90,6 +94,8 @@ impl Counter {
             task_rows: false,
             task_outline: false,
             task_board: false,
+            board_short: false,
+            board_filter: String::new(),
             changes: 0,
         }
     }
@@ -112,6 +118,14 @@ impl Counter {
                         Some(at) => drop(on.remove(at)),
                         None => on.push(chip),
                     }
+                }
+            }
+            return vec![];
+        }
+        if self.task_board {
+            if let InputEvent::UiValueChange(change) = event {
+                if change.handler_id == "filter" {
+                    self.board_filter = change.value;
                 }
             }
             return vec![];
@@ -484,9 +498,10 @@ impl Counter {
         ];
         const GROUPS: [(&str, &str); 3] = [("running", "Running"), ("next", "Up next"), ("backlog", "Backlog")];
         self.next_id = 0;
+        let (parents, kids) = if self.board_short { (1usize, 1usize) } else { (14, 3) };
         let mut items = Vec::new();
         for (g, (group, _)) in GROUPS.iter().enumerate() {
-            for n in 0..14usize {
+            for n in 0..parents {
                 let row = |key: String, label: String, at: usize, parent: Option<String>| ListItem {
                     key, label, detail: None, actions: vec![],
                     status: Some(STATUS[at % STATUS.len()]),
@@ -495,7 +510,7 @@ impl Counter {
                 };
                 let parent = format!("{group}-{n}");
                 items.push(row(parent.clone(), format!("Stint {}: a parent task", 1000 + 14 * g + n), n, None));
-                for c in 0..3usize {
+                for c in 0..kids {
                     items.push(row(
                         format!("{parent}-{c}"),
                         format!("Stint {}: a child task", 2000 + 100 * g + 3 * n + c),
@@ -519,7 +534,7 @@ impl Counter {
             align: Alignment::Center, justify: Justify::Start, grow: false,
         }));
         let filter = self.node("filter", UiNodeData::TextInput(TextInputNode {
-            value: String::new(), placeholder: "Filter tasks".into(), on_change: "filter".into(),
+            value: self.board_filter.clone(), placeholder: "Filter tasks".into(), on_change: "filter".into(),
             on_submit: String::new(), password: false, autofocus: false, multiline: false,
         }));
         let list = self.node("tasks", UiNodeData::SelectList(SelectList {
@@ -708,7 +723,9 @@ impl Guest for Component {
             counter.markdown = args.first().is_some_and(|arg| arg == "markdown");
             counter.task_rows = args.first().is_some_and(|arg| arg == "task-rows");
             counter.task_outline = args.first().is_some_and(|arg| arg == "task-outline");
-            counter.task_board = args.first().is_some_and(|arg| arg == "task-board");
+            counter.task_board =
+                args.first().is_some_and(|arg| arg == "task-board" || arg == "task-board-short");
+            counter.board_short = args.first().is_some_and(|arg| arg == "task-board-short");
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }

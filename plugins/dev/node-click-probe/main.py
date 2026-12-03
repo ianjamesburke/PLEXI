@@ -34,7 +34,9 @@ The `task-board` arg shows the Stint board layout: filter chips, a text filter a
 a long nested keyed list in the body, one task in `detail` (title, badges, text
 and a long `Markdown` body). The host draws the detail beside the body when the
 pane is wide and under it when narrow; Ctrl+D and Ctrl+U scroll it. The native
-counter fixture shows the same view in its `task-board` mode.
+counter fixture shows the same view in its `task-board` mode. `task-board-short`
+is the same view with one parent and one child per group, so a narrow pane shows
+the end of the body and the start of the detail together.
 
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
@@ -75,7 +77,9 @@ def init(_size, args):
             "markdown": args[:1] == ["markdown"],
             "task_rows": args[:1] == ["task-rows"],
             "task_outline": args[:1] == ["task-outline"],
-            "task_board": args[:1] == ["task-board"],
+            "task_board": args[:1] in (["task-board"], ["task-board-short"]),
+            "board_short": args[:1] == ["task-board-short"],
+            "filter": "",
         }),
     ]
 
@@ -149,6 +153,10 @@ plexi pane state 3
 
 
 def update(event):
+    if state.get("task_board", False):
+        if isinstance(event, UiValueChange) and event.handler_id == "filter":
+            return [SetState({"filter": event.value})]
+        return []
     if state.get("chips") is not None:
         if isinstance(event, UiAction) and event.handler_id.startswith("chip:"):
             chip = event.handler_id.split(":", 1)[1]
@@ -220,8 +228,10 @@ BOARD_GROUPS = [("running", "Running"), ("next", "Up next"), ("backlog", "Backlo
 BOARD_STATUS = ["accent", "success", "danger", "warning", "neutral"]
 
 
-def _board_groups():
-    """Three groups of fourteen parents with three children each."""
+def _board_groups(short=False):
+    """Three groups of fourteen parents with three children each, or with `short`
+    one parent and one child each."""
+    parents, kids = (1, 1) if short else (14, 3)
     def item(key, label, at, children=()):
         return ListItem(key, label, status=BOARD_STATUS[at % len(BOARD_STATUS)],
                         badges=[ListBadge(f"p{at % 4 + 1}", "warning")], children=list(children))
@@ -229,9 +239,9 @@ def _board_groups():
         ListGroup(group, label, items=[
             item(f"{group}-{n}", f"Stint {1000 + 14 * g + n}: a parent task", n, [
                 item(f"{group}-{n}-{c}", f"Stint {2000 + 100 * g + 3 * n + c}: a child task", n + c)
-                for c in range(3)
+                for c in range(kids)
             ])
-            for n in range(14)
+            for n in range(parents)
         ])
         for g, (group, label) in enumerate(BOARD_GROUPS)
     ]
@@ -241,8 +251,8 @@ def _task_board():
     return ViewRoot(
         [
             Row([Button(chip, f"chip:{chip}", selected=chip != "Blocked") for chip in CHIPS]),
-            TextInput("filter", placeholder="Filter tasks", on_change="filter"),
-            SelectList(groups=_board_groups(), key="tasks", initial_selection="running-0"),
+            TextInput("filter", value=state.get("filter", ""), placeholder="Filter tasks", on_change="filter"),
+            SelectList(groups=_board_groups(state.get("board_short", False)), key="tasks", initial_selection="running-0"),
         ],
         detail=[
             Text("Stint 1996: ViewRoot detail region", bold=True),
