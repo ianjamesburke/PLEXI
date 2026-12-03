@@ -134,7 +134,12 @@ pub(super) fn render(
     let scroll = selected.is_some()
         && (claim || previous.as_ref().and_then(|selection| selection.index) != selected);
     let first_visible = outline.visible_items().first().copied();
-    let mut show_rows = |ui: &mut egui::Ui| {
+    let show_rows = |ui: &mut egui::Ui| {
+        // Dense rows sit one spacing step apart, close enough to read as one
+        // outline; the row inset keeps adjacent highlights from touching.
+        if dense {
+            ui.spacing_mut().item_spacing.y = crate::ui::style::SPACE_XS;
+        }
         // Hidden rows are never laid out: a folded outline costs only what
         // it shows.
         for shown in outline.visible_rows() {
@@ -248,7 +253,8 @@ pub(super) fn render(
             .show(ui, show_rows);
     } else {
         // A ViewRoot or Scrollable body already owns vertical scrolling.
-        show_rows(ui);
+        // A scope keeps the dense gap off the ui the list was given.
+        ui.scope(show_rows);
     }
     if sizing {
         return;

@@ -173,7 +173,7 @@ impl Outline {
                 outline.depth[item] = depth;
                 outline.group[item] = section;
                 outline.hidden[item] = hidden;
-                if let Some(group) = section {
+                if let (Some(group), 0) = (section, depth) {
                     outline.group_count[group] += 1;
                 }
                 let below = hidden || outline.folded[item];
@@ -259,7 +259,8 @@ impl Outline {
         self.group_folded[group]
     }
 
-    /// Items in the group, at every depth.
+    /// Items that belong directly to the group (no parent). Nested rows are
+    /// counted by their parent's own folded badge.
     pub fn group_count(&self, group: usize) -> usize {
         self.group_count[group]
     }
@@ -442,7 +443,7 @@ mod tests {
         folds.observe(&grouped);
         let outline = Outline::new(&grouped, &folds);
         assert_eq!(outline.visible_rows().collect::<Vec<_>>(), [Row::Group(0)]);
-        assert_eq!(outline.group_count(0), 2);
+        assert_eq!(outline.group_count(0), 1, "a nested row is its parent's, not the group's");
         assert_eq!(outline.nearest_visible(1), None);
     }
 }

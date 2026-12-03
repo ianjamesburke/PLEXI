@@ -240,13 +240,16 @@ fn a_list_without_detail_lines_draws_dense_rows_and_one_with_detail_keeps_two_li
         let (_, texts) = paint(&ctx, &tree, &lists, 320.0, Vec::new());
         center_y(&texts, "Task c") - center_y(&texts, "Task b")
     };
-    // The pitch is the row height plus the list's item spacing, which both
-    // lists share, so the difference is exactly the two row heights'.
+    // Dense rows sit one spacing step apart. A list with a detail line keeps
+    // the gap it always had, so its pitch is pinned too.
     let (dense, detailed) = (pitch(None), pitch(Some("Workspace permission")));
-    let want = crate::ui::style::LIST_ROW_H - crate::ui::style::LIST_ROW_DENSE_H;
     assert!(
-        (detailed - dense - want).abs() < 0.5,
-        "dense rows {dense} apart, two-line rows {detailed} apart; want {want} between"
+        (dense - (crate::ui::style::LIST_ROW_DENSE_H + crate::ui::style::SPACE_XS)).abs() < 0.5,
+        "dense rows are {dense} apart"
+    );
+    assert!(
+        (detailed - (crate::ui::style::LIST_ROW_H + crate::ui::style::SPACE_MD)).abs() < 0.5,
+        "two-line rows are {detailed} apart"
     );
 }
 
@@ -275,8 +278,8 @@ fn groups_draw_a_header_with_a_count_and_a_folded_parent_says_how_many_rows_it_h
         "both headers draw"
     );
     assert!(
-        painted("4"),
-        "Running counts every item in it, at any depth"
+        painted("2") && !painted("4"),
+        "Running counts the two items that belong to it directly, not the nested ones"
     );
     assert!(painted("Task a") && painted("Task b"));
     assert!(!painted("Task b1") && !painted("Task b1x") && !painted("Task e"));

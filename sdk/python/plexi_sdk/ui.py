@@ -1201,9 +1201,9 @@ class ListItem:
 class ListGroup:
     """A named, non-selectable header over ``items`` in a keyed ``SelectList``.
 
-    The host draws the label with a count of the group's items at every depth
-    and folds the group like a parent item; ``folded`` applies at first
-    appearance only.
+    The host draws the label with a count of the group's top-level items (the
+    ones with no parent) and folds the group like a parent item; ``folded``
+    applies at first appearance only.
     """
 
     key: str
