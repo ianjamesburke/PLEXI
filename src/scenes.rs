@@ -3360,11 +3360,7 @@ impl HeadlessBackend {
                             delivery_unknown: false,
                             host_integrity: false,
                             deliver_after: None,
-                            origin_in_view: false,
                         });
-                    if app.current_notify_id.is_none() {
-                        app.current_notify_id = Some(id.clone());
-                    }
                     app.sync_attention_queue();
                     app.attention_queue.open = true;
                     app.sync_attention_queue_layer();

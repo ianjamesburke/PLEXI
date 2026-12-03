@@ -1363,15 +1363,6 @@ impl PlexiApp {
                 && deleted.contains(&n.source_context_id))
         });
         self.save_notifications();
-        if let Some(ref id) = self.current_notify_id.clone() {
-            let still_present = self
-                .pending_notifications
-                .iter()
-                .any(|n| &n.notify_id == id);
-            if !still_present {
-                self.current_notify_id = None;
-            }
-        }
     }
 
     /// A closing pane may leave a portal as the only remaining owned pane of
@@ -2262,15 +2253,6 @@ impl PlexiApp {
                 && n.source_context_id == child_ctx_id)
         });
         self.save_notifications();
-        if let Some(ref id) = self.current_notify_id.clone() {
-            let still_present = self
-                .pending_notifications
-                .iter()
-                .any(|n| &n.notify_id == id);
-            if !still_present {
-                self.current_notify_id = None;
-            }
-        }
     }
 
     /// Mark the workspace dirty so the debounce flush in `update_preamble`

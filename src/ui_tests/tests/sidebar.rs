@@ -581,7 +581,6 @@ fn seeded_notification(
         delivery_unknown: false,
         host_integrity: false,
         deliver_after: None,
-        origin_in_view: false,
     }
 }
 
@@ -863,7 +862,6 @@ fn screenshot_sidebar_x_end_at_default_width() {
                 delivery_unknown: false,
                 host_integrity: false,
                 deliver_after: None,
-                origin_in_view: false,
             }
         };
         app.pending_notifications.extend([

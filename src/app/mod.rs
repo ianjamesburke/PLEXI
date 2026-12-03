@@ -474,14 +474,6 @@ pub struct PlexiApp {
     pub(crate) text_overlay_browse_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     /// Notifications queued from plugins via ShowNotification.
     pub(crate) pending_notifications: Vec<PendingNotification>,
-    /// ID of the notification the modal is currently showing. `None` means
-    /// "modal is empty / closed" — at the next render, the next notification
-    /// in the queue becomes current.
-    ///
-    /// The invariant: **the currently-displayed notification is pinned by
-    /// id**. New notifications arriving never change this, so the user can
-    /// never be yanked to a different notification without their input.
-    pub(crate) current_notify_id: Option<String>,
     /// Text being composed in the quick note modal.
     pub(crate) quick_note_text: String,
     /// Local images staged by the QuickNote modal. They are copied into the
@@ -2084,7 +2076,6 @@ impl PlexiApp {
                     pending_notifications: load_pending_notifications_from(
                         &profile_dir.join("notifications.json"),
                     ),
-                    current_notify_id: None,
                     quick_note_text: String::new(),
                     quick_note_attachments: Vec::new(),
                     quick_note_image_cache: crate::editor::widget::ImageCache::default(),
@@ -2379,7 +2370,6 @@ impl PlexiApp {
             pending_notifications: load_pending_notifications_from(
                 &crate::config::config_dir().join("notifications.json"),
             ),
-            current_notify_id: None,
             quick_note_text: String::new(),
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
@@ -3384,7 +3374,6 @@ impl PlexiApp {
                 views
             },
             pending_notifications: Vec::new(),
-            current_notify_id: None,
             quick_note_text: String::new(),
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
