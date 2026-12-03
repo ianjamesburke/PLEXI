@@ -1,14 +1,14 @@
 # Plexi North Star
 
-> **Plexi — the last app you'll ever need.**
+> **Plexi — the last app you'll need.**
 
-This is the compass, a north start. Use it to guide decisions regarding the general direction of the Plexi.
+This is the compass, a north star. Use it to guide development decisions in Plexi.
 
 ---
 
-**The last app you'll ever need.** Not because it does everything today. Because you never outgrow it. You grow it.
+**The last app you'll need.** Not because it does everything. Because you never outgrow it. You grow it.
 
-Plexi is not a SaaS you subscribe to, it's an OOS PC operating system/work environment you own and continue to customize.
+Plexi is not a SaaS you subscribe to, it's a PC operating system/work environment you own and continue to customize.
 
 It's for people who are ready for a highly customizable PC experience but might not be ready to move to linux from mac or windows.
 
@@ -21,9 +21,9 @@ You install it once and build your working environment on top of it for the rest
 
 Evaluate every proposed feature against these commandments before adding it to the plan.
 
-1. **All data lives in portable, open formats — markdown, JSON, TOML.** App state, permission logs, agent transcripts: plain files on your disk that will still open in 100 years. If Plexi disappeared tomorrow, everything you made would still work. That is the founding constraint, not a feature.
+1. **All data lives in portable, open formats — markdown, JSON, TOML.** App state, permission logs, agent transcripts: plain files on your disk that will still open in 100 years. If Plexi disappeared tomorrow, everything you made would still work.
 
-2. **Ergonomics first, then play.** Friction is a bug with the same severity as a crash. Layout, focus, chrome, and defaults are designed deliberately — polish is not something that happens after the feature ships. Flat, clean shapes, small satisfying details, and motion that shows where things came from and where they went. Nothing moves unless you asked it to: messages, errors, and arrivals never shift or resize what you're looking at. Once the ergonomic choice is settled, make it feel like a video game: every input answers on the next displayed frame, and motion never makes you wait.
+2. **Ergonomics first, then play.** Friction is a bug we treat like a crash. Driving plexi should feel as fast and intuitive as a video game.
 
 3. **Keyboard-first. The mouse is optional.** Every interaction has a keyboard path, and the fast path is the default path.
 
@@ -66,6 +66,28 @@ Evaluate every proposed feature against these commandments before adding it to t
 **Small core, everything else an experiment:** stable ships a small core. Every other capability lives behind a per-feature experiment flag, off by default on every channel, and graduates to stable only once Ian uses it every day. Experiments own their data and never get migration code; graduation freezes the format.
 
 **Grown, not universal:** no universal UI. Plexi grows to fit the individual, shaped by use, with the assistant as workspace operator and third-party AI plugins as ordinary capability-gated plugins — never ambient controllers.
+
+---
+
+## Plexi Core and the Plugin Ecosystem
+
+**End goal: a core small enough to trust for life, and an ecosystem where anyone can grow the rest.**
+
+**Core is what plugins can't be trusted to own:** layout, terminals, rendering, input, commands, permissions, secrets, audit, the plugin runtime, and the CLI. It changes slowly and its contracts keep old plugins and data working.
+
+**Everything else is a plugin.** Core plugins are first-party features you use daily, shipped with Plexi. They get no private APIs: if one needs something, the public capability API grows for everyone. Each is good enough to rely on and clean enough to copy.
+
+**The ecosystem loop:** hit friction, ask your agent, get a working plugin, use it, reshape it, share it. Installing someone else's plugin is as safe and legible as building your own: you see what it can touch, own its data, and can fork or remove it. A marketplace adds discovery, review, and payment; it is never required to build, share, or run.
+
+**Build order:** each step earns the next.
+
+1. First-party features run as core plugins on the public API.
+2. An agent builds a good plugin on the first try.
+3. Plugins package, install, and share locally.
+4. Strangers' plugins are safe to run.
+5. Marketplace and paid plugins.
+
+Ask of every feature: **Can this be a plugin? If not, what is missing from the public API, or why must the host own it?**
 
 ---
 
