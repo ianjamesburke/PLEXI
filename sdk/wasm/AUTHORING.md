@@ -173,6 +173,7 @@ first and returns the numeric node ID used by parent nodes.
 |---|---|
 | `empty` | none |
 | `text` | text |
+| `markdown` | markdown text (drawn inert: images and links as plain text) |
 | `button` | label, click handler ID |
 | `button_chip` | label, click handler ID, selected (a secondary button drawn as on when selected; never primary) |
 | `text_input` | value, placeholder, change handler ID, submit handler ID |

@@ -1228,6 +1228,19 @@ Readable text with optional semantic tone.
 Tones are `body`, `muted`, `accent`, `success`, `warning`, and `danger`.
 The host resolves their foreground against the painted background.
 
+### `Markdown`
+
+```python
+Markdown(text: str = '')
+```
+
+A markdown string the host draws in the kit's typography.
+
+Headings, paragraphs, bullet and numbered lists, task items, emphasis,
+inline code and fenced code blocks. Inert: images draw their alt text and
+links their text, with nothing loaded or opened; raw HTML draws as text.
+The host refuses a tree whose markdown is over 64 KiB.
+
 ### `Spacer`
 
 ```python

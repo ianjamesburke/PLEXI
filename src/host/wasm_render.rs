@@ -2506,6 +2506,27 @@ fn render_node_inner(
             render_node(ui, env, p.child, out, depth + 1);
         }
 
+        UiNodeData::Markdown(md) => {
+            let color = ui
+                .visuals()
+                .override_text_color
+                .unwrap_or(colors.text_primary);
+            // Edge-triggered: one line the first time a node draws this text.
+            let logged = stable_node_id(ui, "l1_markdown", node).with(md.text.len());
+            let seen = ui.ctx().memory_mut(|m| {
+                let seen = m.data.get_temp::<bool>(logged).unwrap_or(false);
+                m.data.insert_temp(logged, true);
+                seen
+            });
+            if !seen {
+                log::info!(
+                    "l1_markdown: drawing inert markdown node={id} bytes={}",
+                    md.text.len()
+                );
+            }
+            crate::ui::markdown::show_inert(ui, colors, &md.text, color, style::TEXT_BODY);
+        }
+
         UiNodeData::Spinner(sp) => {
             ui.horizontal(|ui| {
                 let (rect, _) =
@@ -6625,3 +6646,7 @@ mod contrast_tests;
 #[cfg(test)]
 #[path = "wasm_render/row_tests.rs"]
 mod row_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/markdown_tests.rs"]
+mod markdown_tests;

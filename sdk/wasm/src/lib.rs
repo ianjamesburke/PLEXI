@@ -357,6 +357,16 @@ pub mod ui {
                 }),
             )
         }
+        /// A markdown string the host draws: headings, lists, task items,
+        /// emphasis, inline and fenced code. Inert: images and links draw as
+        /// plain text. The host refuses a tree whose markdown is over 64 KiB.
+        pub fn markdown(&mut self, key: impl Into<String>, text: impl Into<String>) -> u32 {
+            self.push(
+                key,
+                UiNodeData::Markdown(MarkdownNode { text: text.into() }),
+            )
+        }
+
         /// Declare the root. The body scrolls independently of its actions.
         /// A root action's `selected_list` binds its input to that list's selection.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {

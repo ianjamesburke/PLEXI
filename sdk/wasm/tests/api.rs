@@ -194,3 +194,15 @@ fn button_chip_carries_selected_and_stays_secondary() {
     assert_eq!(chip(on), (true, plexi_wasm_sdk::ButtonStyle::Secondary));
     assert_eq!(chip(off), (false, plexi_wasm_sdk::ButtonStyle::Secondary));
 }
+
+/// A markdown node carries its source text unchanged for the host to draw.
+#[test]
+fn markdown_carries_its_source_text() {
+    let mut tree = ui::Tree::new();
+    let body = tree.markdown("body", "## Scope\n- `ui.py` gains `Markdown`");
+    let tree = tree.finish(body);
+    match &tree.nodes[0].data {
+        UiNodeData::Markdown(md) => assert_eq!(md.text, "## Scope\n- `ui.py` gains `Markdown`"),
+        other => panic!("expected markdown, got {other:?}"),
+    }
+}

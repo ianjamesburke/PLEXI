@@ -135,6 +135,7 @@ impl SemanticPaneNode {
         let (role, label, value) = match &node.data {
             UiNodeData::Empty => ("empty", None, None),
             UiNodeData::Text(text) => ("text", Some(text.text.clone()), None),
+            UiNodeData::Markdown(markdown) => ("markdown", Some(markdown.text.clone()), None),
             UiNodeData::Button(button) => {
                 selected = button.selected;
                 ("button", Some(button.label.clone()), None)

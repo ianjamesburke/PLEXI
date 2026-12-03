@@ -40,8 +40,8 @@ use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItem, ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
-    ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
+    ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
     TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
@@ -9383,6 +9383,9 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
             )?,
             child: required_u32(value, "child")?,
         })),
+        "Markdown" | "markdown" => Ok(UiNodeData::Markdown(MarkdownNode {
+            text: required_string(value, "text")?,
+        })),
         "Spinner" | "spinner" => Ok(UiNodeData::Spinner(SpinnerNode {
             label: value
                 .get("label")
@@ -16091,6 +16094,42 @@ default = true
         );
         assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
         assert!(base.tree.visible_text().contains("Project notes"));
+    }
+
+    /// Stint 1995: a Markdown node over the admission cap is refused like any
+    /// other inadmissible tree (ViewRefused, last good tree kept), on the
+    /// shared `admission::admit` path the native runtime also takes.
+    #[test]
+    fn oversized_markdown_is_refused_at_admission_and_keeps_the_last_good_tree() {
+        let full = |text: String| {
+            json!({"tree": {"root": 0, "nodes": [
+                {"id": 0, "key": "root", "data": {"type": "column", "children": [1]}},
+                {"id": 1, "key": "body", "data": {"type": "markdown", "text": text}},
+            ]}})
+        };
+        let mut admitted = None;
+        let at_cap = "x".repeat(admission::MAX_MARKDOWN_BYTES);
+        decode_full_tree(&full(at_cap), Default::default(), 0, &mut admitted);
+        let base = admitted
+            .as_ref()
+            .expect("a body at the cap is admitted")
+            .clone();
+        let over = "x".repeat(admission::MAX_MARKDOWN_BYTES + 1);
+        let failure = decode_full_tree(&full(over.clone()), Default::default(), 0, &mut admitted);
+        assert!(
+            matches!(&failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("Markdown text is")),
+            "oversized markdown must be refused at admission"
+        );
+        assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
+        let failure = apply_tree_delta(
+            &base,
+            &[json!({"id": 1, "key": "body", "data": {"type": "markdown", "text": over}})],
+            None,
+            None,
+        )
+        .err()
+        .expect("a delta is admitted on its resulting tree");
+        assert!(failure.to_string().contains("Markdown text is"));
     }
 
     #[test]

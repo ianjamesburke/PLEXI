@@ -33,6 +33,10 @@ pub struct CommonMarkOptions<'f> {
     pub mutable: bool,
     pub math_fn: Option<&'f crate::RenderMathFn>,
     pub html_fn: Option<&'f crate::RenderHtmlFn>,
+    /// PLEXI PATCH: draw untrusted markdown without reaching outside the UI.
+    /// Images draw their alt text and links their text, as plain labels, so
+    /// no image loader is asked for a URI and no URL can be opened.
+    pub inert: bool,
 }
 
 impl std::fmt::Debug for CommonMarkOptions<'_> {
@@ -55,6 +59,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             )
             .field("alerts", &self.alerts)
             .field("mutable", &self.mutable)
+            .field("inert", &self.inert)
             .finish()
     }
 }
@@ -76,6 +81,7 @@ impl Default for CommonMarkOptions<'_> {
             mutable: false,
             math_fn: None,
             html_fn: None,
+            inert: false,
         }
     }
 }

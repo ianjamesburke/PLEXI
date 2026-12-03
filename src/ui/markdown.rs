@@ -22,6 +22,7 @@ pub fn harden_soft_breaks(text: &str) -> String {
     out
 }
 
+/// Trusted host markdown (assistant replies): links open, images load.
 pub fn show(
     ui: &mut egui::Ui,
     cache: &mut egui_commonmark::CommonMarkCache,
@@ -29,6 +30,41 @@ pub fn show(
     text: &str,
     text_color: egui::Color32,
     base_size: f32,
+) {
+    styled(ui, colors, text_color, base_size, |ui| {
+        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+    });
+}
+
+/// Untrusted markdown (plugin text), inert by construction: the viewer never
+/// builds an image or a link, so images draw their alt text, links their
+/// text, no loader is asked for a URI and no URL can be opened. Raw HTML draws
+/// as literal text. The text stays selectable.
+pub fn show_inert(
+    ui: &mut egui::Ui,
+    colors: &Colors,
+    text: &str,
+    text_color: egui::Color32,
+    base_size: f32,
+) {
+    styled(ui, colors, text_color, base_size, |ui| {
+        ui.style_mut().interaction.selectable_labels = true;
+        // Inert drawing installs no loaders and registers no link hooks, so a
+        // per-draw cache holds nothing worth keeping.
+        egui_commonmark::CommonMarkViewer::new().inert().show(
+            ui,
+            &mut egui_commonmark::CommonMarkCache::default(),
+            text,
+        );
+    });
+}
+
+fn styled(
+    ui: &mut egui::Ui,
+    colors: &Colors,
+    text_color: egui::Color32,
+    base_size: f32,
+    draw: impl FnOnce(&mut egui::Ui),
 ) {
     ui.scope(|ui| {
         let s = ui.style_mut();
@@ -54,7 +90,7 @@ pub fn show(
             egui::TextStyle::Small,
             egui::FontId::proportional(base_size * 0.85),
         );
-        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+        draw(ui);
     });
 }
 

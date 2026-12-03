@@ -659,6 +659,22 @@ class Text(Component):
 
 
 @dataclass
+class Markdown(Component):
+    """A markdown string the host draws in the kit's typography.
+
+    Headings, paragraphs, bullet and numbered lists, task items, emphasis,
+    inline code and fenced code blocks. Inert: images draw their alt text and
+    links their text, with nothing loaded or opened; raw HTML draws as text.
+    The host refuses a tree whose markdown is over 64 KiB.
+    """
+
+    text: str = ""
+
+    def to_node(self) -> dict:
+        return {"type": "markdown", "text": self.text}
+
+
+@dataclass
 class Spacer(Component):
     """Fixed or flex gap.
 
@@ -2021,7 +2037,7 @@ __all__ = [
     # Layout containers
     "Column", "HStack", "Row", "Card", "Scrollable", "Grid",
     # Chrome & typography
-    "SurfaceHeader", "Section", "Heading", "Label", "Text", "Spacer", "Divider",
+    "SurfaceHeader", "Section", "Heading", "Label", "Text", "Markdown", "Spacer", "Divider",
     "Badge", "FooterKeys",
     # Buttons & form controls
     "Button", "Actions", "ActionBar", "TextInput", "TextEdit", "FormField",

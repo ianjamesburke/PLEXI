@@ -13,6 +13,9 @@ Submitting a body that contains `FAIL` raises, standing in for a failed save.
 The `chips` arg shows three filter-chip buttons (Running, Ready, Blocked); a
 click toggles that chip's `selected` flag, and a `Chips:` line lists the on ones.
 
+The `markdown` arg shows a Stint task body as a `Markdown` node, the same
+text the native counter fixture shows in its `markdown` mode.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -20,7 +23,10 @@ place in the tree, so a ref read before the swap must be refused after it.
 from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
-from plexi_sdk.ui import Action, Button, Column, ListItem, Row, SelectList, Text, TextInput, ViewRoot
+from plexi_sdk.ui import (
+    Action, Button, Column, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
+    ViewRoot,
+)
 
 INCREMENT = "increment"
 APPROVE = "approve"
@@ -46,11 +52,30 @@ def init(_size, args):
             "body": "first line\nsecond line",
             "submitted": "",
             **({"chips": ["Running", "Blocked"]} if args[:1] == ["chips"] else {}),
+            "markdown": args[:1] == ["markdown"],
         }),
     ]
 
 
 CHIPS = ["Running", "Ready", "Blocked"]
+
+TASK_BODY = '''## Scope
+
+- A `Markdown(text)` component in both SDKs and a matching WIT node, drawn through the host's shared markdown style so every plugin that shows a task body gets the same rendering.
+- Inert by construction: see [the spec](https://plexiapp.com/docs) and ![diagram](file:///etc/hosts), drawn as text.
+
+## Done When
+
+1. A test written first proves an image and a link open nothing.
+2. Oversized input is refused at admission.
+
+- [x] Python fixture
+- [ ] Native fixture
+
+```sh
+plexi pane state 3
+```
+'''
 
 
 def update(event):
@@ -111,6 +136,8 @@ def update(event):
 
 
 def view():
+    if state.get("markdown", False):
+        return Column([Scrollable(Markdown(TASK_BODY))], grow=True)
     if state.get("chips") is not None:
         on = state.get("chips")
         return Column([

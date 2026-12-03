@@ -409,7 +409,7 @@ Import from `plexi_sdk.ui`. Read `sdk.md` (UI Components section) for the full
 API; the widgets you reach for most:
 
 <!-- drift-check:components -->
-`ViewRoot`, `Action`, `SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Heading`,
+`ViewRoot`, `Action`, `SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Markdown`, `Heading`,
 `Spacer`, `Divider`, `FooterKeys`, `SelectList`, `Pending`, `TextEdit`, `Card`,
 `Section`, `Tabs`, `TabBar`, `Grid`, `Toggle`, `Switch`, `Scrollable`,
 `Button`, `Badge`, `Banner`, `Actions`, `FormField`, `TextInput`,
@@ -431,6 +431,7 @@ Widget selection rules:
   `Pending(active=..., child=..., placeholder=Skeleton(rows=N))`. Placeholder
   is always explicit, sized to the eventual content so nothing jumps. Never
   thread a loading boolean through multiple view branches.
+- **Markdown:** show a markdown string (a task body, a note) with `Markdown(text)`; never parse it into `Text` lines by hand. Images and links draw as plain text.
 - **Text entry:** use `TextInput` (`TextEdit` alias) in the component tree. Never read raw keys for
   text. It is single-line unless `multiline=True`, which makes an editor that
   fills the rest of its column (place it last) and scrolls its own text;
