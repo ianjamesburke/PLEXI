@@ -2570,6 +2570,7 @@ fn record_worktree_failure(h: &mut PlexiUiHarness) {
     h.with_app_mut(|app| {
         app.command_toasts
             .record_failure(crate::ui::command_toast::CommandFailure {
+                run: 1,
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
@@ -2607,7 +2608,7 @@ fn command_failure_toast_expires_holds_on_hover_and_dismisses_from_the_ring() {
             .records()
             .iter()
             .any(|(level, line)| *level == log::Level::Info
-                && line == "user_command: failure toast expired name=\"worktree\" dwell=5s"),
+                && line == "user_command: failure toast expired name=\"worktree\" run=1 dwell=5s"),
         "{:#?}",
         capture.records()
     );

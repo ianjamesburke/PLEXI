@@ -4669,15 +4669,17 @@ default = true
         frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
             h.app.user_command_runs.is_empty()
         });
+        let failure = h.app.command_toasts.get("worktree").expect("a failure toast");
         assert_eq!(
-            h.app.command_toasts.get("worktree"),
-            Some(&crate::ui::command_toast::CommandFailure {
+            failure,
+            &crate::ui::command_toast::CommandFailure {
+                run: failure.run,
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
                 exit: 1,
                 reason: "'pee poo' is not a valid branch name: it contains a space.".into(),
-            })
+            }
         );
         assert!(
             h.app.command_toasts.finished("worktree").is_none(),
@@ -4835,9 +4837,11 @@ default = true
         let branch = format!("feature/parked-{}", std::process::id());
         run_worktree_command(&mut h, &branch);
         assert_eq!(h.app.user_command_runs.len(), 1, "the run is in flight");
+        let running = h.app.running_user_commands();
         assert_eq!(
-            h.app.running_user_commands(),
+            running,
             [crate::ui::command_toast::CommandRunning {
+                run: running[0].run,
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: format!("pane new --worktree {branch} -n {branch}"),

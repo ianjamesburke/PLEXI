@@ -333,8 +333,13 @@ enum Next {
     Finished(StepRunReport),
 }
 
+/// Ids of runs started by this host, so two runs of one command stay apart.
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A saved command whose steps are being run by the host.
 pub(crate) struct UserCommandRun {
+    /// This run's id: its toast's key.
+    id: u64,
     command: PendingUserCommand,
     ws_root: Option<PathBuf>,
     frames: Vec<StepFrame>,
@@ -364,6 +369,7 @@ impl UserCommandRun {
             AfterFrame::OnLoad(on_load)
         };
         Self {
+            id: NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             command,
             ws_root,
             frames: vec![StepFrame {
@@ -463,6 +469,7 @@ impl UserCommandRun {
             )
         });
         crate::ui::command_toast::CommandRunning {
+            run: self.id,
             name: self.command.name.clone(),
             step,
             command,
@@ -475,8 +482,9 @@ impl PlexiApp {
     /// now; the rest resume from `drain_user_command_runs`.
     pub(crate) fn start_user_command_run(&mut self, run: UserCommandRun) {
         log::info!(
-            "user_command: run started name={} steps={} in_flight={}",
+            "user_command: run started name={} run={} steps={} in_flight={}",
             run.command.name,
+            run.id,
             run.frames.first().map_or(0, |frame| frame.steps.len()),
             self.user_command_runs.len()
         );
@@ -596,7 +604,12 @@ impl PlexiApp {
             let (rendered, parsed) = match run.advance(exit) {
                 Next::Start(rendered, parsed) => (rendered, parsed),
                 Next::Finished(report) => {
-                    self.finish_user_command_run(&run.command.name, &report, run.last_output);
+                    self.finish_user_command_run(
+                        run.id,
+                        &run.command.name,
+                        &report,
+                        run.last_output,
+                    );
                     self.mark_workspace_dirty();
                     return None;
                 }
@@ -618,6 +631,7 @@ impl PlexiApp {
     /// step that printed anything printed; a success shows it.
     pub(crate) fn finish_user_command_run(
         &mut self,
+        run: u64,
         name: &str,
         report: &StepRunReport,
         output: Option<String>,
@@ -631,6 +645,7 @@ impl PlexiApp {
             );
             self.command_toasts
                 .record_finished(crate::ui::command_toast::CommandFinished {
+                    run,
                     name: name.to_string(),
                     summary: crate::ui::text::format_count_plural(
                         report.total_steps,
@@ -656,6 +671,7 @@ impl PlexiApp {
             report.exit_code
         );
         let failure = crate::ui::command_toast::CommandFailure {
+            run,
             name: name.to_string(),
             step: format!("{step}/{}", report.total_steps),
             command: rendered.to_string(),
@@ -753,6 +769,7 @@ mod tests {
         let output = printed_output(b"\x1b[31mred\r\nlast\x07 line\r\n\n").expect("printed");
         assert_eq!(output, "\\u{1b}[31mred\nlast\\u{7} line");
         let finished = crate::ui::command_toast::CommandFinished {
+            run: 1,
             name: "c".into(),
             summary: "1 step".into(),
             output: Some(output),

@@ -1,5 +1,6 @@
 //! The toast a palette-launched saved command shows: one compact row per run
-//! (stints 1960 and 1967). While the run waits on a step the row shows a
+//! (stints 1960 and 1967), keyed by the run, so two runs of one command each
+//! keep their own row and outcome. While the run waits on a step the row shows a
 //! spinner, `name · step i/n` and the step as it runs. A finished run shows a
 //! check, `name · finished` and the last line the run printed (its summary
 //! when it printed nothing), with Copy output for the whole printed tail, and
@@ -34,6 +35,8 @@ fn bounded_name(name: &str) -> String {
 /// One failed run, as the failure sink reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandFailure {
+    /// The run's id (`UserCommandRun`), the toast's key.
+    pub(crate) run: u64,
     pub(crate) name: String,
     /// `i/n`, the failed step of the run.
     pub(crate) step: String,
@@ -67,6 +70,8 @@ impl CommandFailure {
 /// One run that finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandFinished {
+    /// The run's id (`UserCommandRun`), the toast's key.
+    pub(crate) run: u64,
     pub(crate) name: String,
     /// The text beside `name · finished` when the run printed nothing, set
     /// by the run sink.
@@ -91,6 +96,8 @@ impl CommandFinished {
 /// A run in flight, read from the runner on every frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandRunning {
+    /// The run's id (`UserCommandRun`), the toast's key.
+    pub(crate) run: u64,
     pub(crate) name: String,
     /// `i/n`, the step it waits on.
     pub(crate) step: String,
@@ -117,6 +124,13 @@ impl Ended {
             Self::Finished(_) => "success",
         }
     }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Failed(failure) => &failure.name,
+            Self::Finished(finished) => &finished.name,
+        }
+    }
 }
 
 struct Shown {
@@ -125,48 +139,76 @@ struct Shown {
     remaining: Duration,
 }
 
-/// The latest ended run of each saved command, until its dwell runs out or
-/// the person dismisses it.
+/// The outcome of each ended run, keyed by run, until its dwell runs out or
+/// the person dismisses it. Runs of the same command never share a row.
 #[derive(Default)]
 pub(crate) struct CommandToasts {
-    shown: BTreeMap<String, Shown>,
+    shown: BTreeMap<u64, Shown>,
     ticked_at: Option<Instant>,
 }
 
+/// A row the toast lists, in order: running runs, then ended ones.
+#[derive(Clone, Copy)]
+enum Listed<'a> {
+    Running(&'a CommandRunning),
+    Ended(u64, &'a Shown),
+}
+
 impl CommandToasts {
-    /// A command's newer outcome replaces its older one with a fresh dwell.
     pub(crate) fn record_failure(&mut self, failure: CommandFailure) {
-        self.record(failure.name.clone(), Ended::Failed(failure));
+        self.record(failure.run, Ended::Failed(failure));
     }
 
     pub(crate) fn record_finished(&mut self, finished: CommandFinished) {
-        self.record(finished.name.clone(), Ended::Finished(finished));
+        self.record(finished.run, Ended::Finished(finished));
     }
 
-    fn record(&mut self, name: String, ended: Ended) {
+    fn record(&mut self, run: u64, ended: Ended) {
         log::info!(
-            "user_command: {} toast shown name={name:?} dwell={:?}",
+            "user_command: {} toast shown name={:?} run={run} dwell={:?}",
             ended.state(),
+            ended.name(),
             ended.dwell()
         );
         let remaining = ended.dwell();
-        self.shown.insert(name, Shown { ended, remaining });
+        self.shown.insert(run, Shown { ended, remaining });
     }
 
+    /// The newest shown failure of command `name`.
     #[cfg(test)]
     pub(crate) fn get(&self, name: &str) -> Option<&CommandFailure> {
-        match &self.shown.get(name)?.ended {
-            Ended::Failed(failure) => Some(failure),
-            Ended::Finished(_) => None,
-        }
+        self.shown
+            .values()
+            .rev()
+            .find_map(|shown| match &shown.ended {
+                Ended::Failed(failure) if failure.name == name => Some(failure),
+                _ => None,
+            })
     }
 
+    /// The newest shown success of command `name`.
     #[cfg(test)]
     pub(crate) fn finished(&self, name: &str) -> Option<&CommandFinished> {
-        match &self.shown.get(name)?.ended {
-            Ended::Finished(finished) => Some(finished),
-            Ended::Failed(_) => None,
-        }
+        self.shown
+            .values()
+            .rev()
+            .find_map(|shown| match &shown.ended {
+                Ended::Finished(finished) if finished.name == name => Some(finished),
+                _ => None,
+            })
+    }
+
+    /// One row per running run, then one per ended run.
+    fn listed<'a>(&'a self, running: &'a [CommandRunning]) -> Vec<Listed<'a>> {
+        running
+            .iter()
+            .map(Listed::Running)
+            .chain(
+                self.shown
+                    .iter()
+                    .map(|(run, shown)| Listed::Ended(*run, shown)),
+            )
+            .collect()
     }
 
     #[cfg(test)]
@@ -188,12 +230,13 @@ impl CommandToasts {
             Some(at) if !hovered => now.saturating_duration_since(at),
             _ => Duration::ZERO,
         };
-        self.shown.retain(|name, shown| {
+        self.shown.retain(|run, shown| {
             shown.remaining = shown.remaining.saturating_sub(elapsed);
             if shown.remaining.is_zero() {
                 log::info!(
-                    "user_command: {} toast expired name={name:?} dwell={:?}",
+                    "user_command: {} toast expired name={:?} run={run} dwell={:?}",
                     shown.ended.state(),
+                    shown.ended.name(),
                     shown.ended.dwell()
                 );
             }
@@ -202,8 +245,7 @@ impl CommandToasts {
         self.ticked_at = (!self.shown.is_empty()).then_some(now);
     }
 
-    /// Paint one row per running command, then one per ended command that is
-    /// not running again.
+    /// Paint one row per running run, then one per ended run.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
@@ -234,56 +276,60 @@ impl CommandToasts {
         } else {
             (ctx.input(|i| i.time) * SPINNER_SPEED).fract() as f32
         };
-        let mut rows: Vec<Row> = running
-            .iter()
-            .map(|run| Row {
-                key: run.name.clone(),
-                mark: RUNNING_MARK,
-                mark_ink: ink(colors.accent),
-                label: format!("{} \u{b7} step {}", bounded_name(&run.name), run.step),
-                detail: run.command.clone(),
-                hover: format!("{}\n{}", run.name, run.command),
-                copy: None,
-                ring: Ring::Spinner,
+        let rows: Vec<Row> = self
+            .listed(running)
+            .into_iter()
+            .map(|listed| match listed {
+                Listed::Running(run) => Row {
+                    key: run.run,
+                    mark: RUNNING_MARK,
+                    mark_ink: ink(colors.accent),
+                    label: format!("{} \u{b7} step {}", bounded_name(&run.name), run.step),
+                    detail: run.command.clone(),
+                    hover: format!("{}\n{}", run.name, run.command),
+                    copy: None,
+                    ring: Ring::Spinner,
+                },
+                Listed::Ended(run, shown) => {
+                    let left = shown.remaining.as_secs_f32() / shown.ended.dwell().as_secs_f32();
+                    match &shown.ended {
+                        Ended::Failed(failure) => Row {
+                            key: run,
+                            mark: DANGER_MARK,
+                            mark_ink: ink(colors.danger),
+                            label: format!(
+                                "{} \u{b7} step {}",
+                                bounded_name(&failure.name),
+                                failure.step
+                            ),
+                            detail: failure.reason.clone(),
+                            hover: failure.copy_text(),
+                            copy: Some((copy_label("Copy error"), failure.copy_text())),
+                            ring: Ring::Countdown(left),
+                        },
+                        Ended::Finished(finished) => Row {
+                            key: run,
+                            mark: DONE_MARK,
+                            mark_ink: ink(colors.success),
+                            label: format!("{} \u{b7} finished", bounded_name(&finished.name)),
+                            detail: finished
+                                .last_line()
+                                .unwrap_or(&finished.summary)
+                                .to_string(),
+                            hover: match &finished.output {
+                                Some(output) => format!("{} finished:\n{output}", finished.name),
+                                None => format!("{} finished: {}", finished.name, finished.summary),
+                            },
+                            copy: finished
+                                .output
+                                .clone()
+                                .map(|output| (copy_label("Copy output"), output)),
+                            ring: Ring::Countdown(left),
+                        },
+                    }
+                }
             })
             .collect();
-        for (name, shown) in &self.shown {
-            if running.iter().any(|run| &run.name == name) {
-                continue;
-            }
-            let left = shown.remaining.as_secs_f32() / shown.ended.dwell().as_secs_f32();
-            rows.push(match &shown.ended {
-                Ended::Failed(failure) => Row {
-                    key: name.clone(),
-                    mark: DANGER_MARK,
-                    mark_ink: ink(colors.danger),
-                    label: format!("{} \u{b7} step {}", bounded_name(name), failure.step),
-                    detail: failure.reason.clone(),
-                    hover: failure.copy_text(),
-                    copy: Some((copy_label("Copy error"), failure.copy_text())),
-                    ring: Ring::Countdown(left),
-                },
-                Ended::Finished(finished) => Row {
-                    key: name.clone(),
-                    mark: DONE_MARK,
-                    mark_ink: ink(colors.success),
-                    label: format!("{} \u{b7} finished", bounded_name(name)),
-                    detail: finished
-                        .last_line()
-                        .unwrap_or(&finished.summary)
-                        .to_string(),
-                    hover: match &finished.output {
-                        Some(output) => format!("{name} finished:\n{output}"),
-                        None => format!("{name} finished: {}", finished.summary),
-                    },
-                    copy: finished
-                        .output
-                        .clone()
-                        .map(|output| (copy_label("Copy output"), output)),
-                    ring: Ring::Countdown(left),
-                },
-            });
-        }
         let mut dismissed = Vec::new();
         ToastShell::bottom(TOAST_ID)
             .max_width(style::TOAST_BAR_MAX_WIDTH)
@@ -305,18 +351,18 @@ impl CommandToasts {
                         detail: detail_ink,
                     };
                     let dismiss = ui
-                        .push_id(&row.key, |ui| {
+                        .push_id(row.key, |ui| {
                             paint_row(ui, row, phase, width, fill, colors, &ink)
                         })
                         .inner;
                     if dismiss {
-                        log::info!("user_command: toast dismissed name={:?}", row.key);
-                        dismissed.push(row.key.clone());
+                        log::info!("user_command: toast dismissed run={}", row.key);
+                        dismissed.push(row.key);
                     }
                 }
             });
-        for name in dismissed {
-            self.shown.remove(&name);
+        for run in dismissed {
+            self.shown.remove(&run);
         }
         if self.shown.is_empty() {
             self.ticked_at = None;
@@ -337,7 +383,8 @@ enum Ring {
 /// One row as painted: the mark, the label and a dim detail, then an
 /// optional copy action and the ring on the trailing edge.
 struct Row {
-    key: String,
+    /// The run's id: the row's widget id.
+    key: u64,
     mark: &'static str,
     mark_ink: egui::Color32,
     label: String,
@@ -513,8 +560,9 @@ fn paint_row(
 mod tests {
     use super::*;
 
-    fn failure(name: &str) -> CommandFailure {
+    fn failure(run: u64, name: &str) -> CommandFailure {
         CommandFailure {
+            run,
             name: name.into(),
             step: "1/2".into(),
             command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
@@ -523,13 +571,43 @@ mod tests {
         }
     }
 
+    fn finished(run: u64, name: &str) -> CommandFinished {
+        CommandFinished {
+            run,
+            name: name.into(),
+            summary: "2 steps".into(),
+            output: None,
+        }
+    }
+
+    fn running(run: u64, name: &str) -> CommandRunning {
+        CommandRunning {
+            run,
+            name: name.into(),
+            step: "1/2".into(),
+            command: "pane new --worktree b".into(),
+        }
+    }
+
+    /// The runs the toast lists, in order, and whether each is running.
+    fn listed(toasts: &CommandToasts, running: &[CommandRunning]) -> Vec<(u64, &'static str)> {
+        toasts
+            .listed(running)
+            .into_iter()
+            .map(|listed| match listed {
+                Listed::Running(run) => (run.run, "running"),
+                Listed::Ended(run, shown) => (run, shown.ended.state()),
+            })
+            .collect()
+    }
+
     /// Stint 1967: the dwell counts only unhovered time, and a spent failure
     /// leaves with an info record.
     #[test]
     fn the_dwell_counts_unhovered_time_only() {
         let capture = crate::testing::test_log::capture();
         let mut toasts = CommandToasts::default();
-        toasts.record_failure(failure("worktree"));
+        toasts.record_failure(failure(1, "worktree"));
         let start = Instant::now();
         toasts.tick(start, false);
         let almost = style::TOAST_DWELL_FAILURE - Duration::from_millis(100);
@@ -548,36 +626,37 @@ mod tests {
         assert!(toasts.ticked_at.is_none());
         assert!(capture.records().iter().any(|(level, line)| {
             *level == log::Level::Info
-                && line == "user_command: failure toast expired name=\"worktree\" dwell=5s"
+                && line == "user_command: failure toast expired name=\"worktree\" run=1 dwell=5s"
         }));
     }
 
-    /// A newer failure of the same command starts a fresh dwell.
+    /// Review of PR 3495, finding 7: two runs of one command each keep their
+    /// own row. A run in flight never hides another run's outcome, and a
+    /// later outcome never replaces an earlier failure before it is shown.
     #[test]
-    fn a_newer_failure_restarts_the_dwell() {
+    fn two_runs_of_one_command_keep_their_own_rows_and_outcomes() {
         let mut toasts = CommandToasts::default();
-        toasts.record_failure(failure("worktree"));
-        let start = Instant::now();
-        toasts.tick(start, false);
-        toasts.tick(start + Duration::from_secs(4), false);
-        toasts.record_failure(failure("worktree"));
-        toasts.tick(start + Duration::from_secs(8), false);
-        assert!(toasts.get("worktree").is_some());
+        toasts.record_failure(failure(1, "worktree"));
+        assert_eq!(
+            listed(&toasts, &[running(2, "worktree")]),
+            [(2, "running"), (1, "failure")],
+            "the running run hid the other run's failure"
+        );
+        toasts.record_finished(finished(2, "worktree"));
+        assert_eq!(
+            listed(&toasts, &[]),
+            [(1, "failure"), (2, "success")],
+            "the later outcome replaced the earlier failure"
+        );
     }
 
-    /// Stint 1960: a finished run leaves after the notice dwell, and an outcome
-    /// replaces the command's previous one, so a run never has two toasts.
+    /// Stint 1960: a finished run leaves after the notice dwell; each outcome
+    /// starts its own dwell.
     #[test]
-    fn a_finished_run_leaves_after_the_notice_dwell_and_replaces_the_last_outcome() {
+    fn a_finished_run_leaves_after_the_notice_dwell() {
         let capture = crate::testing::test_log::capture();
         let mut toasts = CommandToasts::default();
-        toasts.record_failure(failure("worktree"));
-        toasts.record_finished(CommandFinished {
-            name: "worktree".into(),
-            summary: "2 steps".into(),
-            output: None,
-        });
-        assert!(toasts.get("worktree").is_none(), "the failure was replaced");
+        toasts.record_finished(finished(3, "worktree"));
         let start = Instant::now();
         toasts.tick(start, false);
         toasts.tick(
@@ -589,8 +668,8 @@ mod tests {
         assert!(toasts.is_empty(), "gone after the notice dwell");
         let records = capture.records();
         for line in [
-            "user_command: success toast shown name=\"worktree\" dwell=3s",
-            "user_command: success toast expired name=\"worktree\" dwell=3s",
+            "user_command: success toast shown name=\"worktree\" run=3 dwell=3s",
+            "user_command: success toast expired name=\"worktree\" run=3 dwell=3s",
         ] {
             assert!(
                 records
