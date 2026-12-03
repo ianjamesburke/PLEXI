@@ -89,7 +89,7 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
     let data = match &node.data {
         UiNodeData::Empty => serde_json::json!({"type": "Empty"}),
         UiNodeData::ViewRoot(root) => serde_json::json!({
-            "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body,
+            "type": "view_root", "title": root.title, "subtitle": root.subtitle, "body": root.body, "detail": root.detail,
             "actions": root.actions.iter().map(|action| serde_json::json!({
                 "id": action.id, "label": action.label, "unavailable_reason": action.unavailable_reason,
             })).collect::<Vec<_>>(),
@@ -1089,7 +1089,7 @@ fn layout_findings(
             continue;
         }
         if let Some(node) = nodes.get(&id) {
-            pending.extend(crate::host::wasm_view::children(&node.data));
+            pending.extend(crate::host::wasm_view::children(&node.data).iter());
         }
     }
 

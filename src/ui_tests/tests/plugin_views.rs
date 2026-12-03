@@ -2231,3 +2231,122 @@ fn keyed_task_rows_report_status_and_badges_in_both_runtimes() {
     }
     assert_eq!(reported[0], reported[1], "both runtimes declare the same rows");
 }
+
+/// Open the `task-board` fixture (a long nested list in the body, one task in
+/// the detail) in `native` or Python and focus its pane.
+fn task_board_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["task-board".to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the task board through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first task board frame");
+    h.focus_pane(pane).expect("task board pane owns input");
+    h.run_steps(4);
+    pane
+}
+
+const BOARD_FIRST_ROW: &str = "Stint 1000: a parent task";
+const BOARD_NEXT_ROW: &str = "Stint 2000: a child task";
+const BOARD_DETAIL_TITLE: &str = "Stint 1996: ViewRoot detail region";
+
+fn label_rect(h: &mut PlexiUiHarness, label: &str) -> egui::Rect {
+    h.harness().get_by_label(label).rect()
+}
+
+fn press_ctrl(h: &mut PlexiUiHarness, key: egui::Key) {
+    h.harness().key_press_modifiers(egui::Modifiers::CTRL, key);
+    h.run_steps(3);
+}
+
+/// Stint 1996: with a wide pane the detail sits to the right of the list,
+/// Ctrl+D and Ctrl+U scroll only the detail, the wheel over the list scrolls
+/// only the list, and the list keys keep working after the detail scrolled.
+#[test]
+fn wide_detail_scrolls_on_its_own_and_list_keys_still_work_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(1200.0, 800.0);
+        let pane = task_board_fixture(&mut h, native);
+        let row = label_rect(&mut h, BOARD_FIRST_ROW);
+        let title = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            title.min.x > row.max.x,
+            "native={native}: detail {title:?} is not beside the list row {row:?}"
+        );
+        assert!(
+            title.min.y < row.max.y,
+            "native={native}: beside means level with the body, not under it"
+        );
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_FIRST_ROW]);
+
+        // Ctrl+D scrolls the detail by half a page; the list does not move.
+        press_ctrl(&mut h, egui::Key::D);
+        press_ctrl(&mut h, egui::Key::D);
+        let scrolled = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            scrolled.min.y < title.min.y - 100.0,
+            "native={native}: Ctrl+D moved the detail title from {title:?} to {scrolled:?}"
+        );
+        assert_eq!(label_rect(&mut h, BOARD_FIRST_ROW), row, "native={native}: the list stayed put");
+
+        // List keys keep working after the detail has scrolled, and moving the
+        // selection does not undo the detail's offset.
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_NEXT_ROW], "native={native}");
+        h.harness().key_press(egui::Key::J);
+        h.run_steps(3);
+        h.harness().key_press(egui::Key::K);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_NEXT_ROW], "native={native}: j then k");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_FIRST_ROW], "native={native}: Left to the parent");
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), scrolled, "native={native}: detail kept its offset");
+
+        // Ctrl+U walks back up.
+        press_ctrl(&mut h, egui::Key::U);
+        press_ctrl(&mut h, egui::Key::U);
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), title, "native={native}: Ctrl+U returns");
+
+        // The wheel over the list moves the list and leaves the detail alone.
+        h.harness().hover_at(row.center());
+        h.harness().event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        });
+        h.run_steps(3);
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), title, "native={native}: detail unmoved by list wheel");
+        assert!(
+            h.harness().query_by_label(BOARD_FIRST_ROW).is_none_or(|node| node.rect().min.y < row.min.y - 100.0),
+            "native={native}: the list scrolled under the wheel"
+        );
+    }
+}
+
+/// The named actions stay visible whatever the layout, and a view with no
+/// detail is the single column it always was.
+#[test]
+fn board_actions_stay_visible_in_wide_and_narrow_panes() {
+    for (width, height) in [(1200.0, 800.0), (800.0, 600.0), (320.0, 240.0)] {
+        for native in [true, false] {
+            let mut h = PlexiUiHarness::new_sized(width, height);
+            let _pane = task_board_fixture(&mut h, native);
+            for label in ["Open", "Close"] {
+                let rect = label_rect(&mut h, label);
+                assert!(
+                    rect.min.y >= 0.0 && rect.max.y <= height && rect.max.x <= width,
+                    "{width}x{height} native={native}: action {label} at {rect:?} is off screen"
+                );
+            }
+        }
+    }
+}

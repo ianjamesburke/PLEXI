@@ -177,9 +177,9 @@ fn validate_acyclic(nodes: &HashMap<u32, &types::IndexedNode>) -> Result<(), Str
             continue;
         };
         entry.insert(Visit::Active);
-        stack.push((start, children(&nodes[&start].data).iter()));
+        stack.push((start, children(&nodes[&start].data).into_owned().into_iter()));
         while let Some((id, edges)) = stack.last_mut() {
-            let Some(&child) = edges.next() else {
+            let Some(child) = edges.next() else {
                 visited.insert(*id, Visit::Done);
                 stack.pop();
                 continue;
@@ -191,7 +191,7 @@ fn validate_acyclic(nodes: &HashMap<u32, &types::IndexedNode>) -> Result<(), Str
                 Entry::Occupied(_) => {}
                 Entry::Vacant(entry) => {
                     entry.insert(Visit::Active);
-                    stack.push((child, children(&nodes[&child].data).iter()));
+                    stack.push((child, children(&nodes[&child].data).into_owned().into_iter()));
                 }
             }
         }

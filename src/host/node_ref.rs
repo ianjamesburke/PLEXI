@@ -140,7 +140,7 @@ impl<'a> TreeIndex<'a> {
             if nodes.insert(id, node).is_some() {
                 continue;
             }
-            for child in super::wasm_view::children(&node.data) {
+            for child in super::wasm_view::children(&node.data).iter() {
                 parents.entry(*child).or_default().push(id);
                 stack.push(*child);
             }
@@ -169,7 +169,7 @@ impl<'a> TreeIndex<'a> {
         let mut stack: Vec<u32> = ambiguous.iter().copied().collect();
         while let Some(id) = stack.pop() {
             if let Some(node) = nodes.get(&id) {
-                for child in super::wasm_view::children(&node.data) {
+                for child in super::wasm_view::children(&node.data).iter() {
                     if nodes.contains_key(child) && ambiguous.insert(*child) {
                         stack.push(*child);
                     }
@@ -260,7 +260,7 @@ impl<'a> TreeIndex<'a> {
         hash_data(h, data);
         let kids = super::wasm_view::children(data);
         h.u32(kids.len() as u32);
-        for child in kids {
+        for child in kids.iter() {
             self.hash_subtree(*child, root, h, seen);
         }
     }

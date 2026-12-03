@@ -423,6 +423,14 @@ API; the widgets you reach for most:
 Use `from plexi_sdk.ui import Action, ViewRoot` for a scrolling body with named
 actions that stay available while the body scrolls.
 
+`ViewRoot(body, detail=[...])` adds a detail region, such as the task a list row
+opens. The host draws it beside the body when the pane is wide and under the
+body, in the one scrolling column, when narrow. Never read the pane width to
+choose a layout, and set no width: the host picks both. Beside the body each
+region scrolls on its own; keyboard focus and list keys stay with the body, and
+Ctrl+D and Ctrl+U scroll the detail by half a page. An empty `detail` is the
+single column. The component gallery shows it with the `detail` arg.
+
 Widget selection rules:
 
 - **Outlines:** a keyed `ListItem` takes `children=[ListItem(...)]`, and `SelectList(groups=[ListGroup(key, label, items=[...])], key=...)` draws named, non-selectable headers with a count. Keys stay unique at every depth. The host owns folding: Left folds an open parent or moves to its parent, Right unfolds or moves to the first child (`h`/`l` alike), movement skips folded rows, and a click on the fold mark never activates the row. `folded=True` on an item or group applies only at first appearance; after that the host keeps fold state by key across refreshes. Left, Right, `h` and `l` cannot be list `shortcuts`.

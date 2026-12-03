@@ -1,0 +1,158 @@
+//! Stint 1996: a ViewRoot detail region sits beside the body when the pane is
+//! wide and under it when narrow. The decision itself is `view_root::tests`;
+//! here the painted result. That a view with no detail paints as it did
+//! before is the untouched ViewRoot scenes and UI tests.
+
+use super::*;
+
+fn board(detail: &str) -> UiTree {
+    crate::host::wasm_python::decode_ui_tree(
+        &serde_json::json!({"root": 0, "nodes": [
+            {"id": 0, "key": "board", "data": {
+                "type": "view_root", "title": "Board", "body": [1, 2], "detail": detail_ids(detail),
+                "actions": [{"id": "open", "label": "Open"}],
+            }},
+            {"id": 1, "key": "intro", "data": {"type": "Text", "text": "Body intro"}},
+            {"id": 2, "key": "tasks", "data": {
+                "type": "select_list",
+                "items": [
+                    {"key": "a", "label": "Task a", "detail": null, "actions": [], "parent": null, "group": null, "folded": false},
+                    {"key": "b", "label": "Task b", "detail": null, "actions": [], "parent": null, "group": null, "folded": false},
+                ],
+                "groups": [], "initial_selection": "a", "on_selection_change": null, "shortcuts": [],
+            }},
+            {"id": 3, "key": "title", "data": {"type": "Text", "text": "Detail title"}},
+        ]})
+        .to_string(),
+    )
+    .expect("board decodes")
+}
+
+fn detail_ids(detail: &str) -> Vec<u32> {
+    if detail == "none" {
+        Vec::new()
+    } else {
+        vec![3]
+    }
+}
+
+/// Painted text rects of one frame at `size`.
+fn paint(tree: &UiTree, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+    let ctx = egui::Context::default();
+    crate::ui::theme::setup_fonts(&ctx);
+    let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    let colors =
+        Colors::from_config(&crate::ui::theme::preset_colors("catppuccin-mocha").expect("preset"));
+    let lists = ListSelections::default();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let _ = render_ui_tree_into(
+                            ui,
+                            tree,
+                            &colors,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            0,
+                            &lists,
+                            0,
+                            RenderResult::default(),
+                        );
+                    });
+            },
+        );
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(run) => out.push((
+                    run.galley.job.text.clone(),
+                    run.galley.rect.translate(run.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        texts.clear();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+    }
+    texts
+}
+
+fn rect(texts: &[(String, egui::Rect)], text: &str) -> egui::Rect {
+    texts
+        .iter()
+        .find(|(painted, _)| painted == text)
+        .unwrap_or_else(|| panic!("{text:?} is not painted"))
+        .1
+}
+
+#[test]
+fn the_detail_is_beside_the_body_when_wide_and_under_it_when_narrow() {
+    let tree = board("some");
+    let wide = paint(&tree, egui::vec2(900.0, 600.0));
+    assert!(
+        rect(&wide, "Detail title").min.x > rect(&wide, "Task a").max.x,
+        "wide: beside"
+    );
+    assert!(
+        rect(&wide, "Detail title").min.y < rect(&wide, "Task a").min.y,
+        "wide: level with the body's top"
+    );
+
+    let narrow = paint(&tree, egui::vec2(480.0, 600.0));
+    let (title, last) = (rect(&narrow, "Detail title"), rect(&narrow, "Task b"));
+    assert!(
+        title.min.y > last.max.y,
+        "narrow: under the body, {title:?} vs {last:?}"
+    );
+    assert_eq!(
+        title.min.x,
+        last.min.x.min(title.min.x),
+        "narrow: one column"
+    );
+    assert!(
+        title.min.x < rect(&narrow, "Task a").max.x,
+        "narrow: not pushed to the side"
+    );
+    for painted in [&wide, &narrow] {
+        rect(painted, "Open");
+    }
+}
+
+#[test]
+fn a_view_with_an_absent_or_empty_detail_is_one_column_at_every_width() {
+    // `detail` absent from the wire (an older SDK) and empty are the same view,
+    // and neither shows a divider or a second column at any width.
+    let without = serde_json::json!({"root": 0, "nodes": [
+        {"id": 0, "key": "board", "data": {
+            "type": "view_root", "title": "Board", "body": [1], "actions": [],
+        }},
+        {"id": 1, "key": "intro", "data": {"type": "Text", "text": "Body intro"}},
+    ]});
+    let absent = crate::host::wasm_python::decode_ui_tree(&without.to_string()).expect("decodes");
+    let mut empty = absent.clone();
+    if let UiNodeData::ViewRoot(root) = &mut empty.nodes[0].data {
+        root.detail.clear();
+    }
+    for width in [320.0, 900.0] {
+        let size = egui::vec2(width, 300.0);
+        assert_eq!(paint(&absent, size), paint(&empty, size), "width {width}");
+        let intro = rect(&paint(&absent, size), "Body intro");
+        assert!(
+            intro.min.x < 60.0,
+            "the body keeps the left edge at {width}: {intro:?}"
+        );
+    }
+}

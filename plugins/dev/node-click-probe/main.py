@@ -30,6 +30,12 @@ The `task-outline` arg shows that outline alone, every item open and only the
 Backlog group folded, with status marks and badges and no row actions: the rows
 the Stint board draws, at the dense single-line height.
 
+The `task-board` arg shows the Stint board layout: filter chips, a text filter and
+a long nested keyed list in the body, one task in `detail` (title, badges, text
+and a long `Markdown` body). The host draws the detail beside the body when the
+pane is wide and under it when narrow; Ctrl+D and Ctrl+U scroll it. The native
+counter fixture shows the same view in its `task-board` mode.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -38,7 +44,7 @@ from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
 from plexi_sdk.ui import (
-    Action, Button, Column, ListBadge, ListGroup, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
+    Action, Badge, Button, Column, ListBadge, ListGroup, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
     ViewRoot,
 )
 
@@ -69,6 +75,7 @@ def init(_size, args):
             "markdown": args[:1] == ["markdown"],
             "task_rows": args[:1] == ["task-rows"],
             "task_outline": args[:1] == ["task-outline"],
+            "task_board": args[:1] == ["task-board"],
         }),
     ]
 
@@ -209,7 +216,48 @@ def _task_outline():
             for key, label, folded, items in OUTLINE]
 
 
+BOARD_GROUPS = [("running", "Running"), ("next", "Up next"), ("backlog", "Backlog")]
+BOARD_STATUS = ["accent", "success", "danger", "warning", "neutral"]
+
+
+def _board_groups():
+    """Three groups of fourteen parents with three children each."""
+    def item(key, label, at, children=()):
+        return ListItem(key, label, status=BOARD_STATUS[at % len(BOARD_STATUS)],
+                        badges=[ListBadge(f"p{at % 4 + 1}", "warning")], children=list(children))
+    return [
+        ListGroup(group, label, items=[
+            item(f"{group}-{n}", f"Stint {1000 + 14 * g + n}: a parent task", n, [
+                item(f"{group}-{n}-{c}", f"Stint {2000 + 100 * g + 3 * n + c}: a child task", n + c)
+                for c in range(3)
+            ])
+            for n in range(14)
+        ])
+        for g, (group, label) in enumerate(BOARD_GROUPS)
+    ]
+
+
+def _task_board():
+    return ViewRoot(
+        [
+            Row([Button(chip, f"chip:{chip}", selected=chip != "Blocked") for chip in CHIPS]),
+            TextInput("filter", placeholder="Filter tasks", on_change="filter"),
+            SelectList(groups=_board_groups(), key="tasks", initial_selection="running-0"),
+        ],
+        detail=[
+            Text("Stint 1996: ViewRoot detail region", bold=True),
+            Row([Badge("p2", "warning"), Badge("size m", "accent"), Badge("in progress", "success")]),
+            Text("Beside the list when the pane is wide, under it when narrow."),
+            Markdown("\n\n".join(TASK_BODY for _ in range(6))),
+        ],
+        key="task-board", title="Stint board",
+        actions=[Action("open", "Open", selected_list="tasks"), Action("close", "Close")],
+    )
+
+
 def view():
+    if state.get("task_board", False):
+        return _task_board()
     if state.get("task_outline", False):
         return Column([SelectList(groups=_task_outline(), key="tasks", initial_selection="a")], grow=True)
     if state.get("markdown", False):

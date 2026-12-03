@@ -8,7 +8,7 @@ wit_bindgen::generate!({
 use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
-    Action, Alignment, BadgeColor, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
+    Action, Alignment, BadgeColor, BadgeNode, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent,
     Justify, ListBadge, ListGroup, ListItem, MarkdownNode, RowNode, ScrollNode, SelectList, StateSnapshot, TextInputNode,
     TextNode, TextTone, UiNodeData, UiTree, ViewRoot,
 };
@@ -18,6 +18,8 @@ const INCREMENT_HANDLER: &str = "increment";
 struct Counter {
     /// `task-outline` mode: the outline alone, every item open, no actions.
     task_outline: bool,
+    /// `task-board` mode: the Stint board layout with a detail region.
+    task_board: bool,
     /// Selection changes the host delivered (keyed outline modes).
     changes: u32,
     count: u32,
@@ -87,6 +89,7 @@ impl Counter {
             markdown: false,
             task_rows: false,
             task_outline: false,
+            task_board: false,
             changes: 0,
         }
     }
@@ -256,7 +259,7 @@ impl Counter {
         }
         let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
             title: Some("Permission inventory".into()), subtitle: None,
-            body,
+            body, detail: Vec::new(),
             actions: if mode == "bound-open" { vec![Action {
                 id: "bound-open".into(), label: "Open selection".into(),
                 unavailable_reason: None, selected_list: Some("grants".into()), selected_only: false,
@@ -289,6 +292,7 @@ impl Counter {
             title: Some("Recently deleted".into()),
             subtitle: Some("Review before restoring".into()),
             body: nodes.iter().map(|node| node.id).collect(),
+            detail: Vec::new(),
             actions: vec![Action {
                 id: "restore".into(),
                 label: if self.bad_view == Some("malformed") { " ".into() } else { "Restore".into() },
@@ -434,7 +438,7 @@ impl Counter {
         })));
         let body = nodes.iter().map(|node| node.id).collect();
         let root = self.node("keyed-list", UiNodeData::ViewRoot(ViewRoot {
-            title: Some("Task outline".into()), subtitle: None, body, actions: Vec::new(),
+            title: Some("Task outline".into()), subtitle: None, body, detail: Vec::new(), actions: Vec::new(),
         }));
         let root_id = root.id;
         nodes.push(root);
@@ -472,7 +476,105 @@ impl Counter {
         UiTree { root: root_id, nodes: vec![body, scroll, root] }
     }
 
+    /// `task-board`: filter chips, a filter field and a long nested keyed list
+    /// in the body, one task in `detail`; the view node-click-probe shows.
+    fn task_board_tree(&mut self) -> UiTree {
+        const STATUS: [BadgeColor; 5] = [
+            BadgeColor::Accent, BadgeColor::Success, BadgeColor::Danger, BadgeColor::Warning, BadgeColor::Neutral,
+        ];
+        const GROUPS: [(&str, &str); 3] = [("running", "Running"), ("next", "Up next"), ("backlog", "Backlog")];
+        self.next_id = 0;
+        let mut items = Vec::new();
+        for (g, (group, _)) in GROUPS.iter().enumerate() {
+            for n in 0..14usize {
+                let row = |key: String, label: String, at: usize, parent: Option<String>| ListItem {
+                    key, label, detail: None, actions: vec![],
+                    status: Some(STATUS[at % STATUS.len()]),
+                    badges: vec![ListBadge { text: format!("p{}", at % 4 + 1), color: BadgeColor::Warning }],
+                    parent, group: Some((*group).into()), folded: false,
+                };
+                let parent = format!("{group}-{n}");
+                items.push(row(parent.clone(), format!("Stint {}: a parent task", 1000 + 14 * g + n), n, None));
+                for c in 0..3usize {
+                    items.push(row(
+                        format!("{parent}-{c}"),
+                        format!("Stint {}: a child task", 2000 + 100 * g + 3 * n + c),
+                        n + c,
+                        Some(parent.clone()),
+                    ));
+                }
+            }
+        }
+        let buttons: Vec<IndexedNode> = CHIPS
+            .iter()
+            .map(|chip| {
+                self.node(chip, UiNodeData::Button(ButtonNode {
+                    label: (*chip).into(), on_click: format!("chip:{chip}"),
+                    style: ButtonStyle::Secondary, disabled: false, selected: *chip != "Blocked",
+                }))
+            })
+            .collect();
+        let chips = self.node("chips", UiNodeData::Row(RowNode {
+            children: buttons.iter().map(|node| node.id).collect(), gap: 8.0,
+            align: Alignment::Center, justify: Justify::Start, grow: false,
+        }));
+        let filter = self.node("filter", UiNodeData::TextInput(TextInputNode {
+            value: String::new(), placeholder: "Filter tasks".into(), on_change: "filter".into(),
+            on_submit: String::new(), password: false, autofocus: false, multiline: false,
+        }));
+        let list = self.node("tasks", UiNodeData::SelectList(SelectList {
+            items,
+            groups: GROUPS.iter().map(|(key, label)| ListGroup {
+                key: (*key).into(), label: (*label).into(), folded: false,
+            }).collect(),
+            initial_selection: Some("running-0".into()),
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        }));
+        let title = self.node("detail-title", UiNodeData::Text(TextNode {
+            tone: None, text: "Stint 1996: ViewRoot detail region".into(), size: None, bold: true,
+            color: None, truncate: false, align: Alignment::Start,
+        }));
+        let badges: Vec<IndexedNode> = [("p2", BadgeColor::Warning), ("size m", BadgeColor::Accent), ("in progress", BadgeColor::Success)]
+            .into_iter()
+            .map(|(text, color)| self.node(&format!("badge-{text}"), UiNodeData::Badge(BadgeNode { text: text.into(), color })))
+            .collect();
+        let badge_row = self.node("detail-badges", UiNodeData::Row(RowNode {
+            children: badges.iter().map(|node| node.id).collect(), gap: 8.0,
+            align: Alignment::Center, justify: Justify::Start, grow: false,
+        }));
+        let blurb = self.text("detail-text", "Beside the list when the pane is wide, under it when narrow.".into());
+        let markdown = self.node("detail-body", UiNodeData::Markdown(MarkdownNode {
+            text: vec![TASK_BODY; 6].join("\n\n"),
+        }));
+        let root = self.node("task-board", UiNodeData::ViewRoot(ViewRoot {
+            title: Some("Stint board".into()),
+            subtitle: None,
+            body: vec![chips.id, filter.id, list.id],
+            detail: vec![title.id, badge_row.id, blurb.id, markdown.id],
+            actions: vec![
+                Action {
+                    id: "open".into(), label: "Open".into(), unavailable_reason: None,
+                    selected_list: Some("tasks".into()), selected_only: false,
+                },
+                Action {
+                    id: "close".into(), label: "Close".into(), unavailable_reason: None,
+                    selected_list: None, selected_only: false,
+                },
+            ],
+        }));
+        let root_id = root.id;
+        let mut nodes = buttons;
+        nodes.extend([chips, filter, list, title]);
+        nodes.extend(badges);
+        nodes.extend([badge_row, blurb, markdown, root]);
+        UiTree { root: root_id, nodes }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if self.task_board {
+            return self.task_board_tree();
+        }
         if self.task_outline {
             let mut tree = self.outline_tree("task-outline");
             // The bare list: no summary lines, no ViewRoot chrome.
@@ -606,6 +708,7 @@ impl Guest for Component {
             counter.markdown = args.first().is_some_and(|arg| arg == "markdown");
             counter.task_rows = args.first().is_some_and(|arg| arg == "task-rows");
             counter.task_outline = args.first().is_some_and(|arg| arg == "task-outline");
+            counter.task_board = args.first().is_some_and(|arg| arg == "task-board");
             if args.first().is_some_and(|arg| arg == "chips") {
                 counter.chips = Some(vec!["Running", "Blocked"]);
             }
