@@ -1097,6 +1097,26 @@ impl TextEditorView {
         }
     }
 
+    /// The reason the last save failed, while its edits are still unsaved.
+    fn show_save_error_banner(&self, ui: &mut egui::Ui, colors: &crate::ui::theme::Colors) {
+        let Some(error) = self
+            .last_save_result
+            .as_deref()
+            .filter(|_| self.last_edit.is_some())
+            .and_then(|result| result.strip_prefix("error: "))
+        else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(crate::ui::style::SPACE_SM);
+            ui.label(
+                egui::RichText::new(format!("⚠ Save failed: {error}"))
+                    .size(crate::ui::style::TEXT_CAPTION)
+                    .color(colors.danger),
+            );
+        });
+    }
+
     fn toggle_comment(&mut self) -> bool {
         let Some(token) = self.mode.line_comment_token() else {
             return false;
@@ -1265,8 +1285,10 @@ impl TextEditorView {
         self.last_save_result = None;
     }
 
+    /// Whether saving deletes the file instead. Never for a symlink: the edit
+    /// belongs to its target, and deleting would only remove the link.
     fn is_effectively_empty(&self) -> bool {
-        content_is_effectively_empty(&self.path, &self.composed())
+        !self.path.is_symlink() && content_is_effectively_empty(&self.path, &self.composed())
     }
 
     /// Durable save: full atomic write with fsync. Used when the document
@@ -1962,12 +1984,36 @@ fn slugify_title(title: &str) -> String {
     }
 }
 
-fn write_note_atomically(path: &Path, bytes: &[u8], durability: Durability) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// The final target of `path` when it is a symlink, `None` when it is not. A
+/// dangling or looping link is an error.
+fn symlink_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !path.is_symlink() {
+        return Ok(None);
     }
+    std::fs::canonicalize(path).map(Some).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve symlink {}: {e}", path.display()),
+        )
+    })
+}
 
+/// Atomic save of a user document. A symlink is written through: the temp file
+/// is staged beside the final target and renamed over it, so the link stays. An
+/// existing file keeps its permissions.
+fn write_note_atomically(path: &Path, bytes: &[u8], durability: Durability) -> std::io::Result<()> {
+    let target = symlink_target(path)?;
+    if let Some(target) = &target {
+        log::info!("notes_editor: saving through symlink link={path:?} target={target:?}");
+    }
+    let path = target.as_deref().unwrap_or(path);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let permissions = match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1980,6 +2026,10 @@ fn write_note_atomically(path: &Path, bytes: &[u8], durability: Durability) -> s
 
     let write_result = (|| {
         let mut temp_file = std::fs::File::create(&temp_path)?;
+        // Before the bytes land, so a private file is never staged readable.
+        if let Some(permissions) = permissions {
+            temp_file.set_permissions(permissions)?;
+        }
         temp_file.write_all(bytes)?;
         if durability == Durability::Fsync {
             temp_file.sync_all()?;
@@ -2810,6 +2860,7 @@ impl View for TextEditorView {
                 colors,
             );
         }
+        self.show_save_error_banner(ui, colors);
         self.show_commands_diagnostics_banner(ui, colors);
         self.show_change_banner(ui, colors);
 
@@ -3040,7 +3091,13 @@ impl View for TextEditorView {
         let armed_for_path = self.watch.as_ref().map(|(path, _)| path == &self.path);
         if armed_for_path != Some(true) {
             self.watch = None;
-            let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+            // Writes land in a symlink's target, so that is the file to watch.
+            let watched = match symlink_target(&self.path) {
+                Ok(target) => target.unwrap_or_else(|| self.path.clone()),
+                // Dangling: nothing to watch until the link itself changes.
+                Err(_) => self.path.clone(),
+            };
+            let (Some(parent), Some(name)) = (watched.parent(), watched.file_name()) else {
                 return false;
             };
             if !parent.is_dir() {
@@ -3980,6 +4037,101 @@ mod tests {
         assert!(leftovers.is_empty(), "temp files should be cleaned up");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save through `path`, as Cmd+S does it.
+    fn type_and_save(app: &mut TextEditorView, text: &str) {
+        app.doc.apply(EditorCommand::SelectAll);
+        app.doc.apply(EditorCommand::InsertText(text.into()));
+        app.last_edit = Some(Instant::now());
+        app.explicit_save();
+    }
+
+    #[test]
+    fn save_through_symlink_writes_the_target_and_keeps_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let target = real.join("target.sh");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        // A relative link to a second link: the save follows the whole chain.
+        std::os::unix::fs::symlink("real/target.sh", dir.path().join("middle")).unwrap();
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink("middle", &link).unwrap();
+
+        let mut app = TextEditorView::new(link.clone());
+        type_and_save(&mut app, "new");
+
+        assert_eq!(app.last_save_result.as_deref(), Some("ok"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("middle"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 1, "no temp left");
+    }
+
+    #[test]
+    fn save_through_dangling_symlink_fails_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone").join("target.md");
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        let mut app = TextEditorView::new(link.clone());
+        type_and_save(&mut app, "new");
+
+        let result = app.last_save_result.clone().unwrap();
+        assert!(result.starts_with("error:"), "{result}");
+        assert!(result.contains(&link.display().to_string()), "{result}");
+        assert!(app.last_edit.is_some(), "failed save stays dirty");
+        assert_eq!(std::fs::read_link(&link).unwrap(), missing);
+        assert!(!missing.parent().unwrap().exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        app.last_edit = None;
+    }
+
+    #[test]
+    fn emptying_a_symlinked_note_empties_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join(".plexi").join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let target = dir.path().join("shared.md");
+        std::fs::write(&target, "old").unwrap();
+        let link = notes.join("shared.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(crate::notes::tier_root_for_note(&link).is_some());
+
+        let mut app = TextEditorView::new(link.clone());
+        type_and_save(&mut app, "");
+        drop(app);
+
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[test]
+    fn watcher_sees_an_external_write_to_a_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let target = real.join("target.txt");
+        std::fs::write(&target, "seed").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut app = TextEditorView::new(link);
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> =
+            std::sync::Arc::new(crate::app::ui_mailbox::RecordingWake::new());
+        app.service_external(&wake);
+        std::fs::write(&target, "outside").unwrap();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while app.doc.text() != "outside" {
+            assert!(Instant::now() < deadline, "target write never seen");
+            app.service_external(&wake);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
