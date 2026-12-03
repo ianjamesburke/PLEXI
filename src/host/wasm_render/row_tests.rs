@@ -541,3 +541,97 @@ fn outline_fold_mark_over_the_selected_child_moves_selection_to_the_parent_once(
     }
     assert_eq!(changes, ["a"], "exactly one selection change, to the visible ancestor");
 }
+
+// Tester finding on PR 3503: the host lifts a selection a refresh folded away
+// whether or not the plugin listens for selection changes. The handler is
+// only notification; the lift is host state every later key reads.
+
+/// `outline_tree` with or without a selection handler.
+fn outline_tree_with(rows: &[OutlineRow<'_>], selected: Option<&str>, handler: bool) -> UiTree {
+    let mut tree = outline_tree(rows, selected);
+    for node in &mut tree.nodes {
+        if let UiNodeData::SelectList(list) = &mut node.data {
+            list.on_selection_change = handler.then(|| "selection".to_owned());
+        }
+    }
+    tree
+}
+
+/// B is selected and drawn; a refresh moves B under N, declared folded.
+fn b_selected_then_folded_away(handler: bool) -> (UiTree, UiTree) {
+    let shown = outline_tree_with(OUTLINE, Some("b"), handler);
+    let folded = outline_tree_with(
+        &[
+            ("a", None, false),
+            ("a1", Some("a"), false),
+            ("n", None, true),
+            ("b", Some("n"), false),
+            ("c", None, false),
+        ],
+        Some("b"),
+        handler,
+    );
+    (shown, folded)
+}
+
+/// Enter on the focused row after the refresh, before any repaint.
+fn enter_after_fold_refresh(handler: bool) -> Vec<String> {
+    use crate::host::wasm_view::list_input::{route_keys, ListKeyInput};
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let (shown, folded) = b_selected_then_folded_away(handler);
+    let _ = run_keyed_frame(&ctx, &shown, &lists, Vec::new());
+    let _ = run_keyed_frame(&ctx, &shown, &lists, Vec::new());
+    let focused = crate::host::wasm_view::list_input::row_id(0, "tasks", "b");
+    let mut input = crate::app::input_router::PlexiInput::synthetic(
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    route_keys(&folded, &lists, focused, 0, 0, &mut input, &ctx)
+        .expect("the list owns focus")
+        .into_iter()
+        .filter_map(|input| match input {
+            ListKeyInput::Action(action) => Some(action.item_key().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn enter_after_a_refresh_folds_the_selection_away_activates_the_lifted_row_without_a_selection_handler() {
+    let with_handler = enter_after_fold_refresh(true);
+    let without_handler = enter_after_fold_refresh(false);
+    assert_eq!(with_handler, ["n"], "the selection lands on the visible ancestor");
+    assert_eq!(
+        without_handler, with_handler,
+        "a list with no selection handler activates the same lifted row, never the hidden one"
+    );
+}
+
+#[test]
+fn pointer_release_after_a_refresh_folds_the_pressed_row_away_activates_nothing_without_a_selection_handler() {
+    let ctx = new_ctx();
+    let lists = ListSelections::default();
+    let (shown, folded) = b_selected_then_folded_away(false);
+    let warm = run_keyed_frame(&ctx, &shown, &lists, Vec::new());
+    let _ = run_keyed_frame(&ctx, &shown, &lists, Vec::new());
+    let at = beside(&warm, "Task b", "Open");
+    assert!(activated_keys(&run_keyed_frame(&ctx, &shown, &lists, press(at))).is_empty());
+    let released = run_keyed_frame(&ctx, &folded, &lists, release(at));
+    let keys = activated_keys(&released);
+    assert!(keys.is_empty(), "a row folded away cannot be activated: {keys:?}");
+    let UiNodeData::SelectList(list) = &folded.nodes[1].data else {
+        panic!("node 1 is the list");
+    };
+    assert_eq!(
+        lists.selected_key("tasks", list).as_deref(),
+        Some("n"),
+        "the host lifted the selection with no handler to tell"
+    );
+}

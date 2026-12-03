@@ -280,21 +280,18 @@ pub(crate) fn route_keys(
                 _ => None,
             })
         })?;
+    let mut routed = Vec::new();
+    // A refresh since the last paint may have moved the selection into a
+    // fold; it lands on the visible ancestor before any key reads it. The
+    // lift is host state whether or not the guest listens for the change.
+    let outline = selections.outline(&node.key, list);
+    if let Some(change) = selections.lift_hidden_selection(&node.key, list, &outline) {
+        routed.push(ListKeyInput::Selection(change));
+    }
     let mut previous = selections.selected_key(&node.key, list);
     let mut selected = previous
         .as_ref()
         .and_then(|key| list.items.iter().position(|item| item.key == *key));
-    let mut routed = Vec::new();
-    // A refresh since the last paint may have moved the selection into a
-    // fold; it lands on the visible ancestor before any key reads it.
-    let outline = selections.outline(&node.key, list);
-    if let Some(change) = selections.lift_hidden_selection(&node.key, list, &outline) {
-        routed.push(ListKeyInput::Selection(change));
-        previous = selections.selected_key(&node.key, list);
-        selected = previous
-            .as_ref()
-            .and_then(|key| list.items.iter().position(|item| item.key == *key));
-    }
     let events = input.events().to_vec();
     let mut pending_selection = None;
     for event in events {
