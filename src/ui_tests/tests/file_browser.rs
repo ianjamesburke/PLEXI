@@ -559,6 +559,19 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
         h.save_screenshot(&evidence_png!(format!("_{tag}_browsing")))
             .expect("browsing screenshot");
 
+        // Stint 1991: Cmd+F opens the folder filter; letters then type.
+        let mode = |h: &mut PlexiUiHarness| {
+            h.with_app_mut(|app| {
+                let pane = app.active_focused_pane_id().expect("focused Explorer");
+                let browser = super::view_commands::explorer(app, pane);
+                crate::app::view_trait::View::semantic_state(browser).expect("state")["mode"]
+                    .clone()
+            })
+        };
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(3);
+        assert_eq!(mode(&mut h), "filtering", "{tag}");
         for (key, text) in [
             (egui::Key::R, "r"),
             (egui::Key::E, "e"),
@@ -589,6 +602,21 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
         assert!(paints(&mut h, ".realm"), "{tag}: hidden files show");
         h.save_screenshot(&evidence_png!(format!("_{tag}_hidden")))
             .expect("hidden-files screenshot");
+        if tag == "wide" {
+            assert!(
+                paints(&mut h, "\u{2318}F for subfolders and contents"),
+                "{tag}: the folder filter names the second Cmd+F"
+            );
+        }
+
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(3);
+        assert_eq!(mode(&mut h), "searching", "{tag}");
+        assert!(paints(&mut h, "rea"), "{tag}: the query carries over");
+        h.run_steps(6);
+        h.save_screenshot(&evidence_png!(format!("_{tag}_deep")))
+            .expect("deep search screenshot");
     }
 }
 
@@ -832,18 +860,13 @@ fn screenshot_file_browser_deep_search_narrow_and_wide() {
     });
     h.run_steps(2);
 
-    // Press Cmd+F to open the SearchBar and focus its TextInput, then type "search".
-    h.harness().input_mut().events.push(egui::Event::Key {
-        key: egui::Key::F,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers {
-            command: true,
-            ..Default::default()
-        },
-    });
-    h.run_steps(2);
+    // Press Cmd+F twice to open deep search and focus its TextInput (stint
+    // 1991), then type "search".
+    for _ in 0..2 {
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(2);
+    }
     h.harness()
         .input_mut()
         .events
@@ -921,7 +944,7 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
 
     // 1. SearchBar affordance is visible on initial open
     assert!(
-        h.pane_has_label(pane_id, "Search files and contents…"),
+        h.pane_has_label(pane_id, "Filter this folder…"),
         "SearchBar affordance must be visible on initial File Explorer open"
     );
 
@@ -946,7 +969,7 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
                 b.as_any_mut()
                     .downcast_mut::<crate::file_browser::FileBrowserView>()
             })
-            .map(|fb| fb.is_in_search())
+            .map(|fb| fb.search_open())
     });
     assert_eq!(in_search_cmdf, Some(true), "Cmd+F must enter search mode");
 
@@ -971,14 +994,14 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
                 b.as_any_mut()
                     .downcast_mut::<crate::file_browser::FileBrowserView>()
             })
-            .map(|fb| fb.is_in_search())
+            .map(|fb| fb.search_open())
     });
     assert_eq!(exited_search, Some(false), "Escape must exit search mode");
 
     // 3. Pointer click on SearchBar enters search mode
     let search_pos = h
         .harness()
-        .get_by_label("Search files and contents…")
+        .get_by_label("Filter this folder…")
         .rect()
         .center()
         / 2.0;
@@ -1010,7 +1033,7 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
                 b.as_any_mut()
                     .downcast_mut::<crate::file_browser::FileBrowserView>()
             })
-            .map(|fb| fb.is_in_search())
+            .map(|fb| fb.search_open())
     });
     assert_eq!(
         in_search_click,
@@ -1028,7 +1051,12 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
     });
     h.run_steps(2);
 
-    // 4. Typing ordinary text ("alp") enters search and filters to alpha.rs
+    // 4. Cmd+F twice opens deep search; typing "alp" then finds alpha.rs
+    for _ in 0..2 {
+        h.harness()
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(2);
+    }
     h.harness()
         .input_mut()
         .events
@@ -1046,12 +1074,12 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
                 b.as_any_mut()
                     .downcast_mut::<crate::file_browser::FileBrowserView>()
             })
-            .map(|fb| (fb.is_in_search(), fb.search_result_count()))
+            .map(|fb| (fb.search_open(), fb.search_result_count()))
     });
     assert_eq!(
         filtered_count,
         Some((true, 1)),
-        "typing plain text must enter search mode and filter entries"
+        "typing in deep search must filter entries"
     );
 
     // 5. Activating result (Enter) opens alpha.rs and exits search mode
@@ -1076,7 +1104,7 @@ fn file_browser_search_discoverable_and_interactive_in_harness() {
                 b.as_any_mut()
                     .downcast_mut::<crate::file_browser::FileBrowserView>()
             })
-            .map(|fb| (fb.is_in_search(), fb.opened_files.len()))
+            .map(|fb| (fb.search_open(), fb.opened_files.len()))
     });
     assert_eq!(
         search_state,
@@ -1594,7 +1622,7 @@ fn file_browser_header_stays_pinned_when_end_scrolls_a_long_folder() {
 
     let header_rects = |h: &mut PlexiUiHarness| {
         let crumb = h.harness().get_by_label("long-folder").rect() / 2.0;
-        let search = h.harness().get_by_label("Search files and contents…").rect() / 2.0;
+        let search = h.harness().get_by_label("Filter this folder…").rect() / 2.0;
         (crumb, search)
     };
     let (crumb_before, search_before) = header_rects(&mut h);

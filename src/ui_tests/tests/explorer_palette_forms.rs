@@ -338,8 +338,8 @@ fn actions_menu_opens_the_same_form_with_the_same_command_id() {
     }
 }
 
-/// `/` no longer opens anything: it cannot begin a file name, so it starts
-/// no filter; once a filter has text it types like any other character.
+/// `/` no longer opens anything and starts no filter; inside a filter it
+/// types like any other character.
 #[test]
 fn slash_in_the_explorer_starts_nothing() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -362,6 +362,9 @@ fn slash_in_the_explorer_starts_nothing() {
     assert!(!palette_open(&mut h));
     assert!(!shown(&mut h, "ACTION"), "no action bar");
 
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    h.run_steps(2);
     type_text(&mut h, "a");
     slash(&mut h);
     assert_eq!(query(&mut h), serde_json::json!("a/"));

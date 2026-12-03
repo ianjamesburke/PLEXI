@@ -37,6 +37,8 @@ enum Verb {
     GoToFolder,
     ToggleFoldersFirst,
     CdTerminal,
+    FilterFolder,
+    SearchDeep,
 }
 
 impl Verb {
@@ -55,6 +57,7 @@ impl Verb {
             Self::ToggleHidden => FileBrowserAction::ToggleHidden,
             Self::QuickLook => FileBrowserAction::ToggleQuickLook,
             Self::Rename => FileBrowserAction::Rename,
+            Self::FilterFolder | Self::SearchDeep => FileBrowserAction::EnterSearch,
             Self::RevealInFinder
             | Self::OpenWithDefault
             | Self::SortBy(_)
@@ -88,7 +91,9 @@ impl Verb {
             | Self::NewFolder
             | Self::GoToFolder
             | Self::ToggleFoldersFirst
-            | Self::CdTerminal => false,
+            | Self::CdTerminal
+            | Self::FilterFolder
+            | Self::SearchDeep => false,
         }
     }
 
@@ -119,7 +124,9 @@ impl Verb {
             | Self::SortBy(_)
             | Self::QuickLook
             | Self::ToggleFoldersFirst
-            | Self::CdTerminal => None,
+            | Self::CdTerminal
+            | Self::FilterFolder
+            | Self::SearchDeep => None,
         }
     }
 }
@@ -299,6 +306,20 @@ const EXPLORER_COMMANDS: &[ExplorerCommand] = &[
         "Show the folder at a typed path; Tab completes",
         "explorer files go to folder path open directory cd navigate",
         Verb::GoToFolder,
+    ),
+    command(
+        "explorer/filter-folder",
+        "Filter This Folder",
+        "Filter this folder's items by name",
+        "explorer files filter find search name this folder",
+        Verb::FilterFolder,
+    ),
+    command(
+        "explorer/search-subfolders",
+        "Search Subfolders and Contents",
+        "Search names and file contents under this folder",
+        "explorer files search find grep deep subfolders contents recursive",
+        Verb::SearchDeep,
     ),
     command(
         "explorer/toggle-hidden",
@@ -613,7 +634,6 @@ impl FileBrowserView {
             }
             Verb::GoToFolder => {
                 let target = typed_target(command.verb, scope, args)?;
-                self.exit_search();
                 self.navigate_into(target.clone());
                 log::info!(
                     "file_browser: command {id} folder='{}' outcome=went to '{}'",
@@ -622,6 +642,9 @@ impl FileBrowserView {
                 );
             }
             Verb::CdTerminal => self.request_terminal_cd(&scope.folder),
+            Verb::FilterFolder if self.deep_search() => self.step_back_search(),
+            Verb::FilterFolder => self.open_folder_filter(),
+            Verb::SearchDeep => self.widen_search(),
         }
         Ok(())
     }

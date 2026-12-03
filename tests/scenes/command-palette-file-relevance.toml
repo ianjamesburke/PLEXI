@@ -35,7 +35,7 @@ shot = "command-palette-file-relevance.png"
 key = { target = "host", value = "enter" }
 
 [[steps]]
-assert_label = { target = "host", label = "Search files and contents…" }
+assert_label = { target = "host", label = "Filter this folder…" }
 
 [[steps]]
 shot = "command-palette-file-relevance-open.png"

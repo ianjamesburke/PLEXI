@@ -16,7 +16,7 @@ run_steps = 3
 
 # 1. Initial discoverability assertion
 [[steps]]
-assert_label = { target = "files", label = "Search files and contents…" }
+assert_label = { target = "files", label = "Filter this folder…" }
 
 # 2. Cmd+F enters search mode and typing text drives search query
 [[steps]]
@@ -42,7 +42,7 @@ key = { target = "files", value = "escape" }
 run_steps = 2
 
 [[steps]]
-assert_label = { target = "files", label = "Search files and contents…" }
+assert_label = { target = "files", label = "Filter this folder…" }
 
 # 3. Click focuses search bar and enters search mode
 [[steps]]
@@ -68,7 +68,7 @@ key = { target = "files", value = "escape" }
 run_steps = 2
 
 [[steps]]
-assert_label = { target = "files", label = "Search files and contents…" }
+assert_label = { target = "files", label = "Filter this folder…" }
 
 [[steps]]
 assert = { pane_count = 1 }
