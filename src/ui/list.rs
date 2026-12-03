@@ -277,6 +277,13 @@ pub(crate) struct ListRowPips {
     pub static_health_pips: Vec<usize>,
 }
 
+/// One trailing pill on a row: a short label over a theme-role fill.
+#[derive(Clone, Copy)]
+pub(crate) struct RowBadge<'a> {
+    pub text: &'a str,
+    pub fill: Color32,
+}
+
 pub struct ListRow<'a> {
     id: Option<egui::Id>,
     body: &'a str,
@@ -295,6 +302,8 @@ pub struct ListRow<'a> {
     danger_trailing: bool,
     dense: bool,
     body_color: Option<Color32>,
+    status: Option<Color32>,
+    badges: &'a [RowBadge<'a>],
 }
 
 impl<'a> ListRow<'a> {
@@ -317,7 +326,23 @@ impl<'a> ListRow<'a> {
             danger_trailing: false,
             dense: false,
             body_color: None,
+            status: None,
+            badges: &[],
         }
+    }
+
+    /// A mark before the label, in a theme-role colour. It is a control mark:
+    /// its colour is corrected against the painted row surface.
+    pub(crate) fn status(mut self, color: Color32) -> Self {
+        self.status = Some(color);
+        self
+    }
+
+    /// Pills after the label, in order. The label elides first; then badges
+    /// drop from the right, so the last one declared is the first to go.
+    pub(crate) fn badges(mut self, badges: &'a [RowBadge<'a>]) -> Self {
+        self.badges = badges;
+        self
     }
 
     pub(crate) fn id(mut self, id: egui::Id) -> Self {
@@ -579,7 +604,15 @@ impl<'a> ListRow<'a> {
             static REFLOW: std::sync::Once = std::sync::Once::new();
             REFLOW.call_once(|| log::info!("ui: reflowing list action below its title"));
         }
-        let lanes = self.lanes(ui, primary_rect, !stacked);
+        let (lanes, shown_badges) = self.lanes(ui, primary_rect, !stacked);
+        if self.status.is_some() || !self.badges.is_empty() {
+            static DRAWN: std::sync::Once = std::sync::Once::new();
+            DRAWN.call_once(|| log::info!("ui: drawing list row status mark and trailing badges"));
+        }
+        if shown_badges < self.badges.len() {
+            static DROPPED: std::sync::Once = std::sync::Once::new();
+            DROPPED.call_once(|| log::info!("ui: dropping list row badges from the right to keep the label"));
+        }
         let chip_width = self.chip.map(|label| chip_size(ui, label).x);
         let chip_slots: Vec<_> = chip_width
             .map(|width| super::bounded::Slot {
@@ -619,6 +652,40 @@ impl<'a> ListRow<'a> {
                     metrics.primary_center_y,
                 );
             }
+            if let Some(color) = self.status {
+                let mark = surface.foreground(color, super::foreground::Role::ControlMark);
+                let center = Pos2::new(
+                    self.lane_bounds(primary_rect).left() + STATUS_MARK_RADIUS,
+                    primary_rect.center().y,
+                );
+                ui.painter().circle_filled(center, STATUS_MARK_RADIUS, mark);
+            }
+            if let Some(slot) = lanes
+                .slots
+                .iter()
+                .find(|s| s.id == "badges" && s.presentation != super::bounded::Presentation::Hidden)
+            {
+                let center_y = self.metadata_center_y(primary_rect, metrics);
+                let mut x = slot.rect.left();
+                for badge in &self.badges[..shown_badges] {
+                    let galley = super::badge::badge_galley(ui, badge.text, Color32::PLACEHOLDER);
+                    let size = super::badge::badge_size(galley.size());
+                    let rect = egui::Rect::from_min_size(
+                        Pos2::new(x, center_y - size.y / 2.0),
+                        size,
+                    );
+                    capture.text_slot("badge", &galley, rect);
+                    super::badge::paint_badge(
+                        ui.painter(),
+                        rect,
+                        galley,
+                        badge.fill,
+                        colors.text_on(badge.fill),
+                        background,
+                    );
+                    x += size.x + style::SPACE_XS;
+                }
+            }
             if let Some(metadata) = lanes.slots.iter().find(|s| s.id == "metadata") {
                 self.draw_metadata(ui, &readable, primary_rect, metadata.rect, metrics);
             }
@@ -649,19 +716,82 @@ impl<'a> ListRow<'a> {
         }
     }
 
-    fn lanes(
-        &self,
-        ui: &egui::Ui,
-        rect: egui::Rect,
-        reserve_action: bool,
-    ) -> super::bounded::RowLayout<'static> {
-        let bounds = egui::Rect::from_min_max(
+    /// The row's content box, before anything is reserved inside it.
+    fn lane_bounds(&self, rect: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
             egui::pos2(rect.left() + style::LIST_ROW_PAD_H, rect.top()),
             egui::pos2(
                 (rect.right() - TRAILING_PAD_H).max(rect.left() + style::LIST_ROW_PAD_H),
                 rect.bottom(),
             ),
-        );
+        )
+    }
+
+    /// Width reserved before the label, in front of the text lane. Today only
+    /// the status mark and its gap; indentation and a fold mark belong here too.
+    fn leading_width(&self) -> f32 {
+        if self.status.is_some() {
+            STATUS_MARK_RADIUS * 2.0 + style::LIST_ROW_GAP
+        } else {
+            0.0
+        }
+    }
+
+    /// Allocate the row, then report how many leading badges fit. Badges are
+    /// optional metadata that drop from the right, so the widest prefix that
+    /// the allocator keeps at full width wins.
+    fn lanes(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        reserve_action: bool,
+    ) -> (super::bounded::RowLayout<'static>, usize) {
+        let widths: Vec<f32> = self
+            .badges
+            .iter()
+            .map(|badge| {
+                let galley = super::badge::badge_galley(ui, badge.text, Color32::PLACEHOLDER);
+                super::badge::badge_size(galley.size()).x
+            })
+            .collect();
+        let unreservable = || super::bounded::RowLayout {
+            text: self.text_bounds(rect),
+            slots: Vec::new(),
+        };
+        for shown in (1..=widths.len()).rev() {
+            let width = widths[..shown].iter().sum::<f32>()
+                + style::SPACE_XS * (shown - 1) as f32;
+            let Some(layout) = self.try_lanes(ui, rect, reserve_action, Some(width)) else {
+                return (unreservable(), 0);
+            };
+            if layout
+                .slots
+                .iter()
+                .any(|s| s.id == "badges" && s.presentation == super::bounded::Presentation::Full)
+            {
+                return (layout, shown);
+            }
+        }
+        let layout = self
+            .try_lanes(ui, rect, reserve_action, None)
+            .unwrap_or_else(unreservable);
+        (layout, 0)
+    }
+
+    fn text_bounds(&self, rect: egui::Rect) -> egui::Rect {
+        let mut bounds = self.lane_bounds(rect);
+        bounds.min.x = (bounds.min.x + self.leading_width()).min(bounds.max.x);
+        bounds
+    }
+
+    fn try_lanes(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        reserve_action: bool,
+        badges_width: Option<f32>,
+    ) -> Option<super::bounded::RowLayout<'static>> {
+        let bounds = self.text_bounds(rect);
         let mut slots = Vec::new();
         if let Some(label) = self.trailing.filter(|_| reserve_action) {
             slots.push(super::bounded::Slot {
@@ -669,6 +799,14 @@ impl<'a> ListRow<'a> {
                 width: trailing_size(ui, label).x,
                 compact: None,
                 required: true,
+            });
+        }
+        if let Some(width) = badges_width {
+            slots.push(super::bounded::Slot {
+                id: "badges",
+                width,
+                compact: None,
+                required: false,
             });
         }
         let metadata = self.metadata_lane_width(ui);
@@ -701,22 +839,21 @@ impl<'a> ListRow<'a> {
                 required: false,
             });
         }
-        super::bounded::allocate(
+        match super::bounded::allocate(
             bounds,
             style::PANE_HEADER_TITLE_MIN,
             style::LIST_ROW_GAP,
             &slots,
-        )
-        .unwrap_or_else(|error| {
-            log::info!(
-                "ui: insufficient list row space; required={}",
-                error.minimum_width
-            );
-            super::bounded::RowLayout {
-                text: bounds,
-                slots: Vec::new(),
+        ) {
+            Ok(layout) => Some(layout),
+            Err(error) => {
+                log::info!(
+                    "ui: insufficient list row space; required={}",
+                    error.minimum_width
+                );
+                None
             }
-        })
+        }
     }
 
     fn metadata_lane_width(&self, ui: &egui::Ui) -> f32 {
@@ -1075,6 +1212,8 @@ fn draw_chip_row(
     }
 }
 
+/// Radius of the leading status mark of a row.
+const STATUS_MARK_RADIUS: f32 = 4.0;
 const PANE_PIP_RADIUS: f32 = 3.0;
 const PANE_PIP_SPACING: f32 = 14.0;
 const PANE_PIP_MAX: usize = 8;
@@ -1380,8 +1519,8 @@ mod tests {
                 .metadata_chips(&["view", "ws"]);
 
             assert!(
-                metadata.lanes(ui, row_rect, true).text.right()
-                    < plain.lanes(ui, row_rect, true).text.right(),
+                metadata.lanes(ui, row_rect, true).0.text.right()
+                    < plain.lanes(ui, row_rect, true).0.text.right(),
                 "metadata lane must reduce the text area so secondary text truncates before chips"
             );
         });
@@ -1402,7 +1541,7 @@ mod tests {
 
             assert!(row.metadata_lane_width(ui) > 0.0);
             assert!(
-                row.lanes(ui, row_rect, true).text.right()
+                row.lanes(ui, row_rect, true).0.text.right()
                     < row_rect.right() - style::LIST_ROW_PAD_H
             );
         });

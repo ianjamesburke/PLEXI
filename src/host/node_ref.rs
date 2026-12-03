@@ -13,8 +13,8 @@
 //! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
-    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItem, ListItemNode,
-    ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
+    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListBadge, ListItem,
+    ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
     SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode,
     TextInputNode, TextNode,
 };
@@ -800,10 +800,18 @@ fn hash_list_item(h: &mut FieldHasher, item: &ListItem) {
         label,
         detail,
         actions,
+        status,
+        badges,
     } = item;
     h.str(key);
     h.str(label);
     h.opt(detail.as_deref(), FieldHasher::str);
+    h.opt(status.as_ref(), |h, color| h.tag(*color as u8));
+    h.u32(badges.len() as u32);
+    for ListBadge { text, color } in badges {
+        h.str(text);
+        h.tag(*color as u8);
+    }
     h.u32(actions.len() as u32);
     for action in actions {
         hash_action(h, action);

@@ -687,6 +687,8 @@ mod tests {
             label: "Allow".into(),
             detail: None,
             actions: Vec::new(),
+            status: None,
+            badges: Vec::new(),
         };
         let mut tree = Tree::default();
         let result = tree.select_list("grants", SelectList {

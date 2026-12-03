@@ -1444,6 +1444,14 @@ DateTimePicker(
 
 Date/time input field.
 
+### `ListBadge`
+
+```python
+ListBadge(text: str, color: BadgeColor = 'neutral')
+```
+
+A short trailing label on a ``ListItem`` row, drawn as a pill in ``color``.
+
 ### `ListItem`
 
 ```python
@@ -1452,6 +1460,8 @@ ListItem(
     label: str,
     detail: str | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
+    status: BadgeColor | None = None,
+    badges: tuple[ListBadge, ...] | list[ListBadge] = (),
 )
 ```
 
@@ -1459,6 +1469,10 @@ A keyed item with a label, optional detail, and named actions.
 
 The first action is the default activation. Keys are opaque, nonblank,
 and unique within a list. Keep the key when an item moves or changes label.
+
+``status`` is a ``BadgeColor`` drawn as a mark before the label. ``badges``
+are ``ListBadge`` pills drawn after it, in order. The label elides first;
+when the row is still too narrow the host drops badges from the right.
 
 ### `SelectList`
 

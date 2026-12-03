@@ -1,0 +1,40 @@
+# Stint 1993: a keyed list row shows a status mark before its label and badges
+# after it. The same four task rows on the CPython-WASM runtime
+# (node-click-probe) and the native WASM runtime (counter), in every theme:
+# the label elides first, then badges drop from the right; nothing clips or
+# overlaps at 320x240 or 800x600. One runtime at a time: an unfocused pane is
+# dimmed, and a dimmed saturated badge fill is outside this scene's question.
+sizes = [[800.0, 600.0], [320.0, 240.0]]
+themes = ["plexi-night", "plexi-dusk", "plexi-dawn", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["task-rows"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-row-status-badges-py.png"
+
+[[steps]]
+close = "py"
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["task-rows"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "list"] }
+
+[[steps]]
+shot = "list-row-status-badges-native.png"

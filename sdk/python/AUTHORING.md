@@ -425,6 +425,7 @@ actions that stay available while the body scrolls.
 
 Widget selection rules:
 
+- **List rows with state:** a keyed `ListItem` takes `status=` (a badge tone, drawn as a mark before the label) and `badges=[ListBadge(text, color)]` (pills after it). The label elides first, then the host drops badges from the right; never build a row from `Row`/`Badge` children.
 - **List + detail navigation:** use `SelectList` (and `SelectList.move_cursor(event, len(items), selected)` in `update()`). Set `on_select="pick"` to receive `UiAction("pick:<idx>")` when a row is clicked. Never reimplement list scrolling or hit-testing by hand.
 - **Tables:** use `DataTable(columns=[...], rows=[...], selected=idx, on_select="row")` (`Table` is an alias). Clicking row `i` dispatches `UiAction("row:<i>")`.
 - **Loading states:** wrap only the region whose fetch is in flight in

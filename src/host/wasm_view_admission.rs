@@ -111,6 +111,9 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 if item.label.trim().is_empty() {
                     return Err("ListItem requires a nonblank label".into());
                 }
+                if item.badges.iter().any(|badge| badge.text.trim().is_empty()) {
+                    return Err("ListItem badges require nonblank text".into());
+                }
                 validate_actions(&item.actions, "ListItem")?;
             }
         }

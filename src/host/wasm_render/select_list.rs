@@ -3,12 +3,15 @@ use plexi_host_model::picker::RowKey;
 
 use crate::app::input_owner::{pointer_admitted, published_frame_owner_is_pane};
 use crate::ui::focus::{self, SurfaceKey};
-use crate::ui::{button, list::ListRow};
+use crate::ui::{
+    button,
+    list::{ListRow, RowBadge},
+};
 
 use super::super::wasm_view::bindings::plexi::platform::types::{Action, ListItem, SelectList};
 use super::super::wasm_view::list_input::{row_id, select_list_id, ActionOrigin, TargetedAction};
 use super::super::wasm_view::{list_selection_change, ListSelection};
-use super::{stable_node_id, IndexedNode, RenderResult, TreeRenderEnv};
+use super::{badge_fill, stable_node_id, IndexedNode, RenderResult, TreeRenderEnv};
 
 pub(super) fn render(
     ui: &mut egui::Ui,
@@ -84,12 +87,24 @@ pub(super) fn render(
             // One row represents the list in egui's Tab order. Every row
             // remains clickable, and inline actions keep their own tab stops.
             let tab_stop = is_selected || (selected.is_none() && index == 0);
+            let badges: Vec<_> = item
+                .badges
+                .iter()
+                .map(|badge| RowBadge {
+                    text: &badge.text,
+                    fill: badge_fill(&colors, badge.color),
+                })
+                .collect();
             let mut row = ListRow::new(&item.label)
                 .id(*id)
+                .badges(&badges)
                 .selected(is_selected)
                 .selectable_option(item.detail.as_deref().unwrap_or_default(), tab_stop);
             if let Some(detail) = &item.detail {
                 row = row.secondary(detail);
+            }
+            if let Some(tone) = item.status {
+                row = row.status(badge_fill(&colors, tone));
             }
             let offered: Vec<_> = item
                 .actions

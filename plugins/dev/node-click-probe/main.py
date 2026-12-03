@@ -16,6 +16,10 @@ click toggles that chip's `selected` flag, and a `Chips:` line lists the on ones
 The `markdown` arg shows a Stint task body as a `Markdown` node, the same
 text the native counter fixture shows in its `markdown` mode.
 
+The `task-rows` arg shows a keyed list of Stint-style task rows, each with a
+status mark and trailing badges, the same rows the native counter fixture shows
+in its `task-rows` mode.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -24,7 +28,7 @@ from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
 from plexi_sdk.ui import (
-    Action, Button, Column, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
+    Action, Button, Column, ListBadge, ListItem, Markdown, Row, Scrollable, SelectList, Text, TextInput,
     ViewRoot,
 )
 
@@ -53,11 +57,21 @@ def init(_size, args):
             "submitted": "",
             **({"chips": ["Running", "Blocked"]} if args[:1] == ["chips"] else {}),
             "markdown": args[:1] == ["markdown"],
+            "task_rows": args[:1] == ["task-rows"],
         }),
     ]
 
 
 CHIPS = ["Running", "Ready", "Blocked"]
+
+TASK_ROWS = [
+    ("1994", "Keyed lists nest: child rows, group headers, host-owned folding", "accent",
+     [("frees 3", "neutral"), ("2h 10m", "neutral"), ("p2", "warning"), ("L", "accent")]),
+    ("1993", "Keyed list rows show a status mark and trailing badges", "success",
+     [("1h 5m", "neutral"), ("p2", "warning"), ("M", "accent")]),
+    ("1996", "ViewRoot detail region", "danger", [("blocked", "danger"), ("p1", "danger")]),
+    ("2001", "Stale SDK multiline test", "neutral", [("p3", "neutral")]),
+]
 
 TASK_BODY = '''## Scope
 
@@ -138,6 +152,12 @@ def update(event):
 def view():
     if state.get("markdown", False):
         return Column([Scrollable(Markdown(TASK_BODY))], grow=True)
+    if state.get("task_rows", False):
+        return Column([SelectList([
+            ListItem(key, label, status=status,
+                     badges=[ListBadge(text, color) for text, color in badges])
+            for key, label, status, badges in TASK_ROWS
+        ], key="tasks", initial_selection="1993")], grow=True)
     if state.get("chips") is not None:
         on = state.get("chips")
         return Column([

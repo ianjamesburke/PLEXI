@@ -123,6 +123,30 @@ pub(crate) struct SemanticPaneNode {
     pub bounds: Option<[f64; 4]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub canvas_commands: Vec<serde_json::Value>,
+    /// A keyed `list_item`'s leading status tone (`accent`, `success`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// A keyed `list_item`'s trailing badges, in declared order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<SemanticBadge>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct SemanticBadge {
+    pub text: String,
+    pub tone: &'static str,
+}
+
+/// The tone name a badge color goes by in the SDKs and in pane state.
+pub(crate) fn badge_tone(color: crate::host::wasm_view::bindings::plexi::platform::types::BadgeColor) -> &'static str {
+    use crate::host::wasm_view::bindings::plexi::platform::types::BadgeColor;
+    match color {
+        BadgeColor::Accent => "accent",
+        BadgeColor::Success => "success",
+        BadgeColor::Warning => "warning",
+        BadgeColor::Danger => "danger",
+        BadgeColor::Neutral => "neutral",
+    }
 }
 
 impl SemanticPaneNode {
@@ -227,6 +251,8 @@ impl SemanticPaneNode {
             cells,
             bounds: None,
             canvas_commands: Vec::new(),
+            status: None,
+            badges: Vec::new(),
         }
     }
 }
@@ -277,6 +303,8 @@ impl SemanticPaneState {
                     cells: Vec::new(),
                     bounds: Some([bounds.x0, bounds.y0, bounds.x1, bounds.y1]),
                     canvas_commands: Vec::new(),
+                    status: None,
+                    badges: Vec::new(),
                 })
             })
             .collect();
@@ -352,6 +380,15 @@ impl SemanticPaneState {
                         cells: Vec::new(),
                         bounds: None,
                         canvas_commands: Vec::new(),
+                        status: item.status.map(|color| badge_tone(color).to_owned()),
+                        badges: item
+                            .badges
+                            .iter()
+                            .map(|badge| SemanticBadge {
+                                text: badge.text.clone(),
+                                tone: badge_tone(badge.color),
+                            })
+                            .collect(),
                     });
                 }
             }
@@ -414,6 +451,8 @@ impl SemanticPaneNode {
             cells: Vec::new(),
             bounds: None,
             canvas_commands: Vec::new(),
+            status: None,
+            badges: Vec::new(),
         }
     }
 }
@@ -465,6 +504,8 @@ fn collect_process_semantics(
                 cells: Vec::new(),
                 bounds: process_command_bounds(object),
                 canvas_commands: Vec::new(),
+                status: None,
+                badges: Vec::new(),
             });
             vec![path.to_string()]
         }

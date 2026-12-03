@@ -676,6 +676,18 @@ fn headless_tree_harness(
         })
 }
 
+/// The theme fill a badge tone paints with: the one mapping the `Badge` node,
+/// a keyed row's trailing badges and its status mark all use.
+fn badge_fill(colors: &Colors, tone: BadgeColor) -> Color32 {
+    match tone {
+        BadgeColor::Accent => colors.accent,
+        BadgeColor::Success => colors.success,
+        BadgeColor::Warning => colors.warning,
+        BadgeColor::Danger => colors.danger,
+        BadgeColor::Neutral => colors.bg_active,
+    }
+}
+
 fn rgba(c: &Color) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
@@ -2219,14 +2231,7 @@ fn render_node_inner(
         }
 
         UiNodeData::Badge(b) => {
-            let fill = match b.color {
-                BadgeColor::Accent => colors.accent,
-                BadgeColor::Success => colors.success,
-                BadgeColor::Warning => colors.warning,
-                BadgeColor::Danger => colors.danger,
-                BadgeColor::Neutral => colors.bg_active,
-            };
-            crate::ui::badge::badge(ui, &b.text, fill, colors);
+            crate::ui::badge::badge(ui, &b.text, badge_fill(colors, b.color), colors);
         }
 
         UiNodeData::ListView(l) => {
@@ -6650,3 +6655,7 @@ mod row_tests;
 #[cfg(test)]
 #[path = "wasm_render/markdown_tests.rs"]
 mod markdown_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/list_badge_tests.rs"]
+mod list_badge_tests;

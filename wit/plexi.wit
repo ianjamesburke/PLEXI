@@ -459,13 +459,20 @@ interface types {
     // fields. A host never derives any of them from a parent or a position.
     record list-item-node { child: node-id, selected: bool, on-select: option<string> }
 
+    // A short trailing label on a list row, drawn as a pill in `color`.
+    record list-badge { text: string, color: badge-color }
+
     // A stable item shared by plain lists and future picker sources. The
     // first action is the item's default activation. Selection is host state.
+    // `status` draws a leading mark; `badges` draw trailing, in order, and the
+    // host drops them from the right when the row is too narrow.
     record list-item {
         key: string,
         label: string,
         detail: option<string>,
         actions: list<action>,
+        status: option<badge-color>,
+        badges: list<list-badge>,
     }
 
     record select-list {
