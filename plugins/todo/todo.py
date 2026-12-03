@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Todo — the reference PGAP app: every need is an SDK primitive, none is local.
 
-Items live in this context's `[state]` document — a markdown checklist a
-human or agent can edit directly (`plexi app state set todo`) while the pane
-repaints. Selection, the add-form's open/closed flag, and its draft text are
-process-local UI state and are never written to disk.
+Items live in this context's `[state]` JSON as ``{"items": [...]}``, which a
+human or agent can edit directly (`plexi plugin state set todo`) while the pane
+repaints. Each item is ``{"id": str, "text": str, "done": bool}`` plus an
+optional multi-line ``"body": str``. Todo mints each id once (8 lowercase hex
+characters, unique in the list) and never changes it; an item written without
+an id gets one at the next save. Selection, the add-form's open/closed flag,
+and its draft text are process-local UI state and are never written to disk.
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from plexi_sdk import log, state, tools
 from plexi_sdk.effects import PersistState, SetState, SetStatus, SetTitle
 from plexi_sdk.events import KeyEvent, StateChanged, UiAction, UiValueChange
-from plexi_sdk.state_format import ChecklistItem, parse_checklist, render_checklist
 from plexi_sdk.ui import (
     Actions,
     SurfaceHeader,
@@ -45,26 +48,34 @@ RETRY = "todo:retry"
 DISMISS = "todo:dismiss"
 
 
+def _item(entry: dict) -> dict:
+    item = {
+        "id": str(entry.get("id") or ""),
+        "text": str(entry.get("text") or ""),
+        "done": bool(entry.get("done")),
+    }
+    if isinstance(entry.get("body"), str):
+        item["body"] = entry["body"]
+    return item
+
+
 def _items() -> list[dict]:
-    document = str(state.get("document", "") or "")
-    if document:
-        return [{"text": item.text, "done": item.done} for item in parse_checklist(document)]
-    raw = state.get("todos")
-    if raw is None:
-        raw = state.get("items")
-    if isinstance(raw, list):
-        items: list[dict] = []
-        for entry in raw:
-            if isinstance(entry, dict):
-                text = str(
-                    entry.get("text") or entry.get("title") or entry.get("name") or ""
-                ).strip()
-                if text:
-                    items.append({"text": text, "done": bool(entry.get("done"))})
-            elif isinstance(entry, str) and entry.strip():
-                items.append({"text": entry.strip(), "done": False})
-        return items
-    return []
+    raw = state.get("items")
+    if not isinstance(raw, list):
+        return []
+    return [_item(entry) for entry in raw if isinstance(entry, dict)]
+
+
+def _with_ids(items: list[dict]) -> list[dict]:
+    """Give every item without an id a fresh one; existing ids never change."""
+    taken = {item["id"] for item in items if item["id"]}
+    for item in items:
+        while not item["id"]:
+            candidate = uuid.uuid4().hex[:8]
+            if candidate not in taken:
+                item["id"] = candidate
+                taken.add(candidate)
+    return items
 
 
 def _data() -> dict:
@@ -81,7 +92,7 @@ def _data() -> dict:
         "next_entry": state.get("next_entry", 1),
         "row_positions": (
             dict(state.get("row_positions", {}))
-            if state.get("projected_document") == state.get("document") else {}
+            if state.get("projected_items") == state.get("items") else {}
         ),
         "save_error": state.get("save_error", ""),
     }
@@ -106,22 +117,20 @@ def _ui_effects(data: dict) -> list:
 
 
 def _item_effects(data: dict, *, entry_id: int | None = None) -> list:
-    """The items changed: re-render the checklist and persist it to disk."""
+    """The items changed: persist the whole list to disk."""
     data["selected"] = _clamp(data["items"], data["selected"])
-    document = render_checklist(
-        [ChecklistItem(item["text"], item["done"]) for item in data["items"]]
-    )
+    items = _with_ids(data["items"])
     # Every Todo persist goes through here. Count them in effect order to
     # match the SDK's save IDs, which start at 1 for each guest.
     save_id = data["next_save_id"]
     data["submissions"][save_id] = entry_id
     return [
-        PersistState({"document": document}),
+        PersistState({"items": items}),
         SetState({
             "selected": data["selected"], "adding": data["adding"], "draft": data["draft"],
             "submissions": data["submissions"], "next_save_id": save_id + 1, "save_error": "",
             "entries": data["entries"], "next_entry": data["next_entry"],
-            "row_positions": data["row_positions"], "projected_document": document,
+            "row_positions": data["row_positions"], "projected_items": items,
         }),
         SetStatus(_status(data)),
     ]
@@ -135,7 +144,7 @@ def _submit_add(
         data["next_entry"] += 1
     data["entries"][entry_id] = {"text": text, "draft_version": draft_version, "error": None}
     data["row_positions"][entry_id] = len(data["items"])
-    data["items"].append({"text": text, "done": False})
+    data["items"].append({"id": "", "text": text, "done": False})
     data["selected"] = len(data["items"]) - 1
     log.info(f"todo: submitted item ({len(data['items'])} total)")
     return _item_effects(data, entry_id=entry_id)
@@ -310,7 +319,7 @@ def view():
         }
         for index, item in enumerate(data["items"])
     ]
-    pending_rows = []
+    pending_rows: list = []
     for entry_id, entry in data["entries"].items():
         if entry["error"]:
             pending_rows.append(Column([

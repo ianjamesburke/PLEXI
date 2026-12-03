@@ -36,8 +36,3 @@ from .ui import (
     TextEdit as TextEdit,
 )
 from ._theme import theme, Theme, PluginPalette, rgba, dim
-from .state_format import (
-    ChecklistItem as ChecklistItem,
-    parse_checklist as parse_checklist,
-    render_checklist as render_checklist,
-)

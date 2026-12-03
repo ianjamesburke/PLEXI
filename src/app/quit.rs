@@ -1661,18 +1661,13 @@ mod tests {
     #[test]
     fn ordinary_quit_waits_for_a_queued_plugin_state_save() {
         use crate::host::plugin_state::{self, PluginState};
-        use crate::host::state_scope::{StateFormat, StateScope};
+        use crate::host::state_scope::StateScope;
 
         const CHILD: &str = "PLEXI_TEST_QUEUED_SAVE_QUIT_ROOT";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
-            let resource = PluginState::resolve(
-                StateScope::Context,
-                "test.quit-save",
-                StateFormat::Json,
-                &root,
-            )
-            .unwrap();
+            let resource =
+                PluginState::resolve(StateScope::Context, "test.quit-save", &root).unwrap();
             plugin_state::tests::queue_test_commit(resource);
             std::fs::write(root.join("queued"), "").unwrap();
 
@@ -1690,13 +1685,8 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let resource = PluginState::resolve(
-            StateScope::Context,
-            "test.quit-save",
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
+        let resource =
+            PluginState::resolve(StateScope::Context, "test.quit-save", root.path()).unwrap();
         std::fs::create_dir_all(resource.directory()).unwrap();
         let held = plugin_state::tests::hold_directory_lock(resource.directory());
         let mut host = std::process::Command::new(std::env::current_exe().unwrap())

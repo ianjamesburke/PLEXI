@@ -29,7 +29,6 @@ fn launch_config(plugin_dir: &Path) -> PythonLaunchConfig {
         theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
             .to_theme_map(),
         state_scopes: crate::host::state_scope::default_scopes(),
-        state_format: crate::host::state_scope::StateFormat::Json,
         context_root: plugin_dir.to_path_buf(),
     }
 }

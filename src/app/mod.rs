@@ -2240,7 +2240,7 @@ impl PlexiApp {
                 crate::workspace::secrets::ensure_plugin_state_gitignore(&default_root)
             {
                 log::warn!(
-                    "could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
+                    "could not ensure {}/.plexi/.gitignore covers plugin_states/: {error}",
                     default_root.display()
                 );
             }
@@ -3219,7 +3219,7 @@ impl PlexiApp {
         if path.is_dir() {
             if let Err(error) = crate::workspace::secrets::ensure_plugin_state_gitignore(&path) {
                 log::warn!(
-                    "could not ensure {}/.plexi/.gitignore covers app_states/: {error}",
+                    "could not ensure {}/.plexi/.gitignore covers plugin_states/: {error}",
                     path.display()
                 );
             }

@@ -6,7 +6,6 @@ import plexi_sdk as sdk
 from plexi_sdk import _v3_state
 from plexi_sdk.effects import ExposeTools, PersistState, SetState, ToolResult
 from plexi_sdk.events import KeyEvent, StateChanged, ToolCall, UiAction, UiValueChange
-from plexi_sdk.state_format import render_checklist, ChecklistItem
 
 import todo
 
@@ -17,19 +16,23 @@ def _set_state(values: dict) -> None:
     _v3_state._in_view = False
 
 
-def _seeded(document: str = "", **ui) -> dict:
-    return {"document": document, **todo.DEFAULT_UI_STATE, **ui}
+def _seeded(items: list | None = None, **ui) -> dict:
+    return {"items": items or [], **todo.DEFAULT_UI_STATE, **ui}
 
 
-def _document(effects: list) -> str:
+def _item(text: str, done: bool = False, id: str = "") -> dict:
+    return {"id": id or f"{abs(hash(text)) % 16**8:08x}", "text": text, "done": done}
+
+
+def _document(effects: list) -> list[dict]:
+    """The persisted item list: the whole state file's `items`."""
     effect = next(effect for effect in effects if isinstance(effect, PersistState))
-    return effect.data["document"]
+    assert set(effect.data) == {"items"}, effect.data
+    return effect.data["items"]
 
 
 def _persisted_items(effects: list) -> list[dict]:
-    document = _document(effects)
-    from plexi_sdk.state_format import parse_checklist
-    return [{"text": i.text, "done": i.done} for i in parse_checklist(document)]
+    return [{"text": i["text"], "done": i["done"]} for i in _document(effects)]
 
 
 def _transient(effects: list) -> dict:
@@ -109,9 +112,7 @@ def test_form_submit_is_the_only_enter_path_and_escape_cancels() -> None:
 
 
 def test_selection_stays_in_range_after_delete() -> None:
-    document = render_checklist(
-        [ChecklistItem("a", False), ChecklistItem("b", False)]
-    )
+    document = [_item("a"), _item("b")]
     _set_state(_seeded(document, selected=0))
     clicked = todo.update(UiAction("todo:select:1"))
     assert _transient(clicked)["selected"] == 1
@@ -169,10 +170,9 @@ def test_assistant_can_read_and_write_the_list() -> None:
     assert _result(effects)["done"] is True
 
     _set_state(_seeded(_document(effects)))
-    assert _result(todo.update(_tool("todo.list"))) == {
-        "items": [{"text": "from the assistant", "done": True}],
-        "open": 0,
-    }
+    listed = _result(todo.update(_tool("todo.list")))
+    assert [(i["text"], i["done"]) for i in listed["items"]] == [("from the assistant", True)]
+    assert listed["open"] == 0
 
     effects = todo.update(_tool("todo.remove", index=0))
     assert _result(effects) == {"removed": "from the assistant"}
@@ -191,13 +191,13 @@ def test_out_of_range_tool_index_is_an_error_not_a_crash() -> None:
 
 
 def test_external_state_change_repaints_without_repersisting() -> None:
-    document = render_checklist([ChecklistItem("edited elsewhere", False)])
+    document = [_item("edited elsewhere", id="0000beef")]
     _set_state(_seeded())
-    effects = todo.update(StateChanged(scope="context", values={"document": document}))
+    effects = todo.update(StateChanged(scope="context", values={"items": document}))
     assert not any(isinstance(e, PersistState) for e in effects)
 
     _set_state(_seeded(document))
-    assert todo._items() == [{"text": "edited elsewhere", "done": False}]
+    assert todo._items() == [{"id": "0000beef", "text": "edited elsewhere", "done": False}]
 
 
 def test_state_file_error_surfaces_without_crashing() -> None:
@@ -209,15 +209,7 @@ def test_state_file_error_surfaces_without_crashing() -> None:
 
 
 def test_seeded_todos_list_renders_with_trailing_status() -> None:
-    _set_state(
-        {
-            "todos": [
-                {"id": 1, "text": "Ship V1", "done": False},
-                {"id": 2, "text": "Audit UX", "done": True},
-            ],
-            "selected": 0,
-        }
-    )
+    _set_state(_seeded([_item("Ship V1"), _item("Audit UX", True)]))
     root = todo.view().to_node()
     select_list = next(n for n in _flatten(todo.view()) if n.get("type") == "select_list")
     assert select_list["items"] == [
@@ -249,7 +241,7 @@ def test_add_keeps_an_unsaved_entry_until_its_retry_is_confirmed():
 
     _set_state(_seeded(_document(retry), **_transient(retry)))
     confirmed = _transient(todo.update(StateChanged(
-        scope="context", values={"document": _document(retry)}, source="saved", save_id=2,
+        scope="context", values={"items": _document(retry)}, source="saved", save_id=2,
     )))
     assert confirmed["draft"] == "" and not confirmed["adding"]
 
@@ -259,7 +251,7 @@ def test_saved_add_leaves_newer_typing_in_the_form():
     added = todo.update(UiAction(todo.ADD))
     _set_state(_seeded(**{**_transient(added), "draft": "second", "draft_version": 2}))
     result = todo.update(StateChanged(
-        scope="context", values={"document": _document(added)}, source="saved", save_id=1,
+        scope="context", values={"items": _document(added)}, source="saved", save_id=1,
     ))
     changes = _transient(result)
     assert changes["submissions"] == {}
@@ -268,7 +260,7 @@ def test_saved_add_leaves_newer_typing_in_the_form():
 
 
 def test_busy_add_can_retry_after_earlier_saves_finish():
-    document = ""
+    document = []
     ui = {}
     snapshots = []
     for i in range(1, 18):
@@ -294,16 +286,18 @@ def test_busy_add_can_retry_after_earlier_saves_finish():
     for save_id, document in enumerate(snapshots[:16], 1):
         _set_state(_seeded(document, **ui))
         ui.update(_transient(todo.update(StateChanged(
-            scope="context", values={"document": document}, source="saved", save_id=save_id,
+            scope="context", values={"items": document}, source="saved", save_id=save_id,
         ))))
     _set_state(_seeded(document, **ui))
     effects = todo.update(UiAction(retry))
     document = _document(effects)
-    assert document == snapshots[16]
+    assert _persisted_items(effects) == [
+        {"text": i["text"], "done": i["done"]} for i in snapshots[16]
+    ]
     ui.update(_transient(effects))
     _set_state(_seeded(document, **ui))
     confirmed = _transient(todo.update(StateChanged(
-        scope="context", values={"document": document}, source="saved", save_id=18,
+        scope="context", values={"items": document}, source="saved", save_id=18,
     )))
     assert confirmed["submissions"] == confirmed["entries"] == {}
 
@@ -321,11 +315,11 @@ def test_identical_pending_adds_settle_and_dismiss_by_entry():
     assert [row["trailing"] for row in rows] == ["Saving…", "Saving…"]
 
     ui.update(_transient(todo.update(StateChanged(
-        scope="context", values={"document": _document(first)}, source="saved", save_id=1,
+        scope="context", values={"items": _document(first)}, source="saved", save_id=1,
     ))))
     _set_state(_seeded(_document(first), **ui))
     ui.update(_transient(todo.update(StateChanged(
-        scope="context", values={"document": _document(first)}, source="write_error",
+        scope="context", values={"items": _document(first)}, source="write_error",
         save_id=2, error="The disk is full.",
     ))))
     _set_state(_seeded(_document(first), **ui))
@@ -337,3 +331,20 @@ def test_identical_pending_adds_settle_and_dismiss_by_entry():
     rows = next(n["items"] for n in _flatten(todo.view()) if n.get("type") == "select_list")
     assert [(row["name"], row["trailing"]) for row in rows] == [("same", "open")]
     assert any(n.get("value") == "same" for n in _flatten(todo.view()))
+
+
+def test_ids_are_minted_once_and_kept_with_bodies_across_edits():
+    _set_state(_seeded(adding=True, draft="first"))
+    added = _document(todo.update(UiAction(todo.ADD)))
+    minted = added[0]["id"]
+    assert len(minted) == 8 and int(minted, 16) >= 0
+    assert "body" not in added[0]
+
+    with_body = [{**added[0], "body": "line one\nline two"}, {"text": "no id yet", "done": False}]
+    _set_state(_seeded(with_body))
+    toggled = _document(todo.update(KeyEvent("space")))
+    assert toggled[0] == {"id": minted, "text": "first", "done": True, "body": "line one\nline two"}
+    assert toggled[1]["id"] and toggled[1]["id"] != minted
+
+    _set_state(_seeded(toggled, selected=0))
+    assert _document(todo.update(KeyEvent("d")))[0]["id"] == toggled[1]["id"]

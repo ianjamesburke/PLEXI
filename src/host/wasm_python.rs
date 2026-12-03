@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::plugin_state::{self, CommitError, PluginState, Revision};
-use super::state_scope::{StateFormat, StateScope};
+use super::state_scope::StateScope;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::{Engine as WasmtimeEngine, Linker, Module, Store, UpdateDeadline};
@@ -702,11 +702,6 @@ pub struct PythonLaunchConfig {
     /// Validated `[state] scopes` from the manifest. Ordered; the first entry
     /// is the plugin's default scope. See `crate::host::state_scope`.
     pub state_scopes: Vec<crate::host::state_scope::StateScope>,
-    /// Validated `[state] format` from the manifest. JSON unless the plugin
-    /// declared `format = "markdown"`, in which case the host is
-    /// format-blind: the file's bytes round-trip verbatim under a single
-    /// `document` key.
-    pub state_format: crate::host::state_scope::StateFormat,
     /// The root of the launching pane's context, used to seed the pane's live
     /// `context_root` (which the host refreshes every frame). State paths
     /// resolve against the live value at call time — never against
@@ -766,7 +761,6 @@ impl PythonLaunchConfig {
             )
             .to_theme_map(),
             state_scopes: installed.state_scopes.clone(),
-            state_format: installed.state_format,
             context_root: plugin_dir.to_path_buf(),
         }))
     }
@@ -2478,15 +2472,12 @@ impl StateSaveOutcome {
     fn commit(
         resource: PluginState,
         expected: Revision,
-        mut payload: serde_json::Map<String, Value>,
+        payload: serde_json::Map<String, Value>,
     ) -> Self {
-        let bytes = match plugin_state::encode(&payload, resource.format) {
+        let bytes = match plugin_state::encode(&payload) {
             Ok(bytes) => bytes,
             Err(error) => return Self::WriteError(error),
         };
-        if resource.format == StateFormat::Markdown {
-            payload.retain(|key, _| key == "document");
-        }
         match resource.commit(expected, &bytes) {
             Ok(revision) => Self::Saved(revision, payload, bytes.len()),
             Err(CommitError::Failed(error)) => {
@@ -2510,7 +2501,7 @@ fn decode_python_state(resource: &PluginState, snapshot: plugin_state::Snapshot)
         ..ScopeState::default()
     };
     if let Some(bytes) = snapshot.bytes {
-        match plugin_state::decode(&bytes, resource.format) {
+        match plugin_state::decode(&bytes) {
             Ok(values) => state.values = values,
             Err(error) => {
                 log::error!("plugin_state: decode {}: {error}", resource.path.display());
@@ -2549,13 +2540,8 @@ fn state_file_error(action: &str, error: &str, file: &str) -> String {
     format!("{action} ({file})")
 }
 
-fn read_python_state(
-    plugin_id: &str,
-    scope: StateScope,
-    format: StateFormat,
-    root: &Path,
-) -> ScopeState {
-    let resource = match PluginState::resolve(scope, plugin_id, format, root) {
+fn read_python_state(plugin_id: &str, scope: StateScope, root: &Path) -> ScopeState {
+    let resource = match PluginState::resolve(scope, plugin_id, root) {
         Ok(resource) => resource,
         Err(error) => {
             return ScopeState {
@@ -2563,7 +2549,7 @@ fn read_python_state(
                     "Could not read state.",
                     &error,
                     &state_file_label(
-                        &crate::host::state_scope::state_file(scope, plugin_id, format, root)
+                        &crate::host::state_scope::state_file(scope, plugin_id, root)
                             .unwrap_or_default(),
                         root,
                     ),
@@ -2580,7 +2566,7 @@ fn read_python_state(
                 let hit = byte_count.map(|count| (count, state.values.len()));
                 log::info!(
                     "{}",
-                    format_python_state_load_trace(plugin_id, scope, format, &resource.path, hit)
+                    format_python_state_load_trace(plugin_id, scope, &resource.path, hit)
                 );
             }
             state
@@ -2601,21 +2587,18 @@ fn read_python_state(
 fn format_python_state_load_trace(
     plugin_id: &str,
     scope: crate::host::state_scope::StateScope,
-    format: crate::host::state_scope::StateFormat,
     path: &Path,
     hit: Option<(usize, usize)>,
 ) -> String {
     match hit {
         Some((bytes, keys)) => format!(
-            "plugin::{plugin_id}: loaded state scope={} format={} bytes={bytes} keys={keys} from {}",
+            "plugin::{plugin_id}: loaded state scope={} bytes={bytes} keys={keys} from {}",
             scope.as_str(),
-            format.as_str(),
             path.display()
         ),
         None => format!(
-            "plugin::{plugin_id}: no state found for scope={} format={} at {} (fallback=none)",
+            "plugin::{plugin_id}: no state found for scope={} at {} (fallback=none)",
             scope.as_str(),
-            format.as_str(),
             path.display()
         ),
     }
@@ -2624,15 +2607,13 @@ fn format_python_state_load_trace(
 fn format_python_state_persist_trace(
     plugin_id: &str,
     scope: crate::host::state_scope::StateScope,
-    format: crate::host::state_scope::StateFormat,
     path: &Path,
     bytes: usize,
     replaced: bool,
 ) -> String {
     format!(
-        "plugin::{plugin_id}: persisted state scope={} format={} bytes={bytes} replaced={replaced} to {}",
+        "plugin::{plugin_id}: persisted state scope={} bytes={bytes} replaced={replaced} to {}",
         scope.as_str(),
-        format.as_str(),
         path.display()
     )
 }
@@ -2640,12 +2621,7 @@ fn format_python_state_persist_trace(
 #[cfg(test)]
 fn load_python_state(config: &PythonLaunchConfig) -> Result<serde_json::Map<String, Value>, String> {
     let scope = config.state_scopes[0];
-    let state = read_python_state(
-        &config.plugin_id,
-        scope,
-        config.state_format,
-        &config.context_root,
-    );
+    let state = read_python_state(&config.plugin_id, scope, &config.context_root);
     match state.error {
         Some(error) => Err(error),
         None => Ok(state.values),
@@ -2659,12 +2635,7 @@ fn load_python_states(config: &PythonLaunchConfig) -> HashMap<StateScope, ScopeS
         .state_scopes
         .iter()
         .map(|&scope| {
-            let mut state = read_python_state(
-                &config.plugin_id,
-                scope,
-                config.state_format,
-                &config.context_root,
-            );
+            let mut state = read_python_state(&config.plugin_id, scope, &config.context_root);
             if let Some(error) = &state.error {
                 log::error!(
                     "plugin::{}: {error}; persists blocked until the file is fixed",
@@ -6358,7 +6329,6 @@ impl LivePythonPane {
                 match crate::host::state_scope::state_file(
                     scope,
                     &self.plugin_id,
-                    self.config.state_format,
                     &self.context_root,
                 ) {
                     Ok(path) => Some((scope, path)),
@@ -6420,12 +6390,7 @@ impl LivePythonPane {
 
     /// Re-read after a watcher notification or a context address change.
     fn refresh_state(&mut self, scope: StateScope, source: &str) {
-        let mut fresh = read_python_state(
-            &self.plugin_id,
-            scope,
-            self.config.state_format,
-            &self.context_root,
-        );
+        let mut fresh = read_python_state(&self.plugin_id, scope, &self.context_root);
         let cached = self.persisted_states.entry(scope).or_default();
         if source == "external" && fresh.revision == cached.revision && fresh.error == cached.error
         {
@@ -6711,7 +6676,6 @@ impl LivePythonPane {
                         format_python_state_persist_trace(
                             &self.plugin_id,
                             resource.scope,
-                            resource.format,
                             &resource.path,
                             byte_count,
                             state.revision != Some(Revision::Missing),
@@ -10418,7 +10382,6 @@ mod tests {
             // `StateScope::Context`'s contract — `Global` would ignore the
             // root entirely and defeat the premise of every test here.
             state_scopes: vec![crate::host::state_scope::StateScope::Context],
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: workspace_root.to_path_buf(),
         }
     }
@@ -10434,13 +10397,8 @@ mod tests {
             .first()
             .copied()
             .unwrap_or(crate::host::state_scope::StateScope::Global);
-        crate::host::state_scope::state_file(
-            scope,
-            &config.plugin_id,
-            config.state_format,
-            &config.context_root,
-        )
-        .expect("resolve state path")
+        crate::host::state_scope::state_file(scope, &config.plugin_id, &config.context_root)
+            .expect("resolve state path")
     }
 
     #[test]
@@ -13038,7 +12996,6 @@ mod tests {
                 crate::host::state_scope::StateScope::Global,
                 crate::host::state_scope::StateScope::Context,
             ],
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: root_a.path().to_path_buf(),
         };
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
@@ -13048,7 +13005,7 @@ mod tests {
         pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
         let file_a = root_a
             .path()
-            .join(".plexi/app_states/test.state-scope.json");
+            .join(".plexi/plugin_states/test.state-scope.json");
         let persisted: Value =
             serde_json::from_slice(&std::fs::read(&file_a).expect("state file under root A"))
                 .expect("valid JSON");
@@ -13056,8 +13013,8 @@ mod tests {
         let ignore_a =
             std::fs::read_to_string(root_a.path().join(".plexi/.gitignore")).expect("gitignore");
         assert!(
-            ignore_a.lines().any(|line| line.trim() == "app_states/"),
-            "context-scope persist must ensure the app_states ignore: {ignore_a:?}"
+            ignore_a.lines().any(|line| line.trim() == "plugin_states/"),
+            "context-scope persist must ensure the plugin_states ignore: {ignore_a:?}"
         );
 
         // Resolution follows a context root change at runtime — the next
@@ -13066,7 +13023,7 @@ mod tests {
         pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 2})));
         let file_b = root_b
             .path()
-            .join(".plexi/app_states/test.state-scope.json");
+            .join(".plexi/plugin_states/test.state-scope.json");
         let persisted_b: Value =
             serde_json::from_slice(&std::fs::read(&file_b).expect("state file under root B"))
                 .expect("valid JSON");
@@ -13096,7 +13053,6 @@ mod tests {
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: crate::host::state_scope::default_scopes(),
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: undeclared_root.path().to_path_buf(),
         };
         let mut global_pane =
@@ -13105,7 +13061,7 @@ mod tests {
         assert!(
             !undeclared_root
                 .path()
-                .join(".plexi/app_states/test.global-only.json")
+                .join(".plexi/plugin_states/test.global-only.json")
                 .exists(),
             "an undeclared scope must not persist anything"
         );
@@ -13117,7 +13073,6 @@ mod tests {
         plugin_dir: &Path,
         plugin_id: &str,
         context_root: &Path,
-        format: crate::host::state_scope::StateFormat,
     ) -> PythonLaunchConfig {
         std::fs::write(
             plugin_dir.join("main.py"),
@@ -13135,7 +13090,6 @@ mod tests {
             declared_capabilities: Vec::new(),
             allowed_hosts: Vec::new(),
             state_scopes: vec![crate::host::state_scope::StateScope::Context],
-            state_format: format,
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             context_root: context_root.to_path_buf(),
@@ -13143,7 +13097,7 @@ mod tests {
     }
 
     fn context_state_file(root: &Path, plugin_id: &str, ext: &str) -> PathBuf {
-        root.join(".plexi/app_states")
+        root.join(".plexi/plugin_states")
             .join(format!("{plugin_id}.{ext}"))
     }
 
@@ -13156,12 +13110,7 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec_pretty(&json!({"a": 1})).unwrap())
             .expect("seed state");
 
-        let config = file_state_config(
-            app.path(),
-            "test.no-clobber",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.no-clobber", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         // External writer lands after load.
@@ -13207,12 +13156,7 @@ mod tests {
         let file = context_state_file(root.path(), "test.deleted-state", "json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, br#"{"before":1}"#).unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.deleted-state",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.deleted-state", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         std::fs::remove_file(&file).unwrap();
@@ -13230,12 +13174,7 @@ mod tests {
         let app = tempdir().unwrap();
         let old_root = tempdir().unwrap();
         let new_root = tempdir().unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.state-retarget",
-            old_root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.state-retarget", old_root.path());
         let original = br#"{"value":"same in both roots"}"#;
         let old_file = context_state_file(old_root.path(), &config.plugin_id, "json");
         let new_file = context_state_file(new_root.path(), &config.plugin_id, "json");
@@ -13283,14 +13222,7 @@ mod tests {
         let app = tempdir().expect("plugin dir");
         let root = tempdir().expect("context root");
         let scope = crate::host::state_scope::StateScope::Context;
-        let config = || {
-            file_state_config(
-                app.path(),
-                "test.two-panes",
-                root.path(),
-                crate::host::state_scope::StateFormat::Json,
-            )
-        };
+        let config = || file_state_config(app.path(), "test.two-panes", root.path());
         let mut first = LivePythonPane::launch_for_test(config()).expect("launch first");
         let mut second = LivePythonPane::launch_for_test(config()).expect("launch second");
 
@@ -13336,12 +13268,7 @@ mod tests {
         let file = context_state_file(root.path(), "test.same-len", "json");
         std::fs::create_dir_all(file.parent().unwrap()).expect("state dir");
         std::fs::write(&file, br#"{"a":"1111"}"#).expect("seed state");
-        let config = file_state_config(
-            app.path(),
-            "test.same-len",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.same-len", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
 
         let mtime = std::fs::metadata(&file)
@@ -13366,12 +13293,7 @@ mod tests {
     fn persist_is_atomic_and_leaves_no_partial_file() {
         let app = tempdir().expect("plugin dir");
         let root = tempdir().expect("context root");
-        let config = file_state_config(
-            app.path(),
-            "test.atomic",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.atomic", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         pane.save_synced_state(Some(&json!("context")), Some(&json!({"k": 1})));
 
@@ -13396,12 +13318,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).expect("state dir");
         std::fs::write(&file, b"{not json at all").expect("seed corrupt state");
 
-        let config = file_state_config(
-            app.path(),
-            "test.malformed",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.malformed", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         let scope = crate::host::state_scope::StateScope::Context;
         assert!(
@@ -13459,12 +13376,7 @@ mod tests {
         )
         .expect("seed state");
 
-        let config = file_state_config(
-            app.path(),
-            "test.replace",
-            root.path(),
-            crate::host::state_scope::StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.replace", root.path());
         let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
         let scope = crate::host::state_scope::StateScope::Context;
 
@@ -13486,89 +13398,25 @@ mod tests {
     }
 
     #[test]
-    fn markdown_format_writes_document_verbatim() {
-        let app = tempdir().expect("plugin dir");
-        let root = tempdir().expect("context root");
-        let config = file_state_config(
-            app.path(),
-            "test.markdown",
-            root.path(),
-            crate::host::state_scope::StateFormat::Markdown,
-        );
-        let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-
-        let document = "# Checklist\n\n- [ ] first\n- [x] second\n";
-        pane.save_synced_state(
-            Some(&json!("context")),
-            Some(&json!({"document": document})),
-        );
-
-        let file = context_state_file(root.path(), "test.markdown", "md");
-        assert!(file.exists(), "markdown state must use the .md extension");
-        assert_eq!(
-            std::fs::read(&file).expect("read markdown state"),
-            document.as_bytes(),
-            "markdown bytes must round-trip verbatim — no JSON envelope, no escaping"
-        );
-
-        // Read-back is the inverse: {"document": "<file text>"}.
-        let external = "# Edited outside\n";
-        std::fs::write(&file, external).expect("external markdown write");
-        pane.apply_external_state(crate::host::state_scope::StateScope::Context);
-        let scope_state = pane
-            .persisted_states
-            .get(&crate::host::state_scope::StateScope::Context)
-            .expect("scope state");
-        assert_eq!(
-            Value::Object(scope_state.values.clone()),
-            json!({"document": external})
-        );
-    }
-
-    #[test]
-    fn markdown_format_rejects_non_string_document() {
-        let app = tempdir().expect("plugin dir");
-        let root = tempdir().expect("context root");
-        let config = file_state_config(
-            app.path(),
-            "test.markdown-bad",
-            root.path(),
-            crate::host::state_scope::StateFormat::Markdown,
-        );
-        let mut pane = LivePythonPane::launch_for_test(config).expect("launch pane");
-
-        pane.save_synced_state(Some(&json!("context")), Some(&json!({"document": 42})));
-        pane.save_synced_state(Some(&json!("context")), Some(&json!({"not_document": "x"})));
-
-        let file = context_state_file(root.path(), "test.markdown-bad", "md");
-        assert!(
-            !file.exists(),
-            "a non-string (or missing) document must be a loud error with NO write"
-        );
-    }
-
-    #[test]
     fn python_state_traces_resolved_path_scope_bytes_and_replacement() {
         let app = tempdir().expect("plugin dir");
         let root = tempdir().expect("context root");
         let scope = crate::host::state_scope::StateScope::Context;
-        let format = crate::host::state_scope::StateFormat::Json;
         let file = context_state_file(root.path(), "test.trace", "json");
 
         assert_eq!(
-            format_python_state_load_trace("test.trace", scope, format, &file, None),
+            format_python_state_load_trace("test.trace", scope, &file, None),
             format!(
-                "plugin::test.trace: no state found for scope=context format=json at {} (fallback=none)",
+                "plugin::test.trace: no state found for scope=context at {} (fallback=none)",
                 file.display()
             )
         );
         assert!(
-            !format_python_state_load_trace("test.trace", scope, format, &file, None)
-                .contains('\n'),
+            !format_python_state_load_trace("test.trace", scope, &file, None).contains('\n'),
             "load miss trace must be one line"
         );
 
-        let config = file_state_config(app.path(), "test.trace", root.path(), format);
+        let config = file_state_config(app.path(), "test.trace", root.path());
         let mut pane = LivePythonPane::launch_for_test(config.clone()).expect("launch pane");
         assert!(
             pane.persisted_states
@@ -13580,16 +13428,9 @@ mod tests {
         pane.save_synced_state(Some(&json!("context")), Some(&json!({"items": ["a"]})));
         let first_bytes = std::fs::read(&file).expect("first persist bytes");
         assert_eq!(
-            format_python_state_persist_trace(
-                "test.trace",
-                scope,
-                format,
-                &file,
-                first_bytes.len(),
-                false,
-            ),
+            format_python_state_persist_trace("test.trace", scope, &file, first_bytes.len(), false,),
             format!(
-                "plugin::test.trace: persisted state scope=context format=json bytes={} replaced=false to {}",
+                "plugin::test.trace: persisted state scope=context bytes={} replaced=false to {}",
                 first_bytes.len(),
                 file.display()
             )
@@ -13601,16 +13442,9 @@ mod tests {
         );
         let second_bytes = std::fs::read(&file).expect("second persist bytes");
         assert_eq!(
-            format_python_state_persist_trace(
-                "test.trace",
-                scope,
-                format,
-                &file,
-                second_bytes.len(),
-                true,
-            ),
+            format_python_state_persist_trace("test.trace", scope, &file, second_bytes.len(), true,),
             format!(
-                "plugin::test.trace: persisted state scope=context format=json bytes={} replaced=true to {}",
+                "plugin::test.trace: persisted state scope=context bytes={} replaced=true to {}",
                 second_bytes.len(),
                 file.display()
             )
@@ -13619,7 +13453,6 @@ mod tests {
             !format_python_state_persist_trace(
                 "test.trace",
                 scope,
-                format,
                 &file,
                 second_bytes.len(),
                 true,
@@ -13635,12 +13468,11 @@ mod tests {
             format_python_state_load_trace(
                 "test.trace",
                 scope,
-                format,
                 &file,
                 Some((second_bytes.len(), loaded_state.values.len())),
             ),
             format!(
-                "plugin::test.trace: loaded state scope=context format=json bytes={} keys=2 from {}",
+                "plugin::test.trace: loaded state scope=context bytes={} keys=2 from {}",
                 second_bytes.len(),
                 file.display()
             )
@@ -13668,7 +13500,6 @@ mod tests {
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: crate::host::state_scope::default_scopes(),
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: app.path().to_path_buf(),
         };
         let mut runtime = WasmPythonRuntime::launch(&config).expect("launch CPython WASM");
@@ -13740,7 +13571,6 @@ mod tests {
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: crate::host::state_scope::default_scopes(),
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: app.path().to_path_buf(),
         };
         let mut runtime = WasmPythonRuntime::launch(&config).expect("launch CPython WASM");
@@ -13865,7 +13695,6 @@ mod tests {
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: crate::host::state_scope::default_scopes(),
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: app.path().to_path_buf(),
         };
         let colors = crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default());
@@ -13941,10 +13770,16 @@ mod tests {
             .expect("Todo manifest")
             .expect("Python plugin");
         let count = 20_000;
-        let document: String = (1..=count)
-            .map(|i| format!("- [ ] Review project item {i} before the next release\n"))
+        let items: Vec<_> = (1..=count)
+            .map(|i| {
+                json!({
+                    "id": format!("{i:08x}"),
+                    "text": format!("Review project item {i} before the next release"),
+                    "done": false,
+                })
+            })
             .collect();
-        let tree = run_headless_frame(&config, (800.0, 600.0), Some(json!({"document": document})))
+        let tree = run_headless_frame(&config, (800.0, 600.0), Some(json!({"items": items})))
             .expect("saved checklist should open through the bundled Todo plugin");
         assert_eq!(
             tree.nodes
@@ -14052,22 +13887,12 @@ def view():
         let root = tempdir().unwrap();
         let global = tempdir().unwrap();
         let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
-        let mut config = file_state_config(
-            app.path(),
-            "test.save-window",
-            root.path(),
-            StateFormat::Json,
-        );
+        let mut config = file_state_config(app.path(), "test.save-window", root.path());
         config.state_scopes.push(StateScope::Global);
         let context_file = context_state_file(root.path(), &config.plugin_id, "json");
-        let global_file = PluginState::resolve(
-            StateScope::Global,
-            &config.plugin_id,
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap()
-        .path;
+        let global_file = PluginState::resolve(StateScope::Global, &config.plugin_id, root.path())
+            .unwrap()
+            .path;
         let mut pane = LivePythonPane::launch_for_test(config).unwrap();
         for id in 0..FIRST_ID {
             pane.save_state(&json!({"scope": "undeclared", "save_id": id}));
@@ -14178,12 +14003,7 @@ def view():
     fn plugin_state_receipts_bound_successful_saves() {
         let app = tempdir().unwrap();
         let root = tempdir().unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.successful-receipts",
-            root.path(),
-            StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.successful-receipts", root.path());
         let file = context_state_file(root.path(), &config.plugin_id, "json");
         let mut pane = LivePythonPane::launch_for_test(config).unwrap();
 
@@ -14212,12 +14032,7 @@ def view():
     fn plugin_state_receipts_bound_immediately_rejected_saves() {
         let app = tempdir().unwrap();
         let root = tempdir().unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.rejected-receipts",
-            root.path(),
-            StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.rejected-receipts", root.path());
         let file = context_state_file(root.path(), &config.plugin_id, "json");
         let mut pane = LivePythonPane::launch_for_test(config).unwrap();
 
@@ -14242,12 +14057,7 @@ def view():
 
         let app = tempdir().unwrap();
         let root = tempdir().unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.receipt-chain",
-            root.path(),
-            StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.receipt-chain", root.path());
         let file = context_state_file(root.path(), &config.plugin_id, "json");
         let directory = file.parent().unwrap();
         std::fs::create_dir_all(directory).unwrap();
@@ -14354,12 +14164,7 @@ def view():
         let root = tempdir().unwrap();
         let global = tempdir().unwrap();
         let _shared = crate::config::set_test_shared_dir(global.path().to_path_buf());
-        let mut config = file_state_config(
-            app.path(),
-            "test.ordered-saves",
-            root.path(),
-            StateFormat::Json,
-        );
+        let mut config = file_state_config(app.path(), "test.ordered-saves", root.path());
         config.state_scopes.push(StateScope::Global);
         std::fs::write(
             &config.entry,
@@ -14389,13 +14194,8 @@ def view():
         )
         .unwrap();
         let context_file = context_state_file(root.path(), &config.plugin_id, "json");
-        let global_resource = PluginState::resolve(
-            StateScope::Global,
-            &config.plugin_id,
-            StateFormat::Json,
-            root.path(),
-        )
-        .unwrap();
+        let global_resource =
+            PluginState::resolve(StateScope::Global, &config.plugin_id, root.path()).unwrap();
         std::fs::create_dir_all(context_file.parent().unwrap()).unwrap();
         std::fs::write(&context_file, br#"{"item":"initial"}"#).unwrap();
         let held = hold_directory_lock(context_file.parent().unwrap());
@@ -14437,12 +14237,7 @@ def view():
 
         let app = tempdir().unwrap();
         let root = tempdir().unwrap();
-        let config = file_state_config(
-            app.path(),
-            "test.reload-save",
-            root.path(),
-            StateFormat::Json,
-        );
+        let config = file_state_config(app.path(), "test.reload-save", root.path());
         std::fs::write(
             &config.entry,
             r#"
@@ -14534,14 +14329,15 @@ def view():
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: vec![crate::host::state_scope::StateScope::Context],
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: root.path().to_path_buf(),
         };
         let colors = crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default());
         let mut runtime = crate::host::pane::ViewRuntime::Python(Box::new(
             LivePythonPane::launch_for_test(config).expect("launch CPython WASM"),
         ));
-        let file = root.path().join(".plexi/app_states/test.sdk-persist.json");
+        let file = root
+            .path()
+            .join(".plexi/plugin_states/test.sdk-persist.json");
         let deadline = std::time::Instant::now()
             + crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
         while !file.exists() && std::time::Instant::now() < deadline {
@@ -14580,7 +14376,6 @@ def view():
             theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
                 .to_theme_map(),
             state_scopes: crate::host::state_scope::default_scopes(),
-            state_format: crate::host::state_scope::StateFormat::Json,
             context_root: app.path().to_path_buf(),
         };
         let err = run_headless_frame(&config, (480.0, 320.0), None)

@@ -5990,7 +5990,7 @@ default = true
     }
 
     fn todo_view_entry() -> PaletteEntry {
-        // The shipped Todo manifest: its description mentions a file, which
+        // A Todo-style description that mentions a file, which
         // is incidental to a "file" query.
         let description = "Context-scoped todo list, backed by a markdown checklist file a human or agent can edit directly.";
         test_app_entry(

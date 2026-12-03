@@ -4,7 +4,7 @@
 //! An agent could write the state file directly; the
 //! file is on disk. These verbs exist to make that *correct*: they resolve the
 //! plugin's declared state path so no caller ever hardcodes one, they validate the
-//! document in the plugin's declared format before it reaches disk, they write
+//! document as a JSON object before it reaches disk, they write
 //! through the same atomic path the plugin's own writes use, and every attempt is
 //! traced. Direct file writes stay possible and stay unsupported.
 //!
@@ -18,7 +18,7 @@
 
 use super::reply::OutputMode;
 use crate::host::plugin_state::{decode, PluginState, Revision, Snapshot};
-use crate::host::state_scope::{StateFormat, StateScope};
+use crate::host::state_scope::StateScope;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -108,7 +108,7 @@ fn cli_registry(mode: OutputMode) -> Result<crate::app::registry::PluginRegistry
 /// Rejects, each with a named reason: an unknown plugin, a plugin that declared no
 /// `[state]` section, a scope the plugin did not declare, a plugin id that is not a
 /// safe file stem, and a resolved path whose parent is not really the scope's
-/// state directory (a symlinked `.plexi/` or `app_states/`).
+/// state directory (a symlinked `.plexi/` or `plugin_states/`).
 fn resolve(
     plugin_id: &str,
     scope_raw: Option<&str>,
@@ -146,22 +146,16 @@ fn resolve(
             .first()
             .ok_or_else(|| format!("plugin '{plugin_id}' declares an empty scope list"))?,
     };
-    let format = installed.state_format;
     let context_root = match scope {
         StateScope::Context => cli_context_root(mode)?,
         StateScope::Global => PathBuf::new(),
     };
-    PluginState::resolve(scope, plugin_id, format, &context_root)
+    PluginState::resolve(scope, plugin_id, &context_root)
 }
 
 /// The document a plugin with no state file yet should read as. A missing file is
 /// first launch, not an error — the same rule the host's loader follows.
-fn empty_document(format: StateFormat) -> &'static str {
-    match format {
-        StateFormat::Json => "{}\n",
-        StateFormat::Markdown => "",
-    }
-}
+const EMPTY_DOCUMENT: &str = "{}\n";
 
 /// `plexi plugin state get <plugin> [--scope ...] [--json]`
 pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
@@ -219,13 +213,12 @@ pub fn get(plugin_id: &str, scope: Option<&str>, mode: OutputMode) -> i32 {
 fn read_document(resource: &PluginState) -> Result<(String, Revision), String> {
     let Snapshot { revision, bytes } = resource.read()?;
     let Some(bytes) = bytes else {
-        return Ok((empty_document(resource.format).into(), revision));
+        return Ok((EMPTY_DOCUMENT.into(), revision));
     };
-    decode(&bytes, resource.format).map_err(|error| {
+    decode(&bytes).map_err(|error| {
         format!(
-            "state file {} is not valid {}: {error}",
-            resource.path.display(),
-            resource.format.as_str()
+            "state file {} is not a valid JSON object: {error}",
+            resource.path.display()
         )
     })?;
     let document = String::from_utf8(bytes).map_err(|error| error.to_string())?;
@@ -288,9 +281,8 @@ fn set_from<R: Read>(
     match replace_document(&resolved, expected_revision, open_input) {
         Ok(bytes) => {
             log::info!(
-                "app_state: set plugin={plugin_id} scope={} format={} caller={} path={} accepted bytes={bytes}",
+                "app_state: set plugin={plugin_id} scope={} caller={} path={} accepted bytes={bytes}",
                 resolved.scope.as_str(),
-                resolved.format.as_str(),
                 caller_label(),
                 resolved.path.display()
             );
@@ -629,7 +621,7 @@ mod tests {
     fn set_reports_a_revision_changed_while_reading_input() {
         let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
         let root = tempdir().expect("context root");
-        let path = root.path().join(".plexi/app_states/test.state.json");
+        let path = root.path().join(".plexi/plugin_states/test.state.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let initial = br#"{"version":1}"#;
         let winner = br#"{"version":2}"#;
@@ -697,7 +689,6 @@ mod tests {
             allowed_hosts: Vec::new(),
             theme: Default::default(),
             state_scopes: vec![StateScope::Context],
-            state_format: StateFormat::Json,
             context_root: root.to_path_buf(),
         })
         .unwrap()
@@ -964,7 +955,7 @@ mod tests {
             );
         });
         let written =
-            std::fs::read_to_string(root.path().join(".plexi/app_states/test.state.json"))
+            std::fs::read_to_string(root.path().join(".plexi/plugin_states/test.state.json"))
                 .expect("state file written");
         assert!(written.contains("buy milk"));
     }
@@ -1052,7 +1043,7 @@ mod tests {
         assert!(
             !root
                 .path()
-                .join(".plexi/app_states/test.state.json")
+                .join(".plexi/plugin_states/test.state.json")
                 .exists(),
             "a rejected document must leave no file behind"
         );
@@ -1080,13 +1071,8 @@ mod tests {
         // id never resolves to a path at all.
         for hostile in ["../../etc/passwd", "/etc/passwd", "a/b"] {
             assert!(
-                crate::host::state_scope::state_file(
-                    StateScope::Context,
-                    hostile,
-                    StateFormat::Json,
-                    root.path()
-                )
-                .is_err(),
+                crate::host::state_scope::state_file(StateScope::Context, hostile, root.path())
+                    .is_err(),
                 "plugin id {hostile:?} must never resolve to a state path"
             );
         }
@@ -1116,32 +1102,25 @@ mod tests {
         );
     }
 
+    /// Stint 1864: `get` in a context still holding old Markdown state runs
+    /// the migration first and prints JSON.
     #[test]
-    fn markdown_state_passes_through_verbatim() {
-        let (_apps, registry) = install_plugin(Some(
-            "\n[state]\nscopes = [\"context\"]\nformat = \"markdown\"\n",
-        ));
+    fn get_migrates_old_markdown_state_and_reads_json() {
+        let (_apps, registry) = install_plugin(Some(CONTEXT_ONLY));
         let root = tempdir().expect("context root");
-        let document = "- [ ] buy milk\n- [x] ship 0645\n";
+        let old = root.path().join(".plexi/app_states");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("test.state.md"), "- [ ] buy milk\n").unwrap();
         with_context_root(root.path(), || {
+            let resolved =
+                resolve("test.state", None, &registry, OutputMode::Text).expect("resolves");
+            let (document, _) = read_document(&resolved).expect("reads");
             assert_eq!(
-                set_from(
-                    "test.state",
-                    || Ok(document.as_bytes()),
-                    None,
-                    None,
-                    &registry,
-                    OutputMode::Text
-                ),
-                0
+                serde_json::from_str::<serde_json::Value>(&document).unwrap(),
+                serde_json::json!({ "document": "- [ ] buy milk\n" })
             );
         });
-        let written = std::fs::read_to_string(root.path().join(".plexi/app_states/test.state.md"))
-            .expect("markdown state file");
-        assert_eq!(
-            written, document,
-            "markdown state must reach disk byte-for-byte — the host is format-blind"
-        );
+        assert!(!old.exists(), "the old folder moved into the backup");
     }
 
     #[test]
@@ -1151,8 +1130,8 @@ mod tests {
         let elsewhere = tempdir().expect("escape target");
         let plexi_dir = root.path().join(".plexi");
         std::fs::create_dir_all(&plexi_dir).expect("plexi dir");
-        std::os::unix::fs::symlink(elsewhere.path(), plexi_dir.join("app_states"))
-            .expect("symlink app_states");
+        std::os::unix::fs::symlink(elsewhere.path(), plexi_dir.join("plugin_states"))
+            .expect("symlink plugin_states");
         with_context_root(root.path(), || {
             assert_eq!(
                 set_from(
@@ -1164,7 +1143,7 @@ mod tests {
                     OutputMode::Text
                 ),
                 1,
-                "a redirected app_states directory must be refused, not followed"
+                "a redirected plugin_states directory must be refused, not followed"
             );
         });
         assert!(
@@ -1181,7 +1160,7 @@ mod tests {
             let resolved =
                 resolve("test.state", None, &registry, OutputMode::Text).expect("resolves");
             assert!(!resolved.path.exists(), "fixture starts with no state file");
-            assert_eq!(empty_document(resolved.format), "{}\n");
+            assert_eq!(EMPTY_DOCUMENT, "{}\n");
         });
     }
 }

@@ -30,12 +30,13 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directory name shared by both tiers. Consciously kept as `plugin_states`;
-/// do not rename it — one data-loss bug from moving a state path is enough.
-const APP_STATES_DIR: &str = "app_states";
+/// The directory name shared by both tiers. Renamed from `app_states` once, by
+/// `plugin_state_migration` (stint 1864); do not rename it again — one migration
+/// of a user-data address is enough.
+const PLUGIN_STATES_DIR: &str = "plugin_states";
 
 /// The directory name holding kept notes in either tier. Same no-rename rule as
-/// `APP_STATES_DIR`: it is a user-data address, not an implementation detail.
+/// `PLUGIN_STATES_DIR`: it is a user-data address, not an implementation detail.
 const NOTES_DIR: &str = "notes";
 
 /// The directory holding each agent's memory folder in either tier (stint
@@ -68,7 +69,7 @@ impl UserDataKind {
     /// The leaf directory name under `.plexi/`.
     pub fn dir(self) -> &'static str {
         match self {
-            Self::PluginStates => APP_STATES_DIR,
+            Self::PluginStates => PLUGIN_STATES_DIR,
             Self::Notes => NOTES_DIR,
             Self::AgentMemory => AGENT_MEMORY_DIR,
         }
@@ -109,55 +110,13 @@ impl StateScope {
     }
 }
 
-/// The on-disk format of a plugin's state file. Declared in the manifest
-/// (`[state] format`); the host is format-blind for anything but JSON — a
-/// markdown file's bytes pass through verbatim under a single `document` key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum StateFormat {
-    /// Pretty-printed JSON object — the default.
-    #[default]
-    Json,
-    /// A plain-text markdown document; the host never parses it.
-    Markdown,
-}
-
-impl StateFormat {
-    /// Manifest / wire spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Markdown => "markdown",
-        }
-    }
-
-    /// State-file extension, without the dot.
-    pub fn ext(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Markdown => "md",
-        }
-    }
-
-    /// Parse a manifest format name. Unknown values are a loud error, never a
-    /// silent fallback to JSON.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "json" => Ok(Self::Json),
-            "markdown" => Ok(Self::Markdown),
-            other => Err(format!(
-                "unknown state format '{other}' — valid formats: json, markdown"
-            )),
-        }
-    }
-}
-
 /// The scopes a plugin that omits `[state]` gets.
 pub fn default_scopes() -> Vec<StateScope> {
     vec![StateScope::Global]
 }
 
 /// Validate a plugin id before it is used as a state-file name component.
-/// The id becomes `<dir>/<plugin_id>.<ext>` on disk, so anything that could
+/// The id becomes `<dir>/<plugin_id>.json` on disk, so anything that could
 /// escape the state directory (separators, traversal, hidden-file prefixes)
 /// is rejected loudly.
 pub fn validate_plugin_id(plugin_id: &str) -> Result<(), String> {
@@ -185,17 +144,18 @@ pub fn validate_plugin_id(plugin_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve a scope + format to the concrete state file for `plugin_id`,
-/// validating the plugin id first. New callers route through this; `state_path`
-/// stays as the raw two-rule resolver.
+/// Resolve a scope to the concrete JSON state file for `plugin_id`, validating
+/// the plugin id first. Plugin state is always a JSON object (stint 1864).
 pub fn state_file(
     scope: StateScope,
     plugin_id: &str,
-    format: StateFormat,
     context_root: &Path,
 ) -> Result<PathBuf, String> {
     validate_plugin_id(plugin_id)?;
-    Ok(state_path(scope, plugin_id, format.ext(), context_root))
+    Ok(
+        user_data_dir(scope, UserDataKind::PluginStates, context_root)
+            .join(format!("{plugin_id}.json")),
+    )
 }
 
 /// Return the verified canonical address of `path`'s parent in its scope.
@@ -348,15 +308,6 @@ pub fn context_notes_dir(context_root: &Path) -> PathBuf {
     user_data_dir(StateScope::Context, UserDataKind::Notes, context_root)
 }
 
-/// Resolve a scope to the concrete state file for `plugin_id`. `ext` is the
-/// plugin's state file extension without the dot (the host's Python runtime
-/// persists JSON, so it passes `json`). `context_root` is the root of the
-/// pane's context *at call time*, never a launch-captured copy.
-pub fn state_path(scope: StateScope, plugin_id: &str, ext: &str, context_root: &Path) -> PathBuf {
-    user_data_dir(scope, UserDataKind::PluginStates, context_root)
-        .join(format!("{plugin_id}.{ext}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,13 +333,13 @@ mod tests {
     fn state_paths_follow_the_two_rules() {
         let root = Path::new("/projects/demo");
         assert_eq!(
-            state_path(StateScope::Context, "todo", "json", root),
-            PathBuf::from("/projects/demo/.plexi/app_states/todo.json")
+            state_file(StateScope::Context, "todo", root).unwrap(),
+            PathBuf::from("/projects/demo/.plexi/plugin_states/todo.json")
         );
-        let global = state_path(StateScope::Global, "todo", "json", root);
+        let global = state_file(StateScope::Global, "todo", root).unwrap();
         assert!(
-            global.ends_with(".plexi/app_states/todo.json"),
-            "global path must live under ~/.plexi/app_states: {global:?}"
+            global.ends_with(".plexi/plugin_states/todo.json"),
+            "global path must live under ~/.plexi/plugin_states: {global:?}"
         );
         assert!(
             !global.starts_with(root),
@@ -459,8 +410,8 @@ mod tests {
             .expect_err("a symlinked notes dir must be rejected");
         assert!(err.contains("escapes its scope"), "unexpected error: {err}");
         assert!(
-            err.contains("notes") && !err.contains("app_states"),
-            "the error must name the notes kind, not app_states: {err}"
+            err.contains("notes") && !err.contains("plugin_states"),
+            "the error must name the notes kind, not plugin_states: {err}"
         );
 
         // A real directory, and a not-yet-created one, both pass.
@@ -503,33 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn state_file_refuses_bad_plugin_ids_and_uses_format_ext() {
+    fn state_file_refuses_bad_plugin_ids() {
         let root = Path::new("/projects/demo");
-        assert!(state_file(StateScope::Context, "../todo", StateFormat::Json, root).is_err());
-        assert!(state_file(StateScope::Context, "a/b", StateFormat::Json, root).is_err());
-        assert_eq!(
-            state_file(StateScope::Context, "todo", StateFormat::Markdown, root).unwrap(),
-            PathBuf::from("/projects/demo/.plexi/app_states/todo.md")
-        );
-        assert_eq!(
-            state_file(StateScope::Context, "todo", StateFormat::Json, root).unwrap(),
-            PathBuf::from("/projects/demo/.plexi/app_states/todo.json")
-        );
-    }
-
-    #[test]
-    fn state_format_parses_and_defaults() {
-        assert_eq!(StateFormat::parse("json").unwrap(), StateFormat::Json);
-        assert_eq!(
-            StateFormat::parse("markdown").unwrap(),
-            StateFormat::Markdown
-        );
-        assert!(StateFormat::parse("yaml")
-            .unwrap_err()
-            .contains("valid formats: json, markdown"));
-        assert_eq!(StateFormat::default(), StateFormat::Json);
-        assert_eq!(StateFormat::Markdown.ext(), "md");
-        assert_eq!(StateFormat::Markdown.as_str(), "markdown");
+        assert!(state_file(StateScope::Context, "../todo", root).is_err());
+        assert!(state_file(StateScope::Context, "a/b", root).is_err());
     }
 
     #[test]
@@ -538,18 +466,18 @@ mod tests {
         let elsewhere = tempfile::tempdir().expect("attacker-controlled dir");
         let plexi_dir = root.path().join(".plexi");
         std::fs::create_dir_all(&plexi_dir).expect("create .plexi");
-        std::os::unix::fs::symlink(elsewhere.path(), plexi_dir.join(APP_STATES_DIR))
-            .expect("symlink app_states elsewhere");
+        std::os::unix::fs::symlink(elsewhere.path(), plexi_dir.join(PLUGIN_STATES_DIR))
+            .expect("symlink plugin_states elsewhere");
 
-        let path = state_file(StateScope::Context, "todo", StateFormat::Json, root.path())
-            .expect("resolve state file");
+        let path =
+            state_file(StateScope::Context, "todo", root.path()).expect("resolve state file");
         let err = assert_within_scope(
             &path,
             StateScope::Context,
             UserDataKind::PluginStates,
             root.path(),
         )
-        .expect_err("a symlinked app_states dir must be rejected");
+        .expect_err("a symlinked plugin_states dir must be rejected");
         assert!(err.contains("escapes its scope"), "unexpected error: {err}");
 
         // A genuine directory passes.
@@ -559,33 +487,28 @@ mod tests {
             UserDataKind::PluginStates,
             honest.path(),
         );
-        std::fs::create_dir_all(&honest_dir).expect("create app_states");
-        let honest_path = state_file(
-            StateScope::Context,
-            "todo",
-            StateFormat::Json,
-            honest.path(),
-        )
-        .expect("resolve state file");
+        std::fs::create_dir_all(&honest_dir).expect("create plugin_states");
+        let honest_path =
+            state_file(StateScope::Context, "todo", honest.path()).expect("resolve state file");
         assert_within_scope(
             &honest_path,
             StateScope::Context,
             UserDataKind::PluginStates,
             honest.path(),
         )
-        .expect("real app_states dir is within scope");
+        .expect("real plugin_states dir is within scope");
 
         // Not-yet-created plugin_states dir is fine too (first write).
         let fresh = tempfile::tempdir().expect("fresh root");
-        let fresh_path = state_file(StateScope::Context, "todo", StateFormat::Json, fresh.path())
-            .expect("resolve state file");
+        let fresh_path =
+            state_file(StateScope::Context, "todo", fresh.path()).expect("resolve state file");
         assert_within_scope(
             &fresh_path,
             StateScope::Context,
             UserDataKind::PluginStates,
             fresh.path(),
         )
-        .expect("missing app_states dir is within scope before first write");
+        .expect("missing plugin_states dir is within scope before first write");
     }
 
     /// Both kinds' global tier stays `.plexi`, never `.plexi-<channel>` — a

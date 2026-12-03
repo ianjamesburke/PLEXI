@@ -5434,7 +5434,7 @@ mod tests {
             )
             .expect("launch");
 
-        let new = crate::config::shared_dir().join("app_states/com.plexi.sysmon.json");
+        let new = crate::config::shared_dir().join("plugin_states/com.plexi.sysmon.json");
         let copied: serde_json::Value =
             serde_json::from_slice(&std::fs::read(new).expect("copied state")).unwrap();
         assert_eq!(

@@ -2901,7 +2901,7 @@ fn set_context_root_ipc_targets_caller_context() {
 }
 
 /// Setting a context root must ensure `<root>/.plexi/.gitignore` covers
-/// `app_states/` so a user can never accidentally commit their plugin state
+/// `plugin_states/` so a user can never accidentally commit their plugin state
 /// (standing ruling: plugin state is personal, single-user, local data).
 #[test]
 fn set_context_root_ensures_plugin_state_gitignore() {
@@ -2915,8 +2915,8 @@ fn set_context_root_ensures_plugin_state_gitignore() {
     let contents = std::fs::read_to_string(&gitignore)
         .expect("setting a context root must create .plexi/.gitignore");
     assert!(
-        contents.lines().any(|line| line.trim() == "app_states/"),
-        "gitignore must cover app_states/: {contents:?}"
+        contents.lines().any(|line| line.trim() == "plugin_states/"),
+        "gitignore must cover plugin_states/: {contents:?}"
     );
 }
 

@@ -206,7 +206,7 @@ pub(crate) fn ensure_plugin_state_gitignore(workspace_root: &Path) -> Result<(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("read {}: {error}", path.display())),
     };
-    if contents.lines().any(|line| line.trim() == "app_states/") {
+    if contents.lines().any(|line| line.trim() == "plugin_states/") {
         return Ok(());
     }
     let prefix = if contents.is_empty() || contents.ends_with('\n') {
@@ -219,7 +219,7 @@ pub(crate) fn ensure_plugin_state_gitignore(workspace_root: &Path) -> Result<(),
         .append(true)
         .open(&path)
         .map_err(|error| format!("open {} for append: {error}", path.display()))?;
-    file.write_all(format!("{prefix}app_states/\n").as_bytes())
+    file.write_all(format!("{prefix}plugin_states/\n").as_bytes())
         .map_err(|error| format!("append {}: {error}", path.display()))?;
     file.sync_all()
         .map_err(|error| format!("sync {}: {error}", path.display()))
@@ -515,7 +515,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(gitignore).unwrap(),
-            "# personal\ncustom/\napp_states/\n"
+            "# personal\ncustom/\nplugin_states/\n"
         );
     }
 
@@ -589,7 +589,7 @@ mod tests {
     }
 
     /// The standing ruling made effective: in a real git repository, a state
-    /// file under `<root>/.plexi/app_states/` must be invisible to git after
+    /// file under `<root>/.plexi/plugin_states/` must be invisible to git after
     /// the ensure runs — a user cannot accidentally commit their plugin state.
     #[test]
     fn plugin_state_gitignore_is_effective_in_a_real_repo() {
@@ -606,11 +606,11 @@ mod tests {
         assert!(git(&["init", "-q"]).status.success(), "git init");
 
         ensure_plugin_state_gitignore(repo.path()).expect("ensure gitignore");
-        let state_dir = repo.path().join(".plexi").join("app_states");
+        let state_dir = repo.path().join(".plexi").join("plugin_states");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::write(state_dir.join("todo.json"), b"{\"k\":1}").unwrap();
 
-        let check = git(&["check-ignore", "-q", ".plexi/app_states/todo.json"]);
+        let check = git(&["check-ignore", "-q", ".plexi/plugin_states/todo.json"]);
         assert!(
             check.status.success(),
             "git must ignore the state file (check-ignore exit {:?})",
@@ -619,7 +619,7 @@ mod tests {
         let status = git(&["status", "--porcelain"]);
         let listing = String::from_utf8_lossy(&status.stdout).to_string();
         assert!(
-            !listing.contains("app_states"),
+            !listing.contains("plugin_states"),
             "git status must not surface plugin state: {listing:?}"
         );
     }
