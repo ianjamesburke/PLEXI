@@ -157,7 +157,12 @@ do_cleanup() {
             return 0
         fi
         echo "==> Retiring lane with recognized generated artifacts (if present)"
-        git worktree remove "$WORKTREE_PATH"
+        if ! git worktree remove "$WORKTREE_PATH"; then
+            echo "ERROR: git worktree remove failed for $WORKTREE_PATH; remaining top-level entries and open handles follow." >&2
+            ls -A "$WORKTREE_PATH" >&2 || true
+            lsof +D "$WORKTREE_PATH" >&2 || true
+            return 1
+        fi
         if [ -n "$BUILD_DIR" ]; then
             python3 "$SCRIPT_DIR/build_volume.py" discard "$BUILD_DIR" "$WORKTREE_PATH" ||
                 echo "NOTICE: build dir $BUILD_DIR not removed; run: just sweep-build-dirs delete" >&2
@@ -471,6 +476,40 @@ test_resolve_issue() {
         return 1
     }
 
+    # A failed lane cleanup still closes the stints, and the run exits nonzero.
+    # No `||` here: bash ignores set -e inside an || list, even in nested subshells.
+    local rc
+    set +e
+    actual=$(
+        gh() {
+            case "$1 $2" in
+                'pr view')
+                    if [[ "$*" == *closingIssuesReferences* ]]; then
+                        printf '\n'
+                    else
+                        printf '%s\n' '{"branch":"feature/1347-x","head":"0000000000000000000000000000000000000001","base":"alpha","state":"MERGED","body":"Stint: 1347"}'
+                    fi
+                    ;;
+                *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+            esac
+        }
+        do_sync() { :; }
+        assert_clean_lane() { echo "assert_clean_lane must not gate an already-merged closeout" >&2; return 1; }
+        do_cleanup() { false; echo "cleanup continued past a failure"; }
+        task_file_for_stint() { echo "$1-fixture.md"; }
+        stint() { echo "mock stint $*"; }
+        set -e
+        set -- 3202
+        eval "$(sed -n '/^# --- Dispatch ---/,$p' "$SCRIPT_DIR/merge-pr.sh")"
+    ) 2>/dev/null
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] && [[ "$actual" == *"mock stint done 1347"* ]] &&
+        [[ "$actual" != *"cleanup continued past a failure"* ]] || {
+        echo "expected closeout despite failed cleanup and nonzero exit, got rc=$rc '$actual'" >&2
+        return 1
+    }
+
     echo "resolve_issue tests passed (branch rejection, explicit links, stint-only merge)"
 }
 
@@ -765,15 +804,16 @@ case "$CMD" in
         # Advance the canonical checkout before touching the remote PR. Git refuses
         # overwriting local edits or dropping local commits.
         do_sync
-        assert_clean_lane "$BRANCH"
         if [ "$STATE" != "MERGED" ]; then
+            assert_clean_lane "$BRANCH"
             do_merge "$PR"
         else
-            echo "==> PR already merged — skipping squash; resuming sync and cleanup"
+            echo "==> PR already merged — skipping squash; resuming sync, closeout and cleanup"
         fi
 
         do_sync
-        do_cleanup "$PR" "$BRANCH" "$HEAD_SHA"
+        # The merge is the fact: close issue and stints before lane cleanup, so a
+        # failed cleanup never leaves merged work open.
         if [ "$NO_ISSUE" -eq 1 ]; then
             echo "==> Skipping issue/stint close (no-issue)"
         else
@@ -785,6 +825,12 @@ case "$CMD" in
             fi
         fi
 
+        # Subshell keeps errexit live inside do_cleanup; a failure is reported, not fatal.
+        set +e
+        ( set -e; do_cleanup "$PR" "$BRANCH" "$HEAD_SHA" )
+        CLEANUP_RC=$?
+        set -e
+
         report_roadmap_drift || true
 
         VERSION=$(grep '^version' Cargo.toml | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
@@ -793,6 +839,10 @@ case "$CMD" in
             echo "==> Done: PR #$PR merged → alpha (current version v$VERSION, standalone — nothing closed)"
         else
             echo "==> Done: PR #$PR merged → alpha (current version v$VERSION), $(describe_closures "$ISSUE" "${STINT_ARGS[@]+"${STINT_ARGS[@]}"}") closed"
+        fi
+        if [ "$CLEANUP_RC" -ne 0 ]; then
+            echo "ERROR: lane cleanup for PR #$PR failed (see above); merge and closeout are done. Inspect $ROOT/worktrees/$BRANCH, then rerun: just merge-cleanup $PR $BRANCH $HEAD_SHA" >&2
+            exit "$CLEANUP_RC"
         fi
         ;;
 esac
