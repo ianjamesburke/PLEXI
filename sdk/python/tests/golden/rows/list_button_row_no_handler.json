@@ -25,6 +25,7 @@
         "disabled": false,
         "label": "Run",
         "on_click": "run",
+        "selected": false,
         "style": "secondary",
         "type": "Button"
       },

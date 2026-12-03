@@ -10,6 +10,9 @@ The `multiline` arg shows a seeded two-line multiline `TextInput` whose edits
 and Enter submits echo back as `Body:` and `Submitted:` text (newlines as `|`).
 Submitting a body that contains `FAIL` raises, standing in for a failed save.
 
+The `chips` arg shows three filter-chip buttons (Running, Ready, Blocked); a
+click toggles that chip's `selected` flag, and a `Chips:` line lists the on ones.
+
 The `s` key swaps the "Approve A" button for a "Delete B" button at the same
 place in the tree, so a ref read before the swap must be refused after it.
 """
@@ -17,7 +20,7 @@ place in the tree, so a ref read before the swap must be refused after it.
 from plexi_sdk import state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction, UiValueChange
-from plexi_sdk.ui import Action, Button, Column, ListItem, SelectList, Text, TextInput, ViewRoot
+from plexi_sdk.ui import Action, Button, Column, ListItem, Row, SelectList, Text, TextInput, ViewRoot
 
 INCREMENT = "increment"
 APPROVE = "approve"
@@ -42,11 +45,21 @@ def init(_size, args):
             "multiline": args[:1] == ["multiline"],
             "body": "first line\nsecond line",
             "submitted": "",
+            **({"chips": ["Running", "Blocked"]} if args[:1] == ["chips"] else {}),
         }),
     ]
 
 
+CHIPS = ["Running", "Ready", "Blocked"]
+
+
 def update(event):
+    if state.get("chips") is not None:
+        if isinstance(event, UiAction) and event.handler_id.startswith("chip:"):
+            chip = event.handler_id.split(":", 1)[1]
+            on = state.get("chips")
+            return [SetState({"chips": [c for c in CHIPS if (c in on) != (c == chip)]})]
+        return []
     if state.get("multiline", False):
         if isinstance(event, UiValueChange) and event.handler_id == "body":
             return [SetState({"body": event.value})]
@@ -98,6 +111,12 @@ def update(event):
 
 
 def view():
+    if state.get("chips") is not None:
+        on = state.get("chips")
+        return Column([
+            Text("Chips: " + ",".join(on)),
+            Row([Button(chip, f"chip:{chip}", selected=chip in on) for chip in CHIPS]),
+        ], grow=True)
     if state.get("multiline", False):
         return Column([
             Text("Body: " + state.get("body", "").replace("\n", "|")),

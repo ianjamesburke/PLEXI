@@ -218,3 +218,88 @@ fn plugin_default_text_contrast_hover_and_press() {
         }
     }
 }
+
+/// Stint 1997: one row of every button style, optionally selected, plus
+/// plain text so the contrast sweep has enough text shapes to check.
+fn chip_tree(selected: bool) -> UiTree {
+    let button = |id: u32, label: &str, style: &str, disabled: bool| {
+        serde_json::json!({"id": id, "key": label, "data": {
+            "type": "Button", "label": label, "style": style, "disabled": disabled,
+            "selected": selected, "on_click": "pick"}})
+    };
+    let text = |id: u32, text: &str| serde_json::json!({"id": id, "key": text, "data": {"type": "Text", "text": text}});
+    crate::host::wasm_python::decode_ui_tree(&serde_json::json!({
+        "root": 0, "nodes": [
+            {"id": 0, "key": "root", "data": {"type": "Column", "children": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "gap": 8.0}},
+            button(1, "Primary chip", "primary", false),
+            button(2, "Secondary chip", "secondary", false),
+            button(3, "Ghost chip", "ghost", false),
+            button(4, "Danger chip", "danger", false),
+            button(5, "Disabled chip", "ghost", true),
+            text(6, "Filter chips"),
+            text(7, "Running Ready Blocked"),
+            text(8, "Proposed Backlog"),
+            text(9, "Counts go in the label"),
+            text(10, "Selected is never Primary"),
+        ]
+    }).to_string()).unwrap()
+}
+
+/// The rects a button painted under its label, as comparable text.
+fn chip_paint(shapes: &[egui::epaint::ClippedShape], label: &str) -> String {
+    let point = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == label => {
+                Some(t.pos + t.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {label}"));
+    shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains(point) => Some(format!("{r:?}")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn selected_plugin_buttons_repaint_and_keep_contrast_in_every_theme() {
+    for name in preset_names() {
+        let colors = Colors::from_config(&preset_colors(name).unwrap());
+        let plain = painted(&chip_tree(false), &colors);
+        let selected = painted(&chip_tree(true), &colors);
+        for label in [
+            "Primary chip",
+            "Secondary chip",
+            "Ghost chip",
+            "Danger chip",
+        ] {
+            assert_ne!(
+                chip_paint(&plain, label),
+                chip_paint(&selected, label),
+                "{name}: selected {label} must paint differently"
+            );
+        }
+        assert_paint_contrast(&selected, &format!("{name} selected chips"));
+    }
+}
+
+#[test]
+fn selected_plugin_button_never_matches_the_primary_fill() {
+    for name in preset_names() {
+        let colors = Colors::from_config(&preset_colors(name).unwrap());
+        let selected = painted(&chip_tree(true), &colors);
+        let primary = chip_paint(&selected, "Primary chip");
+        for label in ["Secondary chip", "Ghost chip"] {
+            assert_ne!(
+                chip_paint(&selected, label),
+                primary,
+                "{name}: selected {label} must not read as Primary"
+            );
+        }
+    }
+}

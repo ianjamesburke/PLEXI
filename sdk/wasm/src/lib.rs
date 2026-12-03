@@ -396,6 +396,29 @@ pub mod ui {
                     on_click: on_click.into(),
                     style: ButtonStyle::Primary,
                     disabled: false,
+                    selected: false,
+                }),
+            )
+        }
+
+        /// A filter chip: a secondary button drawn as the active member of a
+        /// group when `selected`, never as primary. The plugin owns the
+        /// selection and sends the next tree on each click.
+        pub fn button_chip(
+            &mut self,
+            key: impl Into<String>,
+            label: impl Into<String>,
+            on_click: impl Into<String>,
+            selected: bool,
+        ) -> u32 {
+            self.push(
+                key,
+                UiNodeData::Button(ButtonNode {
+                    label: label.into(),
+                    on_click: on_click.into(),
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    selected,
                 }),
             )
         }

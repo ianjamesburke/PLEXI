@@ -505,6 +505,10 @@ wherever your tree declares none, and any explicit value you set wins:
   further lines when the pane is narrow.
 - **Main-axis placement.** `Column` and `HStack` take `justify="start"` (the
   default), `"center"`, `"end"` or `"space-between"`.
+- **Filter chips.** A row of `Button(label, on_click, selected=flag)` marks the
+  on chips with the kit's selected look and keeps their `style`; never use
+  `style="primary"` to mean on. Flip the flag in state when `on_click` arrives.
+  There is no toggle-group component: the plugin owns the selection.
 - **Button targets.** Buttons get a comfortable minimum click/touch size, so
   single-glyph buttons (calculator keys, toolbar chips) are never cramped.
 

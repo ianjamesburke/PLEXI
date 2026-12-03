@@ -258,6 +258,7 @@ def test_action_bar_to_node_composes_row_of_buttons() -> None:
             "on_click": "save",
             "style": "primary",
             "disabled": False,
+            "selected": False,
         },
         {
             "type": "button",
@@ -265,8 +266,17 @@ def test_action_bar_to_node_composes_row_of_buttons() -> None:
             "on_click": "cancel",
             "style": "ghost",
             "disabled": False,
+            "selected": False,
         },
     ]
+
+
+def test_button_selected_is_carried_and_keeps_its_style() -> None:
+    node = Button("Running", "chip:running", style="secondary", selected=True).to_node()
+
+    assert node["selected"] is True
+    assert node["style"] == "secondary"
+    assert Button("Ready", "chip:ready").to_node()["selected"] is False
 
 
 def test_action_bar_rejects_non_button_actions() -> None:

@@ -365,6 +365,7 @@ impl crate::app::view_trait::View for PressFixture {
                             on_click: "save".into(),
                             style: ButtonStyle::Primary,
                             disabled: false,
+                            selected: false,
                         }),
                     }],
                 };

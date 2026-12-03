@@ -9,7 +9,7 @@ use exports::plexi::platform::lifecycle::Guest;
 use plexi::platform::host_log;
 use plexi::platform::types::{
     Action, Alignment, ButtonNode, ButtonStyle, ColumnNode, Effect, IndexedNode, InputEvent, Justify,
-    ListItem, SelectList, StateSnapshot, TextInputNode, TextNode, TextTone, UiNodeData, UiTree,
+    ListItem, RowNode, SelectList, StateSnapshot, TextInputNode, TextNode, TextTone, UiNodeData, UiTree,
     ViewRoot,
 };
 
@@ -27,7 +27,11 @@ struct Counter {
     /// `multiline` mode: the editor's draft, `None` in every other mode.
     body: Option<String>,
     submitted: String,
+    /// `chips` mode: the chips that are on, `None` in every other mode.
+    chips: Option<Vec<&'static str>>,
 }
+
+const CHIPS: [&str; 3] = ["Running", "Ready", "Blocked"];
 
 impl Counter {
     fn new() -> Self {
@@ -42,6 +46,7 @@ impl Counter {
             activated_list: String::new(),
             body: None,
             submitted: String::new(),
+            chips: None,
         }
     }
 
@@ -56,6 +61,17 @@ impl Counter {
     }
 
     fn handle(&mut self, event: InputEvent) -> Vec<Effect> {
+        if let Some(on) = self.chips.as_mut() {
+            if let InputEvent::UiAction(action) = event {
+                if let Some(chip) = CHIPS.iter().find(|chip| action.handler_id == format!("chip:{chip}")) {
+                    match on.iter().position(|c| c == chip) {
+                        Some(at) => drop(on.remove(at)),
+                        None => on.push(chip),
+                    }
+                }
+            }
+            return vec![];
+        }
         if let Some(body) = self.body.as_mut() {
             match event {
                 InputEvent::UiValueChange(change) if change.handler_id == "body" => *body = change.value,
@@ -255,7 +271,43 @@ impl Counter {
         UiTree { root: root_id, nodes }
     }
 
+    fn chips_tree(&mut self, on: Vec<&'static str>) -> UiTree {
+        self.next_id = 0;
+        let on: Vec<&'static str> = CHIPS.iter().copied().filter(|chip| on.contains(chip)).collect();
+        let label = self.text("chips-label", format!("Chips: {}", on.join(",")));
+        let mut nodes = vec![label];
+        let buttons: Vec<IndexedNode> = CHIPS
+            .iter()
+            .map(|chip| {
+                self.node(chip, UiNodeData::Button(ButtonNode {
+                    label: (*chip).into(),
+                    on_click: format!("chip:{chip}"),
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    selected: on.contains(chip),
+                }))
+            })
+            .collect();
+        let row = self.node("chips", UiNodeData::Row(RowNode {
+            children: buttons.iter().map(|node| node.id).collect(), gap: 8.0,
+            align: Alignment::Center, justify: Justify::Start, grow: false,
+        }));
+        let row_id = row.id;
+        nodes.extend(buttons);
+        nodes.push(row);
+        let root = self.node("root", UiNodeData::Column(ColumnNode {
+            children: vec![nodes[0].id, row_id], gap: 10.0,
+            align: Alignment::Start, justify: Justify::Start, grow: true,
+        }));
+        let root_id = root.id;
+        nodes.push(root);
+        UiTree { root: root_id, nodes }
+    }
+
     fn build_tree(&mut self) -> UiTree {
+        if let Some(on) = self.chips.clone() {
+            return self.chips_tree(on);
+        }
         if let Some(body) = self.body.clone() {
             return self.multiline_tree(body);
         }
@@ -305,6 +357,7 @@ impl Counter {
                 on_click: INCREMENT_HANDLER.to_string(),
                 style: ButtonStyle::Primary,
                 disabled: false,
+                selected: false,
             }),
         );
         let button_id = button.id;
@@ -344,6 +397,9 @@ impl Guest for Component {
         unsafe {
             let mut counter = Counter::new();
             counter.recovery = args.first().is_some_and(|arg| arg == "view-root");
+            if args.first().is_some_and(|arg| arg == "chips") {
+                counter.chips = Some(vec!["Running", "Blocked"]);
+            }
             if args.first().is_some_and(|arg| arg == "multiline") {
                 counter.body = Some("first line\nsecond line".into());
             }
