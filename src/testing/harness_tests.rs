@@ -27474,6 +27474,49 @@ fn palette_agent_fixture(
     interaction: u64,
     state_change: u64,
 ) -> u64 {
+    palette_agent_fixture_running(h, role, interaction, state_change, Vec::new())
+}
+
+/// An agent pane whose shell runs `script` and then stays alive, after its
+/// last line (`script-done`) reached the terminal.
+fn palette_agent_printing(h: &mut HostHarness, role: &str, interaction: u64, script: &str) -> u64 {
+    let args = vec![
+        "-c".into(),
+        format!("{script}; printf 'script-done\\n'; sleep 300"),
+    ];
+    let id = palette_agent_fixture_running(h, role, interaction, interaction, args);
+    let deadline = std::time::Instant::now()
+        + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+    loop {
+        let printed = h.app.windows[0]
+            .panes
+            .get(&id)
+            .and_then(|pane| pane.as_terminal())
+            .is_some_and(|term| {
+                term.backend
+                    .capture_lines(usize::MAX)
+                    .iter()
+                    .any(|line| line.contains("script-done"))
+            });
+        if printed {
+            return id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent fixture {role} did not print its output"
+        );
+        h.run_hidden_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn palette_agent_fixture_running(
+    h: &mut HostHarness,
+    role: &str,
+    interaction: u64,
+    state_change: u64,
+    args: Vec<String>,
+) -> u64 {
     let id = h.app.host.alloc_pane_id();
     let mut terminal = crate::host::pane::TerminalPane::fixture(
         id,
@@ -27481,6 +27524,7 @@ fn palette_agent_fixture(
         h.app.pty_event_tx.clone(),
         egui_term::BackendSettings {
             shell: "/bin/sh".into(),
+            args,
             ..Default::default()
         },
         14.0,
@@ -27606,6 +27650,102 @@ fn wait_for_palette_agents_load(h: &mut HostHarness) {
         h.app.palette_agents_load_count(),
         1,
         "snapshot drained through logic"
+    );
+}
+
+fn palette_agent_order(h: &mut HostHarness, query: &str) -> Vec<String> {
+    use plexi_host_model::picker::PickerCommand;
+    h.app
+        .apply_palette_command(PickerCommand::QueryEdited(query.into()));
+    h.app.refresh_command_palette();
+    h.app
+        .host
+        .picker(plexi_host_model::picker::PickerId::Palette)
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| row.key.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn agents_query_matches_what_the_agent_printed() {
+    let mut h = HostHarness::new();
+    let lead = palette_agent_printing(
+        &mut h,
+        "stint-lead",
+        200,
+        "printf 'Opened PR #3485 for review\\n'",
+    );
+    palette_agent_fixture(&mut h, "reviewer", 100, 10);
+    open_agents_stop(&mut h);
+    wait_for_palette_agents_load(&mut h);
+    assert_eq!(
+        palette_agent_order(&mut h, "3485"),
+        [format!("agents:pane/{lead}")]
+    );
+    let picker = h
+        .app
+        .host
+        .picker(plexi_host_model::picker::PickerId::Palette)
+        .unwrap();
+    let preview = picker.selected_row().unwrap().inline_preview.clone();
+    assert!(
+        matches!(&preview, Some(plexi_host_model::picker::PreviewBody::Text { text, .. }) if text.contains("Opened PR #3485")),
+        "the preview shows the matched line: {preview:?}"
+    );
+}
+
+#[test]
+fn agents_name_match_ranks_above_printed_match() {
+    let mut h = HostHarness::new();
+    let named = palette_agent_fixture(&mut h, "pr-3485-lead", 100, 10);
+    let printed = palette_agent_printing(&mut h, "builder", 300, "printf 'PR #3485\\n'");
+    open_agents_stop(&mut h);
+    wait_for_palette_agents_load(&mut h);
+    assert_eq!(
+        palette_agent_order(&mut h, "3485"),
+        [format!("agents:pane/{named}"), format!("agents:pane/{printed}")]
+    );
+}
+
+#[test]
+fn agents_more_printed_rows_rank_first() {
+    let mut h = HostHarness::new();
+    let once = palette_agent_printing(&mut h, "builder", 300, "printf 'PR #3485\\n'");
+    let often = palette_agent_printing(
+        &mut h,
+        "planner",
+        100,
+        "printf 'PR #3485\\nmerged 3485\\nnothing\\n3485 closed\\n'",
+    );
+    open_agents_stop(&mut h);
+    wait_for_palette_agents_load(&mut h);
+    assert_eq!(
+        palette_agent_order(&mut h, "3485"),
+        [format!("agents:pane/{often}"), format!("agents:pane/{once}")]
+    );
+}
+
+#[test]
+fn agents_query_never_takes_the_terminal_lock() {
+    let mut h = HostHarness::new();
+    let lead = palette_agent_printing(&mut h, "stint-lead", 200, "printf 'PR #3485\\n'");
+    open_agents_stop(&mut h);
+    wait_for_palette_agents_load(&mut h);
+    let copies = h.app.palette_agents_terminal_copies();
+    assert_eq!(copies, 1, "the snapshot copied the live pane's text once");
+    for query in ["3", "34", "348", "3485", "", "missing", "3485"] {
+        palette_agent_order(&mut h, query);
+        assert_eq!(
+            h.app.palette_agents_terminal_copies(),
+            copies,
+            "query {query:?} read the terminal"
+        );
+    }
+    assert_eq!(
+        palette_agent_order(&mut h, "3485"),
+        [format!("agents:pane/{lead}")]
     );
 }
 

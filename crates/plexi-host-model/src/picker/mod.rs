@@ -55,7 +55,8 @@ pub enum RankingPreset {
     /// Filename match rank, then match score, usage (picks, then latest
     /// pick), and newest modified. An empty query scores nothing, so usage leads.
     Usage,
-    /// Waiting on you first, then most recent interaction.
+    /// Match tier (`group_rank`) first, then score where the source sets one,
+    /// then waiting on you, then most recent interaction.
     Attention,
 }
 
@@ -1615,8 +1616,10 @@ fn rank(preset: RankingPreset, query: &str, mut rows: Vec<PickerRow>) -> Vec<Pic
     match preset {
         RankingPreset::Attention => {
             rows.sort_by(|a, b| {
-                b.attention
-                    .cmp(&a.attention)
+                a.group_rank
+                    .cmp(&b.group_rank)
+                    .then_with(|| b.score.cmp(&a.score))
+                    .then_with(|| b.attention.cmp(&a.attention))
                     .then_with(|| a.title.cmp(&b.title))
             });
             rows
