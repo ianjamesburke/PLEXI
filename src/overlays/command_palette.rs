@@ -4600,28 +4600,15 @@ default = true
     #[test]
     fn a_successful_worktree_run_ends_on_the_new_pane_without_a_toast() {
         let mut h = crate::testing::HostHarness::new();
-        let root = h.workspace_root();
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &[
-                "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m",
-                "init",
-            ][..],
-        ] {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "git {args:?}");
-        }
+        init_workspace_repo(&h);
         let pane = h.add_test_pane();
         h.focus_pane(pane);
         let capture = crate::testing::test_log::capture();
         let branch = format!("feature/x-{}", std::process::id());
         run_worktree_command(&mut h, &branch);
-        assert!(h.app.user_command_runs.is_empty(), "the run finished");
+        frames_until(&mut h, std::time::Duration::from_secs(60), |h| {
+            h.app.user_command_runs.is_empty()
+        });
         assert!(h.app.command_failure_toasts.is_empty(), "no toast on success");
         let errors: Vec<_> = capture
             .records()
@@ -4637,6 +4624,66 @@ default = true
             .get(&focused)
             .expect("the new pane owns its worktree");
         assert_eq!(created.branch, branch);
+        h.app.close_pane_by_id(focused);
+    }
+
+    /// A git repository with one commit at the harness workspace root.
+    fn init_workspace_repo(h: &crate::testing::HostHarness) {
+        let root = h.workspace_root();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    /// Stint 1960: the palette's `worktree` run parks on its first step while
+    /// the checkout is prepared, instead of holding the logic pass: the pass
+    /// that started it returns with the run in flight and no new pane.
+    #[test]
+    fn a_worktree_run_waits_for_its_checkout_off_the_logic_pass() {
+        let mut h = crate::testing::HostHarness::new();
+        init_workspace_repo(&h);
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        let before = h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
+        let branch = format!("feature/parked-{}", std::process::id());
+        run_worktree_command(&mut h, &branch);
+        assert_eq!(h.app.user_command_runs.len(), 1, "the run is in flight");
+        assert_eq!(
+            h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>(),
+            before,
+            "no pane before its checkout"
+        );
+        frames_until(&mut h, std::time::Duration::from_secs(60), |h| {
+            h.app.user_command_runs.is_empty()
+        });
+        let focused = h.app.focused_pane_id().expect("a focused pane");
+        assert_ne!(focused, pane, "the run ends on the new pane");
+        assert_eq!(
+            h.app
+                .pane_worktrees
+                .get(&focused)
+                .map(|wt| wt.branch.as_str()),
+            Some(branch.as_str())
+        );
         h.app.close_pane_by_id(focused);
     }
 

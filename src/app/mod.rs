@@ -34,6 +34,7 @@ pub mod image_viewer_view;
 pub(crate) mod input_owner;
 pub(crate) mod input_router;
 pub(crate) mod install_swap;
+mod launch_checkout;
 mod launch_notices;
 pub(crate) mod launch_plan;
 pub(crate) mod launch_spec;
@@ -561,6 +562,8 @@ pub struct PlexiApp {
     pub(crate) pending_user_commands: Vec<crate::overlays::command_palette::PendingUserCommand>,
     /// Saved commands parked on a shell step running off the logic thread.
     pub(crate) user_command_runs: Vec<crate::overlays::user_command_run::UserCommandRun>,
+    /// Launches parked while a worker prepares their checkout (stint 1960).
+    pub(crate) pending_launches: Vec<launch_checkout::PendingLaunch>,
     /// Pane focus future — entries undone by back-navigation; cleared on any
     /// organic focus change.
     pub(crate) pane_focus_future: Vec<(u64, egui_tiles::TileId)>,
@@ -2120,6 +2123,7 @@ impl PlexiApp {
                     pane_focus_history: Vec::new(),
                     pending_user_commands: Vec::new(),
                     user_command_runs: Vec::new(),
+                    pending_launches: Vec::new(),
                     pane_focus_future: Vec::new(),
                     navigating_history: false,
                     last_notify_poll: std::time::Instant::now(),
@@ -2415,6 +2419,7 @@ impl PlexiApp {
             pane_focus_history: Vec::new(),
             pending_user_commands: Vec::new(),
             user_command_runs: Vec::new(),
+            pending_launches: Vec::new(),
             pane_focus_future: Vec::new(),
             navigating_history: false,
             last_notify_poll: std::time::Instant::now(),
@@ -3420,6 +3425,7 @@ impl PlexiApp {
             pane_focus_history: Vec::new(),
             pending_user_commands: Vec::new(),
             user_command_runs: Vec::new(),
+            pending_launches: Vec::new(),
             pane_focus_future: Vec::new(),
             navigating_history: false,
             host: plexi_host_model::model::HostModel::new(),

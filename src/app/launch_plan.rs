@@ -1,8 +1,9 @@
 //! Launch plans (stint 1632). A terminal `spawn_pane` or an `agent call` is
 //! admitted once into a [`LaunchPlan`]: who asked, what authority the new pane
 //! gets, where it goes, and in which directory. [`PlexiApp::apply_launch`]
-//! commits a plan. It re-checks the destination and the authority, refuses
-//! when either changed, and returns the pane it actually created.
+//! commits a plan, after preparing its checkout on a worker when it has one
+//! (`launch_checkout`). It re-checks the destination and the authority,
+//! refuses when either changed, and reports the pane it actually created.
 //!
 //! A destination names what the caller selected (a window inside a context,
 //! an anchor pane, an empty tree) at the window's [`TreeHistory`] generation,
@@ -27,6 +28,7 @@ use serde_json::{json, Value};
 use super::agent_tools::{AgentCallRequest, AgentCaller};
 use super::launch_spec::PaneLaunchSpec;
 use super::PlexiApp;
+use crate::app::launch_checkout::LaunchReply;
 use crate::host::worktree::ManagedWorktree;
 use crate::pane_ops::create::{AgentOrigin, SubcontextTarget};
 use plexi_host_model::model::PaneId;
@@ -232,7 +234,7 @@ pub(crate) enum LaunchPlan {
 
 impl LaunchPlan {
     /// `(branch, repository anchor)` of the checkout this plan runs in.
-    fn checkout(&self) -> Option<(&str, &std::path::Path)> {
+    pub(super) fn checkout(&self) -> Option<(&str, &std::path::Path)> {
         match self {
             Self::Terminal(plan) => plan
                 .worktree
@@ -303,31 +305,34 @@ pub(crate) fn handoff_completion(role: &str, task: &str, successor_pane_id: Pane
 }
 
 impl PlexiApp {
-    /// Commit an admitted plan: the one owner from admission through
-    /// installation for every terminal and agent launch. It prepares the
-    /// plan's checkout, revalidates the caller, authority and destination,
-    /// constructs the pane under its admitted authority, installs it, and
-    /// only then hands the checkout to the pane. A refusal at any step after
-    /// preparation reclaims or retains the checkout and reports which.
-    pub(crate) fn apply_launch(&mut self, plan: LaunchPlan) -> Result<PaneId, LaunchRefused> {
-        let prepared = match plan.checkout() {
-            Some((branch, anchor)) => {
-                match crate::host::worktree::create_worktree(anchor, branch) {
-                    Ok(wt) => Some(wt),
-                    Err(error) => {
-                        log::info!("launch_plan: checkout '{branch}' not prepared: {error}");
-                        return Err(LaunchRefused {
-                            error,
-                            worktree: None,
-                        });
-                    }
-                }
-            }
-            None => None,
-        };
+    /// Apply an admitted plan: the one owner from admission through
+    /// installation for every terminal and agent launch. A plan with no
+    /// checkout commits now. A plan with one has it prepared on a worker
+    /// (stint 1960), and commits from the logic pass that drains it; the
+    /// logic pass never waits for `wtp`. Either way `reply` hears the result
+    /// exactly once.
+    pub(crate) fn apply_launch(&mut self, plan: LaunchPlan, reply: LaunchReply) {
+        if plan.checkout().is_some() {
+            self.prepare_launch_checkout(plan, reply);
+            return;
+        }
+        let launched = self.commit_launch(&plan, None);
+        self.answer_launch(reply, launched);
+    }
+
+    /// Commit a plan whose checkout, if any, is `prepared`: revalidate the
+    /// caller, authority and destination, construct the pane under its
+    /// admitted authority, install it, and only then hand the checkout to the
+    /// pane. A refusal at any step reclaims or retains the checkout and
+    /// reports which.
+    pub(super) fn commit_launch(
+        &mut self,
+        plan: &LaunchPlan,
+        prepared: Option<ManagedWorktree>,
+    ) -> Result<PaneId, LaunchRefused> {
         #[cfg(test)]
         probes::prepared(self, prepared.as_ref());
-        let outcome = match &plan {
+        let outcome = match plan {
             LaunchPlan::Terminal(plan) => self.apply_terminal_launch(plan, prepared.as_ref()),
             LaunchPlan::Agent(plan) => self.apply_agent_call(plan, prepared.as_ref()),
         };
@@ -716,8 +721,9 @@ impl PlexiApp {
         })
     }
 
-    /// Serve a terminal `spawn_pane`: admit it, commit it, and answer the
-    /// caller. A refusal reports what became of a prepared checkout.
+    /// Serve a terminal `spawn_pane`: admit it and apply it. The caller is
+    /// answered once the launch commits or refuses, which for a launch with
+    /// a checkout is a later logic pass.
     pub(crate) fn launch_terminal_spec(&mut self, spec: &PaneLaunchSpec) {
         let plan = match self.admit_terminal_launch(spec) {
             Ok(plan) => plan,
@@ -727,7 +733,20 @@ impl PlexiApp {
                 return;
             }
         };
-        match self.apply_launch(LaunchPlan::Terminal(Box::new(plan))) {
+        self.apply_launch(
+            LaunchPlan::Terminal(Box::new(plan)),
+            LaunchReply::Terminal(Box::new(spec.clone())),
+        );
+    }
+
+    /// Answer a terminal `spawn_pane` with what its launch did. A refusal
+    /// reports what became of a prepared checkout.
+    pub(super) fn answer_terminal_launch(
+        &mut self,
+        spec: &PaneLaunchSpec,
+        launched: Result<PaneId, LaunchRefused>,
+    ) {
+        match launched {
             Ok(pane_id) => self.reply_spawn_pane(spec, &Ok(pane_id)),
             Err(refused) => {
                 log::warn!("pane_ipc: spawn_pane refused: {refused}");
@@ -1552,13 +1571,13 @@ mod tests {
 
     fn apply(h: &mut HostHarness, plan: &TerminalLaunchPlan) -> Result<PaneId, String> {
         h.app
-            .apply_launch(LaunchPlan::Terminal(Box::new(plan.clone())))
+            .apply_launch_and_wait(LaunchPlan::Terminal(Box::new(plan.clone())))
             .map_err(|refused| refused.to_string())
     }
 
     fn apply_agent(h: &mut HostHarness, plan: &AgentCallPlan) -> Result<PaneId, String> {
         h.app
-            .apply_launch(LaunchPlan::Agent(Box::new(plan.clone())))
+            .apply_launch_and_wait(LaunchPlan::Agent(Box::new(plan.clone())))
             .map_err(|refused| refused.to_string())
     }
 
@@ -2752,7 +2771,7 @@ mod tests {
         ] {
             let (observed, _guard) = observe_construction(&h, false);
             crate::host::shell::secret_reads::take();
-            let pane = h.app.apply_launch(plan).expect(label);
+            let pane = h.app.apply_launch_and_wait(plan).expect(label);
             assert_eq!(
                 crate::host::shell::secret_reads::take(),
                 Vec::new(),
@@ -2861,7 +2880,7 @@ mod tests {
         crate::host::shell::secret_reads::take();
         let pane = h
             .app
-            .apply_launch(LaunchPlan::Terminal(Box::new(plan)))
+            .apply_launch_and_wait(LaunchPlan::Terminal(Box::new(plan)))
             .expect("launches");
         let reads = crate::host::shell::secret_reads::take();
         let (cwd, env) = seen.borrow_mut().take().expect("backend entered");
@@ -4148,11 +4167,17 @@ mod tests {
             counted.set(counted.get() + 1);
             Ok(())
         });
-        let rejected = root.join("handoff-rejected.json");
-        let error = h
-            .app
-            .start_agent_tool_call(request(&h.origin_from_pane(caller), &token, rejected.to_str().unwrap()))
-            .expect_err("schema mismatch refuses");
+        let rejected = crate::testing::reply::expect("handoff-rejected");
+        h.app
+            .start_agent_tool_call(request(
+                &h.origin_from_pane(caller),
+                &token,
+                rejected.as_str(),
+            ))
+            .expect("admitted");
+        let reply = crate::testing::reply::json(&rejected);
+        assert_eq!(reply["ok"], false, "schema mismatch refuses: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
         assert!(error.contains("handoff completion"), "{error}");
         assert_eq!(starts.get(), 0, "no worker started");
         assert!(
@@ -4238,7 +4263,7 @@ mod tests {
                 app.close_pane_by_id(invalidate);
             });
             h.app
-                .apply_launch(plan)
+                .apply_launch_and_wait(plan)
                 .expect_err("invalidated plan refuses")
         };
 
@@ -4281,7 +4306,7 @@ mod tests {
         });
         let refused = h
             .app
-            .apply_launch(LaunchPlan::Agent(Box::new(plan)))
+            .apply_launch_and_wait(LaunchPlan::Agent(Box::new(plan)))
             .expect_err("broadened role refuses");
         drop(_seam);
         assert!(
@@ -4303,7 +4328,10 @@ mod tests {
         // Success: the pane owns the checkout; one ordinary close reclaims it.
         let owned = unique_branch("owned");
         let plan = terminal(&mut h, c, &owned);
-        let pane = h.app.apply_launch(plan).expect("launches in its checkout");
+        let pane = h
+            .app
+            .apply_launch_and_wait(plan)
+            .expect("launches in its checkout");
         let path = h
             .app
             .pane_worktrees
@@ -4316,6 +4344,186 @@ mod tests {
         assert!(!h.app.pane_worktrees.contains_key(&pane));
         assert!(!path.exists(), "the ordinary close reclaimed it");
     }
+    /// A terminal `spawn_pane` asking for a new checkout of `branch`.
+    fn spawn_in_checkout(h: &HostHarness, branch: &str, reply: &str) -> HostRequest {
+        HostRequest::SpawnPane {
+            type_id: "terminal".to_string(),
+            layout: Some("split_h".to_string()),
+            args: Vec::new(),
+            from_pane_id: None,
+            request_id: None,
+            response_file: Some(reply.to_string()),
+            ephemeral: false,
+            cwd: Some(h.workspace_root().to_string_lossy().into_owned()),
+            no_focus: false,
+            path: None,
+            workspace_root: None,
+            target_context: None,
+            context_name: None,
+            name: None,
+            agent_cmd: None,
+            boot_timeout_secs: None,
+            worktree: Some(branch.to_string()),
+            result_schema: None,
+        }
+    }
+
+    fn live_panes(h: &HostHarness) -> usize {
+        h.app.windows.iter().map(|w| w.panes.len()).sum()
+    }
+
+    /// Run hidden passes until `reply` is answered, failing past a
+    /// load-aware bound.
+    fn passes_until_answered(h: &mut HostHarness, reply: &str) -> serde_json::Value {
+        let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        while !crate::testing::reply::answered(reply) {
+            assert!(
+                start.elapsed() < limit,
+                "{reply} unanswered after {limit:?}"
+            );
+            h.run_hidden_frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        crate::testing::reply::json(reply)
+    }
+
+    /// Stint 1960: a launch that needs a checkout does not hold the logic
+    /// pass while `wtp` prepares it. The pass that received the request
+    /// returns with no answer and no pane; later passes install the pane in
+    /// its checkout and answer.
+    #[test]
+    fn launch_plan_checkout_is_prepared_off_the_logic_pass() {
+        let mut h = HostHarness::new();
+        h.add_test_pane();
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        let before = live_panes(&h);
+        let branch = unique_branch("off-logic");
+        let reply = crate::testing::reply::expect("off-logic-spawn");
+        let request = spawn_in_checkout(&h, &branch, &reply);
+        h.inject_in_process(request);
+        assert!(
+            !crate::testing::reply::answered(&reply),
+            "the pass returned only after the checkout was prepared"
+        );
+        assert_eq!(live_panes(&h), before, "no pane before its checkout");
+        let answer = passes_until_answered(&mut h, &reply);
+        let pane = answer["pane_id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answer}"));
+        let wt = h
+            .app
+            .pane_worktrees
+            .get(&pane)
+            .expect("the pane owns its checkout");
+        assert_eq!(wt.branch, branch);
+        let path = wt.path.clone();
+        assert!(path.exists());
+        assert_eq!(live_panes(&h), before + 1);
+        h.app.close_pane_by_id(pane);
+        assert!(!path.exists(), "the ordinary close reclaimed it");
+    }
+
+    /// Stint 1960: while a worker holds a checkout, logic passes keep running
+    /// and keep answering other requests; the launch answers once released.
+    #[test]
+    fn launch_plan_logic_pass_keeps_running_while_a_checkout_is_prepared() {
+        let mut h = HostHarness::new();
+        let other = h.add_test_pane();
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+        let release = crate::app::launch_checkout::probes::hold_next_preparation();
+        let branch = unique_branch("held");
+        let reply = crate::testing::reply::expect("held-spawn");
+        let request = spawn_in_checkout(&h, &branch, &reply);
+        h.inject_in_process(request);
+        let info = crate::testing::reply::expect("held-info");
+        h.inject_ipc(HostRequest::GetPaneInfo {
+            pane_id: other,
+            response_file: info.clone(),
+        });
+        h.run_hidden_frames(3);
+        assert!(
+            crate::testing::reply::answered(&info),
+            "a request sent while the checkout is prepared is answered"
+        );
+        assert!(!crate::testing::reply::answered(&reply), "still preparing");
+        assert_eq!(h.app.pending_launches.len(), 1);
+        drop(release);
+        let answer = passes_until_answered(&mut h, &reply);
+        let pane = answer["pane_id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answer}"));
+        assert!(h.app.pending_launches.is_empty());
+        let path = h.app.pane_worktrees[&pane].path.clone();
+        h.app.close_pane_by_id(pane);
+        assert!(!path.exists());
+    }
+
+    /// Apply `plan` holding its checkout, run `meanwhile` while the worker is
+    /// held, then release it and return how the launch ended.
+    fn apply_while_held(
+        h: &mut HostHarness,
+        plan: LaunchPlan,
+        meanwhile: impl FnOnce(&mut HostHarness),
+    ) -> Result<PaneId, LaunchRefused> {
+        let release = crate::app::launch_checkout::probes::hold_next_preparation();
+        let slot = std::rc::Rc::default();
+        h.app.apply_launch(
+            plan,
+            crate::app::launch_checkout::LaunchReply::Capture(std::rc::Rc::clone(&slot)),
+        );
+        meanwhile(h);
+        assert!(slot.borrow().is_none(), "answered before its checkout");
+        drop(release);
+        h.wait_for_launches();
+        let launched = slot.borrow_mut().take();
+        launched.expect("the launch answered")
+    }
+
+    /// Stint 1960: a destination or caller that goes away while the checkout
+    /// is prepared refuses the launch at commit, and the checkout made for it
+    /// is reclaimed with its new branch.
+    #[test]
+    fn launch_plan_destination_or_caller_gone_during_preparation_refuses_and_reclaims() {
+        let mut h = HostHarness::new();
+        let panes = views(&mut h, 2);
+        let [anchor, _] = lay_out(&mut h, 0, panes)[..] else {
+            unreachable!()
+        };
+        let root = h.workspace_root();
+        h.app.set_context_root(root.clone(), None);
+        init_repo(&root);
+
+        let branch = unique_branch("gone-destination");
+        let mut launch = spec(&h, "split_h", Some(anchor), None);
+        launch.worktree = Some(branch.clone());
+        let plan = LaunchPlan::Terminal(Box::new(h.app.admit_terminal_launch(&launch).unwrap()));
+        let refused = apply_while_held(&mut h, plan, |h| h.app.close_pane_by_id(anchor))
+            .expect_err("the anchor left during preparation");
+        assert!(refused.error.contains("anchor pane"), "{}", refused.error);
+        let report = refused.worktree.expect("one disposition");
+        assert_eq!(report.action, "reclaimed", "{report:?}");
+        assert!(!report.path.exists(), "checkout removed");
+        assert!(!branch_exists(&root, &branch), "new branch deleted");
+
+        let caller = spawn_tester(&mut h, &root);
+        let branch = unique_branch("gone-caller");
+        let mut launch = from_caller(&h, "split_h", caller);
+        launch.worktree = Some(branch.clone());
+        let plan = LaunchPlan::Terminal(Box::new(h.app.admit_terminal_launch(&launch).unwrap()));
+        let refused = apply_while_held(&mut h, plan, |h| h.app.close_pane_by_id(caller))
+            .expect_err("the caller closed during preparation");
+        assert!(refused.error.contains("caller pane"), "{}", refused.error);
+        let report = refused.worktree.expect("one disposition");
+        assert_eq!(report.action, "reclaimed", "{report:?}");
+        assert!(!report.path.exists(), "checkout removed");
+        assert!(!branch_exists(&root, &branch), "new branch deleted");
+    }
+
     // ── Round 3/4 acceptance: one durable grant per pane (DESIGN-R2) ────────
 
     fn edit_saved_workspace(
