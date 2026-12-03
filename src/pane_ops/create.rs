@@ -852,7 +852,8 @@ pub(crate) fn restore_view_pane_in_profile(
         crate::workspace::SavedViewLaunch::Wasm { wasm_path, args } => {
             use crate::app::registry::ManifestType;
             use crate::host::wasm_pane::{LiveWasmPane, SysinfoStats, WasmPane};
-            use crate::host::wasm_view::{StateStore, WasmView};
+            use crate::host::wasm_state::StateStore;
+            use crate::host::wasm_view::WasmView;
 
             require_wasm_experiment()?;
             if let Some(feature) = release_feature_for_plugin_id(manifest_id) {
@@ -918,14 +919,19 @@ pub(crate) fn restore_view_pane_in_profile(
                     missing.join(", ")
                 ));
             }
-            // Persistent, not ephemeral — restore must re-address the same
-            // state file a fresh installed-plugin launch would (stint 0678).
-            let store = StateStore::persistent(wasm_state_path_in_profile(
-                profile_dir,
-                manifest_id,
-                &workspace_root,
-            ))
-            .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?;
+            // An installed plugin re-addresses the state a fresh launch uses
+            // (stint 0678); a bare component starts in memory, as it does
+            // when first opened.
+            let mut store = match &resolved.installed {
+                Some(installed) => StateStore::installed(
+                    profile_dir,
+                    installed,
+                    &workspace_root,
+                    context_root,
+                )
+                .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?,
+                None => StateStore::ephemeral(),
+            };
             let snapshot = store.snapshot();
             let app = profile_admission(profile_dir).start_live_plugin(&resolved, |admitted| {
                 WasmView::load_with_grants(admitted, store, required_grants)
@@ -1282,7 +1288,7 @@ impl PlexiApp {
         reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
     ) -> Result<PaneId, String> {
         self.require_plugin(plugin_id)?;
-        let store = crate::host::wasm_view::StateStore::ephemeral();
+        let mut store = crate::host::wasm_state::StateStore::ephemeral();
         let snapshot = store.snapshot();
         let loaded = Self::load_raw_wasm(plugin_id, wasm_path, &workspace_root, reviewed, store)?;
         self.open_wasm_view_instance(WasmViewInstanceSpec {
@@ -1303,7 +1309,7 @@ impl PlexiApp {
         wasm_path: &std::path::Path,
         workspace_root: &std::path::Path,
         reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
-        store: crate::host::wasm_view::StateStore,
+        store: crate::host::wasm_state::StateStore,
     ) -> Result<LoadedWasm, String> {
         let reviewed_imports = reviewed.map_or(&[][..], |(imports, _)| imports);
         use crate::host::wasm_view::WasmView;
@@ -1624,12 +1630,17 @@ impl PlexiApp {
         launch_args: Vec<String>,
     ) -> Result<PaneId, String> {
         let plugin_id = installed.manifest.id.clone();
+        let context_root = self
+            .context_root_for(self.windows[target_win].context_id)
+            .ok_or_else(|| "launch context not found".to_string())?;
         let (loaded, snapshot) =
             Self::load_installed_wasm(opened, &installed, &workspace_root, || {
-                crate::host::wasm_view::StateStore::persistent(wasm_state_path(
-                    &plugin_id,
+                crate::host::wasm_state::StateStore::installed(
+                    &crate::config::config_dir(),
+                    &installed,
                     &workspace_root,
-                ))
+                    &context_root,
+                )
                 .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))
             })?;
         self.open_wasm_view_instance(WasmViewInstanceSpec {
@@ -1649,7 +1660,7 @@ impl PlexiApp {
         opened: crate::host::plugin_admission::OpenedBy,
         installed: &crate::app::registry::InstalledPlugin,
         workspace_root: &std::path::Path,
-        state: impl FnOnce() -> Result<crate::host::wasm_view::StateStore, String>,
+        state: impl FnOnce() -> Result<crate::host::wasm_state::StateStore, String>,
     ) -> Result<(LoadedWasm, crate::host::wasm_view::StateSnapshot), String> {
         use crate::app::permissions::{Capability, PermissionStore};
         use crate::host::wasm_view::{Grants, WasmView};
@@ -1687,7 +1698,7 @@ impl PlexiApp {
             ));
         }
         let config_dir = crate::config::config_dir();
-        let store = state()?;
+        let mut store = state()?;
         let snapshot = store.snapshot();
         // Capability rows are planned inside the admitted start and written
         // only once the component starts, so a refused or failed start keeps
@@ -1852,7 +1863,7 @@ impl PlexiApp {
                 "The component no longer belongs to the plugin that opened this pane.".into(),
             );
         }
-        let (state, persistent) = runtime.state_for_reload();
+        let (mut state, persistent) = runtime.state_for_reload()?;
         let (loaded, snapshot) = if persistent {
             let installed = resolved
                 .installed
@@ -5115,44 +5126,6 @@ fn wasm_runtime_capabilities_from_permissions(
     caps
 }
 
-fn wasm_state_path(plugin_id: &str, workspace_root: &std::path::Path) -> PathBuf {
-    wasm_state_path_in_profile(&crate::config::config_dir(), plugin_id, workspace_root)
-}
-
-fn wasm_state_path_in_profile(
-    profile_dir: &std::path::Path,
-    plugin_id: &str,
-    workspace_root: &std::path::Path,
-) -> PathBuf {
-    profile_dir
-        .join("wasm-state")
-        .join(sanitize_wasm_path_component(plugin_id))
-        .join(format!(
-            "{}.json",
-            sanitize_wasm_path_component(&workspace_root.display().to_string())
-        ))
-}
-
-/// A bare `.wasm` launched without a manifest is identified by its file
-/// name, and that id is its permission principal and state key. Rewriting the
-/// name would let two files share one id and so one set of grants, so a name
-/// that is not a valid plugin id is refused instead (stint 1344).
-fn sanitize_wasm_path_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        "root".to_string()
-    } else {
-        out
-    }
-}
-
 /// What a worker's admission decided before the spawn.
 pub(crate) struct WorkerAttribution {
     /// Display attribution. It grants nothing.
@@ -5247,7 +5220,8 @@ mod tests {
     }
     use crate::app::permissions::PluginPermissions;
     use crate::app::registry::PluginRegistry;
-    use crate::host::wasm_view::{StateSnapshot, StateStore, WasmView};
+    use crate::host::wasm_state::StateStore;
+    use crate::host::wasm_view::{StateSnapshot, WasmView};
     use crate::testing::HostHarness;
 
     /// Stint 1440: a launch-failed tile beside a focused pane splits through
@@ -5326,7 +5300,7 @@ mod tests {
     /// with. Snapshot is taken before the store moves into the plugin, mirroring the
     /// production launch path.
     fn load_counter() -> (WasmView, StateSnapshot) {
-        let store = StateStore::ephemeral();
+        let mut store = StateStore::ephemeral();
         let snapshot = store.snapshot();
         let app = WasmView::load_ephemeral_run("counter-pane", &counter_fixture(), store)
             .expect("load counter fixture");
@@ -5411,6 +5385,63 @@ mod tests {
     #[test]
     fn installed_wasm_manifest_timer_arms() {
         installed_wasm_timer_case(true);
+    }
+
+    /// Stint 1400: an installed native WASM launch moves nothing. The
+    /// profile's old file is copied into the user-data tier and left as it was.
+    #[test]
+    fn installed_wasm_launch_copies_old_state_into_the_user_data_tier() {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        let mut h = HostHarness::new();
+        let apps = tempfile::tempdir().expect("apps");
+        let plugin_dir = apps.path().join("sysmon");
+        std::fs::create_dir(&plugin_dir).expect("plugin dir");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(root.join("plugins/wasm-poc/sysmon/manifest.toml"))
+            .expect("sysmon manifest")
+            .replace("../../../target/wasm32-wasip1/release/sysmon.wasm", "sysmon.wasm");
+        std::fs::write(plugin_dir.join("manifest.toml"), manifest).expect("manifest");
+        std::fs::copy(
+            root.join("tests/wasm-fixtures/sysmon.wasm"),
+            plugin_dir.join("sysmon.wasm"),
+        )
+        .expect("installed entry");
+        h.trust_plugin_folder(apps.path());
+        let installed = PluginRegistry::load_with_global(apps.path(), apps.path())
+            .get("com.plexi.sysmon")
+            .expect("installed sysmon")
+            .clone();
+        let workspace_root = h.workspace_root();
+        let old = crate::host::wasm_state::legacy_state_path(
+            &crate::config::config_dir(),
+            "com.plexi.sysmon",
+            &workspace_root,
+        );
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        // 7000 as the little-endian bytes sysmon writes, in the old shape.
+        let original = br#"{"poll_interval_ms":[88,27,0,0]}"#;
+        std::fs::write(&old, original).unwrap();
+
+        h.app
+            .open_installed_wasm_view_pane(
+                0,
+                crate::host::plugin_admission::OpenedBy::Id,
+                installed,
+                workspace_root,
+                None,
+                Vec::new(),
+            )
+            .expect("launch");
+
+        let new = crate::config::shared_dir().join("app_states/com.plexi.sysmon.json");
+        let copied: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(new).expect("copied state")).unwrap();
+        assert_eq!(
+            copied,
+            serde_json::json!({"poll_interval_ms": {"$plexi_bytes": "WBsAAA=="}})
+        );
+        assert_eq!(std::fs::read(old).unwrap(), original);
     }
 
     fn restore_wasm_timer_case(fixture: &str, requires_review: bool, manifest_case: &str) {

@@ -2690,7 +2690,8 @@ mod tests {
         ButtonNode, CanvasNode, CanvasRect, CanvasText, ColumnNode, FooterKeyEntry, FooterKeysNode,
         RowNode, SpaceNode, SurfaceHeaderNode, SurfaceNode, TextInputNode, TextNode,
     };
-    use crate::host::wasm_view::{InputEvent, StateSnapshot, StateStore, SystemStats, WasmView};
+    use crate::host::wasm_state::StateStore;
+    use crate::host::wasm_view::{InputEvent, StateSnapshot, SystemStats, WasmView};
 
     /// Stint 1600: a pointer click on a node means exactly what activating
     /// its ref means. Each case is one interactive kind, clicked by a real

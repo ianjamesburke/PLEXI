@@ -19,8 +19,9 @@ pub(crate) mod admission;
 pub(crate) mod list_input;
 
 use crate::host::guest_text;
+use crate::host::wasm_state::StateStore;
 use plexi_host_model::picker::RowKey;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Engine, Store};
@@ -233,117 +234,6 @@ impl Grants {
             ids.push("audio.playback".to_string());
         }
         ids
-    }
-}
-
-// ─── State store (G5) ──────────────────────────────────────────────────────
-//
-// Host-owned key/value store backing the `host-state` import. Persistent
-// stores write the full map to a per-namespace JSON file on every mutation;
-// ephemeral stores (e.g. `plexi run`) keep the map in memory only.
-
-pub struct StateStore {
-    data: HashMap<String, Vec<u8>>,
-    path: Option<PathBuf>,
-}
-
-impl StateStore {
-    pub fn ephemeral() -> Self {
-        StateStore {
-            data: HashMap::new(),
-            path: None,
-        }
-    }
-
-    /// Open (or create) a persistent store at `path`. Existing contents are
-    /// loaded; a missing file starts empty.
-    pub fn persistent(path: PathBuf) -> std::io::Result<Self> {
-        let data = if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            let parsed: HashMap<String, Vec<u8>> =
-                serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-            log::info!(
-                "{}",
-                Self::format_load_trace(&path, Some((bytes.len(), parsed.len())))
-            );
-            parsed
-        } else {
-            log::info!("{}", Self::format_load_trace(&path, None));
-            HashMap::new()
-        };
-        Ok(StateStore {
-            data,
-            path: Some(path),
-        })
-    }
-
-    pub(crate) fn format_load_trace(path: &Path, hit: Option<(usize, usize)>) -> String {
-        match hit {
-            Some((bytes, entries)) => format!(
-                "wasm_state: loaded state scope=context bytes={bytes} entries={entries} from {}",
-                path.display()
-            ),
-            None => format!(
-                "wasm_state: no state found for scope=context at {} (fallback=none)",
-                path.display()
-            ),
-        }
-    }
-
-    pub(crate) fn format_persist_trace(path: &Path, bytes: usize, replaced: bool) -> String {
-        format!(
-            "wasm_state: persisted state scope=context bytes={bytes} replaced={replaced} to {}",
-            path.display()
-        )
-    }
-
-    fn persist(&self) -> Result<(), String> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let replaced = path.exists();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let bytes = serde_json::to_vec(&self.data).map_err(|e| e.to_string())?;
-        std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
-        log::info!(
-            "{}",
-            Self::format_persist_trace(path, bytes.len(), replaced)
-        );
-        Ok(())
-    }
-
-    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.data.get(key).cloned()
-    }
-
-    pub fn set(&mut self, key: String, value: Vec<u8>) -> Result<(), String> {
-        self.data.insert(key, value);
-        self.persist()
-    }
-
-    pub fn delete(&mut self, key: &str) -> Result<(), String> {
-        self.data.remove(key);
-        self.persist()
-    }
-
-    pub fn list_prefix(&self, prefix: &str) -> Vec<String> {
-        self.data
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect()
-    }
-
-    pub fn snapshot(&self) -> StateSnapshot {
-        StateSnapshot {
-            entries: self
-                .data
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        }
     }
 }
 
@@ -1182,15 +1072,14 @@ impl WasmView {
         self.last_admitted_view.as_ref()
     }
 
-    pub(crate) fn state_for_reload(&self) -> (StateStore, bool) {
+    pub(crate) fn state_for_reload(&self) -> Result<(StateStore, bool), String> {
         let state = &self.store.data().state;
-        (
-            StateStore {
-                data: state.data.clone(),
-                path: state.path.clone(),
-            },
-            state.path.is_some(),
-        )
+        Ok((state.reopen()?, state.is_persistent()))
+    }
+
+    /// Context-scoped state follows the pane's live context root.
+    pub(crate) fn set_context_root(&mut self, root: &Path) {
+        self.store.data_mut().state.retarget(root);
     }
 
     /// Pull one buffer of output samples from the guest's RT `process-output`
@@ -1293,7 +1182,7 @@ impl WasmView {
     /// a short `/tmp` directory: a temp config dir overflows `SUN_LEN`.
     #[cfg(test)]
     pub fn open_binary_pipe_for_test(&mut self, id: &str) -> Result<u32, String> {
-        let dir = PathBuf::from("/tmp").join(format!("plwv{}", std::process::id()));
+        let dir = Path::new("/tmp").join(format!("plwv{}", std::process::id()));
         self.store.data_mut().pipes = crate::host::typed_pipes::TypedPipeRegistry::new(dir);
         pipes::Host::open(
             self.store.data_mut(),
@@ -2278,11 +2167,14 @@ fn fs_main() -> @location(0) vec4<f32> { return u.color; }
     // timer at the persisted 5000ms interval.
     #[test]
     fn g5_state_persists_across_reload() -> wasmtime::Result<()> {
-        let path = std::env::temp_dir().join(format!("plexi-wasm-g5-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let root = tempfile::tempdir()?;
+        let open = || {
+            StateStore::open("sysmon-g5", crate::host::state_scope::StateScope::Context, root.path())
+                .map_err(wasmtime::Error::msg)
+        };
 
         {
-            let store = StateStore::persistent(path.clone())?;
+            let store = open()?;
             let mut app = WasmView::load_ephemeral_run("sysmon-g5", &fixture(), store)?;
             app.init(&empty_snapshot(), (400.0, 300.0), &[])?;
             // default 2000ms + 3 x 1000ms = 5000ms
@@ -2291,7 +2183,7 @@ fn fs_main() -> @location(0) vec4<f32> { return u.color; }
             }
         }
 
-        let store = StateStore::persistent(path.clone())?;
+        let mut store = open()?;
         let snapshot = store.snapshot();
         let mut reloaded = WasmView::load_ephemeral_run("sysmon-g5-reload", &fixture(), store)?;
         let startup = reloaded.init(&snapshot, (400.0, 300.0), &[])?;
@@ -2302,70 +2194,6 @@ fn fs_main() -> @location(0) vec4<f32> { return u.color; }
             "reloaded plugin should start its poll timer at the persisted 5000ms interval"
         );
 
-        let _ = std::fs::remove_file(&path);
-        Ok(())
-    }
-
-    #[test]
-    fn state_store_traces_load_miss_hit_and_persist_replacement() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("sysmon").join("workspace.json");
-
-        assert_eq!(
-            StateStore::format_load_trace(&path, None),
-            format!(
-                "wasm_state: no state found for scope=context at {} (fallback=none)",
-                path.display()
-            )
-        );
-        assert!(
-            !StateStore::format_load_trace(&path, None).contains('\n'),
-            "load miss trace must be one line"
-        );
-
-        let mut store = StateStore::persistent(path.clone())?;
-        assert!(store.snapshot().entries.is_empty());
-        assert!(
-            !path.exists(),
-            "opening a missing store does not create a file"
-        );
-
-        store.set("interval".to_string(), b"5000".to_vec()).unwrap();
-        let first_bytes = std::fs::read(&path)?;
-        assert_eq!(
-            StateStore::format_persist_trace(&path, first_bytes.len(), false),
-            format!(
-                "wasm_state: persisted state scope=context bytes={} replaced=false to {}",
-                first_bytes.len(),
-                path.display()
-            )
-        );
-
-        store.set("interval".to_string(), b"6000".to_vec()).unwrap();
-        let second_bytes = std::fs::read(&path)?;
-        assert_eq!(
-            StateStore::format_persist_trace(&path, second_bytes.len(), true),
-            format!(
-                "wasm_state: persisted state scope=context bytes={} replaced=true to {}",
-                second_bytes.len(),
-                path.display()
-            )
-        );
-        assert!(
-            !StateStore::format_persist_trace(&path, second_bytes.len(), true).contains('\n'),
-            "persist trace must be one line"
-        );
-
-        let reloaded = StateStore::persistent(path.clone())?;
-        assert_eq!(reloaded.get("interval").as_deref(), Some(&b"6000"[..]));
-        assert_eq!(
-            StateStore::format_load_trace(&path, Some((second_bytes.len(), 1))),
-            format!(
-                "wasm_state: loaded state scope=context bytes={} entries=1 from {}",
-                second_bytes.len(),
-                path.display()
-            )
-        );
         Ok(())
     }
 }

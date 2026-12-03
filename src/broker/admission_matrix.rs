@@ -1483,7 +1483,8 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
     use crate::app::permissions::PermissionStore;
     use crate::host::wasm_pane::{SysinfoStats, WasmHostEffect, WasmPane};
     use crate::host::wasm_view::bindings::plexi::platform::types::ToolCallEvent;
-    use crate::host::wasm_view::{InputEvent, StateStore, WasmView};
+    use crate::host::wasm_state::StateStore;
+    use crate::host::wasm_view::{InputEvent, WasmView};
     use serde_json::json;
 
     const PLUGIN: &str = "matrix.wasm-write";
@@ -1503,7 +1504,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         );
         // The DAW requests its unrelated picker capability during init.
         granted.insert("fs.pick".into());
-        let state = StateStore::ephemeral();
+        let mut state = StateStore::ephemeral();
         let app = WasmView::load_ephemeral_run(PLUGIN, &component, StateStore::ephemeral())?;
         let mut pane = WasmPane::new(app, Box::new(SysinfoStats::new()))
             .with_remembered_capabilities(ws.clone(), PermissionStore::default(), granted, blocked);

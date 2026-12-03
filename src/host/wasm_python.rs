@@ -51,7 +51,9 @@ use super::wasm_view::bindings::plexi::platform::types::{
 };
 use super::wasm_view::{Alignment, Justify, ListSelections};
 #[cfg(test)]
-use super::wasm_view::{Effect, Grants, StateStore, WasmView};
+use super::wasm_state::StateStore;
+#[cfg(test)]
+use super::wasm_view::{Effect, Grants, WasmView};
 
 struct InputState {
     bytes: VecDeque<u8>,
