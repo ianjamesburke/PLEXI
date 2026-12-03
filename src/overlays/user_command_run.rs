@@ -407,6 +407,21 @@ impl UserCommandRun {
             frame.pane = FramePane::Known(pane);
         }
     }
+
+    /// The step the run waits on, for its progress toast.
+    fn progress(&self) -> crate::ui::command_toast::CommandRunning {
+        let (step, command) = self.frames.last().map_or_else(Default::default, |frame| {
+            (
+                format!("{}/{}", frame.next + 1, frame.steps.len()),
+                frame.current.clone().unwrap_or_default(),
+            )
+        });
+        crate::ui::command_toast::CommandRunning {
+            name: self.command.name.clone(),
+            step,
+            command,
+        }
+    }
 }
 
 impl PlexiApp {
@@ -422,6 +437,14 @@ impl PlexiApp {
         if let Some(parked) = self.advance_user_command_run(run, None) {
             self.user_command_runs.push(parked);
         }
+    }
+
+    /// Every run waiting on a step, for the progress toast.
+    pub(crate) fn running_user_commands(&self) -> Vec<crate::ui::command_toast::CommandRunning> {
+        self.user_command_runs
+            .iter()
+            .map(UserCommandRun::progress)
+            .collect()
     }
 
     /// Resume every run whose parked step has ended. Called from `App::logic`.
@@ -489,6 +512,13 @@ impl PlexiApp {
                 Some(HostStepOutcome::Exited(step)) => Some(step),
                 Some(HostStepOutcome::Running(parked)) => {
                     run.parked = Some(parked);
+                    let progress = run.progress();
+                    log::info!(
+                        "user_command: progress toast running name={:?} step={}",
+                        progress.name,
+                        progress.step
+                    );
+                    self.ctx.request_repaint();
                     return Some(run);
                 }
                 Some(HostStepOutcome::Nested { steps, pane }) => {
@@ -528,9 +558,10 @@ impl PlexiApp {
         }
     }
 
-    /// The one sink for a finished palette-launched run. A failure, at any
-    /// step, writes one `error` record and raises one sticky failure toast
-    /// and one attention entry, whatever the command.
+    /// The one sink for a finished palette-launched run, and the only place
+    /// its toast ends: a success raises the finished toast; a failure, at
+    /// any step, writes one `error` record and raises one failure toast and
+    /// one attention entry, whatever the command.
     pub(crate) fn finish_user_command_run(&mut self, name: &str, report: &StepRunReport) {
         if report.exit_code == 0 {
             log::info!(
@@ -538,6 +569,16 @@ impl PlexiApp {
                 report.completed_steps,
                 report.total_steps
             );
+            self.command_toasts
+                .record_finished(crate::ui::command_toast::CommandFinished {
+                    name: name.to_string(),
+                    summary: crate::ui::text::format_count_plural(
+                        report.total_steps,
+                        "step",
+                        "steps",
+                    ),
+                });
+            self.ctx.request_repaint();
             return;
         }
         let step = report
@@ -553,7 +594,7 @@ impl PlexiApp {
             report.total_steps,
             report.exit_code
         );
-        let failure = crate::ui::command_failure::CommandFailure {
+        let failure = crate::ui::command_toast::CommandFailure {
             name: name.to_string(),
             step: format!("{step}/{}", report.total_steps),
             command: rendered.to_string(),
@@ -561,7 +602,7 @@ impl PlexiApp {
             reason: reason.to_string(),
         };
         self.notify_command_refused(name, &format!("Step {} failed: {reason}", failure.step));
-        self.command_failure_toasts.record(failure);
+        self.command_toasts.record_failure(failure);
         self.ctx.request_repaint();
     }
 }

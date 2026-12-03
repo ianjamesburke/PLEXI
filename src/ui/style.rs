@@ -349,7 +349,7 @@ const _: () =
 pub const TOAST_DWELL_UNDO: std::time::Duration = std::time::Duration::from_secs(4);
 pub const TOAST_DWELL_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 pub const TOAST_DWELL_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
-// The countdown ring a timed toast shows its dwell with (`toast::CountdownRing`).
+// The countdown ring a timed toast shows its dwell with (`toast::ToastRing`).
 pub const TOAST_RING_RADIUS: f32 = 9.0;
 pub const TOAST_RING_STROKE: f32 = 2.0;
 

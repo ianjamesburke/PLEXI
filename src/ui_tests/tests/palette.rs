@@ -2291,12 +2291,19 @@ fn screenshot_command_failure_toast() {
     h.with_app_mut(|app| {
         app.queue_user_command_with_args("worktree", None, vec!["pee poo".into()]);
     });
-    h.run_steps(3);
+    // The branch name is refused by the checkout worker, a pass later.
+    let start = std::time::Instant::now();
+    while !failure_toast_up(&h) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the run never failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
     // Spend part of the dwell so the ring shows a drained arc.
-    h.with_app_mut(|app| {
-        app.command_failure_toasts
-            .age(std::time::Duration::from_secs(2))
-    });
+    h.with_app_mut(|app| app.command_toasts.age(std::time::Duration::from_secs(2)));
     h.run_steps(1);
     // Park the pointer on the toast's padding: hovering pauses the dwell, so
     // a slow frame cannot expire the toast before the captures.
@@ -2331,13 +2338,13 @@ fn screenshot_command_failure_toast() {
     let reports = crate::ui::layout_report::snapshot(&h.harness().ctx);
     let violations: Vec<String> = reports
         .iter()
-        .filter(|report| report.surface == "command_failure_toast")
+        .filter(|report| report.surface == "command_toast")
         .flat_map(|report| report.violations())
         .collect();
     assert!(
         reports
             .iter()
-            .any(|report| report.surface == "command_failure_toast"),
+            .any(|report| report.surface == "command_toast"),
         "the toast reports its layout"
     );
     assert!(violations.is_empty(), "{violations:#?}");
@@ -2368,14 +2375,130 @@ fn screenshot_command_failure_toast() {
 fn failure_toast_rect(h: &mut PlexiUiHarness) -> egui::Rect {
     h.harness()
         .ctx
-        .memory(|m| m.area_rect(egui::Id::new("command_failures")))
+        .memory(|m| m.area_rect(egui::Id::new("command_toasts")))
         .expect("the failure toast is up")
+}
+
+/// A git repository at `root` whose `wtp` checkouts land inside it.
+fn init_worktree_repo(root: &std::path::Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "alpha"]);
+    std::fs::write(
+        root.join(".wtp.yml"),
+        "version: \"1.0\"\ndefaults:\n  base_dir: worktrees\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), "worktrees/\n.plexi*/\n").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ]);
+}
+
+fn command_toast_violations(h: &mut PlexiUiHarness) -> Vec<String> {
+    let reports = crate::ui::layout_report::snapshot(&h.harness().ctx);
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.surface == "command_toast"),
+        "the toast reports its layout"
+    );
+    reports
+        .iter()
+        .filter(|report| report.surface == "command_toast")
+        .flat_map(|report| report.violations())
+        .collect()
+}
+
+/// Stint 1960: the `worktree` command run from the palette shows a spinner
+/// row naming the step while its checkout is prepared, then a finished row
+/// with a countdown ring: the same compact bar as the failure toast.
+#[test]
+fn screenshot_command_progress_toast() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let root = root_context_in_workspace(&mut h);
+    init_worktree_repo(&root);
+    let dir = root.join(crate::config::workspace_channel_dir());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("commands.toml"),
+        "[commands.worktree]\nargs = [\"branch\"]\nsteps = [\"pane new --worktree $1 -n $1\", \"pane focus $1\"]\n",
+    )
+    .unwrap();
+    let invoker = add_focused_pane(&mut h);
+    let release = crate::app::launch_checkout::probes::hold_next_preparation();
+    h.with_app_mut(|app| {
+        app.queue_user_command_with_args("worktree", None, vec!["fix-toast".into()]);
+    });
+    h.run_steps(3);
+    let texts = painted_texts(&mut h);
+    for label in [
+        "worktree \u{b7} step 1/2",
+        "pane new --worktree fix-toast -n fix-toast",
+    ] {
+        assert!(
+            texts.iter().any(|(_, text)| text == label),
+            "{label:?} painted: {texts:#?}"
+        );
+    }
+    assert_eq!(h.harness().query_all_by_label("Running").count(), 1);
+    assert_eq!(h.harness().query_all_by_label("Dismiss").count(), 0);
+    let violations = command_toast_violations(&mut h);
+    assert!(violations.is_empty(), "{violations:#?}");
+    h.save_screenshot(&evidence_png!("_running"))
+        .expect("command progress toast running");
+
+    drop(release);
+    let limit = crate::testing::load_aware_timeout(std::time::Duration::from_secs(60));
+    let start = std::time::Instant::now();
+    while h.with_app(|app| app.command_toasts.finished("worktree").is_none()) {
+        assert!(start.elapsed() < limit, "the run never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    let texts = painted_texts(&mut h);
+    for label in ["worktree \u{b7} finished", "2 steps"] {
+        assert!(
+            texts.iter().any(|(_, text)| text == label),
+            "{label:?} painted: {texts:#?}"
+        );
+    }
+    assert_eq!(h.harness().query_all_by_label("Running").count(), 0);
+    assert_eq!(h.harness().query_all_by_label("Dismiss").count(), 1);
+    let violations = command_toast_violations(&mut h);
+    assert!(violations.is_empty(), "{violations:#?}");
+    h.save_screenshot(&evidence_png!("_finished"))
+        .expect("command progress toast finished");
+    h.with_app_mut(|app| {
+        let pane = app.focused_pane_id().expect("the new pane");
+        assert_ne!(pane, invoker, "the run ends on the new pane");
+        app.close_pane_by_id(pane);
+    });
 }
 
 fn record_worktree_failure(h: &mut PlexiUiHarness) {
     h.with_app_mut(|app| {
-        app.command_failure_toasts
-            .record(crate::ui::command_failure::CommandFailure {
+        app.command_toasts
+            .record_failure(crate::ui::command_toast::CommandFailure {
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
@@ -2387,7 +2510,7 @@ fn record_worktree_failure(h: &mut PlexiUiHarness) {
 }
 
 fn failure_toast_up(h: &PlexiUiHarness) -> bool {
-    h.with_app(|app| app.command_failure_toasts.get("worktree").is_some())
+    h.with_app(|app| app.command_toasts.get("worktree").is_some())
 }
 
 /// Stint 1967: the failure toast leaves on its own after its dwell of
@@ -2402,7 +2525,7 @@ fn command_failure_toast_expires_holds_on_hover_and_dismisses_from_the_ring() {
 
     record_worktree_failure(&mut h);
     assert!(failure_toast_up(&h));
-    h.with_app_mut(|app| app.command_failure_toasts.age(past_dwell));
+    h.with_app_mut(|app| app.command_toasts.age(past_dwell));
     h.run_steps(1);
     assert!(
         !failure_toast_up(&h),
@@ -2421,7 +2544,7 @@ fn command_failure_toast_expires_holds_on_hover_and_dismisses_from_the_ring() {
     record_worktree_failure(&mut h);
     h.harness().get_by_label("Copy error").hover();
     h.run_steps(2);
-    h.with_app_mut(|app| app.command_failure_toasts.age(past_dwell));
+    h.with_app_mut(|app| app.command_toasts.age(past_dwell));
     h.run_steps(2);
     assert!(failure_toast_up(&h), "hovered time does not count down");
 

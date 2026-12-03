@@ -4551,6 +4551,10 @@ default = true
         h.focus_pane(pane);
         let panes_before = h.app.windows[0].panes.len();
         run_worktree_command(&mut h, "pee poo");
+        // The branch name is refused by the checkout worker, a pass later.
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
         assert!(h.app.user_command_runs.is_empty(), "the run finished");
         assert_eq!(h.app.windows[0].panes.len(), panes_before, "no pane opened");
         let records = capture.records();
@@ -4583,9 +4587,13 @@ default = true
         let pane = h.add_test_pane();
         h.focus_pane(pane);
         run_worktree_command(&mut h, "pee poo");
+        // The branch name is refused by the checkout worker, a pass later.
+        frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+            h.app.user_command_runs.is_empty()
+        });
         assert_eq!(
-            h.app.command_failure_toasts.get("worktree"),
-            Some(&crate::ui::command_failure::CommandFailure {
+            h.app.command_toasts.get("worktree"),
+            Some(&crate::ui::command_toast::CommandFailure {
                 name: "worktree".into(),
                 step: "1/2".into(),
                 command: "pane new --worktree 'pee poo' -n 'pee poo'".into(),
@@ -4593,12 +4601,18 @@ default = true
                 reason: "'pee poo' is not a valid branch name: it contains a space.".into(),
             })
         );
+        assert!(
+            h.app.command_toasts.finished("worktree").is_none(),
+            "a failed run has no second toast (stint 1960)"
+        );
+        assert!(h.app.running_user_commands().is_empty());
     }
 
     /// Stint 1957: a successful `worktree feature/x` run ends on the new pane
-    /// with no toast and no `error` record.
+    /// with no failure toast and no `error` record; stint 1960 gives it the
+    /// finished toast instead.
     #[test]
-    fn a_successful_worktree_run_ends_on_the_new_pane_without_a_toast() {
+    fn a_successful_worktree_run_ends_on_the_new_pane_with_a_finished_toast() {
         let mut h = crate::testing::HostHarness::new();
         init_workspace_repo(&h);
         let pane = h.add_test_pane();
@@ -4609,7 +4623,18 @@ default = true
         frames_until(&mut h, std::time::Duration::from_secs(60), |h| {
             h.app.user_command_runs.is_empty()
         });
-        assert!(h.app.command_failure_toasts.is_empty(), "no toast on success");
+        assert!(
+            h.app.command_toasts.get("worktree").is_none(),
+            "no failure toast on success"
+        );
+        assert_eq!(
+            h.app
+                .command_toasts
+                .finished("worktree")
+                .map(|done| done.summary.as_str()),
+            Some("2 steps"),
+            "one finished toast (stint 1960)"
+        );
         let errors: Vec<_> = capture
             .records()
             .into_iter()
@@ -4668,6 +4693,15 @@ default = true
         run_worktree_command(&mut h, &branch);
         assert_eq!(h.app.user_command_runs.len(), 1, "the run is in flight");
         assert_eq!(
+            h.app.running_user_commands(),
+            [crate::ui::command_toast::CommandRunning {
+                name: "worktree".into(),
+                step: "1/2".into(),
+                command: format!("pane new --worktree {branch} -n {branch}"),
+            }],
+            "the progress toast names the step it waits on"
+        );
+        assert_eq!(
             h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>(),
             before,
             "no pane before its checkout"
@@ -4702,7 +4736,7 @@ default = true
         frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
             h.app.user_command_runs.is_empty()
         });
-        let failure = h.app.command_failure_toasts.get("slow").expect("a toast");
+        let failure = h.app.command_toasts.get("slow").expect("a toast");
         assert_eq!((failure.step.as_str(), failure.exit), ("1/2", 3));
         assert_eq!(failure.reason, "disk is full");
     }

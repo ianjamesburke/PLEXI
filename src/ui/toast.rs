@@ -291,51 +291,81 @@ impl ProgressDots {
     }
 }
 
-/// A timed toast's countdown: a ring that drains clockwise from twelve
-/// o'clock as the toast's dwell runs out. Hovering it swaps the ring for an X,
-/// and a click on it dismisses the toast. It never takes keyboard focus.
-pub(crate) struct CountdownRing {
-    remaining: f32,
+/// The ring on a toast's trailing edge, in one of two modes. As a countdown
+/// it drains clockwise from twelve o'clock as the toast's dwell runs out;
+/// hovering it swaps the ring for an X, and a click dismisses the toast. As a
+/// spinner a fixed arc turns from `phase`, for work still running; it is not
+/// a control. Neither mode ever takes keyboard focus.
+pub(crate) struct ToastRing {
+    /// The arc's length as a share of the circle.
+    sweep: f32,
+    /// Where the arc starts, as a share of a turn clockwise from twelve.
+    start: f32,
+    dismiss: bool,
 }
 
 /// cod-close in the bundled JetBrainsMono Nerd Font.
 const CODICON_CLOSE: char = '\u{ea76}';
 
-impl CountdownRing {
+/// The share of the circle a spinner's arc covers.
+const SPINNER_SWEEP: f32 = 0.3;
+
+impl ToastRing {
     /// The square the ring occupies: the minimum hit target of a toast action.
     pub(crate) const SIZE: f32 = style::BUTTON_H_MD;
 
     /// `remaining` is the share of the dwell left: 1.0 full, 0.0 spent.
-    pub(crate) fn new(remaining: f32) -> Self {
+    pub(crate) fn countdown(remaining: f32) -> Self {
         Self {
-            remaining: remaining.clamp(0.0, 1.0),
+            sweep: remaining.clamp(0.0, 1.0),
+            start: 0.0,
+            dismiss: true,
         }
     }
 
-    /// Paint the ring on the toast's `surface`. `clicked()` on the response is
-    /// the dismissal.
+    /// A spinner whose arc starts `phase` of a turn past twelve o'clock.
+    pub(crate) fn spinner(phase: f32) -> Self {
+        Self {
+            sweep: SPINNER_SWEEP,
+            start: phase.rem_euclid(1.0),
+            dismiss: false,
+        }
+    }
+
+    /// Paint the ring on the toast's `surface`. For a countdown, `clicked()`
+    /// on the response is the dismissal.
     pub(crate) fn show(
         self,
         ui: &mut egui::Ui,
         colors: &Colors,
         surface: egui::Color32,
     ) -> egui::Response {
-        let response = ui
-            .add(
-                crate::ui::button::KitButton::new("", colors)
-                    .kind(crate::ui::button::ButtonKind::Ghost)
-                    .compact()
-                    .surface(surface)
-                    .focusable(false)
-                    .min_size(egui::Vec2::splat(Self::SIZE)),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Dismiss")
-        });
+        let response = if self.dismiss {
+            let response = ui
+                .add(
+                    crate::ui::button::KitButton::new("", colors)
+                        .kind(crate::ui::button::ButtonKind::Ghost)
+                        .compact()
+                        .surface(surface)
+                        .focusable(false)
+                        .min_size(egui::Vec2::splat(Self::SIZE)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Dismiss")
+            });
+            response
+        } else {
+            let (_, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(Self::SIZE), egui::Sense::hover());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Running")
+            });
+            response
+        };
         let painter = ui.painter();
         let center = response.rect.center();
-        if response.hovered() {
+        if self.dismiss && response.hovered() {
             let fill = crate::ui::foreground::Surface::over(surface, colors.bg_hover);
             crate::ui::snap::glyph_ink_centered(
                 painter,
@@ -352,16 +382,22 @@ impl CountdownRing {
             style::TOAST_RING_RADIUS,
             egui::Stroke::new(style::TOAST_RING_STROKE, colors.border),
         );
-        let arc = fill.foreground(colors.text_dim, crate::ui::foreground::Role::ControlMark);
-        let sweep = self.remaining * std::f32::consts::TAU;
-        let segments = (self.remaining * 48.0).ceil().max(1.0) as usize;
+        let ink = if self.dismiss {
+            colors.text_dim
+        } else {
+            colors.accent
+        };
+        let arc = fill.foreground(ink, crate::ui::foreground::Role::ControlMark);
+        let sweep = self.sweep * std::f32::consts::TAU;
+        let from = -std::f32::consts::FRAC_PI_2 + self.start * std::f32::consts::TAU;
+        let segments = (self.sweep * 48.0).ceil().max(1.0) as usize;
         let points: Vec<egui::Pos2> = (0..=segments)
             .map(|i| {
-                let angle = -std::f32::consts::FRAC_PI_2 + sweep * i as f32 / segments as f32;
+                let angle = from + sweep * i as f32 / segments as f32;
                 center + style::TOAST_RING_RADIUS * egui::vec2(angle.cos(), angle.sin())
             })
             .collect();
-        if self.remaining > 0.0 {
+        if self.sweep > 0.0 {
             painter.add(egui::Shape::line(
                 points,
                 egui::Stroke::new(style::TOAST_RING_STROKE, arc),

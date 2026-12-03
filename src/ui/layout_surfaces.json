@@ -459,13 +459,19 @@
       ]
     },
     {
-      "id": "src/ui/command_failure.rs",
+      "id": "src/ui/command_toast.rs",
       "fixture": {
         "file": "src/ui_tests/tests/palette.rs",
         "test": "screenshot_command_failure_toast"
       },
-      "states": "A palette-launched saved command failed at a step; ring drained part way; ring hovered",
-      "minimum": "One row: mark, name and step, elided reason, then whole Copy error and ring; actions drop below the text when the inline minimum does not fit"
+      "additional_fixtures": [
+        {
+          "file": "src/ui_tests/tests/palette.rs",
+          "test": "screenshot_command_progress_toast"
+        }
+      ],
+      "states": "A palette-launched saved command running (spinner), finished (countdown ring), or failed at a step; ring drained part way; ring hovered",
+      "minimum": "One row per run: mark, name and step or state, elided detail, then whole Copy error (failure only) and ring; actions drop below the text when the inline minimum does not fit"
     },
     {
       "id": "src/ui/plugin_failure.rs",
