@@ -133,7 +133,7 @@ def test_todo_write_error_restores_the_durable_checklist(monkeypatch):
         "states": {"context": unchecked},
     })
     runtime._apply_effects([SetState({"draft": "pane only"})])
-    runtime._handle_key_events({"events": [{"key": "space", "pressed": True}]})
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000beef"))
     assert runtime._module._items() == [{"id": "0000beef", "text": "buy milk", "done": True}]
 
     observed = []
@@ -261,9 +261,8 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
         return update(event)
 
     runtime._module.update = record
-    runtime._dispatch(events.KeyEvent("space"))
-    runtime._dispatch(events.KeyEvent("down"))
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000a"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000b"))
     saves = _find_events(messages, "save_plugin_state")
     assert len(saves) == 2
     assert saves[0]["expected_revision"] == saves[1]["expected_revision"] == "initial"
@@ -281,7 +280,7 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     assert [event.source for event in outcomes] == ["write_error"]
     assert state.get("items") == initial["items"]
 
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000b"))
     retry = _find_events(messages, "save_plugin_state")[-1]
     assert "predecessor_save_id" not in retry
     reply(saves[1], "conflict", initial, 3, "initial", "previous save failed")
@@ -295,8 +294,7 @@ def test_failed_save_does_not_rebase_a_dependent_todo_toggle(monkeypatch):
     assert len(outcomes) == 3
     assert state.get("items") == second_saved["items"]
 
-    runtime._dispatch(events.KeyEvent("up"))
-    runtime._dispatch(events.KeyEvent("space"))
+    runtime._dispatch(events.UiAction(runtime._module.TOGGLE, item_key="0000000a"))
     next_save = _find_events(messages, "save_plugin_state")[-1]
     assert next_save["expected_revision"] == "saved"
     assert next_save["payload"] == _todo(True, True)

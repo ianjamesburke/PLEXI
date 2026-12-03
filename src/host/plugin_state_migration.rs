@@ -14,6 +14,9 @@
 //! - `todo.md` becomes the Todo item list ([`todo_items_from_markdown`]).
 //! - any other `<id>.md` becomes `{"document": "<text>"}`, the exact object the
 //!   host handed that plugin when it read Markdown state.
+//! - when `<id>.json` and `<id>.md` both exist, the newer modification time
+//!   wins (a tie goes to the JSON) and the other is reported as superseded and
+//!   kept only in the backup.
 //! - an existing `plugin_states/<id>.json` wins; the old file stays in the
 //!   backup and is reported as a conflict.
 //! - a file that cannot be read stays in the backup and is reported.
@@ -42,6 +45,8 @@ pub(crate) struct MigrationReport {
     pub(crate) migrated: Vec<String>,
     /// Old files whose target already existed; the target was kept.
     pub(crate) conflicts: Vec<String>,
+    /// Same-stem `.json`/`.md` pairs: (older file skipped, newer file kept).
+    pub(crate) superseded: Vec<(String, String)>,
     /// Old files that could not be read, with the reason.
     pub(crate) unreadable: Vec<(String, String)>,
     /// Where the old folder now lives, when this run moved it.
@@ -72,6 +77,13 @@ pub(crate) fn migrate(plexi_dir: &Path) -> Result<MigrationReport, String> {
             "plugin_state_migration: {}/{OLD_DIR}/{name} not migrated: plugin_states already holds \
              that plugin's state; the old file is kept in the backup",
             plexi_dir.display()
+        );
+    }
+    for (skipped, kept) in &report.superseded {
+        log::warn!(
+            "plugin_state_migration: {dir}/{OLD_DIR}/{skipped} not migrated: {dir}/{OLD_DIR}/{kept} \
+             is newer and was migrated instead; the older file is kept in the backup",
+            dir = plexi_dir.display()
         );
     }
     for (name, reason) in &report.unreadable {
@@ -113,10 +125,36 @@ fn migrate_locked(plexi_dir: &Path, old: &Path) -> Result<MigrationReport, Strin
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.'))
         .collect();
-    // JSON before Markdown, so a plugin with both keeps its JSON.
+    // JSON before Markdown, so a tie keeps the JSON.
     names.sort_by_key(|name| (!name.ends_with(".json"), name.clone()));
 
     let mut report = MigrationReport::default();
+    // A plugin with both `<id>.json` and `<id>.md` keeps whichever was written last.
+    let mut skipped = std::collections::HashSet::new();
+    for name in &names {
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let markdown = format!("{id}.md");
+        if !names.contains(&markdown) {
+            continue;
+        }
+        let modified = |file: &str| {
+            std::fs::metadata(old.join(file))
+                .and_then(|metadata| metadata.modified())
+                .map_err(|error| {
+                    format!("modification time of {}: {error}", old.join(file).display())
+                })
+        };
+        if modified(&markdown)? > modified(name)? {
+            report.superseded.push((name.clone(), markdown));
+            skipped.insert(name.clone());
+        } else {
+            report.superseded.push((markdown.clone(), name.clone()));
+            skipped.insert(markdown);
+        }
+    }
+    names.retain(|name| !skipped.contains(name));
     for name in names {
         let source = old.join(&name);
         let (id, converted) = if let Some(id) = name.strip_suffix(".json") {
@@ -416,6 +454,57 @@ mod tests {
             "- [ ] stale\n",
             "a second backup never overwrites the first"
         );
+    }
+
+    fn set_mtime(path: &Path, seconds: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| {
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_newer_of_a_json_and_markdown_pair_wins_and_the_other_is_reported() {
+        for (json_mtime, md_mtime, winner) in [(1_000, 2_000, "md"), (2_000, 1_000, "json")] {
+            let root = tempfile::tempdir().unwrap();
+            let plexi = root.path().join(".plexi");
+            let old = plexi.join("app_states");
+            fs::create_dir_all(&old).unwrap();
+            fs::write(
+                old.join("todo.json"),
+                br#"{"items":[{"text":"stale json"}]}"#,
+            )
+            .unwrap();
+            fs::write(old.join("todo.md"), "- [ ] live markdown\n").unwrap();
+            set_mtime(&old.join("todo.json"), json_mtime);
+            set_mtime(&old.join("todo.md"), md_mtime);
+
+            let report = migrate(&plexi).unwrap();
+            let migrated = fs::read_to_string(plexi.join("plugin_states/todo.json")).unwrap();
+            if winner == "md" {
+                assert!(migrated.contains("live markdown"), "{migrated}");
+                assert_eq!(
+                    report.superseded,
+                    [("todo.json".to_string(), "todo.md".to_string())]
+                );
+            } else {
+                assert!(migrated.contains("stale json"), "{migrated}");
+                assert_eq!(
+                    report.superseded,
+                    [("todo.md".to_string(), "todo.json".to_string())]
+                );
+            }
+            assert!(report.conflicts.is_empty());
+            assert!(plexi
+                .join("plugin_states/.app_states-backup/todo.json")
+                .exists());
+            assert!(plexi
+                .join("plugin_states/.app_states-backup/todo.md")
+                .exists());
+        }
     }
 
     #[test]

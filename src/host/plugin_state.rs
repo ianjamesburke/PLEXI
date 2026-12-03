@@ -43,7 +43,9 @@ impl std::str::FromStr for Revision {
             .and_then(|digest| URL_SAFE_NO_PAD.decode(digest).ok())
             .and_then(|digest| digest.try_into().ok())
             .map(Self::Present)
-            .ok_or("invalid expected revision. Use the revision from `plexi plugin state get --json`")
+            .ok_or(
+                "invalid expected revision. Use the revision from `plexi plugin state get --json`",
+            )
     }
 }
 
@@ -81,13 +83,15 @@ impl PluginState {
         context_root: &Path,
     ) -> Result<Self, String> {
         let path = state_file(scope, plugin_id, context_root)?;
+        // Scope check first: migration writes, and a symlinked `.plexi` or
+        // `plugin_states` must be refused before anything is written through it.
+        let directory =
+            assert_within_scope(&path, scope, UserDataKind::PluginStates, context_root)?;
         if let Some(plexi_dir) =
             user_data_dir(scope, UserDataKind::PluginStates, context_root).parent()
         {
             super::plugin_state_migration::migrate(plexi_dir)?;
         }
-        let directory =
-            assert_within_scope(&path, scope, UserDataKind::PluginStates, context_root)?;
         Ok(Self {
             path,
             scope,
@@ -430,6 +434,26 @@ pub(crate) mod tests {
             .path()
             .join("plugin_states/test.escape.json")
             .exists());
+    }
+
+    #[test]
+    fn resolve_refuses_a_symlinked_scope_directory_before_migrating() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let plexi = root.path().join(".plexi");
+        fs::create_dir_all(plexi.join("app_states")).unwrap();
+        fs::write(plexi.join("app_states/x.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(outside.path(), plexi.join("plugin_states")).unwrap();
+
+        assert!(PluginState::resolve(StateScope::Context, "x", root.path()).is_err());
+        assert!(
+            fs::read_dir(outside.path()).unwrap().next().is_none(),
+            "nothing may be written through the symlink"
+        );
+        assert!(
+            plexi.join("app_states/x.json").exists(),
+            "the old folder must stay in place"
+        );
     }
 
     #[test]
