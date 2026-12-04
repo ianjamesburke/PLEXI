@@ -159,7 +159,14 @@ pub(crate) fn admit(
         });
     }
     let marks = marks(monitor, subject.plugin_id, &lines);
-    let summary = text(subject, &manifest, &workspace, &lines, &marks, &access);
+    let access_marks = access_marks(monitor, subject.plugin_id, &access);
+    let summary = text(
+        subject,
+        &manifest,
+        &workspace,
+        (&lines, &marks),
+        (&access, &access_marks),
+    );
     let admission = monitor.admit_plugin_card(PluginCard {
         plugin_id: subject.plugin_id,
         requests,
@@ -191,6 +198,8 @@ struct Access {
     /// The request the broker binds: its resource is what "Always allow" on
     /// the capability's own ask stores ([`consent_grant_resource`]).
     input: String,
+    /// The resource its grant binds: net.http's host scope, else none.
+    resource: Option<String>,
     /// What the person reads.
     shown: String,
 }
@@ -213,19 +222,55 @@ fn access_lines(manifest: &crate::app::registry::PluginManifest) -> Vec<Access> 
                 .unwrap_or_default();
             let mut input = serde_json::json!({ "request": "plugin-card" });
             let mut label = format!("{}: {what}", shown(id));
-            if let Some(scope) = resource {
+            if let Some(scope) = &resource {
                 label.push_str(&if scope == "*" {
                     " (any host: the manifest lists none)".to_string()
                 } else {
-                    format!(" ({} and their subdomains)", shown(&scope))
+                    format!(" ({} and their subdomains)", shown(scope))
                 });
-                input["host_scope"] = serde_json::Value::String(scope);
+                input["host_scope"] = serde_json::Value::String(scope.clone());
             }
             Some(Access {
                 capability: id.clone(),
                 input: input.to_string(),
+                resource,
                 shown: label,
             })
+        })
+        .collect()
+}
+
+/// Each capability line's mark, from the plugin's allows of it, live or
+/// lapsed. Its grant binds no package content, so one allowed with the same
+/// resource is unchanged.
+fn access_marks(monitor: &PermissionMonitor, plugin_id: &str, access: &[Access]) -> Vec<Mark> {
+    let store = monitor.grant_store();
+    let allows: Vec<(&str, Option<&str>)> = store
+        .records()
+        .iter()
+        .filter(|row| {
+            row.actor.id() == plugin_id
+                && row.decision == crate::broker::Decision::Allow
+                && row.target_type == TargetType::Capability
+        })
+        .map(|row| (row.target_id.as_str(), row.resource_id.as_deref()))
+        .collect();
+    access
+        .iter()
+        .map(|line| {
+            let mut same = allows
+                .iter()
+                .filter(|(capability, _)| *capability == line.capability);
+            if same
+                .clone()
+                .any(|(_, resource)| *resource == line.resource.as_deref())
+            {
+                Mark::Unchanged
+            } else if same.next().is_some() {
+                Mark::Changed
+            } else {
+                Mark::New
+            }
         })
         .collect()
 }
@@ -273,9 +318,8 @@ fn text(
     subject: &Subject<'_>,
     manifest: &crate::app::registry::PluginManifest,
     workspace: &Path,
-    lines: &[Line],
-    marks: &[Mark],
-    access: &[Access],
+    (lines, marks): (&[Line], &[Mark]),
+    (access, access_marks): (&[Access], &[Mark]),
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
     let mut who = format!(
@@ -294,13 +338,23 @@ fn text(
     }
     let again = marks
         .iter()
+        .chain(access_marks)
         .any(|mark| matches!(mark, Mark::Unchanged | Mark::Changed));
+    // On a returning card every line says how it stands against before.
+    let lead = |mark: &Mark| match mark {
+        Mark::Changed => "(changed) ",
+        Mark::New if again => "(new) ",
+        Mark::Allowed | Mark::Unchanged if again => "(allowed before, unchanged) ",
+        _ => "",
+    };
     if again {
-        let changed: Vec<String> = lines
+        let changed: Vec<String> = access
             .iter()
-            .zip(marks)
+            .map(|line| &line.capability)
+            .zip(access_marks)
+            .chain(lines.iter().map(|line| &line.id).zip(marks))
             .filter(|(_, mark)| matches!(mark, Mark::Changed | Mark::New))
-            .map(|(line, _)| shown(&line.id))
+            .map(|(id, _)| shown(id))
             .collect();
         who.push_str(&if changed.is_empty() {
             "\nAsked again: the plugin's files changed.".to_string()
@@ -320,11 +374,11 @@ fn text(
         .collect();
     if !access.is_empty() || !others.is_empty() {
         let mut section = String::from("Capabilities");
-        for line in access {
-            section.push_str(&format!("\n  {}", line.shown));
+        for (line, mark) in access.iter().zip(access_marks) {
+            section.push_str(&format!("\n{}{}", lead(mark), line.shown));
         }
         if !others.is_empty() {
-            section.push_str(&format!("\n  Also declares: {}", others.join(", ")));
+            section.push_str(&format!("\nAlso declares: {}", others.join(", ")));
         }
         sections.push(section);
     }
@@ -344,15 +398,12 @@ fn text(
             .zip(marks)
             .filter(|(line, _)| line.mode == mode)
             .map(|(line, mark)| {
-                let lead = match (mark, &line.bound) {
-                    (_, None) => "(program not found) ",
-                    (Mark::Changed, _) => "(changed) ",
-                    (Mark::New, _) if again => "(new) ",
-                    (Mark::Unchanged, _) => "(allowed before, unchanged) ",
-                    _ => "",
+                let lead = match line.bound {
+                    None => "(program not found) ",
+                    Some(_) => lead(mark),
                 };
                 format!(
-                    "  {lead}{}  {} {}",
+                    "{lead}{}  {} {}",
                     shown(&line.id),
                     shown(&file_name(&line.program)),
                     shown(&line.argv)
@@ -373,7 +424,7 @@ fn text(
         }
         let rows: Vec<String> = programs
             .iter()
-            .map(|program| format!("  {}  {}", shown(&file_name(program)), shown(program)))
+            .map(|program| format!("{}  {}", shown(&file_name(program)), shown(program)))
             .collect();
         sections.push(format!("Programs\n{}", rows.join("\n")));
         sections.push(

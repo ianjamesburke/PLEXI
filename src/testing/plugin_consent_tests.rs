@@ -425,6 +425,14 @@ impl Rig {
             .collect()
     }
 
+    /// The card line containing `needle`.
+    fn line_with<'a>(summary: &'a str, needle: &str) -> &'a str {
+        summary
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle}: {summary}"))
+    }
+
     /// The fixture's own lines on a card, by operation id.
     fn line<'a>(summary: &'a str, op: &str) -> &'a str {
         summary
@@ -487,7 +495,9 @@ fn each_choice_stores_its_lifetime_and_a_program_change_marks_only_its_operation
         );
         for op in ["stint.version", "stint.list", "stint.show"] {
             assert!(
-                !Rig::line(&summary, op).trim_start().starts_with('('),
+                Rig::line(&summary, op)
+                    .trim_start()
+                    .starts_with("(allowed before, unchanged) "),
                 "{op}: {summary}"
             );
         }
@@ -591,9 +601,9 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
         Rig::line(&summary, "stint.show").ends_with("stint.show  fixturecli echo show {id}"),
         "{summary}"
     );
-    assert!(summary.contains("\n  fs.read: "), "{summary}");
+    assert!(summary.contains("\nfs.read: "), "{summary}");
     assert!(
-        summary.contains("\n  net.http: ")
+        summary.contains("\nnet.http: ")
             && summary.contains("(api.example.com and their subdomains)"),
         "{summary}"
     );
@@ -918,4 +928,124 @@ fn a_read_only_card_has_no_changes_section() {
     let (_, summary) = rig.waiting(true);
     assert!(summary.contains("\n\nReads\n"), "{summary}");
     assert!(!summary.contains("Changes things"), "{summary}");
+}
+
+/// A card that returns because the plugin's files changed marks its
+/// capability lines like its operations: allowed before and unchanged, not
+/// asked for the first time. A changed host list marks net.http changed.
+#[test]
+fn a_returning_card_marks_capability_lines() {
+    let rig = Rig::new();
+    let declared = with_sensitive_access(&manifest(false, true));
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), &declared).unwrap();
+    let (card, _) = rig.waiting(true);
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    std::fs::write(
+        rig.plugin_dir.join("main.py"),
+        format!("{MAIN_PY}\n# edited\n"),
+    )
+    .unwrap();
+    let (again, summary) = rig.waiting(true);
+    assert!(
+        summary.contains("Asked again: the plugin's files changed."),
+        "{summary}"
+    );
+    for needle in [
+        "fs.read: ",
+        "net.http: ",
+        "stint.list  ",
+        "stint.set_priority  ",
+    ] {
+        assert!(
+            Rig::line_with(&summary, needle)
+                .trim_start()
+                .starts_with("(allowed before, unchanged) "),
+            "{needle}: {summary}"
+        );
+    }
+    Rig::monitor()
+        .approve_pending(&again, ApprovalChoice::ThirtyDays)
+        .unwrap();
+
+    std::fs::write(
+        rig.plugin_dir.join("manifest.toml"),
+        declared.replace("api.example.com", "api.other.com"),
+    )
+    .unwrap();
+    let (_, summary) = rig.waiting(true);
+    assert!(
+        Rig::line_with(&summary, "net.http: ")
+            .trim_start()
+            .starts_with("(changed) "),
+        "{summary}"
+    );
+    assert!(
+        Rig::line_with(&summary, "fs.read: ")
+            .trim_start()
+            .starts_with("(allowed before, unchanged) "),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Asked again: net.http changed."),
+        "{summary}"
+    );
+}
+
+/// A tall card never pushes its choices or hints off screen: the body
+/// scrolls inside the card at 800x600 and at 1280x800.
+#[test]
+fn a_tall_card_keeps_its_choices_and_hints_on_screen() {
+    for (w, h) in [(800.0_f32, 600.0_f32), (1280.0, 800.0)] {
+        let mut rig = Rig::new();
+        std::fs::write(
+            rig.plugin_dir.join("manifest.toml"),
+            with_sensitive_access(&manifest(true, true)),
+        )
+        .unwrap();
+        rig.open_from_palette();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        for _ in 0..6 {
+            rig.h.frame(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+        }
+        let app = &rig.h.app;
+        assert!(app.attention_queue.decision_overlay.is_some(), "{w}x{h}");
+        assert_eq!(app.approval_buttons.len(), 4, "{w}x{h}: four choices");
+        for button in &app.approval_buttons {
+            let [_, top, _, bottom] = button.bounds;
+            assert!(
+                top >= 0.0 && bottom <= h,
+                "{w}x{h}: {} at {top}..{bottom}",
+                button.label
+            );
+        }
+        let (content, viewport, card, _): (egui::Vec2, egui::Vec2, egui::Vec2, egui::Id) = app
+            .ctx
+            .data(|d| d.get_temp(egui::Id::new("decision_overlay_scroll_metrics")))
+            .expect("overlay metrics");
+        assert!(
+            content.y <= viewport.y + 0.5,
+            "{w}x{h}: the card itself does not scroll ({} > {}), so the question and hints show",
+            content.y,
+            viewport.y
+        );
+        assert!(card.y <= h, "{w}x{h}: card {} fits", card.y);
+        let (body, body_view): (f32, f32) = app
+            .ctx
+            .data(|d| d.get_temp(egui::Id::new("decision_overlay_body_metrics")))
+            .expect("body metrics");
+        if (w, h) == (800.0, 600.0) {
+            assert!(
+                body > body_view,
+                "{w}x{h}: the body scrolls ({body} vs {body_view})"
+            );
+        }
+        let path = std::env::temp_dir().join(format!("plexi-2034-card-sensitive-{w}x{h}.png"));
+        rig.h.render_png(&path).expect("render");
+        eprintln!("SCREENSHOT {}", path.display());
+    }
 }

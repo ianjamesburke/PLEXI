@@ -2948,6 +2948,15 @@ impl PlexiApp {
 
         let v_margin = 18_i8;
         let max_h = (screen.height() - 2.0 * (style::SPACE_MD + f32::from(v_margin))).max(160.0);
+        // The body scrolls inside the card, so the question, the choices and
+        // the hints stay on screen. Everything but the body is measured on the
+        // previous pass; the first pass assumes a generous share.
+        let overhead_id = egui::Id::new("decision_overlay_body_overhead");
+        let overhead = ctx
+            .data(|d| d.get_temp::<f32>(overhead_id))
+            .unwrap_or(max_h / 2.0);
+        let body_max = (max_h - overhead).max(80.0);
+        let mut body_h: Option<f32> = None;
 
         egui::Area::new(egui::Id::new("decision_overlay_card"))
             .order(Order::Tooltip)
@@ -3037,25 +3046,41 @@ impl PlexiApp {
                                     }
                                 } else {
                                     // Command text in monospace block
-                                    egui::Frame::NONE
+                                    let block = egui::Frame::NONE
                                         .fill(colors.code_bg)
                                         .stroke(Stroke::new(1.0_f32, colors.border))
                                         .corner_radius(style::RADIUS_BAR)
                                         .inner_margin(egui::Margin::symmetric(12, 10))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            let code_w = ui.available_width();
-                                            wrapped_label(
-                                                ui,
-                                                &overlay.command_text,
-                                                FontId::new(
-                                                    style::TEXT_CAPTION,
-                                                    FontFamily::Monospace,
-                                                ),
-                                                colors.text_primary,
-                                                code_w,
-                                            );
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("decision_overlay_body_scroll")
+                                                .max_height(body_max)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    let code_w = ui.available_width();
+                                                    wrapped_label(
+                                                        ui,
+                                                        &overlay.command_text,
+                                                        FontId::new(
+                                                            style::TEXT_CAPTION,
+                                                            FontFamily::Monospace,
+                                                        ),
+                                                        colors.text_primary,
+                                                        code_w,
+                                                    );
+                                                })
                                         });
+                                    body_h = Some(block.inner.inner_rect.height());
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            egui::Id::new("decision_overlay_body_metrics"),
+                                            (
+                                                block.inner.content_size.y,
+                                                block.inner.inner_rect.height(),
+                                            ),
+                                        )
+                                    });
                                 }
                                 ui.add_space(style::SPACE_MD);
 
@@ -3176,6 +3201,13 @@ impl PlexiApp {
                                 ])
                                 .show(ui, &colors);
                             });
+                        if let Some(body_h) = body_h {
+                            let measured = scroll_out.content_size.y - body_h;
+                            ui.ctx().data_mut(|d| d.insert_temp(overhead_id, measured));
+                            if (measured - overhead).abs() > 0.5 {
+                                ui.ctx().request_repaint();
+                            }
+                        }
                         if scroll_out.content_size.y <= scroll_out.inner_rect.height() + 0.5 {
                             ui.ctx().data_mut(|d| {
                                 d.remove::<egui::scroll_area::State>(scroll_out.id);
