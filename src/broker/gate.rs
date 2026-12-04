@@ -915,7 +915,7 @@ pub struct PermissionMonitor {
     pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// A consent card retired because the plugin's set changed, and the card
     /// that replaced it: its waiters moved there (stint 2034).
-    card_successors: Mutex<std::collections::HashMap<String, String>>,
+    card_successors: Mutex<std::collections::HashMap<String, CardNext>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
     /// "Allow once" when the accesskit tree has not published that label.
     sheet_buttons: Mutex<Vec<SheetButton>>,
@@ -1149,6 +1149,15 @@ struct CardPending {
 }
 
 /// The state of a plugin's consent card.
+/// What follows a retired consent card (stint 2034).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardNext {
+    /// A card for a different set replaced it; its waiters wait there.
+    Card(String),
+    /// Stored answers decide the open now; its waiters check again.
+    Settled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CardAdmission {
     /// Every line is allowed.
@@ -2624,15 +2633,22 @@ impl PermissionMonitor {
     /// any line denies the card.
     pub(crate) fn admit_plugin_card(&self, card: PluginCard<'_>) -> CardAdmission {
         self.expire_soft_grants();
+        // A decision takes this lock first: the stored answers read below and
+        // the open card reconciled with them cannot change in between, and
+        // nobody decides the card before its ask row is in the audit chain.
+        let _publishing = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.now_secs();
         let mut lines = Vec::new();
         let mut asks = false;
+        let mut settled = None;
         for req in &card.requests {
             let Ok(fingerprint) = fingerprint_args(req.input_json) else {
-                return CardAdmission::Denied;
+                settled = Some(CardAdmission::Denied);
+                break;
             };
             if req.workspace_root.as_os_str().is_empty() {
-                return CardAdmission::Denied;
+                settled = Some(CardAdmission::Denied);
+                break;
             }
             let binding = self.exact_binding(req, fingerprint);
             match self
@@ -2645,20 +2661,48 @@ impl PermissionMonitor {
                         card.plugin_id,
                         binding.target_id
                     );
-                    return CardAdmission::Denied;
+                    settled = Some(CardAdmission::Denied);
+                    break;
                 }
                 Decision::Allow => {}
                 Decision::Ask => asks = true,
             }
             lines.push(binding);
         }
-        if !asks {
-            return CardAdmission::Granted;
+        let settled = settled.or((!asks).then_some(CardAdmission::Granted));
+        if let Some(outcome) = settled {
+            // Stored answers decide the open now: an open card for this
+            // plugin and workspace asks a question nobody needs answered.
+            // It ends, granting nothing, and its waiters check again.
+            let open: Vec<String> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|row| {
+                    row.binding.actor.id() == card.plugin_id
+                        && row
+                            .card
+                            .as_ref()
+                            .is_some_and(|open| open.workspace == card.workspace)
+                })
+                .map(|row| row.id.clone())
+                .collect();
+            for old in &open {
+                log::info!("plugin_card: {old} settled by stored answers ({outcome:?}); ending it");
+                self.card_successors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(old.clone(), CardNext::Settled);
+            }
+            self.retire_approvals_locked(open.clone(), "card_settled");
+            let mut resolutions = self.resolutions.lock().unwrap_or_else(|e| e.into_inner());
+            for old in &open {
+                resolutions.remove(old);
+            }
+            return outcome;
         }
         let digest = card_digest(card.plugin_id, card.workspace, &lines, &card.summary);
-        // A decision takes this lock first, so nobody decides the card before
-        // its ask row is in the audit chain.
-        let _publishing = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
         let count = lines.len();
         let (row, joined, replaced) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -2715,7 +2759,7 @@ impl PermissionMonitor {
             self.card_successors
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(old.clone(), row.id.clone());
+                .insert(old.clone(), CardNext::Card(row.id.clone()));
             self.retire_approvals_locked(vec![old.clone()], "card_replaced");
             self.resolutions
                 .lock()
@@ -2754,18 +2798,22 @@ impl PermissionMonitor {
         }
     }
 
-    /// The card that replaced retired card `pending_id`, following every
-    /// replacement since. Its waiters wait there now.
-    pub(crate) fn card_successor(&self, pending_id: &str) -> Option<String> {
+    /// What follows retired card `pending_id`, through every replacement
+    /// since: the card its waiters wait on now, or `Settled` when stored
+    /// answers decide the open and its waiters check again.
+    pub(crate) fn card_successor(&self, pending_id: &str) -> Option<CardNext> {
         let successors = self
             .card_successors
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut id = successors.get(pending_id)?;
-        while let Some(next) = successors.get(id) {
-            id = next;
+        let mut next = successors.get(pending_id)?;
+        while let CardNext::Card(id) = next {
+            match successors.get(id) {
+                Some(further) => next = further,
+                None => break,
+            }
         }
-        Some(id.clone())
+        Some(next.clone())
     }
 
     /// `waiter` no longer waits; a card left with no waiter ends with no
@@ -4015,6 +4063,25 @@ impl PermissionMonitor {
             NeedsYouResolution::Denied
         };
         let mut outcome = self.decision_run_outcome(id, final_resolution);
+        let is_card = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|pending| pending.id == id && pending.card.is_some());
+        if is_card {
+            // Only the card overlay decides a card, with the digest it
+            // showed. Any other close cancels it: nothing granted or denied.
+            if approve {
+                log::info!("needs_you: refused approval of card {id} without its digest");
+                return Err("a consent card is decided only on the card".to_string());
+            }
+            let _decision = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.retire_approvals_locked(vec![id.to_string()], "card_cancelled");
+            return self
+                .resolved_receipt(id, false)
+                .ok_or_else(|| format!("needs-you item {id} could not be audited"));
+        }
         match row.kind {
             NeedsYouKind::ApprovalClick => {
                 let choice = if approve {
@@ -6940,7 +7007,13 @@ impl PermissionMonitor {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|row| {
-                crate::platform::path::canonical_or_self(&row.binding.workspace_root) == workspace
+                // A card belongs to the workspace it is for, not the profile
+                // folder its load line names.
+                let root = match &row.card {
+                    Some(card) => &card.workspace,
+                    None => &row.binding.workspace_root,
+                };
+                crate::platform::path::canonical_or_self(root) == workspace
             })
             .map(pending_view)
             .collect()
@@ -7804,6 +7877,10 @@ fn is_standing_place(binding: &ExactBinding) -> bool {
 }
 
 fn same_pending(row: &Pending, binding: &ExactBinding) -> bool {
+    // A card is decided only as itself, for its whole set.
+    if row.card.is_some() {
+        return false;
+    }
     if binding
         .target_type
         .is_live_secret(&binding.target_id, &binding.trust_origin)

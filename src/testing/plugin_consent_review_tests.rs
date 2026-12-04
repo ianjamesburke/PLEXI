@@ -65,8 +65,8 @@ fn f1_a_changed_set_replaces_the_card_and_its_waiters_move() {
         Rig::asks()
     );
     assert_eq!(
-        Rig::monitor().card_successor(&first).as_deref(),
-        Some(second.as_str())
+        Rig::monitor().card_successor(&first),
+        Some(crate::broker::gate::CardNext::Card(second.clone()))
     );
     assert!(decide(&first, &first_digest, ApprovalChoice::Forever).is_err());
     assert!(
@@ -83,6 +83,113 @@ fn f1_a_changed_set_replaces_the_card_and_its_waiters_move() {
     let digest = shown(&second).card_digest.unwrap();
     decide(&second, &digest, ApprovalChoice::ThirtyDays).unwrap();
     assert_eq!(Rig::rows().len(), 5, "the five operations it showed");
+}
+
+/// R6: an open card is reconciled on every outcome. When a later inspection
+/// finds everything already granted, the open card ends: a click on it
+/// grants nothing, and its waiters re-check instead of waiting forever.
+#[test]
+fn r6_a_card_made_needless_by_a_later_inspection_ends() {
+    let rig = Rig::new();
+    let first = card_in(&rig, &rig.workspace, held("a"));
+    Rig::monitor()
+        .approve_pending(&first, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), manifest(true, true)).unwrap();
+    let extra = card_in(&rig, &rig.workspace, held("b"));
+    let digest = shown(&extra).card_digest.unwrap();
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), manifest(false, true)).unwrap();
+    let admitted = crate::host::plugin_consent::admit(
+        &Rig::monitor(),
+        &crate::host::plugin_consent::Subject {
+            plugin_id: ID,
+            plugin_dir: &rig.plugin_dir,
+            workspace: &rig.workspace,
+            load: None,
+            pane: 0,
+            waiter: held("c"),
+        },
+        &crate::host::cli_ops::search_dirs(),
+    )
+    .unwrap();
+    assert_eq!(admitted, CardAdmission::Granted);
+    assert!(
+        Rig::asks().is_empty(),
+        "the needless card ended: {:?}",
+        Rig::asks()
+    );
+    assert_eq!(
+        Rig::monitor().card_successor(&extra),
+        Some(crate::broker::gate::CardNext::Settled),
+        "its waiters re-check"
+    );
+    assert!(decide(&extra, &digest, ApprovalChoice::Forever).is_err());
+    assert!(
+        !Rig::rows().iter().any(|row| row
+            .resource_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("stint.extra#"))),
+        "nothing granted for the removed line"
+    );
+}
+
+/// R11: a card is never an ordinary ask. An ordinary load ask for the same
+/// plugin gets its own id; the workspace inventory lists the card under its
+/// workspace, not the profile folder its load line names; and a close
+/// without the card's digest only cancels it, never denies.
+#[test]
+fn r11_a_card_is_never_an_ordinary_ask() {
+    let rig = Rig::new();
+    let CardAdmission::Waiting {
+        pending_request_id: card,
+    } = rig.card(true)
+    else {
+        panic!("the card waits")
+    };
+    let plugins = crate::platform::path::canonical_or_self(rig.plugin_dir.parent().unwrap());
+    let principal = Principal::plugin(ID.to_string(), None);
+    let ordinary = Rig::monitor().admit(AdmitRequest {
+        call_id: "",
+        tool: crate::host::plugin_admission::LOAD_INSTALLED_TOOL,
+        input_json: "{}",
+        principal: &principal,
+        actor_scope: ActorScope::User,
+        trust_origin: "host",
+        workspace_root: &plugins,
+        context_id: 0,
+        package_id: "",
+        instance_id: 0,
+        target_type: TargetType::Package,
+    });
+    match ordinary {
+        Admission::Required { pending_request_id } => {
+            assert_ne!(pending_request_id, card, "never the card's id")
+        }
+        _ => panic!("an ordinary load ask waits on its own"),
+    }
+    let records = Rig::monitor();
+    let records = records.host_records();
+    let workspace = crate::platform::path::canonical_or_self(&rig.workspace);
+    assert!(records
+        .pending_in_workspace(&workspace)
+        .iter()
+        .any(|row| row.pending_request_id == card));
+    assert!(!records
+        .pending_in_workspace(&plugins)
+        .iter()
+        .any(|row| row.pending_request_id == card));
+    assert!(Rig::monitor()
+        .resolve_needs_you_from(&card, true, crate::broker::gate::ResolveSurface::Desktop)
+        .is_err());
+    let closed = Rig::monitor()
+        .resolve_needs_you_from(&card, false, crate::broker::gate::ResolveSurface::Socket)
+        .unwrap();
+    assert_eq!(
+        closed.resolution,
+        crate::broker::gate::NeedsYouResolution::Retired,
+        "cancelled, not denied"
+    );
+    assert!(Rig::rows().is_empty());
 }
 
 /// F1: the same plugin in two workspaces is two cards, never one.

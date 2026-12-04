@@ -127,15 +127,24 @@ impl PlexiApp {
         if !self.parked_plugin_opens.is_empty() {
             let parked = std::mem::take(&mut self.parked_plugin_opens);
             for mut open in parked {
-                if let Some(next) = monitor.card_successor(&open.card) {
+                let next = monitor.card_successor(&open.card);
+                if let Some(crate::broker::gate::CardNext::Card(next)) = &next {
                     log::info!(
                         "plugin_open: card {} replaced by {next}; waiting there",
                         open.card
                     );
-                    open.card = next;
+                    open.card = next.clone();
                 }
                 if !open.waiter.live() {
                     log::info!("plugin_open: caller of card {} left; dropped", open.card);
+                    continue;
+                }
+                if next == Some(crate::broker::gate::CardNext::Settled) {
+                    log::info!(
+                        "plugin_open: card {} settled by stored answers; checking again",
+                        open.card
+                    );
+                    self.resume_parked_open(open);
                     continue;
                 }
                 match monitor.approval_resolution(&open.card) {

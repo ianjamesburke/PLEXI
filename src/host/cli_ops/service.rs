@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::cli_operation::{hex, ArgError, CliOperationDecl, OperationMode, OutputFormat};
 use crate::broker::gate::{
-    Admission, AdmitRequest, ApprovalChoice, CardAdmission, CardWaiter, PermissionMonitor,
+    Admission, AdmitRequest, ApprovalChoice, CardAdmission, CardNext, CardWaiter, PermissionMonitor,
 };
 use crate::broker::{ActorScope, TargetType};
 
@@ -412,13 +412,23 @@ impl CliOpService {
                 waiter: Some(_),
             } = &mut self.entries[index].stage
             {
-                if let Some(next) = env.monitor.card_successor(pending_id) {
-                    log::info!("cli_ops: card {pending_id} replaced by {next}; waiting there");
-                    *pending_id = next;
+                match env.monitor.card_successor(pending_id) {
+                    Some(CardNext::Card(next)) => {
+                        log::info!("cli_ops: card {pending_id} replaced by {next}; waiting there");
+                        *pending_id = next;
+                    }
+                    Some(CardNext::Settled) | None => {}
                 }
             }
             let finished = match &self.entries[index].stage {
                 Stage::Running(running) => running.op.try_outcome().map(Resolved::Outcome),
+                // Stored answers decide it now: check the grant again.
+                Stage::Parked {
+                    pending_id,
+                    waiter: Some(_),
+                } if env.monitor.card_successor(pending_id) == Some(CardNext::Settled) => {
+                    Some(Resolved::Decided)
+                }
                 // The id is the host's own admission result, and a card's
                 // first line may belong to the plugin rather than this pane.
                 Stage::Parked { pending_id, .. } => {
