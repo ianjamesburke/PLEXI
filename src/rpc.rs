@@ -28,6 +28,9 @@ pub(crate) const RESTART_READY: [u8; 1] = [0x06];
 /// kept the connection.
 pub(crate) const RESTART_CANCELLED: [u8; 1] = [0x18];
 
+/// The most the host waits to hand a caller the person-wait signal.
+const SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Entries in `rpc/` or `ReplyRegistry` older than this are startup/stale
 /// garbage: no live request/response round trip spans ten minutes.
 const SWEEP_MAX_AGE: Duration = Duration::from_secs(600);
@@ -107,7 +110,9 @@ impl ReplyRegistry {
     /// Test only: a registration made `age` ago.
     #[cfg(test)]
     pub(crate) fn register_aged(response_file: &str, stream: IpcStream, age: Duration) {
-        let at = Instant::now().checked_sub(age).expect("a representable past instant");
+        let at = Instant::now()
+            .checked_sub(age)
+            .expect("a representable past instant");
         host_reply_streams()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -142,20 +147,34 @@ impl ReplyRegistry {
     /// Tell the caller of `response_file` that its request now waits on a
     /// person ([`AWAITING_PERSON`]); the stream stays registered for the reply.
     pub(crate) fn signal_awaiting_person(response_file: &str) -> bool {
-        let mut guard = host_reply_streams()
+        // Written outside the registry lock, on a handle to the same socket:
+        // a caller that never reads stalls neither the registry nor the host.
+        let stream = host_reply_streams()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some((_, stream)) = guard.get_mut(response_file) else {
-            return false;
+            .unwrap_or_else(|e| e.into_inner())
+            .get(response_file)
+            .map(|(_, stream)| stream.try_clone());
+        let mut stream = match stream {
+            None => return false,
+            Some(Ok(stream)) => stream,
+            Some(Err(error)) => {
+                log::warn!("rpc: person-wait signal not sent: {error}");
+                return false;
+            }
         };
-        // A few bytes into a fresh socket buffer: this write does not block.
-        match stream
-            .write_all(AWAITING_PERSON)
-            .and_then(|()| stream.flush())
-        {
+        let sent = stream
+            .set_write_timeout(Some(SIGNAL_WRITE_TIMEOUT))
+            .and_then(|()| stream.write_all(AWAITING_PERSON))
+            .and_then(|()| stream.flush());
+        // The socket's timeout is shared: the final reply writes without one.
+        let _ = stream.set_write_timeout(None);
+        match sent {
             Ok(()) => true,
             Err(error) => {
-                log::warn!("rpc: person-wait signal not sent: {error}");
+                // Part of the marker may be on the wire: no reply can follow
+                // it cleanly, so the caller is treated as gone.
+                log::warn!("rpc: person-wait signal not sent; dropping the stream: {error}");
+                Self::remove(response_file);
                 false
             }
         }
@@ -824,6 +843,42 @@ pub(crate) fn sweep_stale(profile_dir: &Path) {
 mod tests {
     use super::*;
 
+    /// Review R17: a caller that never reads cannot stall the host. With its
+    /// socket buffer full, the person-wait signal gives up within a bound,
+    /// and the reply registry stays usable while it tries.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_caller_buffer_never_stalls_the_signal_or_the_registry() {
+        use std::io::Write;
+        let (mut host, _client) = crate::platform::ipc::IpcStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        let chunk = [0u8; 4096];
+        while host.write(&chunk).is_ok() {}
+        let token = format!("r17-{}", uuid::Uuid::new_v4());
+        assert!(ReplyRegistry::register(token.clone(), host));
+        let (done, signalled) = std::sync::mpsc::channel();
+        let signal = token.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(ReplyRegistry::signal_awaiting_person(&signal));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let (probe_done, probed) = std::sync::mpsc::channel();
+        let probe = token.clone();
+        std::thread::spawn(move || {
+            let _ = probe_done.send(ReplyRegistry::connected(&probe));
+        });
+        assert!(
+            probed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the registry is held across the signal's write"
+        );
+        assert_eq!(
+            signalled.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "the signal must give up, not block"
+        );
+        ReplyRegistry::remove(&token);
+    }
+
     /// Stint 2034: the host writes `marker` (if any), then answers after
     /// `answer_after`; the client waits with a `deadline`.
     #[cfg(unix)]
@@ -928,13 +983,20 @@ mod tests {
         // Any later reply-bearing request prunes the registry.
         let (other, _other_client) = std::os::unix::net::UnixStream::pair().unwrap();
         ReplyRegistry::register(format!("other-{}", uuid::Uuid::new_v4()), other);
-        assert_eq!(ReplyRegistry::connected(&dead), None, "a dead waiter is pruned");
+        assert_eq!(
+            ReplyRegistry::connected(&dead),
+            None,
+            "a dead waiter is pruned"
+        );
         assert_eq!(
             ReplyRegistry::connected(&token),
             Some(true),
             "a live waiter was pruned by age"
         );
-        assert!(write_response(&token, b"talk"), "the late answer had no stream");
+        assert!(
+            write_response(&token, b"talk"),
+            "the late answer had no stream"
+        );
         // The client reads its own connection; no file can stand in.
         let mut client_side = client_side;
         let mut answer = String::new();
@@ -1008,9 +1070,15 @@ mod tests {
         });
         assert_eq!(reply.take(), None);
         assert!(write_response(reply.token(), b"{\"ok\":true}"));
-        assert!(!write_response(reply.token(), b"second"), "one reply per request");
+        assert!(
+            !write_response(reply.token(), b"second"),
+            "one reply per request"
+        );
         assert_eq!(reply.take().as_deref(), Some(&b"{\"ok\":true}"[..]));
-        assert!(!write_response(reply.token(), b"late"), "taking the reply does not reopen the slot");
+        assert!(
+            !write_response(reply.token(), b"late"),
+            "taking the reply does not reopen the slot"
+        );
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         let err = InProcessReply::open("in-process-err", || {});
         assert!(write_response(&format!("{}.err", err.token()), b"{}"));
@@ -1137,7 +1205,12 @@ mod tests {
             response_file: wait_token.clone(),
         };
         let line = serde_json::to_string(&wait_req).expect("serialize");
-        crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut server_stream);
+        crate::app::handle_socket_line(
+            &line,
+            &h.ipc_tx,
+            Some(&[h.shell_pid(pane_id)]),
+            &mut server_stream,
+        );
         drop(server_stream);
 
         let token_for_client = wait_token.clone();
@@ -1167,7 +1240,12 @@ mod tests {
             response_file: write_token.clone(),
         };
         let write_line = serde_json::to_string(&write_req).expect("serialize");
-        crate::app::handle_socket_line(&write_line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut write_srv);
+        crate::app::handle_socket_line(
+            &write_line,
+            &h.ipc_tx,
+            Some(&[h.shell_pid(pane_id)]),
+            &mut write_srv,
+        );
         drop(write_srv);
         h.hidden_frame();
 

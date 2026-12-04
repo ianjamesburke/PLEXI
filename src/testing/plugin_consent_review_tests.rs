@@ -1073,6 +1073,31 @@ fn an_outside_pane_view_open_waits_past_its_deadline_for_allow() {
     assert!(reply.contains("pane_id"), "{reply}");
 }
 
+/// R8: a queued `view open` waits on its receipt stream, and that stream is
+/// its liveness: when the outside caller gives up, the card ends and a
+/// click grants nothing.
+#[test]
+fn r8_a_queued_caller_that_gives_up_ends_the_card() {
+    use std::os::unix::net::UnixStream;
+    let mut rig = Rig::new();
+    let label = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    let (host, client) = UnixStream::pair().unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(&label, host));
+    crate::rpc::ReplyRegistry::hold_spawn_receipt(&label);
+    queue_open(&mut rig, &label);
+    let card = Rig::asks()[0].pending_request_id.clone();
+    drop(client);
+    rig.h.run_frames(3);
+    assert!(
+        Rig::monitor()
+            .approve_pending(&card, ApprovalChoice::Session)
+            .is_err(),
+        "the card outlived its only caller"
+    );
+    assert!(Rig::rows().is_empty());
+    assert!(rig.fixture_panes().is_empty());
+}
+
 /// F10: the host signals only a receipt it holds, and each once. A queued
 /// request naming a label the host never bound, or one already used, gets no
 /// reply stream; no other reader is written to.

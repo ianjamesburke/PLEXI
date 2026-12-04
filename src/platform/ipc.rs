@@ -46,6 +46,19 @@ pub use std::os::unix::net::{UnixListener as IpcListener, UnixStream as IpcStrea
 pub(crate) fn peer_connected(stream: &IpcStream) -> bool {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
+    // Hangup first: a peer that wrote and then closed still leaves bytes to
+    // peek, and those do not make it connected.
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for an fd the stream owns; zero timeout.
+    if unsafe { libc::poll(&mut poll, 1, 0) } > 0
+        && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    {
+        return false;
+    }
     let mut byte = 0u8;
     loop {
         // SAFETY: the buffer is valid for one byte and the fd is owned by stream.
@@ -534,6 +547,19 @@ mod windows_impl {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    /// Review R17: a peer that wrote bytes the host has not read and then
+    /// closed is gone. Unread data must not make it look connected.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_peer_with_unread_bytes_is_not_connected() {
+        let (host, mut client) = IpcStream::pair().unwrap();
+        assert!(peer_connected(&host));
+        client.write_all(b"x").unwrap();
+        assert!(peer_connected(&host), "open with unread data");
+        drop(client);
+        assert!(!peer_connected(&host), "closed after writing");
+    }
 
     /// A forked child holds inherited descriptors until exec, so the peer can
     /// still look connected after the original client closes.
