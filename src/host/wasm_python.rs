@@ -6086,7 +6086,6 @@ impl LivePythonPane {
             wake: &wake,
             enabled,
             experiment_message: &message,
-            approval_timeout: crate::host::cli_ops::service::APPROVAL_TIMEOUT,
         };
         f(&mut self.cli_ops, &who, &env)
     }

@@ -3132,6 +3132,35 @@ impl PlexiApp {
         ) {
             return;
         }
+        let workspace = invocation.commands_workspace.clone();
+        let home = dirs::home_dir();
+        let registry_root = workspace
+            .as_deref()
+            .or(home.as_deref())
+            .unwrap_or(std::path::Path::new("/"))
+            .to_path_buf();
+        match self.plugin_open_gate(self.active_window, id, None, Some((&registry_root, source))) {
+            crate::app::plugin_open::OpenGate::Open => {}
+            crate::app::plugin_open::OpenGate::Wait {
+                card,
+                plugin_id,
+                name,
+            } => {
+                let resume = crate::app::plugin_open::Resume::Palette {
+                    id: id.to_string(),
+                    source,
+                    workspace,
+                    window: self.active_window,
+                };
+                self.park_plugin_open(card, plugin_id, name, resume);
+                return;
+            }
+            crate::app::plugin_open::OpenGate::Refused(reason) => {
+                log::info!("command: refused id={command_id}: {reason}");
+                self.attention_queue.transient_hint = Some((reason, std::time::Instant::now()));
+                return;
+            }
+        }
         if let Err(reason) = self.launch_discovered_app(
             self.active_window,
             id,

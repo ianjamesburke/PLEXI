@@ -247,7 +247,9 @@ impl Colors {
             bg_toolbar: parse_hex_or(&cfg.bg_toolbar, Color32::from_rgb(0x16, 0x16, 0x1e)),
             terminal_bg: parse_hex_or(&cfg.terminal_bg, Color32::from_rgb(0x1a, 0x1b, 0x26)),
             tile_bg: bg_hover,
-            code_bg: Color32::from_rgb(0x13, 0x14, 0x1c),
+            // The deepest layer of the theme, so a light theme's code block is
+            // light under its dark text.
+            code_bg: parse_hex_or(&cfg.bg_darkest, Color32::from_rgb(0x13, 0x14, 0x1c)),
             bg_hover,
             bg_elevated: bg_hover,
             bg_sidebar_hover: parse_hex_or(

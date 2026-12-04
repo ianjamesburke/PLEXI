@@ -3743,6 +3743,87 @@ impl PlexiApp {
         self.launch_view_by_id_in_registry(options, id, layout, args, cwd_override, None)
     }
 
+    /// Whether opening `id` from `target_win` must first wait on its plugin's
+    /// consent card (stint 2034). Resolves the plugin as
+    /// [`Self::launch_view_by_id_in_registry`] does; anything that is not an
+    /// installed Python plugin opens as before, and the start itself still
+    /// enforces every grant.
+    pub(crate) fn plugin_open_gate(
+        &mut self,
+        target_win: usize,
+        id: &str,
+        cwd_override: Option<PathBuf>,
+        discovered: Option<(&Path, crate::app::registry::RegistrySource)>,
+    ) -> crate::app::plugin_open::OpenGate {
+        use crate::app::plugin_open::OpenGate;
+        use crate::broker::gate::CardAdmission;
+        let context_id = self.windows[target_win].context_id;
+        let registry_root = discovered.map(|(root, _)| root);
+        let Ok(resolved) = self.resolve_launch_id_at(context_id, id, registry_root) else {
+            return OpenGate::Open;
+        };
+        let registry = match registry_root {
+            Some(root) => self.registries.view_for_root(root),
+            None => self.registries.view_for_context(context_id, &self.router),
+        };
+        let Some(installed) = registry.get(&resolved).cloned() else {
+            return OpenGate::Open;
+        };
+        if !matches!(
+            installed.bin_path.extension().and_then(|ext| ext.to_str()),
+            Some("py" | "pyc")
+        ) {
+            return OpenGate::Open;
+        }
+        let Ok(plugin) = resolve_owned_plugin_dir(&installed.plugin_dir, &resolved) else {
+            return OpenGate::Open;
+        };
+        let workspace = installed
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| self.launch_cwd(context_id, cwd_override));
+        let load =
+            crate::host::plugin_admission::PluginAdmission::current().card_load_root(&plugin);
+        let monitor =
+            match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+            {
+                Ok(monitor) => monitor,
+                Err(error) => return OpenGate::Refused(error.to_string()),
+            };
+        let name = installed.manifest.name.clone();
+        let admitted = crate::host::plugin_consent::admit(
+            &monitor,
+            &crate::host::plugin_consent::Subject {
+                plugin_id: &plugin.owner,
+                plugin_dir: &plugin.root,
+                workspace: &workspace,
+                load: load.as_deref(),
+                pane: 0,
+            },
+            &crate::host::cli_ops::search_dirs(),
+        );
+        match admitted {
+            // An unreadable package files no card; the start reports why.
+            Err(error) => {
+                log::info!(
+                    "plugin_card: no card for {}: {error}",
+                    crate::host::guest_text::shown(&plugin.owner)
+                );
+                OpenGate::Open
+            }
+            Ok(CardAdmission::Granted) => OpenGate::Open,
+            Ok(CardAdmission::Denied) => OpenGate::Refused(format!(
+                "{} was not opened: its permissions are denied. Change that in Permissions.",
+                crate::host::guest_text::shown(&name)
+            )),
+            Ok(CardAdmission::Waiting { pending_request_id }) => OpenGate::Wait {
+                card: pending_request_id,
+                plugin_id: plugin.owner.clone(),
+                name,
+            },
+        }
+    }
+
     fn launch_view_by_id_in_registry(
         &mut self,
         options: IdViewLaunchOptions,

@@ -238,7 +238,6 @@ struct Rig {
     service: CliOpService,
     who: PaneIdentity,
     enabled: bool,
-    approval_timeout: Duration,
     _profile_guard: Option<crate::config::TestProfileDirGuard>,
 }
 
@@ -277,7 +276,6 @@ impl Rig {
             service: CliOpService::default(),
             who,
             enabled: true,
-            approval_timeout: Duration::from_secs(60),
             _profile_guard: None,
         }
     }
@@ -327,7 +325,6 @@ impl Rig {
             wake: &w,
             enabled: self.enabled,
             experiment_message: message_text,
-            approval_timeout: self.approval_timeout,
         };
         f(&mut self.service, &self.who, &env)
     }
@@ -358,29 +355,6 @@ impl Rig {
         self.with_env(|service, who, env| service.retire(who, env));
     }
 
-    /// The asked operation is no longer approvable: its ask is gone, it is
-    /// closed as retired, and approving it fails.
-    fn assert_retired(&self, id: &str) {
-        assert!(
-            self.monitor.host_records().pending_id(id).is_none(),
-            "ask {id} is gone"
-        );
-        assert_eq!(
-            self.monitor
-                .host_records()
-                .question(id)
-                .and_then(|r| r.resolution),
-            Some(crate::broker::gate::NeedsYouResolution::Retired)
-        );
-        assert!(
-            self.monitor
-                .approve_pending(id, ApprovalChoice::Once)
-                .is_err(),
-            "a retired ask cannot be approved"
-        );
-    }
-
-    /// Poll until `n` replies arrived.
     fn replies(&mut self, n: usize) -> Vec<Value> {
         let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
         let mut out = Vec::new();
@@ -401,7 +375,7 @@ impl Rig {
             .host_records()
             .pending()
             .into_iter()
-            .filter(|p| p.tool.starts_with("cli.op."))
+            .filter(|p| p.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL)
             .collect()
     }
 
@@ -488,7 +462,7 @@ fn approved_once_returns_a_correlated_result_and_the_disclosure_names_ambient_au
         rig.launches().is_empty(),
         "nothing runs before the decision"
     );
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["type"], "cli_operation_result");
     assert_eq!(reply["request_id"], "req-1");
@@ -502,7 +476,7 @@ fn approved_once_returns_a_correlated_result_and_the_disclosure_names_ambient_au
 fn timeout_output_limit_nonzero_and_bad_output_are_typed_and_bounded() {
     let mut rig = Rig::new();
     rig.remember(ApprovalChoice::Session);
-    // Remembered grants are per operation: approve each once more.
+    // The card granted every declared operation at once (stint 2034).
     for (op, values, expected) in [
         ("fixture.slow", json!({"ms": 30000}), "timeout"),
         ("fixture.spray", json!({"n": 5_000_000}), "output_too_large"),
@@ -510,7 +484,6 @@ fn timeout_output_limit_nonzero_and_bad_output_are_typed_and_bounded() {
         ("fixture.badjson", json!({}), "bad_output"),
     ] {
         assert!(rig.submit("r", op, values).is_empty(), "{op}");
-        rig.decide(ApprovalChoice::Session);
         let reply = rig.replies(1).remove(0);
         assert_eq!(code_of(&reply), expected, "{op}: {reply}");
         assert_eq!(reply["request_id"], "r");
@@ -550,20 +523,21 @@ fn cancel_kills_a_running_operation_and_fails_a_parked_one() {
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "cancelled");
 
+    // A parked request fails at once; the plugin's card stays (stint 2034).
+    let mut rig = Rig::new();
     assert!(rig
         .submit("wait", "fixture.echo", json!({"word": "x"}))
         .is_empty());
     let asked = rig.pending()[0].pending_request_id.clone();
     let cancelled = rig.cancel("wait");
     assert_eq!(code_of(&cancelled[0]), "cancelled");
-    let before = rig.launches().len();
-    // Stint 1622: cancelling retires the ask, so nothing is left to approve.
-    rig.assert_retired(&asked);
+    assert!(rig.monitor.host_records().pending_id(&asked).is_some());
+    rig.decide(ApprovalChoice::Session);
     assert!(
         rig.poll().is_empty(),
         "a cancelled request must not resurrect"
     );
-    assert_eq!(rig.launches().len(), before);
+    rig.assert_not_launched();
 }
 
 /// Stint 1622: cancelling one of two identical requests keeps the ask they
@@ -584,43 +558,39 @@ fn cancelling_one_of_two_identical_requests_keeps_their_shared_ask() {
         rig.monitor.host_records().pending_id(&shared).is_some(),
         "still open"
     );
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["request_id"], "two", "{reply}");
     assert_eq!(reply["ok"], true, "{reply}");
 }
 
-/// Stint 1622: a relaunch retires every parked ask; approving one afterwards
-/// fails and launches nothing.
+/// Stint 2034: a relaunch (a refresh) drops its requests but keeps the
+/// plugin's card; the relaunched runtime's request waits on the same card.
 #[test]
-fn retire_retires_every_parked_ask() {
+fn a_relaunch_keeps_the_plugin_card_and_the_next_request_joins_it() {
     let mut rig = Rig::new();
     assert!(rig
         .submit("a", "fixture.echo", json!({"word": "a"}))
         .is_empty());
+    let card = rig.pending()[0].pending_request_id.clone();
+    rig.retire();
+    assert!(!rig.service.has_work());
+    assert!(rig.monitor.host_records().pending_id(&card).is_some());
+    rig.assert_not_launched();
     assert!(rig
         .submit("b", "fixture.echo", json!({"word": "b"}))
         .is_empty());
-    let asks: Vec<String> = rig
-        .pending()
-        .into_iter()
-        .map(|p| p.pending_request_id)
-        .collect();
-    assert_eq!(asks.len(), 2);
-    rig.retire();
-    assert!(!rig.service.has_work());
-    for ask in &asks {
-        rig.assert_retired(ask);
-    }
-    assert!(rig.poll().is_empty());
-    rig.assert_not_launched();
+    assert_eq!(rig.pending().len(), 1, "one card");
+    assert_eq!(rig.pending()[0].pending_request_id, card);
+    rig.decide(ApprovalChoice::Session);
+    assert_eq!(rig.replies(1).remove(0)["request_id"], "b");
 }
 
 #[test]
 fn closing_the_plugin_kills_every_process() {
     let mut rig = Rig::new();
     assert!(rig.submit("kids", "fixture.children", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let _ = rig.poll();
     let pid_file = rig.workspace.join(".child-pid");
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
@@ -645,20 +615,26 @@ fn closing_the_plugin_kills_every_process() {
     }
 }
 
+/// Stint 2034: the plugin's card has no clock. Past 120 seconds of broker
+/// time the request still waits, and the card is still approvable.
 #[test]
-fn an_unanswered_approval_times_out_without_launching() {
+fn an_unanswered_card_waits_past_120_seconds_and_still_runs_on_allow() {
     let mut rig = Rig::new();
-    rig.approval_timeout = Duration::from_millis(50);
     assert!(rig
         .submit("slow", "fixture.echo", json!({"word": "x"}))
         .is_empty());
     let asked = rig.pending()[0].pending_request_id.clone();
-    std::thread::sleep(Duration::from_millis(80));
-    let reply = rig.replies(1).remove(0);
-    assert_eq!(code_of(&reply), "approval_timeout");
-    // Stint 1622: the ask times out with the request.
-    rig.assert_retired(&asked);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    rig.monitor.set_now_for_test(now + 121);
+    assert!(rig.poll().is_empty(), "no reply while the card waits");
     rig.assert_not_launched();
+    assert_eq!(rig.pending()[0].pending_request_id, asked);
+    rig.decide(ApprovalChoice::ThirtyDays);
+    let reply = rig.replies(1).remove(0);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
 }
 
 // ---- Done-When 2: zero-launch negatives ----
@@ -676,7 +652,7 @@ fn a_first_ask_does_not_claim_a_change() {
 fn a_program_that_needs_its_own_directory_fails_with_a_readable_typed_error() {
     let mut rig = Rig::new();
     assert!(rig.submit("d", "fixture.dyld", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "executable_not_self_contained", "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("self-contained"));
@@ -686,7 +662,7 @@ fn a_program_that_needs_its_own_directory_fails_with_a_readable_typed_error() {
 fn nonzero_exit_carries_structured_stdout_and_a_bounded_stderr_tail() {
     let mut rig = Rig::new();
     assert!(rig.submit("f", "fixture.failjson", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "nonzero_exit", "{reply}");
     assert_eq!(reply["exit_code"], 1);
@@ -700,7 +676,7 @@ fn nonzero_exit_carries_structured_stdout_and_a_bounded_stderr_tail() {
 fn nonzero_exit_never_surfaces_unparseable_stdout_as_data() {
     let mut rig = Rig::new();
     assert!(rig.submit("f", "fixture.failtext", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "nonzero_exit");
     assert_eq!(reply["data_available"], false);
@@ -712,7 +688,7 @@ fn nonzero_exit_never_surfaces_unparseable_stdout_as_data() {
 fn nonzero_exit_text_operations_return_stdout_as_text() {
     let mut rig = Rig::new();
     assert!(rig.submit("f", "fixture.failplain", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "nonzero_exit");
     assert_eq!(reply["data_available"], true);
@@ -723,7 +699,7 @@ fn nonzero_exit_text_operations_return_stdout_as_text() {
 fn nonzero_exit_with_oversized_stdout_is_rejected_by_the_success_path_rule() {
     let mut rig = Rig::new();
     assert!(rig.submit("f", "fixture.failspray", json!({})).is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "output_too_large", "{reply}");
     assert!(reply.get("data").is_none());
@@ -808,7 +784,7 @@ fn flag_like_text_is_a_plain_operand_after_the_delimiter() {
             json!({"priority": "p0", "task": "--delete-all"})
         )
         .is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(
@@ -898,52 +874,15 @@ fn script_executables_and_missing_programs_never_reach_a_human_or_launch() {
     rig.assert_not_launched();
 }
 
-#[test]
-fn once_authorizes_exactly_one_invocation() {
-    let mut rig = Rig::new();
-    let first = rig.run_once_pair();
-    assert_eq!(first["ok"], true);
-    assert_eq!(rig.launches().len(), 1);
-    // The same call again must ask again and must not run.
-    assert!(rig
-        .submit("second", "fixture.echo", json!({"word": "hi"}))
-        .is_empty());
-    assert_eq!(rig.pending().len(), 1, "a spent one-shot grant asks again");
-    assert!(rig.poll().is_empty());
-    assert_eq!(rig.launches().len(), 1);
-}
-
 impl Rig {
-    fn run_once_pair(&mut self) -> Value {
+    /// Ask for `fixture.echo`, allow the card for this run, and return the reply.
+    fn run_first(&mut self) -> Value {
         assert!(self
             .submit("first", "fixture.echo", json!({"word": "hi"}))
             .is_empty());
-        self.decide(ApprovalChoice::Once);
+        self.decide(ApprovalChoice::Session);
         self.replies(1).remove(0)
     }
-}
-
-#[test]
-fn two_requests_sharing_one_once_approval_run_only_one() {
-    let mut rig = Rig::new();
-    assert!(rig
-        .submit("one", "fixture.echo", json!({"word": "hi"}))
-        .is_empty());
-    assert!(rig
-        .submit("two", "fixture.echo", json!({"word": "hi"}))
-        .is_empty());
-    assert_eq!(
-        rig.pending().len(),
-        1,
-        "identical requests share one prompt"
-    );
-    rig.decide(ApprovalChoice::Once);
-    let replies = rig.replies(1);
-    assert_eq!(replies[0]["ok"], true);
-    // The other request is asked again rather than riding the spent grant.
-    let _ = rig.poll();
-    assert_eq!(rig.launches().len(), 1);
-    assert_eq!(rig.pending().len(), 1);
 }
 
 #[test]
@@ -978,18 +917,30 @@ fn remembered_consent_is_rechecked_on_every_call_and_revocation_blocks() {
     );
 }
 
+/// Stint 2034: one card lists the reads and the changes apart, and one
+/// decision grants both.
 #[test]
-fn read_consent_does_not_authorize_a_mutation() {
+fn one_card_lists_reads_and_changes_apart_and_grants_both() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::ThirtyDays);
+    assert!(rig
+        .submit("r", "fixture.echo", json!({"word": "x"}))
+        .is_empty());
+    let pending = rig.pending();
+    assert_eq!(pending.len(), 1);
+    let text = &pending[0].input_summary;
+    let reads = text.find("Programs it runs to read").expect(text);
+    let changes = text
+        .find("Programs it runs that change things")
+        .expect(text);
+    assert!(text[reads..changes].contains("fixture.echo"), "{text}");
+    assert!(text[changes..].contains("fixture.set"), "{text}");
+    rig.decide(ApprovalChoice::ThirtyDays);
+    assert_eq!(rig.replies(1).remove(0)["ok"], true);
     assert!(rig
         .submit("m", "fixture.set", json!({"priority": "p0", "task": "1"}))
         .is_empty());
-    let pending = rig.pending();
-    assert_eq!(pending[0].tool, "cli.op.mutate");
-    let launched = rig.launches().len();
-    assert!(rig.poll().is_empty());
-    assert_eq!(rig.launches().len(), launched);
+    assert!(rig.pending().is_empty(), "the change was on the same card");
+    assert_eq!(rig.replies(1).remove(0)["request_id"], "m");
 }
 
 #[test]
@@ -1067,7 +1018,7 @@ fn replacement_while_an_approval_is_open_cannot_inherit_that_approval() {
         .is_empty());
     // The user is looking at the approval for program "a" when it is swapped.
     fixture::install("b", &rig.bin);
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     assert!(
         rig.poll().is_empty(),
         "the decision was about a different program"
@@ -1076,7 +1027,7 @@ fn replacement_while_an_approval_is_open_cannot_inherit_that_approval() {
     let pending = rig.pending();
     assert_eq!(pending.len(), 1, "the new program needs its own decision");
     // Approving the new program runs the new program, by explicit consent.
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["data"]["version"], "b");
 }
@@ -1153,7 +1104,7 @@ fn failed_audit_launches_nothing_and_does_not_spend_the_grant() {
     assert!(rig
         .submit("a", "fixture.echo", json!({"word": "x"}))
         .is_empty());
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     rig.monitor.fail_audit(true);
     let reply = rig.replies(1).remove(0);
     rig.monitor.fail_audit(false);
@@ -1202,7 +1153,7 @@ fn consent_is_not_confinement() {
     assert!(rig.pending()[0]
         .input_summary
         .contains("does not confine it"));
-    rig.decide(ApprovalChoice::Once);
+    rig.decide(ApprovalChoice::Session);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["data"]["content"], "outside the workspace", "{reply}");
 }
@@ -1216,7 +1167,7 @@ fn an_installed_package_runs_and_a_missing_install_marker_fails_closed() {
         .plugin_dir
         .join(crate::app::package::INSTALL_COMPLETE_MARKER)
         .is_file());
-    assert_eq!(rig.run_once_pair()["ok"], true);
+    assert_eq!(rig.run_first()["ok"], true);
     let launched = rig.launches().len();
     // An interrupted or pre-marker install has no completion marker.
     std::fs::remove_file(
@@ -1303,7 +1254,7 @@ fn an_interrupted_update_keeps_the_previous_install_and_its_grant() {
 fn uninstalling_an_plugin_removes_its_sealed_program_copies_and_only_its_own() {
     let mut rig = Rig::installed();
     rig.seal_base = crate::host::cli_ops::seal_base();
-    assert_eq!(rig.run_once_pair()["ok"], true);
+    assert_eq!(rig.run_first()["ok"], true);
     let mine = rig.seal_base.join("ops-app");
     assert!(mine.is_dir(), "the plugin has a sealed copy after a launch");
     let other = rig.seal_base.join("other-app/prog/abc");

@@ -638,6 +638,9 @@ pub struct PendingView {
 struct Pending {
     id: String,
     binding: ExactBinding,
+    /// More bindings one decision grants with `binding`: the rest of a
+    /// plugin's consent card (stint 2034). Empty for every other ask.
+    also: Vec<ExactBinding>,
     tool: String,
     input_summary: String,
     created_at: i64,
@@ -902,6 +905,9 @@ pub struct PermissionMonitor {
     pub(super) seed_folders_due: AtomicBool,
     /// Folder and workspace id pairs the person denied since the host started.
     pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    /// Consent cards allowed for this run: (plugin id, grant id). The grant
+    /// ends when no pane of the plugin is open (stint 2034).
+    plugin_runs: Mutex<Vec<(String, String)>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
     /// "Allow once" when the accesskit tree has not published that label.
     sheet_buttons: Mutex<Vec<SheetButton>>,
@@ -1072,6 +1078,29 @@ pub enum PluginStartDecision<'m> {
     /// An ask waits in the Plexi window.
     Required { pending_request_id: String },
     /// A stored denial, or a request that cannot be decided.
+    Denied,
+}
+
+/// The tool name of a plugin's consent card (stint 2034): one ask for the
+/// plugin's load and its declared operations.
+pub(crate) const PLUGIN_CONSENT_TOOL: &str = "plugin.consent";
+
+/// What a plugin's consent card covers: one request per line, and the text
+/// the person reads.
+pub(crate) struct PluginCard<'a> {
+    pub plugin_id: &'a str,
+    pub requests: Vec<AdmitRequest<'a>>,
+    pub summary: String,
+}
+
+/// The state of a plugin's consent card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardAdmission {
+    /// Every line is allowed.
+    Granted,
+    /// The card waits in the Plexi window.
+    Waiting { pending_request_id: String },
+    /// A stored deny, or a request that cannot be decided.
     Denied,
 }
 
@@ -1515,6 +1544,7 @@ impl PermissionMonitor {
             retire_trusted: std::sync::atomic::AtomicBool::new(true),
             seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
+            plugin_runs: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
             sheet_published_epoch: AtomicU64::new(0),
@@ -2311,6 +2341,7 @@ impl PermissionMonitor {
                 let row = Pending {
                     id: id.clone(),
                     binding: binding.clone(),
+                    also: Vec::new(),
                     tool: tool.to_string(),
                     input_summary: disclosure
                         .map(str::to_string)
@@ -2333,6 +2364,28 @@ impl PermissionMonitor {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|row| same_pending(row, binding))
+    }
+
+    /// End each "this run" card grant whose plugin `running` no longer
+    /// reports open (stint 2034). Returns how many ended.
+    pub(crate) fn end_plugin_runs(&self, running: impl Fn(&str) -> bool) -> usize {
+        let ended: Vec<(String, String)> = {
+            let mut runs = self.plugin_runs.lock().unwrap_or_else(|e| e.into_inner());
+            let (ended, kept) = std::mem::take(&mut *runs)
+                .into_iter()
+                .partition(|(plugin, _)| !running(plugin));
+            *runs = kept;
+            ended
+        };
+        for (plugin, grant_id) in &ended {
+            match self.revoke_grant_id(grant_id) {
+                Ok(_) => log::info!("plugin_card: run ended plugin={plugin} revoked {grant_id}"),
+                Err(error) => log::error!(
+                    "plugin_card: run ended plugin={plugin} but {grant_id} was not revoked: {error}"
+                ),
+            }
+        }
+        ended.len()
     }
 
     /// Observe a recorded decision without consuming or recreating its grant.
@@ -2420,6 +2473,191 @@ impl PermissionMonitor {
         Ok(())
     }
 
+    /// The grant row an allow of `choice` writes for `binding`.
+    fn allow_record(
+        &self,
+        binding: &ExactBinding,
+        choice: ApprovalChoice,
+        grant_id: &str,
+    ) -> GrantRecord {
+        let (duration, session_id, expires_at) = match choice {
+            ApprovalChoice::Once => (GrantDuration::Once, None, None),
+            ApprovalChoice::Session | ApprovalChoice::AllowTool => (
+                GrantDuration::Session,
+                Some(self.session_id().to_string()),
+                None,
+            ),
+            // A plugin allow or folder trust stands until revoked or reset.
+            // It is keyed to the plugin id or folder, not to content (stint
+            // 1279 owns content binding).
+            ApprovalChoice::Forever if binding.target_type == TargetType::Package => {
+                (GrantDuration::PackageIdentity, None, None)
+            }
+            ApprovalChoice::Forever if is_standing_place(binding) => {
+                (GrantDuration::Path, None, None)
+            }
+            ApprovalChoice::Forever => (GrantDuration::Always, None, None),
+            ApprovalChoice::ThirtyDays => (
+                GrantDuration::Always,
+                None,
+                Some(self.now_secs() + ALWAYS_TTL_SECS),
+            ),
+            ApprovalChoice::Deny | ApprovalChoice::DenyAlways => {
+                unreachable!("a deny writes no allow row")
+            }
+        };
+        let plugin_capability = is_plugin_capability(binding);
+        let mut binding = binding.clone();
+        binding.session_id = session_id.clone();
+        if (plugin_capability
+            && matches!(choice, ApprovalChoice::ThirtyDays | ApprovalChoice::Forever))
+            || binding.target_type == TargetType::Package
+        {
+            binding.instance_id = None;
+            binding.context_id = None;
+        }
+        let mut record = GrantRecord::from_binding(
+            &binding,
+            Decision::Allow,
+            duration,
+            match choice {
+                ApprovalChoice::ThirtyDays | ApprovalChoice::Forever => GrantSource::User,
+                _ => GrantSource::Session,
+            },
+            grant_id,
+        );
+        record.session_id = session_id;
+        record.expires_at = expires_at;
+        if record.is_secret_once() {
+            // The host mints the call ID for the read or mutation on this connection.
+            record.bound_operation_id = Some(binding.call_id.clone());
+        }
+        // A remembered CLI operation grant ignores argument bytes but never the
+        // operation binding: values stay constrained by the definition's types.
+        // A plugin's "Grant once" covers the one request it was shown for.
+        record.args_unbound = choice == ApprovalChoice::AllowTool
+            || (binding.target_type == TargetType::Capability
+                && !(choice == ApprovalChoice::Once
+                    && (binding.target_id == "pane.send" || plugin_capability)))
+            || (binding.target_type == TargetType::CliOperation
+                && matches!(
+                    choice,
+                    ApprovalChoice::Session | ApprovalChoice::ThirtyDays | ApprovalChoice::Forever
+                ));
+        record
+    }
+
+    /// Decide a plugin's consent card (stint 2034): every binding `card`
+    /// names is evaluated; when any still needs the person, one ask covers
+    /// all of those, joining the plugin's open card if there is one. A stored
+    /// deny on any line denies the card.
+    pub(crate) fn admit_plugin_card(&self, card: PluginCard<'_>) -> CardAdmission {
+        self.expire_soft_grants();
+        let now = self.now_secs();
+        let mut needed = Vec::new();
+        for req in &card.requests {
+            let Ok(fingerprint) = fingerprint_args(req.input_json) else {
+                return CardAdmission::Denied;
+            };
+            if req.workspace_root.as_os_str().is_empty() {
+                return CardAdmission::Denied;
+            }
+            let binding = self.exact_binding(req, fingerprint);
+            match self
+                .store()
+                .evaluate_at(&PermissionRequest::exact(&binding), None, now)
+            {
+                Decision::Deny => {
+                    log::info!(
+                        "plugin_card: plugin={} denied by a stored decision on {}",
+                        card.plugin_id,
+                        binding.target_id
+                    );
+                    return CardAdmission::Denied;
+                }
+                Decision::Allow => {}
+                Decision::Ask => needed.push(binding),
+            }
+        }
+        if needed.is_empty() {
+            return CardAdmission::Granted;
+        }
+        // A decision takes this lock first, so nobody decides the card before
+        // its ask row is in the audit chain.
+        let _publishing = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lines = needed.len();
+        let id = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let open = pending.iter_mut().find(|row| {
+                row.tool == PLUGIN_CONSENT_TOOL && row.binding.actor.id() == card.plugin_id
+            });
+            let row = match open {
+                Some(row) => {
+                    for binding in needed {
+                        let held = std::iter::once(&row.binding)
+                            .chain(&row.also)
+                            .any(|have| same_card_line(have, &binding));
+                        if !held {
+                            row.also.push(binding);
+                        }
+                    }
+                    row.input_summary = card.summary;
+                    log::info!(
+                        "plugin_card: plugin={} joined open card {} lines={}",
+                        card.plugin_id,
+                        row.id,
+                        1 + row.also.len()
+                    );
+                    row.clone()
+                }
+                None => {
+                    let mut needed = needed.into_iter();
+                    let first = needed.next().expect("needed is not empty");
+                    let row = Pending {
+                        id: format!("req_{}", uuid::Uuid::new_v4()),
+                        binding: first,
+                        also: needed.collect(),
+                        tool: PLUGIN_CONSENT_TOOL.to_string(),
+                        input_summary: card.summary,
+                        created_at: now,
+                    };
+                    log::info!(
+                        "plugin_card: filed {} plugin={} lines={lines}",
+                        row.id,
+                        card.plugin_id
+                    );
+                    pending.push(row.clone());
+                    row
+                }
+            };
+            drop(pending);
+            self.upsert_approval_needs_you(&row);
+            row.id
+        };
+        let _ = self.audit_with(
+            &AuditFact {
+                kind: "ask".to_string(),
+                actor: RecordOwner::stored(ActorType::Plugin, card.plugin_id),
+                call_id: String::new(),
+                grant_id: String::new(),
+                resource_id: card.plugin_id.to_string(),
+                args_fingerprint: String::new(),
+                operation_id: String::new(),
+                decision: "ask".to_string(),
+                revision_before: String::new(),
+                revision_after: String::new(),
+            },
+            serde_json::json!({
+                "pending_request_id": id,
+                "tool": PLUGIN_CONSENT_TOOL,
+                "lines": lines,
+            }),
+        );
+        CardAdmission::Waiting {
+            pending_request_id: id,
+        }
+    }
+
     fn approve_pending_inner(
         &self,
         pending_id: &str,
@@ -2491,7 +2729,14 @@ impl PermissionMonitor {
         // Plugin code is allowed for one exact copy or folder, or not at all
         // (stint 1398); a once or session load has no meaning for a scan. A
         // folder's use of saved secrets is the same kind of decision.
-        if is_standing_place(&pending.binding)
+        let card = pending.tool == PLUGIN_CONSENT_TOOL;
+        if card && matches!(choice, ApprovalChoice::Once | ApprovalChoice::AllowTool) {
+            return Err(
+                "a plugin's consent card is allowed for this run, 30 days or always".to_string(),
+            );
+        }
+        if !card
+            && is_standing_place(&pending.binding)
             && matches!(
                 choice,
                 ApprovalChoice::Once
@@ -2577,112 +2822,76 @@ impl PermissionMonitor {
             self.note_retire_due("ask denied");
             return Ok(());
         }
-        let (duration, session_id, expires_at) = match choice {
-            ApprovalChoice::Once => (GrantDuration::Once, None, None),
-            ApprovalChoice::Session | ApprovalChoice::AllowTool => (
-                GrantDuration::Session,
-                Some(self.session_id().to_string()),
-                None,
-            ),
-            // A plugin allow or folder trust stands until revoked or reset.
-            // It is keyed to the plugin id or folder, not to content (stint
-            // 1279 owns content binding).
-            ApprovalChoice::Forever if pending.binding.target_type == TargetType::Package => {
-                (GrantDuration::PackageIdentity, None, None)
-            }
-            ApprovalChoice::Forever if is_standing_place(&pending.binding) => {
-                (GrantDuration::Path, None, None)
-            }
-            ApprovalChoice::Forever => (GrantDuration::Always, None, None),
-            ApprovalChoice::ThirtyDays => (
-                GrantDuration::Always,
-                None,
-                Some(self.now_secs() + ALWAYS_TTL_SECS),
-            ),
-            ApprovalChoice::Deny | ApprovalChoice::DenyAlways => {
-                unreachable!("deny returned above")
-            }
-        };
-        let plugin_capability = is_plugin_capability(&pending.binding);
-        let mut binding = pending.binding.clone();
-        binding.session_id = session_id.clone();
-        if (plugin_capability
-            && matches!(choice, ApprovalChoice::ThirtyDays | ApprovalChoice::Forever))
-            || binding.target_type == TargetType::Package
-        {
-            binding.instance_id = None;
-            binding.context_id = None;
-        }
         let grant_id = format!("grant_{}", uuid::Uuid::new_v4());
-        let mut record = GrantRecord::from_binding(
-            &binding,
-            Decision::Allow,
-            duration,
-            match choice {
-                ApprovalChoice::ThirtyDays | ApprovalChoice::Forever => GrantSource::User,
-                _ => GrantSource::Session,
-            },
-            &grant_id,
-        );
-        record.session_id = session_id;
-        record.expires_at = expires_at;
-        if record.is_secret_once() {
-            // The host mints the call ID for the read or mutation on this connection.
-            record.bound_operation_id = Some(binding.call_id.clone());
-        }
-        // A remembered CLI operation grant ignores argument bytes but never the
-        // operation binding: values stay constrained by the definition's types.
-        // A plugin's "Grant once" covers the one request it was shown for.
-        record.args_unbound = choice == ApprovalChoice::AllowTool
-            || (binding.target_type == TargetType::Capability
-                && !(choice == ApprovalChoice::Once
-                    && (binding.target_id == "pane.send" || plugin_capability)))
-            || (binding.target_type == TargetType::CliOperation
-                && matches!(
-                    choice,
-                    ApprovalChoice::Session | ApprovalChoice::ThirtyDays | ApprovalChoice::Forever
-                ));
+        let plugin_capability = is_plugin_capability(&pending.binding);
+        let records: Vec<GrantRecord> = std::iter::once(&pending.binding)
+            .chain(&pending.also)
+            .map(|binding| self.allow_record(binding, choice, &grant_id))
+            .collect();
         let evidence = evidence.ok_or("an allow needs the person's decision")?;
         // A grant the store would refuse writes no audit row.
-        self.store().check_record(&record).inspect_err(|error| {
-            log::error!("permission_monitor: {error}");
-        })?;
-        let durable = record.is_durable();
+        for record in &records {
+            self.store().check_record(record).inspect_err(|error| {
+                log::error!("permission_monitor: {error}");
+            })?;
+        }
+        let durable = records.iter().any(GrantRecord::is_durable);
+        let mut binding = pending.binding.clone();
+        binding.session_id = records[0].session_id.clone();
         let actor = binding.owner();
         let trace_extra = serde_json::json!({
             "context_id": binding.context_id,
             "pending_request_id": pending_id,
-            "choice": match choice {
-                ApprovalChoice::Once => "allow_once",
-                ApprovalChoice::Session => "allow_session",
-                ApprovalChoice::ThirtyDays => "allow_until",
-                ApprovalChoice::Forever => "allow_always",
-                ApprovalChoice::AllowTool => "allow_tool_session",
-                ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
-            },
+            "choice": choice_name(choice),
         });
         // The audit row is written before the grant exists (stint 1850). A
         // host that dies between the two leaves a row and no grant, and the
         // ask is put again. Saved first, the grant came back at the next
         // start with no row.
+        for (index, granted) in std::iter::once(&pending.binding)
+            .chain(&pending.also)
+            .enumerate()
+            .skip(1)
+        {
+            // Each further line of a card is its own audited grant row, under
+            // the one grant id, before any of them is stored.
+            self.audit_with(
+                &AuditFact {
+                    kind: "grant".to_string(),
+                    actor: granted.owner(),
+                    call_id: granted.call_id.clone(),
+                    grant_id: grant_id.clone(),
+                    resource_id: granted.resource_id.clone().unwrap_or_default(),
+                    args_fingerprint: granted.args_fingerprint.clone(),
+                    operation_id: String::new(),
+                    decision: choice_name(choice).to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                },
+                serde_json::json!({
+                    "pending_request_id": pending_id,
+                    "choice": choice_name(choice),
+                    "line": index,
+                }),
+            )
+            .map_err(|error| {
+                if durable {
+                    grant_not_saved(&error)
+                } else {
+                    error
+                }
+            })?;
+        }
         self.audit_with(
             &AuditFact {
                 kind: "grant".to_string(),
                 actor: actor.clone(),
                 call_id: binding.call_id.clone(),
                 grant_id: grant_id.clone(),
-                resource_id: binding.resource_id.unwrap_or_default(),
-                args_fingerprint: binding.args_fingerprint,
+                resource_id: binding.resource_id.clone().unwrap_or_default(),
+                args_fingerprint: binding.args_fingerprint.clone(),
                 operation_id: String::new(),
-                decision: match choice {
-                    ApprovalChoice::Once => "allow_once",
-                    ApprovalChoice::Session => "allow_session",
-                    ApprovalChoice::ThirtyDays => "allow_until",
-                    ApprovalChoice::Forever => "allow_always",
-                    ApprovalChoice::AllowTool => "allow_tool_session",
-                    ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
-                }
-                .to_string(),
+                decision: choice_name(choice).to_string(),
                 revision_before: String::new(),
                 revision_after: String::new(),
             },
@@ -2704,7 +2913,7 @@ impl PermissionMonitor {
         // `admission` and then the store.
         let saved = self
             .store()
-            .save_decisions("approve_pending", vec![record], evidence);
+            .save_decisions("approve_pending", records, evidence);
         if let Err(error) = saved {
             log::error!("permission_monitor: {grant_id} was audited and then not stored: {error}");
             #[cfg(test)]
@@ -2762,6 +2971,20 @@ impl PermissionMonitor {
             .insert(pending_id.to_string(), (choice, grant_id.clone()));
         if plugin_capability && choice != ApprovalChoice::Once {
             self.settle_covered_pendings(&grant_id, choice);
+        }
+        if card && choice == ApprovalChoice::Session {
+            self.plugin_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((pending.binding.actor.id().to_string(), grant_id.clone()));
+        }
+        if card {
+            log::info!(
+                "plugin_card: decided {pending_id} plugin={} choice={} lines={}",
+                pending.binding.actor.id(),
+                choice_name(choice),
+                1 + pending.also.len()
+            );
         }
         self.note_retire_due("ask approved");
         Ok(())
@@ -4809,6 +5032,11 @@ impl PermissionMonitor {
                     );
                     continue;
                 };
+                // A consent card lives only as long as the open that raised
+                // it: a host restart ends it (stint 2034).
+                if row.tool == PLUGIN_CONSENT_TOOL {
+                    continue;
+                }
                 Some(super::needs_you_store::RestoredPending {
                     tool: row.tool.clone(),
                     input_summary: row.input_summary.clone(),
@@ -6393,7 +6621,8 @@ impl PermissionMonitor {
         PermissionMutation::Applied { entry_id: grant_id }
     }
 
-    fn pending_exists(&self, id: &str) -> bool {
+    /// Whether ask `id` still waits on the person.
+    pub(crate) fn pending_exists(&self, id: &str) -> bool {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -7207,6 +7436,27 @@ impl serde::Serialize for AuditFact {
         }
         row.end()
     }
+}
+
+/// The audit spelling of an allow choice.
+fn choice_name(choice: ApprovalChoice) -> &'static str {
+    match choice {
+        ApprovalChoice::Once => "allow_once",
+        ApprovalChoice::Session => "allow_session",
+        ApprovalChoice::ThirtyDays => "allow_until",
+        ApprovalChoice::Forever => "allow_always",
+        ApprovalChoice::AllowTool => "allow_tool_session",
+        ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
+    }
+}
+
+/// Two card lines ask for the same thing.
+fn same_card_line(a: &ExactBinding, b: &ExactBinding) -> bool {
+    a.target_type == b.target_type
+        && a.target_id == b.target_id
+        && a.resource_id == b.resource_id
+        && a.workspace_root == b.workspace_root
+        && a.package_id == b.package_id
 }
 
 fn pending_view(row: &Pending) -> PendingView {

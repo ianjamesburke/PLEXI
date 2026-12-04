@@ -327,6 +327,29 @@ fn secret_folder_ask_options() -> Vec<QueueOption> {
     options
 }
 
+/// Choices for a plugin's consent card (stint 2034). Enter allows for 30
+/// days; always is never the default.
+fn plugin_card_ask_options() -> Vec<QueueOption> {
+    let option = |key: &str, label: String, recommended| QueueOption {
+        key: key.to_string(),
+        label,
+        recommended,
+    };
+    vec![
+        option(
+            "allow_always",
+            format!(
+                "Allow for {} days",
+                crate::broker::gate::ALWAYS_TTL_SECS / (24 * 60 * 60)
+            ),
+            true,
+        ),
+        option("allow_session", "Allow this run".to_string(), false),
+        option("allow_forever", "Always allow".to_string(), false),
+        option("deny", "Deny".to_string(), false),
+    ]
+}
+
 /// Choices for a typed CLI operation. The remembered choice is bound to the
 /// operation, workspace, package and program, and says how long it lasts.
 fn cli_operation_ask_options() -> Vec<QueueOption> {
@@ -795,6 +818,11 @@ impl PlexiApp {
             // No pane asked: the folder did.
             let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
                 "Saved secrets".to_string()
+            } else if pending.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL {
+                format!(
+                    "Plugin {}",
+                    crate::host::guest_text::shown(&pending.actor_id)
+                )
             } else {
                 pane_name
             };
@@ -808,13 +836,19 @@ impl PlexiApp {
             );
             let is_secret_folder =
                 pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
+            let is_plugin_card = pending.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL;
             let is_secret = crate::broker::command_secret_tool(&pending.tool)
                 && (pending.actor_id == crate::broker::principal::EXTERNAL_ID
                     || pending.tool == "secret.exec");
             let is_outside_dashboard_read = pending.tool
                 == <crate::broker::permit::ReadDashboard as crate::broker::permit::Operation>::NAME
                 && pending.actor_id == crate::broker::principal::EXTERNAL_ID;
-            let cmd_text = if is_cli_operation || is_plugin_admission || is_secret_folder || is_secret {
+            let cmd_text = if is_cli_operation
+                || is_plugin_admission
+                || is_plugin_card
+                || is_secret_folder
+                || is_secret
+            {
                 // The summary is already a full sentence naming plugin, workspace,
                 // program and ambient authority; a tool-name prefix adds nothing.
                 pending.input_summary.clone()
@@ -843,6 +877,11 @@ impl PlexiApp {
                     )
                 } else if is_secret {
                     pending.input_summary.clone()
+                } else if is_plugin_card {
+                    format!(
+                        "Plugin {} asks for these permissions",
+                        crate::host::guest_text::shown(&pending.actor_id)
+                    )
                 } else if is_cli_operation {
                     format!(
                         "{} wants to run a program on this computer",
@@ -870,6 +909,8 @@ impl PlexiApp {
                         outside_dashboard_ask_options()
                     } else if pending.tool == "pane.send" {
                         pane_send_ask_options()
+                    } else if is_plugin_card {
+                        plugin_card_ask_options()
                     } else if is_cli_operation {
                         cli_operation_ask_options()
                     } else if is_secret_folder {
@@ -1583,11 +1624,19 @@ impl PlexiApp {
         }
         let mut overlay = DecisionOverlayState::from_bar(&bar);
         if let QueueSource::BrokerPending { request_id } = &bar.source {
-            if PermissionMonitor::loaded(&crate::config::config_dir())
-                .and_then(|monitor| monitor.host_records().pending_id(request_id))
-                .is_some_and(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
-            {
-                overlay.question = SECRET_FOLDER_QUESTION.to_string();
+            let ask = PermissionMonitor::loaded(&crate::config::config_dir())
+                .and_then(|monitor| monitor.host_records().pending_id(request_id));
+            match ask {
+                Some(ask) if ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL => {
+                    overlay.question = SECRET_FOLDER_QUESTION.to_string();
+                }
+                Some(ask) if ask.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL => {
+                    overlay.question = format!(
+                        "Allow plugin {} to do all of this?",
+                        crate::host::guest_text::shown(&ask.actor_id)
+                    );
+                }
+                _ => {}
             }
         }
         if let QueueSource::NeedsYou {

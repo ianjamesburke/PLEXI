@@ -9,13 +9,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::app::cli_operation::{hex, ArgError, CliOperationDecl, OperationMode, OutputFormat};
-use crate::broker::gate::{Admission, AdmitRequest, ApprovalChoice, PermissionMonitor};
+use crate::broker::gate::{
+    Admission, AdmitRequest, ApprovalChoice, CardAdmission, PermissionMonitor,
+};
 use crate::broker::{ActorScope, TargetType};
 
 use super::exec::{
@@ -26,8 +28,6 @@ use super::exec::{
 pub const MAX_OUTSTANDING_PER_PANE: usize = 2;
 /// Programs running at once across every pane.
 pub const MAX_RUNNING_GLOBAL: usize = 8;
-/// How long an approval request waits for a human before the call fails.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_IN_ERROR: usize = 512;
 const MAX_REQUEST_ID_LEN: usize = 128;
 
@@ -46,7 +46,6 @@ pub mod code {
     pub const EXECUTABLE_MISSING: &str = "executable_missing";
     pub const EXECUTABLE_MISMATCH: &str = "executable_mismatch";
     pub const DENIED: &str = "denied";
-    pub const APPROVAL_TIMEOUT: &str = "approval_timeout";
     pub const AUDIT_FAILED: &str = "audit_failed";
     pub const LAUNCH_FAILED: &str = "launch_failed";
     pub const TIMEOUT: &str = "timeout";
@@ -77,7 +76,6 @@ pub struct Env<'a> {
     pub wake: &'a Wake,
     pub enabled: bool,
     pub experiment_message: &'a str,
-    pub approval_timeout: Duration,
 }
 
 struct Admitted {
@@ -131,9 +129,10 @@ impl Drop for RunningSlot {
 }
 
 enum Stage {
+    /// Waiting on the plugin's consent card, with no clock: the card lives
+    /// as long as the pane that waits on it (stint 2034).
     Parked {
         pending_id: String,
-        deadline: Instant,
     },
     Running(Box<Running>),
 }
@@ -302,10 +301,7 @@ impl CliOpService {
                     request_id: request_id.to_string(),
                     operation_id: operation_id.to_string(),
                     values,
-                    stage: Stage::Parked {
-                        pending_id,
-                        deadline: Instant::now() + env.approval_timeout,
-                    },
+                    stage: Stage::Parked { pending_id },
                 });
                 Vec::new()
             }
@@ -360,10 +356,11 @@ impl CliOpService {
     }
 
     /// The one exit for entries whose request will never be decided (cancel,
-    /// approval timeout, relaunch): retire each parked entry's broker ask, so
-    /// no entry leaves an approvable ask behind. An ask another remaining
-    /// entry still waits on stays open: the broker files one ask for identical
-    /// requests from one pane.
+    /// relaunch): retire each parked entry's broker ask, so no entry leaves an
+    /// approvable ask behind. An ask another remaining entry still waits on
+    /// stays open: the broker files one ask for identical requests from one
+    /// pane. A consent card stays: it is the plugin's, not this request's, and
+    /// a relaunched runtime asks under it again (stint 2034).
     fn retire_asks(&self, who: &PaneIdentity, env: &Env<'_>, left: Vec<Entry>, reason: &str) {
         let mut ids: Vec<String> = Vec::new();
         for entry in left {
@@ -371,7 +368,12 @@ impl CliOpService {
                 let shared = self.entries.iter().any(|other| {
                     matches!(&other.stage, Stage::Parked { pending_id: id, .. } if *id == pending_id)
                 });
-                if !shared && !ids.contains(&pending_id) {
+                let card = env
+                    .monitor
+                    .host_records()
+                    .pending_id(&pending_id)
+                    .is_some_and(|row| row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL);
+                if !shared && !card && !ids.contains(&pending_id) {
                     ids.push(pending_id);
                 }
             }
@@ -396,27 +398,17 @@ impl CliOpService {
     /// Advance parked and running requests. Safe to call every pass.
     pub fn poll(&mut self, who: &PaneIdentity, env: &Env<'_>) -> Vec<Value> {
         let mut replies = Vec::new();
-        let mut timed_out = Vec::new();
         let mut index = 0;
         while index < self.entries.len() {
             let finished = match &self.entries[index].stage {
                 Stage::Running(running) => running.op.try_outcome().map(Resolved::Outcome),
-                Stage::Parked {
-                    pending_id,
-                    deadline,
-                } => match env
-                    .monitor
-                    .records_for(&crate::broker::principal::Principal::plugin_in_pane(
-                        &who.plugin_id,
-                        who.pane_id,
-                    ))
-                    .decision(pending_id)
-                {
+                // The id is the host's own admission result, and a card's
+                // first line may belong to the plugin rather than this pane.
+                Stage::Parked { pending_id } => match env.monitor.approval_resolution(pending_id) {
                     Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
                         Some(Resolved::Denied)
                     }
                     Some(_) => Some(Resolved::Decided),
-                    None if Instant::now() >= *deadline => Some(Resolved::TimedOut),
                     None => None,
                 },
             };
@@ -443,15 +435,6 @@ impl CliOpService {
                     code::DENIED,
                     "the approval was denied",
                 )),
-                Resolved::TimedOut => {
-                    replies.push(failure(
-                        &entry.request_id,
-                        &entry.operation_id,
-                        code::APPROVAL_TIMEOUT,
-                        "no decision was made in time",
-                    ));
-                    timed_out.push(entry);
-                }
                 Resolved::Decided => {
                     // The decision changes grants, not facts: re-derive every
                     // binding from the package and executable as they are now,
@@ -467,10 +450,7 @@ impl CliOpService {
                             replies.push(reply);
                             None
                         }
-                        Ok(Step::Park(pending_id)) => Some(Stage::Parked {
-                            pending_id,
-                            deadline: Instant::now() + env.approval_timeout,
-                        }),
+                        Ok(Step::Park(pending_id)) => Some(Stage::Parked { pending_id }),
                         Ok(Step::Run(running)) => Some(Stage::Running(running)),
                     };
                     if let Some(stage) = next {
@@ -480,7 +460,6 @@ impl CliOpService {
                 }
             }
         }
-        self.retire_asks(who, env, timed_out, "approval timed out");
         replies
     }
 
@@ -500,18 +479,45 @@ impl CliOpService {
         let admitted = self
             .prepare(who, env, operation_id, values)
             .map_err(|(c, m)| fail(c, m))?;
+        // A declared operation is decided on the plugin's one card, never on
+        // a card of its own (stint 2034).
+        let card = crate::host::plugin_consent::admit(
+            env.monitor,
+            &crate::host::plugin_consent::Subject {
+                plugin_id: &who.plugin_id,
+                plugin_dir: &who.plugin_dir,
+                workspace: &admitted.workspace,
+                load: None,
+                pane: who.pane_id,
+            },
+            env.search_dirs,
+        )
+        .map_err(|message| fail(code::PACKAGE_INVALID, message))?;
+        match card {
+            CardAdmission::Granted => {}
+            CardAdmission::Denied => {
+                return Err(fail(
+                    code::DENIED,
+                    "denied by permission policy (permission_denied)".to_string(),
+                ))
+            }
+            CardAdmission::Waiting { pending_request_id } => {
+                log::info!(
+                    "cli_ops: request={request_id} operation={operation_id} awaiting the plugin card {pending_request_id}",
+                    request_id = crate::host::guest_text::shown(request_id),
+                    operation_id = crate::host::guest_text::shown(operation_id)
+                );
+                return Ok(Step::Park(pending_request_id));
+            }
+        }
         let mode = admitted.decl.authority.mode;
-        let tool = match mode {
-            OperationMode::Read => "cli.op.read",
-            OperationMode::Mutate => "cli.op.mutate",
-        };
+        let tool = op_tool(mode);
         let resource = format!("{operation_id}#{}", admitted.binding);
-        let input = json!({
-            "cli_operation_id": operation_id,
-            "binding": resource,
-            "values": admitted.values,
-        })
-        .to_string();
+        let input = op_input(
+            operation_id,
+            &admitted.binding,
+            &Value::Object(admitted.values.clone()),
+        );
         let call_id = format!("cliop_{request_id}_{}", uuid::Uuid::new_v4().simple());
         let disclosure = Disclosure {
             plugin_id: &who.plugin_id,
@@ -638,39 +644,7 @@ impl CliOpService {
         operation_id: &str,
         values: &Map<String, Value>,
     ) -> Result<Admitted, (&'static str, String)> {
-        if !super::plugin_id_is_path_safe(&who.plugin_id) {
-            return Err((
-                code::PACKAGE_INVALID,
-                format!(
-                    "plugin id '{}' cannot name a private directory",
-                    who.plugin_id
-                ),
-            ));
-        }
-        let manifest_path = who.plugin_dir.join("manifest.toml");
-        let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
-            (
-                code::PACKAGE_INVALID,
-                format!("cannot read {}: {e}", manifest_path.display()),
-            )
-        })?;
-        let manifest: crate::app::registry::PluginManifest = toml::from_str(&raw).map_err(|e| {
-            (
-                code::PACKAGE_INVALID,
-                format!("manifest.toml does not parse: {e}"),
-            )
-        })?;
-        crate::app::cli_operation::validate_all(&manifest.cli_operations)
-            .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
-        if manifest.plugin.id != who.plugin_id {
-            return Err((
-                code::PACKAGE_INVALID,
-                format!(
-                    "package declares plugin id '{}' but the pane runs '{}'",
-                    manifest.plugin.id, who.plugin_id
-                ),
-            ));
-        }
+        let manifest = read_package(&who.plugin_id, &who.plugin_dir)?;
         let decl = manifest
             .cli_operations
             .iter()
@@ -703,7 +677,7 @@ impl CliOpService {
         let opened = exec::open_and_identify(&path).map_err(|e| exec_failure(&e))?;
         let identity = opened.identity.clone();
         drop(opened);
-        let binding = binding_digest(&package_digest, &workspace, &decl, &identity);
+        let binding = op_binding(&package_digest, &workspace, &decl, &identity);
         Ok(Admitted {
             decl,
             values: values.clone(),
@@ -783,7 +757,6 @@ enum Step {
 enum Resolved {
     Outcome(Outcome),
     Denied,
-    TimedOut,
     Decided,
 }
 
@@ -792,22 +765,84 @@ fn is_registry_install(plugin_dir: &Path) -> bool {
     crate::platform::path::canonical_or_self(plugin_dir).starts_with(plugins)
 }
 
-/// SHA-256 over the canonical JSON of everything an approval binds.
-fn binding_digest(
+/// The manifest of the plugin at `plugin_dir`, checked to declare `plugin_id`
+/// and only valid operations.
+pub(crate) fn read_package(
+    plugin_id: &str,
+    plugin_dir: &Path,
+) -> Result<crate::app::registry::PluginManifest, (&'static str, String)> {
+    if !super::plugin_id_is_path_safe(plugin_id) {
+        return Err((
+            code::PACKAGE_INVALID,
+            format!("plugin id '{plugin_id}' cannot name a private directory"),
+        ));
+    }
+    let manifest_path = plugin_dir.join("manifest.toml");
+    let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        (
+            code::PACKAGE_INVALID,
+            format!("cannot read {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let manifest: crate::app::registry::PluginManifest = toml::from_str(&raw).map_err(|e| {
+        (
+            code::PACKAGE_INVALID,
+            format!("manifest.toml does not parse: {e}"),
+        )
+    })?;
+    crate::app::cli_operation::validate_all(&manifest.cli_operations)
+        .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
+    if manifest.plugin.id != plugin_id {
+        return Err((
+            code::PACKAGE_INVALID,
+            format!(
+                "package declares plugin id '{}' but the pane runs '{plugin_id}'",
+                manifest.plugin.id
+            ),
+        ));
+    }
+    Ok(manifest)
+}
+
+/// What an approval of one operation binds, as `<own>.<bound>`: `own` is a
+/// SHA-256 over the operation's own facts (workspace, definition, mode,
+/// program path and bytes), and `bound` adds the package content digest. A
+/// consent card compares `own` to say which line changed (stint 2034).
+pub(crate) fn op_binding(
     package_digest: &str,
     workspace: &Path,
     decl: &CliOperationDecl,
     identity: &exec::ExecutableIdentity,
 ) -> String {
-    let canonical = json!({
-        "package": package_digest,
+    let own = json!({
         "workspace": workspace.display().to_string(),
         "definition": decl.definition_hash(),
         "mode": decl.authority.mode,
         "executable_path": identity.path.display().to_string(),
         "executable_sha256": identity.sha256,
     });
-    hex(&Sha256::digest(canonical.to_string().as_bytes()))
+    let own = hex(&Sha256::digest(own.to_string().as_bytes()));
+    let bound = json!({ "package": package_digest, "own": own });
+    let bound = hex(&Sha256::digest(bound.to_string().as_bytes()));
+    format!("{own}.{bound}")
+}
+
+/// The broker tool that admits an operation of `mode`.
+pub(crate) fn op_tool(mode: OperationMode) -> &'static str {
+    match mode {
+        OperationMode::Read => "cli.op.read",
+        OperationMode::Mutate => "cli.op.mutate",
+    }
+}
+
+/// The admission input for `operation_id` bound as `binding`, with `values`.
+pub(crate) fn op_input(operation_id: &str, binding: &str, values: &Value) -> String {
+    json!({
+        "cli_operation_id": operation_id,
+        "binding": format!("{operation_id}#{binding}"),
+        "values": values,
+    })
+    .to_string()
 }
 
 /// What the approval surface shows. Built once, from host-verified facts, so

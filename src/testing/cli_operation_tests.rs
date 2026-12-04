@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::broker::gate::{ApprovalChoice, NeedsYouResolution, PermissionMonitor};
+use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
 use crate::host::cli_ops::fixture;
 use crate::host::pane::{Pane, ViewRuntime};
 use crate::release::ReleaseFeature;
@@ -196,7 +196,7 @@ impl E2e {
             .host_records()
             .pending()
             .into_iter()
-            .filter(|p| p.tool.starts_with("cli.op."))
+            .filter(|p| p.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL)
             .collect()
     }
 
@@ -240,49 +240,30 @@ impl E2e {
 }
 
 /// Stint 1238 slice 4b. `cli.operations` only lets a plugin ask, so it is
-/// implicit when declared: nothing is asked or stored for it, and every exact
-/// operation still asks for itself. A denial of it stops the next submit in
-/// the open pane.
+/// implicit when declared: nothing is asked or stored for it. Stint 2034: the
+/// first operation raises the plugin's one card, and a denial of the
+/// capability still stops the next submit in the open pane.
 #[test]
-fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
+fn declaring_cli_operations_asks_nothing_and_the_first_operation_raises_the_card() {
     let mut e2e = E2e::new(true);
     let pane = e2e.launch(
         r#"[{"id":"r1","op":"fixture.echo","values":{"word":"hi"}},
-            {"id":"r2","op":"fixture.children"},
-            {"id":"r3","op":"fixture.echo","values":{"word":"hi"}}]"#,
+            {"id":"r2","op":"fixture.echo","values":{"word":"hi"}}]"#,
     );
-    let first = e2e.wait_for_approval(pane, false);
-    let first_resource = E2e::pending()[0].resource_id.clone();
+    let card = e2e.wait_for_approval(pane, false);
     let open: Vec<_> = E2e::monitor()
         .host_records()
         .pending()
         .into_iter()
-        .filter(|row| row.actor_id == "cliop-e2e")
+        .filter(|row| row.actor_id.starts_with("cliop-e2e"))
         .map(|row| row.tool)
         .collect();
-    assert_eq!(open, ["cli.op.read"], "one ask, for the operation");
+    assert_eq!(open, [crate::broker::gate::PLUGIN_CONSENT_TOOL], "one ask");
     assert!(!E2e::monitor()
         .grant_store()
         .records()
         .iter()
         .any(|row| row.target_id == "cli.operations"));
-    E2e::monitor()
-        .approve_pending(&first, ApprovalChoice::ThirtyDays)
-        .unwrap();
-    e2e.until(pane, false, "the second operation's own ask", |_, _| {
-        E2e::pending()
-            .first()
-            .is_some_and(|row| row.pending_request_id != first && row.resource_id != first_resource)
-    });
-    let second = E2e::pending()[0].clone();
-    assert!(
-        second
-            .resource_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("fixture.children#")),
-        "{second:?}"
-    );
-
     E2e::monitor().seed_grants_for_test(
         [crate::broker::GrantRecord::plugin_capability(
             "cliop-e2e",
@@ -293,11 +274,11 @@ fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
         crate::broker::gate::TestGrantSeed::Seal,
     );
     E2e::monitor()
-        .approve_pending(&second.pending_request_id, ApprovalChoice::Deny)
+        .approve_pending(&card, ApprovalChoice::ThirtyDays)
         .unwrap();
-    // r3 is the exact operation "Always allow" covers; only stage 1 stops it.
-    e2e.until(pane, false, "the third submit refused", |_, title| {
-        title.as_deref() == Some("cliop:fail:r3:capability_missing")
+    // r1 was past stage 1 and runs on the card; only stage 1 stops r2.
+    e2e.until(pane, false, "the second submit refused", |_, title| {
+        title.as_deref() == Some("cliop:fail:r2:capability_missing")
     });
     assert_eq!(e2e.launches().len(), 1, "only r1 ran");
 }
@@ -316,7 +297,7 @@ fn sandboxed_plugin_gets_a_correlated_result_after_approval_while_the_window_is_
     let text = E2e::pending()[0].input_summary.clone();
     assert!(text.contains("full authority"), "{text}");
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     // From here no `App::ui` pass runs at all.
     e2e.until(pane, true, "the result", |_, t| {
@@ -342,7 +323,7 @@ fn result_arrives_while_the_apps_context_is_inactive_and_the_window_hidden() {
         "the pane stays in its own window"
     );
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     e2e.until(pane, true, "the result in an inactive context", |_, t| {
         t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))
@@ -384,7 +365,7 @@ fn closing_the_plugin_kills_a_running_operation_and_its_children() {
     let pane = e2e.launch(r#"[{"id":"k","op":"fixture.children","values":{}}]"#);
     let id = e2e.wait_for_approval(pane, false);
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     let pid_file = e2e.workspace.join(".child-pid");
     e2e.until(pane, true, "the program to start", |_, _| pid_file.exists());
@@ -403,7 +384,7 @@ fn closing_the_plugin_kills_a_running_operation_and_its_children() {
 }
 
 #[test]
-fn a_physical_key_in_the_attention_overlay_approves_once_and_the_fixture_runs() {
+fn a_physical_key_in_the_attention_overlay_allows_the_card_and_the_fixture_runs() {
     let mut e2e = E2e::new(true);
     let pane = e2e.launch(ECHO_PLAN);
     let id = e2e.wait_for_approval(pane, false);
@@ -414,7 +395,7 @@ fn a_physical_key_in_the_attention_overlay_approves_once_and_the_fixture_runs() 
         "the operation approval is in the attention queue"
     );
     e2e.h.app.arm_decision_overlay_for_test();
-    // Option 1 is "Allow once"; the digit travels the production key path.
+    // Option 1 is "Allow for 30 days"; the digit travels the production key path.
     e2e.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
     e2e.until(pane, false, "the result", |_, t| {
         t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))
@@ -465,71 +446,42 @@ fn revocation_of_a_remembered_operation_survives_a_restart() {
     );
 }
 
-/// Stint 1622. Relaunching a plugin's runtime (hot reload) retires the CLI
-/// operation asks its old guest made: the ask is gone, approving it fails and
-/// nothing runs. Asks from another pane and another plugin stay open.
+/// Stint 2034. Relaunching a plugin's runtime (hot reload, a refresh) keeps
+/// the plugin's card: the new guest's request waits on the same card, and one
+/// Allow runs it. A sibling pane of the plugin joins that card; another
+/// plugin has its own.
 #[test]
-fn relaunch_retires_the_old_guests_cli_operation_asks() {
+fn relaunch_keeps_the_plugin_card_and_siblings_share_it() {
     let mut e2e = E2e::new(true);
     let pane = e2e.launch(ECHO_PLAN);
-    let old = e2e.wait_for_approval(pane, false);
+    let card = e2e.wait_for_approval(pane, false);
     let sibling = e2e.launch(ECHO_PLAN);
     let other_dir = e2e.other_plugin("cliop-e2e-other");
-    let other = e2e.launch_from(&other_dir, ECHO_PLAN);
-    let ask_of = |pane: u64| {
-        E2e::pending()
-            .into_iter()
-            .find(|p| p.instance_id == Some(pane))
-            .map(|p| p.pending_request_id)
-    };
-    e2e.until(
-        pane,
-        false,
-        "asks from the sibling and the other plugin",
-        |_, _| ask_of(sibling).is_some() && ask_of(other).is_some(),
-    );
-    let sibling_ask = ask_of(sibling).unwrap();
-    let other_ask = ask_of(other).unwrap();
+    let _other = e2e.launch_from(&other_dir, ECHO_PLAN);
+    e2e.until(pane, false, "the other plugin's own card", |_, _| {
+        E2e::pending().len() == 2
+    });
+    let cards: Vec<String> = E2e::pending()
+        .into_iter()
+        .map(|p| p.actor_id)
+        .collect();
+    assert!(cards.iter().any(|a| a.starts_with("cliop-e2e-other")), "{cards:?}");
 
     assert!(e2e.h.app.reload_view_pane(pane, "test"), "relaunch");
-
-    let monitor = E2e::monitor();
-    assert!(
-        monitor.host_records().pending_id(&old).is_none(),
-        "the old ask is gone"
-    );
-    assert_eq!(
-        monitor
-            .host_records()
-            .question(&old)
-            .and_then(|r| r.resolution),
-        Some(NeedsYouResolution::Retired)
-    );
-    assert!(
-        monitor.approve_pending(&old, ApprovalChoice::Once).is_err(),
-        "a retired ask cannot be approved"
-    );
-    // The new guest asks again under a new id; the old approval ran nothing.
-    e2e.until(pane, false, "the new guest's own ask", |_, _| {
-        ask_of(pane).is_some_and(|id| id != old)
-    });
     e2e.h.run_frames(10);
     assert!(
-        e2e.launches().is_empty(),
-        "the old guest's request never ran"
+        E2e::monitor().host_records().pending_id(&card).is_some(),
+        "the card outlives the refresh"
     );
-    for (who, id) in [("sibling pane", &sibling_ask), ("other plugin", &other_ask)] {
-        assert!(
-            monitor.host_records().pending_id(id).is_some(),
-            "{who}'s ask is untouched"
-        );
-        assert_eq!(
-            monitor
-                .host_records()
-                .question(id)
-                .and_then(|r| r.resolution),
-            None,
-            "{who}'s ask is still open"
-        );
+    assert!(e2e.launches().is_empty(), "nothing ran before the decision");
+    E2e::monitor()
+        .approve_pending(&card, ApprovalChoice::Session)
+        .unwrap();
+    for each in [pane, sibling] {
+        e2e.until(each, false, "both panes' requests to run", |_, t| {
+            t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))
+        });
     }
+    assert_eq!(e2e.launches().len(), 2);
+    assert_eq!(E2e::pending().len(), 1, "the other plugin still waits");
 }

@@ -3189,6 +3189,33 @@ impl PlexiApp {
                             self.set_window_focused_pane(target_win, tile);
                         }
                     }
+                    // A plugin that still needs consent waits on its card;
+                    // the decision replays this request (stint 2034).
+                    match self.plugin_open_gate(target_win, type_id, cwd_override.clone(), None) {
+                        crate::app::plugin_open::OpenGate::Open => {}
+                        crate::app::plugin_open::OpenGate::Wait {
+                            card,
+                            plugin_id,
+                            name,
+                        } => {
+                            self.restore_window_focused_pane(target_win, orig_focused_in_target);
+                            let resume = crate::app::plugin_open::Resume::Cli {
+                                origin: origin.clone(),
+                                request: Box::new(cmd.clone()),
+                                response_file: response_file.clone(),
+                            };
+                            self.park_plugin_open(card, plugin_id, name, resume);
+                            return;
+                        }
+                        crate::app::plugin_open::OpenGate::Refused(error) => {
+                            self.restore_window_focused_pane(target_win, orig_focused_in_target);
+                            log::info!("app_open: refused: {error}");
+                            if let Some(file) = response_file {
+                                write_json_response(file, serde_json::json!({ "error": error }));
+                            }
+                            return;
+                        }
+                    }
                     let target_context_id = self.windows[target_win].context_id;
                     log::info!("app_open: id={type_id} target_context={target_context_id} target_window={target_win}");
                     let placement = crate::pane_ops::cli_open_placement(

@@ -46,6 +46,7 @@ pub mod packs;
 pub(crate) mod palette_agents;
 pub(crate) mod pane_status;
 pub(crate) mod pane_wait;
+pub(crate) mod plugin_open;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
@@ -359,6 +360,8 @@ pub struct PlexiApp {
     /// `plexi pane slot wait` requests parked until the watched slot's
     /// value matches, or their caller-supplied deadline passes (stint 0585).
     pub(crate) pending_slot_waits: Vec<crate::app::pane_wait::PendingSlotWait>,
+    /// Opens waiting on their plugin's consent card (stint 2034).
+    pub(crate) parked_plugin_opens: Vec<crate::app::plugin_open::ParkedOpen>,
     /// Per-pane FIFO message inboxes for `plexi pane message send/recv`.
     pub(crate) pane_mailboxes:
         HashMap<PaneId, std::collections::VecDeque<crate::app::pane_wait::PaneMessage>>,
@@ -2021,6 +2024,7 @@ impl PlexiApp {
                     synthetic_input_pane: None,
                     prior_frame_synthetic_input: false,
                     pending_slot_waits: Vec::new(),
+                    parked_plugin_opens: Vec::new(),
                     pane_mailboxes: HashMap::new(),
                     pending_message_recvs: Vec::new(),
                     next_pane_message_id: 1,
@@ -2316,6 +2320,7 @@ impl PlexiApp {
             synthetic_input_pane: None,
             prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
+            parked_plugin_opens: Vec::new(),
             pane_mailboxes: HashMap::new(),
             pending_message_recvs: Vec::new(),
             next_pane_message_id: 1,
@@ -3317,6 +3322,7 @@ impl PlexiApp {
             synthetic_input_pane: None,
             prior_frame_synthetic_input: false,
             pending_slot_waits: Vec::new(),
+            parked_plugin_opens: Vec::new(),
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
             pending_send_approvals: Vec::new(),
@@ -4052,6 +4058,7 @@ impl eframe::App for PlexiApp {
         );
         crate::platform::logging::time_drain("service_pending_slot_waits", || {
             self.service_pending_slot_waits(ctx);
+            self.service_parked_plugin_opens();
             self.service_pending_message_recvs(ctx);
             self.service_pending_result_waits(ctx);
             self.service_pending_agent_waits(ctx);
