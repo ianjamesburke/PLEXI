@@ -40,6 +40,15 @@ pub(crate) const LOAD_INSTALLED_TOOL: &str = "plugin.load";
 /// Broker tool for trusting one folder of plugins.
 pub(crate) const TRUST_FOLDER_TOOL: &str = "plugin.trust_folder";
 
+/// A plugin path for an ask or message: escaped and capped.
+fn shown_path(path: &Path) -> String {
+    crate::host::guest_text::bound_line(
+        &path.display().to_string(),
+        crate::host::guest_text::MAX_LINE_CHARS,
+    )
+    .0
+}
+
 /// Whether a pending ask is a plugin admission ask (load or folder trust),
 /// whose only choices are Allow and Deny.
 pub(crate) fn is_admission_tool(tool: &str) -> bool {
@@ -476,6 +485,8 @@ impl Subject {
         }
     }
 
+    /// The text of the ask this subject files. Paths come from the plugin's
+    /// location on disk, so they are escaped and capped like guest text.
     fn disclosure(&self) -> String {
         match self {
             Self::Copy { id, dir } => format!(
@@ -483,12 +494,12 @@ impl Subject {
                  wrote or trust. Allowing covers this plugin id in this profile, including later \
                  edits or reinstalls of it.",
                 shown(id),
-                dir.display()
+                shown_path(dir)
             ),
             Self::Folder { id, folder } => format!(
                 "Trust plugins in {}? {} asked to load from there. Trusting the folder lets Plexi \
                  load any plugin in it, including later changes. Trust only a folder you control.",
-                folder.display(),
+                shown_path(folder),
                 shown(id)
             ),
         }

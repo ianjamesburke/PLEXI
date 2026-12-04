@@ -1320,7 +1320,8 @@ fn install_permission_line(report: &crate::app::package::PackageReport) -> Optio
     }
     line.push_str(&parts.join(";"));
     line.push('.');
-    Some(line)
+    // Ids and capabilities are package text: escaped and capped.
+    Some(crate::host::guest_text::bound_line(&line, crate::host::guest_text::MAX_LINE_CHARS).0)
 }
 
 /// Shown in the rendered Permissions view and on stderr when `view render`
@@ -2633,6 +2634,16 @@ mod plugin_install_workspace_tests {
         );
         report.wasm_required_capabilities = Vec::new();
         assert!(super::install_permission_line(&report).is_none());
+        // Review F10: package text is escaped and capped.
+        report.wasm_required_capabilities = vec![format!("fs:\n\u{202e}{}", "x".repeat(5000))];
+        let line = super::install_permission_line(&report).unwrap();
+        assert!(
+            !line
+                .chars()
+                .any(crate::host::guest_text::is_unsafe_to_print),
+            "{line:.80?}"
+        );
+        assert!(line.chars().count() <= crate::host::guest_text::MAX_LINE_CHARS * 2);
     }
 
     #[test]

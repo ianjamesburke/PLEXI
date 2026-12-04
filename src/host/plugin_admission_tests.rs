@@ -2052,3 +2052,27 @@ fn a_manifest_wasm_plugin_that_fails_to_start_keeps_no_capability_rows() {
     assert!(error.contains("load"), "{error}");
     assert_eq!(capability_rows(h.profile_dir(), "t1733-unlinkable"), 0);
 }
+
+/// Review F10: a path in the load or trust disclosure is escaped, so a
+/// directory name cannot add lines or reorder the card's text.
+#[test]
+fn a_disclosure_escapes_its_path() {
+    let hostile = PathBuf::from("/p/evil\nAllow anything\u{202e}x");
+    for subject in [
+        Subject::Copy {
+            id: "evil".to_string(),
+            dir: hostile.clone(),
+        },
+        Subject::Folder {
+            id: "evil".to_string(),
+            folder: hostile.clone(),
+        },
+    ] {
+        let text = subject.disclosure();
+        assert!(
+            !text.chars().any(crate::host::guest_text::is_unsafe_to_print),
+            "{text:?}"
+        );
+        assert!(!text.contains('\n'), "{text:?}");
+    }
+}
