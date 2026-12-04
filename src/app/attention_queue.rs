@@ -808,11 +808,8 @@ impl PlexiApp {
             let is_cli_operation = pending
                 .tool
                 .starts_with(crate::broker::gate::CLI_OPERATION_TOOL_PREFIX);
-            let is_plugin_admission = matches!(
-                pending.tool.as_str(),
-                crate::host::plugin_admission::LOAD_INSTALLED_TOOL
-                    | crate::host::plugin_admission::TRUST_FOLDER_TOOL
-            );
+            let is_plugin_admission =
+                crate::host::plugin_admission::is_admission_tool(&pending.tool);
             let is_secret_folder =
                 pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
             let is_secret = crate::broker::command_secret_tool(&pending.tool)

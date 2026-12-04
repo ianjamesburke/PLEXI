@@ -293,17 +293,25 @@ impl PlexiApp {
             }
             _ => None,
         });
-        // A plugin's load ask takes exactly its card's choices: Allow, Deny.
-        let load_ask = pending
+        // A plugin admission ask's keys are its card's: A opens the card, D denies.
+        let admission_ask = pending
             .as_ref()
-            .is_some_and(|r| r.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL);
+            .is_some_and(|r| crate::host::plugin_admission::is_admission_tool(&r.tool));
         let choice = match key {
             Some((egui::Key::Escape, egui::Modifiers::NONE)) => {
                 self.leave_approval();
                 return KeyDisposition::Consumed;
             }
-            _ if load_ask => match key {
-                Some((egui::Key::A, egui::Modifiers::NONE)) => Some(ApprovalChoice::Always),
+            _ if admission_ask => match key {
+                Some((egui::Key::A, egui::Modifiers::NONE)) => {
+                    self.approval_keyboard
+                        .held_decision_keys
+                        .insert(egui::Key::A);
+                    self.leave_approval();
+                    let opened = self.open_decision_overlay_for_ask(&id);
+                    log::info!("approval: A on admission ask id={id} opened its card={opened}");
+                    return KeyDisposition::Consumed;
+                }
                 Some((egui::Key::D, egui::Modifiers::NONE)) => Some(ApprovalChoice::Deny),
                 _ => None,
             },
@@ -347,7 +355,6 @@ impl PlexiApp {
             if matches!(
                 choice,
                 ApprovalChoice::Once
-                    | ApprovalChoice::Always
                     | ApprovalChoice::AllowTool
                     | ApprovalChoice::Deny
                     | ApprovalChoice::DenyAlways
@@ -483,10 +490,14 @@ impl PlexiApp {
         }
     }
 
-    /// Test hook: the focused banner request has been up past the arm delay.
+    /// Test hook: the focused request has been shown long enough to decide.
+    /// Returns the focused request.
     #[cfg(test)]
-    pub(crate) fn arm_approval_keyboard_for_test(&mut self) {
-        self.approval_keyboard.guard.backdate(ARM_DELAY * 2);
+    pub(crate) fn arm_approval_keyboard_for_test(&mut self) -> Option<String> {
+        self.approval_keyboard
+            .guard
+            .backdate(crate::broker::consent::ARM_DELAY * 2);
+        self.approval_keyboard.id.clone()
     }
 
     // The nonmodal banner is painted once, alongside the other desktop banners.

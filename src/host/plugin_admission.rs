@@ -40,6 +40,12 @@ pub(crate) const LOAD_INSTALLED_TOOL: &str = "plugin.load";
 /// Broker tool for trusting one folder of plugins.
 pub(crate) const TRUST_FOLDER_TOOL: &str = "plugin.trust_folder";
 
+/// Whether a pending ask is a plugin admission ask (load or folder trust),
+/// whose only choices are Allow and Deny.
+pub(crate) fn is_admission_tool(tool: &str) -> bool {
+    matches!(tool, LOAD_INSTALLED_TOOL | TRUST_FOLDER_TOOL)
+}
+
 /// Why a live start, or an id launch that reached one, opened no pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchError {

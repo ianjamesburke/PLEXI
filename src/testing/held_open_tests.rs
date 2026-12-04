@@ -747,11 +747,11 @@ fn held_ask_on_the_keyboard_banner(rig: &mut Rig) -> String {
     ask
 }
 
-/// The banner keys on a held load ask are exactly the card's choices: A
-/// allows (the card's Allow), and the keys for choices the card does not
-/// show (Shift+A then Enter, S) decide nothing.
+/// Review F2: on a held load ask the banner's A opens the card and decides
+/// nothing; keys for choices the card does not show (Shift+A then Enter, S)
+/// decide nothing; the card's own Allow then decides.
 #[test]
-fn the_keyboard_banner_answers_a_held_load_ask_only_with_its_cards_choices() {
+fn the_keyboard_banner_a_opens_a_held_load_asks_card_and_decides_nothing() {
     let mut rig = Rig::new();
     let ask = held_ask_on_the_keyboard_banner(&mut rig);
     tap(&mut rig, egui::Key::A, egui::Modifiers::SHIFT);
@@ -761,11 +761,25 @@ fn the_keyboard_banner_answers_a_held_load_ask_only_with_its_cards_choices() {
     rig.h.run_frames(2);
     assert_eq!(
         Rig::ask(),
-        Some(ask),
+        Some(ask.clone()),
         "a key the card does not show decided"
     );
-    assert_eq!(rig.h.app.held_opens.len(), 1);
     tap(&mut rig, egui::Key::A, egui::Modifiers::NONE);
+    rig.h.run_frames(2);
+    assert_eq!(Rig::ask(), Some(ask.clone()), "A decided the load ask");
+    assert!(rig.panes().is_empty());
+    assert_eq!(
+        rig.h
+            .app
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .map(|overlay| overlay.ask_id.clone()),
+        Some(ask.clone()),
+        "A opens the ask's card"
+    );
+    rig.h.app.arm_decision_overlay_for_test();
+    tap(&mut rig, egui::Key::Num1, egui::Modifiers::NONE);
     rig.until("the view to open", |rig| !rig.panes().is_empty());
     assert_eq!(rig.panes().len(), 1);
     assert!(Rig::ask().is_none());
