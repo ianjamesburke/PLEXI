@@ -12,6 +12,7 @@ use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, TargetType};
 use crate::host::cli_ops::{exec, service};
 use crate::host::guest_text::shown;
+use crate::host::wasm_python::consent_grant_resource;
 
 /// One declared operation as the card binds it.
 struct Line {
@@ -110,6 +111,7 @@ pub(crate) fn admit(
         .collect();
     let load_principal = Principal::plugin(subject.plugin_id.to_string(), None);
     let op_principal = Principal::plugin_in_pane(subject.plugin_id, subject.pane);
+    let access = access_lines(&manifest);
     let mut requests = Vec::new();
     if let Some(profile_plugins) = subject.load {
         requests.push(AdmitRequest {
@@ -142,8 +144,23 @@ pub(crate) fn admit(
             target_type: TargetType::CliOperation,
         });
     }
+    for line in &access {
+        requests.push(AdmitRequest {
+            call_id: "",
+            tool: &line.capability,
+            input_json: &line.input,
+            principal: &op_principal,
+            actor_scope: ActorScope::User,
+            trust_origin: "host",
+            workspace_root: &workspace,
+            context_id: 0,
+            package_id: "",
+            instance_id: subject.pane,
+            target_type: TargetType::Capability,
+        });
+    }
     let marks = marks(monitor, subject.plugin_id, &lines);
-    let summary = text(subject, &manifest, &workspace, &lines, &marks);
+    let summary = text(subject, &manifest, &workspace, &lines, &marks, &access);
     let admission = monitor.admit_plugin_card(PluginCard {
         plugin_id: subject.plugin_id,
         requests,
@@ -158,14 +175,60 @@ pub(crate) fn admit(
             .map(|(line, _)| line.id.as_str())
             .collect();
         log::info!(
-            "plugin_card: plugin={} card={pending_request_id} load={} read_ops={} mutate_ops={} new_or_changed={changed:?}",
+            "plugin_card: plugin={} card={pending_request_id} load={} capabilities={} read_ops={} mutate_ops={} new_or_changed={changed:?}",
             subject.plugin_id,
             subject.load.is_some(),
+            access.len(),
             count(OperationMode::Read),
             count(OperationMode::Mutate),
         );
     }
     Ok(admission)
+}
+
+/// A declared sensitive capability the card grants.
+struct Access {
+    capability: String,
+    /// The request the broker binds: its resource is what "Always allow" on
+    /// the capability's own ask stores ([`consent_grant_resource`]).
+    input: String,
+    /// What the person reads.
+    shown: String,
+}
+
+/// The Python plugin's declared consent capabilities. Each one's remembered
+/// grant is a plain per-capability row (net.http binds the declared host
+/// list, nothing a call picks), so the card grants it like an operation.
+fn access_lines(manifest: &crate::app::registry::PluginManifest) -> Vec<Access> {
+    if manifest.runtime.kind != crate::app::registry::ManifestType::Python {
+        return Vec::new();
+    }
+    let declared = &manifest.plugin.capabilities;
+    declared
+        .capabilities
+        .iter()
+        .filter_map(|id| {
+            let resource = consent_grant_resource(id, &declared.allowed_hosts)?;
+            let what = crate::app::permissions::Capability::try_from(id.as_str())
+                .map(|known| known.description().to_string())
+                .unwrap_or_default();
+            let mut input = serde_json::json!({ "request": "plugin-card" });
+            let mut label = format!("{}: {what}", shown(id));
+            if let Some(scope) = resource {
+                label.push_str(&if scope == "*" {
+                    " (any host: the manifest lists none)".to_string()
+                } else {
+                    format!(" ({} and their subdomains)", shown(&scope))
+                });
+                input["host_scope"] = serde_json::Value::String(scope);
+            }
+            Some(Access {
+                capability: id.clone(),
+                input: input.to_string(),
+                shown: label,
+            })
+        })
+        .collect()
 }
 
 /// Each line's mark, from the plugin's standing allows.
@@ -212,6 +275,7 @@ fn text(
     workspace: &Path,
     lines: &[Line],
     marks: &[Mark],
+    access: &[Access],
 ) -> String {
     let mut out = format!(
         "\"{}\" ({}; the name is self-declared), a {} plugin installed in {}.",
@@ -239,23 +303,29 @@ fn text(
             format!("\nAsked again: {} changed.", changed.join(", "))
         });
     }
+    // Sensitive access leads: it is what the person most needs to weigh.
+    if !access.is_empty() {
+        out.push_str(&format!(
+            "\nSensitive access in {}, granted with this card:",
+            workspace.display()
+        ));
+        for line in access {
+            out.push_str(&format!("\n  {}", line.shown));
+        }
+    }
     if subject.load.is_some() {
         out.push_str("\nAllowing lets Plexi load it in this profile.");
     }
-    let capabilities = &manifest.plugin.capabilities.capabilities;
-    if !capabilities.is_empty() {
-        out.push_str(&format!("\nCapabilities: {}", capabilities.join(", ")));
-        let at_use: Vec<&str> = capabilities
-            .iter()
-            .map(String::as_str)
-            .filter(|id| crate::host::wasm_python::is_consent_capability(id))
-            .collect();
-        if !at_use.is_empty() {
-            out.push_str(&format!(
-                "\nAsks when used: {} (each names the host, file or pane it is for).",
-                at_use.join(", ")
-            ));
-        }
+    let others: Vec<String> = manifest
+        .plugin
+        .capabilities
+        .capabilities
+        .iter()
+        .filter(|id| !access.iter().any(|line| &line.capability == *id))
+        .map(|id| shown(id))
+        .collect();
+    if !others.is_empty() {
+        out.push_str(&format!("\nAlso declares: {}", others.join(", ")));
     }
     for (mode, heading) in [
         (OperationMode::Read, "Programs it runs to read"),

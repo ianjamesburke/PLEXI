@@ -9982,7 +9982,7 @@ mod wire_contract_tests;
 mod fatal_error;
 
 #[path = "wasm_python/consent.rs"]
-mod consent;
+pub(crate) mod consent;
 pub(crate) use consent::{decided_at_use, is_consent_capability};
 
 #[path = "wasm_python/connections.rs"]
@@ -9994,7 +9994,6 @@ pub(crate) mod control_room;
 /// Whether a Python plugin is asked for `capability` at each use, and the
 /// resource its remembered grant binds (the `net.http` host scope from the
 /// manifest's `allowed_hosts`). `None` for a launch-set capability.
-#[cfg(test)]
 pub(crate) fn consent_grant_resource(
     capability: &str,
     allowed_hosts: &[String],

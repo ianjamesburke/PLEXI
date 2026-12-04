@@ -530,6 +530,84 @@ fn an_update_that_adds_one_operation_raises_one_card_marking_it_new() {
     assert_eq!(rig.card(true), CardAdmission::Granted);
 }
 
+/// `text` also declaring fs.read and net.http for one host.
+fn with_sensitive_access(text: &str) -> String {
+    text.replace(
+        r#"capabilities = ["cli.operations", "timer"]"#,
+        "capabilities = [\"cli.operations\", \"timer\", \"fs.read\", \"net.http\"]\n\
+         allowed_hosts = [\"api.example.com\"]",
+    )
+}
+
+/// Declared sensitive capabilities are on the card, listed first, and granted
+/// in its one batch: a later use from any pane of the plugin asks nothing.
+#[test]
+fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
+    let rig = Rig::new();
+    let declared = with_sensitive_access(&manifest(false, true));
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), declared).unwrap();
+    let (card, summary) = rig.waiting(true);
+    let access = summary
+        .find("Sensitive access")
+        .unwrap_or_else(|| panic!("{summary}"));
+    assert!(
+        access < summary.find("Programs it runs").unwrap(),
+        "listed first: {summary}"
+    );
+    assert!(summary.contains("\n  fs.read: "), "{summary}");
+    assert!(
+        summary.contains("net.http: ")
+            && summary.contains("(api.example.com and their subdomains)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Also declares: cli.operations, timer"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Asks when used"), "{summary}");
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    let rows = Rig::rows();
+    assert_eq!(rows.len(), 7, "load, four operations, two capabilities");
+    assert!(
+        rows.iter().all(|row| row.grant_id == rows[0].grant_id),
+        "one batch"
+    );
+    for (capability, message) in [
+        (
+            "fs.read",
+            serde_json::json!({"type": "fs_read", "path": "notes.txt"}),
+        ),
+        (
+            "net.http",
+            serde_json::json!({"type": "http_request", "url": "https://api.example.com/x"}),
+        ),
+    ] {
+        let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
+        let hosts = vec!["api.example.com".to_string()];
+        let workspace = crate::platform::path::canonical_or_self(&rig.workspace);
+        let request = crate::host::wasm_python::consent::Request {
+            plugin_id: ID,
+            owner: Some((77, 3)),
+            workspace_root: &workspace,
+            declared: &declared,
+            allowed_hosts: &hosts,
+            capability,
+            message: &message,
+            call_id: "pycap_test",
+            waiting: 0,
+        };
+        let admission =
+            crate::host::wasm_python::consent::admit_request(&Rig::monitor(), &request, 77, 3);
+        let crate::broker::gate::Admission::Proceed { grant_id, .. } = admission else {
+            panic!("{capability} was not admitted: {:?}", Rig::asks());
+        };
+        assert_eq!(grant_id, rows[0].grant_id, "{capability} rests on the card");
+    }
+    assert!(Rig::asks().is_empty(), "no per-use ask");
+}
+
 /// "This run" lasts while a pane of the plugin is open: a refresh keeps it,
 /// closing the last pane ends it and the next open asks again.
 #[test]
@@ -636,14 +714,18 @@ fn ending_the_caller_retires_the_card_and_a_late_click_mints_nothing() {
 /// offers 30 days (the default), this run, always and deny.
 #[test]
 fn screenshot_the_consent_card() {
-    for (kind, mutate) in [("read-only", false), ("changes", true)] {
+    for (kind, mutate, sensitive) in [
+        ("read-only", false, false),
+        ("changes", true, false),
+        ("sensitive", true, true),
+    ] {
         for theme in ["plexi-dusk", "plexi-dawn"] {
             let mut rig = Rig::new();
-            std::fs::write(
-                rig.plugin_dir.join("manifest.toml"),
-                manifest(false, mutate),
-            )
-            .unwrap();
+            let mut text = manifest(false, mutate);
+            if sensitive {
+                text = with_sensitive_access(&text);
+            }
+            std::fs::write(rig.plugin_dir.join("manifest.toml"), text).unwrap();
             {
                 let app = &mut rig.h.app;
                 let cfg = crate::ui::theme::preset_colors(theme).unwrap();
@@ -696,8 +778,41 @@ fn the_card_is_one_row_in_the_permissions_list_and_revokes_as_one() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].tool, crate::broker::gate::PLUGIN_CONSENT_TOOL);
     assert!(rows[0].expires_at.is_some());
-    assert!(rows[0].summary.contains("(5 permissions)"), "{}", rows[0].summary);
+    assert!(
+        rows[0].summary.contains("(5 permissions)"),
+        "{}",
+        rows[0].summary
+    );
     assert!(Rig::monitor().revoke_grant_id(&rows[0].id).unwrap());
     assert!(Rig::rows().is_empty(), "every line went with it");
     assert!(matches!(rig.card(true), CardAdmission::Waiting { .. }));
+}
+
+/// The host raises the card without the person opening it, so it keeps the
+/// arm delay: a key already on its way when it appears cannot answer it.
+#[test]
+fn a_key_in_flight_when_the_card_appears_cannot_answer_it() {
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    assert!(
+        rig.h.app.attention_queue.decision_overlay.is_some(),
+        "the open raised the card"
+    );
+    rig.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    rig.h.run_frames(3);
+    assert_eq!(Rig::asks().len(), 1, "the card still waits");
+    assert!(Rig::rows().is_empty(), "no grant");
+    assert!(rig.fixture_panes().is_empty(), "nothing opened");
+    assert_eq!(
+        rig.h.app.decision_overlay_error_for_test().as_deref(),
+        Some("Wait a moment, then press again."),
+        "the early press was seen and refused, not lost"
+    );
+    // Once armed, a deliberate press of the same choice (option 1, 30 days)
+    // allows it and the open continues.
+    rig.h.app.arm_decision_overlay_for_test();
+    rig.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+    rig.until("the view to open", |rig| !rig.fixture_panes().is_empty());
+    assert!(!Rig::rows().is_empty());
 }
