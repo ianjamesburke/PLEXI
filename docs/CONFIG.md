@@ -162,9 +162,10 @@ pane's text size independently of global interface scale.
 
 `focus_approval` defaults to Cmd+Alt+P and focuses the oldest pending permission
 banner. After its dimmed hint arms, `a` allows once (an operation a plugin asked
-about when it started has no once, so `a` allows it until Plexi quits), `d`
+about when it started has no once, so `a` opens its card instead), `d`
 denies, and Escape leaves the request pending and returns keyboard focus. Typing in a pane never decides a
-request. Shift+A opens confirmation for the banner's **Always deny** choice;
+request. Shift+A opens confirmation for the banner's **Always deny** choice
+(not on a start ask, whose card has no such choice);
 Enter confirms after a fresh arm delay, and Escape leaves it pending. Session
 approval has no default decision key. See `ApprovalKeyboard` in
 `src/app/approval_keyboard.rs` for the delay and focus contract.
