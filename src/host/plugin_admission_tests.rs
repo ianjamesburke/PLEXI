@@ -1571,6 +1571,7 @@ fn capability_rows(profile: &Path, id: &str) -> usize {
                 && entry.kind != "pending"
                 && entry.tool != TRUST_FOLDER_TOOL
                 && entry.tool != LOAD_INSTALLED_TOOL
+                && entry.tool != crate::broker::gate::PLUGIN_CONSENT_TOOL
         })
         .count()
 }
