@@ -437,6 +437,10 @@ pub struct GrantRecord {
     /// `tool_scoped`.
     #[serde(default)]
     pub args_unbound: bool,
+    /// One line of a plugin's consent card (stint 2034): the rows sharing its
+    /// grant id are that card's batch, listed and revoked as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub card_batch: bool,
 }
 
 impl GrantRecord {
@@ -525,6 +529,7 @@ impl GrantRecord {
             agent_run_id: None,
             tool_scoped: false,
             args_unbound: false,
+            card_batch: false,
         }
     }
 
@@ -572,6 +577,7 @@ impl GrantRecord {
                 .map(|run| run.id.clone()),
             tool_scoped: false,
             args_unbound: false,
+            card_batch: false,
         }
     }
 
@@ -1396,6 +1402,7 @@ impl GrantStore {
         &mut self,
         mutation: &'static str,
         records: Vec<GrantRecord>,
+        supersedes: impl Fn(&GrantRecord) -> bool,
         _decision: consent::CoveredDecision<'_>,
     ) -> Result<(), String> {
         for record in &records {
@@ -1403,6 +1410,7 @@ impl GrantStore {
         }
         let persist = staged::Persist::for_rows(&records);
         let ((), saved) = self.commit_rows(mutation, persist, |rows| {
+            rows.retain(|row| !supersedes(row));
             for record in records {
                 insert_row(rows, record);
             }

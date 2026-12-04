@@ -153,6 +153,9 @@ pub struct DecisionOverlayState {
     pub stale_notice: Option<(String, Instant)>,
     pub source: QueueSource,
     grouped: Option<GroupedQuestionDraft>,
+    /// A plugin's consent card: the digest of the set whose text this
+    /// overlay shows. Its decision names it (stint 2034).
+    pub card_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +219,7 @@ impl DecisionOverlayState {
             stale_notice: None,
             source: bar.source.clone(),
             grouped: None,
+            card_digest: None,
         }
     }
 
@@ -818,7 +822,7 @@ impl PlexiApp {
             // No pane asked: the folder did.
             let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
                 "Saved secrets".to_string()
-            } else if pending.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL {
+            } else if pending.card_digest.is_some() {
                 format!(
                     "Plugin {}",
                     crate::host::guest_text::shown(&pending.actor_id)
@@ -836,7 +840,7 @@ impl PlexiApp {
             );
             let is_secret_folder =
                 pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
-            let is_plugin_card = pending.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL;
+            let is_plugin_card = pending.card_digest.is_some();
             let is_secret = crate::broker::command_secret_tool(&pending.tool)
                 && (pending.actor_id == crate::broker::principal::EXTERNAL_ID
                     || pending.tool == "secret.exec");
@@ -1630,7 +1634,11 @@ impl PlexiApp {
                 Some(ask) if ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL => {
                     overlay.question = SECRET_FOLDER_QUESTION.to_string();
                 }
-                Some(ask) if ask.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL => {
+                Some(ask) if ask.card_digest.is_some() => {
+                    // The digest binds the text shown here, and only that.
+                    if overlay.command_text == ask.input_summary {
+                        overlay.card_digest = ask.card_digest.clone();
+                    }
                     overlay.question = format!(
                         "Allow plugin {} to do all of this?",
                         crate::host::guest_text::shown(&ask.actor_id)
@@ -2183,9 +2191,13 @@ impl PlexiApp {
                     )
                     .map_err(DecisionFailure::from)
                     .and_then(|evidence| {
-                        monitor
-                            .decide_pending(&evidence, request_id, choice)
-                            .map_err(DecisionFailure::from)
+                        match &overlay.card_digest {
+                            Some(shown) => {
+                                monitor.decide_card(&evidence, request_id, shown, choice)
+                            }
+                            None => monitor.decide_pending(&evidence, request_id, choice),
+                        }
+                        .map_err(DecisionFailure::from)
                     });
                 match decided {
                     Ok(()) => self.approval_keyboard.last_error = None,

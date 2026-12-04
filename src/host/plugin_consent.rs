@@ -7,11 +7,16 @@
 use std::path::{Path, PathBuf};
 
 use crate::app::cli_operation::OperationMode;
-use crate::broker::gate::{AdmitRequest, CardAdmission, PermissionMonitor, PluginCard};
+use crate::broker::gate::{AdmitRequest, CardAdmission, CardWaiter, PermissionMonitor, PluginCard};
 use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, TargetType};
 use crate::host::cli_ops::{exec, service};
-use crate::host::guest_text::shown;
+
+/// A guest- or filesystem-supplied value as the card shows it: whole, with
+/// every control character visible, so it never makes a line of its own.
+fn esc(text: &str) -> String {
+    crate::host::guest_text::escape_untrusted(text, false)
+}
 use crate::host::wasm_python::consent_grant_resource;
 
 /// One declared operation as the card binds it.
@@ -20,8 +25,10 @@ struct Line {
     mode: OperationMode,
     /// The program's full path, or its declared name when it is not found.
     program: String,
-    /// The argv template the person reads.
+    /// The argv template, each argument quoted on its own.
     argv: String,
+    /// The filesystem and network scopes it declares, as read.
+    scopes: String,
     /// `None` when the program cannot be found now: the line is shown and not
     /// granted, and a call fails before admission.
     bound: Option<Bound>,
@@ -36,8 +43,9 @@ struct Bound {
 /// How each line stands against what was allowed before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
-    /// Allowed now.
-    Allowed,
+    /// Allowed before for exactly this binding: that allow ended (it
+    /// expired or was revoked) or covers it still.
+    Same,
     /// Allowed before against the same program and definition; only the
     /// plugin's other files changed.
     Unchanged,
@@ -54,9 +62,10 @@ pub(crate) struct Subject<'a> {
     pub plugin_dir: &'a Path,
     pub workspace: &'a Path,
     pub load: Option<&'a Path>,
-    /// The pane that waits on the card, or 0 before the plugin runs. Closing
-    /// that pane retires the card.
+    /// The pane that waits on the card, or 0 before the plugin runs.
     pub pane: u64,
+    /// Who waits on the card if it asks; it ends when the last one leaves.
+    pub waiter: CardWaiter,
 }
 
 /// File (or join) the plugin's card for `subject`, or report it allowed or
@@ -103,7 +112,24 @@ pub(crate) fn admit(
                 id: decl.id.clone(),
                 mode: decl.authority.mode,
                 program,
-                argv: decl.argv.join(" "),
+                argv: decl
+                    .argv
+                    .iter()
+                    .map(|arg| esc(&serde_json::Value::String(arg.clone()).to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                scopes: [
+                    ("reads", &decl.authority.fs_read),
+                    ("writes", &decl.authority.fs_write),
+                    ("network", &decl.authority.net_hosts),
+                ]
+                .iter()
+                .filter(|(_, scope)| !scope.is_empty())
+                .map(|(what, scope)| {
+                    let scope: Vec<String> = scope.iter().map(|item| esc(item)).collect();
+                    format!("; {what} {}", scope.join(", "))
+                })
+                .collect(),
                 bound,
             }
         })
@@ -158,8 +184,8 @@ pub(crate) fn admit(
             target_type: TargetType::Capability,
         });
     }
-    let marks = marks(monitor, subject.plugin_id, &lines);
-    let access_marks = access_marks(monitor, subject.plugin_id, &access);
+    let marks = marks(monitor, subject.plugin_id, &workspace, &lines);
+    let access_marks = access_marks(monitor, subject.plugin_id, &workspace, &access);
     let summary = text(
         subject,
         &manifest,
@@ -169,8 +195,10 @@ pub(crate) fn admit(
     );
     let admission = monitor.admit_plugin_card(PluginCard {
         plugin_id: subject.plugin_id,
+        workspace: &workspace,
         requests,
         summary,
+        waiter: subject.waiter.clone(),
     });
     if let CardAdmission::Waiting { pending_request_id } = &admission {
         let count = |mode| lines.iter().filter(|line| line.mode == mode).count();
@@ -221,12 +249,13 @@ fn access_lines(manifest: &crate::app::registry::PluginManifest) -> Vec<Access> 
                 .map(|known| known.description().to_string())
                 .unwrap_or_default();
             let mut input = serde_json::json!({ "request": "plugin-card" });
-            let mut label = format!("{}: {what}", shown(id));
+            let mut label = format!("{}: {what}", esc(id));
             if let Some(scope) = &resource {
                 label.push_str(&if scope == "*" {
                     " (any host: the manifest lists none)".to_string()
                 } else {
-                    format!(" ({} and their subdomains)", shown(scope))
+                    let hosts: Vec<String> = scope.split(',').map(esc).collect();
+                    format!(" ({} and their subdomains)", hosts.join(", "))
                 });
                 input["host_scope"] = serde_json::Value::String(scope.clone());
             }
@@ -240,19 +269,20 @@ fn access_lines(manifest: &crate::app::registry::PluginManifest) -> Vec<Access> 
         .collect()
 }
 
-/// Each capability line's mark, from the plugin's allows of it, live or
-/// lapsed. Its grant binds no package content, so one allowed with the same
-/// resource is unchanged.
-fn access_marks(monitor: &PermissionMonitor, plugin_id: &str, access: &[Access]) -> Vec<Mark> {
+/// Each capability line's mark, from the plugin's earlier allows of it in
+/// this workspace, live or lapsed. Its grant binds no package content, so one
+/// allowed with the same resource is unchanged.
+fn access_marks(
+    monitor: &PermissionMonitor,
+    plugin_id: &str,
+    workspace: &Path,
+    access: &[Access],
+) -> Vec<Mark> {
     let store = monitor.grant_store();
     let allows: Vec<(&str, Option<&str>)> = store
         .records()
         .iter()
-        .filter(|row| {
-            row.actor.id() == plugin_id
-                && row.decision == crate::broker::Decision::Allow
-                && row.target_type == TargetType::Capability
-        })
+        .filter(|row| prior_allow(row, plugin_id, workspace, TargetType::Capability))
         .map(|row| (row.target_id.as_str(), row.resource_id.as_deref()))
         .collect();
     access
@@ -275,18 +305,35 @@ fn access_marks(monitor: &PermissionMonitor, plugin_id: &str, access: &[Access])
         .collect()
 }
 
-/// Each line's mark, from the plugin's standing allows.
-fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Mark> {
-    // Every allow the plugin was given, live or lapsed: "before" is history.
+/// An allow the plugin was given in `workspace`, live or lapsed: "before" is
+/// history, not current coverage.
+fn prior_allow(
+    row: &crate::broker::GrantRecord,
+    plugin_id: &str,
+    workspace: &Path,
+    target: TargetType,
+) -> bool {
+    row.actor.id() == plugin_id
+        && row.decision == crate::broker::Decision::Allow
+        && row.target_type == target
+        && row.workspace_root.as_deref() == Some(workspace)
+}
+
+/// Each operation line's mark against the plugin's earlier allows in this
+/// workspace: the exact binding (only time passed), the same program and
+/// definition (other files changed), the operation with another binding
+/// (changed), or none (new).
+fn marks(
+    monitor: &PermissionMonitor,
+    plugin_id: &str,
+    workspace: &Path,
+    lines: &[Line],
+) -> Vec<Mark> {
     let allows: Vec<String> = monitor
         .grant_store()
         .records()
         .iter()
-        .filter(|row| {
-            row.actor.id() == plugin_id
-                && row.decision == crate::broker::Decision::Allow
-                && row.target_type == TargetType::CliOperation
-        })
+        .filter(|row| prior_allow(row, plugin_id, workspace, TargetType::CliOperation))
         .filter_map(|row| row.resource_id.clone())
         .collect();
     lines
@@ -300,7 +347,7 @@ fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Ma
             let own = format!("{}#{own}.", line.id);
             let before = format!("{}#", line.id);
             if allows.contains(&exact) {
-                Mark::Allowed
+                Mark::Same
             } else if allows.iter().any(|id| id.starts_with(&own)) {
                 Mark::Unchanged
             } else if allows.iter().any(|id| id.starts_with(&before)) {
@@ -319,6 +366,7 @@ pub(crate) const AUTHORITY_WARNING: &str =
 
 /// The words on the card: who, then capabilities, reads, changes and the
 /// programs they run, each section headed and set apart, the warning last.
+/// Every value is whole and escaped; none starts a line of its own.
 fn text(
     subject: &Subject<'_>,
     manifest: &crate::app::registry::PluginManifest,
@@ -329,28 +377,31 @@ fn text(
     let mut sections: Vec<String> = Vec::new();
     let mut who = format!(
         "\"{}\" ({}; the name is self-declared)\n{} plugin installed in {}",
-        shown(&manifest.plugin.name),
-        shown(subject.plugin_id),
+        esc(&manifest.plugin.name),
+        esc(subject.plugin_id),
         match manifest.runtime.kind {
             crate::app::registry::ManifestType::Python => "Python",
             _ => "WebAssembly",
         },
-        subject.plugin_dir.display()
+        esc(&subject.plugin_dir.display().to_string())
     );
-    who.push_str(&format!("\nIn workspace {}", workspace.display()));
+    who.push_str(&format!(
+        "\nIn workspace {}",
+        esc(&workspace.display().to_string())
+    ));
     if subject.load.is_some() {
         who.push_str("\nAllowing also lets Plexi load it in this profile.");
     }
     let again = marks
         .iter()
         .chain(access_marks)
-        .any(|mark| matches!(mark, Mark::Unchanged | Mark::Changed));
+        .any(|mark| matches!(mark, Mark::Same | Mark::Unchanged | Mark::Changed));
     // On a returning card every line says how it stands against before.
     let lead = |mark: &Mark| match mark {
         Mark::Changed => "(changed) ",
         Mark::New if again => "(new) ",
-        Mark::Allowed | Mark::Unchanged if again => "(allowed before, unchanged) ",
-        _ => "",
+        Mark::Same | Mark::Unchanged => "(allowed before, unchanged) ",
+        Mark::New => "",
     };
     if again {
         let changed: Vec<String> = access
@@ -359,13 +410,16 @@ fn text(
             .zip(access_marks)
             .chain(lines.iter().map(|line| &line.id).zip(marks))
             .filter(|(_, mark)| matches!(mark, Mark::Changed | Mark::New))
-            .map(|(id, _)| shown(id))
+            .map(|(id, _)| esc(id))
             .collect();
-        who.push_str(&if changed.is_empty() {
+        who.push_str(&if !changed.is_empty() {
+            format!("\nAsked again: {} changed.", changed.join(", "))
+        } else if marks.contains(&Mark::Unchanged) {
             "\nAsked again: the plugin's files changed.".to_string()
         } else {
-            format!("\nAsked again: {} changed.", changed.join(", "))
+            "\nAsked again: the earlier allow ended.".to_string()
         });
+        who.push_str("\nAllowing grants every line below for the time you choose.");
     }
     sections.push(who);
 
@@ -375,7 +429,7 @@ fn text(
         .capabilities
         .iter()
         .filter(|id| !access.iter().any(|line| &line.capability == *id))
-        .map(|id| shown(id))
+        .map(|id| esc(id))
         .collect();
     if !access.is_empty() || !others.is_empty() {
         let mut section = String::from("Capabilities");
@@ -408,10 +462,11 @@ fn text(
                     Some(_) => lead(mark),
                 };
                 format!(
-                    "{lead}{}  {} {}",
-                    shown(&line.id),
-                    shown(&file_name(&line.program)),
-                    shown(&line.argv)
+                    "{lead}{}  {} {}{}",
+                    esc(&line.id),
+                    esc(&file_name(&line.program)),
+                    line.argv,
+                    line.scopes
                 )
             })
             .collect();
@@ -429,7 +484,7 @@ fn text(
         }
         let rows: Vec<String> = programs
             .iter()
-            .map(|program| format!("{}  {}", shown(&file_name(program)), shown(program)))
+            .map(|program| format!("{}  {}", esc(&file_name(program)), esc(program)))
             .collect();
         sections.push(format!("Programs\n{}", rows.join("\n")));
         sections.push(AUTHORITY_WARNING.to_string());

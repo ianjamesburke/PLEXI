@@ -11,7 +11,7 @@ use crate::release::ReleaseFeature;
 
 use super::HostHarness;
 
-const ID: &str = "consent-fixture";
+pub(crate) const ID: &str = "consent-fixture";
 
 /// Version, list, show, list again (a refresh), then one change.
 const MAIN_PY: &str = r#"import json
@@ -394,7 +394,9 @@ fn cli_view_open_over_a_socket_waits_past_its_deadline_for_allow() {
         "response_file": token,
     }))
     .unwrap();
-    rig.h.inject_ipc(request);
+    // As the CLI sends it: over the socket, from this live process.
+    let peer = crate::broker::caller::PeerWitness::for_live_pids(&[std::process::id()]);
+    rig.h.inject_socket(request, Some(peer));
     rig.h.run_frames(3);
     let asks = Rig::asks();
     assert_eq!(asks.len(), 1, "one card: {asks:?}");
@@ -444,7 +446,7 @@ fn cli_view_open_deny_replies_an_error_and_opens_nothing() {
 
 impl Rig {
     /// File (or read) the fixture's card as an open from the profile does.
-    fn card(&self, load: bool) -> CardAdmission {
+    pub(crate) fn card(&self, load: bool) -> CardAdmission {
         let plugins = crate::platform::path::canonical_or_self(self.plugin_dir.parent().unwrap());
         crate::host::plugin_consent::admit(
             &Rig::monitor(),
@@ -454,13 +456,14 @@ impl Rig {
                 workspace: &self.workspace,
                 load: load.then_some(plugins.as_path()),
                 pane: 0,
+                waiter: crate::broker::gate::CardWaiter::Held("test-rig".into()),
             },
             &crate::host::cli_ops::search_dirs(),
         )
         .unwrap()
     }
 
-    fn waiting(&self, load: bool) -> (String, String) {
+    pub(crate) fn waiting(&self, load: bool) -> (String, String) {
         let CardAdmission::Waiting { pending_request_id } = self.card(load) else {
             panic!("the card waits")
         };
@@ -473,7 +476,7 @@ impl Rig {
     }
 
     /// The fixture's stored allow rows.
-    fn rows() -> Vec<crate::broker::GrantRecord> {
+    pub(crate) fn rows() -> Vec<crate::broker::GrantRecord> {
         Rig::monitor()
             .grant_store()
             .records()
@@ -564,10 +567,21 @@ fn each_choice_stores_its_lifetime_and_a_program_change_marks_only_its_operation
             "{summary}"
         );
         Rig::monitor().approve_pending(&again, choice).unwrap();
+        // The card says Allow re-grants every line it shows (review F12).
+        assert!(
+            summary.contains("Allowing grants every line below for the time you choose."),
+            "{summary}"
+        );
         assert_eq!(
             Rig::rows().len(),
-            6,
-            "{choice:?}: only the changed line re-granted"
+            5,
+            "{choice:?}: the whole list, re-granted"
+        );
+        assert!(
+            Rig::rows()
+                .iter()
+                .all(|row| row.grant_id == Rig::rows()[0].grant_id),
+            "{choice:?}: one batch"
         );
         assert_eq!(rig.card(true), CardAdmission::Granted);
     }
@@ -611,7 +625,7 @@ fn an_update_that_adds_one_operation_raises_one_card_marking_it_new() {
 }
 
 /// `text` also declaring fs.read and net.http for one host.
-fn with_sensitive_access(text: &str) -> String {
+pub(crate) fn with_sensitive_access(text: &str) -> String {
     text.replace(
         r#"capabilities = ["cli.operations", "timer"]"#,
         "capabilities = [\"cli.operations\", \"timer\", \"fs.read\", \"net.http\"]\n\
@@ -656,7 +670,8 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
         "each program's path once: {summary}"
     );
     assert!(
-        Rig::line(&summary, "stint.show").ends_with("stint.show  fixturecli echo show {id}"),
+        Rig::line(&summary, "stint.show")
+            .ends_with(r#"stint.show  fixturecli "echo" "show" "{id}""#),
         "{summary}"
     );
     assert!(summary.contains("\nfs.read: "), "{summary}");
@@ -777,18 +792,19 @@ fn nothing_starts_or_runs_before_the_grant_is_recorded() {
     let last_grant = audit.iter().rposition(|fact| fact.kind == "grant").unwrap();
     let first_use = audit
         .iter()
-        .position(|fact| !matches!(fact.kind.as_str(), "ask" | "grant"))
+        .position(|fact| !matches!(fact.kind.as_str(), "ask" | "grant" | "commit"))
         .unwrap();
     assert_eq!(
         audit.iter().filter(|fact| fact.kind == "grant").count(),
-        5,
-        "one audited row per line"
+        1,
+        "one sealed fact for the batch"
     );
     assert!(last_grant < first_use, "{audit:?}");
 }
 
-/// Ending the caller (its pane closes) retires the card with no grant, and a
-/// late click mints nothing.
+/// The caller's pane closing retires the card with no grant, and a later
+/// click mints nothing. The click that lands after a disconnect but before
+/// any sweep is `f4_a_click_after_the_caller_left_but_before_the_sweep_grants_nothing`.
 #[test]
 fn ending_the_caller_retires_the_card_and_a_late_click_mints_nothing() {
     let rig = Rig::new();
@@ -800,6 +816,10 @@ fn ending_the_caller_retires_the_card_and_a_late_click_mints_nothing() {
             workspace: &rig.workspace,
             load: None,
             pane: 42,
+            waiter: crate::broker::gate::CardWaiter::Call {
+                pane: 42,
+                request: "r1".into(),
+            },
         },
         &crate::host::cli_ops::search_dirs(),
     )

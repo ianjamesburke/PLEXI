@@ -523,7 +523,8 @@ fn cancel_kills_a_running_operation_and_fails_a_parked_one() {
     let reply = rig.replies(1).remove(0);
     assert_eq!(code_of(&reply), "cancelled");
 
-    // A parked request fails at once; the plugin's card stays (stint 2034).
+    // A parked request fails at once, and as the card's last waiter it ends
+    // the card: nothing is left to approve (stint 2034, review F4).
     let mut rig = Rig::new();
     assert!(rig
         .submit("wait", "fixture.echo", json!({"word": "x"}))
@@ -531,8 +532,11 @@ fn cancel_kills_a_running_operation_and_fails_a_parked_one() {
     let asked = rig.pending()[0].pending_request_id.clone();
     let cancelled = rig.cancel("wait");
     assert_eq!(code_of(&cancelled[0]), "cancelled");
-    assert!(rig.monitor.host_records().pending_id(&asked).is_some());
-    rig.decide(ApprovalChoice::Session);
+    assert!(rig.monitor.host_records().pending_id(&asked).is_none());
+    assert!(rig
+        .monitor
+        .approve_pending(&asked, ApprovalChoice::ThirtyDays)
+        .is_err());
     assert!(
         rig.poll().is_empty(),
         "a cancelled request must not resurrect"
@@ -564,10 +568,10 @@ fn cancelling_one_of_two_identical_requests_keeps_their_shared_ask() {
     assert_eq!(reply["ok"], true, "{reply}");
 }
 
-/// Stint 2034: a relaunch (a refresh) drops its requests but keeps the
-/// plugin's card; the relaunched runtime's request waits on the same card.
+/// Stint 2034: a relaunch (a refresh) drops its requests, and a card that
+/// was waited on only by them ends; the relaunched runtime raises a new one.
 #[test]
-fn a_relaunch_keeps_the_plugin_card_and_the_next_request_joins_it() {
+fn a_relaunch_ends_a_card_nobody_waits_on_and_the_next_request_raises_one() {
     let mut rig = Rig::new();
     assert!(rig
         .submit("a", "fixture.echo", json!({"word": "a"}))
@@ -575,13 +579,14 @@ fn a_relaunch_keeps_the_plugin_card_and_the_next_request_joins_it() {
     let card = rig.pending()[0].pending_request_id.clone();
     rig.retire();
     assert!(!rig.service.has_work());
-    assert!(rig.monitor.host_records().pending_id(&card).is_some());
+    // Its only waiter went with the runtime (stint 2034, review F4).
+    assert!(rig.monitor.host_records().pending_id(&card).is_none());
     rig.assert_not_launched();
     assert!(rig
         .submit("b", "fixture.echo", json!({"word": "b"}))
         .is_empty());
     assert_eq!(rig.pending().len(), 1, "one card");
-    assert_eq!(rig.pending()[0].pending_request_id, card);
+    assert_ne!(rig.pending()[0].pending_request_id, card);
     rig.decide(ApprovalChoice::Session);
     assert_eq!(rig.replies(1).remove(0)["request_id"], "b");
 }
@@ -615,8 +620,10 @@ fn closing_the_plugin_kills_every_process() {
     }
 }
 
-/// Stint 2034: the plugin's card has no clock. Past 120 seconds of broker
-/// time the request still waits, and the card is still approvable.
+/// Stint 2034: a call parked on the plugin's card has no deadline at all
+/// (`Stage::Parked` carries none; the old one ran on `Instant`). Advancing the
+/// broker clock past 120 seconds shows the broker's own pending expiry does
+/// not end it either: the request still waits and the card still approves.
 #[test]
 fn an_unanswered_card_waits_past_120_seconds_and_still_runs_on_allow() {
     let mut rig = Rig::new();
@@ -1096,18 +1103,22 @@ fn failed_grant_persistence_launches_nothing() {
     rig.assert_not_launched();
 }
 
+/// A launch whose use audit fails starts nothing, and the remembered grant
+/// still stands: the next call runs with no new ask (review F15).
 #[test]
 fn failed_audit_launches_nothing_and_does_not_spend_the_grant() {
     let mut rig = Rig::new();
     assert!(rig
         .submit("a", "fixture.echo", json!({"word": "x"}))
         .is_empty());
-    rig.decide(ApprovalChoice::Session);
+    rig.decide(ApprovalChoice::ThirtyDays);
     rig.monitor.fail_audit(true);
     let reply = rig.replies(1).remove(0);
     rig.monitor.fail_audit(false);
     assert_eq!(code_of(&reply), "audit_failed", "{reply}");
     rig.assert_not_launched();
+    assert_eq!(rig.run_ok("b", "again")["ok"], true);
+    assert!(rig.pending().is_empty(), "the grant was not spent");
 }
 
 #[test]

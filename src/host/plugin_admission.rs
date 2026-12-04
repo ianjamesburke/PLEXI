@@ -646,10 +646,20 @@ impl PluginAdmission {
 
     /// The folder a consent card's load line names (stint 2034): the profile
     /// plugins folder for a profile install that is not bundled. `None` when
-    /// the load is not the card's to grant (a bundle, or folder trust).
-    pub(crate) fn card_load_root(&self, plugin: &ResolvedPlugin) -> Option<PathBuf> {
-        matches!(self.subject_for(plugin), Ok(Some(Subject::Copy { .. })))
-            .then(|| self.plugins_folder())
+    /// the load is not the card's to grant (a bundle, or folder trust). A
+    /// plugin the start would refuse is refused here, before any card.
+    pub(crate) fn card_load_root(
+        &self,
+        plugin: &ResolvedPlugin,
+    ) -> Result<Option<PathBuf>, String> {
+        match self.subject_for(plugin) {
+            Ok(Some(Subject::Copy { .. })) => Ok(Some(self.plugins_folder())),
+            Ok(_) => Ok(None),
+            Err(refusal) => {
+                log::info!("plugin_card: no card: {refusal}");
+                Err(refusal.to_string())
+            }
+        }
     }
 
     /// What `plugin` needs: nothing (`None`: a verified bundle), the profile

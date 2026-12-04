@@ -167,6 +167,25 @@ fn a_bundled_id_in_the_profile_runs_only_as_the_shipped_copy() {
     assert!(rig.pending_ask().is_none(), "no click can lift it");
 }
 
+/// Stint 2034, review F6: a changed profile copy of a bundled id is refused
+/// before any consent card, so no capability row is filed under the bundled
+/// id for code that will never start.
+#[test]
+fn a_changed_bundled_id_copy_files_no_card() {
+    let rig = Rig::new();
+    let todo = extract_bundled("todo", &rig.plugins());
+    let resolved = crate::app::registry::resolve_plugin_dir(&todo).unwrap();
+    assert_eq!(
+        rig.admission().card_load_root(&resolved),
+        Ok(None),
+        "the shipped copy"
+    );
+    std::fs::write(todo.join("main.py"), "print('not bundled')\n").unwrap();
+    let resolved = crate::app::registry::resolve_plugin_dir(&todo).unwrap();
+    let error = rig.admission().card_load_root(&resolved).unwrap_err();
+    assert!(error.contains("plugin install local:todo"), "{error}");
+}
+
 /// Only a plugin installed directly in the profile plugins folder runs from
 /// the profile; a manifest nested inside an install is neither an install nor
 /// a trustable folder.

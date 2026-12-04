@@ -3744,21 +3744,25 @@ impl PlexiApp {
     }
 
     /// Whether opening `id` from `target_win` must first wait on its plugin's
-    /// consent card (stint 2034). Resolves the plugin as
-    /// [`Self::launch_view_by_id_in_registry`] does; anything that is not an
-    /// installed Python plugin opens as before, and the start itself still
-    /// enforces every grant.
+    /// consent card (stint 2034), with `waiter` waiting on it if so. Resolves
+    /// the plugin as [`Self::launch_view_by_id_in_registry`] does; anything
+    /// that is not an installed Python plugin opens as before (a path open
+    /// asks folder trust at its start, a WebAssembly plugin its own consent).
+    /// An installed Python plugin whose package cannot be read or would be
+    /// refused at its start is refused here: no card, nothing started.
     pub(crate) fn plugin_open_gate(
         &mut self,
         target_win: usize,
         id: &str,
         cwd_override: Option<PathBuf>,
         discovered: Option<(&Path, crate::app::registry::RegistrySource)>,
+        waiter: crate::broker::gate::CardWaiter,
     ) -> crate::app::plugin_open::OpenGate {
         use crate::app::plugin_open::OpenGate;
         use crate::broker::gate::CardAdmission;
         let context_id = self.windows[target_win].context_id;
         let registry_root = discovered.map(|(root, _)| root);
+        // An unknown id is the launch's to report.
         let Ok(resolved) = self.resolve_launch_id_at(context_id, id, registry_root) else {
             return OpenGate::Open;
         };
@@ -3775,22 +3779,37 @@ impl PlexiApp {
         ) {
             return OpenGate::Open;
         }
-        let Ok(plugin) = resolve_owned_plugin_dir(&installed.plugin_dir, &resolved) else {
-            return OpenGate::Open;
+        let name = installed.manifest.name.clone();
+        let refused = |why: String| {
+            log::info!(
+                "plugin_card: open of {} refused: {why}",
+                crate::host::guest_text::shown(&resolved)
+            );
+            OpenGate::Refused(format!(
+                "{} was not opened: {why}",
+                crate::host::guest_text::shown(&name)
+            ))
+        };
+        let plugin = match resolve_owned_plugin_dir(&installed.plugin_dir, &resolved) {
+            Ok(plugin) => plugin,
+            Err(error) => return refused(error),
         };
         let workspace = installed
             .workspace_root
             .clone()
             .unwrap_or_else(|| self.launch_cwd(context_id, cwd_override));
-        let load =
-            crate::host::plugin_admission::PluginAdmission::current().card_load_root(&plugin);
+        let load = match crate::host::plugin_admission::PluginAdmission::current()
+            .card_load_root(&plugin)
+        {
+            Ok(load) => load,
+            Err(error) => return refused(error),
+        };
         let monitor =
             match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             {
                 Ok(monitor) => monitor,
-                Err(error) => return OpenGate::Refused(error.to_string()),
+                Err(error) => return refused(error.to_string()),
             };
-        let name = installed.manifest.name.clone();
         let admitted = crate::host::plugin_consent::admit(
             &monitor,
             &crate::host::plugin_consent::Subject {
@@ -3799,18 +3818,12 @@ impl PlexiApp {
                 workspace: &workspace,
                 load: load.as_deref(),
                 pane: 0,
+                waiter,
             },
             &crate::host::cli_ops::search_dirs(),
         );
         match admitted {
-            // An unreadable package files no card; the start reports why.
-            Err(error) => {
-                log::info!(
-                    "plugin_card: no card for {}: {error}",
-                    crate::host::guest_text::shown(&plugin.owner)
-                );
-                OpenGate::Open
-            }
+            Err(error) => refused(error),
             Ok(CardAdmission::Granted) => OpenGate::Open,
             Ok(CardAdmission::Denied) => OpenGate::Refused(format!(
                 "{} was not opened: its permissions are denied. Change that in Permissions.",

@@ -632,6 +632,10 @@ pub struct PendingView {
     pub allow_tool: bool,
     pub context_id: Option<u64>,
     pub instance_id: Option<u64>,
+    /// A plugin's consent card: the digest of the set and text it shows,
+    /// which a decision on it must name.
+    #[serde(skip)]
+    pub card_digest: Option<String>,
 }
 
 #[derive(Clone)]
@@ -644,6 +648,8 @@ struct Pending {
     tool: String,
     input_summary: String,
     created_at: i64,
+    /// `Some` only for a plugin's consent card.
+    card: Option<CardPending>,
 }
 
 /// A tool was handed off and its returned outcome was withheld.
@@ -908,6 +914,9 @@ pub struct PermissionMonitor {
     /// Consent cards allowed for this run: (plugin id, grant id). The grant
     /// ends when no pane of the plugin is open (stint 2034).
     plugin_runs: Mutex<Vec<(String, String)>>,
+    /// A consent card retired because the plugin's set changed, and the card
+    /// that replaced it: its waiters moved there (stint 2034).
+    card_successors: Mutex<std::collections::HashMap<String, String>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
     /// "Allow once" when the accesskit tree has not published that label.
     sheet_buttons: Mutex<Vec<SheetButton>>,
@@ -921,6 +930,10 @@ pub struct PermissionMonitor {
     /// grant save: the decision stops there and nothing after it runs.
     #[cfg(test)]
     die_mid_decision: AtomicBool,
+    /// Audit appends that still succeed before every later one fails; `-1`
+    /// is no limit.
+    #[cfg(test)]
+    audit_budget: AtomicI64,
     /// Runs once after an audited allow could not be stored, before the row
     /// that voids it, so a test can contend for the locks at that point.
     #[cfg(test)]
@@ -1089,8 +1102,47 @@ pub(crate) const PLUGIN_CONSENT_TOOL: &str = "plugin.consent";
 /// the person reads.
 pub(crate) struct PluginCard<'a> {
     pub plugin_id: &'a str,
+    /// The workspace its operations and capabilities are granted in. With the
+    /// plugin id and its digest it names the card.
+    pub workspace: &'a Path,
     pub requests: Vec<AdmitRequest<'a>>,
     pub summary: String,
+    /// Who waits on the card if it must ask.
+    pub waiter: CardWaiter,
+}
+
+/// Someone waiting on a plugin's consent card (stint 2034). A card with no
+/// live waiter is retired, and a decision on it grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardWaiter {
+    /// An open the host holds (a palette open, a request with no reply
+    /// stream): live until the host removes it.
+    Held(String),
+    /// A CLI caller: live only while its reply stream is connected.
+    Reply(String),
+    /// A plugin's parked operation call from `pane`: live until removed.
+    Call { pane: u64, request: String },
+}
+
+impl CardWaiter {
+    /// Unknown liveness is not live.
+    pub(crate) fn live(&self) -> bool {
+        match self {
+            Self::Held(_) | Self::Call { .. } => true,
+            Self::Reply(token) => crate::rpc::ReplyRegistry::connected(token) == Some(true),
+        }
+    }
+}
+
+/// What makes a pending ask a plugin's consent card: created by the host in
+/// [`PermissionMonitor::admit_plugin_card`], never recognised by tool name.
+#[derive(Clone)]
+struct CardPending {
+    /// Digest of the exact binding set and the text shown; a decision must
+    /// name it.
+    digest: String,
+    workspace: PathBuf,
+    waiters: Vec<CardWaiter>,
 }
 
 /// The state of a plugin's consent card.
@@ -1546,6 +1598,7 @@ impl PermissionMonitor {
             seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
             plugin_runs: Default::default(),
+            card_successors: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
             sheet_published_epoch: AtomicU64::new(0),
@@ -1553,6 +1606,8 @@ impl PermissionMonitor {
             now_override: AtomicI64::new(0),
             #[cfg(test)]
             die_mid_decision: AtomicBool::new(false),
+            #[cfg(test)]
+            audit_budget: AtomicI64::new(-1),
             #[cfg(test)]
             unsaved_grant_hook: Mutex::new(None),
             custody,
@@ -1645,6 +1700,14 @@ impl PermissionMonitor {
     #[cfg(test)]
     pub fn fail_audit(&self, fail: bool) {
         self.fail_audit.store(fail, Ordering::SeqCst);
+    }
+
+    /// Let `appends` more audit appends succeed, then fail every one;
+    /// `None` lifts the limit.
+    #[cfg(test)]
+    pub fn fail_audit_after(&self, appends: Option<i64>) {
+        self.audit_budget
+            .store(appends.unwrap_or(-1), Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -2348,6 +2411,7 @@ impl PermissionMonitor {
                         .map(str::to_string)
                         .unwrap_or_else(|| summarize(input_json)),
                     created_at: self.now_secs(),
+                    card: None,
                 };
                 self.upsert_approval_needs_you(&row);
                 pending.push(row);
@@ -2413,11 +2477,18 @@ impl PermissionMonitor {
         )
     }
 
-    /// A test standing in for the click that decides `pending_id`.
+    /// A test standing in for the click that decides `pending_id`: on a
+    /// consent card, the click on the card as it is now.
     #[cfg(test)]
     pub fn approve_pending(&self, pending_id: &str, choice: ApprovalChoice) -> Result<(), String> {
         let evidence = DecisionEvidence::for_test(pending_id, &format!("{choice:?}"));
-        self.decide_pending(&evidence, pending_id, choice)
+        let shown = self
+            .show_pending(pending_id)
+            .and_then(|view| view.card_digest);
+        match shown {
+            Some(shown) => self.decide_card(&evidence, pending_id, &shown, choice),
+            None => self.decide_pending(&evidence, pending_id, choice),
+        }
     }
 
     /// Apply the person's decision on pending approval `pending_id` (stint
@@ -2430,7 +2501,23 @@ impl PermissionMonitor {
         choice: ApprovalChoice,
     ) -> Result<(), String> {
         let decision = evidence.admit(pending_id, &format!("{choice:?}"))?;
-        let result = self.approve_pending_inner(pending_id, choice, Some(decision));
+        let result = self.approve_pending_inner(pending_id, choice, Some(decision), None);
+        self.drain_retirements();
+        result
+    }
+
+    /// Decide a plugin's consent card from the card the person was shown
+    /// (stint 2034): `shown` is that card's digest. Nothing else decides a
+    /// card, and a decision on a set other than the one shown is refused.
+    pub(crate) fn decide_card(
+        &self,
+        evidence: &DecisionEvidence,
+        pending_id: &str,
+        shown: &str,
+        choice: ApprovalChoice,
+    ) -> Result<(), String> {
+        let decision = evidence.admit(pending_id, &format!("{choice:?}"))?;
+        let result = self.approve_pending_inner(pending_id, choice, Some(decision), Some(shown));
         self.drain_retirements();
         result
     }
@@ -2438,7 +2525,7 @@ impl PermissionMonitor {
     /// End a pending ask with a plain deny: a timeout, a cancelled caller, a
     /// revoke. It narrows and writes no grant, so it needs no evidence.
     pub(crate) fn cancel_pending(&self, pending_id: &str) -> Result<(), String> {
-        let result = self.approve_pending_inner(pending_id, ApprovalChoice::Deny, None);
+        let result = self.approve_pending_inner(pending_id, ApprovalChoice::Deny, None, None);
         self.drain_retirements();
         result
     }
@@ -2548,14 +2635,18 @@ impl PermissionMonitor {
         record
     }
 
-    /// Decide a plugin's consent card (stint 2034): every binding `card`
-    /// names is evaluated; when any still needs the person, one ask covers
-    /// all of those, joining the plugin's open card if there is one. A stored
-    /// deny on any line denies the card.
+    /// Decide a plugin's consent card (stint 2034). When any line `card`
+    /// names still needs the person, one ask covers every line, so a decision
+    /// re-grants the whole list it shows. A card is the plugin, its workspace
+    /// and the digest of its exact set and text: an identical open joins it;
+    /// a different set retires the open card (its waiters move) and files a
+    /// new one, so nobody decides a set they were not shown. A stored deny on
+    /// any line denies the card.
     pub(crate) fn admit_plugin_card(&self, card: PluginCard<'_>) -> CardAdmission {
         self.expire_soft_grants();
         let now = self.now_secs();
-        let mut needed = Vec::new();
+        let mut lines = Vec::new();
+        let mut asks = false;
         for req in &card.requests {
             let Ok(fingerprint) = fingerprint_args(req.input_json) else {
                 return CardAdmission::Denied;
@@ -2577,64 +2668,87 @@ impl PermissionMonitor {
                     return CardAdmission::Denied;
                 }
                 Decision::Allow => {}
-                Decision::Ask => needed.push(binding),
+                Decision::Ask => asks = true,
             }
+            lines.push(binding);
         }
-        if needed.is_empty() {
+        if !asks {
             return CardAdmission::Granted;
         }
+        let digest = card_digest(card.plugin_id, card.workspace, &lines, &card.summary);
         // A decision takes this lock first, so nobody decides the card before
         // its ask row is in the audit chain.
         let _publishing = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let lines = needed.len();
-        let id = {
+        let count = lines.len();
+        let (row, joined, replaced) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let open = pending.iter_mut().find(|row| {
-                row.tool == PLUGIN_CONSENT_TOOL && row.binding.actor.id() == card.plugin_id
-            });
-            let row = match open {
-                Some(row) => {
-                    for binding in needed {
-                        let held = std::iter::once(&row.binding)
-                            .chain(&row.also)
-                            .any(|have| same_card_line(have, &binding));
-                        if !held {
-                            row.also.push(binding);
-                        }
+            let same_card = |row: &Pending| {
+                row.binding.actor.id() == card.plugin_id
+                    && row
+                        .card
+                        .as_ref()
+                        .is_some_and(|open| open.workspace == card.workspace)
+            };
+            match pending.iter_mut().find(|row| same_card(row)) {
+                Some(row) if row.card.as_ref().is_some_and(|open| open.digest == digest) => {
+                    let open = row.card.as_mut().expect("a card");
+                    if !open.waiters.contains(&card.waiter) {
+                        open.waiters.push(card.waiter.clone());
                     }
-                    row.input_summary = card.summary;
-                    log::info!(
-                        "plugin_card: plugin={} joined open card {} lines={}",
-                        card.plugin_id,
-                        row.id,
-                        1 + row.also.len()
-                    );
-                    row.clone()
+                    (row.clone(), true, None)
                 }
-                None => {
-                    let mut needed = needed.into_iter();
-                    let first = needed.next().expect("needed is not empty");
+                found => {
+                    let mut waiters = vec![card.waiter.clone()];
+                    let replaced = found.map(|old| {
+                        let moved = old.card.as_mut().expect("a card");
+                        for waiter in moved.waiters.drain(..) {
+                            if !waiters.contains(&waiter) {
+                                waiters.push(waiter);
+                            }
+                        }
+                        old.id.clone()
+                    });
+                    let mut lines = lines.into_iter();
+                    let first = lines.next().expect("a card has a line");
                     let row = Pending {
                         id: format!("req_{}", uuid::Uuid::new_v4()),
                         binding: first,
-                        also: needed.collect(),
+                        also: lines.collect(),
                         tool: PLUGIN_CONSENT_TOOL.to_string(),
                         input_summary: card.summary,
                         created_at: now,
+                        card: Some(CardPending {
+                            digest,
+                            workspace: card.workspace.to_path_buf(),
+                            waiters,
+                        }),
                     };
-                    log::info!(
-                        "plugin_card: filed {} plugin={} lines={lines}",
-                        row.id,
-                        card.plugin_id
-                    );
                     pending.push(row.clone());
-                    row
+                    (row, false, replaced)
                 }
-            };
-            drop(pending);
-            self.upsert_approval_needs_you(&row);
-            row.id
+            }
         };
+        if let Some(old) = &replaced {
+            // The open card showed another set: it ends with no grant, and
+            // whoever waited on it now waits on the new one.
+            self.card_successors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(old.clone(), row.id.clone());
+            self.retire_approvals_locked(vec![old.clone()], "card_replaced");
+            self.resolutions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(old);
+        }
+        log::info!(
+            "plugin_card: {} {} plugin={} lines={count} replaced={replaced:?}",
+            if joined { "joined" } else { "filed" },
+            row.id,
+            card.plugin_id
+        );
+        self.upsert_approval_needs_you(&row);
+        let id = row.id;
         let _ = self.audit_with(
             &AuditFact {
                 kind: "ask".to_string(),
@@ -2651,7 +2765,7 @@ impl PermissionMonitor {
             serde_json::json!({
                 "pending_request_id": id,
                 "tool": PLUGIN_CONSENT_TOOL,
-                "lines": lines,
+                "lines": count,
             }),
         );
         CardAdmission::Waiting {
@@ -2659,11 +2773,62 @@ impl PermissionMonitor {
         }
     }
 
+    /// The card that replaced retired card `pending_id`, following every
+    /// replacement since. Its waiters wait there now.
+    pub(crate) fn card_successor(&self, pending_id: &str) -> Option<String> {
+        let successors = self
+            .card_successors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut id = successors.get(pending_id)?;
+        while let Some(next) = successors.get(id) {
+            id = next;
+        }
+        Some(id.clone())
+    }
+
+    /// `waiter` no longer waits; a card left with no waiter ends with no
+    /// grant.
+    pub(crate) fn remove_card_waiter(&self, waiter: &CardWaiter) {
+        let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        let _decision = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.drop_card_waiters_locked(|w| w == waiter, "waiter_gone");
+    }
+
+    /// Drop every waiter on a card whose caller has gone (a CLI that
+    /// disconnected), and end each card left with none. Safe every pass.
+    pub(crate) fn prune_card_waiters(&self) {
+        let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        let _decision = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.drop_card_waiters_locked(|w| !w.live(), "caller_gone");
+    }
+
+    /// Callers hold the resolve and decision locks.
+    fn drop_card_waiters_locked(&self, gone: impl Fn(&CardWaiter) -> bool, reason: &str) {
+        let empty: Vec<String> = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .iter_mut()
+                .filter_map(|row| {
+                    let card = row.card.as_mut()?;
+                    let before = card.waiters.len();
+                    card.waiters.retain(|w| !gone(w));
+                    (before > 0 && card.waiters.is_empty()).then(|| row.id.clone())
+                })
+                .collect()
+        };
+        for id in &empty {
+            log::info!("plugin_card: {id} has no waiter left ({reason}); ending it");
+        }
+        self.retire_approvals_locked(empty, reason);
+    }
+
     fn approve_pending_inner(
         &self,
         pending_id: &str,
         choice: ApprovalChoice,
         evidence: Option<CoveredDecision<'_>>,
+        shown_card: Option<&str>,
     ) -> Result<(), String> {
         if evidence.is_none() && choice != ApprovalChoice::Deny {
             log::info!("permission_monitor: refused {choice:?} on {pending_id}: no evidence");
@@ -2727,10 +2892,48 @@ impl PermissionMonitor {
             }
             .to_string());
         }
+        // A consent card is decided only on the card shown, for its whole set
+        // (stint 2034); a host retirement (no evidence) only ends it.
+        let card = pending.card.is_some();
+        match (&pending.card, shown_card) {
+            (Some(open), Some(shown)) if open.digest == shown => {}
+            (Some(_), Some(_)) => {
+                log::info!("plugin_card: refused {choice:?} on {pending_id}: not the card shown");
+                return Err(
+                    "this card changed since it was shown; decide the card now open".into(),
+                );
+            }
+            (Some(_), None) if evidence.is_some() => {
+                log::info!("plugin_card: refused {choice:?} on {pending_id}: not from its card");
+                return Err(
+                    "a plugin's consent card is decided only on the card in the Plexi window"
+                        .into(),
+                );
+            }
+            (None, Some(_)) => return Err(format!("{pending_id} is not a plugin's consent card")),
+            _ => {}
+        }
+        // No expiry is granted only on a card, or to load plugin code or
+        // trust a folder, which never had one.
+        if choice == ApprovalChoice::Forever && !card && !is_standing_place(&pending.binding) {
+            log::info!("permission_monitor: refused Forever on {pending_id}: not a card");
+            return Err("allow always is offered only on a plugin's consent card".into());
+        }
+        // An allow nobody waits for grants nothing: the card ends.
+        if card && choice != ApprovalChoice::Deny && evidence.is_some() {
+            let live = pending
+                .card
+                .as_ref()
+                .is_some_and(|open| open.waiters.iter().any(CardWaiter::live));
+            if !live {
+                // The waiter sweep ends it ([`Self::prune_card_waiters`]).
+                log::info!("plugin_card: refused {choice:?} on {pending_id}: no live waiter");
+                return Err("nobody waits on this card any more; it grants nothing".into());
+            }
+        }
         // Plugin code is allowed for one exact copy or folder, or not at all
         // (stint 1398); a once or session load has no meaning for a scan. A
         // folder's use of saved secrets is the same kind of decision.
-        let card = pending.tool == PLUGIN_CONSENT_TOOL;
         if card && matches!(choice, ApprovalChoice::Once | ApprovalChoice::AllowTool) {
             return Err(
                 "a plugin's consent card is allowed for this run, 30 days or always".to_string(),
@@ -2827,7 +3030,11 @@ impl PermissionMonitor {
         let plugin_capability = is_plugin_capability(&pending.binding);
         let records: Vec<GrantRecord> = std::iter::once(&pending.binding)
             .chain(&pending.also)
-            .map(|binding| self.allow_record(binding, choice, &grant_id))
+            .map(|binding| {
+                let mut record = self.allow_record(binding, choice, &grant_id);
+                record.card_batch = card;
+                record
+            })
             .collect();
         let evidence = evidence.ok_or("an allow needs the person's decision")?;
         // A grant the store would refuse writes no audit row.
@@ -2840,49 +3047,32 @@ impl PermissionMonitor {
         let mut binding = pending.binding.clone();
         binding.session_id = records[0].session_id.clone();
         let actor = binding.owner();
-        let trace_extra = serde_json::json!({
+        let mut trace_extra = serde_json::json!({
             "context_id": binding.context_id,
             "pending_request_id": pending_id,
             "choice": choice_name(choice),
         });
+        if card {
+            // One sealed fact names every target of the batch (stint 2034):
+            // it is appended whole or not at all.
+            trace_extra["batch"] = std::iter::once(&pending.binding)
+                .chain(&pending.also)
+                .map(|line| {
+                    serde_json::json!({
+                        "target_type": line.target_type,
+                        "target_id": line.target_id,
+                        "resource_id": line.resource_id,
+                        "workspace_root": line.workspace_root,
+                        "package_id": line.package_id,
+                        "args_fingerprint": line.args_fingerprint,
+                    })
+                })
+                .collect();
+        }
         // The audit row is written before the grant exists (stint 1850). A
         // host that dies between the two leaves a row and no grant, and the
         // ask is put again. Saved first, the grant came back at the next
         // start with no row.
-        for (index, granted) in std::iter::once(&pending.binding)
-            .chain(&pending.also)
-            .enumerate()
-            .skip(1)
-        {
-            // Each further line of a card is its own audited grant row, under
-            // the one grant id, before any of them is stored.
-            self.audit_with(
-                &AuditFact {
-                    kind: "grant".to_string(),
-                    actor: granted.owner(),
-                    call_id: granted.call_id.clone(),
-                    grant_id: grant_id.clone(),
-                    resource_id: granted.resource_id.clone().unwrap_or_default(),
-                    args_fingerprint: granted.args_fingerprint.clone(),
-                    operation_id: String::new(),
-                    decision: choice_name(choice).to_string(),
-                    revision_before: String::new(),
-                    revision_after: String::new(),
-                },
-                serde_json::json!({
-                    "pending_request_id": pending_id,
-                    "choice": choice_name(choice),
-                    "line": index,
-                }),
-            )
-            .map_err(|error| {
-                if durable {
-                    grant_not_saved(&error)
-                } else {
-                    error
-                }
-            })?;
-        }
         self.audit_with(
             &AuditFact {
                 kind: "grant".to_string(),
@@ -2912,9 +3102,21 @@ impl PermissionMonitor {
         // Its own statement, so the store guard is gone before the arm below
         // audits: auditing takes `admission`, and an admission takes
         // `admission` and then the store.
-        let saved = self
-            .store()
-            .save_decisions("approve_pending", records, evidence);
+        // A card re-grants its whole list: the allows it replaces go in the
+        // same commit, so no line keeps an older lifetime (stint 2034).
+        let lines: Vec<&ExactBinding> = if card {
+            std::iter::once(&pending.binding)
+                .chain(&pending.also)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let saved = self.store().save_decisions(
+            "approve_pending",
+            records,
+            |row| lines.iter().any(|line| supersedes(line, row)),
+            evidence,
+        );
         if let Err(error) = saved {
             log::error!("permission_monitor: {grant_id} was audited and then not stored: {error}");
             #[cfg(test)]
@@ -2958,6 +3160,26 @@ impl PermissionMonitor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|row| row.id != pending_id);
+        if card {
+            // The batch's outcome, after the commit it names.
+            if let Err(error) = self.audit_with(
+                &AuditFact {
+                    kind: "commit".to_string(),
+                    actor: pending.binding.owner(),
+                    call_id: String::new(),
+                    grant_id: grant_id.clone(),
+                    resource_id: String::new(),
+                    args_fingerprint: String::new(),
+                    operation_id: String::new(),
+                    decision: "committed".to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                },
+                serde_json::json!({ "pending_request_id": pending_id }),
+            ) {
+                log::warn!("plugin_card: {grant_id} is stored; its commit fact was not: {error}");
+            }
+        }
         log::info!("permission_monitor: approved pending {pending_id} as {grant_id}");
         let _ = self.close_needs_you(
             pending_id,
@@ -3003,7 +3225,8 @@ impl PermissionMonitor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|row| is_plugin_capability(&row.binding))
+            // A card is settled only by its own decision on its whole set.
+            .filter(|row| row.card.is_none() && is_plugin_capability(&row.binding))
             .cloned()
             .collect();
         let covered: Vec<(Pending, Decision)> = {
@@ -3440,8 +3663,14 @@ impl PermissionMonitor {
                         }))
             })
             .map(|row| row.id.clone())
+            .filter(|id| !self.is_card(id))
             .collect();
         self.retire_approvals_locked(ids, "requester_gone");
+        // A card ends only when its last waiter does (stint 2034).
+        self.drop_card_waiters_locked(
+            |waiter| matches!(waiter, CardWaiter::Call { pane, .. } if plugin_panes.contains(pane)),
+            "requester_gone",
+        );
     }
 
     /// Retire these open approval asks without granting them: their requester
@@ -3804,7 +4033,7 @@ impl PermissionMonitor {
                 } else {
                     ApprovalChoice::Deny
                 };
-                let applied = self.approve_pending_inner(id, choice, evidence);
+                let applied = self.approve_pending_inner(id, choice, evidence, None);
                 self.drain_retirements();
                 if let Err(error) = applied {
                     if let Some(existing) = self.resolved_receipt(id, true) {
@@ -5035,7 +5264,7 @@ impl PermissionMonitor {
                 };
                 // A consent card lives only as long as the open that raised
                 // it: a host restart ends it (stint 2034).
-                if row.tool == PLUGIN_CONSENT_TOOL {
+                if row.card.is_some() {
                     continue;
                 }
                 Some(super::needs_you_store::RestoredPending {
@@ -5613,7 +5842,7 @@ impl PermissionMonitor {
             })
             .collect();
         self.store()
-            .save_decisions("save_event_grants", records, evidence)
+            .save_decisions("save_event_grants", records, |_| false, evidence)
     }
 
     pub(crate) fn write_assistant_grant(
@@ -5886,7 +6115,7 @@ impl PermissionMonitor {
                 }
                 // A plugin's consent card is one grant: one row, revoked as
                 // one (stint 2034).
-                if is_card_line(record) {
+                if record.card_batch {
                     *card_lines.entry(entry.id.clone()).or_default() += 1;
                     if card_lines[&entry.id] > 1 {
                         continue;
@@ -6347,6 +6576,15 @@ impl PermissionMonitor {
                 error: "reset only clears a stored denial".to_string(),
             };
         }
+        // A generic prompt never stands in for the card (stint 2034).
+        if self.is_card(id) {
+            log::info!("plugin_card: widen {action} refused on card {id} actor={actor:?}");
+            return PermissionMutation::Rejected {
+                entry_id: id.to_string(),
+                error: "a plugin's consent card is decided only on the card in the Plexi window"
+                    .to_string(),
+            };
+        }
         if action == "allow" && entry.kind == "allow" {
             return PermissionMutation::Applied {
                 entry_id: id.to_string(),
@@ -6539,7 +6777,7 @@ impl PermissionMonitor {
         choice: ApprovalChoice,
     ) -> PermissionMutation {
         if self.pending_exists(id) {
-            let applied = self.approve_pending_inner(id, choice, Some(evidence));
+            let applied = self.approve_pending_inner(id, choice, Some(evidence), None);
             self.drain_retirements();
             return match applied {
                 Ok(()) => PermissionMutation::Applied {
@@ -6641,6 +6879,15 @@ impl PermissionMonitor {
         PermissionMutation::Applied { entry_id: grant_id }
     }
 
+    /// Whether ask `id` is a plugin's consent card.
+    fn is_card(&self, id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|row| row.id == id && row.card.is_some())
+    }
+
     /// Whether ask `id` still waits on the person.
     pub(crate) fn pending_exists(&self, id: &str) -> bool {
         self.pending
@@ -6674,7 +6921,7 @@ impl PermissionMonitor {
         record.expires_at = expires_at;
         record.session_id = (duration == GrantDuration::Session).then(|| self.session_id.clone());
         self.store()
-            .save_decisions("record_tool_scoped", vec![record], evidence)
+            .save_decisions("record_tool_scoped", vec![record], |_| false, evidence)
             .inspect_err(|error| {
                 log::error!("permission_monitor: {error}");
             })?;
@@ -7188,6 +7435,16 @@ impl PermissionMonitor {
     }
 
     fn audit_locked_with(&self, fact: &AuditFact, extra: serde_json::Value) -> Result<(), String> {
+        #[cfg(test)]
+        if self
+            .audit_budget
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                (left > 0).then(|| left - 1)
+            })
+            .is_err_and(|left| left == 0)
+        {
+            return Err("audit write failed (injected budget)".to_string());
+        }
         if self.fail_audit.load(Ordering::SeqCst) {
             log::error!(
                 "permission_monitor: audit write failed (injected) kind={}",
@@ -7202,6 +7459,10 @@ impl PermissionMonitor {
                 .map_err(|error| format!("audit serialization failed: {error}"))?;
             persisted_fact["owner"] = serde_json::json!(fact.actor);
             persisted_fact["timestamp"] = serde_json::json!(self.now_secs());
+            // A consent card's every target is sealed in its one fact.
+            if let Some(batch) = extra.get("batch") {
+                persisted_fact["batch"] = batch.clone();
+            }
             let appended = match self.custody() {
                 Ok(host) => super::seal::append_audit(&host, path, &persisted_fact),
                 Err(error) => Err(super::seal::SealError::Io(error)),
@@ -7471,20 +7732,48 @@ fn choice_name(choice: ApprovalChoice) -> &'static str {
 }
 
 /// A row a plugin's consent card writes: its load or a declared operation.
-fn is_card_line(record: &GrantRecord) -> bool {
-    record.actor.kind() == ActorType::Plugin
-        && record.decision == Decision::Allow
-        && (record.target_type == TargetType::Package
-            || record.target_type == TargetType::CliOperation)
+/// Whether a stored allow is the earlier grant of card line `line`: the same
+/// plugin, workspace and target, and for an operation the same operation id
+/// whatever its binding was then. A card's decision replaces it.
+fn supersedes(line: &ExactBinding, row: &GrantRecord) -> bool {
+    fn op(resource: Option<&str>) -> Option<&str> {
+        resource.and_then(|id| id.split_once('#')).map(|(op, _)| op)
+    }
+    row.decision == Decision::Allow
+        && row.actor.kind() == ActorType::Plugin
+        && row.actor.id() == line.actor.id()
+        && row.target_type == line.target_type
+        && row.target_id == line.target_id
+        && row.workspace_root.as_deref() == Some(line.workspace_root.as_path())
+        && match line.target_type {
+            TargetType::CliOperation => {
+                op(row.resource_id.as_deref()) == op(line.resource_id.as_deref())
+            }
+            _ => true,
+        }
 }
 
-/// Two card lines ask for the same thing.
-fn same_card_line(a: &ExactBinding, b: &ExactBinding) -> bool {
-    a.target_type == b.target_type
-        && a.target_id == b.target_id
-        && a.resource_id == b.resource_id
-        && a.workspace_root == b.workspace_root
-        && a.package_id == b.package_id
+/// A consent card's identity (stint 2034): the plugin, its workspace, every
+/// line's exact binding (not the pane that asked) and the text shown.
+fn card_digest(plugin: &str, workspace: &Path, lines: &[ExactBinding], text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let lines: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| {
+            serde_json::json!([
+                line.target_type,
+                line.target_id,
+                line.resource_scope,
+                line.resource_id,
+                line.workspace_root,
+                line.package_id,
+                line.args_fingerprint,
+            ])
+        })
+        .collect();
+    hasher.update(serde_json::json!([plugin, workspace, lines, text]).to_string());
+    format!("{:x}", hasher.finalize())
 }
 
 fn pending_view(row: &Pending) -> PendingView {
@@ -7500,6 +7789,7 @@ fn pending_view(row: &Pending) -> PendingView {
         allow_tool: row.binding.target_type == TargetType::PluginConnector,
         context_id: row.binding.context_id,
         instance_id: row.binding.instance_id,
+        card_digest: row.card.as_ref().map(|card| card.digest.clone()),
     }
 }
 

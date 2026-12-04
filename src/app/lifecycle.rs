@@ -3191,7 +3191,15 @@ impl PlexiApp {
                     }
                     // A plugin that still needs consent waits on its card;
                     // the decision replays this request (stint 2034).
-                    match self.plugin_open_gate(target_win, type_id, cwd_override.clone(), None) {
+                    let waiter =
+                        crate::app::plugin_open::cli_waiter(&origin, response_file.as_deref());
+                    match self.plugin_open_gate(
+                        target_win,
+                        type_id,
+                        cwd_override.clone(),
+                        None,
+                        waiter.clone(),
+                    ) {
                         crate::app::plugin_open::OpenGate::Open => {}
                         crate::app::plugin_open::OpenGate::Wait {
                             card,
@@ -3204,7 +3212,7 @@ impl PlexiApp {
                                 request: Box::new(cmd.clone()),
                                 response_file: response_file.clone(),
                             };
-                            self.park_plugin_open(card, plugin_id, name, resume);
+                            self.park_plugin_open(card, plugin_id, name, resume, waiter);
                             return;
                         }
                         crate::app::plugin_open::OpenGate::Refused(error) => {

@@ -1148,6 +1148,8 @@ mod cli_operation_tests;
 #[cfg(test)]
 pub(crate) mod plugin_consent_tests;
 #[cfg(test)]
+mod plugin_consent_review_tests;
+#[cfg(test)]
 mod file_open_tests;
 #[cfg(test)]
 mod permission_gate_tests;

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::cli_operation::{hex, ArgError, CliOperationDecl, OperationMode, OutputFormat};
 use crate::broker::gate::{
-    Admission, AdmitRequest, ApprovalChoice, CardAdmission, PermissionMonitor,
+    Admission, AdmitRequest, ApprovalChoice, CardAdmission, CardWaiter, PermissionMonitor,
 };
 use crate::broker::{ActorScope, TargetType};
 
@@ -133,6 +133,8 @@ enum Stage {
     /// as long as the pane that waits on it (stint 2034).
     Parked {
         pending_id: String,
+        /// Set when parked on the plugin's card: this call waits on it.
+        waiter: Option<CardWaiter>,
     },
     Running(Box<Running>),
 }
@@ -296,12 +298,12 @@ impl CliOpService {
         );
         let values = values.clone();
         match self.admit_and_launch(who, env, request_id, operation_id, &values) {
-            Ok(Step::Park(pending_id)) => {
+            Ok(Step::Park(pending_id, waiter)) => {
                 self.entries.push(Entry {
                     request_id: request_id.to_string(),
                     operation_id: operation_id.to_string(),
                     values,
-                    stage: Stage::Parked { pending_id },
+                    stage: Stage::Parked { pending_id, waiter },
                 });
                 Vec::new()
             }
@@ -364,18 +366,22 @@ impl CliOpService {
     fn retire_asks(&self, who: &PaneIdentity, env: &Env<'_>, left: Vec<Entry>, reason: &str) {
         let mut ids: Vec<String> = Vec::new();
         for entry in left {
-            if let Stage::Parked { pending_id, .. } = entry.stage {
-                let shared = self.entries.iter().any(|other| {
-                    matches!(&other.stage, Stage::Parked { pending_id: id, .. } if *id == pending_id)
-                });
-                let card = env
-                    .monitor
-                    .host_records()
-                    .pending_id(&pending_id)
-                    .is_some_and(|row| row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL);
-                if !shared && !card && !ids.contains(&pending_id) {
-                    ids.push(pending_id);
+            match entry.stage {
+                // This call no longer waits on the card; the card ends when
+                // nobody does.
+                Stage::Parked {
+                    waiter: Some(waiter),
+                    ..
+                } => env.monitor.remove_card_waiter(&waiter),
+                Stage::Parked { pending_id, .. } => {
+                    let shared = self.entries.iter().any(|other| {
+                        matches!(&other.stage, Stage::Parked { pending_id: id, .. } if *id == pending_id)
+                    });
+                    if !shared && !ids.contains(&pending_id) {
+                        ids.push(pending_id);
+                    }
                 }
+                Stage::Running(_) => {}
             }
         }
         if ids.is_empty() {
@@ -400,23 +406,43 @@ impl CliOpService {
         let mut replies = Vec::new();
         let mut index = 0;
         while index < self.entries.len() {
+            // A card replaced by a different set: wait on its successor.
+            if let Stage::Parked {
+                pending_id,
+                waiter: Some(_),
+            } = &mut self.entries[index].stage
+            {
+                if let Some(next) = env.monitor.card_successor(pending_id) {
+                    log::info!("cli_ops: card {pending_id} replaced by {next}; waiting there");
+                    *pending_id = next;
+                }
+            }
             let finished = match &self.entries[index].stage {
                 Stage::Running(running) => running.op.try_outcome().map(Resolved::Outcome),
                 // The id is the host's own admission result, and a card's
                 // first line may belong to the plugin rather than this pane.
-                Stage::Parked { pending_id } => match env.monitor.approval_resolution(pending_id) {
-                    Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
-                        Some(Resolved::Denied)
+                Stage::Parked { pending_id, .. } => {
+                    match env.monitor.approval_resolution(pending_id) {
+                        Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
+                            Some(Resolved::Denied)
+                        }
+                        Some(_) => Some(Resolved::Decided),
+                        None => None,
                     }
-                    Some(_) => Some(Resolved::Decided),
-                    None => None,
-                },
+                }
             };
             let Some(resolved) = finished else {
                 index += 1;
                 continue;
             };
             let entry = self.entries.remove(index);
+            if let Stage::Parked {
+                waiter: Some(waiter),
+                ..
+            } = &entry.stage
+            {
+                env.monitor.remove_card_waiter(waiter);
+            }
             match resolved {
                 Resolved::Outcome(outcome) => {
                     if let Stage::Running(running) = entry.stage {
@@ -450,7 +476,9 @@ impl CliOpService {
                             replies.push(reply);
                             None
                         }
-                        Ok(Step::Park(pending_id)) => Some(Stage::Parked { pending_id }),
+                        Ok(Step::Park(pending_id, waiter)) => {
+                            Some(Stage::Parked { pending_id, waiter })
+                        }
                         Ok(Step::Run(running)) => Some(Stage::Running(running)),
                     };
                     if let Some(stage) = next {
@@ -481,6 +509,10 @@ impl CliOpService {
             .map_err(|(c, m)| fail(c, m))?;
         // A declared operation is decided on the plugin's one card, never on
         // a card of its own (stint 2034).
+        let waiter = CardWaiter::Call {
+            pane: who.pane_id,
+            request: request_id.to_string(),
+        };
         let card = crate::host::plugin_consent::admit(
             env.monitor,
             &crate::host::plugin_consent::Subject {
@@ -489,6 +521,7 @@ impl CliOpService {
                 workspace: &admitted.workspace,
                 load: None,
                 pane: who.pane_id,
+                waiter: waiter.clone(),
             },
             env.search_dirs,
         )
@@ -507,7 +540,7 @@ impl CliOpService {
                     request_id = crate::host::guest_text::shown(request_id),
                     operation_id = crate::host::guest_text::shown(operation_id)
                 );
-                return Ok(Step::Park(pending_request_id));
+                return Ok(Step::Park(pending_request_id, Some(waiter)));
             }
         }
         let mode = admitted.decl.authority.mode;
@@ -573,7 +606,7 @@ impl CliOpService {
                 log::info!(
                     "cli_ops: request={request_id} operation={operation_id} awaiting approval pending={pending_request_id}", request_id = crate::host::guest_text::shown(request_id), operation_id = crate::host::guest_text::shown(operation_id)
                 );
-                Ok(Step::Park(pending_request_id))
+                Ok(Step::Park(pending_request_id, None))
             }
             Admission::Proceed {
                 grant_id,
@@ -750,7 +783,7 @@ impl CliOpService {
 }
 
 enum Step {
-    Park(String),
+    Park(String, Option<CardWaiter>),
     Run(Box<Running>),
 }
 

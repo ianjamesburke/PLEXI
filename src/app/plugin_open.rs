@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use super::PlexiApp;
-use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+use crate::broker::gate::{ApprovalChoice, CardWaiter, PermissionMonitor};
 
 /// What an open must do before it starts a plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +18,8 @@ pub(crate) enum OpenGate {
         plugin_id: String,
         name: String,
     },
-    /// Refused without asking (a stored deny, no grant store).
+    /// Refused without asking (a stored deny, an unreadable package, no
+    /// grant store).
     Refused(String),
 }
 
@@ -42,6 +43,28 @@ pub(crate) struct ParkedOpen {
     pub plugin_id: String,
     pub name: String,
     pub resume: Resume,
+    /// This open, as the broker counts it among the card's waiters.
+    pub waiter: CardWaiter,
+}
+
+/// The waiter a palette open is: held by the host until it resumes or ends.
+pub(crate) fn palette_waiter() -> CardWaiter {
+    CardWaiter::Held(format!("palette-{}", uuid::Uuid::new_v4()))
+}
+
+/// The waiter a CLI open is. A request on the caller's own socket waits while
+/// that connection lives; any other (a queued spawn, whose label the host
+/// did not bind) is held until it resumes or ends.
+pub(crate) fn cli_waiter(
+    origin: &crate::broker::caller::RequestOrigin,
+    response_file: Option<&str>,
+) -> CardWaiter {
+    match (origin, response_file) {
+        (crate::broker::caller::RequestOrigin::Socket(_), Some(token)) => {
+            CardWaiter::Reply(token.to_string())
+        }
+        _ => CardWaiter::Held(format!("cli-{}", uuid::Uuid::new_v4())),
+    }
 }
 
 impl PlexiApp {
@@ -52,6 +75,7 @@ impl PlexiApp {
         plugin_id: String,
         name: String,
         resume: Resume,
+        waiter: CardWaiter,
     ) {
         log::info!(
             "plugin_open: {} waits on card {card} ({})",
@@ -61,13 +85,10 @@ impl PlexiApp {
                 Resume::Cli { .. } => "cli",
             }
         );
-        // A CLI caller drops its deadline and waits for the decision.
-        if let Resume::Cli {
-            response_file: Some(file),
-            ..
-        } = &resume
-        {
-            let told = crate::rpc::ReplyRegistry::signal_awaiting_person(file);
+        // A CLI caller drops its deadline and waits for the decision. Only a
+        // stream the host bound to this request is told (its own socket).
+        if let CardWaiter::Reply(token) = &waiter {
+            let told = crate::rpc::ReplyRegistry::signal_awaiting_person(token);
             log::info!(
                 "plugin_open: told the CLI caller of card {card} it waits on a person: {told}"
             );
@@ -77,6 +98,7 @@ impl PlexiApp {
             plugin_id,
             name,
             resume,
+            waiter,
         });
         if self.attention_queue.decision_overlay.is_none()
             && self.open_decision_overlay_for_ask(&card)
@@ -96,27 +118,21 @@ impl PlexiApp {
         let Some(monitor) = PermissionMonitor::loaded(&crate::config::config_dir()) else {
             return;
         };
+        // A CLI caller that left no longer waits; a card nobody waits on ends.
+        monitor.prune_card_waiters();
         if !self.parked_plugin_opens.is_empty() {
             let parked = std::mem::take(&mut self.parked_plugin_opens);
-            for open in parked {
-                if let Resume::Cli {
-                    response_file: Some(file),
-                    ..
-                } = &open.resume
-                {
-                    // The caller went away: the card ends with no grant.
-                    if crate::rpc::ReplyRegistry::connected(file) == Some(false) {
-                        log::info!("plugin_open: caller of card {} left; ending it", open.card);
-                        if !self.parked_plugin_opens.iter().any(|o| o.card == open.card) {
-                            if let Err(error) = monitor.cancel_pending(&open.card) {
-                                log::info!(
-                                    "plugin_open: card {} not cancelled: {error}",
-                                    open.card
-                                );
-                            }
-                        }
-                        continue;
-                    }
+            for mut open in parked {
+                if let Some(next) = monitor.card_successor(&open.card) {
+                    log::info!(
+                        "plugin_open: card {} replaced by {next}; waiting there",
+                        open.card
+                    );
+                    open.card = next;
+                }
+                if !open.waiter.live() {
+                    log::info!("plugin_open: caller of card {} left; dropped", open.card);
+                    continue;
                 }
                 match monitor.approval_resolution(&open.card) {
                     None if monitor.pending_exists(&open.card) => {
@@ -159,6 +175,10 @@ impl PlexiApp {
     }
 
     fn resume_parked_open(&mut self, open: ParkedOpen) {
+        let monitor = PermissionMonitor::loaded(&crate::config::config_dir());
+        if let Some(monitor) = &monitor {
+            monitor.remove_card_waiter(&open.waiter);
+        }
         match open.resume {
             Resume::Palette {
                 id,
@@ -167,15 +187,9 @@ impl PlexiApp {
                 window,
             } => {
                 let window = window.min(self.windows.len().saturating_sub(1));
-                if let Err(reason) =
-                    self.launch_discovered_app(window, &id, source, workspace.as_deref())
-                {
-                    log::info!(
-                        "plugin_open: palette open of {} failed after Allow: {reason}",
-                        crate::host::guest_text::shown(&id)
-                    );
-                    self.attention_queue.transient_hint = Some((reason, std::time::Instant::now()));
-                }
+                // The package is read again: what starts is what is granted now.
+                // A failure is shown in the window and logged where it happens.
+                let _ = self.open_from_palette_gated(window, &id, source, workspace);
             }
             Resume::Cli {
                 origin, request, ..
@@ -183,7 +197,66 @@ impl PlexiApp {
         }
     }
 
+    /// A palette open of `id`: through the card when its plugin needs one,
+    /// else launched now. Shared by the first open and its resume.
+    pub(crate) fn open_from_palette_gated(
+        &mut self,
+        window: usize,
+        id: &str,
+        source: crate::app::registry::RegistrySource,
+        workspace: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let home = dirs::home_dir();
+        let registry_root = workspace
+            .as_deref()
+            .or(home.as_deref())
+            .unwrap_or(std::path::Path::new("/"))
+            .to_path_buf();
+        let waiter = palette_waiter();
+        match self.plugin_open_gate(
+            window,
+            id,
+            None,
+            Some((&registry_root, source)),
+            waiter.clone(),
+        ) {
+            OpenGate::Open => {}
+            OpenGate::Wait {
+                card,
+                plugin_id,
+                name,
+            } => {
+                let resume = Resume::Palette {
+                    id: id.to_string(),
+                    source,
+                    workspace,
+                    window,
+                };
+                self.park_plugin_open(card, plugin_id, name, resume, waiter);
+                return Ok(());
+            }
+            OpenGate::Refused(reason) => {
+                self.attention_queue.transient_hint =
+                    Some((reason.clone(), std::time::Instant::now()));
+                return Err(reason);
+            }
+        }
+        self.launch_discovered_app(window, id, source, workspace.as_deref())
+            .inspect_err(|reason| {
+                log::info!(
+                    "plugin_open: palette open of {} failed: {reason}",
+                    crate::host::guest_text::shown(id)
+                );
+                self.attention_queue.transient_hint =
+                    Some((reason.clone(), std::time::Instant::now()));
+            })
+            .map(|_| ())
+    }
+
     fn refuse_parked_open(&mut self, open: ParkedOpen, why: &str) {
+        if let Some(monitor) = PermissionMonitor::loaded(&crate::config::config_dir()) {
+            monitor.remove_card_waiter(&open.waiter);
+        }
         let message = format!(
             "{} was not opened: {why}.",
             crate::host::guest_text::shown(&open.name)
