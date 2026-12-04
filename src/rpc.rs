@@ -395,9 +395,10 @@ const MAX_READ_CHUNK_WAIT: Duration = Duration::from_secs(3600);
 /// deadline, and no time left is a timeout, never a blocking read (stint
 /// 1543). `None` waits for the close, however long it takes.
 ///
-/// With `person_wait`, an [`AWAITING_PERSON`] marker from the host resets the
-/// deadline to the given bound and runs the callback on the first one: the
-/// request now waits on a person's answer, which the host also bounds.
+/// With `person_wait`, the first [`AWAITING_PERSON`] marker from the host
+/// moves the deadline to the given bound and runs the callback: the request
+/// now waits on a person's answer, which the host also bounds. Later markers
+/// never move it again, so the whole wait has one bound (review F11).
 fn read_stream_to_end(
     mut stream: IpcStream,
     timeout: Option<Duration>,
@@ -437,11 +438,11 @@ fn read_stream_to_end(
                     // A request held again sends the marker again.
                     while buf[ack..].starts_with(AWAITING_PERSON) {
                         buf.drain(ack..ack + AWAITING_PERSON.len());
-                        deadline = Some(Instant::now() + *bound);
-                        log::info!(
-                            "rpc: host holds the request on a person; waiting up to {bound:?}"
-                        );
                         if !std::mem::replace(&mut told, true) {
+                            deadline = Some(Instant::now() + *bound);
+                            log::info!(
+                                "rpc: host holds the request on a person; waiting up to {bound:?}"
+                            );
                             on_wait();
                         }
                     }
@@ -902,6 +903,36 @@ mod tests {
         assert_eq!(waits, 1);
         assert!(
             elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1800),
+            "ended after {elapsed:?}"
+        );
+    }
+
+    /// Review F11: a second marker never moves the deadline; the first
+    /// marker's bound is the whole wait.
+    #[cfg(unix)]
+    #[test]
+    fn repeated_markers_never_extend_the_person_wait() {
+        let token = format!("awaiting-person-{}", uuid::Uuid::new_v4());
+        let (client, mut host) = IpcStream::pair().unwrap();
+        register_client_stream(&token, client);
+        let host = std::thread::spawn(move || {
+            host.write_all(AWAITING_PERSON).unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            host.write_all(AWAITING_PERSON).unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+        });
+        let started = Instant::now();
+        let reply = poll_string_awaiting_person(
+            &token,
+            Duration::from_millis(100),
+            Duration::from_millis(1000),
+            &mut || {},
+        );
+        let elapsed = started.elapsed();
+        host.join().unwrap();
+        assert!(matches!(reply, Err(PollError::TimedOut)), "{reply:?}");
+        assert!(
+            elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_millis(1500),
             "ended after {elapsed:?}"
         );
     }

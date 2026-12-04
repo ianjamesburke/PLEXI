@@ -2203,7 +2203,8 @@ pub(super) fn queue_spawn_and_wait(
     ) {
         queued_spawn::SpawnOutcome::Answered(reply) => Ok(Some(reply)),
         queued_spawn::SpawnOutcome::Pending => Ok(None),
-        queued_spawn::SpawnOutcome::Cancelled(error) => {
+        queued_spawn::SpawnOutcome::Cancelled(error)
+        | queued_spawn::SpawnOutcome::Unanswered(error) => {
             log::warn!("queued spawn: {error}");
             eprintln!("error: {error}");
             Err(1)

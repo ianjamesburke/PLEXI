@@ -51,6 +51,9 @@ pub(crate) enum SpawnOutcome {
     /// A host took the request but no answer arrived, or its cancellation
     /// could not be proved. It may have launched; do not retry blindly.
     Pending,
+    /// The host held it on a person and then gave no answer within the
+    /// person-wait bound: the client cannot say what happened (review F11).
+    Unanswered(String),
 }
 
 /// What reading the receipt produced.
@@ -73,7 +76,8 @@ pub(crate) fn wait(
     person_wait: Duration,
 ) -> SpawnOutcome {
     let mut reply = Vec::new();
-    let read = read_reply(receipt, &mut reply, timeout, person_wait);
+    let mut held = false;
+    let read = read_reply(receipt, &mut reply, timeout, person_wait, &mut held);
     let why = match read {
         ReceiptRead::Reply(reply) => return SpawnOutcome::Answered(reply),
         ReceiptRead::TimedOut => timeout_message(),
@@ -82,6 +86,14 @@ pub(crate) fn wait(
         }
         ReceiptRead::Failed(error) => format!("could not read queued spawn response: {error}"),
     };
+    if held {
+        // A marker proves the host claimed it: there is nothing to cancel,
+        // and an unheld claim's "accepted" would misreport a stalled hold.
+        log::info!("queued spawn: held request {queue_file:?} got no answer: {why}");
+        return SpawnOutcome::Unanswered(format!(
+            "{why}; the host held the open on a person and sent no answer"
+        ));
+    }
     reconcile(queue_file, receipt, reply, why, person_wait)
 }
 
@@ -105,8 +117,22 @@ fn reconcile(
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             log::info!("queued spawn: host claimed request {queue_file:?}; {why}");
-            match read_reply(receipt, &mut reply, Duration::from_millis(50), person_wait) {
+            let mut held = false;
+            match read_reply(
+                receipt,
+                &mut reply,
+                Duration::from_millis(50),
+                person_wait,
+                &mut held,
+            ) {
                 ReceiptRead::Reply(reply) => SpawnOutcome::Answered(reply),
+                // The final read is too short for a hold to matter: a marker
+                // here still has no answer behind it.
+                ReceiptRead::TimedOut | ReceiptRead::Closed | ReceiptRead::Failed(_) if held => {
+                    SpawnOutcome::Unanswered(format!(
+                        "{why}; the host held the open on a person and sent no answer"
+                    ))
+                }
                 ReceiptRead::TimedOut | ReceiptRead::Closed | ReceiptRead::Failed(_) => {
                     SpawnOutcome::Pending
                 }
@@ -126,9 +152,9 @@ fn read_reply(
     reply: &mut Vec<u8>,
     timeout: Duration,
     person_wait: Duration,
+    held: &mut bool,
 ) -> ReceiptRead {
     let mut deadline = Instant::now() + timeout;
-    let mut told = false;
     let mut chunk = [0; 4096];
     loop {
         // A zero read timeout is an error, so the last poll waits a moment.
@@ -152,14 +178,15 @@ fn read_reply(
             Ok(read) => {
                 reply.extend_from_slice(&chunk[..read]);
                 // The host holds the spawn on a person's Allow (stint 2034):
-                // its own bound replaces the queue's; a new hold resets it.
+                // the first marker's bound replaces the queue's, and later
+                // markers never move it (review F11).
                 while reply.starts_with(crate::rpc::AWAITING_PERSON) {
                     reply.drain(..crate::rpc::AWAITING_PERSON.len());
-                    deadline = Instant::now() + person_wait;
-                    log::info!(
-                        "queued spawn: host holds it on a person; waiting up to {person_wait:?}"
-                    );
-                    if !std::mem::replace(&mut told, true) {
+                    if !std::mem::replace(held, true) {
+                        deadline = Instant::now() + person_wait;
+                        log::info!(
+                            "queued spawn: host holds it on a person; waiting up to {person_wait:?}"
+                        );
                         eprintln!("{}", super::PERSON_WAIT_NOTICE);
                     }
                 }
@@ -256,9 +283,44 @@ mod tests {
         );
         let elapsed = started.elapsed();
         host.join().unwrap();
-        assert_eq!(outcome, SpawnOutcome::Pending);
         assert!(
-            elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1800),
+            matches!(outcome, SpawnOutcome::Unanswered(_)),
+            "{outcome:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1000),
+            "ended after {elapsed:?}"
+        );
+    }
+
+    /// Review F11: once held, a wait that runs out is a failure, never the
+    /// "accepted, pane id not available yet" of an unheld claimed request,
+    /// and a second marker never moves the deadline.
+    #[test]
+    fn a_held_queued_wait_that_runs_out_fails_at_the_first_markers_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut receipt, mut host) = UnixStream::pair().unwrap();
+        let host = std::thread::spawn(move || {
+            host.write_all(crate::rpc::AWAITING_PERSON).unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            host.write_all(crate::rpc::AWAITING_PERSON).unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+        });
+        let started = Instant::now();
+        let outcome = wait(
+            &dir.path().join("claimed.json"),
+            &mut receipt,
+            Duration::from_millis(100),
+            Duration::from_millis(1000),
+        );
+        let elapsed = started.elapsed();
+        host.join().unwrap();
+        assert!(
+            matches!(&outcome, SpawnOutcome::Unanswered(why) if why.contains("no answer")),
+            "{outcome:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_millis(1500),
             "ended after {elapsed:?}"
         );
     }
