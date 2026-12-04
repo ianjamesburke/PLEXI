@@ -29,7 +29,9 @@ pub(crate) enum Resume {
         id: String,
         source: crate::app::registry::RegistrySource,
         workspace: Option<PathBuf>,
-        window: usize,
+        /// The window's stable id: an index can name another window once
+        /// one closes.
+        window_id: u64,
     },
     Cli {
         origin: crate::broker::caller::RequestOrigin,
@@ -104,15 +106,9 @@ impl PlexiApp {
             resume,
             waiter,
         });
-        if self.attention_queue.decision_overlay.is_none()
-            && self.open_decision_overlay_for_ask(&card)
-        {
-            // The host raised it, not the person: it keeps the arm delay, so a
-            // key already on its way cannot answer it.
-            self.attention_queue.decision_guard.focus(
-                crate::broker::consent::consent_request_key(&card),
-                std::time::Instant::now(),
-            );
+        // The host raised it, not the person: it keeps the arm delay.
+        if self.attention_queue.decision_overlay.is_none() {
+            self.raise_decision_overlay_for_ask(&card);
         }
     }
 
@@ -189,9 +185,16 @@ impl PlexiApp {
                 id,
                 source,
                 workspace,
-                window,
+                window_id,
             } => {
-                let window = window.min(self.windows.len().saturating_sub(1));
+                let Some(window) = self.windows.iter().position(|w| w.window_id == window_id)
+                else {
+                    log::info!(
+                        "plugin_open: {} not opened: its window {window_id} closed",
+                        crate::host::guest_text::shown(&id)
+                    );
+                    return;
+                };
                 // The package is read again: what starts is what is granted now.
                 // A failure is shown in the window and logged where it happens.
                 let _ = self.open_from_palette_gated(window, &id, source, workspace);
@@ -235,7 +238,7 @@ impl PlexiApp {
                     id: id.to_string(),
                     source,
                     workspace,
-                    window,
+                    window_id: self.windows[window].window_id,
                 };
                 self.park_plugin_open(card, plugin_id, name, resume, waiter);
                 return Ok(());
