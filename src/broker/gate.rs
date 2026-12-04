@@ -638,6 +638,9 @@ pub struct PendingView {
     pub card_digest: Option<String>,
     /// A consent card that offers only Deny.
     pub card_deny_only: bool,
+    /// A host-owned standing place (loading plugin code, a folder's use of
+    /// saved secrets): allowed with no expiry or denied, never once.
+    pub standing_place: bool,
 }
 
 #[derive(Clone)]
@@ -7893,6 +7896,7 @@ fn pending_view(row: &Pending) -> PendingView {
         instance_id: row.binding.instance_id,
         card_digest: row.card.as_ref().map(|card| card.digest.clone()),
         card_deny_only: row.card.as_ref().is_some_and(|card| card.deny_only),
+        standing_place: is_standing_place(&row.binding),
     }
 }
 
@@ -7905,8 +7909,14 @@ fn is_plugin_capability(binding: &ExactBinding) -> bool {
 /// A decision about a place that stands until revoked: never once, and with
 /// no expiry.
 fn is_standing_place(binding: &ExactBinding) -> bool {
-    binding.target_type == TargetType::Package
-        || binding.target_id == super::secret_folder::USE_FOLDER_TOOL
+    // By the host-owned target, never by a tool name another caller can use.
+    let host_folder_ask = binding.target_type == TargetType::Secret
+        && binding.target_id == super::secret_folder::USE_FOLDER_TOOL
+        && binding.actor.kind() == ActorType::User
+        && binding.trust_origin == "host"
+        && !binding.workspace_root.as_os_str().is_empty()
+        && binding.resource_id.is_some();
+    binding.target_type == TargetType::Package || host_folder_ask
 }
 
 fn same_pending(row: &Pending, binding: &ExactBinding) -> bool {

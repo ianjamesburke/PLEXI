@@ -15,8 +15,8 @@ use crate::broker::gate::{
     ApprovalChoice, NeedsYouResolution, PermissionCaller, PermissionMonitor, PermissionMutation,
 };
 use crate::host::pane::{Pane, ViewRuntime};
-use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
+use plexi_host_model::model::PaneId;
 
 const PLUGIN: &str = "consent-probe";
 
@@ -588,7 +588,10 @@ fn always_deny_names_the_allow_command_and_allowing_applies_live() {
         panic!("a socket allow files a Needs-you item");
     };
     guest_fetch(&mut h, pane, port, "/still-denied");
-    assert!(hits(&server).is_empty(), "filing the request grants nothing");
+    assert!(
+        hits(&server).is_empty(),
+        "filing the request grants nothing"
+    );
     monitor()
         .resolve_needs_you_from(
             &needs_you_id,
@@ -719,6 +722,7 @@ fn prompt_lines_escape_untrusted_text() {
         instance_id: None,
         card_digest: None,
         card_deny_only: false,
+        standing_place: false,
     };
     let lines = consent::prompt_lines(&view);
     assert!(
@@ -1515,10 +1519,7 @@ fn a_full_pane_still_runs_an_allowed_effect() {
         .remember_plugin_capability(PLUGIN, &root, "net.http", Some("*".to_string()))
         .expect("remember");
     guest_fetch(&mut h, pane, port, "/allowed");
-    assert_eq!(
-        wait_for_title(&mut h, pane, "http:200"),
-        "refused http:200"
-    );
+    assert_eq!(wait_for_title(&mut h, pane, "http:200"), "refused http:200");
     assert_eq!(hits(&server), vec!["/allowed"]);
 
     monitor().seed_grants_for_test(
@@ -1688,11 +1689,11 @@ fn append_log(message: &str) {
 
 /// Whether Logs shows a row for `message`.
 fn logs_shows(h: &mut HostHarness, pane: PaneId, message: &str) -> bool {
-    python(h, pane)
-        .semantic_state()
-        .nodes
-        .iter()
-        .any(|node| node.label.as_deref().is_some_and(|text| text.contains(message)))
+    python(h, pane).semantic_state().nodes.iter().any(|node| {
+        node.label
+            .as_deref()
+            .is_some_and(|text| text.contains(message))
+    })
 }
 
 /// Let Logs' own poll timer come due now.
@@ -1721,7 +1722,9 @@ fn grant_once_follows_the_log_until_the_guest_ends() {
     wait_for_prompt(&mut h, pane, "logs.read");
     assert!(!logs_shows(&mut h, pane, "line-zero"));
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
-    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+    wait_until(&mut h, "the first read", |h| {
+        logs_shows(h, pane, "line-zero")
+    });
     for message in ["line-one", "line-two", "line-three"] {
         append_log(message);
         poll_due(&mut h, pane);
@@ -1771,7 +1774,9 @@ fn a_denial_stored_mid_follow_stops_the_next_poll() {
     let pane = open_logs(&mut h, "line-zero");
     wait_for_prompt(&mut h, pane, "logs.read");
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
-    wait_until(&mut h, "the first read", |h| logs_shows(h, pane, "line-zero"));
+    wait_until(&mut h, "the first read", |h| {
+        logs_shows(h, pane, "line-zero")
+    });
 
     let root = python(&mut h, pane).config.workspace_root.clone();
     monitor().seed_grants_for_test(
@@ -2113,9 +2118,8 @@ fn echo_server() -> crate::release::TestExperimentsGuard {
 }
 
 fn mcp_connect(h: &mut HostHarness, pane: PaneId) {
-    python(h, pane).handle_message(
-        json!({"type": "mcp_connect", "request_id": "c", "server_id": "echo"}),
-    );
+    python(h, pane)
+        .handle_message(json!({"type": "mcp_connect", "request_id": "c", "server_id": "echo"}));
 }
 
 fn mcp_send(h: &mut HostHarness, pane: PaneId, n: u64) {
@@ -2419,9 +2423,8 @@ fn a_replaced_guest_holds_no_mcp_connection_and_can_connect_again() {
     wait_for_prompt(&mut h, pane, "mcp.client");
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
     wait_for_title(&mut h, pane, "mcp:ok");
-    python(&mut h, pane).handle_message(
-        json!({"type": "mcp_connect", "request_id": "c", "server_id": "other"}),
-    );
+    python(&mut h, pane)
+        .handle_message(json!({"type": "mcp_connect", "request_id": "c", "server_id": "other"}));
     let parked = wait_for_prompt(&mut h, pane, "mcp.client");
 
     // A line the server has sent and the guest has not been given.

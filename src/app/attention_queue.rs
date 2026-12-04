@@ -820,7 +820,9 @@ impl PlexiApp {
                 self.resolve_queue_item_origin(explicit_pane, explicit_ctx);
             let created_ms = 500_000 + p_idx as u64;
             // No pane asked: the folder did.
-            let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
+            let is_secret_folder = pending.standing_place
+                && pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
+            let pane_name = if is_secret_folder {
                 "Saved secrets".to_string()
             } else if pending.card_digest.is_some() {
                 format!(
@@ -838,8 +840,6 @@ impl PlexiApp {
                 crate::host::plugin_admission::LOAD_INSTALLED_TOOL
                     | crate::host::plugin_admission::TRUST_FOLDER_TOOL
             );
-            let is_secret_folder =
-                pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL;
             let is_plugin_card = pending.card_digest.is_some();
             let is_secret = crate::broker::command_secret_tool(&pending.tool)
                 && (pending.actor_id == crate::broker::principal::EXTERNAL_ID
@@ -1256,8 +1256,7 @@ impl PlexiApp {
         }
 
         // 5. Live pane agent states not already represented above.
-        let mut agent_entries: Vec<(u64, u64, String, plexi_protocol::PaneAgentState)> =
-            Vec::new();
+        let mut agent_entries: Vec<(u64, u64, String, plexi_protocol::PaneAgentState)> = Vec::new();
         for win in &self.windows {
             for (&pid, pane) in win.panes.iter() {
                 if let Some(ag) = pane.agent().cloned() {
@@ -1626,14 +1625,19 @@ impl PlexiApp {
         if self.synthetic_input_frame {
             self.attention_queue.decision_guard.focus(request, now);
         } else {
-            self.attention_queue.decision_guard.focus_armed(request, now);
+            self.attention_queue
+                .decision_guard
+                .focus_armed(request, now);
         }
         let mut overlay = DecisionOverlayState::from_bar(&bar);
         if let QueueSource::BrokerPending { request_id } = &bar.source {
             let ask = PermissionMonitor::loaded(&crate::config::config_dir())
                 .and_then(|monitor| monitor.host_records().pending_id(request_id));
             match ask {
-                Some(ask) if ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL => {
+                Some(ask)
+                    if ask.standing_place
+                        && ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL =>
+                {
                     overlay.question = SECRET_FOLDER_QUESTION.to_string();
                 }
                 Some(ask) if ask.card_digest.is_some() => {
@@ -3607,10 +3611,14 @@ mod tests {
             .iter()
             .any(|row| row.id == id));
         let list_path = crate::testing::reply::expect("needs-you-list");
-        h.app
-            .observe_needs_you(&crate::broker::caller::RequestOrigin::HostSystem, "list", None, None, &list_path);
-        let list: serde_json::Value =
-            crate::testing::reply::json(&list_path);
+        h.app.observe_needs_you(
+            &crate::broker::caller::RequestOrigin::HostSystem,
+            "list",
+            None,
+            None,
+            &list_path,
+        );
+        let list: serde_json::Value = crate::testing::reply::json(&list_path);
         assert!(!list["items"]
             .as_array()
             .unwrap()
@@ -4226,7 +4234,10 @@ mod tests {
                         response_file: Some(response.clone()),
                     });
                     self.h.run_frames(1);
-                    assert!(crate::testing::reply::answered(&response), "key-pane request was not handled");
+                    assert!(
+                        crate::testing::reply::answered(&response),
+                        "key-pane request was not handled"
+                    );
                     self.assert_undecided("key-pane ipc");
                 }
                 5 => {
@@ -4467,7 +4478,12 @@ mod tests {
         use crate::broker::gate::ApprovalChoice;
         for (idx, key, digit, choice) in [
             (0, "allow_once", egui::Key::Num1, ApprovalChoice::Once),
-            (1, "allow_30_days", egui::Key::Num2, ApprovalChoice::ThirtyDays),
+            (
+                1,
+                "allow_30_days",
+                egui::Key::Num2,
+                ApprovalChoice::ThirtyDays,
+            ),
             (2, "deny", egui::Key::Num3, ApprovalChoice::Deny),
         ] {
             let mut f = BrokerDecision::new();
@@ -4693,7 +4709,11 @@ mod tests {
             );
         }
         monitor
-            .resolve_needs_you_from(&asks[0].id, false, crate::broker::gate::ResolveSurface::Desktop)
+            .resolve_needs_you_from(
+                &asks[0].id,
+                false,
+                crate::broker::gate::ResolveSurface::Desktop,
+            )
             .unwrap();
         assert!(monitor
             .host_records()
@@ -5072,7 +5092,10 @@ mod tests {
             h.app.handle_decision_overlay_input(&mut input),
             KeyDisposition::Consumed
         ));
-        assert!(!crate::testing::reply::answered(&path), "UI input must not perform external I/O");
+        assert!(
+            !crate::testing::reply::answered(&path),
+            "UI input must not perform external I/O"
+        );
         h.hidden_frame();
         assert!(
             crate::testing::reply::answered(&path),
@@ -5870,7 +5893,11 @@ mod tests {
                 Some(parent),
                 spawned_by.as_deref(),
             );
-            assert_eq!(h.app.find_parent_pane_id(live), *expected, "live {spawned_by:?}");
+            assert_eq!(
+                h.app.find_parent_pane_id(live),
+                *expected,
+                "live {spawned_by:?}"
+            );
         }
         for (index, (spawned_by, expected)) in cases.iter().enumerate() {
             let pane_id = 900_000 + index as u64;
@@ -5889,7 +5916,11 @@ mod tests {
                 }))
                 .unwrap();
             h.app.fleet_history.borrow_mut().push(record);
-            assert_eq!(h.app.find_parent_pane_id(pane_id), *expected, "restored {spawned_by:?}");
+            assert_eq!(
+                h.app.find_parent_pane_id(pane_id),
+                *expected,
+                "restored {spawned_by:?}"
+            );
         }
     }
 
@@ -6395,10 +6426,8 @@ mod tests {
         let duplicate = send_claude_question_event(&mut h, &origin, &permission);
         assert!(read_claude_question_reply(&duplicate)["decision"].is_null());
         assert_eq!(monitor.host_records().questions(true).len(), 1);
-        h.app.withdraw_agent_attention_items(
-            pane,
-            crate::broker::gate::AgentQuestionEnd::AgentDone,
-        );
+        h.app
+            .withdraw_agent_attention_items(pane, crate::broker::gate::AgentQuestionEnd::AgentDone);
         assert_eq!(monitor.host_records().questions(true).len(), 1);
 
         h.app.sync_attention_queue();
@@ -6965,10 +6994,8 @@ mod tests {
         }
 
         // The later pane reporting done withdraws only its own question.
-        h.app.withdraw_agent_attention_items(
-            pane,
-            crate::broker::gate::AgentQuestionEnd::AgentDone,
-        );
+        h.app
+            .withdraw_agent_attention_items(pane, crate::broker::gate::AgentQuestionEnd::AgentDone);
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let open = |id: &str| {
             monitor
@@ -7080,7 +7107,10 @@ mod tests {
         assert_eq!(monitor.host_records().questions(true), questions);
         h.app.sync_attention_queue();
         assert!(h.app.attention_queue.items.is_empty());
-        assert!(!crate::testing::reply::answered(&waiter), "refused ask woke the parent waiter");
+        assert!(
+            !crate::testing::reply::answered(&waiter),
+            "refused ask woke the parent waiter"
+        );
     }
 
     #[test]
@@ -7119,8 +7149,7 @@ mod tests {
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let questions = monitor.host_records().questions(true);
         let waiter = crate::testing::reply::expect("parent-wait");
-        h.app
-            .park_agent_tool_wait(pane_id, waiter.as_str());
+        h.app.park_agent_tool_wait(pane_id, waiter.as_str());
 
         let reply = ask_from_pane(&mut h, pane_id, "Which branch?");
 
@@ -7131,7 +7160,10 @@ mod tests {
         assert_eq!(terminal.agent.as_ref().unwrap().state, AgentState::Working);
         assert_eq!(terminal.slots, slots);
         assert_eq!(monitor.host_records().questions(true), questions);
-        assert!(!crate::testing::reply::answered(&waiter), "refused ask woke the parent waiter");
+        assert!(
+            !crate::testing::reply::answered(&waiter),
+            "refused ask woke the parent waiter"
+        );
     }
 
     fn add_unparented_agent(h: &mut HostHarness) -> u64 {
@@ -7363,7 +7395,11 @@ mod tests {
         let shown = needs_you_call(&mut h, pane, "show", &serde_json::json!({"id": id}));
         assert_eq!(shown["continuation"]["run_outcome"], "dismissed", "{shown}");
         assert!(
-            h.app.attention_queue.items.iter().all(|bar| bar.summary != "Which branch?"),
+            h.app
+                .attention_queue
+                .items
+                .iter()
+                .all(|bar| bar.summary != "Which branch?"),
             "the waiting agent leaves no second row"
         );
     }
@@ -7393,7 +7429,10 @@ mod tests {
         let choice = file_ask(&mut h, pane, &["tea", "coffee"]);
         let restored = PermissionMonitor::reload_for_test(h.profile_dir());
         let row = restored.host_records().question(&typed).unwrap();
-        assert!(row.details.unwrap().explicit_ask, "the marker survives a restart");
+        assert!(
+            row.details.unwrap().explicit_ask,
+            "the marker survives a restart"
+        );
         report_state(&mut h, pane, AgentState::Working, Some("PostToolUse"));
         assert!(is_open(&h, &typed));
 
@@ -7414,7 +7453,11 @@ mod tests {
             "a later incarnation is not told"
         );
         let again = PermissionMonitor::reload_for_test(h.profile_dir());
-        assert!(again.host_records().open().iter().all(|row| row.id != typed));
+        assert!(again
+            .host_records()
+            .open()
+            .iter()
+            .all(|row| row.id != typed));
     }
 
     #[test]
@@ -7519,7 +7562,11 @@ mod tests {
             h.frame(egui::RawInput::default());
         }
         assert!(
-            h.app.attention_queue.items.iter().any(|bar| bar.summary == "Which branch?"),
+            h.app
+                .attention_queue
+                .items
+                .iter()
+                .any(|bar| bar.summary == "Which branch?"),
             "the question outlives its pane"
         );
         assert_eq!(traces(&logs, pane), 1);

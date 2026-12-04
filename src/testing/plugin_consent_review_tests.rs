@@ -339,6 +339,37 @@ fn f3_a_tool_named_like_the_card_is_not_a_card() {
     assert!(Rig::rows().is_empty());
 }
 
+/// R10: a plugin connector named like the saved-secrets folder ask is not a
+/// standing place: the broker refuses it a no-expiry grant, and the queue
+/// does not present it as the folder question.
+#[test]
+fn r10_a_connector_named_like_the_folder_ask_is_not_a_standing_place() {
+    let _rig = Rig::new();
+    let monitor = Rig::monitor();
+    let principal = Principal::plugin(ID.to_string(), None);
+    let workspace = std::env::temp_dir();
+    let admission = monitor.admit(AdmitRequest {
+        call_id: "c1",
+        tool: crate::broker::secret_folder::USE_FOLDER_TOOL,
+        input_json: r#"{"id":"token"}"#,
+        principal: &principal,
+        actor_scope: ActorScope::User,
+        trust_origin: "host",
+        workspace_root: &workspace,
+        context_id: 0,
+        package_id: ID,
+        instance_id: 0,
+        target_type: TargetType::PluginConnector,
+    });
+    let Admission::Required { pending_request_id } = admission else {
+        panic!("an ask")
+    };
+    assert!(!shown(&pending_request_id).standing_place);
+    let refused = monitor.approve_pending(&pending_request_id, ApprovalChoice::Forever);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(Rig::rows().is_empty());
+}
+
 /// F4: the CLI caller disconnects and the click lands before any sweep: the
 /// decision grants nothing. Unknown liveness (no stream) is not live either.
 #[test]
