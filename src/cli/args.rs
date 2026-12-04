@@ -1168,8 +1168,8 @@ pub enum PermissionsCmd {
     Allow {
         /// Decision id from `plexi permissions list`.
         id: String,
-        /// How long to ask for. Defaults to once for a pending ask and always for a stored denial
-        #[arg(long, value_parser = ["once", "session", "always"])]
+        /// How long to ask for. Defaults to once for a pending ask and 30 days for a stored denial
+        #[arg(long, value_parser = ["once", "session", "30d"])]
         duration: Option<String>,
     },
 }
@@ -1180,11 +1180,11 @@ pub enum AssistantPermissionCmd {
     List,
     /// Show one pending permission request as JSON.
     Show { id: String },
-    /// Resolve one pending request: once, session, always, or deny.
+    /// Resolve one pending request: once, session, 30d, or deny.
     /// The host refuses every choice from the terminal.
     Resolve {
         id: String,
-        #[arg(long, value_parser = ["once", "session", "always", "deny", "deny_always", "revoke"])]
+        #[arg(long, value_parser = ["once", "session", "30d", "deny", "deny_always", "revoke"])]
         choice: String,
     },
 }
@@ -3742,6 +3742,53 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(&args).is_ok(), "must accept {args:?}");
         }
+    }
+
+    /// Stint 2034: the 30-day value is spelled `30d`. No command requests a
+    /// grant with no expiry, and the old `always` is gone, not aliased.
+    #[test]
+    fn permission_duration_flags_take_30d_and_refuse_always_and_forever() {
+        let allow = |value: &str| {
+            Cli::try_parse_from([
+                "plexi",
+                "permissions",
+                "allow",
+                "cap:x",
+                "--duration",
+                value,
+            ])
+        };
+        let resolve = |value: &str| {
+            Cli::try_parse_from([
+                "plexi",
+                "assistant",
+                "permission",
+                "resolve",
+                "req_1",
+                "--choice",
+                value,
+            ])
+        };
+        assert!(allow("30d").is_ok());
+        assert!(resolve("30d").is_ok());
+        for refused in ["always", "forever"] {
+            for parsed in [allow(refused), resolve(refused)] {
+                let error = match parsed {
+                    Ok(_) => panic!("{refused} must be refused"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(error.contains("30d"), "the usage error names 30d: {error}");
+            }
+            assert_eq!(
+                crate::broker::gate::ApprovalChoice::parse_duration(refused),
+                None,
+                "the host refuses {refused} too"
+            );
+        }
+        assert_eq!(
+            crate::broker::gate::ApprovalChoice::parse_duration("30d"),
+            Some(crate::broker::gate::ApprovalChoice::ThirtyDays)
+        );
     }
 
     #[test]

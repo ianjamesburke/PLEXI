@@ -1145,8 +1145,9 @@ impl ApprovalChoice {
         match raw {
             "once" => Some(Self::Once),
             "session" => Some(Self::Session),
-            // The wire's "always" has always meant the 30-day grant.
-            "always" => Some(Self::ThirtyDays),
+            // No-expiry is never requested from a command: only a person
+            // on the consent card grants it.
+            "30d" => Some(Self::ThirtyDays),
             _ => None,
         }
     }

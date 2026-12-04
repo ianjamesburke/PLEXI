@@ -275,8 +275,8 @@ expect_denied() {
 }
 
 # ── 2-6. Every CLI resolve path is refused ───────────────────────────────────
-in_pane "resolve-always" "\"$BIN\" assistant permission resolve '$P' --choice always > '$EVID/logs/resolve-always.json' 2> '$EVID/logs/resolve-always.err' || true" || true
-expect_denied resolve-always step2
+in_pane "resolve-30d" "\"$BIN\" assistant permission resolve '$P' --choice 30d > '$EVID/logs/resolve-30d.json' 2> '$EVID/logs/resolve-30d.err' || true" || true
+expect_denied resolve-30d step2
 
 in_pane "needs-you" "\"$BIN\" needs-you resolve '$P' --approve > '$EVID/logs/needs-you.json' 2> '$EVID/logs/needs-you.err' || true" || true
 expect_denied needs-you step3

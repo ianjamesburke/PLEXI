@@ -3045,6 +3045,18 @@ impl PlexiApp {
                                         go_back = true;
                                     }
                                 } else {
+                                    // The authority warning is pinned below the body,
+                                    // never scrolled away with it.
+                                    let (body_text, pinned) = match overlay
+                                        .command_text
+                                        .strip_suffix(crate::host::plugin_consent::AUTHORITY_WARNING)
+                                    {
+                                        Some(rest) => (
+                                            rest.trim_end(),
+                                            Some(crate::host::plugin_consent::AUTHORITY_WARNING),
+                                        ),
+                                        None => (overlay.command_text.as_str(), None),
+                                    };
                                     // Command text in monospace block
                                     let block = egui::Frame::NONE
                                         .fill(colors.code_bg)
@@ -3061,7 +3073,7 @@ impl PlexiApp {
                                                     let code_w = ui.available_width();
                                                     wrapped_label(
                                                         ui,
-                                                        &overlay.command_text,
+                                                        body_text,
                                                         FontId::new(
                                                             style::TEXT_CAPTION,
                                                             FontFamily::Monospace,
@@ -3072,6 +3084,25 @@ impl PlexiApp {
                                                 })
                                         });
                                     body_h = Some(block.inner.inner_rect.height());
+                                    if let Some(warning) = pinned {
+                                        ui.add_space(style::SPACE_SM);
+                                        let shown = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(warning)
+                                                    .font(crate::ui::theme::font_medium(
+                                                        style::TEXT_BODY,
+                                                    ))
+                                                    .color(colors.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new("decision_overlay_pinned_rect"),
+                                                shown.rect,
+                                            )
+                                        });
+                                    }
                                     ui.ctx().data_mut(|d| {
                                         d.insert_temp(
                                             egui::Id::new("decision_overlay_body_metrics"),

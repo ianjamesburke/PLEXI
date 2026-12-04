@@ -327,7 +327,7 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi assistant permission show`: Show one pending permission request as JSON
 <!-- /experiment -->
 <!-- experiment: assistant -->
-- `plexi assistant permission resolve`: Resolve one pending request: once, session, always, or deny
+- `plexi assistant permission resolve`: Resolve one pending request: once, session, 30d, or deny
 <!-- /experiment -->
 <!-- experiment: command_view -->
 - `plexi agents-dashboard`: Show every registered agent and its runs

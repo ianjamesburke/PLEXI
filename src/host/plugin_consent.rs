@@ -312,6 +312,11 @@ fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Ma
         .collect()
 }
 
+/// The card's last sentence on any plugin that runs programs. The overlay
+/// pins it outside the scrolling body so it is never below the fold.
+pub(crate) const AUTHORITY_WARNING: &str =
+    "Each program runs with your account's full authority. Plexi does not confine it.";
+
 /// The words on the card: who, then capabilities, reads, changes and the
 /// programs they run, each section headed and set apart, the warning last.
 fn text(
@@ -427,10 +432,7 @@ fn text(
             .map(|program| format!("{}  {}", shown(&file_name(program)), shown(program)))
             .collect();
         sections.push(format!("Programs\n{}", rows.join("\n")));
-        sections.push(
-            "Each program runs with your account's full authority. Plexi does not confine it."
-                .to_string(),
-        );
+        sections.push(AUTHORITY_WARNING.to_string());
     }
     sections.join("\n\n")
 }

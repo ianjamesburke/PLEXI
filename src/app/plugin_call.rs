@@ -273,7 +273,7 @@ impl PlexiApp {
                 crate::rpc::write_json_response(
                     response_file,
                     serde_json::json!({"ok": false, "error_code": "invalid_argument",
-                        "error": "duration must be once, session, or always"}),
+                        "error": "duration must be once, session, or 30d"}),
                 );
                 return;
             }

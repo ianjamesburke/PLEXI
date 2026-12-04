@@ -1023,6 +1023,15 @@ fn a_tall_card_keeps_its_choices_and_hints_on_screen() {
                 button.label
             );
         }
+        let warning: egui::Rect = app
+            .ctx
+            .data(|d| d.get_temp(egui::Id::new("decision_overlay_pinned_rect")))
+            .expect("the authority warning is pinned");
+        let first_choice = app.approval_buttons[0].bounds[1];
+        assert!(
+            warning.min.y >= 0.0 && warning.max.y <= first_choice,
+            "{w}x{h}: the warning {warning:?} shows above the choices at {first_choice}"
+        );
         let (content, viewport, card, _): (egui::Vec2, egui::Vec2, egui::Vec2, egui::Id) = app
             .ctx
             .data(|d| d.get_temp(egui::Id::new("decision_overlay_scroll_metrics")))
