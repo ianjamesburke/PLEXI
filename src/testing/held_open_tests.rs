@@ -265,9 +265,6 @@ fn a_palette_open_is_held_and_allow_opens_the_view_once() {
         Some(ask.as_str()),
         "the host shows the ask"
     );
-    rig.h
-        .render_png(crate::ui_tests::evidence_png!())
-        .expect("render the held open");
     Rig::monitor()
         .approve_pending(&ask, ApprovalChoice::Always)
         .unwrap();
@@ -359,10 +356,6 @@ fn the_clock_ends_a_held_palette_open() {
         hint.map(|(text, _)| text),
         Some(format!("Did not open {ID}: no answer in 2 minutes."))
     );
-    rig.h.run_frames(1);
-    rig.h
-        .render_png(crate::ui_tests::evidence_png!())
-        .expect("render the timeout message");
     assert!(
         log.lines()
             .iter()
@@ -934,4 +927,35 @@ fn closing_the_asking_pane_ends_its_held_open() {
         other => panic!("the caller is told the open ended: {other:?}"),
     }
     rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// Visual review: a palette open's held load ask, and the message when its
+/// clock runs out, in a dark and a light theme. Writes
+/// `plexi-2034-held-ask-<theme>.png` and `plexi-2034-timeout-<theme>.png` to
+/// the temp directory.
+#[test]
+fn a_held_open_renders_its_ask_and_timeout_for_visual_review() {
+    for theme in ["plexi-dusk", "plexi-dawn"] {
+        let mut rig = Rig::new();
+        let app = &mut rig.h.app;
+        let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+        app.colors = crate::ui::theme::Colors::from_config(&cfg);
+        app.theme = crate::ui::theme::terminal_theme(
+            &cfg,
+            crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+        );
+        crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        rig.open_from_palette();
+        rig.h.run_frames(3);
+        assert!(rig.h.app.attention_queue.decision_overlay.is_some());
+        let path = std::env::temp_dir().join(format!("plexi-2034-held-ask-{theme}.png"));
+        rig.h.render_png(&path).expect("render the held ask");
+        eprintln!("SCREENSHOT {}", path.display());
+        rig.expire_holds();
+        rig.h.run_frames(1);
+        assert!(rig.h.app.attention_queue.transient_hint.is_some());
+        let path = std::env::temp_dir().join(format!("plexi-2034-timeout-{theme}.png"));
+        rig.h.render_png(&path).expect("render the timeout message");
+        eprintln!("SCREENSHOT {}", path.display());
+    }
 }
