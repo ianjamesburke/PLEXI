@@ -83,6 +83,10 @@ pub enum PackageError {
     EntryMissing { entry: String, path: PathBuf },
     #[error("symlink not allowed in a package: {0} — packages must contain only regular files")]
     SymlinkInDir(PathBuf),
+    #[error(
+        "{0} is not a regular file — packages must contain only regular files and directories"
+    )]
+    SpecialFile(PathBuf),
     #[error("archive entry '{0}' is a {1} — only regular files and directories are allowed")]
     ForbiddenEntryType(String, &'static str),
     #[error("unsafe archive path '{0}' — absolute paths and '..' components are rejected")]
@@ -723,6 +727,9 @@ fn collect_files_rec(
         }
         if meta.is_dir() {
             collect_files_rec(root, &rel_path, out)?;
+        } else if !meta.is_file() {
+            // A FIFO or device would block or never end the read that hashes it.
+            return Err(PackageError::SpecialFile(path));
         } else {
             // Root-level PACKAGE.toml is the descriptor, never package content:
             // regenerated at build, verified separately at validate.

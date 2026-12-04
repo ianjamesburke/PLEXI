@@ -110,13 +110,17 @@ struct E2e {
 
 impl E2e {
     fn new(enabled: bool) -> Self {
+        Self::with(MANIFEST, MAIN_PY, enabled)
+    }
+
+    fn with(manifest: &str, main_py: &str, enabled: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let plugin_dir = root.path().join("app");
         let workspace = root.path().join("ws");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(plugin_dir.join("manifest.toml"), MANIFEST).unwrap();
-        std::fs::write(plugin_dir.join("main.py"), MAIN_PY).unwrap();
+        std::fs::write(plugin_dir.join("manifest.toml"), manifest).unwrap();
+        std::fs::write(plugin_dir.join("main.py"), main_py).unwrap();
         let bin = fixture::install("a", &root.path().join("bin/fixturecli"));
         let search =
             crate::host::cli_ops::set_test_search_dirs(vec![bin.parent().unwrap().to_path_buf()]);
@@ -227,11 +231,29 @@ impl E2e {
         }
     }
 
-    fn wait_for_approval(&mut self, pane: u64, hidden: bool) -> String {
-        self.until(pane, hidden, "an approval request", |_, _| {
-            !Self::pending().is_empty()
+    /// The open ask for `operation` (stint 2044: filed when the plugin
+    /// starts, so a call waits on it).
+    fn ask_for(operation: &str) -> Option<String> {
+        let prefix = format!("{operation}#");
+        Self::pending()
+            .into_iter()
+            .find(|p| {
+                p.resource_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(&prefix))
+            })
+            .map(|p| p.pending_request_id)
+    }
+
+    fn wait_for_ask(&mut self, pane: u64, hidden: bool, operation: &str) -> String {
+        self.until(pane, hidden, operation, |_, _| {
+            Self::ask_for(operation).is_some()
         });
-        Self::pending()[0].pending_request_id.clone()
+        Self::ask_for(operation).unwrap()
+    }
+
+    fn wait_for_approval(&mut self, pane: u64, hidden: bool) -> String {
+        self.wait_for_ask(pane, hidden, "fixture.echo")
     }
 
     fn launches(&self) -> Vec<String> {
@@ -241,8 +263,8 @@ impl E2e {
 
 /// Stint 1238 slice 4b. `cli.operations` only lets a plugin ask, so it is
 /// implicit when declared: nothing is asked or stored for it, and every exact
-/// operation still asks for itself. A denial of it stops the next submit in
-/// the open pane.
+/// operation still asks for itself (stint 2044: each one when the plugin
+/// starts). A denial of it stops the next submit in the open pane.
 #[test]
 fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
     let mut e2e = E2e::new(true);
@@ -252,15 +274,20 @@ fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
             {"id":"r3","op":"fixture.echo","values":{"word":"hi"}}]"#,
     );
     let first = e2e.wait_for_approval(pane, false);
-    let first_resource = E2e::pending()[0].resource_id.clone();
-    let open: Vec<_> = E2e::monitor()
+    let second = e2e.wait_for_ask(pane, false, "fixture.children");
+    let mut open: Vec<_> = E2e::monitor()
         .host_records()
         .pending()
         .into_iter()
         .filter(|row| row.actor_id == "cliop-e2e")
         .map(|row| row.tool)
         .collect();
-    assert_eq!(open, ["cli.op.read"], "one ask, for the operation");
+    open.sort();
+    assert_eq!(
+        open,
+        ["cli.op.read", "cli.op.read"],
+        "one ask per operation"
+    );
     assert!(!E2e::monitor()
         .grant_store()
         .records()
@@ -269,19 +296,7 @@ fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
     E2e::monitor()
         .approve_pending(&first, ApprovalChoice::Always)
         .unwrap();
-    e2e.until(pane, false, "the second operation's own ask", |_, _| {
-        E2e::pending()
-            .first()
-            .is_some_and(|row| row.pending_request_id != first && row.resource_id != first_resource)
-    });
-    let second = E2e::pending()[0].clone();
-    assert!(
-        second
-            .resource_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("fixture.children#")),
-        "{second:?}"
-    );
+    e2e.until(pane, false, "r1 ran", |e2e, _| e2e.launches().len() == 1);
 
     E2e::monitor().seed_grants_for_test(
         [crate::broker::GrantRecord::plugin_capability(
@@ -293,7 +308,7 @@ fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
         crate::broker::gate::TestGrantSeed::Seal,
     );
     E2e::monitor()
-        .approve_pending(&second.pending_request_id, ApprovalChoice::Deny)
+        .approve_pending(&second, ApprovalChoice::Deny)
         .unwrap();
     // r3 is the exact operation "Always allow" covers; only stage 1 stops it.
     e2e.until(pane, false, "the third submit refused", |_, title| {
@@ -316,7 +331,7 @@ fn sandboxed_plugin_gets_a_correlated_result_after_approval_while_the_window_is_
     let text = E2e::pending()[0].input_summary.clone();
     assert!(text.contains("full authority"), "{text}");
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     // From here no `App::ui` pass runs at all.
     e2e.until(pane, true, "the result", |_, t| {
@@ -342,7 +357,7 @@ fn result_arrives_while_the_apps_context_is_inactive_and_the_window_hidden() {
         "the pane stays in its own window"
     );
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     e2e.until(pane, true, "the result in an inactive context", |_, t| {
         t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))
@@ -353,8 +368,15 @@ fn result_arrives_while_the_apps_context_is_inactive_and_the_window_hidden() {
 #[test]
 fn denial_reaches_the_plugin_and_launches_nothing() {
     let mut e2e = E2e::new(true);
+    let logs = crate::testing::test_log::capture();
     let pane = e2e.launch(ECHO_PLAN);
     let id = e2e.wait_for_approval(pane, false);
+    // A Deny refuses the calls waiting on it; a later call asks again.
+    e2e.until(pane, false, "r1 waiting on its start ask", |_, _| {
+        logs.lines()
+            .iter()
+            .any(|l| l.contains("waits on its start ask"))
+    });
     E2e::monitor()
         .approve_pending(&id, ApprovalChoice::Deny)
         .unwrap();
@@ -382,9 +404,9 @@ fn experiment_off_refuses_before_any_approval_or_launch() {
 fn closing_the_plugin_kills_a_running_operation_and_its_children() {
     let mut e2e = E2e::new(true);
     let pane = e2e.launch(r#"[{"id":"k","op":"fixture.children","values":{}}]"#);
-    let id = e2e.wait_for_approval(pane, false);
+    let id = e2e.wait_for_ask(pane, false, "fixture.children");
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Once)
+        .approve_pending(&id, ApprovalChoice::Session)
         .unwrap();
     let pid_file = e2e.workspace.join(".child-pid");
     e2e.until(pane, true, "the program to start", |_, _| pid_file.exists());
@@ -403,7 +425,7 @@ fn closing_the_plugin_kills_a_running_operation_and_its_children() {
 }
 
 #[test]
-fn a_physical_key_in_the_attention_overlay_approves_once_and_the_fixture_runs() {
+fn a_physical_key_in_the_attention_overlay_allows_until_quit_and_the_fixture_runs() {
     let mut e2e = E2e::new(true);
     let pane = e2e.launch(ECHO_PLAN);
     let id = e2e.wait_for_approval(pane, false);
@@ -414,14 +436,19 @@ fn a_physical_key_in_the_attention_overlay_approves_once_and_the_fixture_runs() 
         "the operation approval is in the attention queue"
     );
     e2e.h.app.arm_decision_overlay_for_test();
-    // Option 1 is "Allow once"; the digit travels the production key path.
+    // Option 1 of a start ask is "Allow until Plexi quits"; the digit
+    // travels the production key path.
     e2e.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
     e2e.until(pane, false, "the result", |_, t| {
         t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))
     });
     assert_eq!(e2e.launches().len(), 1);
+    assert_eq!(
+        E2e::monitor().approval_resolution(&id),
+        Some(ApprovalChoice::Session)
+    );
     assert!(
-        E2e::pending().is_empty(),
+        E2e::monitor().host_records().pending_id(&id).is_none(),
         "the decision closed the approval request"
     );
 }
@@ -532,4 +559,318 @@ fn relaunch_retires_the_old_guests_cli_operation_asks() {
             "{who}'s ask is still open"
         );
     }
+}
+
+// ---- Stint 2044: a plugin's declared operations are asked for at start ----
+
+/// Three operations that read and one that changes things.
+const START_MANIFEST: &str = r#"schema_version = 2
+
+[[cli_operation]]
+id = "start.echo"
+executable = "fixturecli"
+argv = ["echo", "{word}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+[cli_operation.slots.word]
+type = "string"
+max_len = 32
+
+[[cli_operation]]
+id = "start.list"
+executable = "fixturecli"
+argv = ["echo", "list"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+
+[[cli_operation]]
+id = "start.show"
+executable = "fixturecli"
+argv = ["echo", "show", "--", "{task}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+[cli_operation.slots.task]
+type = "string"
+max_len = 32
+
+[[cli_operation]]
+id = "start.set"
+executable = "fixturecli"
+argv = ["echo", "--priority={priority}", "--", "{task}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "mutate"
+fs_write = ["workspace"]
+[cli_operation.slots.priority]
+type = "enum"
+values = ["p0", "p1"]
+[cli_operation.slots.task]
+type = "string"
+max_len = 32
+
+[plugin]
+id = "cliop-start"
+name = "Cli Op Start"
+version = "0.1.0"
+description = "operations asked for at start"
+
+[plugin.capabilities]
+capabilities = ["cli.operations", "timer"]
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "cliop-start.main"
+default = true
+"#;
+
+/// `args[0]` picks the start: "idle" makes no call; "call" and "exit" make
+/// one echo call, and after a moment "exit" ends the guest.
+const START_PY: &str = r#"import os
+from plexi_sdk.effects import CliOperation, SetTimer, SetTitle
+from plexi_sdk.events import TimerFired
+from plexi_sdk.ui import Column, Text
+
+END = ""
+
+
+def init(size, args):
+    global END
+    END = args[0] if args else "idle"
+    out = [SetTitle("cliop:start")]
+    if END != "idle":
+        out.append(CliOperation(request_id="r1", operation_id="start.echo", values={"word": "hi"}))
+    if END == "exit":
+        out.append(SetTimer(id=1, delay_ms=1500))
+    return out
+
+
+def update(event):
+    if isinstance(event, TimerFired) and END == "exit":
+        os._exit(0)
+    return []
+
+
+def view():
+    return Column([Text("start ask fixture")])
+"#;
+
+fn start_asks(pane: u64) -> Vec<String> {
+    E2e::pending()
+        .into_iter()
+        .filter(|p| p.actor_id == "cliop-start" && p.instance_id == Some(pane))
+        .map(|p| p.pending_request_id)
+        .collect()
+}
+
+#[test]
+fn a_plugin_with_four_operations_has_four_asks_pending_right_after_it_starts() {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let logs = crate::testing::test_log::capture();
+    let pane = e2e.launch("idle");
+    e2e.until(pane, false, "four asks at start", |_, _| {
+        start_asks(pane).len() == 4
+    });
+    e2e.h.run_frames(5);
+    let pending: Vec<_> = E2e::pending()
+        .into_iter()
+        .filter(|p| p.actor_id == "cliop-start")
+        .collect();
+    assert_eq!(pending.len(), 4, "asked once, not every pass: {pending:?}");
+    assert_eq!(
+        pending.iter().filter(|p| p.tool == "cli.op.mutate").count(),
+        1
+    );
+    assert!(e2e.launches().is_empty());
+    assert!(
+        logs.lines().iter().any(|l| l.contains(
+            "cli_ops: plugin=cliop-start asked 4 operation(s) at start, 0 already allowed"
+        )),
+        "{:?}",
+        logs.lines()
+    );
+}
+
+#[test]
+fn a_start_ask_offers_no_allow_once_and_the_keyboard_allows_until_quit() {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let pane = e2e.launch("idle");
+    e2e.until(pane, false, "four asks at start", |_, _| {
+        start_asks(pane).len() == 4
+    });
+    e2e.h.app.sync_attention_queue();
+    let asks = start_asks(pane);
+    let bars: Vec<_> = e2e
+        .h
+        .app
+        .attention_queue
+        .items
+        .iter()
+        .filter(|bar| asks.contains(&bar.id))
+        .collect();
+    assert_eq!(bars.len(), 4, "every start ask is in the queue");
+    for bar in bars {
+        let keys: Vec<&str> = bar.options.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["allow_session", "allow_always", "deny"], "{bar:?}");
+        assert_eq!(bar.options[0].label, "Allow until Plexi quits");
+        assert!(bar.options[0].recommended, "Enter picks the narrowest");
+        assert!(
+            bar.options.iter().all(|o| !o.label.contains("once")),
+            "{bar:?}"
+        );
+    }
+
+    e2e.h.app.focus_approval();
+    let focused = e2e
+        .h
+        .app
+        .arm_approval_keyboard_for_test()
+        .expect("the keyboard is on an ask");
+    assert!(asks.contains(&focused));
+    e2e.h.press_key(egui::Key::A, egui::Modifiers::NONE);
+    assert_eq!(
+        E2e::monitor().approval_resolution(&focused),
+        Some(ApprovalChoice::Session),
+        "A on a start ask is not Allow once"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Exit,
+    Fail,
+    Close,
+    Relaunch,
+}
+
+/// The plugin ends with its start asks open and a call parked on one: none
+/// is left to answer, and an Allow afterwards runs no program.
+fn an_end_leaves_no_start_ask(end: End) {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let logs = crate::testing::test_log::capture();
+    let pane = e2e.launch(match end {
+        End::Exit => "exit",
+        End::Fail | End::Close | End::Relaunch => "call",
+    });
+    e2e.until(pane, false, "four asks and a parked call", |_, _| {
+        start_asks(pane).len() == 4
+            && logs
+                .lines()
+                .iter()
+                .any(|l| l.contains("waits on its start ask"))
+    });
+    let asks = start_asks(pane);
+    match end {
+        End::Fail => {
+            // What a fatal error report or a dead runtime does to the pane.
+            let view = e2e
+                .h
+                .app
+                .windows
+                .iter_mut()
+                .find_map(|w| w.panes.get_mut(&pane))
+                .and_then(Pane::as_view_mut)
+                .expect("python pane");
+            match &mut view.runtime {
+                ViewRuntime::Python(py) => py.fail_for_test("start ask fixture fails"),
+                _ => panic!("pane {pane} is not a Python pane"),
+            }
+        }
+        End::Exit => e2e.until(pane, false, "the guest's end", |_, _| {
+            asks.iter()
+                .all(|id| E2e::monitor().host_records().pending_id(id).is_none())
+        }),
+        End::Close => {
+            e2e.h.app.close_pane_by_id(pane);
+            e2e.h.run_frames(2);
+        }
+        End::Relaunch => assert!(e2e.h.app.reload_view_pane(pane, "test"), "relaunch"),
+    }
+    let reason = match end {
+        End::Exit => Some("retired 4 start ask(s): guest exited"),
+        End::Fail => Some("retired 4 start ask(s): guest failed"),
+        End::Relaunch => Some("retired 4 start ask(s): runtime relaunched"),
+        // The host retires a closed pane's asks; the service goes with it.
+        End::Close => None,
+    };
+    if let Some(reason) = reason {
+        assert!(
+            logs.lines().iter().any(|l| l.contains(reason)),
+            "{end:?}: {:?}",
+            logs.lines()
+        );
+    }
+    let monitor = E2e::monitor();
+    for id in &asks {
+        assert!(
+            monitor.host_records().pending_id(id).is_none(),
+            "{end:?}: {id} is gone"
+        );
+        assert_eq!(
+            monitor
+                .host_records()
+                .question(id)
+                .and_then(|r| r.resolution),
+            Some(NeedsYouResolution::Retired),
+            "{end:?}"
+        );
+        assert!(
+            monitor
+                .approve_pending(id, ApprovalChoice::Session)
+                .is_err(),
+            "{end:?}: a retired ask cannot be allowed"
+        );
+        assert!(!crate::host::cli_ops::service::is_start_ask(id));
+    }
+    e2e.h.run_frames(10);
+    assert!(e2e.launches().is_empty(), "{end:?}: nothing ran");
+    match end {
+        End::Relaunch => {
+            e2e.until(pane, false, "the new guest's own asks", |_, _| {
+                start_asks(pane).len() == 4
+            });
+            assert!(start_asks(pane).iter().all(|id| !asks.contains(id)));
+        }
+        End::Exit | End::Fail | End::Close => assert!(
+            E2e::pending().iter().all(|p| p.actor_id != "cliop-start"),
+            "{end:?}: no ask is left"
+        ),
+    }
+}
+
+#[test]
+fn a_guest_that_exits_leaves_no_start_ask_or_parked_call() {
+    an_end_leaves_no_start_ask(End::Exit);
+}
+
+#[test]
+fn a_guest_that_fails_leaves_no_start_ask_or_parked_call() {
+    an_end_leaves_no_start_ask(End::Fail);
+}
+
+#[test]
+fn closing_the_pane_leaves_no_start_ask_or_parked_call() {
+    an_end_leaves_no_start_ask(End::Close);
+}
+
+#[test]
+fn relaunch_retires_the_old_guests_start_asks_and_parked_call() {
+    an_end_leaves_no_start_ask(End::Relaunch);
 }

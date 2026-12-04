@@ -248,13 +248,17 @@ fn wake() -> Wake {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_manifest(MANIFEST)
+    }
+
+    fn with_manifest(manifest: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
         let plugin_dir = root.path().join("app");
         let workspace = root.path().join("ws");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(plugin_dir.join("manifest.toml"), MANIFEST).unwrap();
+        std::fs::write(plugin_dir.join("manifest.toml"), manifest).unwrap();
         std::fs::write(plugin_dir.join("main.py"), "# entry\n").unwrap();
         let bin = fixture::install("a", &root.path().join("bin/fixturecli"));
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
@@ -355,7 +359,7 @@ impl Rig {
 
     /// What a runtime relaunch does to the pane's service.
     fn retire(&mut self) {
-        self.with_env(|service, who, env| service.retire(who, env));
+        self.with_env(|service, who, env| service.retire(who, env, "runtime relaunched"));
     }
 
     /// The asked operation is no longer approvable: its ask is gone, it is
@@ -1328,4 +1332,384 @@ fn an_plugin_id_that_could_escape_its_directory_is_refused() {
     assert!(crate::host::cli_ops::plugin_id_is_path_safe(
         "stint-board.v2"
     ));
+}
+
+// ---- Stint 2044: a plugin's declared operations are asked for at start ----
+
+/// Three operations that read and one that changes things.
+const START_MANIFEST: &str = r#"schema_version = 2
+
+[[cli_operation]]
+id = "start.echo"
+executable = "fixturecli"
+argv = ["echo", "{word}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+[cli_operation.slots.word]
+type = "string"
+max_len = 32
+
+[[cli_operation]]
+id = "start.list"
+executable = "fixturecli"
+argv = ["echo", "list"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+
+[[cli_operation]]
+id = "start.show"
+executable = "fixturecli"
+argv = ["echo", "show", "--", "{task}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+[cli_operation.slots.task]
+type = "string"
+max_len = 32
+
+[[cli_operation]]
+id = "start.set"
+executable = "fixturecli"
+argv = ["echo", "--priority={priority}", "--", "{task}"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "mutate"
+fs_write = ["workspace"]
+[cli_operation.slots.priority]
+type = "enum"
+values = ["p0", "p1"]
+[cli_operation.slots.task]
+type = "string"
+max_len = 32
+
+[plugin]
+id = "ops-app"
+name = "Ops App"
+version = "0.1.0"
+description = "operations asked for at start"
+
+[plugin.capabilities]
+capabilities = ["cli.operations"]
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "ops-app.main"
+default = true
+"#;
+
+impl Rig {
+    fn ask_at_start(&mut self) -> Result<StartAsks, (&'static str, String)> {
+        self.with_env(|service, who, env| service.ask_at_start(who, env))
+    }
+
+    /// The open ask for `operation`, filed at start or by a call.
+    fn ask_for(&self, operation: &str) -> String {
+        let prefix = format!("{operation}#");
+        let found: Vec<String> = self
+            .pending()
+            .into_iter()
+            .filter(|p| {
+                p.resource_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(&prefix))
+            })
+            .map(|p| p.pending_request_id)
+            .collect();
+        assert_eq!(found.len(), 1, "one open ask for {operation}: {found:?}");
+        found[0].clone()
+    }
+
+    fn is_open(&self, id: &str) -> bool {
+        self.monitor.host_records().pending_id(id).is_some()
+    }
+
+    /// The standing allow row for `operation`.
+    fn grant_row(&self, operation: &str) -> crate::broker::GrantRecord {
+        let prefix = format!("{operation}#");
+        let rows: Vec<_> = self
+            .monitor
+            .grant_store()
+            .records()
+            .iter()
+            .filter(|row| {
+                row.decision == crate::broker::Decision::Allow
+                    && row
+                        .resource_id
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(&prefix))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(rows.len(), 1, "one allow row for {operation}: {rows:?}");
+        rows[0].clone()
+    }
+
+    fn grant_audit(&self, grant_id: &str) -> crate::broker::gate::AuditFact {
+        self.monitor
+            .host_records()
+            .audit()
+            .into_iter()
+            .find(|fact| fact.kind == "grant" && fact.grant_id == grant_id)
+            .expect("the grant's audit row")
+    }
+}
+
+#[test]
+fn every_declared_operation_is_asked_for_together_at_start() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    let logs = crate::testing::test_log::capture();
+    let filed = rig.ask_at_start().expect("asks filed at start");
+    let pending = rig.pending();
+    assert_eq!(
+        pending.len(),
+        4,
+        "one ask per declared operation: {pending:?}"
+    );
+    assert_eq!(
+        pending.iter().filter(|p| p.tool == "cli.op.read").count(),
+        3
+    );
+    assert_eq!(
+        pending.iter().filter(|p| p.tool == "cli.op.mutate").count(),
+        1
+    );
+    for ask in &pending {
+        assert!(is_start_ask(&ask.pending_request_id), "{ask:?}");
+        assert_eq!(ask.instance_id, Some(4), "filed for this pane");
+        assert!(ask.input_summary.contains("full authority"), "{ask:?}");
+    }
+    assert_eq!((filed.asked, filed.allowed), (4, 0));
+    rig.assert_not_launched();
+    assert!(
+        logs.lines()
+            .iter()
+            .any(|l| l.contains("plugin=ops-app asked 4 operation(s) at start, 0 already allowed")),
+        "{:?}",
+        logs.lines()
+    );
+    // A second start while they are open files nothing new.
+    let again = rig.ask_at_start().unwrap();
+    assert_eq!((again.asked, again.waiting), (0, 4));
+    assert_eq!(rig.pending().len(), 4);
+}
+
+#[test]
+fn a_thirty_day_answer_on_a_start_ask_writes_the_row_a_call_time_ask_writes() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    // The call-time ask, unchanged from alpha.
+    assert!(rig
+        .submit("call", "start.echo", json!({"word": "a"}))
+        .is_empty());
+    rig.decide(ApprovalChoice::Always);
+    assert_eq!(rig.replies(1).remove(0)["ok"], true);
+    let call_row = rig.grant_row("start.echo");
+    let call_audit = rig.grant_audit(&call_row.grant_id);
+    assert!(rig.monitor.revoke_grant_id(&call_row.grant_id).unwrap());
+
+    rig.ask_at_start().unwrap();
+    let id = rig.ask_for("start.echo");
+    rig.monitor
+        .approve_pending(&id, ApprovalChoice::Always)
+        .unwrap();
+    let start_row = rig.grant_row("start.echo");
+    let start_audit = rig.grant_audit(&start_row.grant_id);
+    let same = |mut row: crate::broker::GrantRecord| {
+        row.grant_id.clear();
+        row.args_fingerprint.clear();
+        row.created_at = 0;
+        row.expires_at = row.expires_at.map(|_| 0);
+        row
+    };
+    assert_eq!(same(start_row.clone()), same(call_row.clone()));
+    assert!(start_row.args_unbound && start_row.expires_at.is_some());
+    // Every audit field apart from the ids and the argument fingerprint.
+    let fact = |fact: crate::broker::gate::AuditFact| {
+        (
+            fact.kind,
+            fact.decision,
+            fact.resource_id,
+            format!("{:?}", fact.actor),
+            fact.operation_id,
+            fact.revision_before,
+            fact.revision_after,
+        )
+    };
+    assert_eq!(fact(start_audit), fact(call_audit));
+
+    // A call from this pane, then from a second pane in the same workspace,
+    // runs without asking.
+    let before = rig.pending().len();
+    assert_eq!(rig.run_echo("here", "x")["ok"], true, "this pane");
+    let first = std::mem::take(&mut rig.service);
+    rig.who.pane_id = 5;
+    assert!(rig
+        .submit("there", "start.echo", json!({"word": "y"}))
+        .is_empty());
+    assert_eq!(rig.replies(1).remove(0)["ok"], true, "a second pane");
+    assert_eq!(rig.pending().len(), before, "neither call asked");
+    // Another workspace asks.
+    let other = rig.root.path().join("other-ws");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.who.workspace_root = other.clone();
+    assert!(rig
+        .submit("elsewhere", "start.echo", json!({"word": "z"}))
+        .is_empty());
+    assert_eq!(rig.pending().len(), before + 1, "another workspace asks");
+    assert!(fixture::launches(&other).is_empty());
+    drop(first);
+}
+
+impl Rig {
+    fn run_echo(&mut self, request: &str, word: &str) -> Value {
+        assert!(self
+            .submit(request, "start.echo", json!({"word": word}))
+            .is_empty());
+        self.replies(1).remove(0)
+    }
+}
+
+#[test]
+fn until_plexi_quits_on_a_start_ask_is_gone_after_restart_and_never_stored() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let id = rig.ask_for("start.echo");
+    rig.monitor
+        .approve_pending(&id, ApprovalChoice::Session)
+        .unwrap();
+    assert_eq!(rig.run_echo("a", "x")["ok"], true);
+    let row = rig.grant_row("start.echo");
+    assert_eq!(
+        row.duration,
+        crate::broker::GrantDuration::Session,
+        "{row:?}"
+    );
+    let stored =
+        std::fs::read_to_string(rig.profile.path().join("grants.toml")).unwrap_or_default();
+    assert!(!stored.contains("start.echo#"), "{stored}");
+
+    rig.service = CliOpService::default();
+    rig.monitor = PermissionMonitor::reload_for_test(rig.profile.path());
+    assert!(rig
+        .submit("b", "start.echo", json!({"word": "x"}))
+        .is_empty());
+    rig.ask_for("start.echo");
+    assert!(rig.poll().is_empty());
+    assert_eq!(rig.launches().len(), 1, "the restart ran nothing unasked");
+}
+
+#[test]
+fn a_call_made_while_its_start_ask_is_pending_waits_on_it_and_runs_after_allow() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let id = rig.ask_for("start.echo");
+    assert!(rig
+        .submit("r", "start.echo", json!({"word": "hi"}))
+        .is_empty());
+    assert_eq!(rig.pending().len(), 4, "the call filed no ask of its own");
+    assert!(rig.poll().is_empty());
+    rig.assert_not_launched();
+    rig.monitor
+        .approve_pending(&id, ApprovalChoice::Session)
+        .unwrap();
+    let reply = rig.replies(1).remove(0);
+    assert_eq!(reply["request_id"], "r");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["data"]["argv"], json!(["hi"]));
+}
+
+#[test]
+fn a_call_parked_on_a_start_ask_times_out_or_cancels_and_leaves_the_start_ask_open() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.approval_timeout = Duration::from_millis(50);
+    rig.ask_at_start().unwrap();
+    let id = rig.ask_for("start.echo");
+    assert!(rig
+        .submit("slow", "start.echo", json!({"word": "x"}))
+        .is_empty());
+    let parked = Instant::now();
+    let reply = rig.replies(1).remove(0);
+    assert!(parked.elapsed() >= Duration::from_millis(50));
+    assert_eq!(code_of(&reply), "approval_timeout", "{reply}");
+    assert!(
+        rig.is_open(&id),
+        "a timed-out call leaves the start ask open"
+    );
+
+    rig.approval_timeout = Duration::from_secs(60);
+    assert!(rig
+        .submit("gone", "start.echo", json!({"word": "x"}))
+        .is_empty());
+    assert_eq!(code_of(&rig.cancel("gone")[0]), "cancelled");
+    assert!(
+        rig.is_open(&id),
+        "a cancelled call leaves the start ask open"
+    );
+    assert_eq!(rig.pending().len(), 4);
+    rig.assert_not_launched();
+}
+
+#[test]
+fn relaunch_retires_every_start_ask_and_parked_call() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let asks: Vec<String> = rig
+        .pending()
+        .into_iter()
+        .map(|p| p.pending_request_id)
+        .collect();
+    assert_eq!(asks.len(), 4);
+    assert!(rig
+        .submit("r", "start.echo", json!({"word": "x"}))
+        .is_empty());
+    rig.retire();
+    assert!(!rig.service.has_work());
+    for ask in &asks {
+        rig.assert_retired(ask);
+        assert!(!is_start_ask(ask), "the host set forgets it");
+    }
+    assert!(rig.poll().is_empty());
+    rig.assert_not_launched();
+}
+
+#[test]
+fn a_special_file_in_the_plugin_folder_refuses_start_with_a_named_error() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    let fifo = rig.plugin_dir.join("pipe");
+    let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    // A stall would block a test thread forever; watch it from here.
+    let dir = rig.plugin_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::app::package::content_digest(&dir).map_err(|e| e.to_string()));
+    });
+    let digest = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hashing the plugin folder stalled on a FIFO");
+    let error = digest.expect_err("a FIFO is not package content");
+    assert!(error.contains("pipe"), "{error}");
+    let (code, message) = rig
+        .ask_at_start()
+        .expect_err("start refuses its operations");
+    assert_eq!(code, "package_invalid");
+    assert!(message.contains("not a regular file"), "{message}");
+    assert!(rig.pending().is_empty());
+    rig.assert_not_launched();
 }

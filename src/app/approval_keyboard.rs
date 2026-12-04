@@ -312,10 +312,15 @@ impl PlexiApp {
             {
                 Some(ApprovalChoice::DenyAlways)
             }
+            // A start ask names no call, so its narrowest allow is the session.
             Some((egui::Key::A, egui::Modifiers::NONE))
                 if !self.approval_keyboard.confirm_always =>
             {
-                Some(ApprovalChoice::Once)
+                Some(if crate::host::cli_ops::service::is_start_ask(&id) {
+                    ApprovalChoice::Session
+                } else {
+                    ApprovalChoice::Once
+                })
             }
             Some((egui::Key::S, egui::Modifiers::NONE))
                 if !self.approval_keyboard.confirm_always
@@ -336,6 +341,7 @@ impl PlexiApp {
             if matches!(
                 choice,
                 ApprovalChoice::Once
+                    | ApprovalChoice::Session
                     | ApprovalChoice::AllowTool
                     | ApprovalChoice::Deny
                     | ApprovalChoice::DenyAlways
@@ -469,6 +475,16 @@ impl PlexiApp {
                 self.approval_keyboard.last_error = Some((id.to_string(), error));
             }
         }
+    }
+
+    /// Test hook: the focused request has been shown long enough to decide.
+    /// Returns the focused request.
+    #[cfg(test)]
+    pub(crate) fn arm_approval_keyboard_for_test(&mut self) -> Option<String> {
+        self.approval_keyboard
+            .guard
+            .backdate(crate::broker::consent::ARM_DELAY * 2);
+        self.approval_keyboard.id.clone()
     }
 
     // The nonmodal banner is painted once, alongside the other desktop banners.

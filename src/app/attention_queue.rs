@@ -339,6 +339,19 @@ fn cli_operation_ask_options() -> Vec<QueueOption> {
     options
 }
 
+/// Choices for an operation a plugin asked for when it started (stint 2044).
+/// No once: the ask names no call. The narrowest allow leads, so Enter
+/// picks it.
+fn cli_operation_start_ask_options() -> Vec<QueueOption> {
+    let mut options = cli_operation_ask_options();
+    options[0] = QueueOption {
+        key: "allow_session".to_string(),
+        label: "Allow until Plexi quits".to_string(),
+        recommended: true,
+    };
+    options
+}
+
 #[derive(Debug, Default)]
 #[allow(dead_code)]
 pub struct AttentionQueueState {
@@ -870,6 +883,10 @@ impl PlexiApp {
                         outside_dashboard_ask_options()
                     } else if pending.tool == "pane.send" {
                         pane_send_ask_options()
+                    } else if is_cli_operation
+                        && crate::host::cli_ops::service::is_start_ask(&req_id)
+                    {
+                        cli_operation_start_ask_options()
                     } else if is_cli_operation {
                         cli_operation_ask_options()
                     } else if is_secret_folder {

@@ -1666,6 +1666,9 @@ pub struct LivePythonPane {
     /// Approved one-shot CLI operations this pane requested (stint 1175).
     /// Dropped with the pane, which kills every running program.
     cli_ops: crate::host::cli_ops::service::CliOpService,
+    /// This guest's declared operations were asked for (stint 2044). Cleared
+    /// by a relaunch, so the new guest asks again.
+    cli_start_asked: bool,
     /// Host-established `(pane_id, context_id)` from `set_pipe_owner`. Used only
     /// to route approval prompts; no grant binds to it.
     pane_owner: Option<(u64, u64)>,
@@ -3424,6 +3427,7 @@ impl LivePythonPane {
                 crate::config::config_dir().join("pipes"),
             ),
             cli_ops: crate::host::cli_ops::service::CliOpService::default(),
+            cli_start_asked: false,
             pane_owner: None,
             consent: consent::PaneConsent::for_profile(),
             capability_guard: Default::default(),
@@ -3982,7 +3986,7 @@ impl LivePythonPane {
     fn drain_runtime_with_budget(&mut self, mut budget: usize) -> usize {
         self.drain_state_save_results();
         self.poll_consent();
-        self.poll_cli_operations();
+        self.service_cli_operations();
         while let Ok(completion) = self.ai_rx.try_recv() {
             self.deliver_ai_completion(completion);
         }
@@ -4202,6 +4206,8 @@ impl LivePythonPane {
     }
 
     fn stop_with_error(&mut self, error: String) {
+        // A failed guest never drains again: nothing may wait on its asks.
+        self.retire_cli_operations("guest failed");
         self.error = Some(error);
         self.failures.reloading = false;
         self.stop_frame_scheduler();
@@ -6092,6 +6098,13 @@ impl LivePythonPane {
     }
 
     fn handle_cli_operation(&mut self, message: &Value) {
+        if self.runtime.is_finished() {
+            log::info!(
+                "plugin::{}: cli_operation from an exited guest dropped",
+                self.plugin_id
+            );
+            return;
+        }
         let replies = self.with_cli_service(|service, who, env| service.submit(who, env, message));
         for reply in replies {
             self.send_to_runtime(&reply);
@@ -6111,8 +6124,33 @@ impl LivePythonPane {
         }
     }
 
-    /// Advance parked and running operations. Runs from `drain_runtime`, so it
-    /// is serviced from `App::logic` and `background_tick` alike.
+    /// Runs from `drain_runtime`, so it is serviced from `App::logic` and
+    /// `background_tick` alike. A guest that has exited is seen first: its
+    /// asks and calls are retired and nothing of it is polled again. Otherwise
+    /// its declared operations are asked for once the pane owner is known
+    /// (the asks carry the pane id), then parked and running calls advance.
+    fn service_cli_operations(&mut self) {
+        if self.runtime.is_finished() {
+            self.retire_cli_operations("guest exited");
+            return;
+        }
+        if !self.cli_start_asked && self.pane_owner.is_some() {
+            self.cli_start_asked = true;
+            // A refused start is logged by the service; each call then
+            // meets the same refusal for itself.
+            let _ = self.with_cli_service(|service, who, env| service.ask_at_start(who, env));
+        }
+        self.poll_cli_operations();
+    }
+
+    /// Retire every ask and call of this guest's operations.
+    fn retire_cli_operations(&mut self, reason: &str) {
+        if self.cli_ops.holds_asks() {
+            self.with_cli_service(|service, who, env| service.retire(who, env, reason));
+        }
+    }
+
+    /// Advance parked and running operations.
     fn poll_cli_operations(&mut self) {
         if !self.cli_ops.has_work() {
             return;
@@ -7078,6 +7116,7 @@ impl LivePythonPane {
         };
         intake_ready
             || self.cli_ops.has_work()
+            || (self.runtime.is_finished() && self.cli_ops.holds_asks())
             || self.ai_inflight > 0
             || !self.pending_commands.is_empty()
             || (self.error.is_none()
@@ -7372,12 +7411,12 @@ impl LivePythonPane {
         let old_runtime = std::mem::replace(&mut self.runtime, runtime);
         drop(old_runtime);
         // The restarted guest knows none of these request ids: kill what is
-        // running and forget what is waiting for approval.
+        // running and forget what is waiting for approval, and retire the old
+        // guest's start asks. The new guest asks for itself.
         // Every entry that leaves the service retires its ask, so an empty
         // service owns no open ask.
-        if self.cli_ops.has_work() {
-            self.with_cli_service(|service, who, env| service.retire(who, env));
-        }
+        self.retire_cli_operations("runtime relaunched");
+        self.cli_start_asked = false;
         self.retire_consent_asks();
         // The old guest's pipe registrations end with it; the host retires
         // the pipes themselves and tells their peers (stint 1681).
