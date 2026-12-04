@@ -330,7 +330,8 @@ pub(crate) fn route_keys(
         if navigation {
             // Movement walks visible rows only. Left and Right follow the
             // VS Code tree: fold or unfold a parent in place, otherwise move
-            // to the parent or the first child. Enter never folds.
+            // to the parent or the first child. Enter toggles a parent's fold
+            // below.
             let outline = selections.outline(&node.key, list);
             let visible = outline.visible_items();
             let at = selected.and_then(|item| visible.iter().position(|&shown| shown == item));
@@ -382,9 +383,23 @@ pub(crate) fn route_keys(
             log::info!("plugin UI list key refused: pane={pane} key={key_name} selection input in the same frame");
             continue;
         }
-        let Some(item) = selected.map(|index| &list.items[index]) else {
+        let Some(index) = selected else {
             continue;
         };
+        let item = &list.items[index];
+        // Enter on a row with children toggles its fold and activates
+        // nothing; Enter on a leaf activates its first action (stint 2033).
+        if key == Key::Enter && shortcut.is_none() {
+            if let Some(folded) = selections.outline(&node.key, list).folded(index) {
+                selections.set_folded(&node.key, FoldKey::Item(item.key.clone()), !folded);
+                log::info!(
+                    "plugin UI list Enter toggled a fold: pane={pane} list={} folded={}",
+                    crate::host::guest_text::shown(&node.key),
+                    !folded
+                );
+                continue;
+            }
+        }
         let activation = if let Some((name, action)) = shortcut {
             Some(TargetedAction {
                 epoch,

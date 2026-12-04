@@ -1502,8 +1502,8 @@ when the row is still too narrow the host drops badges from the right.
 
 ``children`` are ``ListItem`` rows drawn indented beneath this one. Keys
 are unique across every depth. ``folded`` folds the item the first time it
-appears; after that the host owns folding (Left/Right, ``h``/``l``, the
-fold mark) and keeps it by key across refreshes.
+appears; after that the host owns folding (Left/Right, ``h``/``l``, Enter,
+the fold mark) and keeps it by key across refreshes.
 
 ### `ListGroup`
 
@@ -1547,7 +1547,8 @@ selection and keyboard movement. Items nest through ``ListItem.children``;
 pass ``groups=[ListGroup(...)]`` instead of ``items`` to draw them under
 named headers. Left/Right and ``h``/``l`` fold and unfold, and are not
 available as ``shortcuts``. ``initial_selection`` seeds a new list.
-Clicking a row selects it. Enter on a row invokes its first action.
+Clicking a row selects it. Enter on a row with children folds or unfolds
+it; Enter on any other row invokes its first action.
 ``on_selection_change`` receives a ``UiValueChange`` with the selected
 item key as its value (empty when cleared). Activating a named item
 action separately delivers ``UiAction`` with ``node_key``, ``item_key``,

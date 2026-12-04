@@ -1218,11 +1218,25 @@ fn outline_folding_hides_descendants_and_movement_skips_them_in_both_runtimes() 
         press_outline_key(&mut h, pane, egui::Key::K, "Selection: c");
         press_outline_key(&mut h, pane, egui::Key::K, "Selection: b1");
         press_outline_key(&mut h, pane, egui::Key::Home, "Selection: a");
+        // Ian's ruling (stint 2033): Enter on a row with children toggles its
+        // fold and activates nothing; Enter on a leaf activates it.
         h.harness().key_press(egui::Key::Enter);
         h.step();
-        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
-        assert!(h.pane_has_label(pane, "Task A1"), "Enter activates a parent and never folds it");
-        assert!(h.pane_has_label(pane, "Task A2"));
+        wait_for_outline_row(&mut h, pane, "Task A2", false);
+        assert!(!h.pane_has_label(pane, "Task A1"), "Enter folds an open parent");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A2", true);
+        assert!(h.pane_has_label(pane, "Selection: a"), "folding by Enter keeps the selection");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a1");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", true);
+        assert!(h.pane_has_label(pane, "Activations: "), "native={native}: a parent never activates on Enter");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a1x");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a1x");
         assert!(!h.pane_has_label(pane, "Activations: unexpected raw key"), "native={native}");
     }
 }

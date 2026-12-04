@@ -593,8 +593,9 @@ fn b_selected_then_folded_away(handler: bool) -> (UiTree, UiTree) {
     (shown, folded)
 }
 
-/// Enter on the focused row after the refresh, before any repaint.
-fn enter_after_fold_refresh(handler: bool) -> Vec<String> {
+/// Enter on the focused row after the refresh, before any repaint: the
+/// activated item keys, and whether N is folded afterwards.
+fn enter_after_fold_refresh(handler: bool) -> (Vec<String>, Option<bool>) {
     use crate::host::wasm_view::list_input::{route_keys, ListKeyInput};
     let ctx = new_ctx();
     let lists = ListSelections::default();
@@ -612,24 +613,31 @@ fn enter_after_fold_refresh(handler: bool) -> Vec<String> {
         }],
         egui::Modifiers::NONE,
     );
-    route_keys(&folded, &lists, focused, 0, 0, &mut input, &ctx)
+    let keys = route_keys(&folded, &lists, focused, 0, 0, &mut input, &ctx)
         .expect("the list owns focus")
         .into_iter()
         .filter_map(|input| match input {
             ListKeyInput::Action(action) => Some(action.item_key().to_owned()),
             _ => None,
         })
-        .collect()
+        .collect();
+    let UiNodeData::SelectList(list) = &folded.nodes[1].data else {
+        panic!("node 1 is the list");
+    };
+    let n = list.items.iter().position(|item| item.key == "n");
+    (keys, n.and_then(|n| lists.outline("tasks", list).folded(n)))
 }
 
 #[test]
-fn enter_after_a_refresh_folds_the_selection_away_activates_the_lifted_row_without_a_selection_handler() {
+fn enter_after_a_refresh_folds_the_selection_away_unfolds_the_lifted_parent_without_a_selection_handler() {
     let with_handler = enter_after_fold_refresh(true);
     let without_handler = enter_after_fold_refresh(false);
-    assert_eq!(with_handler, ["n"], "the selection lands on the visible ancestor");
+    // The selection lands on the visible ancestor N, a parent, so Enter
+    // unfolds it (stint 2033) and never activates the hidden B.
+    assert_eq!(with_handler, (Vec::new(), Some(false)), "Enter unfolds the lifted parent");
     assert_eq!(
         without_handler, with_handler,
-        "a list with no selection handler activates the same lifted row, never the hidden one"
+        "a list with no selection handler acts on the same lifted row, never the hidden one"
     );
 }
 
