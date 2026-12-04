@@ -7168,6 +7168,15 @@ impl PlexiApp {
                     if let crate::host::pane::ViewRuntime::Python(python) = &mut app.runtime {
                         python.service_external_io(ctx);
                     }
+                    // A guest covered by an overlay is not drained; one that
+                    // exited or failed still gives up its operation asks.
+                    let mut covered = app.overlay_replaced.as_deref_mut();
+                    while let Some(crate::host::pane::Pane::View(view)) = covered {
+                        if let crate::host::pane::ViewRuntime::Python(python) = &mut view.runtime {
+                            python.retire_cli_operations_if_gone();
+                        }
+                        covered = view.overlay_replaced.as_deref_mut();
+                    }
                 }
             }
         }

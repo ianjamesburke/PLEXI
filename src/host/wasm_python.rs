@@ -6098,9 +6098,9 @@ impl LivePythonPane {
     }
 
     fn handle_cli_operation(&mut self, message: &Value) {
-        if self.runtime.is_finished() {
+        if self.runtime.is_finished() || self.error.is_some() {
             log::info!(
-                "plugin::{}: cli_operation from an exited guest dropped",
+                "plugin::{}: cli_operation from an exited or failed guest dropped",
                 self.plugin_id
             );
             return;
@@ -6117,8 +6117,7 @@ impl LivePythonPane {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let replies =
-            self.with_cli_service(|service, who, env| service.cancel(who, env, &request_id));
+        let replies = self.cli_ops.cancel(&request_id);
         for reply in replies {
             self.send_to_runtime(&reply);
         }
@@ -6134,6 +6133,11 @@ impl LivePythonPane {
             self.retire_cli_operations("guest exited");
             return;
         }
+        // A failed guest's asks were retired when it failed; it asks nothing
+        // more and nothing of it resumes.
+        if self.error.is_some() {
+            return;
+        }
         if !self.cli_start_asked && self.pane_owner.is_some() {
             self.cli_start_asked = true;
             // A refused start is logged by the service; each call then
@@ -6145,8 +6149,16 @@ impl LivePythonPane {
 
     /// Retire every ask and call of this guest's operations.
     fn retire_cli_operations(&mut self, reason: &str) {
-        if self.cli_ops.holds_asks() {
-            self.with_cli_service(|service, who, env| service.retire(who, env, reason));
+        self.cli_ops.retire(reason);
+    }
+
+    /// Retire the operations of a guest that exited or failed. For a pane
+    /// that is not drained, such as one covered by an overlay.
+    pub(crate) fn retire_cli_operations_if_gone(&mut self) {
+        if self.runtime.is_finished() {
+            self.retire_cli_operations("guest exited");
+        } else if self.error.is_some() {
+            self.retire_cli_operations("guest failed");
         }
     }
 
@@ -7351,6 +7363,11 @@ impl LivePythonPane {
     /// of the runtime. Compiled out of non-test builds.
     #[cfg(test)]
     pub(crate) fn relaunch_for_test(&mut self) -> Result<(), WasmPythonError> {
+        let declared = crate::app::registry::PluginCapabilities {
+            capabilities: self.config.declared_capabilities.clone(),
+            allowed_hosts: self.config.allowed_hosts.clone(),
+            ..Default::default()
+        };
         let admitted = crate::host::plugin_admission::AdmittedPlugin::with_basis_for_test(
             &self.plugin_id,
             crate::app::registry::ManifestType::Python,
@@ -7358,15 +7375,17 @@ impl LivePythonPane {
             &self.config.entry,
             self.origin.basis(),
         );
-        self.relaunch(admitted)
+        self.relaunch(admitted, &declared)
     }
 
     /// Restart this pane's guest from its files. The permit must name this
     /// pane's own plugin and root; the entry comes from it, so an edited
-    /// manifest entry runs the file that was just resolved.
+    /// manifest entry runs the file that was just resolved, and `declared`
+    /// is what the admitted manifest declares.
     pub(crate) fn relaunch(
         &mut self,
         admitted: crate::host::plugin_admission::AdmittedPlugin<'_>,
+        declared: &crate::app::registry::PluginCapabilities,
     ) -> Result<(), WasmPythonError> {
         if admitted.kind() != crate::app::registry::ManifestType::Python
             || admitted.owner() != self.origin.owner()
@@ -7380,6 +7399,20 @@ impl LivePythonPane {
             )));
         }
         let start = admitted.commit();
+        // The launch set only narrows here: a capability added by the
+        // reload is granted when the pane is next opened.
+        self.config.declared_capabilities = declared.capabilities.clone();
+        self.config
+            .capabilities
+            .retain(|capability| declared.capabilities.contains(capability));
+        self.config
+            .allowed_hosts
+            .retain(|host| declared.allowed_hosts.contains(host));
+        log::info!(
+            "plugin::{}: relaunch declares {}",
+            self.plugin_id,
+            guest_text::shown_list(&self.config.declared_capabilities)
+        );
         let origin = start.origin.clone();
         self.config.module_name = origin
             .entry()
@@ -15424,7 +15457,13 @@ default = true
         );
 
         // Re-admitted as a folder copy: trust does not survive the reload.
-        pane.relaunch(permit(Basis::TrustedFolder))
+        let declared = crate::app::registry::resolve_plugin_dir(&dir)
+            .expect("resolve")
+            .installed
+            .expect("manifest")
+            .manifest
+            .capabilities;
+        pane.relaunch(permit(Basis::TrustedFolder), &declared)
             .expect("relaunch as a folder copy");
         assert_eq!(pane.permission_ui(), PermissionUiTrust::Untrusted);
         assert!(seeded_entry_ids(&pane).is_empty());
@@ -15433,7 +15472,7 @@ default = true
         assert_eq!(rows(&monitor), before, "a folder copy cannot decide");
 
         // Re-admitted as the bundled copy: trust returns with the new guest.
-        pane.relaunch(permit(Basis::Bundled))
+        pane.relaunch(permit(Basis::Bundled), &declared)
             .expect("relaunch bundled");
         assert_eq!(
             pane.permission_ui(),

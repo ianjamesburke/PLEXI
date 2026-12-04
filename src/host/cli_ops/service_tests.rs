@@ -354,12 +354,12 @@ impl Rig {
     }
 
     fn cancel(&mut self, request: &str) -> Vec<Value> {
-        self.with_env(|service, who, env| service.cancel(who, env, request))
+        self.service.cancel(request)
     }
 
     /// What a runtime relaunch does to the pane's service.
     fn retire(&mut self) {
-        self.with_env(|service, who, env| service.retire(who, env, "runtime relaunched"));
+        self.service.retire("runtime relaunched");
     }
 
     /// The asked operation is no longer approvable: its ask is gone, it is
@@ -1482,13 +1482,25 @@ fn every_declared_operation_is_asked_for_together_at_start() {
         4,
         "one ask per declared operation: {pending:?}"
     );
+    let mut asked: Vec<(String, String)> = pending
+        .iter()
+        .map(|p| {
+            let resource = p.resource_id.clone().unwrap_or_default();
+            let operation = resource.split('#').next().unwrap_or_default().to_string();
+            (operation, p.tool.clone())
+        })
+        .collect();
+    asked.sort();
     assert_eq!(
-        pending.iter().filter(|p| p.tool == "cli.op.read").count(),
-        3
-    );
-    assert_eq!(
-        pending.iter().filter(|p| p.tool == "cli.op.mutate").count(),
-        1
+        asked,
+        [
+            ("start.echo", "cli.op.read"),
+            ("start.list", "cli.op.read"),
+            ("start.set", "cli.op.mutate"),
+            ("start.show", "cli.op.read"),
+        ]
+        .map(|(o, t)| (o.to_string(), t.to_string())),
+        "each declared operation, asked once with its own mode"
     );
     for ask in &pending {
         assert!(is_start_ask(&ask.pending_request_id), "{ask:?}");
@@ -1504,7 +1516,8 @@ fn every_declared_operation_is_asked_for_together_at_start() {
         "{:?}",
         logs.lines()
     );
-    // A second start while they are open files nothing new.
+    // A second start of the same instance while they are open files nothing
+    // new: the broker hands back the same asks.
     let again = rig.ask_at_start().unwrap();
     assert_eq!((again.asked, again.waiting), (0, 4));
     assert_eq!(rig.pending().len(), 4);
@@ -1513,7 +1526,10 @@ fn every_declared_operation_is_asked_for_together_at_start() {
 #[test]
 fn a_thirty_day_answer_on_a_start_ask_writes_the_row_a_call_time_ask_writes() {
     let mut rig = Rig::with_manifest(START_MANIFEST);
-    // The call-time ask, unchanged from alpha.
+    // The call-time ask, unchanged from alpha. The broker's clock is pinned so
+    // each expiry can be checked to the second.
+    let now = crate::platform::clock::now_secs() as i64;
+    rig.monitor.set_now_for_test(now);
     assert!(rig
         .submit("call", "start.echo", json!({"word": "a"}))
         .is_empty());
@@ -1530,15 +1546,31 @@ fn a_thirty_day_answer_on_a_start_ask_writes_the_row_a_call_time_ask_writes() {
         .unwrap();
     let start_row = rig.grant_row("start.echo");
     let start_audit = rig.grant_audit(&start_row.grant_id);
+    // Both last exactly 30 days from the decision.
+    for row in [&call_row, &start_row] {
+        assert_eq!(
+            row.expires_at,
+            Some(now + crate::broker::gate::ALWAYS_TTL_SECS),
+            "{row:?}"
+        );
+    }
     let same = |mut row: crate::broker::GrantRecord| {
         row.grant_id.clear();
         row.args_fingerprint.clear();
         row.created_at = 0;
-        row.expires_at = row.expires_at.map(|_| 0);
         row
     };
     assert_eq!(same(start_row.clone()), same(call_row.clone()));
-    assert!(start_row.args_unbound && start_row.expires_at.is_some());
+    assert!(start_row.args_unbound);
+    let allow_rows = |rig: &Rig| {
+        rig.monitor
+            .grant_store()
+            .records()
+            .iter()
+            .filter(|row| row.decision == crate::broker::Decision::Allow)
+            .count()
+    };
+    assert_eq!(allow_rows(&rig), 1, "the start answer wrote one row");
     // Every audit field apart from the ids and the argument fingerprint.
     let fact = |fact: crate::broker::gate::AuditFact| {
         (
@@ -1600,9 +1632,11 @@ fn until_plexi_quits_on_a_start_ask_is_gone_after_restart_and_never_stored() {
         crate::broker::GrantDuration::Session,
         "{row:?}"
     );
-    let stored =
-        std::fs::read_to_string(rig.profile.path().join("grants.toml")).unwrap_or_default();
-    assert!(!stored.contains("start.echo#"), "{stored}");
+    match std::fs::read_to_string(rig.profile.path().join("grants.toml")) {
+        Ok(stored) => assert!(!stored.contains("start.echo#"), "{stored}"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("grants.toml could not be read: {error}"),
+    }
 
     rig.service = CliOpService::default();
     rig.monitor = PermissionMonitor::reload_for_test(rig.profile.path());
@@ -1712,4 +1746,122 @@ fn a_special_file_in_the_plugin_folder_refuses_start_with_a_named_error() {
     assert!(message.contains("not a regular file"), "{message}");
     assert!(rig.pending().is_empty());
     rig.assert_not_launched();
+}
+
+// ---- Stint 2044 review round ----
+
+/// R1: the service's own teardown retires every ask it filed.
+#[test]
+fn dropping_the_service_retires_its_start_asks_and_parked_calls() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let asks: Vec<String> = rig
+        .pending()
+        .into_iter()
+        .map(|p| p.pending_request_id)
+        .collect();
+    assert_eq!(asks.len(), 4);
+    // A call-time ask of its own, beside the start asks: its start ask was
+    // denied, so the call asks for itself.
+    let denied = rig.ask_for("start.list");
+    rig.monitor
+        .approve_pending(&denied, ApprovalChoice::Deny)
+        .unwrap();
+    assert!(rig.submit("own", "start.list", json!({})).is_empty());
+    let own = rig.ask_for("start.list");
+    drop(std::mem::take(&mut rig.service));
+    for ask in asks.iter().filter(|id| **id != denied) {
+        rig.assert_retired(ask);
+        assert!(!is_start_ask(ask));
+    }
+    rig.assert_retired(&own);
+    assert!(rig.pending().is_empty());
+    rig.assert_not_launched();
+}
+
+/// R6: an instance on the same pane id (an overlay over the instance that
+/// filed them) is handed the same asks by the broker and owns none of them.
+#[test]
+fn an_instance_sharing_a_pane_id_cannot_retire_the_other_instances_asks() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let asks: Vec<String> = rig
+        .pending()
+        .into_iter()
+        .map(|p| p.pending_request_id)
+        .collect();
+    let covered = std::mem::take(&mut rig.service);
+    let shared = rig.ask_at_start().unwrap();
+    assert_eq!((shared.asked, shared.waiting), (0, 4), "{shared:?}");
+    // Its call on an operation without slots times out and is cancelled.
+    rig.approval_timeout = Duration::from_millis(50);
+    assert!(rig.submit("t", "start.list", json!({})).is_empty());
+    assert_eq!(code_of(&rig.replies(1)[0]), "approval_timeout");
+    rig.retire();
+    drop(std::mem::take(&mut rig.service));
+    for ask in &asks {
+        assert!(
+            rig.is_open(ask),
+            "{ask} still belongs to the covered instance"
+        );
+        assert!(is_start_ask(ask));
+    }
+    rig.service = covered;
+    rig.retire();
+    for ask in &asks {
+        rig.assert_retired(ask);
+    }
+}
+
+/// R6 (a): another pane files and owns its own asks.
+#[test]
+fn another_pane_files_its_own_start_asks() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let first = std::mem::take(&mut rig.service);
+    rig.who.pane_id = 5;
+    let second = rig.ask_at_start().unwrap();
+    assert_eq!(second.asked, 4, "{second:?}");
+    assert_eq!(rig.pending().len(), 8);
+    drop(first);
+    assert_eq!(rig.pending().len(), 4, "the first pane's asks went with it");
+    assert!(rig.pending().iter().all(|p| p.instance_id == Some(5)));
+}
+
+/// R7: a call is checked against its declaration and values before the
+/// package is hashed, and a plugin that declares nothing hashes nothing.
+#[test]
+fn invalid_calls_and_empty_declarations_never_hash_the_package() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    // Hashing would refuse this folder, so a hash shows as package_invalid.
+    let fifo = std::ffi::CString::new(rig.plugin_dir.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let unknown = rig.submit("u", "start.nope", json!({}));
+    assert_eq!(code_of(&unknown[0]), "unknown_operation", "{}", unknown[0]);
+    let bad = rig.submit("b", "start.echo", json!({"word": 7}));
+    assert_eq!(code_of(&bad[0]), "invalid_argument", "{}", bad[0]);
+    let start = MANIFEST.find("[plugin]").unwrap();
+    std::fs::write(
+        rig.plugin_dir.join("manifest.toml"),
+        format!("schema_version = 2\n\n{}", &MANIFEST[start..]),
+    )
+    .unwrap();
+    assert_eq!(rig.ask_at_start(), Ok(StartAsks::default()));
+}
+
+/// R8: a refused start logs the manifest's own text escaped and bounded.
+#[test]
+fn a_refused_start_logs_plugin_text_on_one_bounded_line() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    let junk = format!("{}\n\u{1b}[31m = \"", "x".repeat(5000));
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), &junk).unwrap();
+    let logs = crate::testing::test_log::capture();
+    assert!(rig.ask_at_start().is_err());
+    let line = logs
+        .lines()
+        .into_iter()
+        .find(|l| l.contains("refused its operations at start"))
+        .expect("the refusal is logged");
+    assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line:?}");
+    assert!(line.chars().count() < 3 * crate::host::guest_text::MAX_LINE_CHARS);
 }

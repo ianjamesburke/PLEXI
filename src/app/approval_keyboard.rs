@@ -291,15 +291,18 @@ impl PlexiApp {
             }
             _ => None,
         });
+        // A start ask's keys are its card's choices; A opens the card.
+        let start_ask = crate::host::cli_ops::service::is_start_ask(&id);
         let choice = match key {
             Some((egui::Key::Escape, egui::Modifiers::NONE)) => {
                 self.leave_approval();
                 return KeyDisposition::Consumed;
             }
             Some((egui::Key::A, egui::Modifiers::SHIFT))
-                if pending
-                    .as_ref()
-                    .is_some_and(|r| ApprovalChoice::DenyAlways.allowed_for(&r.owner)) =>
+                if !start_ask
+                    && pending
+                        .as_ref()
+                        .is_some_and(|r| ApprovalChoice::DenyAlways.allowed_for(&r.owner)) =>
             {
                 self.approval_keyboard.confirm_always = true;
                 // Require a second deliberate press after another arm interval.
@@ -312,18 +315,23 @@ impl PlexiApp {
             {
                 Some(ApprovalChoice::DenyAlways)
             }
-            // A start ask names no call, so its narrowest allow is the session.
+            Some((egui::Key::A, egui::Modifiers::NONE)) if start_ask => {
+                self.approval_keyboard
+                    .held_decision_keys
+                    .insert(egui::Key::A);
+                self.leave_approval();
+                let opened = self.open_decision_overlay_for_ask(&id);
+                log::info!("approval: A on start ask id={id} opened its card={opened}");
+                return KeyDisposition::Consumed;
+            }
             Some((egui::Key::A, egui::Modifiers::NONE))
                 if !self.approval_keyboard.confirm_always =>
             {
-                Some(if crate::host::cli_ops::service::is_start_ask(&id) {
-                    ApprovalChoice::Session
-                } else {
-                    ApprovalChoice::Once
-                })
+                Some(ApprovalChoice::Once)
             }
             Some((egui::Key::S, egui::Modifiers::NONE))
                 if !self.approval_keyboard.confirm_always
+                    && !start_ask
                     && pending.as_ref().is_some_and(|r| {
                         r.allow_tool && ApprovalChoice::AllowTool.allowed_for(&r.owner)
                     }) =>
@@ -341,7 +349,6 @@ impl PlexiApp {
             if matches!(
                 choice,
                 ApprovalChoice::Once
-                    | ApprovalChoice::Session
                     | ApprovalChoice::AllowTool
                     | ApprovalChoice::Deny
                     | ApprovalChoice::DenyAlways

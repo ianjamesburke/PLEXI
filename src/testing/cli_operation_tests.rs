@@ -642,7 +642,8 @@ default = true
 "#;
 
 /// `args[0]` picks the start: "idle" makes no call; "call" and "exit" make
-/// one echo call, and after a moment "exit" ends the guest.
+/// one echo call, and after a moment "exit" ends the guest. "exit-at-init"
+/// makes no call and ends the guest as soon as it starts.
 const START_PY: &str = r#"import os
 from plexi_sdk.effects import CliOperation, SetTimer, SetTitle
 from plexi_sdk.events import TimerFired
@@ -654,8 +655,10 @@ END = ""
 def init(size, args):
     global END
     END = args[0] if args else "idle"
+    if END == "exit-at-init":
+        os._exit(0)
     out = [SetTitle("cliop:start")]
-    if END != "idle":
+    if END in ("call", "exit"):
         out.append(CliOperation(request_id="r1", operation_id="start.echo", values={"word": "hi"}))
     if END == "exit":
         out.append(SetTimer(id=1, delay_ms=1500))
@@ -685,9 +688,10 @@ fn a_plugin_with_four_operations_has_four_asks_pending_right_after_it_starts() {
     let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
     let logs = crate::testing::test_log::capture();
     let pane = e2e.launch("idle");
-    e2e.until(pane, false, "four asks at start", |_, _| {
-        start_asks(pane).len() == 4
-    });
+    // The first pass that services the pane files them, before the guest
+    // has said anything.
+    e2e.h.run_frames(1);
+    assert_eq!(start_asks(pane).len(), 4, "asked in the first pass");
     e2e.h.run_frames(5);
     let pending: Vec<_> = E2e::pending()
         .into_iter()
@@ -737,6 +741,7 @@ fn a_start_ask_offers_no_allow_once_and_the_keyboard_allows_until_quit() {
         );
     }
 
+    let logs = crate::testing::test_log::capture();
     e2e.h.app.focus_approval();
     let focused = e2e
         .h
@@ -744,11 +749,47 @@ fn a_start_ask_offers_no_allow_once_and_the_keyboard_allows_until_quit() {
         .arm_approval_keyboard_for_test()
         .expect("the keyboard is on an ask");
     assert!(asks.contains(&focused));
+    // The card offers plain Deny only: no permanent deny from the keyboard.
+    e2e.h.press_key(egui::Key::A, egui::Modifiers::SHIFT);
+    // Let A go, so the next A is a fresh press rather than a repeat.
+    e2e.h.frame(egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+        ..Default::default()
+    });
+    e2e.h.app.arm_approval_keyboard_for_test();
+    e2e.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(E2e::monitor().approval_resolution(&focused), None);
+    assert!(E2e::monitor().host_records().pending_id(&focused).is_some());
+    // A grants nothing while the card is not shown: it opens the card.
+    assert!(e2e.h.app.attention_queue.decision_overlay.is_none());
+    e2e.h.app.focus_approval();
+    let focused = e2e.h.app.arm_approval_keyboard_for_test().unwrap();
     e2e.h.press_key(egui::Key::A, egui::Modifiers::NONE);
+    assert_eq!(E2e::monitor().approval_resolution(&focused), None);
+    assert_eq!(
+        e2e.h
+            .app
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .map(|overlay| overlay.ask_id.clone()),
+        Some(focused.clone()),
+        "A opened the start ask's card: {:?}",
+        logs.lines()
+    );
+    // The card's first choice, picked on the card, allows until Plexi quits.
+    e2e.h.run_frames(2);
+    e2e.h.app.arm_decision_overlay_for_test();
+    e2e.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
     assert_eq!(
         E2e::monitor().approval_resolution(&focused),
-        Some(ApprovalChoice::Session),
-        "A on a start ask is not Allow once"
+        Some(ApprovalChoice::Session)
     );
 }
 
@@ -901,4 +942,236 @@ fn a_start_ask_renders_in_the_decision_overlay_for_visual_review() {
         e2e.h.render_png(&path).expect("render the start ask");
         eprintln!("SCREENSHOT {}", path.display());
     }
+}
+
+// ---- Stint 2044 review round ----
+
+impl E2e {
+    /// Open `plugin_dir` over the focused pane, in its slot.
+    fn launch_overlay(&mut self, plugin_dir: &std::path::Path, plan: &str) -> u64 {
+        self.h
+            .app
+            .trust_plugin_path_for_test(&plugin_dir.to_string_lossy());
+        self.h
+            .app
+            .launch_view_by_path_with_layout(
+                &plugin_dir.to_string_lossy(),
+                Some("overlay".to_string()),
+                Some(self.workspace.clone()),
+                &[plan.to_string()],
+            )
+            .expect("launch the overlay")
+            .expect("the overlay has a pane")
+    }
+
+    fn manifest_id(&self, pane: u64) -> Option<String> {
+        self.h
+            .app
+            .windows
+            .iter()
+            .find_map(|w| w.panes.get(&pane))
+            .and_then(Pane::as_view)
+            .map(|view| view.manifest_id.clone())
+    }
+
+    fn python(&mut self, pane: u64) -> &mut crate::host::wasm_python::LivePythonPane {
+        let view = self
+            .h
+            .app
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane))
+            .and_then(Pane::as_view_mut)
+            .expect("python pane");
+        match &mut view.runtime {
+            ViewRuntime::Python(py) => py,
+            _ => panic!("pane {pane} is not a Python pane"),
+        }
+    }
+}
+
+fn plugin_asks(actor: &str) -> Vec<String> {
+    E2e::pending()
+        .into_iter()
+        .filter(|p| p.actor_id == actor)
+        .map(|p| p.pending_request_id)
+        .collect()
+}
+
+fn assert_retired_and_unanswerable(ids: &[String]) {
+    let monitor = E2e::monitor();
+    for id in ids {
+        assert!(
+            monitor.host_records().pending_id(id).is_none(),
+            "{id} is gone"
+        );
+        assert_eq!(
+            monitor
+                .host_records()
+                .question(id)
+                .and_then(|r| r.resolution),
+            Some(NeedsYouResolution::Retired),
+            "{id}"
+        );
+        assert!(monitor.approve_pending(id, ApprovalChoice::Always).is_err());
+    }
+}
+
+/// R1: closing a focused Python overlay retires the asks it filed at start;
+/// none becomes an ordinary card, and a later instance gets nothing from them.
+#[test]
+fn closing_a_focused_overlay_retires_its_start_asks() {
+    let mut e2e = E2e::new(true);
+    let covered = e2e.launch("[]");
+    e2e.until(covered, false, "the covered plugin's asks", |_, _| {
+        plugin_asks("cliop-e2e").len() == 2
+    });
+    let start_dir = e2e.other_plugin("unused");
+    std::fs::write(start_dir.join("manifest.toml"), START_MANIFEST).unwrap();
+    std::fs::write(start_dir.join("main.py"), START_PY).unwrap();
+    let overlay = e2e.launch_overlay(&start_dir, "idle");
+    assert_eq!(overlay, covered, "the overlay takes the focused slot");
+    e2e.until(overlay, false, "the overlay's asks", |_, _| {
+        plugin_asks("cliop-start").len() == 4
+    });
+    let asks = plugin_asks("cliop-start");
+    let covered_asks = plugin_asks("cliop-e2e");
+
+    e2e.h.app.close_focused();
+    e2e.h.run_frames(2);
+    assert_eq!(
+        e2e.manifest_id(covered).as_deref(),
+        Some("cliop-e2e"),
+        "restored"
+    );
+    assert_retired_and_unanswerable(&asks);
+    e2e.h.app.sync_attention_queue();
+    assert!(
+        e2e.h
+            .app
+            .attention_queue
+            .items
+            .iter()
+            .all(|bar| !asks.contains(&bar.id)),
+        "no retired ask is an ordinary card"
+    );
+    for id in &covered_asks {
+        assert!(
+            E2e::monitor().host_records().pending_id(id).is_some(),
+            "the covered plugin keeps its own asks"
+        );
+    }
+    let later = e2e.launch_from(&start_dir, "idle");
+    e2e.until(later, false, "a later instance's own asks", |_, _| {
+        start_asks(later).len() == 4
+    });
+    assert!(start_asks(later).iter().all(|id| !asks.contains(id)));
+    assert!(e2e.launches().is_empty());
+}
+
+/// R2: a guest that exits while an overlay covers it leaves no ask, and
+/// nothing has to uncover it first.
+#[test]
+fn a_guest_that_exits_while_covered_leaves_no_start_ask() {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let logs = crate::testing::test_log::capture();
+    let pane = e2e.launch("exit-at-init");
+    // Asks are filed in the pass that sends init, so the guest ends after
+    // its asks are open and is covered before any pass sees it end.
+    e2e.until(pane, false, "four asks at start", |_, _| {
+        start_asks(pane).len() == 4
+    });
+    let asks = start_asks(pane);
+    let cover = e2e.other_plugin("cliop-cover");
+    assert_eq!(e2e.launch_overlay(&cover, "[]"), pane);
+    e2e.until(pane, false, "the covered guest's asks retired", |_, _| {
+        asks.iter()
+            .all(|id| E2e::monitor().host_records().pending_id(id).is_none())
+    });
+    assert_eq!(
+        e2e.manifest_id(pane).as_deref(),
+        Some("cliop-cover"),
+        "still covered"
+    );
+    assert_retired_and_unanswerable(&asks);
+    assert!(
+        logs.lines()
+            .iter()
+            .any(|l| l.contains("retired 4 start ask(s): guest exited")),
+        "{:?}",
+        logs.lines()
+    );
+}
+
+/// R3: a guest marked failed files no start asks and submits no call, even
+/// while its thread runs on and its messages are still drained.
+#[test]
+fn a_failed_guest_files_no_start_asks_and_submits_no_call() {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let logs = crate::testing::test_log::capture();
+    // Failed before its first pass: nothing is ever asked at start.
+    let early = e2e.launch("idle");
+    e2e.python(early)
+        .fail_for_test("failed before its first pass");
+    for _ in 0..10 {
+        e2e.python(early).poll_runtime_state();
+    }
+    assert!(start_asks(early).is_empty(), "{:?}", E2e::pending());
+    // Failed once init is out: the guest's call still arrives and is drained,
+    // but it is never submitted.
+    let late = e2e.launch("call");
+    e2e.until(late, false, "init sent", |_, _| {
+        logs.lines()
+            .iter()
+            .any(|l| l.contains("plugin::cliop-start: sending Python init"))
+    });
+    e2e.python(late).fail_for_test("failed after init");
+    let start = Instant::now();
+    while e2e.title(late).as_deref() != Some("cliop:start") {
+        e2e.python(late).poll_runtime_state();
+        assert!(
+            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(30)),
+            "the guest's init effects never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..10 {
+        e2e.python(late).poll_runtime_state();
+    }
+    assert!(
+        plugin_asks("cliop-start").is_empty(),
+        "{:?}",
+        E2e::pending()
+    );
+    assert!(
+        logs.lines()
+            .iter()
+            .all(|l| !l.contains("cli_ops: submit plugin=cliop-start")),
+        "{:?}",
+        logs.lines()
+    );
+}
+
+/// R4: a relaunch reads the capabilities the plugin declares now. A plugin
+/// that dropped `cli.operations` files no start asks after its reload.
+#[test]
+fn a_relaunch_after_dropping_cli_operations_files_no_start_asks() {
+    let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+    let pane = e2e.launch("idle");
+    e2e.until(pane, false, "four asks at start", |_, _| {
+        start_asks(pane).len() == 4
+    });
+    let asks = start_asks(pane);
+    std::fs::write(
+        e2e.plugin_dir.join("manifest.toml"),
+        START_MANIFEST.replace(
+            r#"capabilities = ["cli.operations", "timer"]"#,
+            r#"capabilities = ["timer"]"#,
+        ),
+    )
+    .unwrap();
+    assert!(e2e.h.app.reload_view_pane(pane, "test"), "relaunch");
+    assert_retired_and_unanswerable(&asks);
+    e2e.h.run_frames(10);
+    assert!(start_asks(pane).is_empty(), "{:?}", E2e::pending());
 }

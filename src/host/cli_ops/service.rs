@@ -71,7 +71,7 @@ pub struct PaneIdentity {
 
 /// Host-owned configuration of one service call, injectable for tests.
 pub struct Env<'a> {
-    pub monitor: &'a PermissionMonitor,
+    pub monitor: &'a Arc<PermissionMonitor>,
     pub search_dirs: &'a [PathBuf],
     pub seal_base: &'a Path,
     pub wake: &'a Wake,
@@ -183,6 +183,19 @@ struct Entry {
 pub struct CliOpService {
     entries: Vec<Entry>,
     start_asks: Vec<StartAsk>,
+    /// Asks this service filed, the only ones it may retire. The broker hands
+    /// an instance on the same pane id the open ask another instance filed;
+    /// that ask stays its filer's.
+    owned: std::collections::HashSet<String>,
+    /// Where its asks live, kept from the first one filed so teardown can
+    /// retire them without an `Env`.
+    filed_in: Option<FiledIn>,
+}
+
+struct FiledIn {
+    monitor: Arc<PermissionMonitor>,
+    plugin_id: String,
+    pane_id: u64,
 }
 
 /// The one host set of start-ask ids. The attention queue and the approval
@@ -200,12 +213,11 @@ pub(crate) fn is_start_ask(pending_id: &str) -> bool {
     start_ask_ids().contains(pending_id)
 }
 
+/// Every way a service goes away (pane close, overlay restore, relaunch,
+/// exit) drops it, so teardown retires what it filed here, in one place.
 impl Drop for CliOpService {
     fn drop(&mut self) {
-        let mut ids = start_ask_ids();
-        for ask in &self.start_asks {
-            ids.remove(&ask.pending_id);
-        }
+        self.retire_all("its pane's service ended");
     }
 }
 
@@ -279,9 +291,9 @@ pub struct StartAsks {
 impl CliOpService {
     /// File one ordinary ask for every declared operation with no standing
     /// answer, all in one pass, with no values: the same request a call makes
-    /// apart from `"values": {}`. Gated as [`Self::submit`] is. An operation
-    /// this plugin already has an open ask for in the workspace is not asked
-    /// again. `Err` refuses every operation: the package cannot be read.
+    /// apart from `"values": {}`. Gated as [`Self::submit`] is; a plugin that
+    /// declares nothing hashes nothing. `Err` refuses every operation: the
+    /// package cannot be read.
     pub fn ask_at_start(
         &mut self,
         who: &PaneIdentity,
@@ -290,48 +302,62 @@ impl CliOpService {
         if !env.enabled || !who.has_capability {
             return Ok(StartAsks::default());
         }
-        let package = self.package(who).inspect_err(|(code, message)| {
+        let refused = |(code, message): &(&'static str, String)| {
             log::info!(
-                "cli_ops: plugin={} refused its operations at start {code}: {message}",
-                who.plugin_id
+                "cli_ops: plugin={} refused its operations at start {code}: {}",
+                crate::host::guest_text::shown(&who.plugin_id),
+                crate::host::guest_text::bound_line(
+                    message,
+                    crate::host::guest_text::MAX_LINE_CHARS
+                )
+                .0
             )
-        })?;
-        let open = env
-            .monitor
-            .records_for(&principal(who))
-            .pending_in_workspace(&package.workspace);
+        };
+        let decls = self.declared(who).inspect_err(refused)?;
+        if decls.is_empty() {
+            return Ok(StartAsks::default());
+        }
+        let package = self.package(who, decls).inspect_err(refused)?;
         let mut counts = StartAsks::default();
         for decl in &package.decls {
             let bound = match self.bind(env, &package, decl) {
                 Ok(bound) => bound,
                 Err((code, message)) => {
                     log::info!(
-                        "cli_ops: plugin={} operation={} not asked at start {code}: {message}",
-                        who.plugin_id,
-                        decl.id
+                        "cli_ops: plugin={} operation={} not asked at start {code}: {}",
+                        crate::host::guest_text::shown(&who.plugin_id),
+                        crate::host::guest_text::shown(&decl.id),
+                        crate::host::guest_text::bound_line(
+                            &message,
+                            crate::host::guest_text::MAX_LINE_CHARS
+                        )
+                        .0
                     );
                     counts.unavailable += 1;
                     continue;
                 }
             };
-            let (tool, resource) = (bound.tool(), bound.resource());
-            if open
-                .iter()
-                .any(|p| p.tool == tool && p.resource_id.as_deref() == Some(&resource))
-            {
-                counts.waiting += 1;
-                continue;
-            }
             let call_id = format!("cliop_start_{}", uuid::Uuid::new_v4().simple());
-            match self.admit(who, env, &call_id, &bound, &Map::new()) {
+            match self.file(who, env, &call_id, &bound, &Map::new()) {
                 Admission::Proceed { .. } => counts.allowed += 1,
                 Admission::Denied { .. } => counts.denied += 1,
+                // Already this service's start ask, or another instance on
+                // this pane id filed it: it waits there.
+                Admission::Required { pending_request_id }
+                    if !self.owned.contains(&pending_request_id)
+                        || self
+                            .start_asks
+                            .iter()
+                            .any(|ask| ask.pending_id == pending_request_id) =>
+                {
+                    counts.waiting += 1
+                }
                 Admission::Required { pending_request_id } => {
                     start_ask_ids().insert(pending_request_id.clone());
                     self.start_asks.push(StartAsk {
                         pending_id: pending_request_id,
-                        tool,
-                        resource,
+                        tool: bound.tool(),
+                        resource: bound.resource(),
                     });
                     counts.asked += 1;
                 }
@@ -339,7 +365,7 @@ impl CliOpService {
         }
         log::info!(
             "cli_ops: plugin={} asked {} operation(s) at start, {} already allowed, {} already waiting, {} denied, {} unavailable",
-            who.plugin_id,
+            crate::host::guest_text::shown(&who.plugin_id),
             counts.asked,
             counts.allowed,
             counts.waiting,
@@ -474,7 +500,7 @@ impl CliOpService {
 
     /// Cancel one request. A parked request fails now; a running one is killed
     /// and replies `cancelled` from [`Self::poll`].
-    pub fn cancel(&mut self, who: &PaneIdentity, env: &Env<'_>, request_id: &str) -> Vec<Value> {
+    pub fn cancel(&mut self, request_id: &str) -> Vec<Value> {
         let Some(index) = self.entries.iter().position(|e| e.request_id == request_id) else {
             log::info!(
                 "cli_ops: cancel for unknown request={request_id} ignored",
@@ -495,7 +521,7 @@ impl CliOpService {
                     code::CANCELLED,
                     "cancelled before approval",
                 );
-                self.retire_asks(who, env, vec![entry], "cancelled");
+                self.retire_asks(vec![entry], "cancelled");
                 vec![reply]
             }
         }
@@ -504,9 +530,14 @@ impl CliOpService {
     /// Forget every request: the guest that issued them is gone (its runtime
     /// was relaunched, exited or failed). Running operations are killed with
     /// their entries, and every parked ask and start ask is retired.
-    pub fn retire(&mut self, who: &PaneIdentity, env: &Env<'_>, reason: &str) {
+    pub fn retire(&mut self, reason: &str) {
+        self.retire_all(reason);
+    }
+
+    /// Retire every ask this service owns, parked calls' and start asks'.
+    fn retire_all(&mut self, reason: &str) {
         let entries = std::mem::take(&mut self.entries);
-        self.retire_asks(who, env, entries, reason);
+        self.retire_asks(entries, reason);
         let starts = std::mem::take(&mut self.start_asks);
         if starts.is_empty() {
             return;
@@ -521,14 +552,27 @@ impl CliOpService {
                 })
                 .collect()
         };
+        self.retire_owned(ids, "start", reason);
+    }
+
+    /// Retire `ids` in the broker. Only asks this service owns are touched.
+    fn retire_owned(&mut self, ids: Vec<String>, kind: &str, reason: &str) {
+        let ids: Vec<String> = ids.into_iter().filter(|id| self.owned.remove(id)).collect();
+        let Some(filed) = self.filed_in.as_ref().filter(|_| !ids.is_empty()) else {
+            return;
+        };
         log::info!(
-            "cli_ops: plugin={} pane={} retired {} start ask(s): {reason}",
-            who.plugin_id,
-            who.pane_id,
+            "cli_ops: plugin={} pane={} retired {} {kind} ask(s): {reason}",
+            crate::host::guest_text::shown(&filed.plugin_id),
+            filed.pane_id,
             ids.len()
         );
-        env.monitor
-            .records_for(&principal(who))
+        filed
+            .monitor
+            .records_for(&crate::broker::principal::Principal::plugin_in_pane(
+                &filed.plugin_id,
+                filed.pane_id,
+            ))
             .retire_pending(&ids);
     }
 
@@ -538,7 +582,7 @@ impl CliOpService {
     /// entry still waits on stays open: the broker files one ask for identical
     /// requests from one pane. A start ask belongs to the start, not to the
     /// call parked on it, and stays open until [`Self::retire`].
-    fn retire_asks(&self, who: &PaneIdentity, env: &Env<'_>, left: Vec<Entry>, reason: &str) {
+    fn retire_asks(&mut self, left: Vec<Entry>, reason: &str) {
         let mut ids: Vec<String> = Vec::new();
         for entry in left {
             if let Stage::Parked { pending_id, .. } = entry.stage {
@@ -550,21 +594,7 @@ impl CliOpService {
                 }
             }
         }
-        if ids.is_empty() {
-            return;
-        }
-        log::info!(
-            "cli_ops: plugin={} pane={} retired {} operation ask(s): {reason}",
-            who.plugin_id,
-            who.pane_id,
-            ids.len()
-        );
-        env.monitor
-            .records_for(&crate::broker::principal::Principal::plugin_in_pane(
-                &who.plugin_id,
-                who.pane_id,
-            ))
-            .retire_pending(&ids);
+        self.retire_owned(ids, "operation", reason);
     }
 
     /// Advance parked and running requests. Safe to call every pass.
@@ -654,14 +684,14 @@ impl CliOpService {
                 }
             }
         }
-        self.retire_asks(who, env, timed_out, "approval timed out");
+        self.retire_asks(timed_out, "approval timed out");
         replies
     }
 
     /// The only path to a launch: validate, bind, admit, audit, consume, seal,
     /// verify, spawn. Each early return launches nothing.
     fn admit_and_launch(
-        &self,
+        &mut self,
         who: &PaneIdentity,
         env: &Env<'_>,
         request_id: &str,
@@ -686,7 +716,7 @@ impl CliOpService {
             return Ok(Step::Park(pending_id));
         }
         let call_id = format!("cliop_{request_id}_{}", uuid::Uuid::new_v4().simple());
-        match self.admit(who, env, &call_id, &admitted.bound, &admitted.values) {
+        match self.file(who, env, &call_id, &admitted.bound, &admitted.values) {
             Admission::Denied { code: why } => Err(fail(
                 code::DENIED,
                 format!("denied by permission policy ({why})"),
@@ -777,6 +807,38 @@ impl CliOpService {
             .map(|ask| ask.pending_id.clone())
     }
 
+    /// [`Self::admit`], owning the ask when it is a new one. An ask that was
+    /// already open and is not this service's belongs to the instance that
+    /// filed it.
+    fn file(
+        &mut self,
+        who: &PaneIdentity,
+        env: &Env<'_>,
+        call_id: &str,
+        bound: &Bound,
+        values: &Map<String, Value>,
+    ) -> Admission {
+        let open: std::collections::HashSet<String> = env
+            .monitor
+            .records_for(&principal(who))
+            .pending()
+            .into_iter()
+            .map(|p| p.pending_request_id)
+            .collect();
+        let admission = self.admit(who, env, call_id, bound, values);
+        if let Admission::Required { pending_request_id } = &admission {
+            if !open.contains(pending_request_id) {
+                self.owned.insert(pending_request_id.clone());
+            }
+            self.filed_in.get_or_insert_with(|| FiledIn {
+                monitor: Arc::clone(env.monitor),
+                plugin_id: who.plugin_id.clone(),
+                pane_id: who.pane_id,
+            });
+        }
+        admission
+    }
+
     /// Admit one request for `bound` with `values`. A start ask and a call
     /// build it the same way; only the values and the call id differ.
     fn admit(
@@ -845,19 +907,22 @@ impl CliOpService {
         operation_id: &str,
         values: &Map<String, Value>,
     ) -> Result<Admitted, (&'static str, String)> {
-        let package = self.package(who)?;
-        let decl = package
-            .decls
+        let decls = self.declared(who)?;
+        let decl = decls
             .iter()
             .find(|d| d.id == operation_id)
+            .cloned()
             .ok_or_else(|| {
                 (
                     code::UNKNOWN_OPERATION,
                     format!("the package declares no operation '{operation_id}'"),
                 )
             })?;
+        // The request is checked against its declaration before the package
+        // is hashed.
         let argv_check = decl.build_argv(values).map_err(|e| arg_failure(&e))?;
-        let bound = self.bind(env, &package, decl)?;
+        let package = self.package(who, decls)?;
+        let bound = self.bind(env, &package, &decl)?;
         Ok(Admitted {
             bound,
             values: values.clone(),
@@ -865,9 +930,12 @@ impl CliOpService {
         })
     }
 
-    /// The package as it is now: definition, plugin identity, install state,
-    /// content digest and workspace. Shared by calls and the start.
-    fn package(&self, who: &PaneIdentity) -> Result<Package, (&'static str, String)> {
+    /// The declared operations as they are now, after every check short of
+    /// hashing: plugin identity, definition and install state.
+    fn declared(
+        &self,
+        who: &PaneIdentity,
+    ) -> Result<Vec<CliOperationDecl>, (&'static str, String)> {
         if !super::plugin_id_is_path_safe(&who.plugin_id) {
             return Err((
                 code::PACKAGE_INVALID,
@@ -913,10 +981,19 @@ impl CliOpService {
                     .to_string(),
             ));
         }
+        Ok(manifest.cli_operations)
+    }
+
+    /// The package `decls` came from, with its content digest and workspace.
+    fn package(
+        &self,
+        who: &PaneIdentity,
+        decls: Vec<CliOperationDecl>,
+    ) -> Result<Package, (&'static str, String)> {
         let digest = crate::app::package::content_digest(&who.plugin_dir)
             .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
         Ok(Package {
-            decls: manifest.cli_operations,
+            decls,
             digest,
             workspace: crate::platform::path::canonical_or_self(&who.workspace_root),
         })
