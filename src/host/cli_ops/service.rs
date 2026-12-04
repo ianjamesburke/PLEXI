@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,9 @@ use super::exec::{
 pub const MAX_OUTSTANDING_PER_PANE: usize = 2;
 /// Programs running at once across every pane.
 pub const MAX_RUNNING_GLOBAL: usize = 8;
+/// How long an operation ask that is not on the plugin's card waits for a
+/// person before the call fails. A call on the card waits with no clock.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_IN_ERROR: usize = 512;
 const MAX_REQUEST_ID_LEN: usize = 128;
 
@@ -46,6 +49,7 @@ pub mod code {
     pub const EXECUTABLE_MISSING: &str = "executable_missing";
     pub const EXECUTABLE_MISMATCH: &str = "executable_mismatch";
     pub const DENIED: &str = "denied";
+    pub const APPROVAL_TIMEOUT: &str = "approval_timeout";
     pub const AUDIT_FAILED: &str = "audit_failed";
     pub const LAUNCH_FAILED: &str = "launch_failed";
     pub const TIMEOUT: &str = "timeout";
@@ -79,6 +83,8 @@ pub struct Env<'a> {
     pub wake: &'a Wake,
     pub enabled: bool,
     pub experiment_message: &'a str,
+    /// How long an ask that is not on the card waits ([`APPROVAL_TIMEOUT`]).
+    pub approval_timeout: Duration,
 }
 
 struct Admitted {
@@ -132,12 +138,14 @@ impl Drop for RunningSlot {
 }
 
 enum Stage {
-    /// Waiting on the plugin's consent card, with no clock: the card lives
-    /// as long as the pane that waits on it (stint 2034).
+    /// Waiting on a person. On the plugin's consent card there is no clock:
+    /// the card lives as long as its waiters (stint 2034). Any other ask
+    /// fails the call at `deadline`.
     Parked {
         pending_id: String,
         /// Set when parked on the plugin's card: this call waits on it.
         waiter: Option<CardWaiter>,
+        deadline: Option<Instant>,
     },
     Running(Box<Running>),
 }
@@ -308,7 +316,7 @@ impl CliOpService {
                     request_id: request_id.to_string(),
                     operation_id: operation_id.to_string(),
                     values,
-                    stage: Stage::Parked { pending_id, waiter },
+                    stage: parked(env, pending_id, waiter),
                     generation: who.runtime_generation,
                 });
                 Vec::new()
@@ -413,12 +421,14 @@ impl CliOpService {
     /// Advance parked and running requests. Safe to call every pass.
     pub fn poll(&mut self, who: &PaneIdentity, env: &Env<'_>) -> Vec<Value> {
         let mut replies = Vec::new();
+        let mut timed_out = Vec::new();
         let mut index = 0;
         while index < self.entries.len() {
             // A card replaced by a different set: wait on its successor.
             if let Stage::Parked {
                 pending_id,
                 waiter: Some(_),
+                ..
             } = &mut self.entries[index].stage
             {
                 match env.monitor.card_successor(pending_id) {
@@ -435,20 +445,26 @@ impl CliOpService {
                 Stage::Parked {
                     pending_id,
                     waiter: Some(_),
+                    ..
                 } if env.monitor.card_successor(pending_id) == Some(CardNext::Settled) => {
                     Some(Resolved::Decided)
                 }
                 // The id is the host's own admission result, and a card's
                 // first line may belong to the plugin rather than this pane.
-                Stage::Parked { pending_id, .. } => {
-                    match env.monitor.approval_resolution(pending_id) {
-                        Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
-                            Some(Resolved::Denied)
-                        }
-                        Some(_) => Some(Resolved::Decided),
-                        None => None,
+                Stage::Parked {
+                    pending_id,
+                    deadline,
+                    ..
+                } => match env.monitor.approval_resolution(pending_id) {
+                    Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
+                        Some(Resolved::Denied)
                     }
-                }
+                    Some(_) => Some(Resolved::Decided),
+                    None if deadline.is_some_and(|at| Instant::now() >= at) => {
+                        Some(Resolved::TimedOut)
+                    }
+                    None => None,
+                },
             };
             let Some(resolved) = finished else {
                 index += 1;
@@ -480,6 +496,15 @@ impl CliOpService {
                     code::DENIED,
                     "the approval was denied",
                 )),
+                Resolved::TimedOut => {
+                    replies.push(failure(
+                        &entry.request_id,
+                        &entry.operation_id,
+                        code::APPROVAL_TIMEOUT,
+                        "no decision was made in time",
+                    ));
+                    timed_out.push(entry);
+                }
                 Resolved::Decided if entry.generation != who.runtime_generation => {
                     log::info!(
                         "cli_ops: plugin={} request={} dropped: asked by runtime {}, now {}",
@@ -504,9 +529,7 @@ impl CliOpService {
                             replies.push(reply);
                             None
                         }
-                        Ok(Step::Park(pending_id, waiter)) => {
-                            Some(Stage::Parked { pending_id, waiter })
-                        }
+                        Ok(Step::Park(pending_id, waiter)) => Some(parked(env, pending_id, waiter)),
                         Ok(Step::Run(running)) => Some(Stage::Running(running)),
                     };
                     if let Some(stage) = next {
@@ -516,6 +539,7 @@ impl CliOpService {
                 }
             }
         }
+        self.retire_asks(who, env, timed_out, "approval timed out");
         replies
     }
 
@@ -818,7 +842,20 @@ enum Step {
 enum Resolved {
     Outcome(Outcome),
     Denied,
+    TimedOut,
     Decided,
+}
+
+/// A parked call: on the card with no clock, else until the ask times out.
+fn parked(env: &Env<'_>, pending_id: String, waiter: Option<CardWaiter>) -> Stage {
+    let deadline = waiter
+        .is_none()
+        .then(|| Instant::now() + env.approval_timeout);
+    Stage::Parked {
+        pending_id,
+        waiter,
+        deadline,
+    }
 }
 
 fn is_registry_install(plugin_dir: &Path) -> bool {

@@ -6690,11 +6690,36 @@ impl PermissionMonitor {
         }
         use super::principal::GrantLifetime;
         let lifetime = entry.owner.grant_lifetime();
+        // Validated before filing: a prompt the decision could never apply
+        // is never put to the person.
+        let standing = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| is_standing_place(&row.binding));
+        match (standing, requested) {
+            (Some(true), Some(choice)) if choice != ApprovalChoice::Forever => {
+                return PermissionMutation::Rejected {
+                    entry_id: id.to_string(),
+                    error: "this is allowed with no expiry or denied, never for a time".to_string(),
+                };
+            }
+            (Some(false) | None, Some(ApprovalChoice::Forever)) => {
+                return PermissionMutation::Rejected {
+                    entry_id: id.to_string(),
+                    error: "allow always is offered only on a plugin's consent card".to_string(),
+                };
+            }
+            _ => {}
+        }
         let duration = match requested {
             Some(ApprovalChoice::ThirtyDays) if lifetime == GrantLifetime::Session => {
                 ApprovalChoice::Session
             }
             Some(choice) => choice,
+            None if standing == Some(true) => ApprovalChoice::Forever,
             None if self.pending_exists(id) => ApprovalChoice::Once,
             None if lifetime.standing_duration() == GrantDuration::Session => ApprovalChoice::Session,
             None => ApprovalChoice::ThirtyDays,

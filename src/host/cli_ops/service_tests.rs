@@ -315,6 +315,7 @@ impl Rig {
             wake: &w,
             enabled: self.enabled,
             experiment_message: message_text,
+            approval_timeout: crate::host::cli_ops::service::APPROVAL_TIMEOUT,
         };
         f(&mut self.service, &self.who, &env)
     }

@@ -309,6 +309,53 @@ fn f2_a_permission_change_request_cannot_widen_a_card() {
     assert!(Rig::rows().is_empty());
 }
 
+/// R16: a permission change is validated before it is filed. A 30-day
+/// widening of an ordinary load ask, which the broker could never approve,
+/// is refused at once and files no Needs-you prompt.
+#[test]
+fn r16_a_widen_the_broker_could_never_approve_is_refused_before_filing() {
+    let rig = Rig::new();
+    let plugins = crate::platform::path::canonical_or_self(rig.plugin_dir.parent().unwrap());
+    let principal = Principal::plugin(ID.to_string(), None);
+    let Admission::Required { pending_request_id } = Rig::monitor().admit(AdmitRequest {
+        call_id: "",
+        tool: crate::host::plugin_admission::LOAD_INSTALLED_TOOL,
+        input_json: "{}",
+        principal: &principal,
+        actor_scope: ActorScope::User,
+        trust_origin: "host",
+        workspace_root: &plugins,
+        context_id: 0,
+        package_id: "",
+        instance_id: 0,
+        target_type: TargetType::Package,
+    }) else {
+        panic!("an ordinary load ask")
+    };
+    let caller = PermissionCaller {
+        owner: RecordOwner::Host("human".into()),
+        revoke_scope: RevokeScope::Own,
+    };
+    let outcome = Rig::monitor().mutate_entry_for(
+        &pending_request_id,
+        "allow",
+        &caller,
+        Some(ApprovalChoice::ThirtyDays),
+    );
+    assert!(
+        matches!(outcome, PermissionMutation::Rejected { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        Rig::monitor()
+            .host_records()
+            .open()
+            .iter()
+            .all(|row| row.kind != crate::broker::gate::NeedsYouKind::PermissionChange),
+        "no prompt that could never be approved"
+    );
+}
+
 /// F3: an ask whose tool is named like the card is an ordinary ask: no card
 /// choices, and no Forever from the broker.
 #[test]
