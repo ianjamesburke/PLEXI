@@ -66,6 +66,9 @@ pub struct PaneIdentity {
     pub context_id: u64,
     /// Manifest membership of `cli.operations`. Necessary, never sufficient.
     pub has_capability: bool,
+    /// Which run of the pane's guest this is. A call runs only under the
+    /// runtime that asked for it.
+    pub runtime_generation: u64,
 }
 
 /// Host-owned configuration of one service call, injectable for tests.
@@ -144,6 +147,8 @@ struct Entry {
     operation_id: String,
     values: Map<String, Value>,
     stage: Stage,
+    /// The runtime generation that asked.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -304,6 +309,7 @@ impl CliOpService {
                     operation_id: operation_id.to_string(),
                     values,
                     stage: Stage::Parked { pending_id, waiter },
+                    generation: who.runtime_generation,
                 });
                 Vec::new()
             }
@@ -313,6 +319,7 @@ impl CliOpService {
                     operation_id: operation_id.to_string(),
                     values,
                     stage: Stage::Running(running),
+                    generation: who.runtime_generation,
                 });
                 Vec::new()
             }
@@ -352,9 +359,11 @@ impl CliOpService {
     /// Forget every request: the guest that issued them is gone (its runtime
     /// was relaunched). Running operations are killed with their entries, and
     /// every parked ask is retired.
-    pub fn retire(&mut self, who: &PaneIdentity, env: &Env<'_>) {
+    /// End every call: the guest that asked is gone (`reason`: it exited,
+    /// failed or was relaunched). Nothing parked can run after this.
+    pub fn retire(&mut self, who: &PaneIdentity, env: &Env<'_>, reason: &str) {
         let entries = std::mem::take(&mut self.entries);
-        self.retire_asks(who, env, entries, "runtime relaunched");
+        self.retire_asks(who, env, entries, reason);
     }
 
     /// The one exit for entries whose request will never be decided (cancel,
@@ -471,6 +480,15 @@ impl CliOpService {
                     code::DENIED,
                     "the approval was denied",
                 )),
+                Resolved::Decided if entry.generation != who.runtime_generation => {
+                    log::info!(
+                        "cli_ops: plugin={} request={} dropped: asked by runtime {}, now {}",
+                        who.plugin_id,
+                        entry.request_id,
+                        entry.generation,
+                        who.runtime_generation
+                    );
+                }
                 Resolved::Decided => {
                     // The decision changes grants, not facts: re-derive every
                     // binding from the package and executable as they are now,

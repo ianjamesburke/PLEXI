@@ -253,6 +253,7 @@ impl Rig {
             pane_id: 4,
             context_id: 9,
             has_capability: true,
+            runtime_generation: 0,
         };
         Self {
             seal_base: root.path().join("sealed"),
@@ -341,7 +342,7 @@ impl Rig {
 
     /// What a runtime relaunch does to the pane's service.
     fn retire(&mut self) {
-        self.with_env(|service, who, env| service.retire(who, env));
+        self.with_env(|service, who, env| service.retire(who, env, "runtime relaunched"));
     }
 
     fn replies(&mut self, n: usize) -> Vec<Value> {
@@ -631,6 +632,37 @@ fn an_unanswered_card_waits_past_120_seconds_and_still_runs_on_allow() {
     rig.decide(ApprovalChoice::ThirtyDays);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["ok"], json!(true), "{reply}");
+}
+
+/// Review R9: a call parked under one runtime never runs under another.
+/// Allowing the card after the guest that asked has gone launches nothing,
+/// and the call is dropped rather than replied to a guest that never asked.
+#[test]
+fn a_parked_call_from_an_earlier_runtime_never_runs() {
+    let mut rig = Rig::new();
+    assert!(rig
+        .submit("old", "fixture.echo", json!({"word": "x"}))
+        .is_empty());
+    rig.who.runtime_generation += 1;
+    rig.decide(ApprovalChoice::ThirtyDays);
+    for _ in 0..5 {
+        assert!(rig.poll().is_empty(), "nothing replies to the new guest");
+    }
+    rig.assert_not_launched();
+    assert!(!rig.service.has_work(), "the call is gone");
+}
+
+/// Review R9: a guest that exits or fails retires its parked calls: the call
+/// leaves the service and no later Allow can launch it.
+#[test]
+fn a_guest_that_exits_retires_its_parked_calls() {
+    let mut rig = Rig::new();
+    assert!(rig
+        .submit("gone", "fixture.echo", json!({"word": "x"}))
+        .is_empty());
+    rig.with_env(|service, who, env| service.retire(who, env, "guest exited"));
+    assert!(!rig.service.has_work());
+    rig.assert_not_launched();
 }
 
 // ---- Done-When 2: zero-launch negatives ----

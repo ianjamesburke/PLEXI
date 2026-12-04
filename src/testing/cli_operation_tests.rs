@@ -434,7 +434,8 @@ fn revocation_of_a_remembered_operation_survives_a_restart() {
             .host_records()
             .entries()
             .iter()
-            .all(|row| !(row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL && row.kind == "allow")),
+            .all(|row| !(row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL
+                && row.kind == "allow")),
         "a revoked grant must not come back after restart"
     );
     let pane = e2e.launch(r#"[{"id":"r2","op":"fixture.echo","values":{"word":"again"}}]"#);
@@ -461,11 +462,11 @@ fn relaunch_keeps_the_plugin_card_and_siblings_share_it() {
     e2e.until(pane, false, "the other plugin's own card", |_, _| {
         E2e::pending().len() == 2
     });
-    let cards: Vec<String> = E2e::pending()
-        .into_iter()
-        .map(|p| p.actor_id)
-        .collect();
-    assert!(cards.iter().any(|a| a.starts_with("cliop-e2e-other")), "{cards:?}");
+    let cards: Vec<String> = E2e::pending().into_iter().map(|p| p.actor_id).collect();
+    assert!(
+        cards.iter().any(|a| a.starts_with("cliop-e2e-other")),
+        "{cards:?}"
+    );
 
     assert!(e2e.h.app.reload_view_pane(pane, "test"), "relaunch");
     e2e.h.run_frames(10);
@@ -484,4 +485,41 @@ fn relaunch_keeps_the_plugin_card_and_siblings_share_it() {
     }
     assert_eq!(e2e.launches().len(), 2);
     assert_eq!(E2e::pending().len(), 1, "the other plugin still waits");
+}
+
+/// Review R9: a guest that fails while its operation waits on the card never
+/// has that operation run: the call ends with the guest, so a later Allow
+/// launches nothing.
+#[test]
+fn a_failed_guest_never_runs_its_parked_operation() {
+    let mut e2e = E2e::new(true);
+    let pane = e2e.launch(ECHO_PLAN);
+    let card = e2e.wait_for_approval(pane, false);
+    {
+        let view = e2e
+            .h
+            .app
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane))
+            .and_then(Pane::as_view_mut)
+            .expect("python pane");
+        let ViewRuntime::Python(app) = &mut view.runtime else {
+            panic!("pane {pane} is not a Python pane")
+        };
+        app.fail_for_test("review R9 probe");
+    }
+    e2e.h.run_frames(5);
+    // Its only waiter is gone, so the card ended with it.
+    assert!(
+        E2e::monitor()
+            .approve_pending(&card, ApprovalChoice::Session)
+            .is_err(),
+        "the card outlived the failed guest's call"
+    );
+    for _ in 0..20 {
+        e2e.h.run_frames(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(e2e.launches().is_empty(), "the failed guest's call ran");
 }

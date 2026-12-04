@@ -1666,6 +1666,9 @@ pub struct LivePythonPane {
     /// Approved one-shot CLI operations this pane requested (stint 1175).
     /// Dropped with the pane, which kills every running program.
     cli_ops: crate::host::cli_ops::service::CliOpService,
+    /// Bumped each time the guest runtime is replaced: a CLI operation call
+    /// runs only under the runtime that asked (stint 2034).
+    runtime_generation: u64,
     /// Host-established `(pane_id, context_id)` from `set_pipe_owner`. Used only
     /// to route approval prompts; no grant binds to it.
     pane_owner: Option<(u64, u64)>,
@@ -3424,6 +3427,7 @@ impl LivePythonPane {
                 crate::config::config_dir().join("pipes"),
             ),
             cli_ops: crate::host::cli_ops::service::CliOpService::default(),
+            runtime_generation: 0,
             pane_owner: None,
             consent: consent::PaneConsent::for_profile(),
             capability_guard: Default::default(),
@@ -6034,6 +6038,7 @@ impl LivePythonPane {
             context_id,
             has_capability: self
                 .has_capability(crate::app::permissions::Capability::CliOperations.as_str()),
+            runtime_generation: self.runtime_generation,
         }
     }
 
@@ -6114,6 +6119,12 @@ impl LivePythonPane {
     /// is serviced from `App::logic` and `background_tick` alike.
     fn poll_cli_operations(&mut self) {
         if !self.cli_ops.has_work() {
+            return;
+        }
+        // A guest that exited or failed never sees a reply: what it parked
+        // ends here, so no later Allow can launch it.
+        if self.exit_reported || self.error.is_some() || self.dropped_after_fatal.is_some() {
+            self.with_cli_service(|service, who, env| service.retire(who, env, "guest exited"));
             return;
         }
         let replies = self.with_cli_service(|service, who, env| service.poll(who, env));
@@ -7370,12 +7381,15 @@ impl LivePythonPane {
         );
         let old_runtime = std::mem::replace(&mut self.runtime, runtime);
         drop(old_runtime);
+        self.runtime_generation += 1;
         // The restarted guest knows none of these request ids: kill what is
         // running and forget what is waiting for approval.
         // Every entry that leaves the service retires its ask, so an empty
         // service owns no open ask.
         if self.cli_ops.has_work() {
-            self.with_cli_service(|service, who, env| service.retire(who, env));
+            self.with_cli_service(|service, who, env| {
+                service.retire(who, env, "runtime relaunched");
+            });
         }
         self.retire_consent_asks();
         // The old guest's pipe registrations end with it; the host retires
