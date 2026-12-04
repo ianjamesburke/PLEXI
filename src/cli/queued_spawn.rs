@@ -42,7 +42,7 @@ pub(super) fn open_receipt(token: &str) -> Result<IpcStream, String> {
 
 /// How a queued outside spawn ended, as alpha reported it (Codex 3290 r4).
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SpawnOutcome {
+pub(crate) enum SpawnOutcome {
     /// The host answered: its reply (a pane id or the launch error).
     Answered(String),
     /// The request was removed before any host took it: nothing launches.
@@ -63,7 +63,7 @@ enum ReceiptRead {
 /// Wait for the host's answer. Every way the wait ends without one (the
 /// deadline, the host closing the receipt, a read error) goes through the
 /// one reconciliation of the queue file.
-pub(super) fn wait(queue_file: &Path, receipt: &mut IpcStream, timeout: Duration) -> SpawnOutcome {
+pub(crate) fn wait(queue_file: &Path, receipt: &mut IpcStream, timeout: Duration) -> SpawnOutcome {
     let mut reply = Vec::new();
     let read = read_reply(receipt, &mut reply, timeout);
     let why = match read {
@@ -102,13 +102,16 @@ fn reconcile(queue_file: &Path, receipt: &mut IpcStream, mut reply: Vec<u8>, why
 
 /// The host's whole reply, or why none arrived.
 fn read_reply(receipt: &mut IpcStream, reply: &mut Vec<u8>, timeout: Duration) -> ReceiptRead {
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Some(Instant::now() + timeout);
     let mut chunk = [0; 4096];
     loop {
         // A zero read timeout is an error, so the last poll waits a moment.
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
+        // Parked on a person, each read waits up to an hour and loops.
+        let remaining = deadline.map_or(Duration::from_secs(3600), |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
         // macOS answers EINVAL once the host has closed its end. The read
         // below then returns the buffered reply or EOF without blocking.
         match receipt.set_read_timeout(Some(remaining)) {
@@ -119,9 +122,20 @@ fn read_reply(receipt: &mut IpcStream, reply: &mut Vec<u8>, timeout: Duration) -
         match receipt.read(&mut chunk) {
             Ok(0) if reply.is_empty() => return ReceiptRead::Closed,
             Ok(0) => return ReceiptRead::Reply(String::from_utf8_lossy(reply).into_owned()),
-            Ok(read) => reply.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                reply.extend_from_slice(&chunk[..read]);
+                // The host parked the spawn on a plugin's consent card
+                // (stint 2034): wait for the decision with no deadline.
+                while reply.starts_with(crate::rpc::AWAITING_PERSON) {
+                    reply.drain(..crate::rpc::AWAITING_PERSON.len());
+                    if deadline.take().is_some() {
+                        log::info!("queued spawn: parked on a person; deadline dropped");
+                        eprintln!("{}", super::PERSON_WAIT_NOTICE);
+                    }
+                }
+            }
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return ReceiptRead::TimedOut;
                 }
             }
@@ -164,6 +178,23 @@ mod tests {
             reconcile(&queue, &mut receipt, Vec::new(), "timed out".into()),
             SpawnOutcome::Answered(r#"{"pane_id":42}"#.into())
         );
+    }
+
+    /// Stint 2034: a queued spawn the host parked on a consent card (an
+    /// outside-pane `view open`) waits past the deadline for the decision.
+    #[test]
+    fn a_queued_spawn_parked_on_a_person_outlives_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("request.json");
+        let (mut receipt, mut host) = UnixStream::pair().unwrap();
+        let host = std::thread::spawn(move || {
+            host.write_all(crate::rpc::AWAITING_PERSON).unwrap();
+            std::thread::sleep(Duration::from_millis(900));
+            host.write_all(br#"{"pane_id":42}"#).unwrap();
+        });
+        let outcome = wait(&queue, &mut receipt, Duration::from_millis(150));
+        host.join().unwrap();
+        assert_eq!(outcome, SpawnOutcome::Answered(r#"{"pane_id":42}"#.into()));
     }
 
     #[test]

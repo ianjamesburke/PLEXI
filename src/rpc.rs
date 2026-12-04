@@ -48,6 +48,13 @@ fn host_reply_streams() -> &'static StreamMap {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Reply labels the host bound as spawn receipts: a queued spawn naming one
+/// is answered (and told it waits on a person) on that stream, once.
+fn held_spawn_receipts() -> &'static Mutex<std::collections::HashSet<String>> {
+    static HELD: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
 fn client_reply_streams() -> &'static StreamMap {
     static REGISTRY: OnceLock<StreamMap> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -150,6 +157,41 @@ impl ReplyRegistry {
             Err(error) => {
                 log::warn!("rpc: person-wait signal not sent: {error}");
                 false
+            }
+        }
+    }
+
+    /// Hold `response_file`, already registered, as a spawn receipt. Done
+    /// on the socket thread before the receipt is acknowledged, so the queued
+    /// spawn written after the ack always finds it.
+    pub(crate) fn hold_spawn_receipt(response_file: &str) {
+        held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(response_file.to_string());
+    }
+
+    /// Take the held spawn receipt `response_file` for one queued spawn:
+    /// `false` when the host never bound it or it was already used.
+    pub(crate) fn take_spawn_receipt(response_file: &str) -> bool {
+        held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(response_file)
+    }
+
+    /// Release every held spawn receipt whose client has gone without
+    /// queueing its spawn.
+    pub(crate) fn release_gone_spawn_receipts() {
+        let held: Vec<String> = held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        for token in held {
+            if Self::release_if_disconnected(&token) {
+                Self::take_spawn_receipt(&token);
             }
         }
     }

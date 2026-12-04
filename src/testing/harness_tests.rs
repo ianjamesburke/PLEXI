@@ -20936,7 +20936,11 @@ fn queued_spawn_wake_bypasses_idle_throttle_while_hidden() {
     let mut h = HostHarness::new();
     let queue = crate::config::config_dir().join("spawn-queue");
     std::fs::create_dir_all(&queue).unwrap();
-    let response = crate::testing::reply::expect("wake-spawn");
+    // A receipt connection, held as the CLI's is before it queues.
+    let response = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    let (host_end, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(&response, host_end));
+    crate::rpc::ReplyRegistry::hold_spawn_receipt(&response);
     let request = queue.join("wake.json");
     std::fs::write(
         &request,
@@ -20957,7 +20961,10 @@ fn queued_spawn_wake_bypasses_idle_throttle_while_hidden() {
         !request.exists(),
         "wake must consume the queue in this logic pass"
     );
-    assert!(crate::testing::reply::json(&response)["pane_id"].as_u64().is_some());
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["pane_id"].as_u64().is_some(), "{reply}");
 }
 
 #[test]

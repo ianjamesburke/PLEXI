@@ -52,17 +52,21 @@ pub(crate) fn palette_waiter() -> CardWaiter {
     CardWaiter::Held(format!("palette-{}", uuid::Uuid::new_v4()))
 }
 
-/// The waiter a CLI open is. A request on the caller's own socket waits while
-/// that connection lives; any other (a queued spawn, whose label the host
-/// did not bind) is held until it resumes or ends.
+/// The waiter a CLI open is. A request on the caller's own socket, or a
+/// queued spawn on the receipt the host bound to it, waits while that
+/// connection lives; any other is held until it resumes or ends.
 pub(crate) fn cli_waiter(
     origin: &crate::broker::caller::RequestOrigin,
     response_file: Option<&str>,
 ) -> CardWaiter {
     match (origin, response_file) {
-        (crate::broker::caller::RequestOrigin::Socket(_), Some(token)) => {
-            CardWaiter::Reply(token.to_string())
-        }
+        // The drain passes a queued spawn only a receipt the host bound to
+        // it, once (`ReplyRegistry::take_spawn_receipt`).
+        (
+            crate::broker::caller::RequestOrigin::Socket(_)
+            | crate::broker::caller::RequestOrigin::SpawnQueue,
+            Some(token),
+        ) => CardWaiter::Reply(token.to_string()),
         _ => CardWaiter::Held(format!("cli-{}", uuid::Uuid::new_v4())),
     }
 }

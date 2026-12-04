@@ -6254,7 +6254,6 @@ impl PlexiApp {
                 // The reply stream is registered; the queue drain answers it,
                 // or releases it once its client has gone.
                 log::info!("spawn-queue: receipt connection held token={response_file:?}");
-                self.spawn_receipts.insert(response_file.clone());
             }
             plexi_protocol::HostRequest::Wake => {
                 // A wake may arrive just after the throttled idle poll. Drain
@@ -7101,8 +7100,7 @@ impl PlexiApp {
         const STALE_SPAWN_WARN_SECS: u64 = 60;
         // A CLI that opened a spawn receipt and then failed to queue its
         // request has gone; its receipt stream is released here.
-        self.spawn_receipts
-            .retain(|token| !crate::rpc::ReplyRegistry::release_if_disconnected(token));
+        crate::rpc::ReplyRegistry::release_gone_spawn_receipts();
         let queue_dir = crate::config::config_dir().join("spawn-queue");
         let Ok(entries) = std::fs::read_dir(&queue_dir) else {
             return;
@@ -7138,7 +7136,18 @@ impl PlexiApp {
                 args,
                 from_pane_id: None,
                 request_id: None,
-                response_file: val["response_file"].as_str().map(str::to_string),
+                // Only a receipt the host bound, and only once: a label the
+                // queue file merely names gets no reply stream (stint 2034).
+                response_file: val["response_file"]
+                    .as_str()
+                    .filter(|token| {
+                        let held = crate::rpc::ReplyRegistry::take_spawn_receipt(token);
+                        if !held {
+                            log::warn!("spawn-queue: reply label is not a held receipt; no reply");
+                        }
+                        held
+                    })
+                    .map(str::to_string),
                 ephemeral: val["ephemeral"].as_bool().unwrap_or(false),
                 cwd: val["cwd"].as_str().map(str::to_string),
                 no_focus: val["no_focus"].as_bool().unwrap_or(false),

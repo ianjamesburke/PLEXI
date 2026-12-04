@@ -508,39 +508,6 @@ fn f14_an_expired_return_and_a_new_workspace_mark_honestly() {
     assert!(!fresh.contains("(allowed before"), "{fresh}");
 }
 
-/// F10: a queued spawn names its own reply label, which the host never bound
-/// to it, so it waits as a held waiter and nothing is written to any stream
-/// under that label. Only a request on its own socket is told.
-#[test]
-fn f10_a_queued_spawn_cannot_signal_another_callers_stream() {
-    use std::io::Read;
-    use std::os::unix::net::UnixStream;
-    let token = format!("spawn-pane-response-{}", uuid::Uuid::new_v4());
-    let (host, mut victim) = UnixStream::pair().unwrap();
-    assert!(crate::rpc::ReplyRegistry::register(&token, host));
-    let queued = crate::app::plugin_open::cli_waiter(
-        &crate::broker::caller::RequestOrigin::SpawnQueue,
-        Some(&token),
-    );
-    assert!(matches!(queued, CardWaiter::Held(_)), "{queued:?}");
-    let socket = crate::app::plugin_open::cli_waiter(
-        &crate::broker::caller::RequestOrigin::Socket(
-            crate::broker::caller::SocketCaller::External(
-                crate::broker::caller::PeerWitness::for_live_pids(&[std::process::id()]),
-            ),
-        ),
-        Some(&token),
-    );
-    assert_eq!(socket, CardWaiter::Reply(token.clone()));
-    victim.set_nonblocking(true).unwrap();
-    let mut byte = [0u8; 1];
-    assert!(
-        victim.read(&mut byte).is_err(),
-        "nothing was written to the stream"
-    );
-    crate::rpc::ReplyRegistry::remove(&token);
-}
-
 /// `capability` used by the fixture from pane `owner` in `workspace`.
 fn use_capability(workspace: &std::path::Path, owner: (u64, u64), capability: &str) -> Admission {
     let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
@@ -660,4 +627,102 @@ fn f8_a_value_too_long_to_show_makes_the_card_deny_only() {
     Rig::monitor()
         .approve_pending(&card, ApprovalChoice::Deny)
         .unwrap();
+}
+
+/// Queue an outside-pane `view open` of the fixture naming `label`, as
+/// `plexi view open` from a terminal outside Plexi does, and wake the host.
+fn queue_open(rig: &mut Rig, label: &str) {
+    let dir = crate::config::config_dir().join("spawn-queue");
+    std::fs::create_dir_all(&dir).unwrap();
+    let request = serde_json::json!({
+        "type_id": ID,
+        "cwd": rig.workspace.to_string_lossy(),
+        "response_file": label,
+        "origin": "pane new",
+    });
+    std::fs::write(
+        dir.join(format!("{}-{}.json", uuid::Uuid::new_v4(), label.len())),
+        request.to_string(),
+    )
+    .unwrap();
+    rig.h.inject_ipc(plexi_protocol::HostRequest::Wake);
+    rig.h.run_frames(3);
+}
+
+/// The owner's case: `plexi view open` from a terminal outside any Plexi
+/// pane goes through the spawn queue with a receipt the host holds. Parked
+/// on the card it is told so, waits past its deadline, and gets the pane.
+#[test]
+fn an_outside_pane_view_open_waits_past_its_deadline_for_allow() {
+    use std::os::unix::net::UnixStream;
+    let mut rig = Rig::new();
+    let label = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    let (host, mut client) = UnixStream::pair().unwrap();
+    // As the host's spawn_receipt handler binds it.
+    assert!(crate::rpc::ReplyRegistry::register(&label, host));
+    crate::rpc::ReplyRegistry::hold_spawn_receipt(&label);
+    let deadline = std::time::Duration::from_millis(300);
+    let queue_file = crate::config::config_dir().join("spawn-queue/none.json");
+    let waiter = std::thread::spawn(move || {
+        crate::cli::queued_spawn::wait(&queue_file, &mut client, deadline)
+    });
+    queue_open(&mut rig, &label);
+    assert_eq!(Rig::asks().len(), 1, "one card");
+    let parked_until = std::time::Instant::now() + deadline * 3;
+    while std::time::Instant::now() < parked_until {
+        rig.h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !waiter.is_finished(),
+        "the outside caller gave up on the card"
+    );
+    let card = Rig::asks()[0].pending_request_id.clone();
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Session)
+        .unwrap();
+    rig.until("the reply", |_| waiter.is_finished());
+    let outcome = waiter.join().unwrap();
+    let crate::cli::queued_spawn::SpawnOutcome::Answered(reply) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reply.contains("pane_id"), "{reply}");
+}
+
+/// F10: the host signals only a receipt it holds, and each once. A queued
+/// request naming a label the host never bound, or one already used, gets no
+/// reply stream; no other reader is written to.
+#[test]
+fn f10_a_queued_label_the_host_does_not_hold_is_never_signalled() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let mut rig = Rig::new();
+    let label = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    let (host, mut victim) = UnixStream::pair().unwrap();
+    // A live stream the host did not bind as a spawn receipt.
+    assert!(crate::rpc::ReplyRegistry::register(&label, host));
+    queue_open(&mut rig, &label);
+    assert_eq!(Rig::asks().len(), 1, "the open still waits on its card");
+    victim.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 64];
+    assert!(
+        victim.read(&mut buf).is_err(),
+        "nothing written to an unbound stream"
+    );
+
+    // A held receipt answers one queued request only.
+    crate::rpc::ReplyRegistry::hold_spawn_receipt(&label);
+    queue_open(&mut rig, &label);
+    queue_open(&mut rig, &label);
+    assert!(
+        !crate::rpc::ReplyRegistry::take_spawn_receipt(&label),
+        "used once"
+    );
+    let read = victim.read(&mut buf).unwrap_or(0);
+    assert_eq!(
+        &buf[..read],
+        crate::rpc::AWAITING_PERSON,
+        "told exactly once"
+    );
+    crate::rpc::ReplyRegistry::remove(&label);
 }

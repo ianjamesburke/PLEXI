@@ -688,7 +688,7 @@ pub mod experiments;
 pub mod front;
 pub mod help;
 pub mod introspect;
-mod queued_spawn;
+pub(crate) mod queued_spawn;
 pub(crate) mod reply;
 pub(crate) use reply::OutputMode;
 pub mod registry;
@@ -1225,9 +1225,12 @@ pub(super) fn poll_spawn_reply(
     reply::HostReply::decode(crate::rpc::poll_string_awaiting_person(
         response_file,
         Some(timeout),
-        &mut || eprintln!("Waiting for Allow in the Plexi window (Needs you)..."),
+        &mut || eprintln!("{PERSON_WAIT_NOTICE}"),
     ))
 }
+
+/// What a CLI caller parked on a consent card prints to stderr.
+pub(super) const PERSON_WAIT_NOTICE: &str = "Waiting for Allow in the Plexi window (Needs you)...";
 
 /// Mint a response file for `prefix`, inject it into `payload`, and send the
 /// request over the command socket.
