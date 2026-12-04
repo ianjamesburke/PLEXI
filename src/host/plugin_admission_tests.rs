@@ -186,6 +186,23 @@ fn a_changed_bundled_id_copy_files_no_card() {
     assert!(error.contains("plugin install local:todo"), "{error}");
 }
 
+/// Review R4: a bundled id that resolves to a tree outside the profile (a
+/// cached id now pointing elsewhere) is refused by the card's check exactly
+/// as the id-based start refuses it, so no card is filed for code that will
+/// never start under that id.
+#[test]
+fn a_bundled_id_outside_the_profile_files_no_card() {
+    let rig = Rig::new();
+    let outside = write_plugin(&rig.repo_plugins(), "todo");
+    let resolved = crate::app::registry::resolve_plugin_dir(&outside).unwrap();
+    let start = rig
+        .admission()
+        .start_opened_by_id(&resolved, |_| Ok(()))
+        .unwrap_err();
+    let card = rig.admission().card_load_root(&resolved).unwrap_err();
+    assert_eq!(card, start, "the card refuses as the start does");
+}
+
 /// Only a plugin installed directly in the profile plugins folder runs from
 /// the profile; a manifest nested inside an install is neither an install nor
 /// a trustable folder.

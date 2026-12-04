@@ -11,8 +11,8 @@ use crate::app::view_trait::View;
 use crate::app::PlexiApp;
 use crate::host::command::ShareRatio;
 use crate::host::pane::{Pane, TerminalPane};
-use plexi_host_model::model::PaneId;
 use egui_tiles::{Tile, TileId, Tree};
+use plexi_host_model::model::PaneId;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -162,7 +162,7 @@ impl ConfiguredAgentLaunch {
         profile: &Path,
         stops: &[PathBuf],
     ) -> Result<Self, String> {
-        use crate::agent::memory::{ClaudeMemoryIdentity, ensure_memory_dir};
+        use crate::agent::memory::{ensure_memory_dir, ClaudeMemoryIdentity};
         use crate::cli::agent::{
             build_agent_start_command, resolve_agent_definition_in,
             resolve_agent_workspace_root_for, resolve_harness_adapter, with_auto_state_hooks,
@@ -923,13 +923,10 @@ pub(crate) fn restore_view_pane_in_profile(
             // (stint 0678); a bare component starts in memory, as it does
             // when first opened.
             let mut store = match &resolved.installed {
-                Some(installed) => StateStore::installed(
-                    profile_dir,
-                    installed,
-                    &workspace_root,
-                    context_root,
-                )
-                .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?,
+                Some(installed) => {
+                    StateStore::installed(profile_dir, installed, &workspace_root, context_root)
+                        .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?
+                }
                 None => StateStore::ephemeral(),
             };
             let snapshot = store.snapshot();
@@ -944,8 +941,7 @@ pub(crate) fn restore_view_pane_in_profile(
                     remembered_grants,
                     remembered_blocks,
                 );
-            let mut live =
-                LiveWasmPane::new(pane, manifest_id, snapshot, args.clone());
+            let mut live = LiveWasmPane::new(pane, manifest_id, snapshot, args.clone());
             live.set_pane_id(pane_id);
             live.set_context_id(context_id);
             let name = saved_name
@@ -1916,7 +1912,8 @@ impl PlexiApp {
             })
             .collect();
         if let Some(deadline) = next_summary {
-            self.ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            self.ctx
+                .request_repaint_after(deadline.saturating_duration_since(now));
         }
         for pane in requested {
             self.reload_view_pane(pane, "error strip");
@@ -1970,7 +1967,9 @@ impl PlexiApp {
                 if self.state_watch.watched_entries(pane_id) == current.as_slice() {
                     continue;
                 }
-                log::info!("state_watch: re-registering pane {pane_id} — resolved state paths changed");
+                log::info!(
+                    "state_watch: re-registering pane {pane_id} — resolved state paths changed"
+                );
                 self.state_watch.watch(pane_id, &current);
                 // An edit between retarget and watcher registration has no
                 // notice, so read once with the new watch already armed.
@@ -2032,7 +2031,10 @@ impl PlexiApp {
     }
 
     /// [`Self::open_builtin_view_pane`] placed in `window`, not the active one.
-    #[expect(clippy::too_many_arguments, reason = "mirrors open_builtin_view_pane plus the window")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors open_builtin_view_pane plus the window"
+    )]
     pub(crate) fn open_builtin_view_pane_in(
         &mut self,
         window: usize,
@@ -2103,9 +2105,8 @@ impl PlexiApp {
                 }))
             },
         );
-        let pane_id = placed.ok_or_else(|| {
-            format!("the {plugin_type_id} view had no pane to open in")
-        })?;
+        let pane_id =
+            placed.ok_or_else(|| format!("the {plugin_type_id} view had no pane to open in"))?;
         let context_root = self
             .origin_for_pane(pane_id)
             .map(|origin| origin.context_root);
@@ -2850,53 +2851,52 @@ impl PlexiApp {
             definition_source,
             role_grant,
         ) = match command {
-                WorkerCommand::Raw {
+            WorkerCommand::Raw {
+                harness,
+                command,
+                ephemeral,
+                result_schema,
+            } => {
+                let role_grant = self.admit_defined_worker_role(role, &placement.effective_cwd)?;
+                (
+                    role,
                     harness,
                     command,
                     ephemeral,
                     result_schema,
-                } => {
-                    let role_grant =
-                        self.admit_defined_worker_role(role, &placement.effective_cwd)?;
-                    (
-                        role,
-                        harness,
-                        command,
-                        ephemeral,
-                        result_schema,
-                        None,
-                        Some(crate::agent::source::DefinitionSource::Raw),
-                        role_grant,
-                    )
-                }
-                WorkerCommand::Configured {
-                    ephemeral,
-                    admitted,
-                } => {
-                    let launch = match admitted {
-                        Some(launch) => launch,
-                        None => {
-                            resolved = ConfiguredAgentLaunch::resolve(
-                                role,
-                                &placement.effective_cwd,
-                                Some(task),
-                                ephemeral,
-                            )?;
-                            &resolved
-                        }
-                    };
-                    (
-                        &*launch.role.id,
-                        launch.harness.as_str(),
-                        &*launch.command,
-                        launch.ephemeral,
-                        launch.result_schema.clone(),
-                        launch.claude_memory.clone(),
-                        Some(launch.definition_source.clone()),
-                        Some(launch.role.clone()),
-                    )
-                }
-            };
+                    None,
+                    Some(crate::agent::source::DefinitionSource::Raw),
+                    role_grant,
+                )
+            }
+            WorkerCommand::Configured {
+                ephemeral,
+                admitted,
+            } => {
+                let launch = match admitted {
+                    Some(launch) => launch,
+                    None => {
+                        resolved = ConfiguredAgentLaunch::resolve(
+                            role,
+                            &placement.effective_cwd,
+                            Some(task),
+                            ephemeral,
+                        )?;
+                        &resolved
+                    }
+                };
+                (
+                    &*launch.role.id,
+                    launch.harness.as_str(),
+                    &*launch.command,
+                    launch.ephemeral,
+                    launch.result_schema.clone(),
+                    launch.claude_memory.clone(),
+                    Some(launch.definition_source.clone()),
+                    Some(launch.role.clone()),
+                )
+            }
+        };
         let (pane_id, context_id) = self.launch_agent_worker(
             AgentWorkerLaunch {
                 grant: AgentWorkerGrant {
@@ -2945,11 +2945,7 @@ impl PlexiApp {
     ) -> Result<Option<crate::agent::AgentDefinition>, String> {
         let lookup_root = crate::app::registry::resolve_agent_lookup_workspace_root(lookup_cwd);
         let profile_dir = crate::config::config_dir();
-        if !crate::cli::agent::agent_definition_exists(
-            role,
-            &profile_dir,
-            lookup_root.as_deref(),
-        ) {
+        if !crate::cli::agent::agent_definition_exists(role, &profile_dir, lookup_root.as_deref()) {
             log::info!("agent_spawn: role={role} has no definition; unconfigured worker");
             return Ok(None);
         }
@@ -3762,16 +3758,35 @@ impl PlexiApp {
         use crate::broker::gate::CardAdmission;
         let context_id = self.windows[target_win].context_id;
         let registry_root = discovered.map(|(root, _)| root);
-        // An unknown id is the launch's to report.
-        let Ok(resolved) = self.resolve_launch_id_at(context_id, id, registry_root) else {
+        if is_builtin_view_id(id) {
             return OpenGate::Open;
+        }
+        // Fail closed: the launch starts only what this gate resolved, so a
+        // miss is refused here after the same rescan the launch would do.
+        if discovered.is_none() {
+            let cwd = self.launch_cwd(context_id, cwd_override.clone());
+            self.rescan_on_registry_miss(context_id, id, registry_root, &cwd);
+        }
+        let not_installed = |why: String| {
+            log::info!(
+                "plugin_card: open of {} refused: {why}",
+                crate::host::guest_text::shown(id)
+            );
+            OpenGate::Refused(why)
+        };
+        let resolved = match self.resolve_launch_id_at(context_id, id, registry_root) {
+            Ok(resolved) => resolved,
+            Err(error) => return not_installed(error),
         };
         let registry = match registry_root {
             Some(root) => self.registries.view_for_root(root),
             None => self.registries.view_for_context(context_id, &self.router),
         };
         let Some(installed) = registry.get(&resolved).cloned() else {
-            return OpenGate::Open;
+            return not_installed(format!(
+                "no plugin or view '{}'",
+                crate::host::guest_text::shown(id)
+            ));
         };
         if !matches!(
             installed.bin_path.extension().and_then(|ext| ext.to_str()),
@@ -3835,6 +3850,38 @@ impl PlexiApp {
                 name,
             },
         }
+    }
+
+    /// Rescan when `id` is not in the startup registry (a plugin added
+    /// mid-session via `plexi plugin init`). Shared by the consent gate and
+    /// the launch so both look the plugin up in the same registry.
+    fn rescan_on_registry_miss(
+        &mut self,
+        context_id: u64,
+        id: &str,
+        registry_root: Option<&Path>,
+        cwd: &Path,
+    ) {
+        if self
+            .launch_registry(context_id, registry_root)
+            .get(id)
+            .is_some()
+        {
+            return;
+        }
+        log::info!(
+            "open_view_by_id: '{id}' not in startup registry — rescanning from disk",
+            id = crate::host::guest_text::shown(id)
+        );
+        // Rescan the CONTEXT's own root, not `cwd` — `view_for_context`
+        // looks the plugin up by that same key, so rescanning any other path
+        // (even one that happens to resolve to the same workspace via `cwd`'s
+        // internal walk-up) would leave the cache entry `view_for_context`
+        // actually reads unchanged.
+        let context_root = self
+            .context_root_for(context_id)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        self.registries.rescan_root(&context_root);
     }
 
     fn launch_view_by_id_in_registry(
@@ -3997,27 +4044,8 @@ impl PlexiApp {
             id = crate::host::guest_text::shown(id)
         );
 
-        // Ensure the registry is up-to-date: rescan if the plugin was added mid-session
-        // via `plexi plugin init` and wasn't present at startup.
-        if discovered.is_none()
-            && self
-                .launch_registry(context_id, registry_root)
-                .get(id)
-                .is_none()
-        {
-            log::info!(
-                "open_view_by_id: '{id}' not in startup registry — rescanning from disk",
-                id = crate::host::guest_text::shown(id)
-            );
-            // Rescan the CONTEXT's own root, not `cwd` — `view_for_context`
-            // below looks the plugin up by that same key, so rescanning any
-            // other path (even one that happens to resolve to the same
-            // workspace via `cwd`'s internal walk-up) would leave the cache
-            // entry `view_for_context` actually reads unchanged.
-            let context_root = self
-                .context_root_for(context_id)
-                .unwrap_or_else(|| cwd.clone());
-            self.registries.rescan_root(&context_root);
+        if discovered.is_none() {
+            self.rescan_on_registry_miss(context_id, id, registry_root, &cwd);
         }
         // Resolve the id the caller asked for again against the refreshed
         // view: a contributed view whose owner was not yet discovered now
@@ -5122,9 +5150,9 @@ fn plan_plugin_permissions_in_profile(
             crate::app::permissions::PluginPermissions::default()
         }
     };
-    permissions.capabilities.retain(|capability| {
-        !crate::host::wasm_python::decided_at_use(capability.as_str())
-    });
+    permissions
+        .capabilities
+        .retain(|capability| !crate::host::wasm_python::decided_at_use(capability.as_str()));
     apply_media_release_gate(plugin_id, &mut permissions);
     (permissions, mints)
 }
@@ -5494,7 +5522,10 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let manifest = std::fs::read_to_string(root.join("plugins/wasm-poc/sysmon/manifest.toml"))
             .expect("sysmon manifest")
-            .replace("../../../target/wasm32-wasip1/release/sysmon.wasm", "sysmon.wasm");
+            .replace(
+                "../../../target/wasm32-wasip1/release/sysmon.wasm",
+                "sysmon.wasm",
+            );
         std::fs::write(plugin_dir.join("manifest.toml"), manifest).expect("manifest");
         std::fs::copy(
             root.join("tests/wasm-fixtures/sysmon.wasm"),

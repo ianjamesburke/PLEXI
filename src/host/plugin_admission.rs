@@ -618,30 +618,33 @@ impl PluginAdmission {
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
         let bundled_id = crate::cli::install_host::is_bundled_plugin_id(&plugin.owner);
-        let not_bundled = || {
-            let refusal = Refusal::ShadowsBundled {
-                id: plugin.owner.clone(),
-                dir: plugin.root.clone(),
-            };
-            log::info!("plugin_admission: refused id open: {refusal}");
-            Err(refusal.to_string())
-        };
         if bundled_id {
-            match self.subject_for(plugin) {
-                Ok(None) => {}
-                Ok(Some(_)) => return not_bundled(),
-                Err(refusal) => {
-                    log::info!("plugin_admission: refused: {refusal}");
-                    return Err(refusal.to_string());
-                }
-            }
+            self.id_open_subject(plugin)?;
         }
         self.start_live_plugin(plugin, |admitted| {
             if bundled_id && !admitted.origin.is_bundled() {
-                return not_bundled();
+                let refusal = shadows_bundled(plugin);
+                log::info!("plugin_admission: refused id open: {refusal}");
+                return Err(refusal.to_string());
             }
             start(admitted)
         })
+    }
+
+    /// What an open by id needs, by the one provenance rule the start and the
+    /// consent card share: a bundled id is only ever the verified bundled
+    /// copy, never folder trust or a profile copy under its name.
+    fn id_open_subject(&self, plugin: &ResolvedPlugin) -> Result<Option<Subject>, String> {
+        let subject = self.subject_for(plugin).map_err(|refusal| {
+            log::info!("plugin_admission: refused: {refusal}");
+            refusal.to_string()
+        })?;
+        if subject.is_some() && crate::cli::install_host::is_bundled_plugin_id(&plugin.owner) {
+            let refusal = shadows_bundled(plugin);
+            log::info!("plugin_admission: refused id open: {refusal}");
+            return Err(refusal.to_string());
+        }
+        Ok(subject)
     }
 
     /// The folder a consent card's load line names (stint 2034): the profile
@@ -652,12 +655,12 @@ impl PluginAdmission {
         &self,
         plugin: &ResolvedPlugin,
     ) -> Result<Option<PathBuf>, String> {
-        match self.subject_for(plugin) {
+        match self.id_open_subject(plugin) {
             Ok(Some(Subject::Copy { .. })) => Ok(Some(self.plugins_folder())),
             Ok(_) => Ok(None),
             Err(refusal) => {
                 log::info!("plugin_card: no card: {refusal}");
-                Err(refusal.to_string())
+                Err(refusal)
             }
         }
     }
@@ -799,3 +802,10 @@ pub(crate) fn trust_workspace_plugins_for_test(root: &Path) {
 #[cfg(test)]
 #[path = "plugin_admission_tests.rs"]
 mod tests;
+
+fn shadows_bundled(plugin: &ResolvedPlugin) -> Refusal {
+    Refusal::ShadowsBundled {
+        id: plugin.owner.clone(),
+        dir: plugin.root.clone(),
+    }
+}

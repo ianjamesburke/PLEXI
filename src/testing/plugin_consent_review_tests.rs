@@ -267,6 +267,58 @@ fn f7_palette_resume_reads_the_package_again() {
     );
 }
 
+/// R5: a plugin the startup registry has not seen is gated as the launch
+/// would find it: the gate rescans, the open waits on the plugin's card, and
+/// nothing starts around it. An id that is still unknown is refused with
+/// nothing filed.
+#[test]
+fn r5_a_registry_miss_is_gated_never_opened_around_the_card() {
+    let mut rig = Rig::new();
+    let away = rig.plugin_dir.with_extension("away");
+    std::fs::rename(&rig.plugin_dir, &away).unwrap();
+    let plugins = rig.plugin_dir.parent().unwrap().to_path_buf();
+    rig.h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+    std::fs::rename(&away, &rig.plugin_dir).unwrap();
+    rig.open_from_cli();
+    rig.h.run_frames(3);
+    assert!(rig.fixture_panes().is_empty(), "nothing started");
+    let asks = Rig::asks();
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert!(
+        asks[0].input_summary.contains("\nReads\n"),
+        "the plugin's card, not a bare load ask: {}",
+        asks[0].input_summary
+    );
+}
+
+/// R5: the gate never answers Open for an id it cannot resolve to an
+/// installed plugin: a registry miss is refused there, with nothing filed,
+/// so no launch can find and start a package the gate never checked. A
+/// builtin view still opens.
+#[test]
+fn r5_the_gate_refuses_a_registry_miss_and_files_nothing() {
+    use crate::app::plugin_open::OpenGate;
+    let mut rig = Rig::new();
+    let window = rig.h.app.active_window;
+    let gate = rig.h.app.plugin_open_gate(
+        window,
+        "no-such-plugin",
+        Some(rig.workspace.clone()),
+        None,
+        crate::app::plugin_open::palette_waiter(),
+    );
+    assert!(matches!(gate, OpenGate::Refused(_)), "{gate:?}");
+    assert!(Rig::asks().is_empty());
+    let builtin = rig.h.app.plugin_open_gate(
+        window,
+        "assistant",
+        Some(rig.workspace.clone()),
+        None,
+        crate::app::plugin_open::palette_waiter(),
+    );
+    assert!(matches!(builtin, OpenGate::Open), "{builtin:?}");
+}
+
 /// F8: every granted value is shown whole and escaped: the full host list,
 /// argv arguments one by one, each operation's scopes, and paths that cannot
 /// make a line of their own.
