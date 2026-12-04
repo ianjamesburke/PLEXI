@@ -2696,9 +2696,7 @@ impl PermissionMonitor {
                 .map(|row| row.id.clone())
                 .collect();
             for old in &open {
-                log::info!(
-                    "plugin_card: {old} settled by stored answers ({outcome:?}); ending it"
-                );
+                log::info!("plugin_card: {old} settled by stored answers ({outcome:?}); ending it");
                 self.card_successors
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
