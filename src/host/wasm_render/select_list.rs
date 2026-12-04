@@ -136,7 +136,7 @@ pub(super) fn render(
     let scroll = selected.is_some()
         && (claim || previous.as_ref().and_then(|selection| selection.index) != selected);
     let first_visible = outline.visible_items().first().copied();
-    let show_rows = |ui: &mut egui::Ui| {
+    let mut show_rows = |ui: &mut egui::Ui| {
         // Dense rows sit one spacing step apart, close enough to read as one
         // outline; the row inset keeps adjacent highlights from touching.
         if dense {
@@ -248,11 +248,15 @@ pub(super) fn render(
         }
     };
     if ui.available_height().is_finite() {
+        let content_width = crate::ui::list::scroll_content_width(ui);
         egui::ScrollArea::vertical()
             .id_salt(list_id)
             .auto_shrink([false, true])
             .animated(false)
-            .show(ui, show_rows);
+            .show(ui, |ui| {
+                ui.set_width(content_width);
+                show_rows(ui);
+            });
     } else {
         // A ViewRoot or Scrollable body already owns vertical scrolling.
         // A scope keeps the dense gap off the ui the list was given.

@@ -2290,10 +2290,12 @@ fn render_node_inner(
         }
 
         UiNodeData::ListView(l) => {
+            let content_width = crate::ui::list::scroll_content_width(ui);
             egui::ScrollArea::vertical()
                 .id_salt(stable_node_id(ui, "l1_list_view", node))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.set_width(content_width);
                     for item_id in &l.items {
                         render_node(ui, env, *item_id, out, depth + 1);
                     }
@@ -2315,14 +2317,18 @@ fn render_node_inner(
         }
 
         UiNodeData::Scroll(s) => {
-            let area = if s.horizontal {
-                egui::ScrollArea::horizontal()
+            if s.horizontal {
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    render_node(ui, env, s.child, out, depth + 1);
+                });
             } else {
-                egui::ScrollArea::vertical()
-            };
-            area.show(ui, |ui| {
-                render_node(ui, env, s.child, out, depth + 1);
-            });
+                // Gutter reserved up front: see `list::scroll_content_width`.
+                let content_width = crate::ui::list::scroll_content_width(ui);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(content_width);
+                    render_node(ui, env, s.child, out, depth + 1);
+                });
+            }
         }
 
         UiNodeData::Padding(p) => {
@@ -2761,10 +2767,12 @@ fn render_table(
         ui.add_space(2.0);
     }
 
+    let content_width = crate::ui::list::scroll_content_width(ui);
     egui::ScrollArea::vertical()
         .id_salt(ui.id().with(("l1_data_table", node.key.as_str())))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.set_width(content_width);
             for row_id in rows {
                 match find_node(env.nodes, *row_id).map(|n| &n.data) {
                     Some(UiNodeData::TableRow(row)) => {

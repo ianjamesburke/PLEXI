@@ -176,9 +176,11 @@ pub(super) fn render(
         ));
         egui::Popup::menu(&trigger).show(|ui| {
             ui.set_max_width(inner.width());
+            let content_width = crate::ui::list::scroll_content_width(ui);
             egui::ScrollArea::vertical()
                 .max_height(inner.height())
                 .show(ui, |ui| {
+                    ui.set_width(content_width);
                     for action in &root.actions {
                         let button = KitButton::new(&action.label, colors)
                             .kind(ButtonKind::Ghost)
@@ -425,7 +427,13 @@ fn scroll_region(
                 log::info!("plugin view detail scrolled by half a page: direction={direction}");
             }
         }
-        let shown = area.show(ui, contents);
+        // The gutter is reserved before content is measured, so text wraps
+        // at one width whether or not the region overflows.
+        let content_width = crate::ui::list::scroll_content_width(ui);
+        let shown = area.show(ui, |ui| {
+            ui.set_width(content_width);
+            contents(ui);
+        });
         if half_page_keys {
             ui.data_mut(|data| {
                 data.insert_temp(state_id, (shown.state.offset.y, shown.inner_rect.height()));

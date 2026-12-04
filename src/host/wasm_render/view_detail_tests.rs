@@ -211,3 +211,54 @@ fn the_layout_trace_logs_once_per_layout_not_once_per_frame() {
     }
     assert_eq!(traces().len(), 3, "widening goes beside again once: {:?}", traces());
 }
+
+/// A ViewRoot whose body (`region == "body"`), detail, or a `Scroll` node in
+/// the body starts with a wrapping paragraph followed by `lines` short lines.
+fn wrapping_view(region: &str, lines: u32) -> UiTree {
+    let paragraph = "The paragraph wraps at the scroll area's content width, which must not change when the list grows past the pane and the scrollbar appears. ".repeat(3);
+    let mut nodes = vec![serde_json::json!({"id": 1, "key": "para", "data": {"type": "Text", "text": paragraph}})];
+    let mut ids = vec![1];
+    for n in 0..lines {
+        nodes.push(serde_json::json!({"id": 10 + n, "key": format!("line{n}"), "data": {"type": "Text", "text": format!("Line {n}")}}));
+        ids.push(10 + n);
+    }
+    let (body, detail) = match region {
+        "body" => (ids, vec![]),
+        "detail" => (vec![2], ids),
+        "scroll" => {
+            nodes.push(serde_json::json!({"id": 3, "key": "column", "data": {"type": "Column", "children": ids, "gap": 0.0}}));
+            nodes.push(serde_json::json!({"id": 4, "key": "scroll", "data": {"type": "Scroll", "child": 3, "horizontal": false}}));
+            (vec![4], vec![])
+        }
+        other => panic!("unknown region {other}"),
+    };
+    nodes.push(serde_json::json!({"id": 2, "key": "intro", "data": {"type": "Text", "text": "Body intro"}}));
+    nodes.push(serde_json::json!({"id": 0, "key": "view", "data": {
+        "type": "view_root", "title": "Wrap", "body": body, "detail": detail, "actions": [],
+    }}));
+    crate::host::wasm_python::decode_ui_tree(&serde_json::json!({"root": 0, "nodes": nodes}).to_string())
+        .expect("wrapping view decodes")
+}
+
+/// The scrollbar gutter is reserved before content is measured (as
+/// `list::scroll_content_width` does for lists): a paragraph in a plugin
+/// scroll area wraps at the same width whether the area fits its content or
+/// overflows, so text never rewraps the frame the bar appears.
+#[test]
+fn plugin_scroll_areas_wrap_at_one_width_whether_or_not_they_overflow() {
+    for region in ["body", "detail", "scroll"] {
+        let para = |lines| {
+            render_ui_tree_layout(&wrapping_view(region, lines), 800.0, 600.0)
+                .into_iter()
+                .find(|node| node.id == 1)
+                .and_then(|node| node.rect)
+                .expect("the paragraph painted")
+        };
+        let (fits, overflows) = (para(1), para(80));
+        assert_eq!(
+            (fits.width(), fits.height()),
+            (overflows.width(), overflows.height()),
+            "{region}: the paragraph wraps at another width once the area overflows: fits {fits:?}, overflows {overflows:?}"
+        );
+    }
+}
