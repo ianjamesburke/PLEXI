@@ -48,6 +48,13 @@ fn host_reply_streams() -> &'static StreamMap {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Reply labels the host bound as spawn receipts on the socket thread. A
+/// queued spawn naming one is answered on that stream, once (stint 2041).
+fn held_spawn_receipts() -> &'static Mutex<std::collections::HashSet<String>> {
+    static HELD: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
 fn client_reply_streams() -> &'static StreamMap {
     static REGISTRY: OnceLock<StreamMap> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -100,7 +107,9 @@ impl ReplyRegistry {
     /// Test only: a registration made `age` ago.
     #[cfg(test)]
     pub(crate) fn register_aged(response_file: &str, stream: IpcStream, age: Duration) {
-        let at = Instant::now().checked_sub(age).expect("a representable past instant");
+        let at = Instant::now()
+            .checked_sub(age)
+            .expect("a representable past instant");
         host_reply_streams()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -128,6 +137,41 @@ impl ReplyRegistry {
                 guard.remove(response_file);
                 log::info!("rpc: dropped reply stream: client gone");
                 true
+            }
+        }
+    }
+
+    /// Hold `response_file`, already registered, as a spawn receipt. Done on
+    /// the socket thread before the receipt is acknowledged, so the queued
+    /// spawn written after the ack always finds it.
+    pub(crate) fn hold_spawn_receipt(response_file: &str) {
+        held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(response_file.to_string());
+    }
+
+    /// Take the held spawn receipt `response_file` for one queued spawn:
+    /// `false` when the host never held it or it was already taken.
+    pub(crate) fn take_spawn_receipt(response_file: &str) -> bool {
+        held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(response_file)
+    }
+
+    /// Release every held spawn receipt whose client has gone without
+    /// queueing its spawn.
+    pub(crate) fn release_gone_spawn_receipts() {
+        let held: Vec<String> = held_spawn_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        for token in held {
+            if Self::release_if_disconnected(&token) {
+                Self::take_spawn_receipt(&token);
             }
         }
     }
@@ -310,11 +354,17 @@ const MAX_READ_CHUNK_WAIT: Duration = Duration::from_secs(3600);
 /// not each chunk: a peer trickling bytes cannot hold it open past the
 /// deadline, and no time left is a timeout, never a blocking read (stint
 /// 1543). `None` waits for the close, however long it takes.
+///
+/// With `person_wait`, an [`AWAITING_PERSON`] marker from the host resets the
+/// deadline to the given bound and runs the callback on the first one: the
+/// request now waits on a person's answer, which the host also bounds.
 fn read_stream_to_end(
     mut stream: IpcStream,
     timeout: Option<Duration>,
+    mut person_wait: Option<(Duration, &mut dyn FnMut())>,
 ) -> Result<Option<Vec<u8>>, PollError> {
-    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut deadline = timeout.map(|t| Instant::now() + t);
+    let mut told = false;
     if deadline.is_none() {
         // Clear any timeout the transport left on the stream.
         let _ = stream.set_read_timeout(None);
@@ -339,7 +389,24 @@ fn read_stream_to_end(
         }
         match stream.read(&mut chunk[..]) {
             Ok(0) => break Ok(()),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some((bound, on_wait)) = person_wait.as_mut() {
+                    // The marker may follow a leading identity ack byte.
+                    let ack = usize::from(buf.first() == Some(&0x06));
+                    // A request held again sends the marker again.
+                    while buf[ack..].starts_with(AWAITING_PERSON) {
+                        buf.drain(ack..ack + AWAITING_PERSON.len());
+                        deadline = Some(Instant::now() + *bound);
+                        log::info!(
+                            "rpc: host holds the request on a person; waiting up to {bound:?}"
+                        );
+                        if !std::mem::replace(&mut told, true) {
+                            on_wait();
+                        }
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
@@ -377,7 +444,7 @@ pub(crate) fn read_secret_reply(
     timeout: Duration,
 ) -> Result<String, PollError> {
     drop(take_client_stream(token));
-    let bytes = read_stream_to_end(stream, Some(timeout))?.unwrap_or_default();
+    let bytes = read_stream_to_end(stream, Some(timeout), None)?.unwrap_or_default();
     String::from_utf8(bytes).map_err(|error| {
         let _discard = zeroize::Zeroizing::new(error.into_bytes());
         PollError::Unreadable(std::io::Error::new(
@@ -394,7 +461,7 @@ pub(crate) fn poll_bytes(
     timeout: Option<Duration>,
 ) -> Result<Vec<u8>, PollError> {
     let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
-    match read_stream_to_end(stream, timeout)? {
+    match read_stream_to_end(stream, timeout, None)? {
         Some(bytes) if bytes.as_slice() == SLOT_EMPTY_SENTINEL => Ok(Vec::new()),
         Some(bytes) => Ok(bytes),
         None => Err(closed_without_reply()),
@@ -416,6 +483,27 @@ pub(crate) fn poll_string(
 ) -> Result<String, PollError> {
     poll_bytes(response_file, timeout).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
+
+/// [`poll_string`] for a request the host may hold on a person (a plugin's
+/// first open waiting on Allow, stint 2034). Once the host sends
+/// [`AWAITING_PERSON`], `on_wait` runs and the wait is bounded by
+/// `person_wait` instead of `timeout`.
+pub(crate) fn poll_string_awaiting_person(
+    response_file: &str,
+    timeout: Duration,
+    person_wait: Duration,
+    on_wait: &mut dyn FnMut(),
+) -> Result<String, PollError> {
+    let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
+    match read_stream_to_end(stream, Some(timeout), Some((person_wait, on_wait)))? {
+        Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        None => Err(closed_without_reply()),
+    }
+}
+
+/// Sent on a reply stream, before the reply, when the request now waits on a
+/// person's answer in the Plexi window.
+pub(crate) const AWAITING_PERSON: &[u8] = b"\x00PLEXI_AWAITING_PERSON\x00";
 
 fn closed_without_reply() -> PollError {
     log::info!("rpc: host closed the connection without a reply");
@@ -455,7 +543,7 @@ pub(crate) fn poll_slot_reply(
     timeout: Option<Duration>,
 ) -> Result<SlotReply, PollError> {
     let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
-    let Some(bytes) = read_stream_to_end(stream, timeout)? else {
+    let Some(bytes) = read_stream_to_end(stream, timeout, None)? else {
         return Err(closed_without_reply());
     };
     Ok(slot_reply(bytes))
@@ -653,7 +741,7 @@ pub(crate) fn request_on_stream(
 ) -> Result<StreamReply, PollError> {
     let stream = open_request_stream(profile_dir, payload, prefix, timeout)
         .map_err(PollError::Unreadable)?;
-    match read_stream_to_end(stream, Some(timeout))? {
+    match read_stream_to_end(stream, Some(timeout), None)? {
         None => Ok(StreamReply::Closed),
         Some(bytes) => serde_json::from_slice(&bytes)
             .map(StreamReply::Json)
@@ -719,6 +807,96 @@ pub(crate) fn sweep_stale(profile_dir: &Path) {
 mod tests {
     use super::*;
 
+    /// Stint 2034: the host writes the person-wait marker (when `marker`),
+    /// then answers after `answer_after`. The client's ordinary deadline is
+    /// `deadline`; after the marker it waits at most `person_wait`.
+    #[cfg(unix)]
+    fn wait_on_host(
+        marker: bool,
+        deadline: Duration,
+        person_wait: Duration,
+        answer_after: Duration,
+    ) -> (Result<String, PollError>, usize, Duration) {
+        let token = format!("awaiting-person-{}", uuid::Uuid::new_v4());
+        let (client, mut host) = IpcStream::pair().unwrap();
+        register_client_stream(&token, client);
+        let host = std::thread::spawn(move || {
+            if marker {
+                host.write_all(AWAITING_PERSON).unwrap();
+            }
+            std::thread::sleep(answer_after);
+            let _ = host.write_all(br#"{"pane_id":7}"#);
+        });
+        let mut waits = 0;
+        let started = Instant::now();
+        let reply = poll_string_awaiting_person(&token, deadline, person_wait, &mut || waits += 1);
+        let elapsed = started.elapsed();
+        host.join().unwrap();
+        (reply, waits, elapsed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_after_the_person_wait_marker_outlives_the_ordinary_deadline() {
+        let (reply, waits, _) = wait_on_host(
+            true,
+            Duration::from_millis(150),
+            Duration::from_secs(10),
+            Duration::from_millis(700),
+        );
+        assert_eq!(reply.unwrap(), r#"{"pane_id":7}"#);
+        assert_eq!(waits, 1, "the caller is told once");
+    }
+
+    /// The marker moves the deadline; it never removes it.
+    #[cfg(unix)]
+    #[test]
+    fn the_person_wait_still_ends_at_its_own_bound() {
+        let (reply, waits, elapsed) = wait_on_host(
+            true,
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            Duration::from_millis(2500),
+        );
+        assert!(matches!(reply, Err(PollError::TimedOut)), "{reply:?}");
+        assert_eq!(waits, 1);
+        assert!(
+            elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1800),
+            "ended after {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_without_the_marker_still_times_out() {
+        let (reply, waits, elapsed) = wait_on_host(
+            false,
+            Duration::from_millis(150),
+            Duration::from_secs(10),
+            Duration::from_millis(900),
+        );
+        assert!(matches!(reply, Err(PollError::TimedOut)), "{reply:?}");
+        assert_eq!(waits, 0);
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "ended after {elapsed:?}"
+        );
+    }
+
+    /// Stint 2041: a spawn receipt the host holds is taken once; a label it
+    /// never held is not taken at all.
+    #[test]
+    fn a_spawn_receipt_is_taken_once() {
+        let held = format!("held-receipt-{}", uuid::Uuid::new_v4());
+        ReplyRegistry::hold_spawn_receipt(&held);
+        assert!(ReplyRegistry::take_spawn_receipt(&held));
+        assert!(!ReplyRegistry::take_spawn_receipt(&held), "taken twice");
+        assert!(!ReplyRegistry::take_spawn_receipt(&format!(
+            "never-held-{}",
+            uuid::Uuid::new_v4()
+        )));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_second_connection_cannot_replace_a_reply_waiter() {
@@ -760,13 +938,20 @@ mod tests {
         // Any later reply-bearing request prunes the registry.
         let (other, _other_client) = std::os::unix::net::UnixStream::pair().unwrap();
         ReplyRegistry::register(format!("other-{}", uuid::Uuid::new_v4()), other);
-        assert_eq!(ReplyRegistry::connected(&dead), None, "a dead waiter is pruned");
+        assert_eq!(
+            ReplyRegistry::connected(&dead),
+            None,
+            "a dead waiter is pruned"
+        );
         assert_eq!(
             ReplyRegistry::connected(&token),
             Some(true),
             "a live waiter was pruned by age"
         );
-        assert!(write_response(&token, b"talk"), "the late answer had no stream");
+        assert!(
+            write_response(&token, b"talk"),
+            "the late answer had no stream"
+        );
         // The client reads its own connection; no file can stand in.
         let mut client_side = client_side;
         let mut answer = String::new();
@@ -799,7 +984,7 @@ mod tests {
     fn a_trickling_peer_cannot_outlast_the_read_deadline() {
         let (reader, peer) = trickling_peer();
         let started = Instant::now();
-        let result = read_stream_to_end(reader, Some(Duration::from_millis(300)));
+        let result = read_stream_to_end(reader, Some(Duration::from_millis(300)), None);
         let elapsed = started.elapsed();
         assert!(matches!(result, Err(PollError::TimedOut)), "{result:?}");
         assert!(
@@ -823,7 +1008,7 @@ mod tests {
             (reader, peer)
         };
         let started = Instant::now();
-        let result = read_stream_to_end(reader, Some(Duration::ZERO));
+        let result = read_stream_to_end(reader, Some(Duration::ZERO), None);
         assert!(matches!(result, Err(PollError::TimedOut)), "{result:?}");
         assert!(started.elapsed() < Duration::from_millis(500));
         peer.join().unwrap();
@@ -840,9 +1025,15 @@ mod tests {
         });
         assert_eq!(reply.take(), None);
         assert!(write_response(reply.token(), b"{\"ok\":true}"));
-        assert!(!write_response(reply.token(), b"second"), "one reply per request");
+        assert!(
+            !write_response(reply.token(), b"second"),
+            "one reply per request"
+        );
         assert_eq!(reply.take().as_deref(), Some(&b"{\"ok\":true}"[..]));
-        assert!(!write_response(reply.token(), b"late"), "taking the reply does not reopen the slot");
+        assert!(
+            !write_response(reply.token(), b"late"),
+            "taking the reply does not reopen the slot"
+        );
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         let err = InProcessReply::open("in-process-err", || {});
         assert!(write_response(&format!("{}.err", err.token()), b"{}"));
@@ -969,7 +1160,12 @@ mod tests {
             response_file: wait_token.clone(),
         };
         let line = serde_json::to_string(&wait_req).expect("serialize");
-        crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut server_stream);
+        crate::app::handle_socket_line(
+            &line,
+            &h.ipc_tx,
+            Some(&[h.shell_pid(pane_id)]),
+            &mut server_stream,
+        );
         drop(server_stream);
 
         let token_for_client = wait_token.clone();
@@ -999,7 +1195,12 @@ mod tests {
             response_file: write_token.clone(),
         };
         let write_line = serde_json::to_string(&write_req).expect("serialize");
-        crate::app::handle_socket_line(&write_line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut write_srv);
+        crate::app::handle_socket_line(
+            &write_line,
+            &h.ipc_tx,
+            Some(&[h.shell_pid(pane_id)]),
+            &mut write_srv,
+        );
         drop(write_srv);
         h.hidden_frame();
 

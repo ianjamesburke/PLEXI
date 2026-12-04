@@ -26,6 +26,7 @@ pub(crate) mod file_open;
 mod fleet;
 mod focus;
 pub(crate) mod focus_journal;
+pub(crate) mod held_open;
 pub(crate) mod host_instance;
 pub mod host_mcp;
 pub mod host_version;
@@ -399,8 +400,6 @@ pub struct PlexiApp {
     /// prompt left the pane's input line (stint 0583).
     pub(crate) pending_submits: Vec<crate::app::pane_wait::PendingSubmit>,
     pub(crate) pending_send_approvals: Vec<crate::app::pane_wait::PendingSendApproval>,
-    /// Spawn-receipt tokens whose reply streams are held for a queued spawn.
-    pub(crate) spawn_receipts: std::collections::HashSet<String>,
     /// Host-owned recurring prompts, keyed by terminal pane id.
     pub(crate) pane_heartbeats: HashMap<PaneId, PaneHeartbeat>,
     /// Worktrees created by `plexi pane new --worktree <branch>`, keyed by the
@@ -1064,6 +1063,11 @@ pub(crate) fn handle_socket_line_in(
             // A queued spawn is written only after this byte: the reply stream
             // is registered by then, so the drain cannot answer into nothing.
             if matches!(cmd, plexi_protocol::HostRequest::SpawnReceipt { .. }) {
+                // Held before the ack, so the queued spawn written after it
+                // always finds its receipt (stint 2041).
+                if let Some(token) = &reply_token {
+                    crate::rpc::ReplyRegistry::hold_spawn_receipt(token);
+                }
                 if let Err(error) = ack_writer.write_all(PEER_IDENTITY_ACK) {
                     log::warn!("spawn-queue: receipt ack failed: {error}");
                 }
@@ -2044,7 +2048,6 @@ impl PlexiApp {
                     pending_agent_boots: Vec::new(),
                     pending_submits: Vec::new(),
                     pending_send_approvals: Vec::new(),
-            spawn_receipts: Default::default(),
                     pane_heartbeats: restored.pane_heartbeats,
                     pane_worktrees: HashMap::new(),
                     last_worktree_close_reports: HashMap::new(),
@@ -2339,7 +2342,6 @@ impl PlexiApp {
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
             pending_send_approvals: Vec::new(),
-            spawn_receipts: Default::default(),
             pane_heartbeats: HashMap::new(),
             pane_worktrees: HashMap::new(),
             last_worktree_close_reports: HashMap::new(),
@@ -3320,7 +3322,6 @@ impl PlexiApp {
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
             pending_send_approvals: Vec::new(),
-            spawn_receipts: Default::default(),
             pane_heartbeats: HashMap::new(),
             pane_worktrees: HashMap::new(),
             last_worktree_close_reports: HashMap::new(),

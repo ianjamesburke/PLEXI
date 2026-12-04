@@ -13,7 +13,7 @@ pub(super) fn wait_for_response(response_file: &str) -> i32 {
 }
 
 fn wait_for_response_with_id(response_file: &str) -> (i32, Option<u64>) {
-    let content = match super::poll_reply(response_file, Some(crate::rpc::DEFAULT_TIMEOUT))
+    let content = match super::poll_spawn_reply(response_file, crate::rpc::DEFAULT_TIMEOUT)
         .payload_or_report("pane", OutputMode::Text)
     {
         Ok(content) => content,

@@ -1216,6 +1216,32 @@ pub(super) fn poll_reply(
     reply::HostReply::decode(crate::rpc::poll_string(response_file, timeout))
 }
 
+/// [`poll_reply`] for a spawn the host may hold on a person's Allow: after
+/// the host says so, the wait is [`PERSON_WAIT_BOUND`] instead of `timeout`.
+pub(super) fn poll_spawn_reply(
+    response_file: &str,
+    timeout: std::time::Duration,
+) -> reply::HostReply {
+    reply::HostReply::decode(crate::rpc::poll_string_awaiting_person(
+        response_file,
+        timeout,
+        PERSON_WAIT_BOUND,
+        &mut || eprintln!("{PERSON_WAIT_NOTICE}"),
+    ))
+}
+
+/// What a CLI caller held on a person's Allow prints to stderr.
+pub(super) const PERSON_WAIT_NOTICE: &str = "Waiting for Allow in the Plexi window (Needs you)...";
+
+/// How long a spawn held on a person waits: the host's own bound plus a
+/// margin, so the host's typed timeout always arrives first.
+pub(super) const PERSON_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(
+    crate::app::held_open::HELD_OPEN_TIMEOUT.as_secs() + 10,
+);
+
+/// How long an outside-pane spawn waits for the host to answer its queue file.
+pub(super) const QUEUED_SPAWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Mint a response file for `prefix`, inject it into `payload`, and send the
 /// request over the command socket.
 ///
@@ -2170,7 +2196,12 @@ pub(super) fn queue_spawn_and_wait(
         serde_json::Value::String(response_file.clone()),
     );
     let queue_file = queue_spawn(payload, intent, summary)?;
-    match queued_spawn::wait(&queue_file, &mut receipt, std::time::Duration::from_secs(10)) {
+    match queued_spawn::wait(
+        &queue_file,
+        &mut receipt,
+        QUEUED_SPAWN_DEADLINE,
+        PERSON_WAIT_BOUND,
+    ) {
         queued_spawn::SpawnOutcome::Answered(reply) => Ok(Some(reply)),
         queued_spawn::SpawnOutcome::Pending => Ok(None),
         queued_spawn::SpawnOutcome::Cancelled(error) => {
