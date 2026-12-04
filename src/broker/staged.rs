@@ -14,7 +14,8 @@
 use super::{gate, Decision, GrantRecord, GrantStore, TargetType};
 
 /// Whether a commit that does not widen durable authority writes the file.
-/// A widening always does, before it is published.
+/// A widening always does, before it is published; so does any commit that
+/// removes a durable row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Persist {
     /// A durable decision.
@@ -228,7 +229,8 @@ impl GrantStore {
         persist: Persist,
         staged: Vec<GrantRecord>,
     ) -> Result<(), Unsaved> {
-        if DurableChange::between(self.records(), &staged) == DurableChange::Widens {
+        let change = DurableChange::between(self.records(), &staged);
+        if change == DurableChange::Widens {
             let part = narrowed(self.records(), &staged);
             let live = part != self.records();
             let removed = self.go_live(mutation, part);
@@ -253,7 +255,9 @@ impl GrantStore {
             };
         }
         let removed = self.go_live(mutation, staged);
-        if persist == Persist::WhenWidening {
+        // A commit that takes durable rows away is sealed whatever rows it
+        // brings, or a restart would restore what it removed.
+        if persist == Persist::WhenWidening && change != DurableChange::Narrows {
             return Ok(());
         }
         match self.seal_rows(self.records()) {

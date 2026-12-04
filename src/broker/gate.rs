@@ -916,6 +916,9 @@ pub struct PermissionMonitor {
     /// A consent card retired because the plugin's set changed, and the card
     /// that replaced it: its waiters moved there (stint 2034).
     card_successors: Mutex<std::collections::HashMap<String, CardNext>>,
+    /// Card batches stored whose commit fact the audit refused, by grant id:
+    /// (pending id, owner). Written at the next sweep (stint 2034).
+    owed_commits: Mutex<std::collections::BTreeMap<String, (String, RecordOwner)>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
     /// "Allow once" when the accesskit tree has not published that label.
     sheet_buttons: Mutex<Vec<SheetButton>>,
@@ -1610,6 +1613,7 @@ impl PermissionMonitor {
             seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
             card_successors: Default::default(),
+            owed_commits: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
             sheet_published_epoch: AtomicU64::new(0),
@@ -2689,7 +2693,9 @@ impl PermissionMonitor {
                 .map(|row| row.id.clone())
                 .collect();
             for old in &open {
-                log::info!("plugin_card: {old} settled by stored answers ({outcome:?}); ending it");
+                log::info!(
+                    "plugin_card: {old} settled by stored answers ({outcome:?}); ending it"
+                );
                 self.card_successors
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2830,6 +2836,37 @@ impl PermissionMonitor {
         let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
         let _decision = self.decision_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.drop_card_waiters_locked(|w| !w.live(), "caller_gone");
+        self.write_owed_commits();
+    }
+
+    /// Append each owed card commit fact; one the audit refuses stays owed.
+    fn write_owed_commits(&self) {
+        let owed =
+            std::mem::take(&mut *self.owed_commits.lock().unwrap_or_else(|e| e.into_inner()));
+        for (grant_id, (pending_id, actor)) in owed {
+            let written = self.audit_with(
+                &AuditFact {
+                    kind: "commit".to_string(),
+                    actor: actor.clone(),
+                    call_id: String::new(),
+                    grant_id: grant_id.clone(),
+                    resource_id: String::new(),
+                    args_fingerprint: String::new(),
+                    operation_id: String::new(),
+                    decision: "committed".to_string(),
+                    revision_before: String::new(),
+                    revision_after: String::new(),
+                },
+                serde_json::json!({ "pending_request_id": pending_id }),
+            );
+            if let Err(error) = written {
+                log::warn!("plugin_card: {grant_id} is stored; its commit fact is owed: {error}");
+                self.owed_commits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(grant_id, (pending_id, actor));
+            }
+        }
     }
 
     /// Callers hold the resolve and decision locks.
@@ -3204,32 +3241,28 @@ impl PermissionMonitor {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|row| row.id != pending_id);
         if card {
-            // The batch's outcome, after the commit it names.
-            if let Err(error) = self.audit_with(
-                &AuditFact {
-                    kind: "commit".to_string(),
-                    actor: pending.binding.owner(),
-                    call_id: String::new(),
-                    grant_id: grant_id.clone(),
-                    resource_id: String::new(),
-                    args_fingerprint: String::new(),
-                    operation_id: String::new(),
-                    decision: "committed".to_string(),
-                    revision_before: String::new(),
-                    revision_after: String::new(),
-                },
-                serde_json::json!({ "pending_request_id": pending_id }),
-            ) {
-                log::warn!("plugin_card: {grant_id} is stored; its commit fact was not: {error}");
-            }
+            // The batch's outcome, after the commit it names. Refused, it is
+            // owed under the grant id and written at the next sweep.
+            self.owed_commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    grant_id.clone(),
+                    (pending_id.to_string(), pending.binding.owner()),
+                );
+            self.write_owed_commits();
         }
         log::info!("permission_monitor: approved pending {pending_id} as {grant_id}");
-        let _ = self.close_needs_you(
+        if !self.close_needs_you(
             pending_id,
             NeedsYouResolution::Approved,
             "approved",
             &grant_id,
-        );
+        ) {
+            // The grant stands: its item must not wait on a person.
+            log::error!("needs_you: approval audit failed for {pending_id}; closing it");
+            self.dismiss_without_audit(pending_id, NeedsYouResolution::Approved);
+        }
         // Publish the verdict after settling the card on the desktop.
         self.resolutions
             .lock()

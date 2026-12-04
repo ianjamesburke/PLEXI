@@ -14,7 +14,7 @@ use super::HostHarness;
 pub(crate) const ID: &str = "consent-fixture";
 
 /// Version, list, show, list again (a refresh), then one change.
-const MAIN_PY: &str = r#"import json
+pub(crate) const MAIN_PY: &str = r#"import json
 from plexi_sdk.effects import CliOperation, SetTitle
 from plexi_sdk.events import CliOperationResult
 from plexi_sdk.ui import Column, Text

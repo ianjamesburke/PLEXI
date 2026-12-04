@@ -192,6 +192,73 @@ fn r11_a_card_is_never_an_ordinary_ask() {
     assert!(Rig::rows().is_empty());
 }
 
+/// R1: renewing a returning card for "until Plexi quits" replaces the
+/// earlier 30-day rows, and that removal is sealed: after a restart the old
+/// durable allows do not come back.
+#[test]
+fn r1_a_session_renewal_seals_the_durable_rows_it_replaced() {
+    let rig = Rig::new();
+    let first = card_in(&rig, &rig.workspace, held("a"));
+    Rig::monitor()
+        .approve_pending(&first, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    std::fs::write(
+        rig.plugin_dir.join("main.py"),
+        format!("{}\n# edited\n", super::plugin_consent_tests::MAIN_PY),
+    )
+    .unwrap();
+    let again = card_in(&rig, &rig.workspace, held("b"));
+    Rig::monitor()
+        .approve_pending(&again, ApprovalChoice::Session)
+        .unwrap();
+    assert!(Rig::rows()
+        .iter()
+        .all(|row| row.duration == crate::broker::GrantDuration::Session));
+    crate::broker::gate::PermissionMonitor::reload_for_test(&crate::config::config_dir());
+    let rows = Rig::rows();
+    assert!(
+        rows.is_empty(),
+        "the replaced 30-day rows came back: {rows:?}"
+    );
+}
+
+/// R12: when the audit fails after a card's rows are stored, the grant
+/// stands with no dangling Needs-you item, and the batch's commit outcome is
+/// owed under its grant id and written once the audit works again.
+#[test]
+fn r12_a_failed_post_save_audit_leaves_one_recoverable_outcome() {
+    let rig = Rig::new();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    // The grant fact is written; every later append fails.
+    Rig::monitor().fail_audit_after(Some(1));
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    let grant = Rig::rows()[0].grant_id.clone();
+    assert!(
+        !Rig::monitor()
+            .host_records()
+            .open()
+            .iter()
+            .any(|item| item.id == card),
+        "no Needs-you item outlives the stored grant"
+    );
+    let commits = || {
+        Rig::monitor()
+            .host_records()
+            .audit()
+            .into_iter()
+            .filter(|fact| fact.kind == "commit" && fact.grant_id == grant)
+            .count()
+    };
+    assert_eq!(commits(), 0);
+    Rig::monitor().fail_audit_after(None);
+    Rig::monitor().prune_card_waiters();
+    assert_eq!(commits(), 1, "the owed outcome is written once");
+    Rig::monitor().prune_card_waiters();
+    assert_eq!(commits(), 1);
+}
+
 /// F1: the same plugin in two workspaces is two cards, never one.
 #[test]
 fn f1_two_workspaces_never_share_a_card() {
