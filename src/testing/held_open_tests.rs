@@ -867,22 +867,65 @@ fn an_inventory_revoke_of_the_load_ask_ends_the_held_open_as_denied() {
         .any(|l| l.contains("held_open: ended") && l.contains("why=denied")));
 }
 
+/// Approve the Needs-you card `id` the way a person does: open it, let it
+/// arm, and pick Approve on the card.
+fn approve_on_card(rig: &mut Rig, id: &str) -> bool {
+    rig.h.app.attention_queue.decision_overlay = None;
+    assert!(
+        rig.h.app.open_decision_overlay_for_ask(id),
+        "the card opens"
+    );
+    rig.h.app.arm_decision_overlay_for_test();
+    let approve = rig
+        .h
+        .app
+        .attention_queue
+        .decision_overlay
+        .as_ref()
+        .unwrap()
+        .options
+        .iter()
+        .position(|option| option.key == "approve")
+        .expect("the card shows Approve");
+    rig.h.app.pick_decision_overlay_option(approve)
+}
+
+/// An agent's inventory "allow" on the held open's ask, asking `requested`.
+fn inventory_allow(requested: Option<ApprovalChoice>) -> (String, String) {
+    let ask = Rig::ask().unwrap();
+    let outcome =
+        Rig::monitor().mutate_entry_for(&ask, "allow", &inventory_caller(true), requested);
+    let crate::broker::gate::PermissionMutation::NeedsYou { needs_you_id, .. } = outcome else {
+        panic!("an agent's allow files a card: {outcome:?}");
+    };
+    (ask, needs_you_id)
+}
+
+/// No standing load grant was written for the fixture.
+fn assert_no_load_grant() {
+    let grants: Vec<_> = Rig::monitor()
+        .host_records()
+        .entries()
+        .into_iter()
+        .filter(|entry| {
+            entry.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL
+                && entry.kind == "allow"
+        })
+        .collect();
+    assert!(grants.is_empty(), "a load grant was written: {grants:?}");
+}
+
 /// An agent's inventory "allow" on the held open's ask files a second card
-/// and grants nothing by itself. Approving the card decides the ask only
-/// with a choice the load ask takes: a bare allow (once) is refused and the
-/// open still holds; an allow asking for always opens the view.
+/// and grants nothing by itself. Approving that card on the desktop decides
+/// the ask only with a choice the load ask takes: a bare allow (once) is
+/// refused and the open still holds; an allow asking for always opens it.
 #[test]
 fn an_inventory_allow_of_the_load_ask_files_a_card_and_the_open_follows_it() {
     for (requested, opens) in [(None, false), (Some(ApprovalChoice::Always), true)] {
         let mut rig = Rig::new();
         rig.open_from_palette();
         rig.h.run_frames(2);
-        let ask = Rig::ask().unwrap();
-        let outcome =
-            Rig::monitor().mutate_entry_for(&ask, "allow", &inventory_caller(true), requested);
-        let crate::broker::gate::PermissionMutation::NeedsYou { needs_you_id, .. } = outcome else {
-            panic!("an agent's allow files a card: {outcome:?}");
-        };
+        let (ask, card) = inventory_allow(requested);
         rig.h.run_frames(2);
         assert_eq!(
             Rig::ask(),
@@ -890,12 +933,7 @@ fn an_inventory_allow_of_the_load_ask_files_a_card_and_the_open_follows_it() {
             "filing the card decided nothing"
         );
         assert_eq!(rig.h.app.held_opens.len(), 1, "the open still holds");
-        let approved = Rig::monitor().resolve_needs_you_from(
-            &needs_you_id,
-            true,
-            crate::broker::gate::ResolveSurface::Desktop,
-        );
-        assert_eq!(approved.is_ok(), opens, "{requested:?}: {approved:?}");
+        assert_eq!(approve_on_card(&mut rig, &card), opens, "{requested:?}");
         if opens {
             rig.until("the view to open", |rig| !rig.panes().is_empty());
             assert!(rig.h.app.held_opens.is_empty());
@@ -904,10 +942,65 @@ fn an_inventory_allow_of_the_load_ask_files_a_card_and_the_open_follows_it() {
             assert!(rig.panes().is_empty());
             assert_eq!(Rig::ask(), Some(ask.clone()));
             assert_eq!(rig.h.app.held_opens.len(), 1);
+            assert_no_load_grant();
             rig.expire_holds();
             rig.assert_late_allow_starts_nothing(&ask);
         }
     }
+}
+
+/// Review F3: the caller leaves after the last logic pass and before the
+/// inventory card is approved. The approval sweeps first: no grant, no pane.
+#[test]
+fn an_inventory_confirmation_after_the_caller_left_grants_nothing() {
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let (_token, client) = rig.open_from_pane(terminal);
+    rig.h.run_frames(2);
+    let (ask, card) = inventory_allow(Some(ApprovalChoice::Always));
+    drop(client);
+    approve_on_card(&mut rig, &card);
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty(), "a gone caller's open launched");
+    assert_no_load_grant();
+    assert!(Rig::ask().is_none(), "the ask was retired");
+    let _ = ask;
+}
+
+/// Review F3: the clock ran out before the inventory card was approved. The
+/// approval sweeps first and the expired hold never launches or grants.
+#[test]
+fn an_inventory_confirmation_after_the_clock_ran_out_grants_nothing() {
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let (_ask, card) = inventory_allow(Some(ApprovalChoice::Always));
+    rig.h.app.held_opens[0].expires_at = Instant::now();
+    approve_on_card(&mut rig, &card);
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty(), "an expired hold launched");
+    assert_no_load_grant();
+    assert!(rig.h.app.held_opens.is_empty());
+}
+
+/// Review F3: an Allow recorded before the logic pass that sees the expired
+/// clock does not launch.
+#[test]
+fn an_allow_recorded_after_the_clock_ran_out_does_not_launch() {
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    rig.h.app.held_opens[0].expires_at = Instant::now();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.h.run_frames(3);
+    assert!(
+        rig.panes().is_empty(),
+        "an expired hold launched on a late Allow"
+    );
+    assert!(rig.h.app.held_opens.is_empty());
 }
 
 /// Closing the terminal pane a `view open` came from ends its held open,

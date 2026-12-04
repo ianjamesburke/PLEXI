@@ -257,8 +257,9 @@ impl PlexiApp {
                 }
                 (_, false) => ended.push((held, End::CallerGone)),
                 _ if !origin_current => ended.push((held, End::OriginGone)),
+                // An Allow recorded after the clock ran out does not launch.
+                _ if now >= held.expires_at => ended.push((held, End::Timeout)),
                 (Some(_), true) => allowed.push(held),
-                (None, true) if now >= held.expires_at => ended.push((held, End::Timeout)),
                 (None, true) => self.held_opens.push(held),
             }
         }
