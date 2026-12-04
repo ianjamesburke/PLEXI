@@ -11305,6 +11305,129 @@ mod tests {
         });
     }
 
+    /// Stint 2034 split "Always" into ThirtyDays and Forever. A grants file
+    /// written before it holds rows of the shapes the old Always wrote: a
+    /// plugin load and a folder trust with no expiry, a plugin capability with
+    /// a 30-day expiry. Each still reads, lists and decides the same, and is
+    /// exactly what the new choice behind the same button writes.
+    #[test]
+    fn a_grants_file_from_before_the_always_split_reads_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let place =
+            |tool: &str, actor_type: ActorType, actor_id: &str, target: TargetType| ExactBinding {
+                agent_run: None,
+                actor: crate::broker::principal::Principal::from_actor(actor_type, actor_id, None)
+                    .unwrap()
+                    .into(),
+                actor_scope: ActorScope::User,
+                trust_origin: "host".to_string(),
+                workspace_root: ws.path().to_path_buf(),
+                target_type: target,
+                target_id: tool.to_string(),
+                resource_scope: super::super::ResourceScope::Workspace,
+                resource_id: None,
+                args_fingerprint: fingerprint_args("{}").unwrap(),
+                session_id: None,
+                package_id: String::new(),
+                instance_id: None,
+                context_id: None,
+                call_id: String::new(),
+                operation_id: String::new(),
+            };
+        let load = place(
+            crate::host::plugin_admission::LOAD_INSTALLED_TOOL,
+            ActorType::Plugin,
+            "old-plugin",
+            TargetType::Package,
+        );
+        let trust = place(
+            crate::host::plugin_admission::TRUST_FOLDER_TOOL,
+            ActorType::User,
+            crate::broker::principal::LOCAL_USER_ID,
+            TargetType::Package,
+        );
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + ALWAYS_TTL_SECS;
+        let mut capability = GrantRecord::plugin_capability(
+            "old-plugin",
+            ws.path(),
+            crate::app::permissions::Capability::FsRead,
+            Decision::Allow,
+        );
+        capability.expires_at = Some(expires);
+        let before = vec![
+            GrantRecord::from_binding(
+                &load,
+                Decision::Allow,
+                GrantDuration::PackageIdentity,
+                GrantSource::User,
+                "grant_load",
+            ),
+            GrantRecord::from_binding(
+                &trust,
+                Decision::Allow,
+                GrantDuration::PackageIdentity,
+                GrantSource::User,
+                "grant_trust",
+            ),
+            capability,
+        ];
+        let mut store = GrantStore::load_or_default(dir.path()).unwrap();
+        for row in &before {
+            store.record(row.clone());
+        }
+        store.save();
+
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let after = monitor.store().records().to_vec();
+        assert_eq!(after.len(), before.len());
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(
+                (&old.target_id, old.duration, old.expires_at, old.decision),
+                (&new.target_id, new.duration, new.expires_at, new.decision),
+            );
+        }
+        let now = monitor.now_secs();
+        for binding in [&load, &trust] {
+            assert_eq!(
+                monitor
+                    .store()
+                    .evaluate_at(&PermissionRequest::exact(binding), None, now),
+                Decision::Allow,
+                "{} still allowed",
+                binding.target_id
+            );
+        }
+        let listed = monitor.host_records().entries();
+        let expiry = |grant: &str| {
+            listed
+                .iter()
+                .find(|entry| entry.id.contains(grant))
+                .unwrap_or_else(|| panic!("{grant} listed: {listed:?}"))
+                .expires_at
+        };
+        assert_eq!(expiry("grant_load"), None, "a plugin allow stands");
+        assert_eq!(expiry("grant_trust"), None, "a folder trust stands");
+
+        // The button behind each old row now writes the same row.
+        let forever = monitor.allow_record(&load, ApprovalChoice::Forever, "g");
+        assert_eq!(
+            (forever.duration, forever.expires_at),
+            (before[0].duration, None)
+        );
+        let mut use_binding = load.clone();
+        use_binding.target_type = TargetType::Capability;
+        use_binding.target_id = "fs.read".to_string();
+        let thirty = monitor.allow_record(&use_binding, ApprovalChoice::ThirtyDays, "g");
+        assert!(thirty
+            .expires_at
+            .is_some_and(|at| (at - expires).abs() < 60));
+    }
+
     #[test]
     fn sealed_profile_rejects_stripped_or_corrupt_mac() {
         let stripped = tempfile::tempdir().unwrap();
