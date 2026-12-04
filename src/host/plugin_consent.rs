@@ -192,7 +192,7 @@ fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Ma
             let own = bound.binding.split('.').next().unwrap_or_default();
             let own = format!("{}#{own}.", line.id);
             let before = format!("{}#", line.id);
-            if allows.iter().any(|id| *id == exact) {
+            if allows.contains(&exact) {
                 Mark::Allowed
             } else if allows.iter().any(|id| id.starts_with(&own)) {
                 Mark::Unchanged
