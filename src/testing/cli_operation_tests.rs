@@ -874,3 +874,31 @@ fn closing_the_pane_leaves_no_start_ask_or_parked_call() {
 fn relaunch_retires_the_old_guests_start_asks_and_parked_call() {
     an_end_leaves_no_start_ask(End::Relaunch);
 }
+
+/// Visual review: a start ask in the decision overlay, in a dark and a light
+/// theme. Writes `plexi-2044-start-ask-<theme>.png` to the temp directory.
+#[test]
+fn a_start_ask_renders_in_the_decision_overlay_for_visual_review() {
+    for theme in ["plexi-dusk", "plexi-dawn"] {
+        let mut e2e = E2e::with(START_MANIFEST, START_PY, true);
+        let pane = e2e.launch("idle");
+        e2e.until(pane, false, "four asks at start", |_, _| {
+            start_asks(pane).len() == 4
+        });
+        let app = &mut e2e.h.app;
+        let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+        app.colors = crate::ui::theme::Colors::from_config(&cfg);
+        app.theme = crate::ui::theme::terminal_theme(
+            &cfg,
+            crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+        );
+        crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        app.sync_attention_queue();
+        let id = E2e::ask_for("start.set").unwrap();
+        assert!(app.open_decision_overlay_for_ask(&id));
+        e2e.h.run_frames(3);
+        let path = std::env::temp_dir().join(format!("plexi-2044-start-ask-{theme}.png"));
+        e2e.h.render_png(&path).expect("render the start ask");
+        eprintln!("SCREENSHOT {}", path.display());
+    }
+}
