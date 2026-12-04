@@ -1261,8 +1261,8 @@ fn plugin_install_with_pin_inner(
 }
 
 /// Install writes no permission (stint 1291): the CLI process is not the
-/// host, and `--yes` confirms the install only. Says, per runtime, what the
-/// first launch gives automatically and what waits for a person.
+/// host, and `--yes` confirms the install only. Lists what the plugin
+/// declares and, per runtime, what still asks at use.
 fn announce_capabilities_ask_at_launch(report: &crate::app::package::PackageReport) {
     if let Some(line) = install_permission_line(report) {
         log::info!(
@@ -1292,34 +1292,32 @@ fn install_permission_line(report: &crate::app::package::PackageReport) -> Optio
     if automatic.is_empty() && needs_person.is_empty() && asks_at_use.is_empty() {
         return None;
     }
-    let mut line = format!(
-        "Installing grants no permissions. When '{}' first runs",
-        report.id
-    );
-    let mut parts = Vec::new();
-    if !automatic.is_empty() {
-        parts.push(format!(" it gets {} automatically", automatic.join(", ")));
-    }
+    // Install grants nothing; the first open asks on one card (stint 2034).
+    let declared: Vec<&str> = automatic
+        .iter()
+        .chain(&asks_at_use)
+        .chain(&needs_person)
+        .map(String::as_str)
+        .collect();
+    let mut line = format!("'{}' declares {}.", report.id, declared.join(", "));
     if !asks_at_use.is_empty() {
-        parts.push(format!(
-            " {} wait for your approval at each use you have not allowed",
+        line.push_str(&format!(
+            " {} also ask at each use you have not allowed.",
             asks_at_use.join(", ")
         ));
     }
     if !needs_person.is_empty() {
-        parts.push(match report.runtime {
+        line.push_str(&match report.runtime {
             PackageRuntime::Wasm => format!(
-                " {} wait for your approval in the Plexi window",
+                " {} wait for your approval in the Plexi window.",
                 needs_person.join(", ")
             ),
             PackageRuntime::Python => format!(
-                " {} stay withheld: Python plugins cannot ask for them yet",
+                " {} stay withheld: Python plugins cannot ask for them yet.",
                 needs_person.join(", ")
             ),
         });
     }
-    line.push_str(&parts.join(";"));
-    line.push('.');
     Some(line)
 }
 
@@ -2622,14 +2620,14 @@ mod plugin_install_workspace_tests {
         };
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs it gets timer automatically; spawn.plugin wait for your approval at each use you have not allowed; secrets.get stay withheld: Python plugins cannot ask for them yet."
+            "'p' declares timer, spawn.plugin, secrets.get. spawn.plugin also ask at each use you have not allowed. secrets.get stay withheld: Python plugins cannot ask for them yet."
         );
         report.runtime = PackageRuntime::Wasm;
         report.capabilities = Vec::new();
         report.wasm_required_capabilities = vec!["fs:write:/w".to_string()];
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs fs:write:/w wait for your approval in the Plexi window."
+            "'p' declares fs:write:/w. fs:write:/w wait for your approval in the Plexi window."
         );
         report.wasm_required_capabilities = Vec::new();
         assert!(super::install_permission_line(&report).is_none());

@@ -422,7 +422,7 @@ fn revocation_of_a_remembered_operation_survives_a_restart() {
         .host_records()
         .entries()
         .into_iter()
-        .find(|row| row.tool == "cli.op.read" && row.kind == "allow")
+        .find(|row| row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL && row.kind == "allow")
         .expect("the remembered grant is in the Permissions inventory");
     assert!(E2e::monitor()
         .revoke_grant_id(&grant.id)
@@ -434,7 +434,7 @@ fn revocation_of_a_remembered_operation_survives_a_restart() {
             .host_records()
             .entries()
             .iter()
-            .all(|row| !(row.tool == "cli.op.read" && row.kind == "allow")),
+            .all(|row| !(row.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL && row.kind == "allow")),
         "a revoked grant must not come back after restart"
     );
     let pane = e2e.launch(r#"[{"id":"r2","op":"fixture.echo","values":{"word":"again"}}]"#);

@@ -170,12 +170,17 @@ pub(crate) fn admit(
 
 /// Each line's mark, from the plugin's standing allows.
 fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Mark> {
+    // Every allow the plugin was given, live or lapsed: "before" is history.
     let allows: Vec<String> = monitor
-        .host_records()
-        .entries()
-        .into_iter()
-        .filter(|entry| entry.kind == "allow" && entry.actor_id == plugin_id)
-        .filter_map(|entry| entry.resource_id)
+        .grant_store()
+        .records()
+        .iter()
+        .filter(|row| {
+            row.actor.id() == plugin_id
+                && row.decision == crate::broker::Decision::Allow
+                && row.target_type == TargetType::CliOperation
+        })
+        .filter_map(|row| row.resource_id.clone())
         .collect();
     lines
         .iter()

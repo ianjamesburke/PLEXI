@@ -677,3 +677,27 @@ fn screenshot_the_consent_card() {
         }
     }
 }
+
+/// `permissions list` shows the card's grant as one row with its expiry, and
+/// revoking that row revokes the whole card.
+#[test]
+fn the_card_is_one_row_in_the_permissions_list_and_revokes_as_one() {
+    let rig = Rig::new();
+    let (card, _) = rig.waiting(true);
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    let rows: Vec<_> = Rig::monitor()
+        .host_records()
+        .entries()
+        .into_iter()
+        .filter(|entry| entry.actor_id == ID && entry.kind == "allow")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].tool, crate::broker::gate::PLUGIN_CONSENT_TOOL);
+    assert!(rows[0].expires_at.is_some());
+    assert!(rows[0].summary.contains("(5 permissions)"), "{}", rows[0].summary);
+    assert!(Rig::monitor().revoke_grant_id(&rows[0].id).unwrap());
+    assert!(Rig::rows().is_empty(), "every line went with it");
+    assert!(matches!(rig.card(true), CardAdmission::Waiting { .. }));
+}

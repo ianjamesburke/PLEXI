@@ -900,7 +900,7 @@ fn remembered_consent_is_rechecked_on_every_call_and_revocation_blocks() {
         .host_records()
         .entries()
         .into_iter()
-        .find(|e| e.tool == "cli.op.read" && e.kind == "allow")
+        .find(|e| e.tool == crate::broker::gate::PLUGIN_CONSENT_TOOL && e.kind == "allow")
         .expect("remembered grant is listed in the Permissions inventory");
     assert!(rig
         .monitor

@@ -5841,6 +5841,7 @@ impl PermissionMonitor {
         self.expire_soft_grants();
         let now = self.now_secs();
         let mut entries = Vec::new();
+        let mut card_lines: std::collections::HashMap<String, usize> = Default::default();
         {
             let store = self.store();
             let uses = self
@@ -5882,7 +5883,25 @@ impl PermissionMonitor {
                     entry.kind = "in use".into();
                     entry.summary.push_str(" (in use)");
                 }
+                // A plugin's consent card is one grant: one row, revoked as
+                // one (stint 2034).
+                if is_card_line(record) {
+                    *card_lines.entry(entry.id.clone()).or_default() += 1;
+                    if card_lines[&entry.id] > 1 {
+                        continue;
+                    }
+                    entry.tool = PLUGIN_CONSENT_TOOL.to_string();
+                    entry.resource_id = None;
+                }
                 entries.push(entry);
+            }
+        }
+        for entry in entries.iter_mut() {
+            if let Some(lines) = card_lines.get(&entry.id) {
+                entry.summary = format!(
+                    "{} allow {} its consent card ({lines} permissions) since {}",
+                    entry.actor_id, entry.duration, entry.when
+                );
             }
         }
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7448,6 +7467,14 @@ fn choice_name(choice: ApprovalChoice) -> &'static str {
         ApprovalChoice::AllowTool => "allow_tool_session",
         ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
     }
+}
+
+/// A row a plugin's consent card writes: its load or a declared operation.
+fn is_card_line(record: &GrantRecord) -> bool {
+    record.actor.kind() == ActorType::Plugin
+        && record.decision == Decision::Allow
+        && (record.target_type == TargetType::Package
+            || record.target_type == TargetType::CliOperation)
 }
 
 /// Two card lines ask for the same thing.
