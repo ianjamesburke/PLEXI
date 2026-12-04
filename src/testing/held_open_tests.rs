@@ -959,3 +959,45 @@ fn a_held_open_renders_its_ask_and_timeout_for_visual_review() {
         eprintln!("SCREENSHOT {}", path.display());
     }
 }
+
+/// Review F1: a host-raised card arms on the first frame it is painted, not
+/// when it is raised. A second spent unpainted (an occluded window) arms
+/// nothing; until armed, no choice key decides, Deny included.
+#[test]
+fn a_host_raised_card_arms_only_after_it_is_painted() {
+    let mut rig = Rig::new();
+    // Raised from the host's logic, with no frame painted yet.
+    rig.open_from_palette();
+    let ask = Rig::ask().unwrap();
+    // The arm delay passes while the window shows nothing.
+    rig.h.app.arm_decision_overlay_for_test();
+    rig.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    rig.release_keys();
+    assert_eq!(
+        Rig::ask(),
+        Some(ask.clone()),
+        "Enter on the first painted frame decided"
+    );
+    assert!(rig.panes().is_empty());
+    rig.h.press_key(egui::Key::Num2, egui::Modifiers::NONE);
+    rig.h.frame(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Num2,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    });
+    assert_eq!(Rig::ask(), Some(ask.clone()), "an unarmed Deny decided");
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    rig.h.app.arm_decision_overlay_for_test();
+    rig.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+    rig.until("the view to open", |rig| !rig.panes().is_empty());
+    assert!(Rig::ask().is_none());
+}

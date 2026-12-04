@@ -153,6 +153,11 @@ pub struct DecisionOverlayState {
     pub stale_notice: Option<(String, Instant)>,
     pub source: QueueSource,
     grouped: Option<GroupedQuestionDraft>,
+    /// Raised by the host, not opened by the person: its arm delay starts
+    /// on the first frame it is painted, and until armed it takes no choice.
+    raised_by_host: bool,
+    /// The card has been painted in a visible window at least once.
+    painted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +221,8 @@ impl DecisionOverlayState {
             stale_notice: None,
             source: bar.source.clone(),
             grouped: None,
+            raised_by_host: false,
+            painted: false,
         }
     }
 
@@ -1587,12 +1594,16 @@ impl PlexiApp {
         // any open on an injected frame, keeps the arm delay.
         let request = crate::broker::consent::consent_request_key(&bar.id);
         let now = std::time::Instant::now();
-        if raised_by_host || self.synthetic_input_frame {
+        if raised_by_host {
+            // Arms on its first painted frame (draw_decision_overlay_modal).
+            self.attention_queue.decision_guard.clear();
+        } else if self.synthetic_input_frame {
             self.attention_queue.decision_guard.focus(request, now);
         } else {
             self.attention_queue.decision_guard.focus_armed(request, now);
         }
         let mut overlay = DecisionOverlayState::from_bar(&bar);
+        overlay.raised_by_host = raised_by_host;
         if let QueueSource::BrokerPending { request_id } = &bar.source {
             if PermissionMonitor::loaded(&crate::config::config_dir())
                 .and_then(|monitor| monitor.host_records().pending_id(request_id))
@@ -2099,6 +2110,19 @@ impl PlexiApp {
         let Some(overlay) = self.attention_queue.decision_overlay.clone() else {
             return false;
         };
+        if overlay.raised_by_host
+            && !self
+                .attention_queue
+                .decision_guard
+                .input(Instant::now(), self.synthetic_input_frame)
+                .armed
+        {
+            log::info!(
+                "decision_overlay: host-raised ask_id={} not armed; choice ignored",
+                overlay.ask_id
+            );
+            return false;
+        }
         let Some(option) = overlay.options.get(option_idx).cloned() else {
             return false;
         };
@@ -2884,9 +2908,23 @@ impl PlexiApp {
     }
 
     fn draw_decision_overlay_modal(&mut self, ctx: &egui::Context) {
-        let Some(overlay) = self.attention_queue.decision_overlay.clone() else {
+        let Some(overlay) = self.attention_queue.decision_overlay.as_mut() else {
             return;
         };
+        if overlay.raised_by_host && !overlay.painted {
+            // This frame is the first a person can see it: the delay starts now.
+            overlay.painted = true;
+            let request = crate::broker::consent::consent_request_key(&overlay.ask_id);
+            log::info!(
+                "decision_overlay: host-raised ask_id={} first painted; arming",
+                overlay.ask_id
+            );
+            self.attention_queue
+                .decision_guard
+                .focus(request, Instant::now());
+            ctx.request_repaint_after(crate::broker::consent::ARM_DELAY);
+        }
+        let overlay = overlay.clone();
         let colors = self.colors;
         let screen = ctx.Viewport_rect_fallback();
 
