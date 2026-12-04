@@ -3065,8 +3065,17 @@ impl PlexiApp {
                                         .inner_margin(egui::Margin::symmetric(12, 10))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            egui::ScrollArea::vertical()
+                                            // A solid bar, not the host's hover-only
+                                            // floating one: an overflowing body must
+                                            // show that there is more to read.
+                                            ui.style_mut().spacing.scroll =
+                                                egui::style::ScrollStyle::solid();
+                                            let floating = ui.style().spacing.scroll.floating;
+                                            let out = egui::ScrollArea::vertical()
                                                 .id_salt("decision_overlay_body_scroll")
+                                                .scroll_bar_visibility(
+                                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                                )
                                                 .max_height(body_max)
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
@@ -3081,9 +3090,11 @@ impl PlexiApp {
                                                         colors.text_primary,
                                                         code_w,
                                                     );
-                                                })
+                                                });
+                                            (out, floating)
                                         });
-                                    body_h = Some(block.inner.inner_rect.height());
+                                    let (body_scroll, body_floating) = block.inner;
+                                    body_h = Some(body_scroll.inner_rect.height());
                                     if let Some(warning) = pinned {
                                         ui.add_space(style::SPACE_SM);
                                         let shown = ui.add(
@@ -3107,8 +3118,10 @@ impl PlexiApp {
                                         d.insert_temp(
                                             egui::Id::new("decision_overlay_body_metrics"),
                                             (
-                                                block.inner.content_size.y,
-                                                block.inner.inner_rect.height(),
+                                                body_scroll.content_size.y,
+                                                body_scroll.inner_rect.height(),
+                                                // The bar this body is painted with.
+                                                body_floating,
                                             ),
                                         )
                                     });

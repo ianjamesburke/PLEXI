@@ -1043,14 +1043,18 @@ fn a_tall_card_keeps_its_choices_and_hints_on_screen() {
             viewport.y
         );
         assert!(card.y <= h, "{w}x{h}: card {} fits", card.y);
-        let (body, body_view): (f32, f32) = app
+        let (body, body_view, floating): (f32, f32, bool) = app
             .ctx
             .data(|d| d.get_temp(egui::Id::new("decision_overlay_body_metrics")))
             .expect("body metrics");
+        assert!(
+            !floating,
+            "{w}x{h}: the body's bar is solid, not hover-only"
+        );
         if (w, h) == (800.0, 600.0) {
             assert!(
                 body > body_view,
-                "{w}x{h}: the body scrolls ({body} vs {body_view})"
+                "{w}x{h}: the body overflows and scrolls ({body} vs {body_view})"
             );
         }
         let path = std::env::temp_dir().join(format!("plexi-2034-card-sensitive-{w}x{h}.png"));
