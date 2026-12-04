@@ -1546,6 +1546,17 @@ impl PlexiApp {
     /// Open the Decision Overlay for a specific ask ID, jumping to its context and pane
     /// at `ZoomLevel::Columns`.
     pub fn open_decision_overlay_for_ask(&mut self, ask_id: &str) -> bool {
+        self.show_decision_overlay(ask_id, false)
+    }
+
+    /// Raise the Decision Overlay for an ask the host filed on the person's
+    /// behalf. It always keeps the arm delay, so a key already in flight
+    /// cannot answer it.
+    pub(crate) fn raise_decision_overlay_for_ask(&mut self, ask_id: &str) -> bool {
+        self.show_decision_overlay(ask_id, true)
+    }
+
+    fn show_decision_overlay(&mut self, ask_id: &str, raised_by_host: bool) -> bool {
         self.sync_attention_queue();
         let Some(bar) = self
             .attention_queue
@@ -1576,7 +1587,7 @@ impl PlexiApp {
         // any open on an injected frame, keeps the arm delay.
         let request = crate::broker::consent::consent_request_key(&bar.id);
         let now = std::time::Instant::now();
-        if self.synthetic_input_frame {
+        if raised_by_host || self.synthetic_input_frame {
             self.attention_queue.decision_guard.focus(request, now);
         } else {
             self.attention_queue.decision_guard.focus_armed(request, now);
@@ -1617,7 +1628,7 @@ impl PlexiApp {
             .open(crate::app::FocusKind::AttentionQueue, Some(bar.id.clone()));
         self.sync_attention_queue();
         log::info!(
-            "decision_overlay: opened ask_id={} pane_id={}",
+            "decision_overlay: opened ask_id={} pane_id={} raised_by_host={raised_by_host}",
             bar.id,
             bar.pane_id
         );

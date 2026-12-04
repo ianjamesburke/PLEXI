@@ -267,7 +267,10 @@ mod tests {
     #[test]
     fn the_outside_pane_person_wait_is_longer_than_the_queue_deadline() {
         assert!(super::super::PERSON_WAIT_BOUND > super::super::QUEUED_SPAWN_DEADLINE);
-        assert!(super::super::PERSON_WAIT_BOUND > crate::app::held_open::HELD_OPEN_TIMEOUT);
+        assert_eq!(
+            super::super::PERSON_WAIT_BOUND,
+            crate::app::held_open::HELD_OPEN_TIMEOUT + Duration::from_secs(10)
+        );
     }
 
     #[test]

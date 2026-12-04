@@ -4,8 +4,9 @@
 //! here instead of refused, when its caller can still hear the answer: a CLI
 //! connection, an in-process caller or a palette window. Each logic pass, and
 //! right before a desktop decision is applied, every held open is checked.
-//! Allow replays the open; Deny, a caller that left or the clock running out
-//! ends it, and an undecided ask is retired so a later click starts nothing.
+//! Allow replays the open; Deny, a caller that left, the asking pane gone or
+//! the clock running out ends it, and an undecided ask is retired so a later
+//! click starts nothing. The host raises the ask with the arm delay kept.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -76,6 +77,8 @@ impl HeldCaller {
 enum End {
     Denied,
     CallerGone,
+    /// The pane the request came from closed, or its scope changed.
+    OriginGone,
     Timeout,
 }
 
@@ -84,6 +87,7 @@ impl End {
         match self {
             Self::Denied => "denied",
             Self::CallerGone => "caller_gone",
+            Self::OriginGone => "origin_gone",
             Self::Timeout => "timeout",
         }
     }
@@ -183,15 +187,8 @@ impl PlexiApp {
         );
         // Another decision on screen keeps the screen; this ask waits in
         // Needs you.
-        if self.attention_queue.decision_overlay.is_none()
-            && self.open_decision_overlay_for_ask(&pending_request_id)
-        {
-            // Raised by the host, not opened by the person: the arm delay
-            // stands, so no keypress already in flight answers it.
-            self.attention_queue.decision_guard.focus(
-                crate::broker::consent::consent_request_key(&pending_request_id),
-                Instant::now(),
-            );
+        if self.attention_queue.decision_overlay.is_none() {
+            self.raise_decision_overlay_for_ask(&pending_request_id);
         }
         self.held_opens.push(HeldOpen {
             pending_request_id,
@@ -244,11 +241,22 @@ impl PlexiApp {
             let decision = monitor
                 .records_for(&held.principal)
                 .decision(&held.pending_request_id);
+            let origin_current = match &held.caller {
+                HeldCaller::Cli {
+                    origin,
+                    scope_revision,
+                    ..
+                } => self
+                    .deferred_origin_is_current(origin, *scope_revision)
+                    .is_ok(),
+                HeldCaller::Palette { .. } => true,
+            };
             match (decision, self.held_caller_live(&held.caller)) {
                 (Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways), _) => {
                     ended.push((held, End::Denied))
                 }
                 (_, false) => ended.push((held, End::CallerGone)),
+                _ if !origin_current => ended.push((held, End::OriginGone)),
                 (Some(_), true) => allowed.push(held),
                 (None, true) if now >= held.expires_at => ended.push((held, End::Timeout)),
                 (None, true) => self.held_opens.push(held),
@@ -307,6 +315,10 @@ impl PlexiApp {
             ),
             End::Timeout => format!(
                 "Did not open {}: no answer in 2 minutes.",
+                shown(&held.plugin)
+            ),
+            End::OriginGone => format!(
+                "Did not open {}: the pane that asked closed or changed scope.",
                 shown(&held.plugin)
             ),
             End::CallerGone => {

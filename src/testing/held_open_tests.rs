@@ -20,16 +20,26 @@ struct Rig {
 impl Rig {
     /// A Python plugin installed in the profile and not yet allowed.
     fn new() -> Self {
-        let mut h = HostHarness::new();
-        let plugins = h.profile_dir().join("plugins");
-        let dir = plugins.join(ID);
+        let mut rig = Self {
+            h: HostHarness::new(),
+            workspace: PathBuf::new(),
+        };
+        rig.install(ID);
+        rig.workspace = rig.h.workspace_root();
+        rig
+    }
+
+    /// Install a Python plugin `id` in the profile, not yet allowed.
+    fn install(&mut self, id: &str) {
+        let plugins = self.h.profile_dir().join("plugins");
+        let dir = plugins.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("manifest.toml"),
             format!(
-                "schema_version = 2\n\n[plugin]\nid = \"{ID}\"\nname = \"Held Fixture\"\n\
+                "schema_version = 2\n\n[plugin]\nid = \"{id}\"\nname = \"Held Fixture\"\n\
                  version = \"0.0.1\"\n\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n\n\
-                 [[contributes.views]]\nid = \"{ID}.main\"\ndefault = true\n"
+                 [[contributes.views]]\nid = \"{id}.main\"\ndefault = true\n"
             ),
         )
         .unwrap();
@@ -38,9 +48,8 @@ impl Rig {
             "from plexi_sdk.ui import Text\n\n\ndef view():\n    return Text(\"held\")\n",
         )
         .unwrap();
-        h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
-        let workspace = h.workspace_root();
-        Self { h, workspace }
+        self.h.app.registries =
+            crate::app::registry_views::RegistryViews::new_with_global(&plugins);
     }
 
     fn monitor() -> std::sync::Arc<PermissionMonitor> {
@@ -71,12 +80,71 @@ impl Rig {
     }
 
     fn open_from_palette(&mut self) {
+        self.open_id_from_palette(ID);
+    }
+
+    fn open_id_from_palette(&mut self, id: &str) {
         let invocation = self.h.app.palette_invocation();
         self.h.app.run_registered_app(
-            ID,
+            id,
             crate::app::registry::RegistrySource::Global,
             &invocation,
         );
+    }
+
+    /// Release every key a test pressed, as the OS does after a keystroke.
+    fn release_keys(&mut self) {
+        self.h.frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: [egui::Key::Num1, egui::Key::Enter]
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+
+    /// A key in flight when the host raised the ask does not answer it; a
+    /// fresh key after the arm delay does.
+    fn assert_only_a_fresh_key_answers(&mut self, log: &crate::testing::test_log::LogCapture) {
+        let ask = Self::ask().expect("the open filed its load ask");
+        assert_eq!(
+            self.h
+                .app
+                .attention_queue
+                .decision_overlay
+                .as_ref()
+                .map(|overlay| overlay.ask_id.clone()),
+            Some(ask.clone()),
+            "the host raised the ask"
+        );
+        self.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        self.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+        self.h.run_frames(2);
+        assert_eq!(Self::ask(), Some(ask.clone()), "an in-flight key answered");
+        assert!(
+            self.panes().is_empty(),
+            "an in-flight key started the plugin"
+        );
+        let lines = log.lines();
+        assert!(
+            !lines.iter().any(|l| l.contains("person-opened request")),
+            "a host-raised ask was treated as person-opened: {lines:#?}"
+        );
+        self.release_keys();
+        self.h.app.arm_decision_overlay_for_test();
+        self.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+        self.until("the view to open", |rig| !rig.panes().is_empty());
+        assert!(Self::ask().is_none());
     }
 
     fn spawn_request(&self, response_file: &str) -> plexi_protocol::HostRequest {
@@ -102,15 +170,16 @@ impl Rig {
     /// `plexi view open held-fixture` from the terminal `pane`, over a real
     /// socket pair. Returns the token and the CLI's end of the connection.
     fn open_from_pane(&mut self, pane: u64) -> (String, std::os::unix::net::UnixStream) {
+        let ancestry = [self.h.shell_pid(pane)];
+        self.open_from_pids(&ancestry)
+    }
+
+    /// The same, from the peer process chain `ancestry` (caller first).
+    fn open_from_pids(&mut self, ancestry: &[u32]) -> (String, std::os::unix::net::UnixStream) {
         let token = crate::rpc::response_file("spawn-pane-response", "json");
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let line = serde_json::to_string(&self.spawn_request(&token)).unwrap();
-        crate::app::handle_socket_line(
-            &line,
-            &self.h.ipc_tx,
-            Some(&[self.h.shell_pid(pane)]),
-            &mut server,
-        );
+        crate::app::handle_socket_line(&line, &self.h.ipc_tx, Some(ancestry), &mut server);
         drop(server);
         (token, client)
     }
@@ -266,9 +335,24 @@ fn closing_the_palette_window_ends_the_held_open() {
 fn the_clock_ends_a_held_palette_open() {
     let log = crate::testing::test_log::capture();
     let mut rig = Rig::new();
+    let before = Instant::now();
     rig.open_from_palette();
+    let after = Instant::now();
     rig.h.run_frames(2);
     let ask = Rig::ask().unwrap();
+    let expires_at = rig.h.app.held_opens[0].expires_at;
+    assert!(
+        expires_at >= before + Duration::from_secs(120)
+            && expires_at <= after + Duration::from_secs(120),
+        "the clock is two minutes from the hold"
+    );
+    rig.h.app.held_opens[0].expires_at = Instant::now() + Duration::from_secs(5);
+    rig.h.run_frames(2);
+    assert_eq!(
+        rig.h.app.held_opens.len(),
+        1,
+        "held until the clock runs out"
+    );
     rig.expire_holds();
     let hint = rig.h.app.attention_queue.transient_hint.clone();
     assert_eq!(
@@ -527,4 +611,327 @@ fn an_agent_path_cannot_answer_the_held_load_ask() {
     assert_eq!(rig.h.app.held_opens.len(), 1);
     assert!(rig.panes().is_empty());
     assert!(crate::testing::reply::take(&reply).is_none());
+}
+
+/// A palette Enter still held when the host raises the load ask cannot
+/// answer it; a fresh key after the arm delay can.
+#[test]
+fn a_key_in_flight_when_a_palette_open_raises_the_ask_cannot_answer_it() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.assert_only_a_fresh_key_answers(&log);
+}
+
+/// The same for an Enter timed with a CLI `view open`.
+#[test]
+fn a_key_in_flight_when_a_cli_open_raises_the_ask_cannot_answer_it() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    let _reply = rig.open_in_process();
+    rig.assert_only_a_fresh_key_answers(&log);
+}
+
+/// A held open whose ask arrives while another decision is on screen keeps
+/// that screen: its ask waits under the bell, and its open still holds and
+/// times out on its own clock.
+#[test]
+fn a_held_open_behind_another_decision_waits_under_the_bell_and_times_out() {
+    const OTHER: &str = "held-fixture-other";
+    let mut rig = Rig::new();
+    rig.install(OTHER);
+    rig.open_id_from_palette(OTHER);
+    rig.h.run_frames(2);
+    let first = rig
+        .h
+        .app
+        .attention_queue
+        .decision_overlay
+        .as_ref()
+        .map(|overlay| overlay.ask_id.clone())
+        .expect("the first ask is on screen");
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    assert_eq!(rig.h.app.held_opens.len(), 2, "both opens are held");
+    let loads: Vec<String> = Rig::monitor()
+        .host_records()
+        .pending()
+        .into_iter()
+        .filter(|row| row.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL)
+        .map(|row| row.pending_request_id)
+        .collect();
+    assert_eq!(loads.len(), 2, "{loads:?}");
+    let second = loads.iter().find(|id| **id != first).unwrap().clone();
+    assert_eq!(
+        rig.h
+            .app
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .map(|overlay| overlay.ask_id.clone()),
+        Some(first.clone()),
+        "the screen stays on the first decision"
+    );
+    rig.h.app.sync_attention_queue();
+    assert!(
+        rig.h
+            .app
+            .attention_queue
+            .items
+            .iter()
+            .any(|item| item.id == second),
+        "the second ask is listed under the bell"
+    );
+    rig.h.app.held_opens[1].expires_at = Instant::now();
+    rig.h.run_frames(2);
+    assert_eq!(rig.h.app.held_opens.len(), 1, "only the second open ended");
+    assert_eq!(
+        rig.h
+            .app
+            .attention_queue
+            .transient_hint
+            .clone()
+            .map(|(text, _)| text),
+        Some(format!("Did not open {ID}: no answer in 2 minutes."))
+    );
+    let pending: Vec<String> = Rig::monitor()
+        .host_records()
+        .pending()
+        .into_iter()
+        .map(|row| row.pending_request_id)
+        .collect();
+    assert!(!pending.contains(&second), "the timed-out ask was retired");
+    assert!(pending.contains(&first), "the other ask still waits");
+    assert_eq!(
+        rig.h
+            .app
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .map(|overlay| overlay.ask_id.clone()),
+        Some(first),
+        "the other decision stays on screen"
+    );
+}
+
+/// Press `key` with `modifiers` as a fresh keystroke, then release it.
+fn tap(rig: &mut Rig, key: egui::Key, modifiers: egui::Modifiers) {
+    rig.h.press_key(key, modifiers);
+    rig.h.frame(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        events: vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }],
+        ..Default::default()
+    });
+}
+
+/// A palette open held on its ask, the overlay closed, and the keyboard
+/// banner focused on the ask and armed.
+fn held_ask_on_the_keyboard_banner(rig: &mut Rig) -> String {
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    tap(rig, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(
+        rig.h.app.attention_queue.decision_overlay.is_none(),
+        "Escape closes the overlay"
+    );
+    assert_eq!(
+        Rig::ask(),
+        Some(ask.clone()),
+        "closing the overlay answers nothing"
+    );
+    rig.h.app.focus_approval();
+    rig.h.app.arm_approval_keyboard_for_test();
+    ask
+}
+
+/// The banner keys on a held load ask are exactly the card's choices: A
+/// allows (the card's Allow), and the keys for choices the card does not
+/// show (Shift+A then Enter, S) decide nothing.
+#[test]
+fn the_keyboard_banner_answers_a_held_load_ask_only_with_its_cards_choices() {
+    let mut rig = Rig::new();
+    let ask = held_ask_on_the_keyboard_banner(&mut rig);
+    tap(&mut rig, egui::Key::A, egui::Modifiers::SHIFT);
+    rig.h.app.arm_approval_keyboard_for_test();
+    tap(&mut rig, egui::Key::Enter, egui::Modifiers::NONE);
+    tap(&mut rig, egui::Key::S, egui::Modifiers::NONE);
+    rig.h.run_frames(2);
+    assert_eq!(
+        Rig::ask(),
+        Some(ask),
+        "a key the card does not show decided"
+    );
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    tap(&mut rig, egui::Key::A, egui::Modifiers::NONE);
+    rig.until("the view to open", |rig| !rig.panes().is_empty());
+    assert_eq!(rig.panes().len(), 1);
+    assert!(Rig::ask().is_none());
+}
+
+/// D on the banner is the card's Deny: the held open ends, saying so once.
+#[test]
+fn the_keyboard_banner_deny_ends_a_held_open() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    held_ask_on_the_keyboard_banner(&mut rig);
+    tap(&mut rig, egui::Key::D, egui::Modifiers::NONE);
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty());
+    assert!(rig.h.app.held_opens.is_empty());
+    let ended = log
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("held_open: ended") && l.contains("why=denied"))
+        .count();
+    assert_eq!(ended, 1);
+}
+
+/// Closing a palette open's window while another window has focus ends the
+/// held open the same way.
+#[test]
+fn closing_an_unfocused_palette_window_ends_the_held_open() {
+    let mut rig = Rig::new();
+    rig.h
+        .app
+        .new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
+    let window = rig.h.app.active_window;
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    rig.h
+        .app
+        .new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
+    assert_ne!(rig.h.app.active_window, window, "another window has focus");
+    rig.h.app.delete_window(window);
+    rig.h.run_frames(2);
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+fn inventory_caller(agent: bool) -> crate::broker::gate::PermissionCaller {
+    if agent {
+        crate::broker::gate::PermissionCaller {
+            revoke_scope: crate::broker::gate::RevokeScope::Own,
+            owner: crate::broker::principal::RecordOwner::stored(
+                crate::broker::ActorType::Agent,
+                "agent:test",
+            ),
+        }
+    } else {
+        crate::broker::gate::PermissionCaller {
+            revoke_scope: crate::broker::gate::RevokeScope::Any,
+            owner: crate::broker::principal::RecordOwner::Host("human".into()),
+        }
+    }
+}
+
+/// A revoke of the held open's ask from the permissions inventory is a
+/// Deny: the open ends with no pane.
+#[test]
+fn an_inventory_revoke_of_the_load_ask_ends_the_held_open_as_denied() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    let outcome = Rig::monitor().mutate_entry(&ask, "revoke", &inventory_caller(false));
+    assert!(
+        matches!(
+            outcome,
+            crate::broker::gate::PermissionMutation::Applied { .. }
+        ),
+        "{outcome:?}"
+    );
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty());
+    assert!(rig.h.app.held_opens.is_empty());
+    assert!(log
+        .lines()
+        .iter()
+        .any(|l| l.contains("held_open: ended") && l.contains("why=denied")));
+}
+
+/// An agent's inventory "allow" on the held open's ask files a second card
+/// and grants nothing by itself. Approving the card decides the ask only
+/// with a choice the load ask takes: a bare allow (once) is refused and the
+/// open still holds; an allow asking for always opens the view.
+#[test]
+fn an_inventory_allow_of_the_load_ask_files_a_card_and_the_open_follows_it() {
+    for (requested, opens) in [(None, false), (Some(ApprovalChoice::Always), true)] {
+        let mut rig = Rig::new();
+        rig.open_from_palette();
+        rig.h.run_frames(2);
+        let ask = Rig::ask().unwrap();
+        let outcome =
+            Rig::monitor().mutate_entry_for(&ask, "allow", &inventory_caller(true), requested);
+        let crate::broker::gate::PermissionMutation::NeedsYou { needs_you_id, .. } = outcome else {
+            panic!("an agent's allow files a card: {outcome:?}");
+        };
+        rig.h.run_frames(2);
+        assert_eq!(
+            Rig::ask(),
+            Some(ask.clone()),
+            "filing the card decided nothing"
+        );
+        assert_eq!(rig.h.app.held_opens.len(), 1, "the open still holds");
+        let approved = Rig::monitor().resolve_needs_you_from(
+            &needs_you_id,
+            true,
+            crate::broker::gate::ResolveSurface::Desktop,
+        );
+        assert_eq!(approved.is_ok(), opens, "{requested:?}: {approved:?}");
+        if opens {
+            rig.until("the view to open", |rig| !rig.panes().is_empty());
+            assert!(rig.h.app.held_opens.is_empty());
+        } else {
+            rig.h.run_frames(3);
+            assert!(rig.panes().is_empty());
+            assert_eq!(Rig::ask(), Some(ask.clone()));
+            assert_eq!(rig.h.app.held_opens.len(), 1);
+            rig.expire_holds();
+            rig.assert_late_allow_starts_nothing(&ask);
+        }
+    }
+}
+
+/// Closing the terminal pane a `view open` came from ends its held open,
+/// even while the CLI process and its connection live on: the caller is
+/// told, and a later Allow starts nothing.
+#[test]
+fn closing_the_asking_pane_ends_its_held_open() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    // A CLI that outlives its pane: the test process, under the pane's shell.
+    let ancestry = [std::process::id(), rig.h.shell_pid(terminal)];
+    let (token, client) = rig.open_from_pids(&ancestry);
+    crate::rpc::register_client_stream(token.clone(), client);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    rig.h.app.close_pane_by_id(terminal);
+    rig.h.run_frames(2);
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=origin_gone")),
+        "{:#?}",
+        log.lines()
+    );
+    match crate::cli::poll_spawn_reply(&token, Duration::from_secs(2)) {
+        crate::cli::reply::HostReply::Refused(refusal) => {
+            assert!(!refusal.timed_out, "{refusal:?}");
+        }
+        other => panic!("the caller is told the open ended: {other:?}"),
+    }
+    rig.assert_late_allow_starts_nothing(&ask);
 }

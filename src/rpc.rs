@@ -918,7 +918,7 @@ mod tests {
         assert!(matches!(reply, Err(PollError::TimedOut)), "{reply:?}");
         assert_eq!(waits, 0);
         assert!(
-            elapsed < Duration::from_millis(700),
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(700),
             "ended after {elapsed:?}"
         );
     }
