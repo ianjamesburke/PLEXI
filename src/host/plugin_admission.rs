@@ -624,11 +624,17 @@ impl PluginAdmission {
             PluginStartDecision::Allowed(guard) => Ok(start(mint(plugin, basis, Some(guard)))?),
             PluginStartDecision::Required { pending_request_id } => {
                 let refusal = subject.waiting();
+                let message =
+                    format!("{refusal} The request is waiting there ({pending_request_id}).");
+                // Only a profile install names one copy an open can wait on;
+                // folder trust keeps the refusal (stint 2034).
+                if !matches!(subject, Subject::Copy { .. }) {
+                    log::info!("plugin_admission: refused, asked {pending_request_id}: {refusal}");
+                    return Err(message.into());
+                }
                 log::info!("plugin_admission: waiting, asked {pending_request_id}: {refusal}");
                 Err(LaunchError::Waiting {
-                    message: format!(
-                        "{refusal} The request is waiting there ({pending_request_id})."
-                    ),
+                    message,
                     pending_request_id,
                     principal,
                     root: plugin.root.clone(),

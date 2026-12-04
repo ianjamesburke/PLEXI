@@ -1194,3 +1194,40 @@ fn closing_the_window_a_cli_open_was_held_for_ends_it() {
     rig.h.run_frames(2);
     rig.assert_late_allow_starts_nothing(&ask);
 }
+
+/// Review F7: only a profile install (one copy) is held. An id that resolves
+/// to a plugin needing folder trust keeps alpha's refusal: nothing is held.
+#[test]
+fn an_open_that_needs_folder_trust_is_refused_not_held() {
+    let mut rig = Rig::new();
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().join(ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["manifest.toml", "main.py"] {
+        std::fs::copy(
+            rig.h.profile_dir().join("plugins").join(ID).join(file),
+            dir.join(file),
+        )
+        .unwrap();
+    }
+    rig.h.app.registries =
+        crate::app::registry_views::RegistryViews::new_with_global(folder.path());
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    assert!(
+        rig.h.app.held_opens.is_empty(),
+        "a folder-trust open was held"
+    );
+    assert!(rig.panes().is_empty());
+    let hint = rig.h.app.attention_queue.transient_hint.clone();
+    assert!(
+        hint.as_ref()
+            .is_some_and(|(text, _)| text.contains("The request is waiting there")),
+        "alpha's refusal: {hint:?}"
+    );
+    let _reply = rig.open_in_process();
+    assert!(
+        rig.h.app.held_opens.is_empty(),
+        "a folder-trust CLI open was held"
+    );
+}
