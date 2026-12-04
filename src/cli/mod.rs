@@ -1216,6 +1216,22 @@ pub(super) fn poll_reply(
     reply::HostReply::decode(crate::rpc::poll_string(response_file, timeout))
 }
 
+/// [`poll_reply`] for a spawn, which the host may park on a plugin's consent
+/// card: then it waits for the person's decision, however long it takes.
+pub(super) fn poll_spawn_reply(
+    response_file: &str,
+    timeout: std::time::Duration,
+) -> reply::HostReply {
+    reply::HostReply::decode(crate::rpc::poll_string_awaiting_person(
+        response_file,
+        Some(timeout),
+        &mut || eprintln!("{PERSON_WAIT_NOTICE}"),
+    ))
+}
+
+/// What a CLI caller parked on a consent card prints to stderr.
+pub(super) const PERSON_WAIT_NOTICE: &str = "Waiting for Allow in the Plexi window (Needs you)...";
+
 /// Mint a response file for `prefix`, inject it into `payload`, and send the
 /// request over the command socket.
 ///

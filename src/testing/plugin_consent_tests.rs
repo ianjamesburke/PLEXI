@@ -365,6 +365,64 @@ fn cli_view_open_blocks_until_allow_and_replies_the_pane_id() {
     assert_eq!(rig.fixture_panes(), vec![pane], "{response}");
 }
 
+/// The real client boundary: over a socket reply stream, a `view open` parked
+/// on the card is told so, and the client's deadline no longer ends it. The
+/// person answers well after the deadline; the client still gets the pane.
+#[test]
+fn cli_view_open_over_a_socket_waits_past_its_deadline_for_allow() {
+    use std::os::unix::net::UnixStream;
+    let mut rig = Rig::new();
+    let token = format!("spawn-pane-response-{}", uuid::Uuid::new_v4());
+    let (host, client) = UnixStream::pair().unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(&token, host));
+    crate::rpc::register_client_stream(&token, client);
+    let deadline = Duration::from_millis(300);
+    let waiter = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            let mut told = 0;
+            let reply =
+                crate::rpc::poll_string_awaiting_person(&token, Some(deadline), &mut || told += 1);
+            (reply, told)
+        })
+    };
+    let request: plexi_protocol::HostRequest = serde_json::from_value(serde_json::json!({
+        "type": "spawn_pane",
+        "type_id": ID,
+        "args": [],
+        "cwd": rig.workspace.to_string_lossy(),
+        "response_file": token,
+    }))
+    .unwrap();
+    rig.h.inject_ipc(request);
+    rig.h.run_frames(3);
+    let asks = Rig::asks();
+    assert_eq!(asks.len(), 1, "one card: {asks:?}");
+    // Three deadlines pass with the card undecided; the open stays parked.
+    let parked_until = Instant::now() + deadline * 3;
+    while Instant::now() < parked_until {
+        rig.h.run_frames(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !waiter.is_finished(),
+        "the client gave up while the card was open"
+    );
+    assert_eq!(Rig::asks().len(), 1, "the card is still open");
+    Rig::monitor()
+        .approve_pending(&asks[0].pending_request_id, ApprovalChoice::ThirtyDays)
+        .unwrap();
+    rig.until("the client's reply", |_| waiter.is_finished());
+    let (reply, told) = waiter.join().unwrap();
+    let response: serde_json::Value = serde_json::from_str(&reply.unwrap()).unwrap();
+    let pane = response["pane_id"].as_u64().expect("a pane id");
+    assert_eq!(rig.fixture_panes(), vec![pane], "{response}");
+    assert_eq!(
+        told, 1,
+        "the client was told once that it waits on a person"
+    );
+}
+
 /// `view open` then Deny: an error reply naming the decision, no pane.
 #[test]
 fn cli_view_open_deny_replies_an_error_and_opens_nothing() {

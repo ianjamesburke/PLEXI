@@ -61,6 +61,17 @@ impl PlexiApp {
                 Resume::Cli { .. } => "cli",
             }
         );
+        // A CLI caller drops its deadline and waits for the decision.
+        if let Resume::Cli {
+            response_file: Some(file),
+            ..
+        } = &resume
+        {
+            let told = crate::rpc::ReplyRegistry::signal_awaiting_person(file);
+            log::info!(
+                "plugin_open: told the CLI caller of card {card} it waits on a person: {told}"
+            );
+        }
         self.parked_plugin_opens.push(ParkedOpen {
             card: card.clone(),
             plugin_id,

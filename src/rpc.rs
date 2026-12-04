@@ -132,6 +132,28 @@ impl ReplyRegistry {
         }
     }
 
+    /// Tell the caller of `response_file` that its request now waits on a
+    /// person ([`AWAITING_PERSON`]); the stream stays registered for the reply.
+    pub(crate) fn signal_awaiting_person(response_file: &str) -> bool {
+        let mut guard = host_reply_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((_, stream)) = guard.get_mut(response_file) else {
+            return false;
+        };
+        // A few bytes into a fresh socket buffer: this write does not block.
+        match stream
+            .write_all(AWAITING_PERSON)
+            .and_then(|()| stream.flush())
+        {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("rpc: person-wait signal not sent: {error}");
+                false
+            }
+        }
+    }
+
     /// Drop any registered stream for `response_file` without writing.
     pub(crate) fn remove(response_file: &str) {
         let mut guard = host_reply_streams()
@@ -313,8 +335,10 @@ const MAX_READ_CHUNK_WAIT: Duration = Duration::from_secs(3600);
 fn read_stream_to_end(
     mut stream: IpcStream,
     timeout: Option<Duration>,
+    mut on_person_wait: Option<&mut dyn FnMut()>,
 ) -> Result<Option<Vec<u8>>, PollError> {
-    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut deadline = timeout.map(|t| Instant::now() + t);
+    let mut person_wait = false;
     if deadline.is_none() {
         // Clear any timeout the transport left on the stream.
         let _ = stream.set_read_timeout(None);
@@ -339,7 +363,27 @@ fn read_stream_to_end(
         }
         match stream.read(&mut chunk[..]) {
             Ok(0) => break Ok(()),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // The host parked this request on a person: wait for the
+                // decision with no deadline (stint 2034).
+                let ack = usize::from(buf.first() == Some(&0x06));
+                // A request parked again sends the marker again.
+                if let Some(on_wait) = on_person_wait.as_mut() {
+                    while buf[ack..].starts_with(AWAITING_PERSON) {
+                        buf.drain(ack..ack + AWAITING_PERSON.len());
+                        if !person_wait {
+                            person_wait = true;
+                            deadline = None;
+                            let _ = stream.set_read_timeout(None);
+                            log::info!(
+                                "rpc: host parked the request on a person; deadline dropped"
+                            );
+                            on_wait();
+                        }
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
@@ -377,7 +421,7 @@ pub(crate) fn read_secret_reply(
     timeout: Duration,
 ) -> Result<String, PollError> {
     drop(take_client_stream(token));
-    let bytes = read_stream_to_end(stream, Some(timeout))?.unwrap_or_default();
+    let bytes = read_stream_to_end(stream, Some(timeout), None)?.unwrap_or_default();
     String::from_utf8(bytes).map_err(|error| {
         let _discard = zeroize::Zeroizing::new(error.into_bytes());
         PollError::Unreadable(std::io::Error::new(
@@ -394,7 +438,7 @@ pub(crate) fn poll_bytes(
     timeout: Option<Duration>,
 ) -> Result<Vec<u8>, PollError> {
     let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
-    match read_stream_to_end(stream, timeout)? {
+    match read_stream_to_end(stream, timeout, None)? {
         Some(bytes) if bytes.as_slice() == SLOT_EMPTY_SENTINEL => Ok(Vec::new()),
         Some(bytes) => Ok(bytes),
         None => Err(closed_without_reply()),
@@ -416,6 +460,25 @@ pub(crate) fn poll_string(
 ) -> Result<String, PollError> {
     poll_bytes(response_file, timeout).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
+
+/// [`poll_string`] for a request the host may park on a person (a plugin
+/// open waiting on its consent card, stint 2034): once the host sends
+/// [`AWAITING_PERSON`], `on_wait` runs and the deadline is dropped.
+pub(crate) fn poll_string_awaiting_person(
+    response_file: &str,
+    timeout: Option<Duration>,
+    on_wait: &mut dyn FnMut(),
+) -> Result<String, PollError> {
+    let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
+    match read_stream_to_end(stream, timeout, Some(on_wait))? {
+        Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        None => Err(closed_without_reply()),
+    }
+}
+
+/// Sent on a reply stream, before the reply, when the request now waits on
+/// a person's decision in the window.
+pub(crate) const AWAITING_PERSON: &[u8] = b"\x00PLEXI_AWAITING_PERSON\x00";
 
 fn closed_without_reply() -> PollError {
     log::info!("rpc: host closed the connection without a reply");
@@ -455,7 +518,7 @@ pub(crate) fn poll_slot_reply(
     timeout: Option<Duration>,
 ) -> Result<SlotReply, PollError> {
     let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
-    let Some(bytes) = read_stream_to_end(stream, timeout)? else {
+    let Some(bytes) = read_stream_to_end(stream, timeout, None)? else {
         return Err(closed_without_reply());
     };
     Ok(slot_reply(bytes))
@@ -653,7 +716,7 @@ pub(crate) fn request_on_stream(
 ) -> Result<StreamReply, PollError> {
     let stream = open_request_stream(profile_dir, payload, prefix, timeout)
         .map_err(PollError::Unreadable)?;
-    match read_stream_to_end(stream, Some(timeout))? {
+    match read_stream_to_end(stream, Some(timeout), None)? {
         None => Ok(StreamReply::Closed),
         Some(bytes) => serde_json::from_slice(&bytes)
             .map(StreamReply::Json)
@@ -718,6 +781,69 @@ pub(crate) fn sweep_stale(profile_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 2034: the host writes `marker` (if any), then answers after
+    /// `answer_after`; the client waits with a `deadline`.
+    #[cfg(unix)]
+    fn wait_on_host(
+        marker: bool,
+        deadline: Duration,
+        answer_after: Duration,
+    ) -> (Result<String, PollError>, usize) {
+        use std::os::unix::net::UnixStream;
+        let token = format!("awaiting-person-{}", uuid::Uuid::new_v4());
+        let (client, mut host) = UnixStream::pair().unwrap();
+        register_client_stream(&token, client);
+        let host = std::thread::spawn(move || {
+            if marker {
+                host.write_all(AWAITING_PERSON).unwrap();
+            }
+            std::thread::sleep(answer_after);
+            let _ = host.write_all(br#"{"pane_id":7}"#);
+        });
+        let mut waits = 0;
+        let reply = poll_string_awaiting_person(&token, Some(deadline), &mut || waits += 1);
+        host.join().unwrap();
+        (reply, waits)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_parked_on_a_person_outlives_the_client_deadline() {
+        let (reply, waits) =
+            wait_on_host(true, Duration::from_millis(150), Duration::from_millis(900));
+        assert_eq!(reply.unwrap(), r#"{"pane_id":7}"#);
+        assert_eq!(waits, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_not_parked_on_a_person_still_times_out() {
+        let (reply, waits) = wait_on_host(
+            false,
+            Duration::from_millis(150),
+            Duration::from_millis(900),
+        );
+        assert!(matches!(reply, Err(PollError::TimedOut)), "{reply:?}");
+        assert_eq!(waits, 0);
+    }
+
+    /// The host side: a parked request's stream gets the marker and stays
+    /// registered for the real reply.
+    #[cfg(unix)]
+    #[test]
+    fn signalling_a_person_wait_keeps_the_reply_stream() {
+        use std::os::unix::net::UnixStream;
+        let token = format!("awaiting-person-host-{}", uuid::Uuid::new_v4());
+        let (host, mut client) = UnixStream::pair().unwrap();
+        ReplyRegistry::register(&token, host);
+        assert!(ReplyRegistry::signal_awaiting_person(&token));
+        assert!(write_response(&token, br#"{"pane_id":7}"#));
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, [AWAITING_PERSON, br#"{"pane_id":7}"#].concat());
+        assert!(!ReplyRegistry::signal_awaiting_person("no-such-token"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -799,7 +925,7 @@ mod tests {
     fn a_trickling_peer_cannot_outlast_the_read_deadline() {
         let (reader, peer) = trickling_peer();
         let started = Instant::now();
-        let result = read_stream_to_end(reader, Some(Duration::from_millis(300)));
+        let result = read_stream_to_end(reader, Some(Duration::from_millis(300)), None);
         let elapsed = started.elapsed();
         assert!(matches!(result, Err(PollError::TimedOut)), "{result:?}");
         assert!(
@@ -823,7 +949,7 @@ mod tests {
             (reader, peer)
         };
         let started = Instant::now();
-        let result = read_stream_to_end(reader, Some(Duration::ZERO));
+        let result = read_stream_to_end(reader, Some(Duration::ZERO), None);
         assert!(matches!(result, Err(PollError::TimedOut)), "{result:?}");
         assert!(started.elapsed() < Duration::from_millis(500));
         peer.join().unwrap();
