@@ -1108,3 +1108,89 @@ fn a_host_raised_card_arms_only_after_it_is_painted() {
     rig.until("the view to open", |rig| !rig.panes().is_empty());
     assert!(Rig::ask().is_none());
 }
+
+/// The context of the window holding `pane`.
+fn context_of(rig: &Rig, pane: u64) -> u64 {
+    rig.h
+        .app
+        .windows
+        .iter()
+        .find(|w| w.panes.contains_key(&pane))
+        .map(|w| w.context_id)
+        .expect("the pane is in a window")
+}
+
+/// Review F4: an open with no target context binds to the context active
+/// when it was held. Switching contexts during the wait does not move it.
+#[test]
+fn a_held_open_replays_in_the_context_it_was_held_in() {
+    let mut rig = Rig::new();
+    let held_in = rig.h.app.windows[rig.h.app.active_window].context_id;
+    let _reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    rig.h
+        .app
+        .new_context(crate::broker::pane_authority::GrantSource::DesktopInput);
+    rig.h.run_frames(2);
+    assert_ne!(
+        rig.h.app.windows[rig.h.app.active_window].context_id, held_in,
+        "another context is active"
+    );
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the view to open", |rig| !rig.panes().is_empty());
+    assert_eq!(
+        context_of(&rig, rig.panes()[0]),
+        held_in,
+        "opened elsewhere"
+    );
+}
+
+/// Review F4: if the id now resolves to a different copy of the plugin, the
+/// hold ends with no launch and its ask retired.
+#[test]
+fn a_held_open_whose_plugin_now_resolves_elsewhere_ends_without_launching() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    // The same id now resolves to another copy in another plugins folder.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let dir = elsewhere.path().join(ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["manifest.toml", "main.py"] {
+        std::fs::copy(
+            rig.h.profile_dir().join("plugins").join(ID).join(file),
+            dir.join(file),
+        )
+        .unwrap();
+    }
+    rig.h.app.registries =
+        crate::app::registry_views::RegistryViews::new_with_global(elsewhere.path());
+    rig.h.run_frames(2);
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=origin_gone")),
+        "{:#?}",
+        log.lines()
+    );
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// Review F4: closing the window a CLI open was held for ends it.
+#[test]
+fn closing_the_window_a_cli_open_was_held_for_ends_it() {
+    let mut rig = Rig::new();
+    rig.h
+        .app
+        .new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
+    let window = rig.h.app.active_window;
+    let _reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    rig.h.app.delete_window(window);
+    rig.h.run_frames(2);
+    rig.assert_late_allow_starts_nothing(&ask);
+}

@@ -3040,6 +3040,8 @@ impl PlexiApp {
                 }
             }
             plexi_protocol::HostRequest::SpawnPane { response_file, .. } => {
+                // A held open's replay names the exact window it was held for.
+                let held_replay_window = self.held_replay_window.take();
                 let spec = match crate::app::launch_spec::PaneLaunchSpec::from_spawn_pane(
                     &cmd,
                     origin.clone(),
@@ -3141,6 +3143,13 @@ impl PlexiApp {
                     &spec.target
                 {
                     let target = (|| -> Result<usize, String> {
+                        if let Some(window_id) = held_replay_window {
+                            return self
+                                .windows
+                                .iter()
+                                .position(|w| w.window_id == window_id)
+                                .ok_or_else(|| "the held open's window closed".to_string());
+                        }
                         if let Some(id) = spec.target_context {
                             let idx = self.resolve_context_idx(Some(id), "app_open")?;
                             let context_id = self.router.get(idx).context_id;
@@ -3214,11 +3223,17 @@ impl PlexiApp {
                         Err(crate::host::plugin_admission::LaunchError::Waiting {
                             pending_request_id,
                             principal,
+                            root,
                             message,
                         }) => {
                             held = self.hold_cli_open(
                                 type_id,
-                                (pending_request_id, principal),
+                                crate::app::held_open::Waiting {
+                                    pending_request_id,
+                                    principal,
+                                    root,
+                                    target_win,
+                                },
                                 &origin,
                                 &cmd,
                                 response_file.as_ref(),

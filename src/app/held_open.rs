@@ -28,7 +28,27 @@ pub(crate) struct HeldOpen {
     /// The id the caller opened, for messages.
     plugin: String,
     caller: HeldCaller,
+    /// Where the open was held for; replay launches exactly there.
+    dest: Destination,
     pub(crate) expires_at: Instant,
+}
+
+/// An open admission answered with Waiting: its ask, and where it goes.
+pub(crate) struct Waiting {
+    pub(crate) pending_request_id: String,
+    pub(crate) principal: Principal,
+    /// The plugin copy the ask names.
+    pub(crate) root: PathBuf,
+    /// The window the open was going to.
+    pub(crate) target_win: usize,
+}
+
+/// The destination recorded when an open is held.
+struct Destination {
+    window_id: u64,
+    context_id: u64,
+    context_root: Option<PathBuf>,
+    plugin_root: PathBuf,
 }
 
 /// Who waits for the open, and how it resumes on Allow.
@@ -45,7 +65,6 @@ enum HeldCaller {
     Palette {
         source: crate::app::registry::RegistrySource,
         workspace: Option<PathBuf>,
-        window_id: u64,
     },
 }
 
@@ -99,7 +118,7 @@ impl PlexiApp {
     pub(crate) fn hold_cli_open(
         &mut self,
         plugin: &str,
-        waiting: (String, Principal),
+        waiting: Waiting,
         origin: &crate::broker::caller::RequestOrigin,
         request: &plexi_protocol::HostRequest,
         reply: Option<&String>,
@@ -160,17 +179,18 @@ impl PlexiApp {
             Err(LaunchError::Waiting {
                 pending_request_id,
                 principal,
+                root,
                 ..
             }) => {
-                let window_id = self.windows[target_win].window_id;
                 self.hold_open(
                     id,
-                    (pending_request_id, principal),
-                    HeldCaller::Palette {
-                        source,
-                        workspace,
-                        window_id,
+                    Waiting {
+                        pending_request_id,
+                        principal,
+                        root,
+                        target_win,
                     },
+                    HeldCaller::Palette { source, workspace },
                 );
                 Ok(())
             }
@@ -178,8 +198,20 @@ impl PlexiApp {
         }
     }
 
-    fn hold_open(&mut self, plugin: &str, waiting: (String, Principal), caller: HeldCaller) {
-        let (pending_request_id, principal) = waiting;
+    fn hold_open(&mut self, plugin: &str, waiting: Waiting, caller: HeldCaller) {
+        let Waiting {
+            pending_request_id,
+            principal,
+            root,
+            target_win,
+        } = waiting;
+        let window = &self.windows[target_win];
+        let dest = Destination {
+            window_id: window.window_id,
+            context_id: window.context_id,
+            context_root: self.context_root_for(window.context_id),
+            plugin_root: root,
+        };
         log::info!(
             "held_open: held plugin={} caller={} pending={pending_request_id}",
             shown(plugin),
@@ -195,6 +227,7 @@ impl PlexiApp {
             principal,
             plugin: plugin.to_string(),
             caller,
+            dest,
             expires_at: Instant::now() + HELD_OPEN_TIMEOUT,
         });
         self.ctx.request_repaint();
@@ -215,9 +248,8 @@ impl PlexiApp {
                 waiter: CliWaiter::InProcess,
                 ..
             } => crate::rpc::InProcessReply::waiting(reply),
-            HeldCaller::Palette { window_id, .. } => {
-                self.windows.iter().any(|w| w.window_id == *window_id)
-            }
+            // Its window is checked with the destination.
+            HeldCaller::Palette { .. } => true,
         }
     }
 
@@ -250,6 +282,15 @@ impl PlexiApp {
                     .deferred_origin_is_current(origin, *scope_revision)
                     .is_ok(),
                 HeldCaller::Palette { .. } => true,
+            } && match self.destination_window(&held) {
+                Ok(_) => true,
+                Err(why) => {
+                    log::info!(
+                        "held_open: destination gone plugin={}: {why}",
+                        shown(&held.plugin)
+                    );
+                    false
+                }
             };
             match (decision, self.held_caller_live(&held.caller)) {
                 (Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways), _) => {
@@ -319,7 +360,7 @@ impl PlexiApp {
                 shown(&held.plugin)
             ),
             End::OriginGone => format!(
-                "Did not open {}: the pane that asked closed or changed scope.",
+                "Did not open {}: where it was opened from closed or changed.",
                 shown(&held.plugin)
             ),
             End::CallerGone => {
@@ -346,7 +387,35 @@ impl PlexiApp {
         }
     }
 
+    /// The window a held open still goes to: the one it was held for, in
+    /// the same context and folder, with its id still naming the same copy.
+    fn destination_window(&mut self, held: &HeldOpen) -> Result<usize, String> {
+        let dest = &held.dest;
+        let win = self
+            .windows
+            .iter()
+            .position(|w| w.window_id == dest.window_id)
+            .ok_or("its window closed")?;
+        if self.windows[win].context_id != dest.context_id {
+            return Err("its window now belongs to another context".to_string());
+        }
+        if self.context_root_for(dest.context_id) != dest.context_root {
+            return Err("its context's folder changed".to_string());
+        }
+        // Admission names the copy by its resolved path; the registry may not.
+        let root = self
+            .registries
+            .view_for_context(dest.context_id, &self.router)
+            .get(&held.plugin)
+            .and_then(|app| std::fs::canonicalize(&app.plugin_dir).ok());
+        if root.is_none() || root != std::fs::canonicalize(&dest.plugin_root).ok() {
+            return Err("its id now names another copy of the plugin".to_string());
+        }
+        Ok(win)
+    }
+
     fn resume_held_open(&mut self, held: HeldOpen) {
+        let target_win = self.destination_window(&held);
         log::info!(
             "held_open: opened on Allow plugin={} caller={} pending={}",
             shown(&held.plugin),
@@ -369,15 +438,13 @@ impl PlexiApp {
                     );
                     return;
                 }
+                // Checked this pass: replay launches exactly where it was held.
+                self.held_replay_window = Some(held.dest.window_id);
                 self.handle_pane_ipc_request(origin, *request);
+                self.held_replay_window = None;
             }
-            HeldCaller::Palette {
-                source,
-                workspace,
-                window_id,
-            } => {
-                let Some(target_win) = self.windows.iter().position(|w| w.window_id == window_id)
-                else {
+            HeldCaller::Palette { source, workspace } => {
+                let Ok(target_win) = target_win else {
                     return;
                 };
                 if let Err(reason) =

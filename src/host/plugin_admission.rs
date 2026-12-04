@@ -54,6 +54,8 @@ pub(crate) enum LaunchError {
     Waiting {
         pending_request_id: String,
         principal: Principal,
+        /// The plugin copy the ask names.
+        root: std::path::PathBuf,
         message: String,
     },
     /// Refused, with the reason.
@@ -629,6 +631,7 @@ impl PluginAdmission {
                     ),
                     pending_request_id,
                     principal,
+                    root: plugin.root.clone(),
                 })
             }
             PluginStartDecision::Denied => {
