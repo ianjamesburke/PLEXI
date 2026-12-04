@@ -928,10 +928,8 @@ fn one_card_lists_reads_and_changes_apart_and_grants_both() {
     let pending = rig.pending();
     assert_eq!(pending.len(), 1);
     let text = &pending[0].input_summary;
-    let reads = text.find("Programs it runs to read").expect(text);
-    let changes = text
-        .find("Programs it runs that change things")
-        .expect(text);
+    let reads = text.find("\n\nReads\n").expect(text);
+    let changes = text.find("\n\nChanges things\n").expect(text);
     assert!(text[reads..changes].contains("fixture.echo"), "{text}");
     assert!(text[changes..].contains("fixture.set"), "{text}");
     rig.decide(ApprovalChoice::ThirtyDays);

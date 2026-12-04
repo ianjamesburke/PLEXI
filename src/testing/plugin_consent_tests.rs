@@ -429,7 +429,7 @@ impl Rig {
     fn line<'a>(summary: &'a str, op: &str) -> &'a str {
         summary
             .lines()
-            .find(|line| line.trim_start().starts_with(&format!("{op}:")))
+            .find(|line| line.contains(&format!("{op}  ")))
             .unwrap_or_else(|| panic!("no line for {op}: {summary}"))
     }
 }
@@ -452,7 +452,10 @@ fn each_choice_stores_its_lifetime_and_a_program_change_marks_only_its_operation
     ] {
         let rig = Rig::new();
         let (card, summary) = rig.waiting(true);
-        assert!(summary.contains("Allowing lets Plexi load it"), "{summary}");
+        assert!(
+            summary.contains("Allowing also lets Plexi load it"),
+            "{summary}"
+        );
         Rig::monitor().approve_pending(&card, choice).unwrap();
         let rows = Rig::rows();
         assert_eq!(rows.len(), 5, "{choice:?}: the load and four operations");
@@ -477,11 +480,16 @@ fn each_choice_stores_its_lifetime_and_a_program_change_marks_only_its_operation
         let (again, summary) = rig.waiting(true);
         assert_eq!(Rig::asks().len(), 1, "one card");
         assert!(
-            Rig::line(&summary, "stint.set_priority").ends_with("(changed)"),
+            Rig::line(&summary, "stint.set_priority")
+                .trim_start()
+                .starts_with("(changed) "),
             "{summary}"
         );
         for op in ["stint.version", "stint.list", "stint.show"] {
-            assert!(!Rig::line(&summary, op).contains('('), "{op}: {summary}");
+            assert!(
+                !Rig::line(&summary, op).trim_start().starts_with('('),
+                "{op}: {summary}"
+            );
         }
         assert!(
             summary.contains("Asked again: stint.set_priority changed."),
@@ -510,7 +518,9 @@ fn an_update_that_adds_one_operation_raises_one_card_marking_it_new() {
     let (again, summary) = rig.waiting(true);
     assert_eq!(Rig::asks().len(), 1, "one card, not one per operation");
     assert!(
-        Rig::line(&summary, "stint.extra").ends_with("(new)"),
+        Rig::line(&summary, "stint.extra")
+            .trim_start()
+            .starts_with("(new) "),
         "{summary}"
     );
     for op in [
@@ -520,7 +530,9 @@ fn an_update_that_adds_one_operation_raises_one_card_marking_it_new() {
         "stint.set_priority",
     ] {
         assert!(
-            Rig::line(&summary, op).ends_with("(allowed before, unchanged)"),
+            Rig::line(&summary, op)
+                .trim_start()
+                .starts_with("(allowed before, unchanged) "),
             "{op}: {summary}"
         );
     }
@@ -547,16 +559,41 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
     let declared = with_sensitive_access(&manifest(false, true));
     std::fs::write(rig.plugin_dir.join("manifest.toml"), declared).unwrap();
     let (card, summary) = rig.waiting(true);
-    let access = summary
-        .find("Sensitive access")
-        .unwrap_or_else(|| panic!("{summary}"));
+    let headings: Vec<&str> = summary
+        .split("\n\n")
+        .map(|section| section.lines().next().unwrap())
+        .collect();
+    assert_eq!(
+        headings[1..],
+        [
+            "Capabilities",
+            "Reads",
+            "Changes things",
+            "Programs",
+            "Each program runs with your account's full authority. Plexi does not confine it."
+        ],
+        "{summary}"
+    );
+    assert!(headings[0].starts_with("\"Consent Fixture\""), "{summary}");
+    let workspace = crate::platform::path::canonical_or_self(&rig.workspace);
+    assert_eq!(
+        summary.matches(&workspace.display().to_string()).count(),
+        1,
+        "the workspace is named once: {summary}"
+    );
+    let program = rig.bin.display().to_string();
+    assert_eq!(
+        summary.matches(&format!("{program}\n")).count() + usize::from(summary.ends_with(&program)),
+        1,
+        "each program's path once: {summary}"
+    );
     assert!(
-        access < summary.find("Programs it runs").unwrap(),
-        "listed first: {summary}"
+        Rig::line(&summary, "stint.show").ends_with("stint.show  fixturecli echo show {id}"),
+        "{summary}"
     );
     assert!(summary.contains("\n  fs.read: "), "{summary}");
     assert!(
-        summary.contains("net.http: ")
+        summary.contains("\n  net.http: ")
             && summary.contains("(api.example.com and their subdomains)"),
         "{summary}"
     );
@@ -748,7 +785,7 @@ fn screenshot_the_consent_card() {
             let keys: Vec<&str> = overlay.options.iter().map(|o| o.key.as_str()).collect();
             assert_eq!(
                 keys,
-                ["allow_always", "allow_session", "allow_forever", "deny"]
+                ["allow_30_days", "allow_session", "allow_forever", "deny"]
             );
             assert_eq!(overlay.selected_idx, 0, "Enter allows for 30 days");
             assert_eq!(overlay.options[0].label, "Allow for 30 days");
@@ -815,4 +852,70 @@ fn a_key_in_flight_when_the_card_appears_cannot_answer_it() {
     rig.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
     rig.until("the view to open", |rig| !rig.fixture_panes().is_empty());
     assert!(!Rig::rows().is_empty());
+}
+
+/// Esc on the raised card only closes the overlay: the ask stays in Needs
+/// you, Cmd+I and Enter bring back the same card, the open stays pending and
+/// nothing is granted or denied. A CLI `view open` keeps waiting.
+#[test]
+fn esc_closes_the_card_and_the_open_keeps_waiting() {
+    let mut rig = Rig::new();
+    let reply = rig.open_from_cli();
+    rig.h.run_frames(2);
+    let ask = rig
+        .h
+        .app
+        .attention_queue
+        .decision_overlay
+        .as_ref()
+        .expect("the open raised the card")
+        .ask_id
+        .clone();
+    rig.h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    rig.h.run_frames(3);
+    assert!(rig.h.app.attention_queue.decision_overlay.is_none());
+    assert_eq!(Rig::asks().len(), 1, "the card still waits");
+    assert!(
+        rig.h
+            .app
+            .attention_queue
+            .items
+            .iter()
+            .any(|bar| bar.id == ask),
+        "it stays in Needs you"
+    );
+    assert!(Rig::rows().is_empty(), "nothing granted");
+    assert!(rig.fixture_panes().is_empty());
+    assert!(
+        !crate::testing::reply::answered(&reply),
+        "the CLI keeps waiting"
+    );
+    assert_eq!(rig.h.app.parked_plugin_opens.len(), 1, "the open is held");
+
+    rig.h.press_key(egui::Key::I, egui::Modifiers::COMMAND);
+    rig.h.run_frames(1);
+    rig.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    rig.h.run_frames(2);
+    let overlay = rig
+        .h
+        .app
+        .attention_queue
+        .decision_overlay
+        .as_ref()
+        .expect("Cmd+I and Enter reopen it");
+    assert_eq!(overlay.ask_id, ask, "the same card");
+    rig.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+    rig.until("the reply", |_| crate::testing::reply::answered(&reply));
+    let response = crate::testing::reply::json(&reply);
+    assert!(response["pane_id"].as_u64().is_some(), "{response}");
+}
+
+/// A plugin that only reads shows no "Changes things" section.
+#[test]
+fn a_read_only_card_has_no_changes_section() {
+    let rig = Rig::new();
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), manifest(false, false)).unwrap();
+    let (_, summary) = rig.waiting(true);
+    assert!(summary.contains("\n\nReads\n"), "{summary}");
+    assert!(!summary.contains("Changes things"), "{summary}");
 }

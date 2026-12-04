@@ -18,8 +18,10 @@ use crate::host::wasm_python::consent_grant_resource;
 struct Line {
     id: String,
     mode: OperationMode,
-    /// The program and argv template the person reads.
-    command: String,
+    /// The program's full path, or its declared name when it is not found.
+    program: String,
+    /// The argv template the person reads.
+    argv: String,
     /// `None` when the program cannot be found now: the line is shown and not
     /// granted, and a call fails before admission.
     bound: Option<Bound>,
@@ -78,10 +80,6 @@ pub(crate) fn admit(
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| decl.executable.clone());
-            let command = std::iter::once(program.as_str())
-                .chain(decl.argv.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join(" ");
             let bound = resolved
                 .and_then(|path| exec::open_and_identify(&path))
                 .map(|opened| {
@@ -104,7 +102,8 @@ pub(crate) fn admit(
             Line {
                 id: decl.id.clone(),
                 mode: decl.authority.mode,
-                command,
+                program,
+                argv: decl.argv.join(" "),
                 bound,
             }
         })
@@ -268,7 +267,8 @@ fn marks(monitor: &PermissionMonitor, plugin_id: &str, lines: &[Line]) -> Vec<Ma
         .collect()
 }
 
-/// The words on the card.
+/// The words on the card: who, then capabilities, reads, changes and the
+/// programs they run, each section headed and set apart, the warning last.
 fn text(
     subject: &Subject<'_>,
     manifest: &crate::app::registry::PluginManifest,
@@ -277,8 +277,9 @@ fn text(
     marks: &[Mark],
     access: &[Access],
 ) -> String {
-    let mut out = format!(
-        "\"{}\" ({}; the name is self-declared), a {} plugin installed in {}.",
+    let mut sections: Vec<String> = Vec::new();
+    let mut who = format!(
+        "\"{}\" ({}; the name is self-declared)\n{} plugin installed in {}",
         shown(&manifest.plugin.name),
         shown(subject.plugin_id),
         match manifest.runtime.kind {
@@ -287,35 +288,28 @@ fn text(
         },
         subject.plugin_dir.display()
     );
+    who.push_str(&format!("\nIn workspace {}", workspace.display()));
+    if subject.load.is_some() {
+        who.push_str("\nAllowing also lets Plexi load it in this profile.");
+    }
     let again = marks
         .iter()
         .any(|mark| matches!(mark, Mark::Unchanged | Mark::Changed));
     if again {
-        let changed: Vec<&str> = lines
+        let changed: Vec<String> = lines
             .iter()
             .zip(marks)
             .filter(|(_, mark)| matches!(mark, Mark::Changed | Mark::New))
-            .map(|(line, _)| line.id.as_str())
+            .map(|(line, _)| shown(&line.id))
             .collect();
-        out.push_str(&if changed.is_empty() {
+        who.push_str(&if changed.is_empty() {
             "\nAsked again: the plugin's files changed.".to_string()
         } else {
             format!("\nAsked again: {} changed.", changed.join(", "))
         });
     }
-    // Sensitive access leads: it is what the person most needs to weigh.
-    if !access.is_empty() {
-        out.push_str(&format!(
-            "\nSensitive access in {}, granted with this card:",
-            workspace.display()
-        ));
-        for line in access {
-            out.push_str(&format!("\n  {}", line.shown));
-        }
-    }
-    if subject.load.is_some() {
-        out.push_str("\nAllowing lets Plexi load it in this profile.");
-    }
+    sections.push(who);
+
     let others: Vec<String> = manifest
         .plugin
         .capabilities
@@ -324,37 +318,68 @@ fn text(
         .filter(|id| !access.iter().any(|line| &line.capability == *id))
         .map(|id| shown(id))
         .collect();
-    if !others.is_empty() {
-        out.push_str(&format!("\nAlso declares: {}", others.join(", ")));
+    if !access.is_empty() || !others.is_empty() {
+        let mut section = String::from("Capabilities");
+        for line in access {
+            section.push_str(&format!("\n  {}", line.shown));
+        }
+        if !others.is_empty() {
+            section.push_str(&format!("\n  Also declares: {}", others.join(", ")));
+        }
+        sections.push(section);
     }
+
+    let file_name = |program: &str| {
+        Path::new(program).file_name().map_or_else(
+            || program.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    };
     for (mode, heading) in [
-        (OperationMode::Read, "Programs it runs to read"),
-        (OperationMode::Mutate, "Programs it runs that change things"),
+        (OperationMode::Read, "Reads"),
+        (OperationMode::Mutate, "Changes things"),
     ] {
         let rows: Vec<String> = lines
             .iter()
             .zip(marks)
             .filter(|(line, _)| line.mode == mode)
             .map(|(line, mark)| {
-                let note = match (mark, &line.bound) {
-                    (_, None) => " (program not found)",
-                    (Mark::Changed, _) => " (changed)",
-                    (Mark::New, _) if again => " (new)",
-                    (Mark::Unchanged, _) => " (allowed before, unchanged)",
+                let lead = match (mark, &line.bound) {
+                    (_, None) => "(program not found) ",
+                    (Mark::Changed, _) => "(changed) ",
+                    (Mark::New, _) if again => "(new) ",
+                    (Mark::Unchanged, _) => "(allowed before, unchanged) ",
                     _ => "",
                 };
-                format!("\n  {}: {}{note}", shown(&line.id), shown(&line.command))
+                format!(
+                    "  {lead}{}  {} {}",
+                    shown(&line.id),
+                    shown(&file_name(&line.program)),
+                    shown(&line.argv)
+                )
             })
             .collect();
         if !rows.is_empty() {
-            out.push_str(&format!("\n{heading} in {}:", workspace.display()));
-            out.extend(rows);
+            sections.push(format!("{heading}\n{}", rows.join("\n")));
         }
     }
+
     if !lines.is_empty() {
-        out.push_str(
-            "\nEach program runs with your account's full authority. Plexi does not confine it.",
+        let mut programs: Vec<&str> = Vec::new();
+        for line in lines {
+            if !programs.contains(&line.program.as_str()) {
+                programs.push(&line.program);
+            }
+        }
+        let rows: Vec<String> = programs
+            .iter()
+            .map(|program| format!("  {}  {}", shown(&file_name(program)), shown(program)))
+            .collect();
+        sections.push(format!("Programs\n{}", rows.join("\n")));
+        sections.push(
+            "Each program runs with your account's full authority. Plexi does not confine it."
+                .to_string(),
         );
     }
-    out
+    sections.join("\n\n")
 }

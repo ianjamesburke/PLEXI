@@ -273,7 +273,7 @@ pub fn default_ask_options() -> Vec<QueueOption> {
             recommended: true,
         },
         QueueOption {
-            key: "allow_always".to_string(),
+            key: "allow_30_days".to_string(),
             label: "Always allow in this workspace".to_string(),
             recommended: false,
         },
@@ -337,7 +337,7 @@ fn plugin_card_ask_options() -> Vec<QueueOption> {
     };
     vec![
         option(
-            "allow_always",
+            "allow_30_days",
             format!(
                 "Allow for {} days",
                 crate::broker::gate::ALWAYS_TTL_SECS / (24 * 60 * 60)
@@ -923,7 +923,7 @@ impl PlexiApp {
                     options
                         .into_iter()
                         .filter_map(|mut option| {
-                            if option.key == "allow_always" {
+                            if option.key == "allow_30_days" {
                                 if is_secret {
                                     return None;
                                 }
@@ -2168,7 +2168,7 @@ impl PlexiApp {
                     }
                 };
                 let choice = match option.key.as_str() {
-                    "allow_always" => ApprovalChoice::ThirtyDays,
+                    "allow_30_days" => ApprovalChoice::ThirtyDays,
                     "allow_forever" => ApprovalChoice::Forever,
                     "allow_session" => ApprovalChoice::Session,
                     "deny" => ApprovalChoice::Deny,
@@ -3345,7 +3345,19 @@ fn paint_option_row(
 /// Label wrapped to `max_w` by [`wrap_text`] with no line cap: every line of
 /// the text is shown and the container grows to fit.
 fn wrapped_label(ui: &mut egui::Ui, text: &str, font: FontId, color: egui::Color32, max_w: f32) {
-    let lines = wrap_text(ui.ctx(), text, font.clone(), max_w, None);
+    // A monospace body keeps its layout: blank lines stay, and a line that
+    // fits keeps its spacing; only a line too wide is word-wrapped.
+    let lines: Vec<String> = text
+        .split('\n')
+        .flat_map(|line| {
+            let wrapped = wrap_text(ui.ctx(), line, font.clone(), max_w, None);
+            if wrapped.len() <= 1 {
+                vec![line.to_string()]
+            } else {
+                wrapped
+            }
+        })
+        .collect();
     ui.add(
         egui::Label::new(RichText::new(lines.join("\n")).font(font).color(color))
             .wrap_mode(egui::TextWrapMode::Extend),
@@ -3436,7 +3448,7 @@ mod tests {
         let keys = |id: &str| -> Vec<&str> { options(id).iter().map(|o| o.key.as_str()).collect() };
         assert_eq!(keys(&asks[0]), ["allow_once", "allow_session", "deny"]);
         assert_eq!(keys(&asks[1]), ["allow_once", "allow_session", "deny"]);
-        assert_eq!(keys(&asks[2]), ["allow_once", "allow_always", "deny"]);
+        assert_eq!(keys(&asks[2]), ["allow_once", "allow_30_days", "deny"]);
         let pane_send_label = &options(&asks[1])[1].label;
         assert!(
             pane_send_label.contains("any text to any pane"),
@@ -3451,7 +3463,7 @@ mod tests {
     #[test]
     fn pane_send_always_option_names_caller_breadth_and_expiry() {
         let options = pane_send_ask_options();
-        assert_eq!(options[1].key, "allow_always");
+        assert_eq!(options[1].key, "allow_30_days");
         assert_eq!(
             options[1].label,
             "Allow this workspace caller any text to any pane for 30 days"
@@ -4337,7 +4349,7 @@ mod tests {
     #[test]
     fn synthetic_ingress_cannot_grant_always_but_physical_key_can() {
         let mut f = BrokerDecision::new();
-        assert_option(&f, 1, "allow_always");
+        assert_option(&f, 1, "allow_30_days");
         f.synthetic_barrage(1, egui::Key::Num2);
         f.physical_key(egui::Key::Num2);
         f.assert_decided(crate::broker::gate::ApprovalChoice::ThirtyDays);
@@ -4365,7 +4377,7 @@ mod tests {
         use crate::broker::gate::ApprovalChoice;
         for (idx, key, digit, choice) in [
             (0, "allow_once", egui::Key::Num1, ApprovalChoice::Once),
-            (1, "allow_always", egui::Key::Num2, ApprovalChoice::ThirtyDays),
+            (1, "allow_30_days", egui::Key::Num2, ApprovalChoice::ThirtyDays),
             (2, "deny", egui::Key::Num3, ApprovalChoice::Deny),
         ] {
             let mut f = BrokerDecision::new();

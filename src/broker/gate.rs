@@ -7463,7 +7463,7 @@ fn choice_name(choice: ApprovalChoice) -> &'static str {
         ApprovalChoice::Once => "allow_once",
         ApprovalChoice::Session => "allow_session",
         ApprovalChoice::ThirtyDays => "allow_until",
-        ApprovalChoice::Forever => "allow_always",
+        ApprovalChoice::Forever => "allow_forever",
         ApprovalChoice::AllowTool => "allow_tool_session",
         ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
     }
