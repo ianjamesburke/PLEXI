@@ -723,9 +723,11 @@ guarantee. Slot types are `string` (`max_len`), `int` (`min`, `max`), `enum`
 (`values`) and `bool`.
 
 Request one with `CliOperation(request_id, operation_id, values)` and read the
-answer in `events.CliOperationResult`, matched on `request_id`. A request can wait
-for the person's decision, so keep it outstanding; `CliOperationCancel` withdraws
-it. Failures are typed (`events.CliOperationResult.error_code`): only
+answer in `events.CliOperationResult`, matched on `request_id`. When the plugin
+starts, the person is asked about every declared operation that has no standing
+answer, all at once; a request made while its operation's ask is open waits on
+that ask. A request can wait for the person's decision, so keep it outstanding;
+`CliOperationCancel` withdraws it. Failures are typed (`events.CliOperationResult.error_code`): only
 `nonzero_exit`, `timeout`, `output_too_large` and `cancelled` mean the program
 may have run.
 
