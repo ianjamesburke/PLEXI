@@ -3230,7 +3230,7 @@ impl PlexiApp {
                                 type_id,
                                 crate::app::held_open::Waiting {
                                     pending_request_id,
-                                    principal,
+                                    principal: *principal,
                                     root,
                                     target_win,
                                 },

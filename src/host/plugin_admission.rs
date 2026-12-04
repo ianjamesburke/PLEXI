@@ -62,7 +62,8 @@ pub(crate) enum LaunchError {
     /// `principal`, decides the start; `message` says where to give it.
     Waiting {
         pending_request_id: String,
-        principal: Principal,
+        /// Boxed: it would make every launch result large.
+        principal: Box<Principal>,
         /// The plugin copy the ask names.
         root: std::path::PathBuf,
         message: String,
@@ -647,7 +648,7 @@ impl PluginAdmission {
                 Err(LaunchError::Waiting {
                     message,
                     pending_request_id,
-                    principal,
+                    principal: Box::new(principal),
                     root: plugin.root.clone(),
                 })
             }

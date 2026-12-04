@@ -976,9 +976,15 @@ mod tests {
         std::thread::spawn(move || {
             let _ = probe_done.send(ReplyRegistry::connected(&probe));
         });
+        // Review F12: the probe must finish inside the signal's own write
+        // timeout, while the signal is still blocked on the full buffer.
         assert!(
-            probed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            probed.recv_timeout(SIGNAL_WRITE_TIMEOUT / 2).is_ok(),
             "the registry is held across the signal's write"
+        );
+        assert!(
+            signalled.try_recv().is_err(),
+            "the signal finished before the probe: the probe proved nothing"
         );
         assert_eq!(
             signalled.recv_timeout(Duration::from_secs(5)),

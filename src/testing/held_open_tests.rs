@@ -113,6 +113,27 @@ impl Rig {
         });
     }
 
+    /// One frame carrying a press of Enter and 1: keys already down.
+    fn frame_with_keys_down(&mut self) {
+        self.h.frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: [egui::Key::Enter, egui::Key::Num1]
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+
     /// A key in flight when the host raised the ask does not answer it; a
     /// fresh key after the arm delay does.
     fn assert_only_a_fresh_key_answers(&mut self, log: &crate::testing::test_log::LogCapture) {
@@ -127,8 +148,6 @@ impl Rig {
             Some(ask.clone()),
             "the host raised the ask"
         );
-        self.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
-        self.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
         self.h.run_frames(2);
         assert_eq!(Self::ask(), Some(ask.clone()), "an in-flight key answered");
         assert!(
@@ -419,11 +438,15 @@ fn an_in_pane_view_open_outlives_its_deadline_and_gets_the_pane_after_allow() {
         .approve_pending(&ask, ApprovalChoice::Always)
         .unwrap();
     rig.until("the reply", |_| client.is_finished());
-    match client.join().unwrap() {
-        crate::cli::reply::HostReply::Payload(body) => assert!(body.contains("pane_id"), "{body}"),
-        other => panic!("expected the pane id, got {other:?}"),
-    }
-    assert_eq!(rig.panes().len(), 1);
+    let crate::cli::reply::HostReply::Payload(body) = client.join().unwrap() else {
+        panic!("expected the pane id")
+    };
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    // Review F12: the id the caller gets is the pane the Allow opened.
+    assert_eq!(
+        vec![reply["pane_id"].as_u64().expect("a pane id")],
+        rig.panes()
+    );
 }
 
 #[test]
@@ -533,8 +556,9 @@ fn a_queued_view_open_outlives_its_deadline_and_gets_the_pane_after_allow() {
     let crate::cli::queued_spawn::SpawnOutcome::Answered(reply) = waiter.join().unwrap() else {
         panic!("no answer")
     };
-    assert!(crate::cli::queued_spawn_pane_id(&reply).is_ok(), "{reply}");
-    assert_eq!(rig.panes().len(), 1);
+    // Review F12: the id the caller gets is the pane the Allow opened.
+    let pane = crate::cli::queued_spawn_pane_id(&reply).expect("a pane id");
+    assert_eq!(vec![pane], rig.panes());
 }
 
 #[test]
@@ -612,7 +636,10 @@ fn an_agent_path_cannot_answer_the_held_load_ask() {
 fn a_key_in_flight_when_a_palette_open_raises_the_ask_cannot_answer_it() {
     let log = crate::testing::test_log::capture();
     let mut rig = Rig::new();
+    // Review F12: the palette's own Enter is down on the very frame that
+    // first paints the card, with no frame serviced in between.
     rig.open_from_palette();
+    rig.frame_with_keys_down();
     rig.assert_only_a_fresh_key_answers(&log);
 }
 
@@ -621,7 +648,11 @@ fn a_key_in_flight_when_a_palette_open_raises_the_ask_cannot_answer_it() {
 fn a_key_in_flight_when_a_cli_open_raises_the_ask_cannot_answer_it() {
     let log = crate::testing::test_log::capture();
     let mut rig = Rig::new();
-    let _reply = rig.open_in_process();
+    // Review F12: the Enter arrives in the same frame the host takes the
+    // open and raises its card.
+    let reply = crate::testing::reply::expect("spawn-pane-response");
+    rig.h.inject_ipc(rig.spawn_request(&reply));
+    rig.frame_with_keys_down();
     rig.assert_only_a_fresh_key_answers(&log);
 }
 
@@ -1034,6 +1065,72 @@ fn closing_the_asking_pane_ends_its_held_open() {
         other => panic!("the caller is told the open ended: {other:?}"),
     }
     rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// Review F6: a saved-command `view open` names the pane it acts for (its
+/// `from_pane_id`). Closing that pane ends the hold before any Allow, even
+/// though the in-process reply slot is still waiting.
+#[test]
+fn closing_the_pane_a_saved_command_open_names_ends_its_held_open() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let reply = crate::testing::reply::expect("spawn-pane-response");
+    let mut request = rig.spawn_request(&reply);
+    if let plexi_protocol::HostRequest::SpawnPane { from_pane_id, .. } = &mut request {
+        *from_pane_id = Some(terminal);
+    }
+    rig.h.inject_ipc(request);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    rig.h.app.close_pane_by_id(terminal);
+    rig.h.run_frames(2);
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=origin_gone")),
+        "{:#?}",
+        log.lines()
+    );
+    assert!(rig.h.app.held_opens.is_empty());
+    let reply = crate::testing::reply::json(&reply);
+    assert_eq!(reply["error_code"], "permission_denied", "{reply}");
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// Review F6: a socket hold keeps the caller's process start time, so a
+/// reused pid (alive, but a different process) is not the caller. Simulated
+/// with this live pid and a start time it never had.
+#[test]
+fn a_socket_caller_whose_pid_was_reused_is_not_held() {
+    let rig = &mut Rig::new();
+    let token = crate::rpc::response_file("spawn-pane-response", "json");
+    let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    crate::rpc::register_client_stream(token.clone(), client);
+    let reused = crate::broker::caller::PeerWitness {
+        pid: std::process::id(),
+        hops: vec![crate::broker::caller::PeerHop {
+            pid: std::process::id(),
+            start: crate::platform::process::ProcStart::for_test(0),
+        }],
+        end: crate::broker::caller::AncestryEnd::ReachedRoot,
+    };
+    let line = serde_json::to_string(&rig.spawn_request(&token)).unwrap();
+    crate::app::handle_socket_line_in(
+        &crate::config::config_dir(),
+        &line,
+        &rig.h.ipc_tx,
+        Some(&reused),
+        &mut server,
+    );
+    drop(server);
+    rig.h.run_frames(3);
+    assert!(
+        rig.h.app.held_opens.is_empty(),
+        "a reused pid was taken for the caller"
+    );
+    assert!(rig.panes().is_empty());
 }
 
 /// Visual review: a palette open's held load ask, and the message when its

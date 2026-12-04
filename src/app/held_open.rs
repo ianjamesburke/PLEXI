@@ -69,9 +69,12 @@ enum HeldCaller {
 }
 
 enum CliWaiter {
-    /// A socket connection: a pane's CLI (with its process) or a queued spawn
-    /// whose receipt the host holds.
-    Socket { pid: Option<u32> },
+    /// A socket connection: a pane's CLI (with its process, by pid and start
+    /// time so a reused pid is not it) or a queued spawn whose receipt the
+    /// host holds.
+    Socket {
+        peer: Option<crate::broker::caller::PeerHop>,
+    },
     /// A caller inside the host process (a `plexi run` step).
     InProcess,
 }
@@ -129,17 +132,18 @@ impl PlexiApp {
         let waiter = if crate::rpc::InProcessReply::waiting(reply) {
             CliWaiter::InProcess
         } else if crate::rpc::ReplyRegistry::connected(reply) == Some(true) {
-            let pid = origin
+            let peer = origin
                 .socket_caller()
                 .and_then(crate::broker::caller::SocketCaller::peer)
-                .map(|peer| peer.pid);
-            if pid.is_some_and(|pid| !crate::host::pane_liveness::pid_is_alive(pid))
+                .and_then(|peer| peer.hops.first().filter(|hop| hop.pid == peer.pid))
+                .copied();
+            if peer.as_ref().is_some_and(|hop| !hop.is_live())
                 || !crate::rpc::ReplyRegistry::signal_awaiting_person(reply)
             {
                 log::info!("held_open: not held plugin={} caller gone", shown(plugin));
                 return false;
             }
-            CliWaiter::Socket { pid }
+            CliWaiter::Socket { peer }
         } else {
             log::info!(
                 "held_open: not held plugin={} no live caller",
@@ -186,7 +190,7 @@ impl PlexiApp {
                     id,
                     Waiting {
                         pending_request_id,
-                        principal,
+                        principal: *principal,
                         root,
                         target_win,
                     },
@@ -237,10 +241,11 @@ impl PlexiApp {
         match caller {
             HeldCaller::Cli {
                 reply,
-                waiter: CliWaiter::Socket { pid },
+                waiter: CliWaiter::Socket { peer },
                 ..
             } => {
-                pid.is_none_or(crate::host::pane_liveness::pid_is_alive)
+                peer.as_ref()
+                    .is_none_or(crate::broker::caller::PeerHop::is_live)
                     && crate::rpc::ReplyRegistry::connected(reply) == Some(true)
             }
             HeldCaller::Cli {
@@ -251,6 +256,19 @@ impl PlexiApp {
             // Its window is checked with the destination.
             HeldCaller::Palette { .. } => true,
         }
+    }
+
+    /// Whether the pane a held request names as its own (`from_pane_id`) is
+    /// still open; a request naming none has nothing to lose.
+    fn named_pane_open(&self, request: &plexi_protocol::HostRequest) -> bool {
+        let plexi_protocol::HostRequest::SpawnPane {
+            from_pane_id: Some(pane),
+            ..
+        } = request
+        else {
+            return true;
+        };
+        self.windows.iter().any(|win| win.panes.contains_key(pane))
     }
 
     /// Settle every held open: run each logic pass and right before a desktop
@@ -276,11 +294,16 @@ impl PlexiApp {
             let origin_current = match &held.caller {
                 HeldCaller::Cli {
                     origin,
+                    request,
                     scope_revision,
                     ..
-                } => self
-                    .deferred_origin_is_current(origin, *scope_revision)
-                    .is_ok(),
+                } => {
+                    self.deferred_origin_is_current(origin, *scope_revision)
+                        .is_ok()
+                        // A saved command names the pane it acts for; that
+                        // pane closing ends the hold too (review F6).
+                        && self.named_pane_open(request)
+                }
                 HeldCaller::Palette { .. } => true,
             } && match self.destination_window(&held) {
                 Ok(_) => true,
