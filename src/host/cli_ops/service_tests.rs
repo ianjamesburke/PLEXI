@@ -882,7 +882,7 @@ fn script_executables_and_missing_programs_never_reach_a_human_or_launch() {
 }
 
 impl Rig {
-    /// Ask for `fixture.echo`, allow the card for this run, and return the reply.
+    /// Ask for `fixture.echo`, allow the card until Plexi quits, and return the reply.
     fn run_first(&mut self) -> Value {
         assert!(self
             .submit("first", "fixture.echo", json!({"word": "hi"}))

@@ -718,6 +718,7 @@ fn prompt_lines_escape_untrusted_text() {
         context_id: None,
         instance_id: None,
         card_digest: None,
+        card_deny_only: false,
     };
     let lines = consent::prompt_lines(&view);
     assert!(

@@ -112,8 +112,8 @@ impl PlexiApp {
         }
     }
 
-    /// Resume, refuse or drop each parked open whose card is settled, then end
-    /// every "this run" grant whose plugin has no open pane. Safe every pass.
+    /// Resume, refuse or drop each parked open whose card is settled. Safe
+    /// every pass.
     pub(crate) fn service_parked_plugin_opens(&mut self) {
         let Some(monitor) = PermissionMonitor::loaded(&crate::config::config_dir()) else {
             return;
@@ -164,14 +164,6 @@ impl PlexiApp {
                 }
             }
         }
-        let open_plugins: Vec<String> = self
-            .windows
-            .iter()
-            .flat_map(|w| w.panes.values())
-            .filter_map(|pane| pane.as_view().map(|view| view.manifest_id.clone()))
-            .chain(self.parked_plugin_opens.iter().map(|o| o.plugin_id.clone()))
-            .collect();
-        monitor.end_plugin_runs(|plugin| open_plugins.iter().any(|id| id == plugin));
     }
 
     fn resume_parked_open(&mut self, open: ParkedOpen) {

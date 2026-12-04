@@ -12,15 +12,78 @@ use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, TargetType};
 use crate::host::cli_ops::{exec, service};
 
+use crate::host::wasm_python::consent_grant_resource;
+
+/// The longest value the card shows. A longer one is never shown cut short:
+/// the card names it and offers only Deny.
+const MAX_SHOWN_CHARS: usize = 512;
+
+fn fits(text: &str) -> bool {
+    text.chars().count() <= MAX_SHOWN_CHARS
+}
+
 /// A guest- or filesystem-supplied value as the card shows it: whole, with
 /// every control character visible, so it never makes a line of its own.
 fn esc(text: &str) -> String {
-    crate::host::guest_text::escape_untrusted(text, false)
+    if fits(text) {
+        crate::host::guest_text::escape_untrusted(text, false)
+    } else {
+        "(too long to show)".to_string()
+    }
 }
-use crate::host::wasm_python::consent_grant_resource;
+
+/// One argv argument, quoted only when its boundaries would not show.
+fn arg(text: &str) -> String {
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+    {
+        esc(&serde_json::Value::String(text.to_string()).to_string())
+    } else {
+        esc(text)
+    }
+}
+
+/// What the card cannot show in full, by the name it shows for it.
+fn too_long(
+    subject: &Subject<'_>,
+    manifest: &crate::app::registry::PluginManifest,
+    workspace: &Path,
+    lines: &[Line],
+    access: &[Access],
+) -> Vec<String> {
+    let mut found = Vec::new();
+    if !fits(&manifest.plugin.name) || !fits(subject.plugin_id) {
+        found.push("the plugin's name".to_string());
+    }
+    if !fits(&subject.plugin_dir.display().to_string()) {
+        found.push("the install path".to_string());
+    }
+    if !fits(&workspace.display().to_string()) {
+        found.push("the workspace path".to_string());
+    }
+    for line in lines {
+        if !line.raw.iter().all(|value| fits(value)) {
+            found.push(if fits(&line.id) {
+                esc(&line.id)
+            } else {
+                "an operation".to_string()
+            });
+        }
+    }
+    for line in access {
+        if !line.resource.as_deref().is_none_or(fits) {
+            found.push(esc(&line.capability));
+        }
+    }
+    found
+}
 
 /// One declared operation as the card binds it.
 struct Line {
+    /// Every value of the declaration the card shows, as declared.
+    raw: Vec<String>,
     id: String,
     mode: OperationMode,
     /// The program's full path, or its declared name when it is not found.
@@ -111,11 +174,19 @@ pub(crate) fn admit(
             Line {
                 id: decl.id.clone(),
                 mode: decl.authority.mode,
-                program,
+                program: program.clone(),
+                raw: std::iter::once(&decl.id)
+                    .chain(std::iter::once(&program))
+                    .chain(&decl.argv)
+                    .chain(&decl.authority.fs_read)
+                    .chain(&decl.authority.fs_write)
+                    .chain(&decl.authority.net_hosts)
+                    .cloned()
+                    .collect(),
                 argv: decl
                     .argv
                     .iter()
-                    .map(|arg| esc(&serde_json::Value::String(arg.clone()).to_string()))
+                    .map(|value| arg(value))
                     .collect::<Vec<_>>()
                     .join(" "),
                 scopes: [
@@ -186,18 +257,21 @@ pub(crate) fn admit(
     }
     let marks = marks(monitor, subject.plugin_id, &workspace, &lines);
     let access_marks = access_marks(monitor, subject.plugin_id, &workspace, &access);
+    let unshown = too_long(subject, &manifest, &workspace, &lines, &access);
     let summary = text(
         subject,
         &manifest,
         &workspace,
         (&lines, &marks),
         (&access, &access_marks),
+        &unshown,
     );
     let admission = monitor.admit_plugin_card(PluginCard {
         plugin_id: subject.plugin_id,
         workspace: &workspace,
         requests,
         summary,
+        deny_only: !unshown.is_empty(),
         waiter: subject.waiter.clone(),
     });
     if let CardAdmission::Waiting { pending_request_id } = &admission {
@@ -373,6 +447,7 @@ fn text(
     workspace: &Path,
     (lines, marks): (&[Line], &[Mark]),
     (access, access_marks): (&[Access], &[Mark]),
+    unshown: &[String],
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
     let mut who = format!(
@@ -389,6 +464,15 @@ fn text(
         "\nIn workspace {}",
         esc(&workspace.display().to_string())
     ));
+    if unshown.is_empty() {
+        who.push_str("\nThe first choice covers this plugin in this workspace until Plexi quits.");
+    } else {
+        who.push_str(&format!(
+            "\n{} {} too long to show in full, so this card offers only Deny.",
+            unshown.join(", "),
+            if unshown.len() == 1 { "is" } else { "are" }
+        ));
+    }
     if subject.load.is_some() {
         who.push_str("\nAllowing also lets Plexi load it in this profile.");
     }

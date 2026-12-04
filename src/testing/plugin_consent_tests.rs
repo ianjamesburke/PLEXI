@@ -670,8 +670,7 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
         "each program's path once: {summary}"
     );
     assert!(
-        Rig::line(&summary, "stint.show")
-            .ends_with(r#"stint.show  fixturecli "echo" "show" "{id}""#),
+        Rig::line(&summary, "stint.show").ends_with("stint.show  fixturecli echo show {id}"),
         "{summary}"
     );
     assert!(summary.contains("\nfs.read: "), "{summary}");
@@ -726,37 +725,6 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
         assert_eq!(grant_id, rows[0].grant_id, "{capability} rests on the card");
     }
     assert!(Rig::asks().is_empty(), "no per-use ask");
-}
-
-/// "This run" lasts while a pane of the plugin is open: a refresh keeps it,
-/// closing the last pane ends it and the next open asks again.
-#[test]
-fn this_run_ends_with_the_instance() {
-    let mut rig = Rig::new();
-    rig.open_from_palette();
-    rig.h.run_frames(2);
-    let card = Rig::asks()[0].pending_request_id.clone();
-    Rig::monitor()
-        .approve_pending(&card, ApprovalChoice::Session)
-        .unwrap();
-    rig.until("the change to run", |rig| {
-        rig.fixture_panes()
-            .first()
-            .and_then(|pane| rig.title(*pane))
-            .is_some_and(|title| title == "consent:ok:r5")
-    });
-    assert!(Rig::asks().is_empty(), "the run needed no other ask");
-    assert_eq!(Rig::rows().len(), 5);
-    let pane = rig.fixture_panes()[0];
-    rig.h.app.close_pane_by_id(pane);
-    rig.h.run_frames(3);
-    assert!(
-        Rig::rows().is_empty(),
-        "the run's grant ended with its pane"
-    );
-    rig.open_from_palette();
-    rig.h.run_frames(2);
-    assert_eq!(Rig::asks().len(), 1, "the next open asks again");
 }
 
 /// Audit order: before the grant is recorded the plugin never starts and no
@@ -836,7 +804,7 @@ fn ending_the_caller_retires_the_card_and_a_late_click_mints_nothing() {
 
 /// The card the palette raises, rendered for review: a read-only plugin and
 /// one that also changes things, in a dark and a light theme. The overlay
-/// offers 30 days (the default), this run, always and deny.
+/// offers until Plexi quits (the default), 30 days, always and deny.
 #[test]
 fn screenshot_the_consent_card() {
     for (kind, mutate, sensitive) in [
@@ -873,10 +841,10 @@ fn screenshot_the_consent_card() {
             let keys: Vec<&str> = overlay.options.iter().map(|o| o.key.as_str()).collect();
             assert_eq!(
                 keys,
-                ["allow_30_days", "allow_session", "allow_forever", "deny"]
+                ["allow_session", "allow_30_days", "allow_forever", "deny"]
             );
-            assert_eq!(overlay.selected_idx, 0, "Enter allows for 30 days");
-            assert_eq!(overlay.options[0].label, "Allow for 30 days");
+            assert_eq!(overlay.selected_idx, 0, "Enter allows until Plexi quits");
+            assert_eq!(overlay.options[0].label, "Allow until Plexi quits");
             assert!(rig.fixture_panes().is_empty());
             let path = std::env::temp_dir().join(format!("plexi-2034-card-{kind}-{theme}.png"));
             rig.h.render_png(&path).expect("render the card");

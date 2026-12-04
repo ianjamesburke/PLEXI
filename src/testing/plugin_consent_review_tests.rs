@@ -310,7 +310,10 @@ fn f8_the_card_shows_every_value_whole_and_escaped() {
         .lines()
         .find(|line| line.starts_with("stint.list"))
         .unwrap();
-    assert!(list.contains(r#""echo" "two words""#), "{list}");
+    assert!(
+        list.contains(r#"echo "two words""#),
+        "quoted only where needed: {list}"
+    );
     let scoped = summary
         .lines()
         .find(|line| line.starts_with("stint.list"))
@@ -536,4 +539,125 @@ fn f10_a_queued_spawn_cannot_signal_another_callers_stream() {
         "nothing was written to the stream"
     );
     crate::rpc::ReplyRegistry::remove(&token);
+}
+
+/// `capability` used by the fixture from pane `owner` in `workspace`.
+fn use_capability(workspace: &std::path::Path, owner: (u64, u64), capability: &str) -> Admission {
+    let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
+    let hosts = vec!["api.example.com".to_string()];
+    let workspace = crate::platform::path::canonical_or_self(workspace);
+    let message = match capability {
+        "fs.read" => serde_json::json!({"type": "fs_read", "path": "notes.txt"}),
+        _ => serde_json::json!({"type": "http_request", "url": "https://api.example.com/x"}),
+    };
+    crate::host::wasm_python::consent::admit_request(
+        &Rig::monitor(),
+        &crate::host::wasm_python::consent::Request {
+            plugin_id: ID,
+            owner: Some(owner),
+            workspace_root: &workspace,
+            declared: &declared,
+            allowed_hosts: &hosts,
+            capability,
+            message: &message,
+            call_id: "pycap_f11",
+            waiting: 0,
+        },
+        owner.0,
+        owner.1,
+    )
+}
+
+/// F5/F11: "Allow until Plexi quits" covers this plugin in this workspace from
+/// any of its panes, never another workspace, and is gone after a restart:
+/// the next open raises the card again and nothing was ever saved.
+#[test]
+fn f5_f11_until_plexi_quits_covers_the_workspace_and_ends_with_the_host() {
+    let rig = Rig::new();
+    let text = with_sensitive_access(&manifest(false, true));
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), &text).unwrap();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    assert!(
+        shown(&card)
+            .input_summary
+            .contains("covers this plugin in this workspace until Plexi quits"),
+        "{}",
+        shown(&card).input_summary
+    );
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Session)
+        .unwrap();
+    let grant = Rig::rows()[0].grant_id.clone();
+    for owner in [(77, 3), (88, 5)] {
+        for capability in ["fs.read", "net.http"] {
+            let Admission::Proceed { grant_id, .. } =
+                use_capability(&rig.workspace, owner, capability)
+            else {
+                panic!(
+                    "{capability} from pane {owner:?} asked again: {:?}",
+                    Rig::asks()
+                )
+            };
+            assert_eq!(grant_id, grant, "{capability} rests on the card");
+        }
+    }
+    assert!(Rig::asks().is_empty(), "no second ask");
+    let elsewhere = rig.workspace.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(
+        !matches!(
+            use_capability(&elsewhere, (77, 3), "fs.read"),
+            Admission::Proceed { .. }
+        ),
+        "another workspace is not covered"
+    );
+    let saved = std::fs::read_to_string(crate::config::config_dir().join("grants.toml"))
+        .unwrap_or_default();
+    assert!(!saved.contains(&grant), "never saved: {saved}");
+    crate::broker::gate::PermissionMonitor::reload_for_test(&crate::config::config_dir());
+    assert!(Rig::rows().is_empty(), "gone after a restart");
+    assert!(
+        matches!(rig.card(false), CardAdmission::Waiting { .. }),
+        "the next open asks again"
+    );
+}
+
+/// F8: a value too long to show in full is never granted: the card says
+/// which, and offers only Deny; the broker refuses any allow on it.
+#[test]
+fn f8_a_value_too_long_to_show_makes_the_card_deny_only() {
+    let rig = Rig::new();
+    let long = "x".repeat(2000);
+    let text = manifest(false, true).replace(
+        r#"argv = ["echo", "list"]"#,
+        &format!(r#"argv = ["echo", "{long}"]"#),
+    );
+    assert!(text.contains(&long), "fixture edit applied");
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), text).unwrap();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    let view = shown(&card);
+    assert!(
+        view.input_summary
+            .contains("stint.list is too long to show in full, so this card offers only Deny."),
+        "{}",
+        view.input_summary
+    );
+    assert!(
+        !view.input_summary.contains(&long),
+        "the long value is not shown"
+    );
+    for choice in [
+        ApprovalChoice::Session,
+        ApprovalChoice::ThirtyDays,
+        ApprovalChoice::Forever,
+    ] {
+        assert!(
+            Rig::monitor().approve_pending(&card, choice).is_err(),
+            "{choice:?} granted an unshown value"
+        );
+    }
+    assert!(Rig::rows().is_empty());
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Deny)
+        .unwrap();
 }

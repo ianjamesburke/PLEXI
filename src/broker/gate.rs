@@ -636,6 +636,8 @@ pub struct PendingView {
     /// which a decision on it must name.
     #[serde(skip)]
     pub card_digest: Option<String>,
+    /// A consent card that offers only Deny.
+    pub card_deny_only: bool,
 }
 
 #[derive(Clone)]
@@ -911,9 +913,6 @@ pub struct PermissionMonitor {
     pub(super) seed_folders_due: AtomicBool,
     /// Folder and workspace id pairs the person denied since the host started.
     pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
-    /// Consent cards allowed for this run: (plugin id, grant id). The grant
-    /// ends when no pane of the plugin is open (stint 2034).
-    plugin_runs: Mutex<Vec<(String, String)>>,
     /// A consent card retired because the plugin's set changed, and the card
     /// that replaced it: its waiters moved there (stint 2034).
     card_successors: Mutex<std::collections::HashMap<String, String>>,
@@ -1109,6 +1108,8 @@ pub(crate) struct PluginCard<'a> {
     pub summary: String,
     /// Who waits on the card if it must ask.
     pub waiter: CardWaiter,
+    /// The card cannot show every value in full: it grants nothing.
+    pub deny_only: bool,
 }
 
 /// Someone waiting on a plugin's consent card (stint 2034). A card with no
@@ -1143,6 +1144,8 @@ struct CardPending {
     digest: String,
     workspace: PathBuf,
     waiters: Vec<CardWaiter>,
+    /// It shows a value cut out, so only Deny decides it.
+    deny_only: bool,
 }
 
 /// The state of a plugin's consent card.
@@ -1597,7 +1600,6 @@ impl PermissionMonitor {
             retire_trusted: std::sync::atomic::AtomicBool::new(true),
             seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
-            plugin_runs: Default::default(),
             card_successors: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
@@ -2431,28 +2433,6 @@ impl PermissionMonitor {
             .any(|row| same_pending(row, binding))
     }
 
-    /// End each "this run" card grant whose plugin `running` no longer
-    /// reports open (stint 2034). Returns how many ended.
-    pub(crate) fn end_plugin_runs(&self, running: impl Fn(&str) -> bool) -> usize {
-        let ended: Vec<(String, String)> = {
-            let mut runs = self.plugin_runs.lock().unwrap_or_else(|e| e.into_inner());
-            let (ended, kept) = std::mem::take(&mut *runs)
-                .into_iter()
-                .partition(|(plugin, _)| !running(plugin));
-            *runs = kept;
-            ended
-        };
-        for (plugin, grant_id) in &ended {
-            match self.revoke_grant_id(grant_id) {
-                Ok(_) => log::info!("plugin_card: run ended plugin={plugin} revoked {grant_id}"),
-                Err(error) => log::error!(
-                    "plugin_card: run ended plugin={plugin} but {grant_id} was not revoked: {error}"
-                ),
-            }
-        }
-        ended.len()
-    }
-
     /// Observe a recorded decision without consuming or recreating its grant.
     pub(crate) fn approval_resolution(&self, pending_id: &str) -> Option<ApprovalChoice> {
         self.resolutions
@@ -2721,6 +2701,7 @@ impl PermissionMonitor {
                             digest,
                             workspace: card.workspace.to_path_buf(),
                             waiters,
+                            deny_only: card.deny_only,
                         }),
                     };
                     pending.push(row.clone());
@@ -2919,6 +2900,12 @@ impl PermissionMonitor {
             log::info!("permission_monitor: refused Forever on {pending_id}: not a card");
             return Err("allow always is offered only on a plugin's consent card".into());
         }
+        if pending.card.as_ref().is_some_and(|open| open.deny_only)
+            && !matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways)
+        {
+            log::info!("plugin_card: refused {choice:?} on {pending_id}: a value is not shown");
+            return Err("this card cannot show every value in full; it can only be denied".into());
+        }
         // An allow nobody waits for grants nothing: the card ends.
         if card && choice != ApprovalChoice::Deny && evidence.is_some() {
             let live = pending
@@ -2936,7 +2923,8 @@ impl PermissionMonitor {
         // folder's use of saved secrets is the same kind of decision.
         if card && matches!(choice, ApprovalChoice::Once | ApprovalChoice::AllowTool) {
             return Err(
-                "a plugin's consent card is allowed for this run, 30 days or always".to_string(),
+                "a plugin's consent card is allowed until Plexi quits, for 30 days or always"
+                    .to_string(),
             );
         }
         if !card
@@ -3031,7 +3019,14 @@ impl PermissionMonitor {
         let records: Vec<GrantRecord> = std::iter::once(&pending.binding)
             .chain(&pending.also)
             .map(|binding| {
-                let mut record = self.allow_record(binding, choice, &grant_id);
+                let mut binding = binding.clone();
+                if card {
+                    // A card covers the plugin in its workspace, from any of
+                    // its panes (stint 2034): no pane or context binds it.
+                    binding.instance_id = None;
+                    binding.context_id = None;
+                }
+                let mut record = self.allow_record(&binding, choice, &grant_id);
                 record.card_batch = card;
                 record
             })
@@ -3194,12 +3189,6 @@ impl PermissionMonitor {
             .insert(pending_id.to_string(), (choice, grant_id.clone()));
         if plugin_capability && choice != ApprovalChoice::Once {
             self.settle_covered_pendings(&grant_id, choice);
-        }
-        if card && choice == ApprovalChoice::Session {
-            self.plugin_runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((pending.binding.actor.id().to_string(), grant_id.clone()));
         }
         if card {
             log::info!(
@@ -7790,6 +7779,7 @@ fn pending_view(row: &Pending) -> PendingView {
         context_id: row.binding.context_id,
         instance_id: row.binding.instance_id,
         card_digest: row.card.as_ref().map(|card| card.digest.clone()),
+        card_deny_only: row.card.as_ref().is_some_and(|card| card.deny_only),
     }
 }
 

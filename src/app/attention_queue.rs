@@ -331,8 +331,8 @@ fn secret_folder_ask_options() -> Vec<QueueOption> {
     options
 }
 
-/// Choices for a plugin's consent card (stint 2034). Enter allows for 30
-/// days; always is never the default.
+/// Choices for a plugin's consent card (stint 2034). Enter takes the
+/// narrowest lifetime, until Plexi quits; always is never the default.
 fn plugin_card_ask_options() -> Vec<QueueOption> {
     let option = |key: &str, label: String, recommended| QueueOption {
         key: key.to_string(),
@@ -340,15 +340,15 @@ fn plugin_card_ask_options() -> Vec<QueueOption> {
         recommended,
     };
     vec![
+        option("allow_session", "Allow until Plexi quits".to_string(), true),
         option(
             "allow_30_days",
             format!(
                 "Allow for {} days",
                 crate::broker::gate::ALWAYS_TTL_SECS / (24 * 60 * 60)
             ),
-            true,
+            false,
         ),
-        option("allow_session", "Allow this run".to_string(), false),
         option("allow_forever", "Always allow".to_string(), false),
         option("deny", "Deny".to_string(), false),
     ]
@@ -913,6 +913,8 @@ impl PlexiApp {
                         outside_dashboard_ask_options()
                     } else if pending.tool == "pane.send" {
                         pane_send_ask_options()
+                    } else if pending.card_deny_only {
+                        plugin_card_ask_options().split_off(3)
                     } else if is_plugin_card {
                         plugin_card_ask_options()
                     } else if is_cli_operation {

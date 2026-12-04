@@ -735,8 +735,9 @@ The host picks the program, working directory (the workspace) and a minimal
 fixed environment. Every call is checked against an approval bound to your
 package's exact content, the workspace, the operation definition, and the
 program's path and bytes. The person approves all of a plugin's declared
-operations at once, on one card when it first opens, for this run, 30 days or
-always; change any of them and one card comes back marking what changed. The
+operations at once, on one card when it first opens: until Plexi quits (the
+default, for this plugin in this workspace), 30 days or always; change any of
+them and one card comes back marking what changed. The
 approval says the program runs with their full account authority and is not
 confined; `authority` is a declaration for review, not a sandbox. The program
 must be a self-contained native executable. Scripts are refused because their
