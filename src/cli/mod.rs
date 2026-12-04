@@ -688,7 +688,7 @@ pub mod experiments;
 pub mod front;
 pub mod help;
 pub mod introspect;
-mod queued_spawn;
+pub(crate) mod queued_spawn;
 pub(crate) mod reply;
 pub(crate) use reply::OutputMode;
 pub mod registry;
@@ -1218,7 +1218,7 @@ pub(super) fn poll_reply(
 
 /// [`poll_reply`] for a spawn the host may hold on a person's Allow: after
 /// the host says so, the wait is [`PERSON_WAIT_BOUND`] instead of `timeout`.
-pub(super) fn poll_spawn_reply(
+pub(crate) fn poll_spawn_reply(
     response_file: &str,
     timeout: std::time::Duration,
 ) -> reply::HostReply {
@@ -1235,9 +1235,8 @@ pub(super) const PERSON_WAIT_NOTICE: &str = "Waiting for Allow in the Plexi wind
 
 /// How long a spawn held on a person waits: the host's own bound plus a
 /// margin, so the host's typed timeout always arrives first.
-pub(super) const PERSON_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(
-    crate::app::held_open::HELD_OPEN_TIMEOUT.as_secs() + 10,
-);
+pub(super) const PERSON_WAIT_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(crate::app::held_open::HELD_OPEN_TIMEOUT.as_secs() + 10);
 
 /// How long an outside-pane spawn waits for the host to answer its queue file.
 pub(super) const QUEUED_SPAWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2216,17 +2215,30 @@ pub(super) fn queue_spawn_and_wait(
 ///
 /// This is deliberately shared with the queue caller instead of treating a
 /// queue-file write as success: the host may reject the plugin after it drains
-/// the file (for example when the CPython bundle is unavailable).
-pub(super) fn queued_spawn_pane_id(content: &str) -> Result<u64, String> {
+/// the file (for example when the CPython bundle is unavailable). An error
+/// carries its exit code: 2 for a host timeout, 1 otherwise.
+pub(crate) fn queued_spawn_pane_id(content: &str) -> Result<u64, (String, i32)> {
     let content = match reply::HostReply::decode(Ok(content.to_owned())) {
         reply::HostReply::Payload(content) => content,
-        reply::HostReply::Refused(refusal) => return Err(refusal.coded_reason()),
-        reply::HostReply::Transport(error) => return Err(error.to_string()),
+        reply::HostReply::Refused(refusal) => {
+            return Err((refusal.coded_reason(), spawn_refusal_exit_code(&refusal)))
+        }
+        reply::HostReply::Transport(error) => return Err((error.to_string(), 1)),
     };
     serde_json::from_str::<serde_json::Value>(&content)
         .ok()
         .and_then(|reply| reply.get("pane_id").and_then(serde_json::Value::as_u64))
-        .ok_or_else(|| format!("spawn response carried no pane id: {content}"))
+        .ok_or_else(|| (format!("spawn response carried no pane id: {content}"), 1))
+}
+
+/// A spawn the host ended at its own deadline (a held open nobody answered)
+/// exits 2, like every wait verb; any other refusal exits 1.
+pub(super) fn spawn_refusal_exit_code(refusal: &reply::Refusal) -> i32 {
+    if refusal.timed_out {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -2237,7 +2249,19 @@ mod queued_spawn_tests {
     fn queued_spawn_surfaces_host_launch_error() {
         assert_eq!(
             queued_spawn_pane_id(r#"{"error":"CPython WASM bundle unavailable"}"#),
-            Err("CPython WASM bundle unavailable".to_string())
+            Err(("CPython WASM bundle unavailable".to_string(), 1))
+        );
+    }
+
+    /// Stint 2034: a held open the host ended at its clock exits 2.
+    #[test]
+    fn a_held_open_that_timed_out_exits_two() {
+        assert_eq!(
+            queued_spawn_pane_id(
+                r#"{"ok":false,"timeout":true,"error_code":"approval_timeout","error":"Did not open x: no answer in 2 minutes."}"#
+            )
+            .map_err(|(_, code)| code),
+            Err(2)
         );
     }
 }

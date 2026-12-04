@@ -8,16 +8,20 @@ use std::path::PathBuf;
 /// Wait for a spawn response and print the resulting pane id (or the raw
 /// response when the host answered with something else). Shared by all spawn
 /// paths.
-pub(super) fn wait_for_response(response_file: &str) -> i32 {
+pub(crate) fn wait_for_response(response_file: &str) -> i32 {
     wait_for_response_with_id(response_file).0
 }
 
 fn wait_for_response_with_id(response_file: &str) -> (i32, Option<u64>) {
-    let content = match super::poll_spawn_reply(response_file, crate::rpc::DEFAULT_TIMEOUT)
-        .payload_or_report("pane", OutputMode::Text)
-    {
-        Ok(content) => content,
-        Err(code) => return (code, None),
+    let content = match super::poll_spawn_reply(response_file, crate::rpc::DEFAULT_TIMEOUT) {
+        HostReply::Refused(refusal) => {
+            refusal.report(OutputMode::Text);
+            return (super::spawn_refusal_exit_code(&refusal), None);
+        }
+        reply => match reply.payload_or_report("pane", OutputMode::Text) {
+            Ok(content) => content,
+            Err(code) => return (code, None),
+        },
     };
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
         if let Some(pid) = v.get("pane_id").and_then(|v| v.as_u64()) {
@@ -361,9 +365,9 @@ pub fn pane_new_cli(args: PaneNewCliArgs<'_>) -> i32 {
                 }
                 0
             }
-            Err(error) => {
+            Err((error, code)) => {
                 eprintln!("error: {error}");
-                1
+                code
             }
         },
         Ok(None) => {

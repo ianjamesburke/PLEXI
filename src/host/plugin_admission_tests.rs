@@ -64,6 +64,7 @@ impl Rig {
         let resolved = crate::app::registry::resolve_plugin_dir(dir)?;
         self.admission()
             .start_live_plugin(&resolved, |admitted| Ok(admitted.basis()))
+            .map_err(String::from)
     }
     /// The plugin-code ask waiting in the Plexi window, if one is.
     fn pending_ask(&self) -> Option<String> {

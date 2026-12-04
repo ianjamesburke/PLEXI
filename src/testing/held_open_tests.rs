@@ -1,0 +1,530 @@
+//! Stint 2034: a plugin's first open waits for the person's Allow and then
+//! opens the view it was asked for. The open is held with a live waiter and a
+//! clock; when either ends, the ask is retired and a later click starts
+//! nothing.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+
+use super::HostHarness;
+
+const ID: &str = "held-fixture";
+
+struct Rig {
+    h: HostHarness,
+    workspace: PathBuf,
+}
+
+impl Rig {
+    /// A Python plugin installed in the profile and not yet allowed.
+    fn new() -> Self {
+        let mut h = HostHarness::new();
+        let plugins = h.profile_dir().join("plugins");
+        let dir = plugins.join(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "schema_version = 2\n\n[plugin]\nid = \"{ID}\"\nname = \"Held Fixture\"\n\
+                 version = \"0.0.1\"\n\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n\n\
+                 [[contributes.views]]\nid = \"{ID}.main\"\ndefault = true\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.py"),
+            "from plexi_sdk.ui import Text\n\n\ndef view():\n    return Text(\"held\")\n",
+        )
+        .unwrap();
+        h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+        let workspace = h.workspace_root();
+        Self { h, workspace }
+    }
+
+    fn monitor() -> std::sync::Arc<PermissionMonitor> {
+        PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap()
+    }
+
+    /// The load ask waiting for the fixture, if any.
+    fn ask() -> Option<String> {
+        let asks: Vec<_> = Self::monitor()
+            .host_records()
+            .pending()
+            .into_iter()
+            .filter(|row| row.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL)
+            .collect();
+        assert!(asks.len() <= 1, "one load ask at most: {asks:?}");
+        asks.first().map(|row| row.pending_request_id.clone())
+    }
+
+    fn panes(&self) -> Vec<u64> {
+        self.h
+            .app
+            .windows
+            .iter()
+            .flat_map(|w| w.panes.iter())
+            .filter(|(_, pane)| pane.as_view().is_some_and(|v| v.manifest_id == ID))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn open_from_palette(&mut self) {
+        let invocation = self.h.app.palette_invocation();
+        self.h.app.run_registered_app(
+            ID,
+            crate::app::registry::RegistrySource::Global,
+            &invocation,
+        );
+    }
+
+    fn spawn_request(&self, response_file: &str) -> plexi_protocol::HostRequest {
+        serde_json::from_value(serde_json::json!({
+            "type": "spawn_pane",
+            "type_id": ID,
+            "args": [],
+            "cwd": self.workspace.to_string_lossy(),
+            "response_file": response_file,
+        }))
+        .unwrap()
+    }
+
+    /// `plexi view open held-fixture` from inside the process (a `plexi run`
+    /// step or a test): an in-process caller.
+    fn open_in_process(&mut self) -> String {
+        let reply = crate::testing::reply::expect("spawn-pane-response");
+        self.h.inject_ipc(self.spawn_request(&reply));
+        self.h.run_frames(1);
+        reply
+    }
+
+    /// `plexi view open held-fixture` from the terminal `pane`, over a real
+    /// socket pair. Returns the token and the CLI's end of the connection.
+    fn open_from_pane(&mut self, pane: u64) -> (String, std::os::unix::net::UnixStream) {
+        let token = crate::rpc::response_file("spawn-pane-response", "json");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let line = serde_json::to_string(&self.spawn_request(&token)).unwrap();
+        crate::app::handle_socket_line(
+            &line,
+            &self.h.ipc_tx,
+            Some(&[self.h.shell_pid(pane)]),
+            &mut server,
+        );
+        drop(server);
+        (token, client)
+    }
+
+    /// [`Self::open_from_pane`] with the client end registered as the CLI
+    /// registers it before reading its reply.
+    fn open_from_pane_registered(&mut self, pane: u64) -> String {
+        let (token, client) = self.open_from_pane(pane);
+        crate::rpc::register_client_stream(token.clone(), client);
+        token
+    }
+
+    /// Frames until `done` holds, bounded.
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Rig) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.h.run_frames(1);
+            if done(self) {
+                return;
+            }
+            assert!(
+                start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(40)),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Run frames for `period` of wall time.
+    fn idle(&mut self, period: Duration) {
+        let until = Instant::now() + period;
+        while Instant::now() < until {
+            self.h.run_frames(1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Run the hold's clock out.
+    fn expire_holds(&mut self) {
+        for held in &mut self.h.app.held_opens {
+            held.expires_at = Instant::now();
+        }
+        self.h.run_frames(2);
+    }
+
+    /// An Allow after the open ended: refused, and no start follows.
+    fn assert_late_allow_starts_nothing(&mut self, ask: &str) {
+        assert!(
+            Self::monitor()
+                .approve_pending(ask, ApprovalChoice::Always)
+                .is_err(),
+            "a click after the open ended was accepted"
+        );
+        self.h.run_frames(3);
+        assert!(self.panes().is_empty(), "a late Allow started the plugin");
+        assert!(Self::ask().is_none(), "the ended open left its ask");
+        assert!(self.h.app.held_opens.is_empty());
+    }
+}
+
+/// Today's red: the palette refuses the first open with an error.
+#[test]
+fn a_palette_open_is_held_and_allow_opens_the_view_once() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    assert!(rig.panes().is_empty(), "nothing starts before Allow");
+    assert!(
+        rig.h.app.attention_queue.transient_hint.is_none(),
+        "a held open is not reported as a failure: {:?}",
+        rig.h.app.attention_queue.transient_hint
+    );
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    assert_eq!(
+        rig.h
+            .app
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .map(|overlay| overlay.ask_id.as_str()),
+        Some(ask.as_str()),
+        "the host shows the ask"
+    );
+    rig.h
+        .render_png(crate::ui_tests::evidence_png!())
+        .expect("render the held open");
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the view to open", |rig| !rig.panes().is_empty());
+    rig.h.run_frames(3);
+    assert_eq!(rig.panes().len(), 1, "one view, no second open");
+    assert!(rig.h.app.held_opens.is_empty());
+    let lines = log.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("held_open: held") && l.contains("caller=palette")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("held_open: opened on Allow")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_palette_deny_opens_nothing_and_says_so_once() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Deny)
+        .unwrap();
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty());
+    assert!(rig.h.app.held_opens.is_empty());
+    let hint = rig.h.app.attention_queue.transient_hint.clone();
+    assert!(
+        hint.as_ref().is_some_and(|(text, _)| text.contains(ID)),
+        "{hint:?}"
+    );
+    let ended = log
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("held_open: ended") && l.contains("why=denied"))
+        .count();
+    assert_eq!(ended, 1, "said once");
+}
+
+#[test]
+fn closing_the_palette_window_ends_the_held_open() {
+    let mut rig = Rig::new();
+    rig.h
+        .app
+        .new_page_right(crate::broker::pane_authority::GrantSource::DesktopInput);
+    let window = rig.h.app.active_window;
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    rig.h.app.delete_window(window);
+    rig.h.run_frames(2);
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+#[test]
+fn the_clock_ends_a_held_palette_open() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    rig.expire_holds();
+    let hint = rig.h.app.attention_queue.transient_hint.clone();
+    assert_eq!(
+        hint.map(|(text, _)| text),
+        Some(format!("Did not open {ID}: no answer in 2 minutes."))
+    );
+    rig.h.run_frames(1);
+    rig.h
+        .render_png(crate::ui_tests::evidence_png!())
+        .expect("render the timeout message");
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=timeout")),
+        "{:#?}",
+        log.lines()
+    );
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// An in-process caller (a `plexi run` step) is held and answered with the
+/// pane id after Allow.
+#[test]
+fn an_in_process_view_open_is_held_and_answered_after_allow() {
+    let mut rig = Rig::new();
+    let reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    assert!(
+        crate::testing::reply::take(&reply).is_none(),
+        "held, not refused"
+    );
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the reply", |_| {
+        crate::testing::reply::peek(&reply).is_some()
+    });
+    let reply = crate::testing::reply::json(&reply);
+    let pane = reply["pane_id"].as_u64().expect("a pane id");
+    assert_eq!(rig.panes(), vec![pane]);
+}
+
+#[test]
+fn the_clock_ends_a_held_cli_open_with_approval_timeout() {
+    let mut rig = Rig::new();
+    let reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    rig.expire_holds();
+    let reply = crate::testing::reply::json(&reply);
+    assert_eq!(reply["error_code"], "approval_timeout", "{reply}");
+    assert_eq!(reply["timeout"], true, "{reply}");
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// The in-pane `view open`, over a real socket with the real client
+/// function: it outlives its ordinary reply deadline and gets the pane id.
+#[test]
+fn an_in_pane_view_open_outlives_its_deadline_and_gets_the_pane_after_allow() {
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let token = rig.open_from_pane_registered(terminal);
+    let deadline = Duration::from_millis(300);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    // The caller starts after the hold, so a loaded machine cannot spend its
+    // short deadline before the host's frames run.
+    let client = std::thread::spawn(move || crate::cli::poll_spawn_reply(&token, deadline));
+    rig.idle(deadline * 3);
+    assert!(!client.is_finished(), "the caller gave up on the person");
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the reply", |_| client.is_finished());
+    match client.join().unwrap() {
+        crate::cli::reply::HostReply::Payload(body) => assert!(body.contains("pane_id"), "{body}"),
+        other => panic!("expected the pane id, got {other:?}"),
+    }
+    assert_eq!(rig.panes().len(), 1);
+}
+
+#[test]
+fn an_in_pane_view_open_exits_nonzero_after_deny() {
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let token = rig.open_from_pane_registered(terminal);
+    let client = std::thread::spawn(move || crate::cli::open::wait_for_response(&token));
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Deny)
+        .unwrap();
+    rig.until("the reply", |_| client.is_finished());
+    assert_eq!(client.join().unwrap(), 1);
+    assert!(rig.panes().is_empty());
+}
+
+#[test]
+fn an_in_pane_view_open_exits_two_when_the_clock_runs_out() {
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let token = rig.open_from_pane_registered(terminal);
+    let client = std::thread::spawn(move || crate::cli::open::wait_for_response(&token));
+    rig.h.run_frames(2);
+    assert!(Rig::ask().is_some());
+    rig.expire_holds();
+    rig.until("the reply", |_| client.is_finished());
+    assert_eq!(client.join().unwrap(), 2);
+}
+
+#[test]
+fn an_in_pane_caller_that_disconnects_ends_the_held_open() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let (_token, client) = rig.open_from_pane(terminal);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    assert!(log
+        .lines()
+        .iter()
+        .any(|l| l.contains("held_open: held") && l.contains("caller=socket")));
+    // The CLI exits or is interrupted: its end of the connection closes.
+    drop(client);
+    rig.h.run_frames(2);
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=caller_gone")),
+        "{:#?}",
+        log.lines()
+    );
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// Queue an outside-pane `view open` naming the receipt `label`, as
+/// `plexi view open` from a terminal outside Plexi does, and wake the host.
+fn queue_open(rig: &mut Rig, label: &str) {
+    let dir = crate::config::config_dir().join("spawn-queue");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{}.json", uuid::Uuid::new_v4())),
+        serde_json::json!({
+            "type_id": ID,
+            "cwd": rig.workspace.to_string_lossy(),
+            "response_file": label,
+            "origin": "pane new",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.h.inject_ipc(plexi_protocol::HostRequest::Wake);
+    rig.h.run_frames(2);
+}
+
+/// A receipt the host holds, as its spawn_receipt handler binds it.
+fn held_receipt() -> (String, std::os::unix::net::UnixStream) {
+    let label = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    let (host, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(crate::rpc::ReplyRegistry::register(&label, host));
+    crate::rpc::ReplyRegistry::hold_spawn_receipt(&label);
+    (label, client)
+}
+
+/// The outside-pane `view open` goes through the spawn queue; held, it
+/// outlives the queue's deadline and gets the pane id after Allow.
+#[test]
+fn a_queued_view_open_outlives_its_deadline_and_gets_the_pane_after_allow() {
+    let mut rig = Rig::new();
+    let (label, mut client) = held_receipt();
+    let deadline = Duration::from_millis(300);
+    let queue_file = crate::config::config_dir().join("spawn-queue/claimed.json");
+    queue_open(&mut rig, &label);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    // The caller starts after the hold, so a loaded machine cannot spend its
+    // short deadline before the host drains the queue.
+    let waiter = std::thread::spawn(move || {
+        crate::cli::queued_spawn::wait(&queue_file, &mut client, deadline, Duration::from_secs(60))
+    });
+    rig.idle(deadline * 3);
+    assert!(!waiter.is_finished(), "the outside caller gave up");
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the reply", |_| waiter.is_finished());
+    let crate::cli::queued_spawn::SpawnOutcome::Answered(reply) = waiter.join().unwrap() else {
+        panic!("no answer")
+    };
+    assert!(crate::cli::queued_spawn_pane_id(&reply).is_ok(), "{reply}");
+    assert_eq!(rig.panes().len(), 1);
+}
+
+#[test]
+fn a_queued_view_open_exits_nonzero_after_deny() {
+    let mut rig = Rig::new();
+    let (label, mut client) = held_receipt();
+    let queue_file = crate::config::config_dir().join("spawn-queue/claimed.json");
+    queue_open(&mut rig, &label);
+    let ask = Rig::ask().unwrap();
+    let waiter = std::thread::spawn(move || {
+        crate::cli::queued_spawn::wait(
+            &queue_file,
+            &mut client,
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+        )
+    });
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Deny)
+        .unwrap();
+    rig.until("the reply", |_| waiter.is_finished());
+    let crate::cli::queued_spawn::SpawnOutcome::Answered(reply) = waiter.join().unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(
+        crate::cli::queued_spawn_pane_id(&reply).map_err(|(_, code)| code),
+        Err(1)
+    );
+    assert!(rig.panes().is_empty());
+}
+
+#[test]
+fn a_queued_caller_that_disconnects_ends_the_held_open() {
+    let mut rig = Rig::new();
+    let (label, client) = held_receipt();
+    queue_open(&mut rig, &label);
+    let ask = Rig::ask().unwrap();
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    drop(client);
+    rig.h.run_frames(2);
+    rig.assert_late_allow_starts_nothing(&ask);
+}
+
+/// A queue file naming a label the host does not hold has no waiter, so the
+/// open is refused as on alpha, never held.
+#[test]
+fn a_queued_open_without_a_held_receipt_is_refused_not_held() {
+    let mut rig = Rig::new();
+    let label = format!("queued-spawn-response-{}", uuid::Uuid::new_v4());
+    queue_open(&mut rig, &label);
+    assert!(rig.h.app.held_opens.is_empty());
+    assert!(rig.panes().is_empty());
+}
+
+/// Only a person answers: the agent-reachable resolve path refuses to
+/// approve the held open's ask, and the open stays held.
+#[test]
+fn an_agent_path_cannot_answer_the_held_load_ask() {
+    let mut rig = Rig::new();
+    let reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    assert!(Rig::monitor()
+        .resolve_needs_you_from(&ask, true, crate::broker::gate::ResolveSurface::Socket)
+        .is_err());
+    rig.h.run_frames(2);
+    assert_eq!(Rig::ask().as_deref(), Some(ask.as_str()));
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    assert!(rig.panes().is_empty());
+    assert!(crate::testing::reply::take(&reply).is_none());
+}

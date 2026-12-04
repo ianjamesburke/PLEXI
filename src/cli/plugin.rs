@@ -1256,13 +1256,15 @@ fn plugin_install_with_pin_inner(
         src.display()
     );
     println!("Run `plexi view open {plugin_id}` to launch it.");
-    println!("The first time it opens, Plexi asks you to allow it in its window (Cmd+I).");
+    println!(
+        "The first time it opens, Plexi asks you to allow it in its window (Cmd+I); the open waits up to 2 minutes for your answer."
+    );
     0
 }
 
 /// Install writes no permission (stint 1291): the CLI process is not the
 /// host, and `--yes` confirms the install only. Says, per runtime, what the
-/// first launch gives automatically and what waits for a person.
+/// plugin gets automatically once allowed and what waits for a person.
 fn announce_capabilities_ask_at_launch(report: &crate::app::package::PackageReport) {
     if let Some(line) = install_permission_line(report) {
         log::info!(
@@ -1292,10 +1294,8 @@ fn install_permission_line(report: &crate::app::package::PackageReport) -> Optio
     if automatic.is_empty() && needs_person.is_empty() && asks_at_use.is_empty() {
         return None;
     }
-    let mut line = format!(
-        "Installing grants no permissions. When '{}' first runs",
-        report.id
-    );
+    // Nothing is granted at install: the load itself waits for the person.
+    let mut line = format!("Once you allow '{}',", report.id);
     let mut parts = Vec::new();
     if !automatic.is_empty() {
         parts.push(format!(" it gets {} automatically", automatic.join(", ")));
@@ -2622,14 +2622,14 @@ mod plugin_install_workspace_tests {
         };
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs it gets timer automatically; spawn.plugin wait for your approval at each use you have not allowed; secrets.get stay withheld: Python plugins cannot ask for them yet."
+            "Once you allow 'p', it gets timer automatically; spawn.plugin wait for your approval at each use you have not allowed; secrets.get stay withheld: Python plugins cannot ask for them yet."
         );
         report.runtime = PackageRuntime::Wasm;
         report.capabilities = Vec::new();
         report.wasm_required_capabilities = vec!["fs:write:/w".to_string()];
         assert_eq!(
             super::install_permission_line(&report).unwrap(),
-            "Installing grants no permissions. When 'p' first runs fs:write:/w wait for your approval in the Plexi window."
+            "Once you allow 'p', fs:write:/w wait for your approval in the Plexi window."
         );
         report.wasm_required_capabilities = Vec::new();
         assert!(super::install_permission_line(&report).is_none());

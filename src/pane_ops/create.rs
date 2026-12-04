@@ -11,6 +11,7 @@ use crate::app::view_trait::View;
 use crate::app::PlexiApp;
 use crate::host::command::ShareRatio;
 use crate::host::pane::{Pane, TerminalPane};
+use crate::host::plugin_admission::LaunchError;
 use plexi_host_model::model::PaneId;
 use egui_tiles::{Tile, TileId, Tree};
 use std::collections::{HashMap, HashSet};
@@ -1400,7 +1401,7 @@ impl PlexiApp {
         workspace_root: PathBuf,
         layout: Option<&str>,
         launch_args: Vec<String>,
-    ) -> Result<PaneId, String> {
+    ) -> Result<PaneId, LaunchError> {
         let plugin_dir = resolved.root.clone();
         let config = python_launch_config(&resolved)?;
         // Seed the pane's live context root from the launching context; the
@@ -1628,7 +1629,7 @@ impl PlexiApp {
         workspace_root: PathBuf,
         layout: Option<&str>,
         launch_args: Vec<String>,
-    ) -> Result<PaneId, String> {
+    ) -> Result<PaneId, LaunchError> {
         let plugin_id = installed.manifest.id.clone();
         let context_root = self
             .context_root_for(self.windows[target_win].context_id)
@@ -1643,7 +1644,7 @@ impl PlexiApp {
                 )
                 .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))
             })?;
-        self.open_wasm_view_instance(WasmViewInstanceSpec {
+        Ok(self.open_wasm_view_instance(WasmViewInstanceSpec {
             target_win,
             plugin_id: &plugin_id,
             app: loaded.app,
@@ -1653,7 +1654,7 @@ impl PlexiApp {
             remembered: Some(loaded.remembered),
             layout,
             launch_args,
-        })
+        })?)
     }
 
     fn load_installed_wasm(
@@ -1661,7 +1662,7 @@ impl PlexiApp {
         installed: &crate::app::registry::InstalledPlugin,
         workspace_root: &std::path::Path,
         state: impl FnOnce() -> Result<crate::host::wasm_state::StateStore, String>,
-    ) -> Result<(LoadedWasm, crate::host::wasm_view::StateSnapshot), String> {
+    ) -> Result<(LoadedWasm, crate::host::wasm_view::StateSnapshot), LaunchError> {
         use crate::app::permissions::{Capability, PermissionStore};
         use crate::host::wasm_view::{Grants, WasmView};
 
@@ -1670,7 +1671,7 @@ impl PlexiApp {
         require_wasm_experiment()?;
         if let Some(feature) = release_feature_for_plugin_id(&plugin_id) {
             if !crate::release::feature_enabled(feature) {
-                return Err(crate::release::feature_unavailable_message(feature));
+                return Err(crate::release::feature_unavailable_message(feature).into());
             }
         }
 
@@ -1685,7 +1686,8 @@ impl PlexiApp {
                 "plugin '{plugin_id}' declares runtime execution '{}', which is not available yet — \
                  only local execution is supported (cloud streaming is future work)",
                 installed.runtime.execution.as_str()
-            ));
+            )
+            .into());
         }
         // Resolve the component's owner from disk now (stint 1398).
         let resolved = crate::app::registry::resolve_component(&installed.bin_path)?;
@@ -1695,7 +1697,8 @@ impl PlexiApp {
                 installed.bin_path.display(),
                 crate::host::guest_text::shown(&resolved.owner),
                 crate::host::guest_text::shown(&plugin_id)
-            ));
+            )
+            .into());
         }
         let config_dir = crate::config::config_dir();
         let mut store = state()?;
@@ -1798,8 +1801,8 @@ impl PlexiApp {
                         runtime
                             .relaunch(admitted)
                             .map_err(|error| error.to_string())
-                    },
-                )
+                    })
+                    .map_err(String::from)
             }),
             ViewRuntime::Wasm(runtime) => {
                 Self::reload_native_wasm(runtime, &view_pane.workspace_root).map(
@@ -3459,7 +3462,7 @@ impl PlexiApp {
         id: &str,
         source: crate::app::registry::RegistrySource,
         workspace: Option<&Path>,
-    ) -> Result<Option<PaneId>, String> {
+    ) -> Result<Option<PaneId>, LaunchError> {
         let home = dirs::home_dir();
         let registry_root = workspace.or(home.as_deref()).unwrap_or(Path::new("/"));
         self.launch_view_by_id_in_registry(
@@ -3741,9 +3744,10 @@ impl PlexiApp {
         cwd_override: Option<PathBuf>,
     ) -> Result<Option<PaneId>, String> {
         self.launch_view_by_id_in_registry(options, id, layout, args, cwd_override, None)
+            .map_err(String::from)
     }
 
-    fn launch_view_by_id_in_registry(
+    pub(crate) fn launch_view_by_id_in_registry(
         &mut self,
         options: IdViewLaunchOptions,
         id: &str,
@@ -3751,7 +3755,7 @@ impl PlexiApp {
         args: &[String],
         cwd_override: Option<PathBuf>,
         discovered: Option<(&Path, crate::app::registry::RegistrySource)>,
-    ) -> Result<Option<PaneId>, String> {
+    ) -> Result<Option<PaneId>, LaunchError> {
         // A plugin can ask for any id (SpawnView, SpawnPane). No real plugin
         // or view id holds a control, bidi or invisible character, so such a
         // request is refused here, before any log or error repeats it raw
@@ -3761,14 +3765,14 @@ impl PlexiApp {
         if id.chars().any(crate::host::guest_text::is_unsafe_to_print) {
             let shown = crate::host::guest_text::shown(id);
             log::info!("launch refused: requested id '{shown}' is not a plugin or view id");
-            return Err(format!("no plugin or view '{shown}'"));
+            return Err(format!("no plugin or view '{shown}'").into());
         }
         // A terminal is not a view. Each producer admits its terminal with
         // the source it is (desktop input, a view, the scheduler), so no
         // route that names "terminal" here can open one (stint 1666).
         if id == "terminal" {
             log::info!("launch refused: 'terminal' is not a view; admit it through its caller's launch route");
-            return Err("'terminal' is not a view".to_string());
+            return Err("'terminal' is not a view".to_string().into());
         }
         self.require_plugin(id)?;
         let IdViewLaunchOptions {
@@ -3793,7 +3797,9 @@ impl PlexiApp {
                             || !app.plugin_dir.is_dir()
                     })
             {
-                return Err("The app is no longer available in the invoking scope".into());
+                return Err("The app is no longer available in the invoking scope"
+                    .to_string()
+                    .into());
             }
         }
         let id = resolved.as_str();
@@ -3817,7 +3823,8 @@ impl PlexiApp {
                 crate::release::log_feature_blocked(crate::release::ReleaseFeature::Assistant);
                 return Err(crate::release::feature_unavailable_text(
                     crate::release::ReleaseFeature::Assistant,
-                ));
+                )
+                .into());
             }
             let pane_id = self
                 .open_assistant_pane_with_hint_at(
@@ -3833,7 +3840,7 @@ impl PlexiApp {
 
         if let Some(feature) = release_feature_for_plugin_id(id) {
             if !crate::release::feature_enabled(feature) {
-                return Err(crate::release::feature_unavailable_message(feature));
+                return Err(crate::release::feature_unavailable_message(feature).into());
             }
         }
 
@@ -3848,7 +3855,7 @@ impl PlexiApp {
             let Some(app) = builtin_factory(id, &cwd, args, &self.explorer_prefs) else {
                 let shown = crate::host::guest_text::shown(id);
                 log::info!("open_view_by_id_with_layout: builtin '{shown}' needs a file argument");
-                return Err(format!("'{shown}' opens a file: pass its path"));
+                return Err(format!("'{shown}' opens a file: pass its path").into());
             };
             log::info!(
                 "open_view_by_id_with_layout: '{id}' resolved as builtin",
@@ -4014,7 +4021,7 @@ impl PlexiApp {
                 "'{id}' is a dev-pack plugin ({}) — dev plugins are path-open only. Use `plexi view open {}` instead.",
                 dev_plugin_dir.display(),
                 dev_plugin_dir.display(), id = crate::host::guest_text::shown(id)
-            ));
+            ).into());
         }
 
         match installed {
@@ -4029,7 +4036,7 @@ impl PlexiApp {
                         skipped.error,
                         id = crate::host::guest_text::shown(id)
                     );
-                    return Err(skipped.load_error(id));
+                    return Err(skipped.load_error(id).into());
                 }
                 log::warn!(
                     "open_view_by_id: plugin '{id}' not found in context_id={context_id}'s registry", id = crate::host::guest_text::shown(id)
@@ -4037,7 +4044,8 @@ impl PlexiApp {
                 Err(format!(
                     "plugin '{id}' not found in this context's registry",
                     id = crate::host::guest_text::shown(id)
-                ))
+                )
+                .into())
             }
             Some(installed) => {
                 log::warn!(
@@ -4048,7 +4056,8 @@ impl PlexiApp {
                     "plugin '{id}' has manifest type {:?} with no launch runtime for it",
                     installed.manifest.manifest_type,
                     id = crate::host::guest_text::shown(id)
-                ))
+                )
+                .into())
             }
         }
     }
@@ -4249,7 +4258,8 @@ impl PlexiApp {
                     layout_hint.as_deref(),
                     args.to_vec(),
                 )
-                .map(Some);
+                .map(Some)
+                .map_err(String::from);
         }
         Err(format!("plugin '{plugin_id}' has no WASM runtime"))
     }

@@ -28,6 +28,9 @@ pub(crate) const RESTART_READY: [u8; 1] = [0x06];
 /// kept the connection.
 pub(crate) const RESTART_CANCELLED: [u8; 1] = [0x18];
 
+/// The most the host waits to hand a caller the person-wait signal.
+const SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Entries in `rpc/` or `ReplyRegistry` older than this are startup/stale
 /// garbage: no live request/response round trip spans ten minutes.
 const SWEEP_MAX_AGE: Duration = Duration::from_secs(600);
@@ -137,6 +140,43 @@ impl ReplyRegistry {
                 guard.remove(response_file);
                 log::info!("rpc: dropped reply stream: client gone");
                 true
+            }
+        }
+    }
+
+    /// Tell the caller of `response_file` that its request now waits on a
+    /// person ([`AWAITING_PERSON`]); the stream stays registered for the
+    /// reply. Written on a cloned handle outside the registry lock with a
+    /// bounded timeout, so a caller that never reads stalls neither. `false`
+    /// when nothing could be sent: the caller is then treated as gone.
+    pub(crate) fn signal_awaiting_person(response_file: &str) -> bool {
+        let stream = host_reply_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(response_file)
+            .map(|(_, stream)| stream.try_clone());
+        let mut stream = match stream {
+            None => return false,
+            Some(Ok(stream)) => stream,
+            Some(Err(error)) => {
+                log::warn!("rpc: person-wait signal not sent: {error}");
+                return false;
+            }
+        };
+        let sent = stream
+            .set_write_timeout(Some(SIGNAL_WRITE_TIMEOUT))
+            .and_then(|()| stream.write_all(AWAITING_PERSON))
+            .and_then(|()| stream.flush());
+        // The socket's timeout is shared: the final reply writes without one.
+        let _ = stream.set_write_timeout(None);
+        match sent {
+            Ok(()) => true,
+            Err(error) => {
+                // Part of the marker may be on the wire, so no reply can
+                // follow it cleanly.
+                log::warn!("rpc: person-wait signal not sent; dropping the stream: {error}");
+                Self::remove(response_file);
+                false
             }
         }
     }
@@ -881,6 +921,56 @@ mod tests {
             elapsed < Duration::from_millis(700),
             "ended after {elapsed:?}"
         );
+    }
+
+    /// A caller that never reads cannot stall the host: with its socket
+    /// buffer full, the person-wait signal gives up within a bound and the
+    /// reply registry stays usable while it tries.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_caller_buffer_never_stalls_the_signal_or_the_registry() {
+        let (mut host, _client) = IpcStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        while host.write(&[0u8; 4096]).is_ok() {}
+        let token = format!("full-buffer-{}", uuid::Uuid::new_v4());
+        assert!(ReplyRegistry::register(token.clone(), host));
+        let (done, signalled) = std::sync::mpsc::channel();
+        let signal = token.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(ReplyRegistry::signal_awaiting_person(&signal));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let (probe_done, probed) = std::sync::mpsc::channel();
+        let probe = token.clone();
+        std::thread::spawn(move || {
+            let _ = probe_done.send(ReplyRegistry::connected(&probe));
+        });
+        assert!(
+            probed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the registry is held across the signal's write"
+        );
+        assert_eq!(
+            signalled.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "the signal must give up, not block"
+        );
+        ReplyRegistry::remove(&token);
+    }
+
+    /// The host side: a held request's stream gets the marker and stays
+    /// registered for the real reply.
+    #[cfg(unix)]
+    #[test]
+    fn signalling_a_person_wait_keeps_the_reply_stream() {
+        let token = format!("awaiting-person-host-{}", uuid::Uuid::new_v4());
+        let (host, mut client) = IpcStream::pair().unwrap();
+        assert!(ReplyRegistry::register(&token, host));
+        assert!(ReplyRegistry::signal_awaiting_person(&token));
+        assert!(write_response(&token, br#"{"pane_id":7}"#));
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, [AWAITING_PERSON, br#"{"pane_id":7}"#].concat());
+        assert!(!ReplyRegistry::signal_awaiting_person("no-such-token"));
     }
 
     /// Stint 2041: a spawn receipt the host holds is taken once; a label it

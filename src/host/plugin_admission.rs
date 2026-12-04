@@ -40,6 +40,42 @@ pub(crate) const LOAD_INSTALLED_TOOL: &str = "plugin.load";
 /// Broker tool for trusting one folder of plugins.
 pub(crate) const TRUST_FOLDER_TOOL: &str = "plugin.trust_folder";
 
+/// Why a live start, or an id launch that reached one, opened no pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LaunchError {
+    /// A person's answer to the load ask `pending_request_id`, filed for
+    /// `principal`, decides the start; `message` says where to give it.
+    Waiting {
+        pending_request_id: String,
+        principal: Principal,
+        message: String,
+    },
+    /// Refused, with the reason.
+    Refused(String),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting { message, .. } => f.write_str(message),
+            Self::Refused(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for LaunchError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+/// A caller that cannot hold an open keeps the refusal text.
+impl From<LaunchError> for String {
+    fn from(error: LaunchError) -> Self {
+        error.to_string()
+    }
+}
+
 /// Why a plugin was not admitted. Each message names what was refused, why,
 /// and where to change it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,13 +586,13 @@ impl PluginAdmission {
         &self,
         plugin: &ResolvedPlugin,
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, LaunchError> {
         let subject = match self.subject_for(plugin) {
             Ok(Some(subject)) => subject,
-            Ok(None) => return start(mint(plugin, Basis::Bundled, None)),
+            Ok(None) => return Ok(start(mint(plugin, Basis::Bundled, None))?),
             Err(refusal) => {
                 log::info!("plugin_admission: refused: {refusal}");
-                return Err(refusal.to_string());
+                return Err(refusal.to_string().into());
             }
         };
         let Ok(monitor) = PermissionMonitor::for_profile(&self.profile_dir) else {
@@ -565,7 +601,7 @@ impl PluginAdmission {
                 dir: plugin.root.clone(),
             };
             log::info!("plugin_admission: refused: {refusal}");
-            return Err(refusal.to_string());
+            return Err(refusal.to_string().into());
         };
         let principal = subject.principal();
         let plugins = self.plugins_folder();
@@ -577,18 +613,22 @@ impl PluginAdmission {
         let decision =
             monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &disclosure);
         match decision {
-            PluginStartDecision::Allowed(guard) => start(mint(plugin, basis, Some(guard))),
+            PluginStartDecision::Allowed(guard) => Ok(start(mint(plugin, basis, Some(guard)))?),
             PluginStartDecision::Required { pending_request_id } => {
                 let refusal = subject.waiting();
-                log::info!("plugin_admission: refused, asked {pending_request_id}: {refusal}");
-                Err(format!(
-                    "{refusal} The request is waiting there ({pending_request_id})."
-                ))
+                log::info!("plugin_admission: waiting, asked {pending_request_id}: {refusal}");
+                Err(LaunchError::Waiting {
+                    message: format!(
+                        "{refusal} The request is waiting there ({pending_request_id})."
+                    ),
+                    pending_request_id,
+                    principal,
+                })
             }
             PluginStartDecision::Denied => {
                 let refusal = subject.denied();
                 log::info!("plugin_admission: refused: {refusal}");
-                Err(refusal.to_string())
+                Err(refusal.to_string().into())
             }
         }
     }
@@ -599,7 +639,7 @@ impl PluginAdmission {
         opened: OpenedBy,
         plugin: &ResolvedPlugin,
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, LaunchError> {
         match opened {
             OpenedBy::Id => self.start_opened_by_id(plugin, start),
             OpenedBy::Path => self.start_live_plugin(plugin, start),
@@ -616,7 +656,7 @@ impl PluginAdmission {
         &self,
         plugin: &ResolvedPlugin,
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, LaunchError> {
         let bundled_id = crate::cli::install_host::is_bundled_plugin_id(&plugin.owner);
         let not_bundled = || {
             let refusal = Refusal::ShadowsBundled {
@@ -629,10 +669,10 @@ impl PluginAdmission {
         if bundled_id {
             match self.subject_for(plugin) {
                 Ok(None) => {}
-                Ok(Some(_)) => return not_bundled(),
+                Ok(Some(_)) => return Ok(not_bundled()?),
                 Err(refusal) => {
                     log::info!("plugin_admission: refused: {refusal}");
-                    return Err(refusal.to_string());
+                    return Err(refusal.to_string().into());
                 }
             }
         }

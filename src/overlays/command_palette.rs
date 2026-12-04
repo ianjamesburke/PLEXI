@@ -3132,11 +3132,11 @@ impl PlexiApp {
         ) {
             return;
         }
-        if let Err(reason) = self.launch_discovered_app(
+        if let Err(reason) = self.open_from_palette(
             self.active_window,
             id,
             source,
-            invocation.commands_workspace.as_deref(),
+            invocation.commands_workspace.clone(),
         ) {
             log::info!(
                 "command: rejected id={command_id} context={} window={} pane={:?} reason=app launch refused",

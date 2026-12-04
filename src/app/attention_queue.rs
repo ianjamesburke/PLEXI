@@ -2109,6 +2109,8 @@ impl PlexiApp {
         // Dispatch through the underlying host approval / notification channel.
         match &overlay.source {
             QueueSource::BrokerPending { request_id } => {
+                // An open whose caller left retires its ask before this answer.
+                self.service_held_opens();
                 let monitor = match PermissionMonitor::for_profile(&crate::config::config_dir()) {
                     Ok(monitor) => monitor,
                     Err(error) => {

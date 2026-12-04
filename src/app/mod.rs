@@ -400,6 +400,8 @@ pub struct PlexiApp {
     /// prompt left the pane's input line (stint 0583).
     pub(crate) pending_submits: Vec<crate::app::pane_wait::PendingSubmit>,
     pub(crate) pending_send_approvals: Vec<crate::app::pane_wait::PendingSendApproval>,
+    /// Plugin opens waiting on a person's answer to the load ask (stint 2034).
+    pub(crate) held_opens: Vec<crate::app::held_open::HeldOpen>,
     /// Host-owned recurring prompts, keyed by terminal pane id.
     pub(crate) pane_heartbeats: HashMap<PaneId, PaneHeartbeat>,
     /// Worktrees created by `plexi pane new --worktree <branch>`, keyed by the
@@ -2048,6 +2050,7 @@ impl PlexiApp {
                     pending_agent_boots: Vec::new(),
                     pending_submits: Vec::new(),
                     pending_send_approvals: Vec::new(),
+                    held_opens: Vec::new(),
                     pane_heartbeats: restored.pane_heartbeats,
                     pane_worktrees: HashMap::new(),
                     last_worktree_close_reports: HashMap::new(),
@@ -2342,6 +2345,7 @@ impl PlexiApp {
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
             pending_send_approvals: Vec::new(),
+            held_opens: Vec::new(),
             pane_heartbeats: HashMap::new(),
             pane_worktrees: HashMap::new(),
             last_worktree_close_reports: HashMap::new(),
@@ -3322,6 +3326,7 @@ impl PlexiApp {
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
             pending_send_approvals: Vec::new(),
+            held_opens: Vec::new(),
             pane_heartbeats: HashMap::new(),
             pane_worktrees: HashMap::new(),
             last_worktree_close_reports: HashMap::new(),
@@ -4080,6 +4085,7 @@ impl eframe::App for PlexiApp {
         crate::platform::logging::time_drain("service_pending_submits", || {
             self.service_pending_submits(ctx);
             self.service_pending_send_approvals(ctx);
+            self.service_held_opens();
         });
         crate::platform::logging::mark_ui_phase(
             &self.ui_phase,

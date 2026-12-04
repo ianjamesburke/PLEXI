@@ -3107,6 +3107,8 @@ impl PlexiApp {
                 }
 
                 let mut launch_result: Result<(), String> = Ok(());
+                // Held on a person's Allow: answered later, by the held open.
+                let mut held = false;
                 if let crate::app::launch_spec::PaneLaunchTarget::Path(app_path) = &spec.target {
                     let (target_win, orig_focused_in_target) =
                         self.redirect_focus_to_spawn_origin(spec.from_pane_id, "path", active);
@@ -3197,7 +3199,7 @@ impl PlexiApp {
                             .view_for_context(target_context_id, &self.router)
                             .placement_for(type_id),
                     );
-                    let launched = self.launch_view_by_id_with_layout_at(
+                    let launched = match self.launch_view_by_id_in_registry(
                         crate::pane_ops::create::IdViewLaunchOptions {
                             target_win,
                             bypass_on_launch: false,
@@ -3207,7 +3209,24 @@ impl PlexiApp {
                         Some(placement),
                         &spec.args,
                         cwd_override,
-                    );
+                        None,
+                    ) {
+                        Err(crate::host::plugin_admission::LaunchError::Waiting {
+                            pending_request_id,
+                            principal,
+                            message,
+                        }) => {
+                            held = self.hold_cli_open(
+                                type_id,
+                                (pending_request_id, principal),
+                                &origin,
+                                &cmd,
+                                response_file.as_ref(),
+                            );
+                            Err(message)
+                        }
+                        other => other.map_err(String::from),
+                    };
                     launch_result = launched.map(|existing_id| {
                         // A dedup focused a live instance; the response must
                         // report that pane, not the predicted id (#0336).
@@ -3226,6 +3245,9 @@ impl PlexiApp {
                         self.active_window = active;
                         self.restore_window_focused_pane(target_win, orig_focused_in_target);
                     }
+                }
+                if held {
+                    return;
                 }
                 if launch_result.is_ok() {
                     if let Some(ref schema) = spec.result_schema {

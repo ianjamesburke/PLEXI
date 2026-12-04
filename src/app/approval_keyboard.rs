@@ -219,6 +219,8 @@ impl PlexiApp {
         if self.synthetic_input_frame {
             return KeyDisposition::Consumed;
         }
+        // An open whose caller left retires its ask before any key answers it.
+        self.service_held_opens();
         let Ok(monitor) = PermissionMonitor::for_profile(&crate::config::config_dir()) else {
             log::error!("approval: no permission monitor in this process");
             return KeyDisposition::Passthrough;

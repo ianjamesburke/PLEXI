@@ -1147,6 +1147,8 @@ pub(crate) mod socket_policy_tests;
 mod cli_operation_tests;
 #[cfg(test)]
 mod file_open_tests;
+#[cfg(all(test, unix))]
+mod held_open_tests;
 #[cfg(test)]
 mod permission_gate_tests;
 

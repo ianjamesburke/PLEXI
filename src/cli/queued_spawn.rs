@@ -43,7 +43,7 @@ pub(super) fn open_receipt(token: &str) -> Result<IpcStream, String> {
 
 /// How a queued outside spawn ended, as alpha reported it (Codex 3290 r4).
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SpawnOutcome {
+pub(crate) enum SpawnOutcome {
     /// The host answered: its reply (a pane id or the launch error).
     Answered(String),
     /// The request was removed before any host took it: nothing launches.
@@ -66,7 +66,7 @@ enum ReceiptRead {
 /// one reconciliation of the queue file.
 /// After the host says the spawn waits on a person, the wait is
 /// `person_wait` instead of `timeout`.
-pub(super) fn wait(
+pub(crate) fn wait(
     queue_file: &Path,
     receipt: &mut IpcStream,
     timeout: Duration,
@@ -381,7 +381,7 @@ mod tests {
         };
         assert_eq!(
             super::super::queued_spawn_pane_id(&content),
-            Err("launch rejected".into())
+            Err(("launch rejected".into(), 1))
         );
     }
 
