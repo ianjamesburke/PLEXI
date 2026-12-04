@@ -198,17 +198,6 @@ max_bytes = 2048
 [cli_operation.authority]
 mode = "read"
 
-[[cli_operation]]
-id = "fixture.script"
-executable = "scriptcli"
-argv = ["echo"]
-timeout_ms = 10000
-[cli_operation.output]
-format = "json"
-max_bytes = 4096
-[cli_operation.authority]
-mode = "read"
-
 [plugin]
 id = "ops-app"
 name = "Ops App"
@@ -864,9 +853,28 @@ fn duplicate_request_ids_are_refused() {
     assert_eq!(code_of(&reply[0]), "invalid_request");
 }
 
+const SCRIPT_OPERATION: &str = r#"[[cli_operation]]
+id = "fixture.script"
+executable = "scriptcli"
+argv = ["echo"]
+timeout_ms = 10000
+[cli_operation.output]
+format = "json"
+max_bytes = 4096
+[cli_operation.authority]
+mode = "read"
+
+[[cli_operation]]"#;
+
 #[test]
 fn script_executables_and_missing_programs_never_reach_a_human_or_launch() {
     let mut rig = Rig::new();
+    // Its own manifest: a declared script refuses the whole plugin's card.
+    std::fs::write(
+        rig.plugin_dir.join("manifest.toml"),
+        MANIFEST.replacen("[[cli_operation]]", SCRIPT_OPERATION, 1),
+    )
+    .unwrap();
     let script = rig.bin.parent().unwrap().join("scriptcli");
     std::fs::write(&script, "#!/bin/sh\necho hi > marker-from-script\n").unwrap();
     use std::os::unix::fs::PermissionsExt;

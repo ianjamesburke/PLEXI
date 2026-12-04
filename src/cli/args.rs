@@ -3766,16 +3766,7 @@ mod tests {
                 Err(error) => error.to_string(),
             };
             assert!(error.contains("30d"), "the usage error names 30d: {error}");
-            assert_eq!(
-                crate::broker::gate::ApprovalChoice::parse_duration(refused),
-                None,
-                "the host refuses {refused} too"
-            );
         }
-        assert_eq!(
-            crate::broker::gate::ApprovalChoice::parse_duration("30d"),
-            Some(crate::broker::gate::ApprovalChoice::ThirtyDays)
-        );
     }
 
     #[test]

@@ -633,10 +633,12 @@ pub(crate) fn with_sensitive_access(text: &str) -> String {
     )
 }
 
-/// Declared sensitive capabilities are on the card, listed first, and granted
-/// in its one batch: a later use from any pane of the plugin asks nothing.
+/// Declared sensitive capabilities are listed under "Asks when used" and are
+/// not granted by the card (review R-A): their rows carry no package digest,
+/// so a card allow would hand changed code all of them. Each keeps its own
+/// per-use ask after Allow.
 #[test]
-fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
+fn declared_capabilities_ask_when_used_and_the_card_grants_none() {
     let rig = Rig::new();
     let declared = with_sensitive_access(&manifest(false, true));
     std::fs::write(rig.plugin_dir.join("manifest.toml"), declared).unwrap();
@@ -648,7 +650,7 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
     assert_eq!(
         headings[1..],
         [
-            "Capabilities",
+            "Asks when used",
             "Reads",
             "Changes things",
             "Programs",
@@ -670,61 +672,30 @@ fn the_card_grants_declared_sensitive_capabilities_in_its_one_batch() {
         "each program's path once: {summary}"
     );
     assert!(
-        Rig::line(&summary, "stint.show").ends_with("stint.show  fixturecli echo show {id}"),
+        Rig::line(&summary, "stint.show").contains("stint.show  fixturecli echo show {id}"),
         "{summary}"
     );
     assert!(summary.contains("\nfs.read: "), "{summary}");
     assert!(
-        summary.contains("\nnet.http: ")
-            && summary.contains("(api.example.com and their subdomains)"),
+        summary.contains("\nnet.http: ") && summary.contains("(api.example.com)"),
         "{summary}"
     );
-    assert!(
-        summary.contains("Also declares: cli.operations, timer"),
-        "{summary}"
-    );
-    assert!(!summary.contains("Asks when used"), "{summary}");
     Rig::monitor()
         .approve_pending(&card, ApprovalChoice::ThirtyDays)
         .unwrap();
     let rows = Rig::rows();
-    assert_eq!(rows.len(), 7, "load, four operations, two capabilities");
-    assert!(
-        rows.iter().all(|row| row.grant_id == rows[0].grant_id),
-        "one batch"
-    );
-    for (capability, message) in [
-        (
-            "fs.read",
-            serde_json::json!({"type": "fs_read", "path": "notes.txt"}),
-        ),
-        (
-            "net.http",
-            serde_json::json!({"type": "http_request", "url": "https://api.example.com/x"}),
-        ),
-    ] {
-        let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
-        let hosts = vec!["api.example.com".to_string()];
-        let workspace = crate::platform::path::canonical_or_self(&rig.workspace);
-        let request = crate::host::wasm_python::consent::Request {
-            plugin_id: ID,
-            owner: Some((77, 3)),
-            workspace_root: &workspace,
-            declared: &declared,
-            allowed_hosts: &hosts,
-            capability,
-            message: &message,
-            call_id: "pycap_test",
-            waiting: 0,
-        };
+    assert_eq!(rows.len(), 5, "load and four operations, no capability");
+    assert!(rows
+        .iter()
+        .all(|row| row.target_type != crate::broker::TargetType::Capability));
+    for capability in ["fs.read", "net.http"] {
         let admission =
-            crate::host::wasm_python::consent::admit_request(&Rig::monitor(), &request, 77, 3);
-        let crate::broker::gate::Admission::Proceed { grant_id, .. } = admission else {
-            panic!("{capability} was not admitted: {:?}", Rig::asks());
-        };
-        assert_eq!(grant_id, rows[0].grant_id, "{capability} rests on the card");
+            super::plugin_consent_review_tests::use_capability(&rig.workspace, (77, 3), capability);
+        assert!(
+            !matches!(admission, crate::broker::gate::Admission::Proceed { .. }),
+            "{capability} was granted by the card"
+        );
     }
-    assert!(Rig::asks().is_empty(), "no per-use ask");
 }
 
 /// Audit order: before the grant is recorded the plugin never starts and no
@@ -974,69 +945,6 @@ fn a_read_only_card_has_no_changes_section() {
     let (_, summary) = rig.waiting(true);
     assert!(summary.contains("\n\nReads\n"), "{summary}");
     assert!(!summary.contains("Changes things"), "{summary}");
-}
-
-/// A card that returns because the plugin's files changed marks its
-/// capability lines like its operations: allowed before and unchanged, not
-/// asked for the first time. A changed host list marks net.http changed.
-#[test]
-fn a_returning_card_marks_capability_lines() {
-    let rig = Rig::new();
-    let declared = with_sensitive_access(&manifest(false, true));
-    std::fs::write(rig.plugin_dir.join("manifest.toml"), &declared).unwrap();
-    let (card, _) = rig.waiting(true);
-    Rig::monitor()
-        .approve_pending(&card, ApprovalChoice::ThirtyDays)
-        .unwrap();
-    std::fs::write(
-        rig.plugin_dir.join("main.py"),
-        format!("{MAIN_PY}\n# edited\n"),
-    )
-    .unwrap();
-    let (again, summary) = rig.waiting(true);
-    assert!(
-        summary.contains("Asked again: the plugin's files changed."),
-        "{summary}"
-    );
-    for needle in [
-        "fs.read: ",
-        "net.http: ",
-        "stint.list  ",
-        "stint.set_priority  ",
-    ] {
-        assert!(
-            Rig::line_with(&summary, needle)
-                .trim_start()
-                .starts_with("(allowed before, unchanged) "),
-            "{needle}: {summary}"
-        );
-    }
-    Rig::monitor()
-        .approve_pending(&again, ApprovalChoice::ThirtyDays)
-        .unwrap();
-
-    std::fs::write(
-        rig.plugin_dir.join("manifest.toml"),
-        declared.replace("api.example.com", "api.other.com"),
-    )
-    .unwrap();
-    let (_, summary) = rig.waiting(true);
-    assert!(
-        Rig::line_with(&summary, "net.http: ")
-            .trim_start()
-            .starts_with("(changed) "),
-        "{summary}"
-    );
-    assert!(
-        Rig::line_with(&summary, "fs.read: ")
-            .trim_start()
-            .starts_with("(allowed before, unchanged) "),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("Asked again: net.http changed."),
-        "{summary}"
-    );
 }
 
 /// A tall card never pushes its choices or hints off screen: the body

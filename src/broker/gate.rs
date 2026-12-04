@@ -7728,7 +7728,10 @@ fn supersedes(line: &ExactBinding, row: &GrantRecord) -> bool {
     fn op(resource: Option<&str>) -> Option<&str> {
         resource.and_then(|id| id.split_once('#')).map(|(op, _)| op)
     }
-    row.decision == Decision::Allow
+    // Only an earlier card's own row for the same line: never a grant made
+    // elsewhere, for another resource, pane or policy.
+    row.card_batch
+        && row.decision == Decision::Allow
         && row.actor.kind() == ActorType::Plugin
         && row.actor.id() == line.actor.id()
         && row.target_type == line.target_type
@@ -7738,7 +7741,8 @@ fn supersedes(line: &ExactBinding, row: &GrantRecord) -> bool {
             TargetType::CliOperation => {
                 op(row.resource_id.as_deref()) == op(line.resource_id.as_deref())
             }
-            _ => true,
+            TargetType::Package => true,
+            _ => false,
         }
 }
 
@@ -7746,22 +7750,25 @@ fn supersedes(line: &ExactBinding, row: &GrantRecord) -> bool {
 /// line's exact binding (not the pane that asked) and the text shown.
 fn card_digest(plugin: &str, workspace: &Path, lines: &[ExactBinding], text: &str) -> String {
     use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
     let mut hasher = Sha256::new();
-    let lines: Vec<serde_json::Value> = lines
-        .iter()
-        .map(|line| {
-            serde_json::json!([
-                line.target_type,
-                line.target_id,
-                line.resource_scope,
-                line.resource_id,
-                line.workspace_root,
-                line.package_id,
-                line.args_fingerprint,
-            ])
-        })
-        .collect();
-    hasher.update(serde_json::json!([plugin, workspace, lines, text]).to_string());
+    // Every field length-prefixed, paths as their bytes: nothing to fail on.
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(plugin.as_bytes());
+    field(workspace.as_os_str().as_bytes());
+    for line in lines {
+        field(format!("{:?}", line.target_type).as_bytes());
+        field(line.target_id.as_bytes());
+        field(format!("{:?}", line.resource_scope).as_bytes());
+        field(line.resource_id.as_deref().unwrap_or_default().as_bytes());
+        field(line.workspace_root.as_os_str().as_bytes());
+        field(line.package_id.as_bytes());
+        field(line.args_fingerprint.as_bytes());
+    }
+    field(text.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
@@ -8276,6 +8283,19 @@ pub fn structured_error(code: &str, call_id: &str, pending_request_id: Option<&s
 mod tests {
     use super::*;
     use std::thread;
+
+    /// The host's duration parser takes 30d and refuses always and forever:
+    /// no command may mint a no-expiry grant.
+    #[test]
+    fn parse_duration_takes_30d_and_refuses_always_and_forever() {
+        assert_eq!(
+            ApprovalChoice::parse_duration("30d"),
+            Some(ApprovalChoice::ThirtyDays)
+        );
+        for refused in ["always", "forever"] {
+            assert_eq!(ApprovalChoice::parse_duration(refused), None, "{refused}");
+        }
+    }
 
     const TEST_HOST: &crate::broker::custody::HostProcess =
         &crate::broker::custody::HostProcess::for_test();

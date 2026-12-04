@@ -12,89 +12,81 @@ use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, TargetType};
 use crate::host::cli_ops::{exec, service};
 
-use crate::host::wasm_python::consent_grant_resource;
-
 /// The longest value the card shows. A longer one is never shown cut short:
 /// the card names it and offers only Deny.
 const MAX_SHOWN_CHARS: usize = 512;
 
-fn fits(text: &str) -> bool {
-    text.chars().count() <= MAX_SHOWN_CHARS
+/// The most text one card discloses. A longer card offers only Deny.
+const MAX_CARD_CHARS: usize = 16 * 1024;
+
+/// The card's text, built once: every value is escaped as it is shown, and
+/// anything that cannot be shown whole is named here, so Deny-only follows
+/// from exactly what the person sees.
+#[derive(Default)]
+struct Render {
+    unshown: Vec<String>,
 }
 
-/// A guest- or filesystem-supplied value as the card shows it: whole, with
-/// every control character visible, so it never makes a line of its own.
-fn esc(text: &str) -> String {
-    if fits(text) {
-        crate::host::guest_text::escape_untrusted(text, false)
-    } else {
+impl Render {
+    /// `value` as shown, for `owner`: whole and escaped so it never makes a
+    /// line of its own, or a marker and `owner` named as unshown.
+    fn value(&mut self, owner: &str, value: &str) -> String {
+        self.fit(
+            owner,
+            crate::host::guest_text::escape_untrusted(value, false),
+        )
+    }
+
+    /// One argv argument. Quoted when its boundaries would not show; inside
+    /// quotes, every whitespace character but a lone space is escaped, so
+    /// wrapping cannot merge or hide it.
+    fn arg(&mut self, owner: &str, arg: &str) -> String {
+        let needs_quotes = arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+        if !needs_quotes {
+            return self.value(owner, arg);
+        }
+        let quoted = serde_json::Value::String(arg.to_string()).to_string();
+        let mut shown = String::with_capacity(quoted.len());
+        let chars: Vec<char> = quoted.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            let lone_space = *c == ' '
+                && i > 0
+                && chars[i - 1] != ' '
+                && chars.get(i + 1).is_some_and(|next| *next != ' ');
+            if c.is_whitespace() && !lone_space {
+                shown.push_str(&format!("\\u{{{:x}}}", u32::from(*c)));
+            } else {
+                shown.push(*c);
+            }
+        }
+        self.fit(
+            owner,
+            crate::host::guest_text::escape_untrusted(&shown, false),
+        )
+    }
+
+    fn fit(&mut self, owner: &str, shown: String) -> String {
+        if shown.chars().count() <= MAX_SHOWN_CHARS {
+            return shown;
+        }
+        if !self.unshown.iter().any(|named| named == owner) {
+            self.unshown.push(owner.to_string());
+        }
         "(too long to show)".to_string()
     }
 }
 
-/// One argv argument, quoted only when its boundaries would not show.
-fn arg(text: &str) -> String {
-    if text.is_empty()
-        || text
-            .chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '\'')
-    {
-        esc(&serde_json::Value::String(text.to_string()).to_string())
-    } else {
-        esc(text)
-    }
-}
-
-/// What the card cannot show in full, by the name it shows for it.
-fn too_long(
-    subject: &Subject<'_>,
-    manifest: &crate::app::registry::PluginManifest,
-    workspace: &Path,
-    lines: &[Line],
-    access: &[Access],
-) -> Vec<String> {
-    let mut found = Vec::new();
-    if !fits(&manifest.plugin.name) || !fits(subject.plugin_id) {
-        found.push("the plugin's name".to_string());
-    }
-    if !fits(&subject.plugin_dir.display().to_string()) {
-        found.push("the install path".to_string());
-    }
-    if !fits(&workspace.display().to_string()) {
-        found.push("the workspace path".to_string());
-    }
-    for line in lines {
-        if !line.raw.iter().all(|value| fits(value)) {
-            found.push(if fits(&line.id) {
-                esc(&line.id)
-            } else {
-                "an operation".to_string()
-            });
-        }
-    }
-    for line in access {
-        if !line.resource.as_deref().is_none_or(fits) {
-            found.push(esc(&line.capability));
-        }
-    }
-    found
-}
-
 /// One declared operation as the card binds it.
 struct Line {
-    /// Every value of the declaration the card shows, as declared.
-    raw: Vec<String>,
     id: String,
     mode: OperationMode,
-    /// The program's full path, or its declared name when it is not found.
-    program: String,
-    /// The argv template, each argument quoted on its own.
-    argv: String,
-    /// The filesystem and network scopes it declares, as read.
-    scopes: String,
-    /// `None` when the program cannot be found now: the line is shown and not
-    /// granted, and a call fails before admission.
-    bound: Option<Bound>,
+    /// The program's full path.
+    program: PathBuf,
+    decl: crate::app::cli_operation::CliOperationDecl,
+    bound: Bound,
 }
 
 struct Bound {
@@ -132,7 +124,8 @@ pub(crate) struct Subject<'a> {
 }
 
 /// File (or join) the plugin's card for `subject`, or report it allowed or
-/// denied. An unreadable package files no card: its operations fail at call.
+/// denied. A package, path or program that cannot be read or shown refuses
+/// the open: no card is filed and nothing starts.
 pub(crate) fn admit(
     monitor: &PermissionMonitor,
     subject: &Subject<'_>,
@@ -140,74 +133,45 @@ pub(crate) fn admit(
 ) -> Result<CardAdmission, String> {
     let manifest = service::read_package(subject.plugin_id, subject.plugin_dir)
         .map_err(|(_, message)| message)?;
+    let workspace = crate::platform::path::canonical_or_self(subject.workspace);
+    // The card shows and hashes these paths as text.
+    for (what, path) in [
+        ("install path", subject.plugin_dir),
+        ("workspace", &workspace),
+    ] {
+        if path.to_str().is_none() {
+            return Err(format!("its {what} is not valid UTF-8: {}", path.display()));
+        }
+    }
     let package_digest = crate::app::package::content_digest(subject.plugin_dir)
         .map_err(|error| format!("cannot read {}: {error}", subject.plugin_dir.display()))?;
-    let workspace = crate::platform::path::canonical_or_self(subject.workspace);
-    let lines: Vec<Line> = manifest
+    let lines = manifest
         .cli_operations
         .iter()
         .map(|decl| {
-            let resolved = exec::resolve(&decl.executable, search_dirs);
-            let program = resolved
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| decl.executable.clone());
-            let bound = resolved
-                .and_then(|path| exec::open_and_identify(&path))
-                .map(|opened| {
-                    let binding =
-                        service::op_binding(&package_digest, &workspace, decl, &opened.identity);
-                    Bound {
-                        tool: service::op_tool(decl.authority.mode),
-                        input: service::op_input(&decl.id, &binding, &serde_json::json!({})),
-                        binding,
-                    }
-                })
-                .inspect_err(|error| {
-                    log::info!(
-                        "plugin_card: plugin={} operation={} not on the grant: {error}",
-                        subject.plugin_id,
-                        decl.id
-                    );
-                })
-                .ok();
-            Line {
+            let path = exec::resolve(&decl.executable, search_dirs)
+                .map_err(|error| format!("operation {}: {error}", decl.id))?;
+            let opened = exec::open_and_identify(&path)
+                .map_err(|error| format!("operation {}: {error}", decl.id))?;
+            let binding = service::op_binding(&package_digest, &workspace, decl, &opened.identity);
+            Ok(Line {
                 id: decl.id.clone(),
                 mode: decl.authority.mode,
-                program: program.clone(),
-                raw: std::iter::once(&decl.id)
-                    .chain(std::iter::once(&program))
-                    .chain(&decl.argv)
-                    .chain(&decl.authority.fs_read)
-                    .chain(&decl.authority.fs_write)
-                    .chain(&decl.authority.net_hosts)
-                    .cloned()
-                    .collect(),
-                argv: decl
-                    .argv
-                    .iter()
-                    .map(|value| arg(value))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                scopes: [
-                    ("reads", &decl.authority.fs_read),
-                    ("writes", &decl.authority.fs_write),
-                    ("network", &decl.authority.net_hosts),
-                ]
-                .iter()
-                .filter(|(_, scope)| !scope.is_empty())
-                .map(|(what, scope)| {
-                    let scope: Vec<String> = scope.iter().map(|item| esc(item)).collect();
-                    format!("; {what} {}", scope.join(", "))
-                })
-                .collect(),
-                bound,
-            }
+                program: path,
+                decl: decl.clone(),
+                bound: Bound {
+                    tool: service::op_tool(decl.authority.mode),
+                    input: service::op_input(&decl.id, &binding, &serde_json::json!({})),
+                    binding,
+                },
+            })
         })
-        .collect();
+        .collect::<Result<Vec<Line>, String>>()
+        .inspect_err(|error| {
+            log::info!("plugin_card: plugin={} refused: {error}", subject.plugin_id);
+        })?;
     let load_principal = Principal::plugin(subject.plugin_id.to_string(), None);
     let op_principal = Principal::plugin_in_pane(subject.plugin_id, subject.pane);
-    let access = access_lines(&manifest);
     let mut requests = Vec::new();
     if let Some(profile_plugins) = subject.load {
         requests.push(AdmitRequest {
@@ -225,11 +189,10 @@ pub(crate) fn admit(
         });
     }
     for line in &lines {
-        let Some(bound) = &line.bound else { continue };
         requests.push(AdmitRequest {
             call_id: "",
-            tool: bound.tool,
-            input_json: &bound.input,
+            tool: line.bound.tool,
+            input_json: &line.bound.input,
             principal: &op_principal,
             actor_scope: ActorScope::User,
             trust_origin: "host",
@@ -240,32 +203,8 @@ pub(crate) fn admit(
             target_type: TargetType::CliOperation,
         });
     }
-    for line in &access {
-        requests.push(AdmitRequest {
-            call_id: "",
-            tool: &line.capability,
-            input_json: &line.input,
-            principal: &op_principal,
-            actor_scope: ActorScope::User,
-            trust_origin: "host",
-            workspace_root: &workspace,
-            context_id: 0,
-            package_id: "",
-            instance_id: subject.pane,
-            target_type: TargetType::Capability,
-        });
-    }
     let marks = marks(monitor, subject.plugin_id, &workspace, &lines);
-    let access_marks = access_marks(monitor, subject.plugin_id, &workspace, &access);
-    let unshown = too_long(subject, &manifest, &workspace, &lines, &access);
-    let summary = text(
-        subject,
-        &manifest,
-        &workspace,
-        (&lines, &marks),
-        (&access, &access_marks),
-        &unshown,
-    );
+    let (summary, unshown) = text(subject, &manifest, &workspace, &lines, &marks);
     let admission = monitor.admit_plugin_card(PluginCard {
         plugin_id: subject.plugin_id,
         workspace: &workspace,
@@ -283,100 +222,14 @@ pub(crate) fn admit(
             .map(|(line, _)| line.id.as_str())
             .collect();
         log::info!(
-            "plugin_card: plugin={} card={pending_request_id} load={} capabilities={} read_ops={} mutate_ops={} new_or_changed={changed:?}",
+            "plugin_card: plugin={} card={pending_request_id} load={} read_ops={} mutate_ops={} new_or_changed={changed:?} deny_only={unshown:?}",
             subject.plugin_id,
             subject.load.is_some(),
-            access.len(),
             count(OperationMode::Read),
             count(OperationMode::Mutate),
         );
     }
     Ok(admission)
-}
-
-/// A declared sensitive capability the card grants.
-struct Access {
-    capability: String,
-    /// The request the broker binds: its resource is what "Always allow" on
-    /// the capability's own ask stores ([`consent_grant_resource`]).
-    input: String,
-    /// The resource its grant binds: net.http's host scope, else none.
-    resource: Option<String>,
-    /// What the person reads.
-    shown: String,
-}
-
-/// The Python plugin's declared consent capabilities. Each one's remembered
-/// grant is a plain per-capability row (net.http binds the declared host
-/// list, nothing a call picks), so the card grants it like an operation.
-fn access_lines(manifest: &crate::app::registry::PluginManifest) -> Vec<Access> {
-    if manifest.runtime.kind != crate::app::registry::ManifestType::Python {
-        return Vec::new();
-    }
-    let declared = &manifest.plugin.capabilities;
-    declared
-        .capabilities
-        .iter()
-        .filter_map(|id| {
-            let resource = consent_grant_resource(id, &declared.allowed_hosts)?;
-            let what = crate::app::permissions::Capability::try_from(id.as_str())
-                .map(|known| known.description().to_string())
-                .unwrap_or_default();
-            let mut input = serde_json::json!({ "request": "plugin-card" });
-            let mut label = format!("{}: {what}", esc(id));
-            if let Some(scope) = &resource {
-                label.push_str(&if scope == "*" {
-                    " (any host: the manifest lists none)".to_string()
-                } else {
-                    let hosts: Vec<String> = scope.split(',').map(esc).collect();
-                    format!(" ({} and their subdomains)", hosts.join(", "))
-                });
-                input["host_scope"] = serde_json::Value::String(scope.clone());
-            }
-            Some(Access {
-                capability: id.clone(),
-                input: input.to_string(),
-                resource,
-                shown: label,
-            })
-        })
-        .collect()
-}
-
-/// Each capability line's mark, from the plugin's earlier allows of it in
-/// this workspace, live or lapsed. Its grant binds no package content, so one
-/// allowed with the same resource is unchanged.
-fn access_marks(
-    monitor: &PermissionMonitor,
-    plugin_id: &str,
-    workspace: &Path,
-    access: &[Access],
-) -> Vec<Mark> {
-    let store = monitor.grant_store();
-    let allows: Vec<(&str, Option<&str>)> = store
-        .records()
-        .iter()
-        .filter(|row| prior_allow(row, plugin_id, workspace, TargetType::Capability))
-        .map(|row| (row.target_id.as_str(), row.resource_id.as_deref()))
-        .collect();
-    access
-        .iter()
-        .map(|line| {
-            let mut same = allows
-                .iter()
-                .filter(|(capability, _)| *capability == line.capability);
-            if same
-                .clone()
-                .any(|(_, resource)| *resource == line.resource.as_deref())
-            {
-                Mark::Unchanged
-            } else if same.next().is_some() {
-                Mark::Changed
-            } else {
-                Mark::New
-            }
-        })
-        .collect()
 }
 
 /// An allow the plugin was given in `workspace`, live or lapsed: "before" is
@@ -413,9 +266,7 @@ fn marks(
     lines
         .iter()
         .map(|line| {
-            let Some(bound) = &line.bound else {
-                return Mark::New;
-            };
+            let bound = &line.bound;
             let exact = format!("{}#{}", line.id, bound.binding);
             let own = bound.binding.split('.').next().unwrap_or_default();
             let own = format!("{}#{own}.", line.id);
@@ -438,47 +289,55 @@ fn marks(
 pub(crate) const AUTHORITY_WARNING: &str =
     "Each program runs with your account's full authority. Plexi does not confine it.";
 
-/// The words on the card: who, then capabilities, reads, changes and the
-/// programs they run, each section headed and set apart, the warning last.
-/// Every value is whole and escaped; none starts a line of its own.
+/// How a slot's value is limited, as the card says it.
+fn slot_text(
+    slot: &crate::app::cli_operation::SlotDecl,
+    render: &mut Render,
+    owner: &str,
+) -> String {
+    use crate::app::cli_operation::SlotDecl;
+    match slot {
+        SlotDecl::String { max_len } => format!("text up to {max_len} characters"),
+        SlotDecl::Int { min, max } => format!("a whole number from {min} to {max}"),
+        SlotDecl::Bool => "yes or no".to_string(),
+        SlotDecl::Enum { values } => {
+            let values: Vec<String> = values.iter().map(|v| render.arg(owner, v)).collect();
+            format!("one of {}", values.join(", "))
+        }
+    }
+}
+
+/// The words on the card, and what it could not show whole: who, then reads,
+/// changes and the programs they run, then the capabilities that still ask
+/// when used, each section headed and set apart, the warning last.
 fn text(
     subject: &Subject<'_>,
     manifest: &crate::app::registry::PluginManifest,
     workspace: &Path,
-    (lines, marks): (&[Line], &[Mark]),
-    (access, access_marks): (&[Access], &[Mark]),
-    unshown: &[String],
-) -> String {
+    lines: &[Line],
+    marks: &[Mark],
+) -> (String, Vec<String>) {
+    let mut render = Render::default();
     let mut sections: Vec<String> = Vec::new();
     let mut who = format!(
-        "\"{}\" ({}; the name is self-declared)\n{} plugin installed in {}",
-        esc(&manifest.plugin.name),
-        esc(subject.plugin_id),
+        "\"{}\" ({}; the name is self-declared)\n{} plugin installed in {}\nIn workspace {}",
+        render.value("the plugin's name", &manifest.plugin.name),
+        render.value("the plugin's id", subject.plugin_id),
         match manifest.runtime.kind {
             crate::app::registry::ManifestType::Python => "Python",
             _ => "WebAssembly",
         },
-        esc(&subject.plugin_dir.display().to_string())
+        render.value(
+            "the install path",
+            &subject.plugin_dir.display().to_string()
+        ),
+        render.value("the workspace path", &workspace.display().to_string()),
     );
-    who.push_str(&format!(
-        "\nIn workspace {}",
-        esc(&workspace.display().to_string())
-    ));
-    if unshown.is_empty() {
-        who.push_str("\nThe first choice covers this plugin in this workspace until Plexi quits.");
-    } else {
-        who.push_str(&format!(
-            "\n{} {} too long to show in full, so this card offers only Deny.",
-            unshown.join(", "),
-            if unshown.len() == 1 { "is" } else { "are" }
-        ));
-    }
     if subject.load.is_some() {
         who.push_str("\nAllowing also lets Plexi load it in this profile.");
     }
     let again = marks
         .iter()
-        .chain(access_marks)
         .any(|mark| matches!(mark, Mark::Same | Mark::Unchanged | Mark::Changed));
     // On a returning card every line says how it stands against before.
     let lead = |mark: &Mark| match mark {
@@ -488,13 +347,11 @@ fn text(
         Mark::New => "",
     };
     if again {
-        let changed: Vec<String> = access
+        let changed: Vec<String> = lines
             .iter()
-            .map(|line| &line.capability)
-            .zip(access_marks)
-            .chain(lines.iter().map(|line| &line.id).zip(marks))
+            .zip(marks)
             .filter(|(_, mark)| matches!(mark, Mark::Changed | Mark::New))
-            .map(|(id, _)| esc(id))
+            .map(|(line, _)| render.value(&line.id, &line.id))
             .collect();
         who.push_str(&if !changed.is_empty() {
             format!("\nAsked again: {} changed.", changed.join(", "))
@@ -505,30 +362,35 @@ fn text(
         });
         who.push_str("\nAllowing grants every line below for the time you choose.");
     }
-    sections.push(who);
 
-    let others: Vec<String> = manifest
-        .plugin
-        .capabilities
-        .capabilities
-        .iter()
-        .filter(|id| !access.iter().any(|line| &line.capability == *id))
-        .map(|id| esc(id))
-        .collect();
-    if !access.is_empty() || !others.is_empty() {
-        let mut section = String::from("Capabilities");
-        for (line, mark) in access.iter().zip(access_marks) {
-            section.push_str(&format!("\n{}{}", lead(mark), line.shown));
-        }
-        if !others.is_empty() {
-            section.push_str(&format!("\nAlso declares: {}", others.join(", ")));
-        }
-        sections.push(section);
+    // Declared capabilities are not granted here: each asks when used.
+    let declared = &manifest.plugin.capabilities;
+    if !declared.capabilities.is_empty() {
+        let rows: Vec<String> = declared
+            .capabilities
+            .iter()
+            .map(|id| {
+                let what = crate::app::permissions::Capability::try_from(id.as_str())
+                    .map(|known| format!(": {}", known.description()))
+                    .unwrap_or_default();
+                let mut row = format!("{}{what}", render.value(id, id));
+                if id == "net.http" && !declared.allowed_hosts.is_empty() {
+                    let hosts: Vec<String> = declared
+                        .allowed_hosts
+                        .iter()
+                        .map(|host| render.value(id, host))
+                        .collect();
+                    row.push_str(&format!(" ({})", hosts.join(", ")));
+                }
+                row
+            })
+            .collect();
+        sections.push(format!("Asks when used\n{}", rows.join("\n")));
     }
 
-    let file_name = |program: &str| {
-        Path::new(program).file_name().map_or_else(
-            || program.to_string(),
+    let file_name = |program: &Path| {
+        program.file_name().map_or_else(
+            || program.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         )
     };
@@ -536,42 +398,99 @@ fn text(
         (OperationMode::Read, "Reads"),
         (OperationMode::Mutate, "Changes things"),
     ] {
-        let rows: Vec<String> = lines
+        let mut rows: Vec<String> = Vec::new();
+        for (line, mark) in lines
             .iter()
             .zip(marks)
             .filter(|(line, _)| line.mode == mode)
-            .map(|(line, mark)| {
-                let lead = match line.bound {
-                    None => "(program not found) ",
-                    Some(_) => lead(mark),
-                };
-                format!(
-                    "{lead}{}  {} {}{}",
-                    esc(&line.id),
-                    esc(&file_name(&line.program)),
-                    line.argv,
-                    line.scopes
-                )
-            })
-            .collect();
+        {
+            let owner = line.id.clone();
+            let argv: Vec<String> = line
+                .decl
+                .argv
+                .iter()
+                .map(|arg| render.arg(&owner, arg))
+                .collect();
+            let mut row = format!(
+                "{}{}  {} {}",
+                lead(mark),
+                render.value(&owner, &line.id),
+                render.value(&owner, &file_name(&line.program)),
+                argv.join(" ")
+            );
+            for (what, scope) in [
+                ("reads", &line.decl.authority.fs_read),
+                ("writes", &line.decl.authority.fs_write),
+                ("network", &line.decl.authority.net_hosts),
+            ] {
+                if !scope.is_empty() {
+                    let scope: Vec<String> = scope
+                        .iter()
+                        .map(|item| render.value(&owner, item))
+                        .collect();
+                    row.push_str(&format!("; {what} {}", scope.join(", ")));
+                }
+            }
+            for (name, slot) in &line.decl.slots {
+                row.push_str(&format!(
+                    "; {{{}}} is {}",
+                    render.value(&owner, name),
+                    slot_text(slot, &mut render, &owner)
+                ));
+            }
+            rows.push(row);
+        }
         if !rows.is_empty() {
             sections.push(format!("{heading}\n{}", rows.join("\n")));
         }
     }
-
     if !lines.is_empty() {
-        let mut programs: Vec<&str> = Vec::new();
+        let mut programs: Vec<&Path> = Vec::new();
         for line in lines {
-            if !programs.contains(&line.program.as_str()) {
+            if !programs.contains(&line.program.as_path()) {
                 programs.push(&line.program);
             }
         }
         let rows: Vec<String> = programs
             .iter()
-            .map(|program| format!("{}  {}", esc(&file_name(program)), esc(program)))
+            .map(|program| {
+                let name = file_name(program);
+                format!(
+                    "{}  {}",
+                    render.value(&name, &name),
+                    render.value(&name, &program.display().to_string())
+                )
+            })
             .collect();
         sections.push(format!("Programs\n{}", rows.join("\n")));
-        sections.push(AUTHORITY_WARNING.to_string());
     }
-    sections.join("\n\n")
+
+    let mut body = sections.join("\n\n");
+    if body.chars().count() > MAX_CARD_CHARS {
+        render.unshown.push("this card".to_string());
+        body = String::new();
+    }
+    if render.unshown.is_empty() {
+        who.push_str("\nThe first choice covers this plugin in this workspace until Plexi quits.");
+    } else {
+        who.push_str(&format!(
+            "\n{} {} too long to show in full, so this card offers only Deny.",
+            render.unshown.join(", "),
+            if render.unshown.len() == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ));
+    }
+    let mut text = who;
+    if !body.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&body);
+    }
+    if !lines.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(AUTHORITY_WARNING);
+    }
+    (text, render.unshown)
 }

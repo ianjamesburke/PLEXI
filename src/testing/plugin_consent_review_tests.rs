@@ -334,50 +334,6 @@ fn f8_the_card_shows_every_value_whole_and_escaped() {
     assert!(!summary.contains("[truncated]"), "{summary}");
 }
 
-/// F9: a per-use allow of one capability never settles a card that also
-/// holds another.
-#[test]
-fn f9_a_per_use_capability_allow_does_not_settle_a_card() {
-    let rig = Rig::new();
-    let text = with_sensitive_access(&manifest(false, true));
-    // Capabilities only, so a capability heads the card.
-    let text = text[text.find("[plugin]").unwrap()..].to_string();
-    std::fs::write(
-        rig.plugin_dir.join("manifest.toml"),
-        format!("schema_version = 2\n\n{text}"),
-    )
-    .unwrap();
-    let card = card_in(&rig, &rig.workspace, held("w"));
-    let workspace = crate::platform::path::canonical_or_self(&rig.workspace);
-    let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
-    let hosts = vec!["api.example.com".to_string()];
-    let message = serde_json::json!({"type": "fs_read", "path": "notes.txt"});
-    let request = crate::host::wasm_python::consent::Request {
-        plugin_id: ID,
-        owner: Some((77, 3)),
-        workspace_root: &workspace,
-        declared: &declared,
-        allowed_hosts: &hosts,
-        capability: "fs.read",
-        message: &message,
-        call_id: "pycap_f9",
-        waiting: 0,
-    };
-    let Admission::Required { pending_request_id } =
-        crate::host::wasm_python::consent::admit_request(&Rig::monitor(), &request, 77, 3)
-    else {
-        panic!("a per-use ask")
-    };
-    Rig::monitor()
-        .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
-        .unwrap();
-    assert!(
-        Rig::asks().iter().any(|ask| ask.pending_request_id == card),
-        "the card still waits"
-    );
-    assert_eq!(Rig::monitor().approval_resolution(&card), None);
-}
-
 /// F12: a returning card's decision gives every line it shows the lifetime
 /// chosen, and leaves no older row behind; the inventory lists the batch
 /// once, capabilities counted.
@@ -390,14 +346,14 @@ fn f12_a_returning_card_regrants_every_line_it_shows() {
     Rig::monitor()
         .approve_pending(&card, ApprovalChoice::ThirtyDays)
         .unwrap();
-    assert_eq!(Rig::rows().len(), 6, "four operations, two capabilities");
+    assert_eq!(Rig::rows().len(), 4, "four operations");
     crate::host::cli_ops::fixture::install("b", &rig.bin);
     let again = card_in(&rig, &rig.workspace, held("w2"));
     Rig::monitor()
         .approve_pending(&again, ApprovalChoice::Forever)
         .unwrap();
     let rows = Rig::rows();
-    assert_eq!(rows.len(), 6, "no older row left: {rows:?}");
+    assert_eq!(rows.len(), 4, "no older row left: {rows:?}");
     assert!(rows.iter().all(|row| row.expires_at.is_none()), "{rows:?}");
     assert!(rows.iter().all(|row| row.grant_id == rows[0].grant_id));
     let entries: Vec<_> = Rig::monitor()
@@ -408,7 +364,7 @@ fn f12_a_returning_card_regrants_every_line_it_shows() {
         .collect();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(
-        entries[0].summary.contains("(6 permissions)"),
+        entries[0].summary.contains("(4 permissions)"),
         "{}",
         entries[0].summary
     );
@@ -468,10 +424,19 @@ fn f13_a_card_decision_is_one_sealed_fact_naming_every_target() {
         .iter()
         .map(|line| line["target_id"].as_str().unwrap())
         .collect();
-    assert_eq!(batch.len(), 6, "{targets:?}");
-    assert!(
-        targets.contains(&"fs.read") && targets.contains(&"net.http"),
-        "{targets:?}"
+    assert_eq!(
+        batch.len(),
+        4,
+        "the four operations, no capability: {targets:?}"
+    );
+    let resources: std::collections::BTreeSet<&str> = batch
+        .iter()
+        .map(|line| line["resource_id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        resources.len(),
+        4,
+        "each line names its own target: {batch:?}"
     );
 }
 
@@ -494,7 +459,7 @@ fn f14_an_expired_return_and_a_new_workspace_mark_honestly() {
         again.contains("Asked again: the earlier allow ended."),
         "{again}"
     );
-    for line in ["stint.version", "stint.list", "fs.read", "net.http"] {
+    for line in ["stint.version", "stint.list"] {
         let row = again.lines().find(|row| row.contains(line)).unwrap();
         assert!(
             row.starts_with("(allowed before, unchanged) "),
@@ -509,7 +474,11 @@ fn f14_an_expired_return_and_a_new_workspace_mark_honestly() {
 }
 
 /// `capability` used by the fixture from pane `owner` in `workspace`.
-fn use_capability(workspace: &std::path::Path, owner: (u64, u64), capability: &str) -> Admission {
+pub(crate) fn use_capability(
+    workspace: &std::path::Path,
+    owner: (u64, u64),
+    capability: &str,
+) -> Admission {
     let declared: Vec<String> = ["fs.read", "net.http"].map(String::from).to_vec();
     let hosts = vec!["api.example.com".to_string()];
     let workspace = crate::platform::path::canonical_or_self(workspace);
@@ -541,8 +510,6 @@ fn use_capability(workspace: &std::path::Path, owner: (u64, u64), capability: &s
 #[test]
 fn f5_f11_until_plexi_quits_covers_the_workspace_and_ends_with_the_host() {
     let rig = Rig::new();
-    let text = with_sensitive_access(&manifest(false, true));
-    std::fs::write(rig.plugin_dir.join("manifest.toml"), &text).unwrap();
     let card = card_in(&rig, &rig.workspace, held("w"));
     assert!(
         shown(&card)
@@ -555,29 +522,26 @@ fn f5_f11_until_plexi_quits_covers_the_workspace_and_ends_with_the_host() {
         .approve_pending(&card, ApprovalChoice::Session)
         .unwrap();
     let grant = Rig::rows()[0].grant_id.clone();
-    for owner in [(77, 3), (88, 5)] {
-        for capability in ["fs.read", "net.http"] {
-            let Admission::Proceed { grant_id, .. } =
-                use_capability(&rig.workspace, owner, capability)
-            else {
-                panic!(
-                    "{capability} from pane {owner:?} asked again: {:?}",
-                    Rig::asks()
-                )
-            };
-            assert_eq!(grant_id, grant, "{capability} rests on the card");
-        }
+    for pane in [77, 88] {
+        let admitted = crate::host::plugin_consent::admit(
+            &Rig::monitor(),
+            &crate::host::plugin_consent::Subject {
+                plugin_id: ID,
+                plugin_dir: &rig.plugin_dir,
+                workspace: &rig.workspace,
+                load: None,
+                pane,
+                waiter: held("pane"),
+            },
+            &crate::host::cli_ops::search_dirs(),
+        )
+        .unwrap();
+        assert_eq!(admitted, CardAdmission::Granted, "pane {pane} asked again");
     }
     assert!(Rig::asks().is_empty(), "no second ask");
     let elsewhere = rig.workspace.parent().unwrap().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    assert!(
-        !matches!(
-            use_capability(&elsewhere, (77, 3), "fs.read"),
-            Admission::Proceed { .. }
-        ),
-        "another workspace is not covered"
-    );
+    card_in(&rig, &elsewhere, held("x"));
     let saved = std::fs::read_to_string(crate::config::config_dir().join("grants.toml"))
         .unwrap_or_default();
     assert!(!saved.contains(&grant), "never saved: {saved}");
@@ -627,6 +591,122 @@ fn f8_a_value_too_long_to_show_makes_the_card_deny_only() {
     Rig::monitor()
         .approve_pending(&card, ApprovalChoice::Deny)
         .unwrap();
+}
+
+/// R7: Deny-only follows from the rendered form. An argument just under the
+/// limit raw but over it once quoted is never hidden behind a marker and
+/// granted; slot types and permitted values are on the card.
+#[test]
+fn r7_deny_only_is_derived_from_the_rendered_argument() {
+    let rig = Rig::new();
+    let quoted_over = format!("{} {}", "y".repeat(300), "z".repeat(210));
+    assert!(quoted_over.chars().count() <= 512, "raw fits the limit");
+    let text = manifest(false, true).replace(
+        r#"argv = ["echo", "list"]"#,
+        &format!(r#"argv = ["echo", "{quoted_over}"]"#),
+    );
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), text).unwrap();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    let summary = shown(&card).input_summary;
+    assert!(
+        summary.contains("stint.list is too long to show in full, so this card offers only Deny."),
+        "{summary}"
+    );
+    assert!(Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Session)
+        .is_err());
+    assert!(Rig::rows().is_empty());
+}
+
+/// R7: an operation's slots are shown with their type and permitted values.
+#[test]
+fn r7_slot_types_and_values_are_on_the_card() {
+    let rig = Rig::new();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    let summary = shown(&card).input_summary;
+    let show = summary
+        .lines()
+        .find(|line| line.starts_with("stint.show"))
+        .unwrap();
+    assert!(show.contains("; {id} is "), "{show}");
+}
+
+/// R14: whitespace inside a quoted argument survives as escapes, so no
+/// wrapping can merge "a  b" into "a b"; a card past the total disclosure
+/// budget offers only Deny.
+#[test]
+fn r14_quoted_whitespace_is_kept_and_a_total_budget_gates_allow() {
+    let rig = Rig::new();
+    let text = manifest(false, true).replace(
+        r#"argv = ["echo", "list"]"#,
+        "argv = [\"echo\", \"a  b\\tc\"]",
+    );
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), text).unwrap();
+    let card = card_in(&rig, &rig.workspace, held("w"));
+    let list = shown(&card)
+        .input_summary
+        .lines()
+        .find(|line| line.starts_with("stint.list"))
+        .unwrap()
+        .to_string();
+    assert!(list.contains(r#""a\u{20}\u{20}b\tc""#), "{list}");
+    Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Deny)
+        .unwrap();
+
+    // One operation with 32 arguments near the value limit: every value fits
+    // alone, the card as a whole does not.
+    let rig = Rig::new();
+    let arg = "q".repeat(510);
+    let mut text = manifest(false, true);
+    let argv: Vec<String> = (0..31).map(|_| format!("\"{arg}\"")).collect();
+    text = text.replace(
+        r#"argv = ["echo", "list"]"#,
+        &format!("argv = [\"echo\", {}]", argv.join(", ")),
+    );
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), text).unwrap();
+    let card = card_in(&rig, &rig.workspace, held("w2"));
+    let summary = shown(&card).input_summary;
+    assert!(
+        summary.contains("this card is too long to show in full"),
+        "{summary}"
+    );
+    assert!(Rig::monitor()
+        .approve_pending(&card, ApprovalChoice::Session)
+        .is_err());
+}
+
+/// R15: a workspace path that is not UTF-8 refuses the card before hashing;
+/// nothing panics and nothing is filed.
+#[test]
+fn r15_a_non_utf8_workspace_refuses_without_panicking() {
+    use std::os::unix::ffi::OsStrExt;
+    let rig = Rig::new();
+    let workspace = rig
+        .workspace
+        .parent()
+        .unwrap()
+        // The file system refuses to create it; the path alone must not panic.
+        .join(std::ffi::OsStr::from_bytes(b"ws-\xff"));
+    let refused = crate::host::plugin_consent::admit(
+        &Rig::monitor(),
+        &crate::host::plugin_consent::Subject {
+            plugin_id: ID,
+            plugin_dir: &rig.plugin_dir,
+            workspace: &workspace,
+            load: None,
+            pane: 0,
+            waiter: held("w"),
+        },
+        &crate::host::cli_ops::search_dirs(),
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.contains("not valid UTF-8")),
+        "{refused:?}"
+    );
+    assert!(Rig::asks().is_empty());
 }
 
 /// Queue an outside-pane `view open` of the fixture naming `label`, as

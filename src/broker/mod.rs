@@ -581,14 +581,13 @@ impl GrantRecord {
         }
     }
 
-    /// A remembered plugin capability decision, or one its consent card
-    /// granted for any lifetime: it covers every pane of the plugin in its
-    /// workspace, for its resource only (stints 1489, 2034).
+    /// A remembered plugin capability decision: it covers every pane of the
+    /// plugin in its workspace, for its resource only (stint 1489).
     pub fn plugin_wide(&self) -> bool {
         self.actor.kind() == ActorType::Plugin
             && self.target_type == TargetType::Capability
             && self.binding_schema >= 1
-            && (self.duration == GrantDuration::Always || self.card_batch)
+            && self.duration == GrantDuration::Always
     }
 
     /// True when this record answers the given request.

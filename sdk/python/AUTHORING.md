@@ -203,9 +203,9 @@ plugin without it stops ticking, with only an info log.
 `RequestCapability` reports whether a capability is granted, as
 `CapabilityGranted` or `CapabilityDenied`. For a capability decided at use,
 such as `net.http`, `fs.write` or `ai.query`, it asks in the plugin's pane
-when no stored answer decides it. The consent card on first open grants each
-such capability the manifest declares, so this ask comes only after that grant
-ends.
+when no stored answer decides it. The consent card on first open lists each
+such capability the manifest declares under "Asks when used" and grants none
+of them: each still asks here at its first use.
 
 The host accepts `SetStatus` and discards it, so the text shows nowhere.
 

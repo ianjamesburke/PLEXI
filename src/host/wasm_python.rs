@@ -9994,6 +9994,7 @@ pub(crate) mod control_room;
 /// Whether a Python plugin is asked for `capability` at each use, and the
 /// resource its remembered grant binds (the `net.http` host scope from the
 /// manifest's `allowed_hosts`). `None` for a launch-set capability.
+#[cfg(test)]
 pub(crate) fn consent_grant_resource(
     capability: &str,
     allowed_hosts: &[String],
