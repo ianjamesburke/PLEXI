@@ -310,7 +310,7 @@ impl Bench {
     }
 
     fn mutate(&self, id: &str, action: &str) -> Result<(), String> {
-        self.mutate_for(id, action, ApprovalChoice::Always)
+        self.mutate_for(id, action, ApprovalChoice::ThirtyDays)
     }
 
     fn mutate_for(&self, id: &str, action: &str, choice: ApprovalChoice) -> Result<(), String> {
@@ -625,7 +625,7 @@ fn cases() -> Vec<Case> {
         }),
         ("approve: always", Widening, NOT_SAVED, |b| {
             b.monitor
-                .approve_pending(&b.pending, ApprovalChoice::Always)
+                .approve_pending(&b.pending, ApprovalChoice::ThirtyDays)
         }),
         ("approve: session", Ephemeral, None, |b| {
             b.monitor

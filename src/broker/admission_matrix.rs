@@ -683,10 +683,10 @@ pub(crate) fn drive_exact(
                 record.session_id = Some(PREVIOUS_SESSION.to_string());
             });
         }
-        GrantState::Remembered => approve(ApprovalChoice::Always),
+        GrantState::Remembered => approve(ApprovalChoice::ThirtyDays),
         GrantState::Denied => approve(ApprovalChoice::DenyAlways),
         GrantState::Revoked => {
-            approve(ApprovalChoice::Always);
+            approve(ApprovalChoice::ThirtyDays);
             let Admission::Proceed { grant_id, .. } = admit(None) else {
                 panic!("{tool}: a remembered grant must proceed before it is revoked");
             };
@@ -696,7 +696,7 @@ pub(crate) fn drive_exact(
             );
         }
         GrantState::Expired => {
-            approve(ApprovalChoice::Always);
+            approve(ApprovalChoice::ThirtyDays);
             let past = monitor.now_secs() - 60;
             edit_allow(GrantDuration::Always, &|record| {
                 record.expires_at = Some(past);

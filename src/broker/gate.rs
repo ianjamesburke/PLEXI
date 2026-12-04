@@ -86,7 +86,11 @@ fn monitors() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<Permissio
 pub enum ApprovalChoice {
     Once,
     Session,
-    Always,
+    /// Remembered for [`ALWAYS_TTL_SECS`] (30 days).
+    ThirtyDays,
+    /// Remembered with no expiry, until revoked: plugin code and folder trust
+    /// (stint 1398) and a plugin's consent card (stint 2034).
+    Forever,
     /// Different arguments for the same actor, context, plugin instance and resource,
     /// until this host session ends.
     AllowTool,
@@ -1112,7 +1116,8 @@ impl ApprovalChoice {
         match raw {
             "once" => Some(Self::Once),
             "session" => Some(Self::Session),
-            "always" => Some(Self::Always),
+            // The wire's "always" has always meant the 30-day grant.
+            "always" => Some(Self::ThirtyDays),
             _ => None,
         }
     }
@@ -1120,10 +1125,11 @@ impl ApprovalChoice {
     pub(crate) fn allowed_for(self, owner: &RecordOwner) -> bool {
         use super::principal::GrantLifetime;
         match owner.grant_lifetime() {
-            GrantLifetime::Pane => self != Self::Always,
-            GrantLifetime::Session => {
-                !matches!(self, Self::Always | Self::AllowTool | Self::DenyAlways)
-            }
+            GrantLifetime::Pane => !matches!(self, Self::ThirtyDays | Self::Forever),
+            GrantLifetime::Session => !matches!(
+                self,
+                Self::ThirtyDays | Self::Forever | Self::AllowTool | Self::DenyAlways
+            ),
             GrantLifetime::Durable => true,
         }
     }
@@ -1134,7 +1140,8 @@ impl ApprovalChoice {
             Self::Once => "once",
             Self::Session | Self::AllowTool if owner.pane().is_some() => "until this pane closes",
             Self::Session | Self::AllowTool => "this session",
-            Self::Always => "always",
+            Self::ThirtyDays => "for 30 days",
+            Self::Forever => "always",
             Self::Deny | Self::DenyAlways => "not allowed",
         }
     }
@@ -2345,7 +2352,8 @@ impl PermissionMonitor {
             Some(
                 ApprovalChoice::Once
                     | ApprovalChoice::Session
-                    | ApprovalChoice::Always
+                    | ApprovalChoice::ThirtyDays
+                    | ApprovalChoice::Forever
                     | ApprovalChoice::AllowTool
             )
         )
@@ -2463,7 +2471,10 @@ impl PermissionMonitor {
         }
         if pending.binding.actor.kind() == ActorType::External
             && pending.tool == <super::permit::ReadDashboard as super::permit::Operation>::NAME
-            && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always)
+            && matches!(
+                choice,
+                ApprovalChoice::Session | ApprovalChoice::ThirtyDays | ApprovalChoice::Forever
+            )
         {
             return Err("An outside terminal needs a one-use approval to read a dashboard.".into());
         }
@@ -2483,7 +2494,10 @@ impl PermissionMonitor {
         if is_standing_place(&pending.binding)
             && matches!(
                 choice,
-                ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::AllowTool
+                ApprovalChoice::Once
+                    | ApprovalChoice::Session
+                    | ApprovalChoice::ThirtyDays
+                    | ApprovalChoice::AllowTool
             )
         {
             let what = if pending.binding.target_type == TargetType::Package {
@@ -2573,13 +2587,14 @@ impl PermissionMonitor {
             // A plugin allow or folder trust stands until revoked or reset.
             // It is keyed to the plugin id or folder, not to content (stint
             // 1279 owns content binding).
-            ApprovalChoice::Always if pending.binding.target_type == TargetType::Package => {
+            ApprovalChoice::Forever if pending.binding.target_type == TargetType::Package => {
                 (GrantDuration::PackageIdentity, None, None)
             }
-            ApprovalChoice::Always if is_standing_place(&pending.binding) => {
+            ApprovalChoice::Forever if is_standing_place(&pending.binding) => {
                 (GrantDuration::Path, None, None)
             }
-            ApprovalChoice::Always => (
+            ApprovalChoice::Forever => (GrantDuration::Always, None, None),
+            ApprovalChoice::ThirtyDays => (
                 GrantDuration::Always,
                 None,
                 Some(self.now_secs() + ALWAYS_TTL_SECS),
@@ -2591,7 +2606,8 @@ impl PermissionMonitor {
         let plugin_capability = is_plugin_capability(&pending.binding);
         let mut binding = pending.binding.clone();
         binding.session_id = session_id.clone();
-        if (plugin_capability && choice == ApprovalChoice::Always)
+        if (plugin_capability
+            && matches!(choice, ApprovalChoice::ThirtyDays | ApprovalChoice::Forever))
             || binding.target_type == TargetType::Package
         {
             binding.instance_id = None;
@@ -2603,7 +2619,7 @@ impl PermissionMonitor {
             Decision::Allow,
             duration,
             match choice {
-                ApprovalChoice::Always => GrantSource::User,
+                ApprovalChoice::ThirtyDays | ApprovalChoice::Forever => GrantSource::User,
                 _ => GrantSource::Session,
             },
             &grant_id,
@@ -2622,7 +2638,10 @@ impl PermissionMonitor {
                 && !(choice == ApprovalChoice::Once
                     && (binding.target_id == "pane.send" || plugin_capability)))
             || (binding.target_type == TargetType::CliOperation
-                && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always));
+                && matches!(
+                    choice,
+                    ApprovalChoice::Session | ApprovalChoice::ThirtyDays | ApprovalChoice::Forever
+                ));
         let evidence = evidence.ok_or("an allow needs the person's decision")?;
         // A grant the store would refuse writes no audit row.
         self.store().check_record(&record).inspect_err(|error| {
@@ -2636,7 +2655,8 @@ impl PermissionMonitor {
             "choice": match choice {
                 ApprovalChoice::Once => "allow_once",
                 ApprovalChoice::Session => "allow_session",
-                ApprovalChoice::Always => "allow_until",
+                ApprovalChoice::ThirtyDays => "allow_until",
+                ApprovalChoice::Forever => "allow_always",
                 ApprovalChoice::AllowTool => "allow_tool_session",
                 ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
             },
@@ -2657,7 +2677,8 @@ impl PermissionMonitor {
                 decision: match choice {
                     ApprovalChoice::Once => "allow_once",
                     ApprovalChoice::Session => "allow_session",
-                    ApprovalChoice::Always => "allow_until",
+                    ApprovalChoice::ThirtyDays => "allow_until",
+                    ApprovalChoice::Forever => "allow_always",
                     ApprovalChoice::AllowTool => "allow_tool_session",
                     ApprovalChoice::Deny | ApprovalChoice::DenyAlways => "deny",
                 }
@@ -3425,7 +3446,7 @@ impl PermissionMonitor {
 
     #[cfg(test)]
     pub(super) fn apply_mutation_for_test(&self, id: &str, action: &str) -> PermissionMutation {
-        self.apply_choice_for_test(id, action, ApprovalChoice::Always)
+        self.apply_choice_for_test(id, action, ApprovalChoice::ThirtyDays)
     }
 
     #[cfg(test)]
@@ -6092,13 +6113,13 @@ impl PermissionMonitor {
         use super::principal::GrantLifetime;
         let lifetime = entry.owner.grant_lifetime();
         let duration = match requested {
-            Some(ApprovalChoice::Always) if lifetime == GrantLifetime::Session => {
+            Some(ApprovalChoice::ThirtyDays) if lifetime == GrantLifetime::Session => {
                 ApprovalChoice::Session
             }
             Some(choice) => choice,
             None if self.pending_exists(id) => ApprovalChoice::Once,
             None if lifetime.standing_duration() == GrantDuration::Session => ApprovalChoice::Session,
-            None => ApprovalChoice::Always,
+            None => ApprovalChoice::ThirtyDays,
         };
         if action == "allow" {
             if !duration.allowed_for(&entry.owner) {
@@ -8150,7 +8171,7 @@ mod tests {
             panic!("first call asks");
         };
         monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .unwrap();
         let grant = monitor
             .list_entries()
@@ -9033,7 +9054,7 @@ mod tests {
             let args = format!(r#"{{"game_id":"{game}","move":"first"}}"#);
             let pending = ask(&monitor, &base, &args);
             assert!(monitor
-                .approve_pending(&pending, ApprovalChoice::Always)
+                .approve_pending(&pending, ApprovalChoice::ThirtyDays)
                 .is_err());
             monitor.approve_pending(&pending, choice).unwrap();
             let Admission::Proceed { grant_id, .. } = admit_of(&monitor, &base, &args) else {
@@ -9233,7 +9254,7 @@ mod tests {
             panic!("plugin consent")
         };
         monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .unwrap();
         crate::broker::assert_plugin_only_on_disk(dir.path());
         assert!(matches!(
@@ -9617,14 +9638,14 @@ mod tests {
             "a plugin ask belongs to its pane"
         );
 
-        monitor.approve_pending(&a, ApprovalChoice::Always).unwrap();
+        monitor.approve_pending(&a, ApprovalChoice::ThirtyDays).unwrap();
         assert!(
             monitor.show_pending(&b).is_none(),
             "the covered ask is settled"
         );
         assert_eq!(
             monitor.approval_resolution(&b),
-            Some(ApprovalChoice::Always)
+            Some(ApprovalChoice::ThirtyDays)
         );
         assert_eq!(
             monitor
@@ -9685,7 +9706,7 @@ mod tests {
             r#"{"host_scope":"api.example","request":"fp-a"}"#,
         ));
         monitor
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .unwrap();
         let grant = monitor
             .list_entries()
@@ -9802,7 +9823,7 @@ mod tests {
         );
         assert!(
             reopened
-                .approve_pending(&ask, ApprovalChoice::Always)
+                .approve_pending(&ask, ApprovalChoice::ThirtyDays)
                 .is_err(),
             "a retired ask cannot be approved after restart"
         );
@@ -9815,7 +9836,7 @@ mod tests {
     fn assert_retired_at_restart(monitor: &PermissionMonitor, id: &str) {
         assert!(monitor.show_pending(id).is_none(), "{id}: no pending row");
         assert!(
-            monitor.approve_pending(id, ApprovalChoice::Always).is_err(),
+            monitor.approve_pending(id, ApprovalChoice::ThirtyDays).is_err(),
             "{id}: approval refused"
         );
         assert_eq!(
@@ -9969,7 +9990,7 @@ mod tests {
             .unwrap();
         let ask_b = pending_of(admit(&monitor, b));
         monitor
-            .approve_pending(&ask_b, ApprovalChoice::Always)
+            .approve_pending(&ask_b, ApprovalChoice::ThirtyDays)
             .unwrap();
         let Admission::Proceed { grant_id, .. } = admit(&monitor, a) else {
             panic!("the Once grant covers A in this session");
@@ -10094,7 +10115,7 @@ mod tests {
         let reopened = PermissionMonitor::open_profile(dir.path()).unwrap();
         assert!(reopened.show_pending(&ask).is_none());
         assert!(reopened
-            .approve_pending(&ask, ApprovalChoice::Always)
+            .approve_pending(&ask, ApprovalChoice::ThirtyDays)
             .is_err());
     }
 
@@ -10496,7 +10517,7 @@ mod tests {
         // The previous required admission is still pending; approving always
         // on it creates the grant the revoke case removes.
         monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .unwrap();
         let grant_id = monitor
             .list_entries()
@@ -11485,7 +11506,7 @@ mod tests {
             panic!("ask after reset");
         };
         monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .expect("allow persists after rotation");
         let audit = std::fs::read_to_string(dir.path().join("permission-audit.jsonl")).unwrap();
         assert!(
@@ -11530,7 +11551,7 @@ mod tests {
             panic!("first call asks");
         };
         let error = monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .expect_err("unreadable key cannot seal the grant");
         assert!(error.contains("grant was not saved"), "{error}");
         assert!(error.contains("not denied"), "{error}");
@@ -11602,7 +11623,7 @@ mod tests {
         let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-dies"));
         monitor.die_mid_decision(true);
         monitor
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .expect_err("the host died mid-decision");
         drop(monitor);
 
@@ -11729,7 +11750,7 @@ mod tests {
         for (choice, label) in [
             (ApprovalChoice::Once, "allow_once"),
             (ApprovalChoice::Session, "allow_session"),
-            (ApprovalChoice::Always, "allow_until"),
+            (ApprovalChoice::ThirtyDays, "allow_until"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let ws = tempfile::tempdir().unwrap();
@@ -11770,7 +11791,7 @@ mod tests {
         make_grants_unwritable(dir.path());
 
         let error = monitor
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .expect_err("the grant file cannot be replaced");
         assert!(error.contains("grant was not saved"), "{error}");
         assert!(error.contains("not denied"), "{error}");
@@ -11851,7 +11872,7 @@ mod tests {
         });
         // The decision runs here: the test keychain belongs to this thread.
         let error = monitor
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .expect_err("the grant file cannot be replaced");
         assert!(error.contains("grant was not saved"), "{error}");
         assert!(
@@ -11879,7 +11900,7 @@ mod tests {
         let pending = pending_of(ask_to_read_files(&monitor, ws.path(), "c-unwritten"));
         let _denied = crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
         monitor
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .expect_err("an unreadable key cannot seal the audit row");
         assert!(
             monitor

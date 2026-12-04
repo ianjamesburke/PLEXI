@@ -981,7 +981,7 @@ fn remembered_consent_is_rechecked_on_every_call_and_revocation_blocks() {
 #[test]
 fn read_consent_does_not_authorize_a_mutation() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     assert!(rig
         .submit("m", "fixture.set", json!({"priority": "p0", "task": "1"}))
         .is_empty());
@@ -995,7 +995,7 @@ fn read_consent_does_not_authorize_a_mutation() {
 #[test]
 fn workspace_substitution_asks_again_and_launches_nothing_there() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let other = rig.root.path().join("other-ws");
     std::fs::create_dir_all(&other).unwrap();
     rig.who.workspace_root = other.clone();
@@ -1010,7 +1010,7 @@ fn workspace_substitution_asks_again_and_launches_nothing_there() {
 #[test]
 fn package_content_change_requires_reapproval() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let launched = rig.launches().len();
     std::fs::write(
         rig.plugin_dir.join("main.py"),
@@ -1028,7 +1028,7 @@ fn package_content_change_requires_reapproval() {
 #[test]
 fn operation_definition_change_requires_reapproval() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let launched = rig.launches().len();
     // Widen only the declared timeout of the approved operation.
     let widened = MANIFEST.replacen("timeout_ms = 10000", "timeout_ms = 20000", 1);
@@ -1043,7 +1043,7 @@ fn operation_definition_change_requires_reapproval() {
 #[test]
 fn executable_replacement_requires_reapproval_and_runs_neither_binary_unasked() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let launched = rig.launches().len();
     fixture::install("b", &rig.bin);
     assert!(rig
@@ -1085,7 +1085,7 @@ fn replacement_while_an_approval_is_open_cannot_inherit_that_approval() {
 fn tampered_grant_file_does_not_authorize_after_restart() {
     let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let launched = rig.launches().len();
     let binding_line = std::fs::read_to_string(rig.profile.path().join("grants.toml")).unwrap();
     assert!(binding_line.contains("cli.op.read"), "{binding_line}");
@@ -1137,7 +1137,7 @@ fn failed_grant_persistence_launches_nothing() {
     let id = rig.pending()[0].pending_request_id.clone();
     let error = rig
         .monitor
-        .approve_pending(&id, ApprovalChoice::Always)
+        .approve_pending(&id, ApprovalChoice::ThirtyDays)
         .expect_err("an unreadable key cannot seal the grant");
     assert!(error.contains("grant was not saved"), "{error}");
     assert!(
@@ -1164,7 +1164,7 @@ fn failed_audit_launches_nothing_and_does_not_spend_the_grant() {
 #[test]
 fn always_survives_restart_and_session_does_not() {
     let mut rig = Rig::new();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     rig.service = CliOpService::default();
     rig.monitor = PermissionMonitor::reload_for_test(rig.profile.path());
     assert_eq!(rig.run_ok("after", "restart")["ok"], true);
@@ -1234,7 +1234,7 @@ fn an_installed_package_runs_and_a_missing_install_marker_fails_closed() {
 #[test]
 fn an_updated_package_asks_again_and_restored_content_matches_the_old_grant() {
     let mut rig = Rig::installed();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let launched = rig.launches().len();
 
     // A new version arrives through the installer with changed content.
@@ -1267,7 +1267,7 @@ fn an_updated_package_asks_again_and_restored_content_matches_the_old_grant() {
 fn an_interrupted_update_keeps_the_previous_install_and_its_grant() {
     use std::os::unix::fs::PermissionsExt;
     let mut rig = Rig::installed();
-    rig.remember(ApprovalChoice::Always);
+    rig.remember(ApprovalChoice::ThirtyDays);
     let before = crate::app::package::content_digest(&rig.plugin_dir).unwrap();
 
     let broken = rig.root.path().join("broken");

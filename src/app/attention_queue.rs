@@ -307,7 +307,7 @@ fn pane_send_ask_options() -> Vec<QueueOption> {
 fn plugin_admission_ask_options() -> Vec<QueueOption> {
     vec![
         QueueOption {
-            key: "allow_always".to_string(),
+            key: "allow_forever".to_string(),
             label: "Allow".to_string(),
             recommended: false,
         },
@@ -886,7 +886,7 @@ impl PlexiApp {
                                 if is_secret {
                                     return None;
                                 }
-                                if !ApprovalChoice::Always.allowed_for(&pending.owner) {
+                                if !ApprovalChoice::ThirtyDays.allowed_for(&pending.owner) {
                                     pending.owner.pane()?;
                                     option.key = "allow_session".to_string();
                                     option.label = if pending.tool == "pane.send" {
@@ -2119,7 +2119,8 @@ impl PlexiApp {
                     }
                 };
                 let choice = match option.key.as_str() {
-                    "allow_always" => ApprovalChoice::Always,
+                    "allow_always" => ApprovalChoice::ThirtyDays,
+                    "allow_forever" => ApprovalChoice::Forever,
                     "allow_session" => ApprovalChoice::Session,
                     "deny" => ApprovalChoice::Deny,
                     _ => ApprovalChoice::Once,
@@ -4187,7 +4188,8 @@ mod tests {
                     );
                 }
                 ApprovalChoice::Once
-                | ApprovalChoice::Always
+                | ApprovalChoice::ThirtyDays
+                | ApprovalChoice::Forever
                 | ApprovalChoice::Session
                 | ApprovalChoice::AllowTool => {
                     assert!(
@@ -4271,7 +4273,7 @@ mod tests {
         f.release_keys();
         f.h.app.arm_decision_overlay_for_test();
         f.physical_key(egui::Key::Num2);
-        f.assert_decided(crate::broker::gate::ApprovalChoice::Always);
+        f.assert_decided(crate::broker::gate::ApprovalChoice::ThirtyDays);
     }
 
     #[test]
@@ -4289,7 +4291,7 @@ mod tests {
         assert_option(&f, 1, "allow_always");
         f.synthetic_barrage(1, egui::Key::Num2);
         f.physical_key(egui::Key::Num2);
-        f.assert_decided(crate::broker::gate::ApprovalChoice::Always);
+        f.assert_decided(crate::broker::gate::ApprovalChoice::ThirtyDays);
     }
 
     #[test]
@@ -4314,7 +4316,7 @@ mod tests {
         use crate::broker::gate::ApprovalChoice;
         for (idx, key, digit, choice) in [
             (0, "allow_once", egui::Key::Num1, ApprovalChoice::Once),
-            (1, "allow_always", egui::Key::Num2, ApprovalChoice::Always),
+            (1, "allow_always", egui::Key::Num2, ApprovalChoice::ThirtyDays),
             (2, "deny", egui::Key::Num3, ApprovalChoice::Deny),
         ] {
             let mut f = BrokerDecision::new();

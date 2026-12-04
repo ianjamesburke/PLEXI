@@ -118,7 +118,7 @@ fn cloned_repo_plugin_starts_only_after_its_folder_is_trusted() {
     rig.click(ApprovalChoice::Deny).unwrap();
     assert!(rig.start(&dir).is_err(), "deny admits nothing");
 
-    rig.click(ApprovalChoice::Always).unwrap();
+    rig.click(ApprovalChoice::Forever).unwrap();
     assert_eq!(rig.start(&dir), Ok(Basis::TrustedFolder));
     std::fs::write(dir.join("main.py"), "print('edited')\n").unwrap();
     assert_eq!(
@@ -141,7 +141,7 @@ fn planted_profile_plugin_starts_only_after_it_is_allowed() {
         rig.click(ApprovalChoice::Once).is_err(),
         "a plugin load is allowed or denied, never once"
     );
-    rig.click(ApprovalChoice::Always).unwrap();
+    rig.click(ApprovalChoice::Forever).unwrap();
     assert_eq!(rig.start(&dir), Ok(Basis::ProfileAllow));
     PermissionMonitor::reload_for_test(rig.profile.path());
     assert_eq!(
@@ -955,7 +955,7 @@ fn an_untrusted_plugin_is_discovered_and_opens_by_id_or_view_after_one_allow() {
 
     PermissionMonitor::for_profile(h.profile_dir())
         .unwrap()
-        .approve_pending(&asks[0], ApprovalChoice::Always)
+        .approve_pending(&asks[0], ApprovalChoice::Forever)
         .unwrap();
     h.app
         .launch_view_by_id_with_layout("repo-tool.main", None, &[], None)

@@ -267,7 +267,7 @@ fn declaring_cli_operations_asks_nothing_and_each_operation_still_asks() {
         .iter()
         .any(|row| row.target_id == "cli.operations"));
     E2e::monitor()
-        .approve_pending(&first, ApprovalChoice::Always)
+        .approve_pending(&first, ApprovalChoice::ThirtyDays)
         .unwrap();
     e2e.until(pane, false, "the second operation's own ask", |_, _| {
         E2e::pending()
@@ -432,7 +432,7 @@ fn revocation_of_a_remembered_operation_survives_a_restart() {
     let pane = e2e.launch(ECHO_PLAN);
     let id = e2e.wait_for_approval(pane, false);
     E2e::monitor()
-        .approve_pending(&id, ApprovalChoice::Always)
+        .approve_pending(&id, ApprovalChoice::ThirtyDays)
         .unwrap();
     e2e.until(pane, true, "the result", |_, t| {
         t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r1:"))

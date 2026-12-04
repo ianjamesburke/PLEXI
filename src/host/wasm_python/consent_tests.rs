@@ -254,7 +254,7 @@ fn deny_once_is_final_when_a_standing_allow_lands_before_the_next_drain() {
 
     press_on_prompt(&mut h, a, egui::Key::Escape, false);
     monitor()
-        .approve_pending(&b_pending, ApprovalChoice::Always)
+        .approve_pending(&b_pending, ApprovalChoice::ThirtyDays)
         .expect("always allow for B");
 
     assert_eq!(wait_for_title(&mut h, a, "refused"), "refused");
@@ -826,7 +826,7 @@ fn relaunch_retires_the_old_guests_asks() {
         Some(NeedsYouResolution::Retired)
     );
     assert!(monitor()
-        .approve_pending(&old, ApprovalChoice::Always)
+        .approve_pending(&old, ApprovalChoice::ThirtyDays)
         .is_err());
     h.run_frames(10);
     assert!(
@@ -1025,7 +1025,7 @@ fn a_revoke_between_admission_and_effect_stops_the_effect() {
     let ws = tempfile::tempdir().expect("workspace");
     let declared = vec!["fs.read".to_string()];
     let message = json!({"type": "file_read", "path": "a.txt"});
-    for choice in [ApprovalChoice::Once, ApprovalChoice::Always] {
+    for choice in [ApprovalChoice::Once, ApprovalChoice::ThirtyDays] {
         let monitor = PermissionMonitor::ephemeral();
         let request = |call_id| consent::Request {
             plugin_id: PLUGIN,
@@ -1096,7 +1096,7 @@ fn a_changed_package_does_not_inherit_the_old_guests_parked_read() {
     wait_for_title(&mut h, pane, "changed");
     assert!(python(&mut h, pane).consent.waiting.is_empty());
     assert!(monitor()
-        .approve_pending(&old, ApprovalChoice::Always)
+        .approve_pending(&old, ApprovalChoice::ThirtyDays)
         .is_err());
     h.run_frames(10);
     assert_eq!(title(&mut h, pane), "changed", "the old read never ran");
@@ -1977,7 +1977,7 @@ fn a_pane_command_asks_at_use_and_again_after_a_revoke() {
         assert_eq!(tool, capability, "{verb}");
 
         monitor()
-            .approve_pending(&pending, ApprovalChoice::Always)
+            .approve_pending(&pending, ApprovalChoice::ThirtyDays)
             .expect("always allow");
         python(&mut h, pane).poll_consent();
         assert_eq!(taken(&mut h, pane), [verb]);

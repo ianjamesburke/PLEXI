@@ -606,7 +606,7 @@ mod tests {
     }
     #[test]
     fn mcp_session_and_always_grants_remain_bound_to_server_and_context() {
-        for choice in [ApprovalChoice::Session, ApprovalChoice::Always] {
+        for choice in [ApprovalChoice::Session, ApprovalChoice::ThirtyDays] {
             let dir = tempfile::tempdir().unwrap();
             let _profile = crate::config::set_test_profile_dir(dir.path().to_path_buf());
             let _shared = crate::config::set_test_shared_dir(dir.path().join("shared"));

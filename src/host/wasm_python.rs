@@ -14697,7 +14697,7 @@ default = true
             .unwrap();
         let to_grant = bridge_admit(&monitor, "call-grant", "bridge.granted");
         monitor
-            .approve_pending(&to_grant, ApprovalChoice::Always)
+            .approve_pending(&to_grant, ApprovalChoice::ThirtyDays)
             .unwrap();
         let pending = bridge_admit(&monitor, "call-pending", "bridge.pending");
         let entries = monitor.host_records().entries();

@@ -3192,7 +3192,7 @@ mod tests {
         monitor_of(&h)
             .approve_pending(
                 &asks[0].pending_request_id,
-                crate::broker::gate::ApprovalChoice::Always,
+                crate::broker::gate::ApprovalChoice::Forever,
             )
             .unwrap();
         let moved = launch_observed(&mut h, &launch);
@@ -3239,7 +3239,7 @@ mod tests {
         monitor_of(&h)
             .approve_pending(
                 &asks[0].pending_request_id,
-                crate::broker::gate::ApprovalChoice::Always,
+                crate::broker::gate::ApprovalChoice::Forever,
             )
             .unwrap();
         assert_eq!(

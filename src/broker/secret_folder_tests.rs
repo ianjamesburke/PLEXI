@@ -196,7 +196,7 @@ fn the_ask_is_allow_or_deny_and_allow_does_not_expire() {
     assert!(!monitor.secret_folder_refused(&root, "other"));
 
     let FolderAsk::Waiting(pending) = ask() else { panic!("asks again") };
-    monitor.approve_pending(&pending, ApprovalChoice::Always).unwrap();
+    monitor.approve_pending(&pending, ApprovalChoice::Forever).unwrap();
     let row = monitor
         .grant_store()
         .records()

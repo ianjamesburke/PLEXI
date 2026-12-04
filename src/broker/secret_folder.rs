@@ -285,7 +285,7 @@ impl PermissionMonitor {
     pub(crate) fn allow_secret_folder_for_test(&self, folder: &Path, id: &str) {
         let folder = crate::platform::path::canonical_or_self(folder);
         if let FolderAsk::Waiting(pending) = self.ask_secret_folder(&folder, id, "test") {
-            self.approve_pending(&pending, super::gate::ApprovalChoice::Always)
+            self.approve_pending(&pending, super::gate::ApprovalChoice::Forever)
                 .expect("allow recorded");
         }
         assert_eq!(self.secret_folder_decision(&folder, id), Decision::Allow);

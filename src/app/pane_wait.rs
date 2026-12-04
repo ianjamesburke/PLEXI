@@ -2018,7 +2018,8 @@ impl PlexiApp {
                 Some(
                     crate::broker::gate::ApprovalChoice::Once
                     | crate::broker::gate::ApprovalChoice::Session
-                    | crate::broker::gate::ApprovalChoice::Always
+                    | crate::broker::gate::ApprovalChoice::ThirtyDays
+                    | crate::broker::gate::ApprovalChoice::Forever
                     | crate::broker::gate::ApprovalChoice::AllowTool,
                 ) => {
                     log::info!(

@@ -3351,7 +3351,7 @@ pub(crate) fn capability_prompt_choice(
     use crate::broker::gate::ApprovalChoice;
     capability_prompt_decision(response).map(|decision| match decision {
         (true, false) => ApprovalChoice::Once,
-        (true, true) => ApprovalChoice::Always,
+        (true, true) => ApprovalChoice::ThirtyDays,
         (false, false) => ApprovalChoice::Deny,
         (false, true) => ApprovalChoice::DenyAlways,
     })
@@ -4709,7 +4709,7 @@ mod tests {
             panic!("the spent grant asks again");
         };
         monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::Always)
+            .approve_pending(&pending_request_id, ApprovalChoice::ThirtyDays)
             .unwrap();
         assert!(matches!(admit(), Admission::Proceed { .. }));
         assert!(

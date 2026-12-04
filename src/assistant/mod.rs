@@ -330,7 +330,7 @@ fn approval_of(choice: model::PermissionChoice) -> crate::broker::gate::Approval
     match choice {
         model::PermissionChoice::AllowOnce => ApprovalChoice::Once,
         model::PermissionChoice::AllowSession => ApprovalChoice::Session,
-        model::PermissionChoice::AllowAlways => ApprovalChoice::Always,
+        model::PermissionChoice::AllowAlways => ApprovalChoice::ThirtyDays,
         model::PermissionChoice::Deny => ApprovalChoice::Deny,
         model::PermissionChoice::DenyAlways => ApprovalChoice::DenyAlways,
     }
@@ -2828,7 +2828,7 @@ impl AssistantView {
             PermissionChoice::AllowAlways | PermissionChoice::DenyAlways
         ) {
             let approval = match choice {
-                PermissionChoice::AllowAlways => crate::broker::gate::ApprovalChoice::Always,
+                PermissionChoice::AllowAlways => crate::broker::gate::ApprovalChoice::ThirtyDays,
                 PermissionChoice::DenyAlways => crate::broker::gate::ApprovalChoice::DenyAlways,
                 _ => unreachable!("durable choices matched above"),
             };

@@ -773,7 +773,7 @@ fn an_outside_agent_message_is_brokered_once() {
         .expect("a pending request")
         .pending_request_id;
     assert!(monitor
-        .approve_pending(&pending, crate::broker::gate::ApprovalChoice::Always)
+        .approve_pending(&pending, crate::broker::gate::ApprovalChoice::ThirtyDays)
         .is_err());
     monitor
         .approve_pending(&pending, crate::broker::gate::ApprovalChoice::Once)
@@ -2177,7 +2177,7 @@ fn an_allowed_folder_lets_the_waiting_read_ask_for_itself() {
     let get = serde_json::json!({"type":"secret_get","name":"KEY_1878","workspace_root":root});
     let (client, ask) = live_secret(&mut h, get, &peer);
     monitor
-        .approve_pending(&ask.pending_request_id, ApprovalChoice::Always)
+        .approve_pending(&ask.pending_request_id, ApprovalChoice::Forever)
         .unwrap();
     let start = std::time::Instant::now();
     let read = loop {
@@ -2823,7 +2823,7 @@ fn an_outside_dashboard_read_card_offers_only_once_and_deny() {
         .unwrap();
     for choice in [
         crate::broker::gate::ApprovalChoice::Session,
-        crate::broker::gate::ApprovalChoice::Always,
+        crate::broker::gate::ApprovalChoice::ThirtyDays,
     ] {
         assert!(monitor.approve_pending(&ask.pending_request_id, choice).is_err());
     }

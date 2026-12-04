@@ -744,7 +744,7 @@ impl PluginAdmission {
             PluginStartDecision::Required { pending_request_id } => monitor
                 .approve_pending(
                     &pending_request_id,
-                    crate::broker::gate::ApprovalChoice::Always,
+                    crate::broker::gate::ApprovalChoice::Forever,
                 )
                 .expect("allow recorded"),
             PluginStartDecision::Denied => panic!("a stored denial blocks this test allow"),

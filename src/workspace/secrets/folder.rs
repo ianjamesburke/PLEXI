@@ -637,7 +637,7 @@ mod tests {
             );
             assert!(pending_id.starts_with("req_"));
             monitor
-                .approve_pending(&pending_id, gate::ApprovalChoice::Always)
+                .approve_pending(&pending_id, gate::ApprovalChoice::Forever)
                 .unwrap();
             assert_eq!(
                 super::super::store::take_test_value_reads(),

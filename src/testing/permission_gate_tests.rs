@@ -3440,7 +3440,7 @@ fn approving_an_ask_retires_its_permission_change_and_keeps_the_grant() {
     let ask = admit_probe(&mon, workspace.path(), "call-granted", "probe.granted");
     let widen = agent_widen(&mon, &ask);
 
-    mon.approve_pending(&ask, ApprovalChoice::Always).unwrap();
+    mon.approve_pending(&ask, ApprovalChoice::ThirtyDays).unwrap();
 
     assert!(
         mon.host_records()

@@ -186,7 +186,7 @@ fn remembered_grant_is_not_arbitrary_argv_authority() {
     let mut call = Call::new(ws.path());
     let id = pending(call.admit(&monitor));
     monitor
-        .approve_pending(&id, ApprovalChoice::Always)
+        .approve_pending(&id, ApprovalChoice::ThirtyDays)
         .unwrap();
     call.binding = "task.set#bind-with-widened-definition";
     pending(call.admit(&monitor));
@@ -231,7 +231,7 @@ fn always_survives_restart_and_session_does_not() {
     };
     let id = pending(always.admit(&monitor));
     monitor
-        .approve_pending(&id, ApprovalChoice::Always)
+        .approve_pending(&id, ApprovalChoice::ThirtyDays)
         .unwrap();
     let id = pending(session.admit(&monitor));
     monitor
@@ -255,7 +255,7 @@ fn tampered_grant_store_does_not_authorize() {
     let call = Call::new(ws.path());
     let id = pending(call.admit(&monitor));
     monitor
-        .approve_pending(&id, ApprovalChoice::Always)
+        .approve_pending(&id, ApprovalChoice::ThirtyDays)
         .unwrap();
     proceeds(call.admit(&monitor));
     drop(monitor);

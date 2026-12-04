@@ -557,7 +557,7 @@ impl FolderWait<'_> {
                 return stop(stopped);
             }
             match self.monitor.approval_resolution(&pending) {
-                Some(ApprovalChoice::Always) => return Ok(()),
+                Some(ApprovalChoice::ThirtyDays | ApprovalChoice::Forever) => return Ok(()),
                 Some(_) => return stop(AdmissionStopped::Denied),
                 None => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
@@ -677,7 +677,10 @@ impl SecretRequest {
             if let Some(id) = &pending {
                 match records.decision(id) {
                     Some(
-                        ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::Always,
+                        ApprovalChoice::Once
+                        | ApprovalChoice::Session
+                        | ApprovalChoice::ThirtyDays
+                        | ApprovalChoice::Forever,
                     ) => (),
                     Some(_) => break AdmissionStopped::Denied,
                     None => {
