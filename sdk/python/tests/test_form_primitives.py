@@ -160,7 +160,7 @@ def _wire_nodes(component) -> list:
     return _adapter._encode_uitree(component)["nodes"]
 
 
-def test_autofocus_survives_adapter_normalization() -> None:
+def test_autofocus_flattens_action_buttons() -> None:
     from plexi_sdk.ui import Column
 
     nodes = _wire_nodes(Column([FormField("draft", "Item", autofocus=True)]))
@@ -168,7 +168,7 @@ def test_autofocus_survives_adapter_normalization() -> None:
     assert [i["autofocus"] for i in inputs] == [True]
 
 
-def test_multiline_survives_adapter_normalization() -> None:
+def test_multiline_flattens_action_buttons() -> None:
     from plexi_sdk.ui import Column
 
     nodes = _wire_nodes(Column([TextInput("body", multiline=True)]))
@@ -181,13 +181,13 @@ def test_multiline_password_is_refused() -> None:
         TextInput("body", multiline=True, password=True)
 
 
-def test_actions_row_survives_adapter_normalization() -> None:
+def test_actions_row_flattens_action_buttons() -> None:
     from plexi_sdk.ui import Column
 
     nodes = _wire_nodes(
         Column([Actions([Button("Add", "add"), Button("Cancel", "cancel")])])
     )
-    rows = [n["data"] for n in nodes if n["data"].get("type") == "Row"]
+    rows = [n["data"] for n in nodes if n["data"].get("type") == "row"]
     assert len(rows) == 1
-    buttons = [n["data"] for n in nodes if n["data"].get("type") == "Button"]
+    buttons = [n["data"] for n in nodes if n["data"].get("type") == "button"]
     assert [b["label"] for b in buttons] == ["Add", "Cancel"]

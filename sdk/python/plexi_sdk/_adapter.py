@@ -12,7 +12,7 @@ from ._v3_state import StateSnapshot
 from . import _v3_state
 from . import effects as effect_types
 from . import events as event_types
-from .ui import Keyed
+from ._v3_delta import CONTAINER_FIELDS
 
 _module = None
 
@@ -179,7 +179,7 @@ def _encode_uitree(
         key_parent = key.rsplit("/", 1)[0] if "/" in key else ""
         explicit_key = f"{key_parent}/@{own_key}" if own_key else key
         if isinstance(node, dict):
-            data = {k: v for k, v in node.items() if k != "_plexi_key"}
+            data = node
         elif hasattr(node, "to_node"):
             data = node.to_node()
         elif is_dataclass(node):
@@ -189,12 +189,14 @@ def _encode_uitree(
             raise TypeError(f"Unknown UINode type: {type(node).__name__}")
         if data.get("type") == "view_root" and own_key:
             explicit_key = own_key
+        data = dict(data)
+        data.pop("_plexi_key", None)
         declared_list_key = data.pop("_declared_list_key", None)
-        data = _normalize_node_data(data, explicit_key, flatten)
+        _flatten_children(data, explicit_key, flatten)
         if check_data is not None:
             name = type(node).__name__
             if isinstance(node, dict):
-                tag = str(node.get("type") or node.get("kind") or "UI node")
+                tag = str(node.get("type") or "UI node")
                 name = "".join(part[:1].upper() + part[1:] for part in tag.split("_"))
             check_data(name, data)
         arena[node_id] = {"id": node_id, "key": declared_list_key or explicit_key, "data": data}
@@ -204,224 +206,18 @@ def _encode_uitree(
     return {"root": root_id, "nodes": arena}
 
 
-def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, Any]:
-    node_type = data.get("type") or data.get("kind")
-    if node_type == "keyed_select_list":
-        return {**data, "type": "select_list"}
-    if node_type == "view_root":
-        return {
-            **data,
-            "body": [flatten(child, f"{key}/{idx}") for idx, child in enumerate(data["body"])],
-            "detail": [
-                flatten(child, f"{key}/detail/{idx}") for idx, child in enumerate(data.get("detail", []))
-            ],
-        }
-    if node_type == "pinned":
-        child = data.get("child")
-        if not isinstance(child, dict):
-            raise TypeError("pinned node requires a child object")
-        return {
-            "type": "Pinned",
-            "edge": data.get("edge", "bottom"),
-            "child": flatten(child, f"{key}/child"),
-        }
-    if node_type == "footer_keys":
-        return {
-            "type": "FooterKeys",
-            "entries": data.get("entries", []),
-            "divider": data.get("divider", True),
-        }
-    if node_type == "surface_header":
-        return {
-            "type": "SurfaceHeader",
-            "title": data.get("title", ""),
-            "subtitle": data.get("subtitle", ""),
-        }
-    if node_type == "spinner":
-        return {
-            "type": "Spinner",
-            "label": data.get("label", ""),
-        }
-    if node_type == "column":
-        children = data.get("children", [])
-        child_ids = [
-            flatten(child, f"{key}/{idx}") for idx, child in enumerate(children)
-        ]
-        out: dict[str, Any] = {
-            "type": "Column",
-            "children": child_ids,
-            "align": data.get("align", "start"),
-            "justify": data.get("justify", "start"),
-            "grow": data.get("grow", False),
-        }
-        # Carry gap only when the app set one: absence lets the host apply its
-        # default inter-child spacing, an explicit value (including 0) wins.
-        if data.get("gap") is not None:
-            out["gap"] = data["gap"]
-        return out
-    if node_type in ("card", "Card"):
-        if "child" in data and isinstance(data["child"], int):
-            child_id = data["child"]
-        elif "child" in data and data["child"] is not None:
-            child_id = flatten(data["child"], f"{key}/child")
+def _flatten_children(
+    data: dict[str, Any], key: str, flatten: Callable[[Any, str], int],
+) -> None:
+    kind = data.get("type")
+    for field, many in CONTAINER_FIELDS.get(kind, ()):
+        if field not in data:
+            continue
+        if many:
+            parent = f"{key}/detail" if field == "detail" else key
+            data[field] = [
+                flatten(child, f"{parent}/{idx}") for idx, child in enumerate(data[field])
+            ]
         else:
-            inner_col: dict[str, Any] = {
-                "type": "column",
-                "children": data.get("children", []),
-            }
-            if data.get("gap") is not None:
-                inner_col["gap"] = data["gap"]
-            child_id = flatten(inner_col, f"{key}/body")
-        pad = float(data.get("padding", data.get("top", 12.0)))
-        return {
-            "type": "Card",
-            "card": True,
-            "child": child_id,
-            "top": pad,
-            "right": pad,
-            "bottom": pad,
-            "left": pad,
-        }
-    if node_type in ("table", "Table"):
-        return {
-            "type": "Table",
-            "columns": [str(c) for c in data.get("columns", [])],
-            "rows": [
-                flatten(row, f"{key}/{idx}")
-                for idx, row in enumerate(data.get("rows", []))
-            ],
-        }
-    if node_type in ("table_row", "TableRow"):
-        return {
-            "type": "TableRow",
-            "cells": [str(cell) for cell in data.get("cells", [])],
-            "selected": bool(data.get("selected", False)),
-            "on_select": data.get("on_select"),
-        }
-    if node_type in ("list_item", "ListItem"):
-        return {
-            "type": "ListItem",
-            "child": flatten(data["child"], f"{key}/0"),
-            "selected": bool(data.get("selected", False)),
-            "on_select": data.get("on_select"),
-        }
-    if node_type in ("row", "Row"):
-        children = data.get("children", [])
-        child_ids = [
-            flatten(child, f"{key}/{idx}") for idx, child in enumerate(children)
-        ]
-        out = {
-            "type": "Row",
-            "children": child_ids,
-            "align": data.get("align", "center"),
-            "justify": data.get("justify", "start"),
-            "grow": data.get("grow", False),
-        }
-        if data.get("gap") is not None:
-            out["gap"] = data["gap"]
-        return out
-    if node_type == "button":
-        return {
-            "type": "Button",
-            "label": data.get("label", ""),
-            "on_click": data.get("on_click", ""),
-            "style": data.get("style", "secondary"),
-            "disabled": data.get("disabled", False),
-            "selected": data.get("selected", False),
-        }
-    if node_type in ("TextInput", "text_input", "text-input"):
-        return {
-            "type": "TextInput",
-            "value": data.get("value", ""),
-            "placeholder": data.get("placeholder", ""),
-            "on_change": data.get("on_change", data.get("on-change", "")),
-            "on_submit": data.get("on_submit", data.get("on-submit", "")),
-            "password": data.get("password", False),
-            "autofocus": data.get("autofocus", False),
-            "multiline": data.get("multiline", False),
-            "on_cancel": data.get("on_cancel"),
-        }
-    if node_type == "select_list":
-        items = data.get("items", [])
-        selected = data.get("selected_idx", data.get("selected"))
-        if selected is not None:
-            selected = int(selected)
-        on_select = data.get("on_select")
-        child_ids = []
-        for idx, item in enumerate(items):
-            # A Keyed item keys its row, so the key moves onto the wrapper.
-            row_key = ""
-            if isinstance(item, Keyed):
-                row_key = item.key
-                item = item.child
-            if hasattr(item, "to_node"):
-                item_node: Any = item
-            elif isinstance(item, dict) and ("type" in item or "kind" in item):
-                item_node = item
-            else:
-                text = (
-                    str(item.get("name", item.get("label", "")))
-                    if isinstance(item, dict)
-                    else str(item)
-                )
-                description = ""
-                leading = ""
-                trailing = ""
-                if isinstance(item, dict):
-                    description = str(item.get("description", "") or "")
-                    leading = str(item.get("leading", "") or "")
-                    trailing = str(item.get("trailing", "") or "")
-                if description:
-                    main: Any = {
-                        "type": "column",
-                        "children": [
-                            {"type": "text", "text": text, "bold": True},
-                            {
-                                "type": "text",
-                                "text": description,
-                                "size": 12.0,
-                                "color": "muted",
-                            },
-                        ],
-                        "gap": 2.0,
-                    }
-                else:
-                    main = {"type": "text", "text": text}
-                if leading or trailing:
-                    row_children: list[dict[str, Any]] = []
-                    if leading:
-                        row_children.append({"type": "text", "text": leading})
-                    row_children.append(main)
-                    if trailing:
-                        row_children.append(
-                            {
-                                "type": "text",
-                                "text": trailing,
-                                "size": 12.0,
-                                "color": "muted",
-                            }
-                        )
-                    item_node = {"type": "row", "children": row_children, "gap": 8.0}
-                else:
-                    item_node = main
-            # Each row carries its own selection and complete action.
-            row: dict[str, Any] = {
-                "type": "list_item",
-                "child": item_node,
-                "selected": idx == selected,
-                "on_select": f"{on_select}:{idx}" if on_select else None,
-            }
-            if row_key:
-                row["_plexi_key"] = row_key
-            child_ids.append(flatten(row, f"{key}/{idx}"))
-        return {"type": "ListView", "items": child_ids}
-    if node_type in ("scroll", "Scroll"):
-        child = data.get("child")
-        if child is None:
-            raise TypeError("scroll node requires a child")
-        return {
-            "type": "Scroll",
-            "child": flatten(child, f"{key}/0"),
-            "horizontal": data.get("horizontal", False),
-        }
-    return data
+            suffix = "0" if kind in ("scroll", "list_item") else "child"
+            data[field] = flatten(data[field], f"{key}/{suffix}")

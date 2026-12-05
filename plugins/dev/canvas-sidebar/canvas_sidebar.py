@@ -94,7 +94,6 @@ def view():
             Button(label="Denser (+)", on_click="denser"),
             Button(label="Sparser (-)", on_click="sparser"),
         ],
-        padding=12,
         gap=8,
     )
     w = max(1.0, float(sdk.canvas_width or 480.0) - SIDEBAR_W - 12.0)

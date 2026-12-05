@@ -175,7 +175,7 @@ def test_saved_state_reports_a_failed_save_and_clears_it_on_the_next():
 
 
 def _side_by_side(h: PluginHarness) -> bool:
-    return '"type": "Row"' in _frame(h)
+    return '"type": "row"' in _frame(h)
 
 
 def test_layout_stacks_when_narrow_and_goes_back_when_widened():

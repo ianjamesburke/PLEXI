@@ -85,11 +85,11 @@ def test_encoding_matches_golden_fixture_shared_with_host(name: str) -> None:
 def test_data_table_rows_are_exactly_its_table_row_children(columns: list[str]) -> None:
     tree = _encode_uitree(DataTable(columns=columns, rows=[["A"], ["B"]], on_select="pick"))
     table = _data(tree, tree["root"])
-    assert table["type"] == "Table"
+    assert table["type"] == "table"
     assert table["columns"] == columns
     assert "children" not in table
     rows = [_data(tree, row_id) for row_id in table["rows"]]
-    assert [row["type"] for row in rows] == ["TableRow", "TableRow"]
+    assert [row["type"] for row in rows] == ["table_row", "table_row"]
     assert [row["cells"] for row in rows] == [["A"], ["B"]]
     assert [row["on_select"] for row in rows] == ["pick:0", "pick:1"]
 
@@ -105,7 +105,7 @@ def test_select_list_rows_carry_selection_and_full_action() -> None:
     listing = _data(tree, tree["root"])
     assert set(listing) == {"type", "items"}
     rows = [_data(tree, row_id) for row_id in listing["items"]]
-    assert [row["type"] for row in rows] == ["ListItem", "ListItem"]
+    assert [row["type"] for row in rows] == ["list_item", "list_item"]
     assert [row["selected"] for row in rows] == [False, True]
     assert [row["on_select"] for row in rows] == ["pick:0", "pick:1"]
     assert [_data(tree, row["child"])["text"] for row in rows] == ["a", "b"]
@@ -126,6 +126,6 @@ def test_keyed_item_key_moves_onto_its_row() -> None:
 
 
 def test_delta_child_refs_follow_rows() -> None:
-    assert child_refs({"type": "Table", "columns": [], "rows": [3, 4]}) == [3, 4]
-    assert child_refs({"type": "ListItem", "child": 7}) == [7]
-    assert child_refs({"type": "TableRow", "cells": ["a"]}) == []
+    assert child_refs({"type": "table", "columns": [], "rows": [3, 4]}) == [3, 4]
+    assert child_refs({"type": "list_item", "child": 7}) == [7]
+    assert child_refs({"type": "table_row", "cells": ["a"]}) == []

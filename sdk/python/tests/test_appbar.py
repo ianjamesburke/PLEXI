@@ -12,8 +12,4 @@ def test_appbar_to_node_and_wire_encoding() -> None:
         "subtitle": "live metrics",
     }
     tree = _encode_uitree(bar)
-    assert tree["nodes"][tree["root"]]["data"] == {
-        "type": "SurfaceHeader",
-        "title": "Dashboard",
-        "subtitle": "live metrics",
-    }
+    assert tree["nodes"][tree["root"]]["data"] == bar.to_node()

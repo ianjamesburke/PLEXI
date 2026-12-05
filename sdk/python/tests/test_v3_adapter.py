@@ -134,21 +134,26 @@ def test_events_decode_key_event_with_modifiers() -> None:
 
 
 def test_ui_tree_flattens_v3_components() -> None:
-    tree = _encode_uitree(Column([Text("hi"), Button("Run", "run")], padding=0))
+    tree = _encode_uitree(Column([Text("hi"), Button("Run", "run")]))
     assert tree["root"] == 0
     assert len(tree["nodes"]) == 3
-    assert tree["nodes"][0]["data"]["type"] == "Column"
+    assert tree["nodes"][0]["data"]["type"] == "column"
     assert tree["nodes"][1]["data"]["type"] == "text"
-    assert tree["nodes"][2]["data"]["type"] == "Button"
+    assert tree["nodes"][2]["data"]["type"] == "button"
+
+
+def test_ui_tree_preserves_unrecognized_fields_for_the_host() -> None:
+    tree = _encode_uitree({"type": "row", "children": [], "future_field": True})
+    assert tree["nodes"][0]["data"]["future_field"] is True
 
 
 def test_ui_tree_carries_row_and_column_justify() -> None:
     """Stint 1358: the adapter forwards ``justify`` for rows and columns."""
     tree = _encode_uitree(
-        Column([Row([Text("a")], justify="space-between")], justify="center", padding=0)
+        Column([Row([Text("a")], justify="space-between")], justify="center")
     )
     assert tree["nodes"][0]["data"]["justify"] == "center"
-    assert tree["nodes"][1]["data"]["type"] == "Row"
+    assert tree["nodes"][1]["data"]["type"] == "row"
     assert tree["nodes"][1]["data"]["justify"] == "space-between"
 
 
@@ -168,7 +173,6 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
                     selected_idx=1,
                 ),
             ],
-            padding=0,
         )
     )
 
@@ -184,7 +188,7 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
         "multiline": False,
         "on_cancel": None,
     }
-    assert nodes[2]["data"] == {"type": "ListView", "items": [3, 5]}
+    assert nodes[2]["data"] == {"type": "list_view", "items": [3, 5]}
     assert [nodes[i]["data"]["selected"] for i in (3, 5)] == [False, True]
     assert nodes[7]["data"]["text"] == "two"
     assert "size" not in nodes[7]["data"]
@@ -192,7 +196,7 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
 
 def test_ui_tree_serializes_button_selected() -> None:
     tree = _encode_uitree(
-        Column([Button("On", "on", selected=True), Button("Off", "off")], padding=0)
+        Column([Button("On", "on", selected=True), Button("Off", "off")])
     )
 
     assert [tree["nodes"][i]["data"]["selected"] for i in (1, 2)] == [True, False]
@@ -211,7 +215,7 @@ def test_ui_tree_flattens_scrollable_child() -> None:
     tree = _encode_uitree(Scrollable(Text("log line")))
 
     assert tree["nodes"][0]["data"] == {
-        "type": "Scroll",
+        "type": "scroll",
         "child": 1,
         "horizontal": False,
     }
@@ -229,15 +233,12 @@ def test_ui_tree_serializes_row_children() -> None:
 
     nodes = tree["nodes"]
     assert nodes[0]["data"] == {
-        "type": "Row",
+        "type": "row",
         "children": [1, 2],
         "gap": 8.0,
-        "align": "center",
-        "justify": "start",
-        "grow": False,
     }
-    assert nodes[1]["data"]["type"] == "Button"
-    assert nodes[2]["data"]["type"] == "Button"
+    assert nodes[1]["data"]["type"] == "button"
+    assert nodes[2]["data"]["type"] == "button"
 
 
 def test_ui_tree_serializes_canvas_commands() -> None:
@@ -284,12 +285,12 @@ def test_ui_tree_passes_pinned_footer_keys_through_as_wit_nodes() -> None:
     tree = _encode_uitree(FooterKeys([("j", "down"), (["g", "G"], "ends")]))
 
     root = tree["nodes"][tree["root"]]
-    assert root["data"]["type"] == "Pinned"
+    assert root["data"]["type"] == "pinned"
     assert root["data"]["edge"] == "bottom"
 
     child = tree["nodes"][root["data"]["child"]]
     assert child["data"] == {
-        "type": "FooterKeys",
+        "type": "footer_keys",
         "entries": [
             {"keys": ["j"], "description": "down"},
             {"keys": ["g", "G"], "description": "ends"},

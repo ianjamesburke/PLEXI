@@ -7,7 +7,7 @@
           1,
           2
         ],
-        "type": "Table"
+        "type": "table"
       },
       "id": 0,
       "key": "0"
@@ -19,7 +19,7 @@
         ],
         "on_select": "pick:0",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 1,
       "key": "0/0"
@@ -31,7 +31,7 @@
         ],
         "on_select": "pick:1",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 2,
       "key": "0/1"

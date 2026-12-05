@@ -6,26 +6,26 @@ use crate::ui::theme::{
 fn widget_tree() -> UiTree {
     crate::host::wasm_python::decode_ui_tree(&serde_json::json!({
         "root":0,"nodes":[
-            {"id":0,"key":"root","data":{"type":"Column","children":[1,3,4,5,6,7,8,14,15,16,17,9,10,12,18,13],"gap":8.0}},
-            {"id":1,"key":"card","data":{"type":"Padding","card":true,"child":2,"top":12,"bottom":12,"left":12,"right":12}},
-            {"id":2,"key":"card-text","data":{"type":"Text","text":"Default Card"}},
-            {"id":3,"key":"ghost","data":{"type":"Button","label":"Ghost task","style":"ghost","on_click":"pick"}},
-            {"id":4,"key":"primary","data":{"type":"Button","label":"Primary task","style":"primary","on_click":"pick"}},
-            {"id":5,"key":"secondary","data":{"type":"Button","label":"Secondary task","style":"secondary","on_click":"pick"}},
-            {"id":6,"key":"danger","data":{"type":"Button","label":"Danger task","style":"danger","on_click":"pick"}},
-            {"id":7,"key":"disabled","data":{"type":"Button","label":"Disabled task","style":"ghost","disabled":true,"on_click":"pick"}},
-            {"id":8,"key":"badge","data":{"type":"Badge","text":"Neutral badge","color":"neutral"}},
+            {"id":0,"key":"root","data":{"type":"column","children":[1,3,4,5,6,7,8,14,15,16,17,9,10,12,18,13],"gap":8.0}},
+            {"id":1,"key":"card","data":{"type":"card","child":2,"padding":12}},
+            {"id":2,"key":"card-text","data":{"type":"text","text":"Default Card"}},
+            {"id":3,"key":"ghost","data":{"type":"button","label":"Ghost task","style":"ghost","on_click":"pick"}},
+            {"id":4,"key":"primary","data":{"type":"button","label":"Primary task","style":"primary","on_click":"pick"}},
+            {"id":5,"key":"secondary","data":{"type":"button","label":"Secondary task","style":"secondary","on_click":"pick"}},
+            {"id":6,"key":"danger","data":{"type":"button","label":"Danger task","style":"danger","on_click":"pick"}},
+            {"id":7,"key":"disabled","data":{"type":"button","label":"Disabled task","style":"ghost","disabled":true,"on_click":"pick"}},
+            {"id":8,"key":"badge","data":{"type":"badge","text":"Neutral badge","color":"neutral"}},
             {"id":9,"key":"input","data":{"type":"TextInput","value":"Input value","placeholder":"Search","on_change":"edit"}},
-            {"id":10,"key":"list","data":{"type":"ListView","items":[19]}},
-            {"id":19,"key":"list/0","data":{"type":"ListItem","child":11,"selected":true,"on_select":"pick:0"}},
-            {"id":11,"key":"list-text","data":{"type":"Text","text":"Selected row"}},
+            {"id":10,"key":"list","data":{"type":"list_view","items":[19]}},
+            {"id":19,"key":"list/0","data":{"type":"list_item","child":11,"selected":true,"on_select":"pick:0"}},
+            {"id":11,"key":"list-text","data":{"type":"text","text":"Selected row"}},
             {"id":12,"key":"hint","data":{"type":"TextInput","value":"","placeholder":"Input placeholder","on_change":"hint"}},
-            {"id":14,"key":"accent-badge","data":{"type":"Badge","text":"Accent badge","color":"accent"}},
-            {"id":15,"key":"success-badge","data":{"type":"Badge","text":"Success badge","color":"success"}},
-            {"id":16,"key":"warning-badge","data":{"type":"Badge","text":"Warning badge","color":"warning"}},
-            {"id":17,"key":"danger-badge","data":{"type":"Badge","text":"Danger badge","color":"danger"}},
-            {"id":18,"key":"sdk-hint","data":{"type":"Text","text":"SDK default description","tone":"hint"}},
-            {"id":13,"key":"footer","data":{"type":"FooterKeys","entries":[{"keys":["Enter"],"description":"Open"}]}}
+            {"id":14,"key":"accent-badge","data":{"type":"badge","text":"Accent badge","color":"accent"}},
+            {"id":15,"key":"success-badge","data":{"type":"badge","text":"Success badge","color":"success"}},
+            {"id":16,"key":"warning-badge","data":{"type":"badge","text":"Warning badge","color":"warning"}},
+            {"id":17,"key":"danger-badge","data":{"type":"badge","text":"Danger badge","color":"danger"}},
+            {"id":18,"key":"sdk-hint","data":{"type":"text","text":"SDK default description","tone":"hint"}},
+            {"id":13,"key":"footer","data":{"type":"footer_keys","entries":[{"keys":["Enter"],"description":"Open"}]}}
         ]
     }).to_string()).unwrap()
 }
@@ -130,9 +130,9 @@ fn plugin_default_text_contrast_mode_follows_resolved_background() {
 fn plugin_default_text_contrast_preserves_authored_colors() {
     let tree = crate::host::wasm_python::decode_ui_tree(&serde_json::json!({
         "root": 0, "nodes": [
-            {"id":0,"key":"root","data":{"type":"Column","children":[1,2]}},
-            {"id":1,"key":"explicit","data":{"type":"Text","text":"Authored text","color":"#eeeeee"}},
-            {"id":2,"key":"canvas","data":{"type":"Canvas","width":300,"height":100,"grow":false,"commands":[
+            {"id":0,"key":"root","data":{"type":"column","children":[1,2]}},
+            {"id":1,"key":"explicit","data":{"type":"text","text":"Authored text","color":"#eeeeee"}},
+            {"id":2,"key":"canvas","data":{"type":"canvas","width":300,"height":100,"grow":false,"commands":[
                 {"type":"text","x":10,"y":20,"text":"Authored canvas","size":14,"color":"#eeeeee"}
             ]}}
         ]
@@ -224,13 +224,13 @@ fn plugin_default_text_contrast_hover_and_press() {
 fn chip_tree(selected: bool) -> UiTree {
     let button = |id: u32, label: &str, style: &str, disabled: bool| {
         serde_json::json!({"id": id, "key": label, "data": {
-            "type": "Button", "label": label, "style": style, "disabled": disabled,
+            "type": "button", "label": label, "style": style, "disabled": disabled,
             "selected": selected, "on_click": "pick"}})
     };
-    let text = |id: u32, text: &str| serde_json::json!({"id": id, "key": text, "data": {"type": "Text", "text": text}});
+    let text = |id: u32, text: &str| serde_json::json!({"id": id, "key": text, "data": {"type": "text", "text": text}});
     crate::host::wasm_python::decode_ui_tree(&serde_json::json!({
         "root": 0, "nodes": [
-            {"id": 0, "key": "root", "data": {"type": "Column", "children": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "gap": 8.0}},
+            {"id": 0, "key": "root", "data": {"type": "column", "children": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "gap": 8.0}},
             button(1, "Primary chip", "primary", false),
             button(2, "Secondary chip", "secondary", false),
             button(3, "Ghost chip", "ghost", false),

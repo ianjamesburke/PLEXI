@@ -152,8 +152,9 @@ def move_cursor(event_or_key: Any, count: int, selected: int = 0) -> int | None:
 class Component:
     """Base class for all declarative UI components.
 
-    Every concrete component implements :meth:`to_node` returning a JSON-serializable
-    dictionary consumed by the host UI decoder.
+    Every concrete component implements :meth:`to_node` returning a node
+    dictionary. The SDK flattens child components into arena references before
+    sending the tree to the host UI decoder.
     """
 
     def to_node(self) -> dict | None:
@@ -302,7 +303,6 @@ class Column(Component):
         self,
         children: Sequence[Component] | None = None,
         gap: float | None = None,
-        padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0,
         *,
         align: str = "start",
         justify: str = "start",
@@ -312,12 +312,6 @@ class Column(Component):
         _validate_component_list(items, "Column")
         self.children = items
         self.gap = float(_require_finite("Column.gap", gap)) if gap is not None else None
-        if isinstance(padding, tuple):
-            for index, side in enumerate(padding):
-                _require_finite(f"Column.padding[{index}]", side)
-        else:
-            _require_finite("Column.padding", padding)
-        self.padding = padding
         self.align = align
         self.justify = _validate_justify(justify, "Column")
         self.grow = bool(grow)
@@ -402,19 +396,12 @@ class Card(Component):
         children: Sequence[Component] | None = None,
         padding: float = SPACE_MD,
         gap: float | None = SPACE_SM,
-        *,
-        bg_color: str | None = None,
-        border_color: str | None = None,
-        radius: float = RADIUS_MD,
     ) -> None:
         items = list(children) if children is not None else []
         _validate_component_list(items, "Card")
         self.children = items
         self.padding = float(_require_finite("Card.padding", padding))
         self.gap = float(_require_finite("Card.gap", gap)) if gap is not None else None
-        self.bg_color = bg_color
-        self.border_color = border_color
-        self.radius = float(_require_finite("Card.radius", radius))
 
     def to_node(self) -> dict | None:
         children = []
@@ -423,14 +410,11 @@ class Card(Component):
             if n is None:
                 return None
             children.append(n)
-        out: dict[str, Any] = {
-            "type": "card",
-            "padding": self.padding,
-            "children": children,
-        }
+        body = {"type": "column", "children": children}
         if self.gap is not None:
-            out["gap"] = self.gap
-        return out
+            body["gap"] = self.gap
+        return {"type": "card", "padding": self.padding, "child": body}
+
 
 
 class Scrollable(Component):
@@ -508,12 +492,9 @@ class SurfaceHeader(Component):
         self,
         title: str,
         subtitle: str = "",
-        *,
-        accent: str | None = None,
     ) -> None:
         self.title = title
         self.subtitle = subtitle
-        self.accent = accent
 
     def to_node(self) -> dict:
         return {
@@ -619,7 +600,7 @@ class Label(Component):
 
     def to_node(self) -> dict:
         node: dict[str, Any] = {
-            "type": "label",
+            "type": "text",
             "text": self.text,
             "tone": self.tone,
             "size": self.size,
@@ -646,11 +627,9 @@ class Text(Component):
     size: float = 13.0
     color: str = ""
     bold: bool = False
-    italic: bool = False
-    monospace: bool = False
-    truncate: bool = False
-    align: str = "left"
-    tone: str = ""
+    truncate: bool = field(default=False, kw_only=True)
+    align: str = field(default="left", kw_only=True)
+    tone: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
         if self.size is not None:
@@ -669,8 +648,6 @@ class Text(Component):
             "text": self.text,
             "size": self.size,
             "bold": self.bold,
-            "italic": self.italic,
-            "monospace": self.monospace,
             "truncate": self.truncate,
             "align": self.align,
         }
@@ -719,9 +696,6 @@ class Spacer(Component):
 class Divider(Component):
     """Horizontal rule separating vertical sections."""
 
-    def __init__(self, color: str | None = None) -> None:
-        self.color = color
-
     def to_node(self) -> dict:
         return {"type": "divider"}
 
@@ -748,7 +722,6 @@ class Badge(Component):
         return {
             "type": "badge",
             "text": self.label,
-            "label": self.label,
             "color": self.color,
         }
 
@@ -1072,14 +1045,13 @@ class Slider(Component):
         value: float = 0.0,
         min: float = 0.0,
         max: float = 1.0,
-        step: float = 0.01,
+        *,
         disabled: bool = False,
     ) -> None:
         self.node_id = node_id
         self.value = float(_require_finite("Slider.value", value))
         self.min = float(_require_finite("Slider.min", min))
         self.max = float(_require_finite("Slider.max", max))
-        self.step = float(_require_finite("Slider.step", step))
         self.disabled = bool(disabled)
 
     def to_node(self) -> dict:
@@ -1159,12 +1131,10 @@ class DateTimePicker(Component):
         node_id: str,
         value: str = "",
         mode: str = "date",
-        disabled: bool = False,
     ) -> None:
         self.node_id = node_id
         self.value = value
         self.mode = mode
-        self.disabled = bool(disabled)
 
     def to_node(self) -> dict:
         placeholder = {
@@ -1269,7 +1239,6 @@ class SelectList(Component):
         self,
         items: list[Any] | None = None,
         selected_idx: int = 0,
-        scroll_height: float = 0,
         *,
         selected: int | None = None,
         on_select: str | None = None,
@@ -1294,7 +1263,6 @@ class SelectList(Component):
             _require_finite("SelectList.selected_idx", selected_idx)
         if selected is not None:
             _require_finite("SelectList.selected", selected)
-        self.scroll_height = float(_require_finite("SelectList.scroll_height", scroll_height))
         self.key = key
         self.initial_selection = initial_selection
         self.on_selection_change = on_selection_change
@@ -1302,7 +1270,7 @@ class SelectList(Component):
         if key is not None or groups is not None or any(isinstance(item, ListItem) for item in items):
             if not isinstance(key, str) or not key.strip():
                 raise _InvalidSelectListError("SelectList requires a nonblank list key")
-            if on_select is not None or selected is not None or selected_idx != 0 or scroll_height != 0:
+            if on_select is not None or selected is not None or selected_idx != 0:
                 raise _InvalidSelectListError("Keyed SelectList accepts initial_selection and on_selection_change")
             if initial_selection is not None and (not isinstance(initial_selection, str) or not initial_selection.strip()):
                 raise _InvalidSelectListError("SelectList initial_selection must be a nonblank item key")
@@ -1322,7 +1290,7 @@ class SelectList(Component):
             if isinstance(item, (str, Component)):
                 continue
             if isinstance(item, dict):
-                if "name" not in item and "label" not in item and "type" not in item and "kind" not in item:
+                if "name" not in item and "label" not in item and "type" not in item:
                     raise ValueError(
                         f"SelectList items[{i}] dict is missing required 'name' key. "
                         f"Got keys: {list(item.keys())}."
@@ -1419,7 +1387,7 @@ class SelectList(Component):
                 del fields["children"]
                 items.append({**fields, "parent": parent, "group": group})
             return {
-                "type": "keyed_select_list",
+                "type": "select_list",
                 "_declared_list_key": self.key,
                 "items": items,
                 "groups": [
@@ -1430,12 +1398,73 @@ class SelectList(Component):
                 "on_selection_change": self.on_selection_change,
                 "shortcuts": list(self.shortcuts.items()),
             }
-        return {
-            "type": "select_list",
-            "items": self.items,
-            "selected_idx": self.selected_idx,
-            "on_select": self.on_select,
-        }
+        rows = []
+        for idx, item in enumerate(self.items):
+            # An explicitly keyed item gives its key to its selectable row.
+            row_key = ""
+            if isinstance(item, Keyed):
+                row_key = item.key
+                item = item.child
+            if isinstance(item, Component) or (isinstance(item, dict) and "type" in item):
+                # The arena encoder reads the component key before conversion.
+                item_node: Any = item
+            else:
+                text = (
+                    str(item.get("name", item.get("label", "")))
+                    if isinstance(item, dict)
+                    else str(item)
+                )
+                description = ""
+                leading = ""
+                trailing = ""
+                if isinstance(item, dict):
+                    description = str(item.get("description", "") or "")
+                    leading = str(item.get("leading", "") or "")
+                    trailing = str(item.get("trailing", "") or "")
+                if description:
+                    main: Any = {
+                        "type": "column",
+                        "children": [
+                            {"type": "text", "text": text, "bold": True},
+                            {
+                                "type": "text",
+                                "text": description,
+                                "size": 12.0,
+                                "color": "muted",
+                            },
+                        ],
+                        "gap": 2.0,
+                    }
+                else:
+                    main = {"type": "text", "text": text}
+                if leading or trailing:
+                    row_children: list[dict[str, Any]] = []
+                    if leading:
+                        row_children.append({"type": "text", "text": leading})
+                    row_children.append(main)
+                    if trailing:
+                        row_children.append(
+                            {
+                                "type": "text",
+                                "text": trailing,
+                                "size": 12.0,
+                                "color": "muted",
+                            }
+                        )
+                    item_node = {"type": "row", "children": row_children, "gap": 8.0}
+                else:
+                    item_node = main
+            row = {
+                "type": "list_item",
+                "child": item_node,
+                "selected": idx == self.selected_idx,
+                "on_select": f"{self.on_select}:{idx}" if self.on_select else None,
+            }
+            if row_key:
+                row["_plexi_key"] = row_key
+            rows.append(row)
+        return {"type": "list_view", "items": rows}
+
 
 
 class Breadcrumb(Component):
@@ -1650,7 +1679,7 @@ class Banner(Component):
     def to_node(self) -> dict:
         badge_label = self.title or self.tone
         children: list[dict] = [
-            {"type": "badge", "label": badge_label, "color": self.tone},
+            {"type": "badge", "text": badge_label, "color": self.tone},
             {"type": "text", "text": self.text},
         ]
         if self.dismissible and self.node_id:
@@ -1717,9 +1746,8 @@ class Spinner(Component):
 class Skeleton(Component):
     """Placeholder loading lines."""
 
-    def __init__(self, rows: int = 1, height: float = 14.0) -> None:
+    def __init__(self, rows: int = 1) -> None:
         self.rows = max(1, int(_require_finite("Skeleton.rows", rows)))
-        self.height = float(_require_finite("Skeleton.height", height))
 
     def to_node(self) -> dict:
         bar = "▬" * 16
@@ -1795,13 +1823,12 @@ class CodeBlock(Component):
         if self.language:
             children.append({
                 "type": "badge",
-                "label": self.language,
+                "text": self.language,
                 "color": "neutral",
             })
         children.append({
             "type": "text",
             "text": self.code,
-            "monospace": True,
         })
         return {"type": "column", "children": children, "gap": 4.0}
 
@@ -1809,14 +1836,13 @@ class CodeBlock(Component):
 class Avatar(Component):
     """Initials badge derived from a display name."""
 
-    def __init__(self, label: str = "", size: float = 28.0) -> None:
+    def __init__(self, label: str = "") -> None:
         self.label = label
-        self.size = float(_require_finite("Avatar.size", size))
 
     def to_node(self) -> dict:
         parts = [p for p in self.label.strip().split() if p]
         initials = "".join(p[0].upper() for p in parts[:2]) or "?"
-        return {"type": "badge", "label": initials, "color": "accent"}
+        return {"type": "badge", "text": initials, "color": "accent"}
 
 
 class Icon(Component):
@@ -1828,7 +1854,7 @@ class Icon(Component):
         self.tone = tone
 
     def to_node(self) -> dict:
-        return {"type": "text", "text": f"[{self.name}]", "size": self.size}
+        return {"type": "text", "text": f"[{self.name}]", "size": self.size, "tone": self.tone}
 
 
 class Tooltip(Component):
@@ -1908,7 +1934,7 @@ class EmptyState(Component):
         else:
             children.append({
                 "type": "badge",
-                "label": "empty",
+                "text": "empty",
                 "color": "neutral",
             })
         children.append({
@@ -2118,7 +2144,6 @@ class Canvas(Component):
         grow: bool = True,
         fit: str = "fill",
         key: str = "",
-        on_click: str = "",
     ) -> None:
         if callable(commands):
             raise TypeError("Canvas expects typed canvas commands, not a draw callback")
@@ -2130,7 +2155,6 @@ class Canvas(Component):
         self.grow = bool(grow)
         self.fit = fit
         self.key = key
-        self.on_click = on_click
 
     def to_node(self) -> dict:
         serialized = [
@@ -2145,8 +2169,6 @@ class Canvas(Component):
             "fit": self.fit,
             "commands": serialized,
         }
-        if self.on_click:
-            node["on_click"] = self.on_click
         return node
 
 

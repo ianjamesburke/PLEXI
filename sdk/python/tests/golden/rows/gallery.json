@@ -11,7 +11,7 @@
         ],
         "grow": false,
         "justify": "start",
-        "type": "Column"
+        "type": "column"
       },
       "id": 0,
       "key": "0"
@@ -20,8 +20,6 @@
       "data": {
         "align": "left",
         "bold": false,
-        "italic": false,
-        "monospace": false,
         "size": 13.0,
         "text": "Services",
         "truncate": false,
@@ -37,7 +35,7 @@
           9,
           15
         ],
-        "type": "ListView"
+        "type": "list_view"
       },
       "id": 2,
       "key": "0/1"
@@ -47,37 +45,31 @@
         "child": 4,
         "on_select": "pick:0",
         "selected": false,
-        "type": "ListItem"
+        "type": "list_item"
       },
       "id": 3,
       "key": "0/1/0"
     },
     {
       "data": {
-        "align": "center",
         "children": [
           5,
           8
         ],
         "gap": 8.0,
-        "grow": false,
-        "justify": "start",
-        "type": "Row"
+        "type": "row"
       },
       "id": 4,
       "key": "0/1/0/0"
     },
     {
       "data": {
-        "align": "start",
         "children": [
           6,
           7
         ],
         "gap": 2.0,
-        "grow": false,
-        "justify": "start",
-        "type": "Column"
+        "type": "column"
       },
       "id": 5,
       "key": "0/1/0/0/0"
@@ -116,37 +108,31 @@
         "child": 10,
         "on_select": "pick:1",
         "selected": true,
-        "type": "ListItem"
+        "type": "list_item"
       },
       "id": 9,
       "key": "0/1/1"
     },
     {
       "data": {
-        "align": "center",
         "children": [
           11,
           14
         ],
         "gap": 8.0,
-        "grow": false,
-        "justify": "start",
-        "type": "Row"
+        "type": "row"
       },
       "id": 10,
       "key": "0/1/1/0"
     },
     {
       "data": {
-        "align": "start",
         "children": [
           12,
           13
         ],
         "gap": 2.0,
-        "grow": false,
-        "justify": "start",
-        "type": "Column"
+        "type": "column"
       },
       "id": 11,
       "key": "0/1/1/0/0"
@@ -185,7 +171,7 @@
         "child": 16,
         "on_select": "pick:2",
         "selected": false,
-        "type": "ListItem"
+        "type": "list_item"
       },
       "id": 15,
       "key": "0/1/2"
@@ -210,7 +196,7 @@
           19,
           20
         ],
-        "type": "Table"
+        "type": "table"
       },
       "id": 17,
       "key": "0/2"
@@ -224,7 +210,7 @@
         ],
         "on_select": "row:0",
         "selected": true,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 18,
       "key": "0/2/0"
@@ -238,7 +224,7 @@
         ],
         "on_select": "row:1",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 19,
       "key": "0/2/1"
@@ -252,7 +238,7 @@
         ],
         "on_select": "row:2",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 20,
       "key": "0/2/2"
@@ -264,7 +250,7 @@
           22,
           23
         ],
-        "type": "Table"
+        "type": "table"
       },
       "id": 21,
       "key": "0/3"
@@ -277,7 +263,7 @@
         ],
         "on_select": "bare:0",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 22,
       "key": "0/3/0"
@@ -290,7 +276,7 @@
         ],
         "on_select": "bare:1",
         "selected": false,
-        "type": "TableRow"
+        "type": "table_row"
       },
       "id": 23,
       "key": "0/3/1"

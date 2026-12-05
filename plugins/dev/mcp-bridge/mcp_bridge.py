@@ -608,7 +608,6 @@ def view():
     if fatal:
         return Column(
             [SurfaceHeader("MCP Bridge"), Section("Not configured"), Text(fatal)],
-            padding=12.0,
             gap=8.0,
         )
 
@@ -624,4 +623,4 @@ def view():
         for skip in server.get("skipped", []):
             children.append(Text(f"skipped {skip['name']} — {skip['reason']}"))
     children.append(FooterKeys([("r", "reconnect")]))
-    return Column(children, padding=12.0, gap=8.0)
+    return Column(children, gap=8.0)

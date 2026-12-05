@@ -2854,7 +2854,7 @@ mod tests {
         let cases = [
             (
                 decode(serde_json::json!([
-                    {"id": 0, "key": "0", "data": {"type": "Button", "label": "Approve", "on_click": "approve"}},
+                    {"id": 0, "key": "0", "data": {"type": "button", "label": "Approve", "on_click": "approve"}},
                 ])),
                 0,
                 "Approve",
@@ -2862,7 +2862,7 @@ mod tests {
             ),
             (
                 decode(serde_json::json!([
-                    {"id": 0, "key": "0", "data": {"type": "Button", "label": "Off", "on_click": "off", "disabled": true}},
+                    {"id": 0, "key": "0", "data": {"type": "button", "label": "Off", "on_click": "off", "disabled": true}},
                 ])),
                 0,
                 "Off",
@@ -2870,9 +2870,9 @@ mod tests {
             ),
             (
                 decode(serde_json::json!([
-                    {"id": 0, "key": "0", "data": {"type": "ListView", "items": [1]}},
-                    {"id": 1, "key": "0/0", "data": {"type": "ListItem", "child": 2, "selected": false, "on_select": "pick:0"}},
-                    {"id": 2, "key": "0/0/0", "data": {"type": "Button", "label": "Run", "on_click": "run"}},
+                    {"id": 0, "key": "0", "data": {"type": "list_view", "items": [1]}},
+                    {"id": 1, "key": "0/0", "data": {"type": "list_item", "child": 2, "selected": false, "on_select": "pick:0"}},
+                    {"id": 2, "key": "0/0/0", "data": {"type": "button", "label": "Run", "on_click": "run"}},
                 ])),
                 2,
                 "Run",
@@ -2880,8 +2880,8 @@ mod tests {
             ),
             (
                 decode(serde_json::json!([
-                    {"id": 0, "key": "0", "data": {"type": "Table", "columns": [], "rows": [1]}},
-                    {"id": 1, "key": "0/0", "data": {"type": "TableRow", "cells": ["only row"], "selected": true, "on_select": "pick_row:0"}},
+                    {"id": 0, "key": "0", "data": {"type": "table", "columns": [], "rows": [1]}},
+                    {"id": 1, "key": "0/0", "data": {"type": "table_row", "cells": ["only row"], "selected": true, "on_select": "pick_row:0"}},
                 ])),
                 1,
                 "only row",
@@ -2889,7 +2889,7 @@ mod tests {
             ),
             (
                 decode(serde_json::json!([
-                    {"id": 0, "key": "0", "data": {"type": "Text", "text": "plain"}},
+                    {"id": 0, "key": "0", "data": {"type": "text", "text": "plain"}},
                 ])),
                 0,
                 "plain",
@@ -6202,7 +6202,7 @@ mod tests {
                         "id": 0,
                         "key": "root",
                         "data": {
-                            "type": "Column",
+                            "type": "column",
                             "children": [1, 2, 4, 5],
                             "gap": 8.0,
                             "align": "start",
@@ -6213,7 +6213,7 @@ mod tests {
                         "id": 1,
                         "key": "bar",
                         "data": {
-                            "type": "SurfaceHeader",
+                            "type": "surface_header",
                             "title": "SDK v3 Hardening",
                             "subtitle": "Card · DataTable · SelectList · Text"
                         }
@@ -6222,12 +6222,8 @@ mod tests {
                         "id": 2,
                         "key": "card",
                         "data": {
-                            "type": "Padding",
-                            "card": true,
-                            "top": 12.0,
-                            "right": 12.0,
-                            "bottom": 12.0,
-                            "left": 12.0,
+                            "type": "card",
+                            "padding": 12.0,
                             "child": 3
                         }
                     },
@@ -6235,7 +6231,7 @@ mod tests {
                         "id": 3,
                         "key": "card-text",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "Right-aligned accent summary inside Card",
                             "size": 14.0,
                             "bold": true,
@@ -6248,7 +6244,7 @@ mod tests {
                         "id": 4,
                         "key": "table",
                         "data": {
-                            "type": "Table",
+                            "type": "table",
                             "columns": ["Service", "Status", "Latency"],
                             "rows": [8, 9]
                         }
@@ -6257,7 +6253,7 @@ mod tests {
                         "id": 8,
                         "key": "table/0",
                         "data": {
-                            "type": "TableRow",
+                            "type": "table_row",
                             "cells": ["api-gateway", "healthy", "12ms"],
                             "selected": true,
                             "on_select": "select_row:0"
@@ -6267,7 +6263,7 @@ mod tests {
                         "id": 9,
                         "key": "table/1",
                         "data": {
-                            "type": "TableRow",
+                            "type": "table_row",
                             "cells": ["worker-pool", "degraded", "184ms"],
                             "selected": false,
                             "on_select": "select_row:1"
@@ -6277,7 +6273,7 @@ mod tests {
                         "id": 5,
                         "key": "list",
                         "data": {
-                            "type": "ListView",
+                            "type": "list_view",
                             "items": [10, 11]
                         }
                     },
@@ -6285,7 +6281,7 @@ mod tests {
                         "id": 10,
                         "key": "list/0",
                         "data": {
-                            "type": "ListItem",
+                            "type": "list_item",
                             "child": 6,
                             "selected": false,
                             "on_select": "select_item:0"
@@ -6295,7 +6291,7 @@ mod tests {
                         "id": 11,
                         "key": "list/1",
                         "data": {
-                            "type": "ListItem",
+                            "type": "list_item",
                             "child": 7,
                             "selected": true,
                             "on_select": "select_item:1"
@@ -6305,7 +6301,7 @@ mod tests {
                         "id": 6,
                         "key": "item-0",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "First selectable row"
                         }
                     },
@@ -6313,7 +6309,7 @@ mod tests {
                         "id": 7,
                         "key": "item-1",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "Second selectable row (selected)"
                         }
                     }
@@ -6383,25 +6379,25 @@ mod tests {
                         "id": 0,
                         "key": "list",
                         "data": {
-                            "type": "ListView",
+                            "type": "list_view",
                             "items": [5, 6]
                         }
                     },
                     {
                         "id": 5,
                         "key": "list/0",
-                        "data": {"type": "ListItem", "child": 1, "selected": true, "on_select": "pick:0"}
+                        "data": {"type": "list_item", "child": 1, "selected": true, "on_select": "pick:0"}
                     },
                     {
                         "id": 6,
                         "key": "list/1",
-                        "data": {"type": "ListItem", "child": 4, "selected": false, "on_select": "pick:1"}
+                        "data": {"type": "list_item", "child": 4, "selected": false, "on_select": "pick:1"}
                     },
                     {
                         "id": 1,
                         "key": "row-0",
                         "data": {
-                            "type": "Row",
+                            "type": "row",
                             "children": [2, 3],
                             "gap": 8.0
                         }
@@ -6410,7 +6406,7 @@ mod tests {
                         "id": 2,
                         "key": "row-0-title",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "Selected Title"
                         }
                     },
@@ -6418,7 +6414,7 @@ mod tests {
                         "id": 3,
                         "key": "row-0-sub",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "Muted Trailing",
                             "color": "muted",
                             "size": 12.0
@@ -6428,7 +6424,7 @@ mod tests {
                         "id": 4,
                         "key": "row-1",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "Unselected Title"
                         }
                     }
@@ -6511,12 +6507,8 @@ mod tests {
                         "id": 0,
                         "key": "__plexi_card__:outer",
                         "data": {
-                            "type": "Padding",
-                            "card": true,
-                            "top": 16.0,
-                            "right": 16.0,
-                            "bottom": 16.0,
-                            "left": 16.0,
+                            "type": "card",
+                            "padding": 16.0,
                             "child": 1
                         }
                     },
@@ -6524,7 +6516,7 @@ mod tests {
                         "id": 1,
                         "key": "outer-col",
                         "data": {
-                            "type": "Column",
+                            "type": "column",
                             "children": [2, 4],
                             "gap": 12.0,
                             "align": "start",
@@ -6535,12 +6527,8 @@ mod tests {
                         "id": 2,
                         "key": "__plexi_card__:readout",
                         "data": {
-                            "type": "Padding",
-                            "card": true,
-                            "top": 12.0,
-                            "right": 12.0,
-                            "bottom": 12.0,
-                            "left": 12.0,
+                            "type": "card",
+                            "padding": 12.0,
                             "child": 3
                         }
                     },
@@ -6548,7 +6536,7 @@ mod tests {
                         "id": 3,
                         "key": "display",
                         "data": {
-                            "type": "Text",
+                            "type": "text",
                             "text": "0",
                             "size": 28.0,
                             "bold": true,
@@ -6559,7 +6547,7 @@ mod tests {
                         "id": 4,
                         "key": "keypad",
                         "data": {
-                            "type": "Column",
+                            "type": "column",
                             "children": [5, 10],
                             "gap": 8.0,
                             "align": "start",
@@ -6570,7 +6558,7 @@ mod tests {
                         "id": 5,
                         "key": "row-top",
                         "data": {
-                            "type": "Row",
+                            "type": "row",
                             "children": [6, 7, 8, 9],
                             "gap": 8.0
                         }
@@ -6578,28 +6566,28 @@ mod tests {
                     {
                         "id": 6,
                         "key": "btn-1",
-                        "data": { "type": "Button", "label": "1", "on_click": "k1", "style": "secondary" }
+                        "data": { "type": "button", "label": "1", "on_click": "k1", "style": "secondary" }
                     },
                     {
                         "id": 7,
                         "key": "btn-2",
-                        "data": { "type": "Button", "label": "2", "on_click": "k2", "style": "secondary" }
+                        "data": { "type": "button", "label": "2", "on_click": "k2", "style": "secondary" }
                     },
                     {
                         "id": 8,
                         "key": "btn-3",
-                        "data": { "type": "Button", "label": "3", "on_click": "k3", "style": "secondary" }
+                        "data": { "type": "button", "label": "3", "on_click": "k3", "style": "secondary" }
                     },
                     {
                         "id": 9,
                         "key": "btn-plus",
-                        "data": { "type": "Button", "label": "+", "on_click": "k+", "style": "primary" }
+                        "data": { "type": "button", "label": "+", "on_click": "k+", "style": "primary" }
                     },
                     {
                         "id": 10,
                         "key": "row-bot",
                         "data": {
-                            "type": "Row",
+                            "type": "row",
                             "children": [11, 12, 13],
                             "gap": 8.0
                         }
@@ -6607,17 +6595,17 @@ mod tests {
                     {
                         "id": 11,
                         "key": "btn-0",
-                        "data": { "type": "Button", "label": "0", "on_click": "k0", "style": "secondary" }
+                        "data": { "type": "button", "label": "0", "on_click": "k0", "style": "secondary" }
                     },
                     {
                         "id": 12,
                         "key": "btn-dot",
-                        "data": { "type": "Button", "label": ".", "on_click": "k.", "style": "secondary" }
+                        "data": { "type": "button", "label": ".", "on_click": "k.", "style": "secondary" }
                     },
                     {
                         "id": 13,
                         "key": "btn-eq",
-                        "data": { "type": "Button", "label": "=", "on_click": "k=", "style": "primary" }
+                        "data": { "type": "button", "label": "=", "on_click": "k=", "style": "primary" }
                     }
                 ]
             })

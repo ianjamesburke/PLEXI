@@ -45,7 +45,7 @@ fn launch_test_pane(plugin_dir: &Path) -> LivePythonPane {
 fn test_tree() -> Arc<PythonUiTree> {
     let tree = decode_python_ui_tree_value(&json!({
         "root": 0,
-        "nodes": [{"id": 0, "key": "0", "data": {"type": "Text", "text": "ok"}}],
+        "nodes": [{"id": 0, "key": "0", "data": {"type": "text", "text": "ok"}}],
     }))
     .expect("decode test tree");
     Arc::new(tree)

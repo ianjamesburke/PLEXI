@@ -54,11 +54,9 @@ def test_view_root_types_are_only_exported_from_ui():
     ("widget", "field", "kwargs"),
     [
         (ui.Column, "gap", {}),
-        (ui.Column, "padding", {}),
         (ui.HStack, "gap", {}),
         (ui.Card, "padding", {}),
         (ui.Card, "gap", {}),
-        (ui.Card, "radius", {}),
         (ui.Grid, "columns", {}),
         (ui.Grid, "gap", {"columns": 2}),
         (ui.Section, "gap", {"title": "Section"}),
@@ -68,9 +66,9 @@ def test_view_root_types_are_only_exported_from_ui():
         (ui.Spacer, "size", {}),
         (ui.Actions, "gap", {}),
         (ui.Radio, "selected", {"node_id": "radio"}),
-        *((ui.Slider, field, {"node_id": "slider"}) for field in ("value", "min", "max", "step")),
+        *((ui.Slider, field, {"node_id": "slider"}) for field in ("value", "min", "max")),
         (ui.Select, "selected", {"node_id": "select"}),
-        *((ui.SelectList, field, {"items": []}) for field in ("selected_idx", "selected", "scroll_height")),
+        *((ui.SelectList, field, {"items": []}) for field in ("selected_idx", "selected")),
         (ui.Tabs, "active", {}),
         *((ui.Pagination, field, {"node_id": "pager"}) for field in ("page", "total")),
         (ui.DataTable, "selected", {}),
@@ -78,8 +76,6 @@ def test_view_root_types_are_only_exported_from_ui():
         (ui.ProgressBar, "value", {}),
         (ui.ProgressBar, "max_value", {}),
         (ui.Skeleton, "rows", {}),
-        (ui.Skeleton, "height", {}),
-        (ui.Avatar, "size", {}),
         (ui.Icon, "size", {}),
         (ui.Canvas, "width", {}),
         (ui.Canvas, "height", {}),
@@ -97,9 +93,7 @@ def test_view_root_nonfinite_widget_fields_are_refused_at_construction(widget, f
         widget(**(kwargs | {field: value}))
 
 
-def test_view_root_nonfinite_tuple_padding_and_positional_tabs_are_refused_at_construction():
-    with pytest.raises(ValueError, match=r"Column\.padding\[1\].*finite"):
-        ui.Column(padding=(0, float("inf")))
+def test_view_root_nonfinite_positional_tabs_are_refused_at_construction():
     with pytest.raises(ValueError, match=r"Tabs\.active.*finite"):
         ui.TabBar("tabs", ["Overview"], float("nan"))
 

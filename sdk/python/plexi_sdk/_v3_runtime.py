@@ -841,7 +841,7 @@ class PluginRuntime:
         self._next_tree_node_id = next_id
         def remap_data(data: dict) -> dict:
             data = dict(data)
-            for field, many in CONTAINER_FIELDS.get(data.get("type", "").lower(), ()):
+            for field, many in CONTAINER_FIELDS.get(data.get("type"), ()):
                 if field in data:
                     data[field] = ([mapping[item] for item in data[field]] if many
                                    else mapping[data[field]])

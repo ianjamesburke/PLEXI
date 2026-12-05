@@ -674,6 +674,8 @@ pub enum WasmPythonError {
     HeadlessSeed(String),
     #[error("bridge JSON error: {0}")]
     BridgeJson(String),
+    #[error("UI node {kind} has unread keys {keys:?}")]
+    UnreadUiKeys { kind: String, keys: Vec<String> },
     #[error("start CPython WASM runtime: {0}")]
     RuntimeStart(String),
     #[error("guest stdin is closed — message dropped")]
@@ -1287,6 +1289,7 @@ impl HeadlessPythonSession {
     /// type) and reaches the `plugin check` / `view render` output: made safe
     /// like the live pane's (stint 1344).
     fn guest_decode_error(&self, error: WasmPythonError) -> WasmPythonError {
+        let error = report_ui_decode_error(&self.plugin_id, error);
         let WasmPythonError::BridgeJson(message) = error else {
             return error;
         };
@@ -1950,7 +1953,7 @@ fn decode_loop(
                             render_refusal_reason(&value).to_owned(),
                         )),
                         Some("component_tree") => {
-                            let output = decode_full_tree(&value, json_time, bytes, &mut last_tree);
+                            let output = decode_full_tree(&plugin_id, &value, json_time, bytes, &mut last_tree);
                             if matches!(output, Some(DecodedOutput::ViewRefused(_))) {
                                 last_tree = None;
                                 awaiting_full = false;
@@ -1960,7 +1963,7 @@ fn decode_loop(
                         }
                         Some("tree_delta") if awaiting_full => None,
                         Some("tree_delta") => {
-                            match decode_tree_delta(&value, json_time, bytes, &last_tree) {
+                            match decode_tree_delta(&plugin_id, &value, json_time, bytes, &last_tree) {
                                 Ok(output) => {
                                     if let DecodedOutput::Tree { tree, .. } = &output {
                                         last_tree = Some(tree.clone());
@@ -2057,7 +2060,22 @@ fn is_frame_cadence_output(output: &DecodedOutput) -> bool {
     }
 }
 
+fn report_ui_decode_error(plugin_id: &str, error: WasmPythonError) -> WasmPythonError {
+    if let WasmPythonError::UnreadUiKeys { .. } = error {
+        let message = error.to_string();
+        let (line, _) = guest_text::bound_line(&message, guest_text::MAX_LINE_CHARS);
+        log::info!(
+            "plugin::{}: UI update refused: {line}",
+            guest_text::escape_untrusted(plugin_id, false)
+        );
+        WasmPythonError::BridgeJson(message)
+    } else {
+        error
+    }
+}
+
 fn decode_full_tree(
+    plugin_id: &str,
     value: &Value,
     json_time: std::time::Duration,
     bytes: usize,
@@ -2081,12 +2099,18 @@ fn decode_full_tree(
                 bytes,
             })
         }
-        Err(WasmPythonError::BridgeJson(reason)) => Some(DecodedOutput::ViewRefused(reason)),
-        Err(error) => Some(DecodedOutput::ViewRefused(error.to_string())),
+        Err(error) => {
+            let reason = match report_ui_decode_error(plugin_id, error) {
+                WasmPythonError::BridgeJson(reason) => reason,
+                error => error.to_string(),
+            };
+            Some(DecodedOutput::ViewRefused(reason))
+        }
     }
 }
 
 fn decode_tree_delta(
+    plugin_id: &str,
     value: &Value,
     json_time: std::time::Duration,
     bytes: usize,
@@ -2102,8 +2126,8 @@ fn decode_tree_delta(
     let tree_started = std::time::Instant::now();
     let added = value.get("added").and_then(Value::as_array);
     let removed = value.get("removed").and_then(Value::as_array);
-    let tree =
-        apply_tree_delta(base, changed, added, removed).map_err(|error| error.to_string())?;
+    let tree = apply_tree_delta(base, changed, added, removed)
+        .map_err(|error| report_ui_decode_error(plugin_id, error).to_string())?;
     Ok(DecodedOutput::Tree {
         frame_id: value.get("frame_id").and_then(Value::as_u64),
         tree: Arc::new(tree),
@@ -2174,8 +2198,8 @@ fn apply_tree_delta(
             // The guest only emits commands_changed when every other field
             // (including `fit`) is unchanged, so canvas_fits stays valid.
         } else {
-            let node = decode_indexed_node(patch)?;
-            match canvas_fit_for_node(patch)? {
+            let (node, fit) = decode_indexed_node(patch)?;
+            match fit {
                 Some(fit) => {
                     canvas_fits.insert(id, fit);
                 }
@@ -2210,14 +2234,14 @@ fn apply_tree_delta(
     }
     if let Some(added) = added {
         for raw_node in added {
-            let node = decode_indexed_node(raw_node)?;
+            let (node, fit) = decode_indexed_node(raw_node)?;
             if tree.nodes.iter().any(|existing| existing.id == node.id) {
                 return Err(WasmPythonError::BridgeJson(format!(
                     "keyed tree_delta adds duplicate id {}",
                     node.id
                 )));
             }
-            if let Some(fit) = canvas_fit_for_node(raw_node)? {
+            if let Some(fit) = fit {
                 canvas_fits.insert(node.id, fit);
             }
             tree.nodes.push(node);
@@ -6853,7 +6877,8 @@ impl LivePythonPane {
         let Some(mut check) = self.list_action_checks.remove(&serial) else { return };
         let event = message.get("tree").filter(|tree| !tree.is_null())
             .ok_or_else(|| "the guest could not provide the list action view".to_owned())
-            .and_then(|tree| decode_python_ui_tree_value(tree).map_err(|error| error.to_string()))
+            .and_then(|tree| decode_python_ui_tree_value(tree)
+                .map_err(|error| report_ui_decode_error(&self.plugin_id, error).to_string()))
             .and_then(|tree| check.target.resolve(&tree.tree, self.epoch).map_err(|error| error.to_string()))
             .and_then(|event| encode_ui_action(&event, "ui_action").map_err(|error| error.to_string()));
         if let Err(error) = self.runtime.send(&json!({
@@ -9028,32 +9053,23 @@ pub fn decode_ui_tree(json_text: &str) -> Result<UiTree, WasmPythonError> {
     decode_python_ui_tree_value(&value).map(|decoded| decoded.tree)
 }
 
-fn decode_ui_tree_value(value: &Value) -> Result<UiTree, WasmPythonError> {
-    let root = required_u32(value, "root")?;
-    let nodes = value
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?
-        .iter()
-        .map(decode_indexed_node)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(UiTree { root, nodes })
-}
-
 fn decode_python_ui_tree_value(value: &Value) -> Result<PythonUiTree, WasmPythonError> {
-    let tree = decode_ui_tree_value(value)?;
-    validate_python_ui_tree(&tree)?;
-    let mut canvas_fits = HashMap::new();
-    for node in value
+    let root = required_u32(value, "root")?;
+    let raw_nodes = value
         .get("nodes")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(fit) = canvas_fit_for_node(node)? {
-            canvas_fits.insert(required_u32(node, "id")?, fit);
+        .ok_or_else(|| WasmPythonError::BridgeJson("ui tree missing nodes array".to_string()))?;
+    let mut nodes = Vec::with_capacity(raw_nodes.len());
+    let mut canvas_fits = HashMap::new();
+    for raw_node in raw_nodes {
+        let (node, fit) = decode_indexed_node(raw_node)?;
+        if let Some(fit) = fit {
+            canvas_fits.insert(node.id, fit);
         }
+        nodes.push(node);
     }
+    let tree = UiTree { root, nodes };
+    validate_python_ui_tree(&tree)?;
     Ok(PythonUiTree { tree, canvas_fits })
 }
 
@@ -9062,33 +9078,6 @@ fn decode_python_ui_tree_value(value: &Value) -> Result<PythonUiTree, WasmPython
 /// frame instead of letting the renderer silently skip missing nodes.
 fn validate_python_ui_tree(tree: &UiTree) -> Result<(), WasmPythonError> {
     admission::admit(tree).map_err(WasmPythonError::BridgeJson)
-}
-
-/// The `CanvasFit` an encoded node maps to, or `None` when it is not a canvas.
-/// Shared by the full decode and the delta full-node-replace path so both keep
-/// `canvas_fits` consistent.
-fn canvas_fit_for_node(
-    node: &Value,
-) -> Result<Option<super::wasm_render::CanvasFit>, WasmPythonError> {
-    let Some(data) = node.get("data") else {
-        return Ok(None);
-    };
-    if !matches!(
-        data.get("type").and_then(Value::as_str),
-        Some("Canvas" | "canvas")
-    ) {
-        return Ok(None);
-    }
-    let fit = match data.get("fit").and_then(Value::as_str).unwrap_or("fill") {
-        "fill" => super::wasm_render::CanvasFit::Fill,
-        "contain" => super::wasm_render::CanvasFit::Contain,
-        other => {
-            return Err(WasmPythonError::BridgeJson(format!(
-                "canvas fit must be 'fill' or 'contain', got {other:?}"
-            )))
-        }
-    };
-    Ok(Some(fit))
 }
 
 #[cfg(test)]
@@ -9159,44 +9148,183 @@ print(json.dumps({
     })
 }
 
-fn decode_indexed_node(value: &Value) -> Result<IndexedNode, WasmPythonError> {
+/// All lookups go through this reader, including optional fields that are absent.
+struct UiFields<'a> {
+    value: &'a Value,
+    read: std::cell::RefCell<Vec<&'static str>>,
+    error: std::cell::RefCell<Option<WasmPythonError>>,
+}
+
+impl<'a> UiFields<'a> {
+    fn new(value: &'a Value) -> Self {
+        Self {
+            value,
+            read: Default::default(),
+            error: Default::default(),
+        }
+    }
+
+    fn get(&self, field: &'static str) -> Option<&'a Value> {
+        self.read.borrow_mut().push(field);
+        self.value.get(field)
+    }
+
+    // Continue reading sibling fields after a validation error. finish()
+    // rejects the whole node before any of these placeholders can escape.
+    fn checked<T>(&self, result: Result<T, WasmPythonError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    fn node_type(&self) -> Result<&'a str, WasmPythonError> {
+        self.get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| WasmPythonError::BridgeJson("ui node missing string 'type'".to_string()))
+    }
+
+    fn u32(&self, field: &'static str) -> u32 {
+        self.checked(field_u32(self.get(field), field))
+            .unwrap_or_default()
+    }
+
+    fn optional_f32(&self, field: &'static str) -> Option<f32> {
+        self.checked(field_f32(self.get(field), field)).flatten()
+    }
+
+    fn f32_or(&self, field: &'static str, default: f32) -> f32 {
+        self.optional_f32(field).unwrap_or(default)
+    }
+
+    fn optional<T>(
+        &self,
+        field: &'static str,
+        decode: impl FnOnce(&'a Value) -> Result<T, WasmPythonError>,
+    ) -> Option<T> {
+        self.get(field)
+            .filter(|value| !value.is_null())
+            .and_then(|value| self.checked(decode(value)))
+    }
+
+    fn optional_str(&self, field: &'static str) -> Option<&'a str> {
+        self.optional(field, |value| {
+            value.as_str().ok_or_else(|| {
+                WasmPythonError::BridgeJson(format!("field '{field}' must be a string"))
+            })
+        })
+    }
+
+    fn str_or(&self, field: &'static str, default: &'a str) -> &'a str {
+        self.optional_str(field).unwrap_or(default)
+    }
+
+    fn optional_text(&self, field: &'static str) -> Option<String> {
+        self.optional_str(field).map(str::to_owned)
+    }
+
+    fn bool_or(&self, field: &'static str, default: bool) -> bool {
+        self.optional(field, |value| {
+            value.as_bool().ok_or_else(|| {
+                WasmPythonError::BridgeJson(format!("field '{field}' must be a boolean"))
+            })
+        })
+        .unwrap_or(default)
+    }
+
+    fn array_or_empty<T>(
+        &self,
+        field: &'static str,
+        decode: impl FnOnce(&[Value]) -> Result<Vec<T>, WasmPythonError>,
+    ) -> Vec<T> {
+        self.optional(field, |value| {
+            let items = value.as_array().ok_or_else(|| {
+                WasmPythonError::BridgeJson(format!("field '{field}' must be an array"))
+            })?;
+            decode(items)
+        })
+        .unwrap_or_default()
+    }
+
+    fn u32_list_or_empty(&self, field: &'static str) -> Vec<u32> {
+        self.array_or_empty(field, |items| decode_u32_list(items, field))
+    }
+
+    fn string_list_or_empty(&self, field: &'static str) -> Vec<String> {
+        self.array_or_empty(field, |items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        WasmPythonError::BridgeJson(format!("field '{field}' contains a non-string"))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn finish(&self, kind: &str) -> Result<(), WasmPythonError> {
+        let read = self.read.borrow();
+        let keys: Vec<_> = self
+            .value
+            .as_object()
+            .into_iter()
+            .flat_map(|object| object.keys())
+            .filter(|key| !read.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            self.error.borrow_mut().take().map_or(Ok(()), Err)
+        } else {
+            Err(WasmPythonError::UnreadUiKeys {
+                kind: kind.to_owned(),
+                keys,
+            })
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DecodedNodeData {
+    data: UiNodeData,
+    text_role: Option<super::wasm_render::TextRole>,
+    canvas_fit: Option<super::wasm_render::CanvasFit>,
+    is_card: bool,
+}
+
+fn decode_indexed_node(
+    value: &Value,
+) -> Result<(IndexedNode, Option<super::wasm_render::CanvasFit>), WasmPythonError> {
     let data = value
         .get("data")
         .ok_or_else(|| WasmPythonError::BridgeJson("indexed node missing data".to_string()))?;
     let raw_key = required_string(value, "key")?;
-    let kind = data.get("type").and_then(Value::as_str).unwrap_or("");
-    let is_card = matches!(kind, "Card" | "card")
-        || data.get("card").and_then(Value::as_bool).unwrap_or(false);
-    let text_role = if matches!(kind, "Text" | "text") {
-        decode_text_role(data)?
-    } else {
-        None
-    };
-    let key = if is_card {
-        if raw_key.starts_with(super::wasm_render::CARD_NODE_KEY_PREFIX) {
-            raw_key
-        } else {
-            format!("{}{raw_key}", super::wasm_render::CARD_NODE_KEY_PREFIX)
-        }
-    } else if let Some(role) = text_role {
+    let decoded = decode_node_data(data)?;
+    let prefix = super::wasm_render::CARD_NODE_KEY_PREFIX;
+    let key = if decoded.is_card && !raw_key.starts_with(prefix) {
+        format!("{prefix}{raw_key}")
+    } else if let Some(role) = decoded.text_role {
         role.key(&raw_key)
     } else {
         raw_key
     };
-    Ok(IndexedNode {
+    let node = IndexedNode {
         id: required_u32(value, "id")?,
         key,
-        data: decode_node_data(data)?,
-    })
+        data: decoded.data,
+    };
+    Ok((node, decoded.canvas_fit))
 }
 
 fn decode_text_role(
-    value: &Value,
+    color: &Value,
 ) -> Result<Option<super::wasm_render::TextRole>, WasmPythonError> {
     use super::wasm_render::TextRole;
-    match value.get("color") {
-        None | Some(Value::Null) if value.get("tone").and_then(Value::as_str) == Some("hint") => Ok(Some(TextRole::Muted)),
-        Some(Value::String(raw)) if !raw.is_empty() && !raw.starts_with('#') => {
+    match color {
+        Value::String(raw) if !raw.is_empty() && !raw.starts_with('#') => {
             TextRole::parse(raw).map(Some).ok_or_else(|| {
                 WasmPythonError::BridgeJson(format!(
                     "unknown text color '{raw}': expected semantic role or #rrggbb"
@@ -9207,127 +9335,138 @@ fn decode_text_role(
     }
 }
 
-fn decode_text_color(value: &Value) -> Result<Option<Color>, WasmPythonError> {
-    // Semantic roles are carried as renderer metadata, never baked into RGBA.
-    if decode_text_role(value)?.is_some() {
-        return Ok(None);
-    }
-    match value.get("color") {
+fn optional_ui_text(value: Option<&Value>, key: &str) -> Result<Option<String>, WasmPythonError> {
+    match value {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.is_empty() => Ok(None),
-        Some(other) => decode_color(other).map(Some),
+        Some(_) => field_string(value, key).map(Some),
     }
 }
 
-fn optional_ui_text(value: &Value, key: &str) -> Result<Option<String>, WasmPythonError> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => required_string(value, key).map(Some),
-    }
+fn decode_ui_actions(value: Option<&Value>, owner: &str) -> Result<Vec<Action>, WasmPythonError> {
+    let actions = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| WasmPythonError::BridgeJson(format!("{owner} requires an actions array")))?;
+    actions.iter().map(decode_ui_action).collect()
 }
 
-fn decode_ui_actions(value: &Value, owner: &str) -> Result<Vec<Action>, WasmPythonError> {
-    let actions = value.get("actions").and_then(Value::as_array).ok_or_else(|| {
-        WasmPythonError::BridgeJson(format!("{owner} requires an actions array"))
-    })?;
-    actions.iter().map(|action| {
-        Ok(Action {
-            id: required_string(action, "id")?,
-            label: required_string(action, "label")?,
-            unavailable_reason: optional_ui_text(action, "unavailable_reason")?,
-            selected_list: optional_ui_text(action, "selected_list")?,
-            selected_only: match action.get("selected_only") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err(WasmPythonError::BridgeJson("Action selected_only must be a boolean".into())),
-            },
-        })
-    }).collect()
-}
-
-fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
-    Ok(ViewRoot {
-        title: optional_ui_text(value, "title")?,
-        subtitle: optional_ui_text(value, "subtitle")?,
-        body: u32_list(value, "body")?,
-        detail: if value.get("detail").is_some() { u32_list(value, "detail")? } else { Vec::new() },
-        actions: decode_ui_actions(value, "ViewRoot")?,
-        on_find: optional_ui_text(value, "on_find")?,
+fn decode_ui_action(action: &Value) -> Result<Action, WasmPythonError> {
+    Ok(Action {
+        id: required_string(action, "id")?,
+        label: required_string(action, "label")?,
+        unavailable_reason: optional_ui_text(
+            action.get("unavailable_reason"),
+            "unavailable_reason",
+        )?,
+        selected_list: optional_ui_text(action.get("selected_list"), "selected_list")?,
+        selected_only: match action.get("selected_only") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => {
+                return Err(WasmPythonError::BridgeJson(
+                    "Action selected_only must be a boolean".into(),
+                ))
+            }
+        },
     })
+}
+
+fn decode_view_root(value: &UiFields) -> ViewRoot {
+    ViewRoot {
+        title: value.optional_text("title"),
+        subtitle: value.optional_text("subtitle"),
+        body: value.u32_list_or_empty("body"),
+        detail: value.u32_list_or_empty("detail"),
+        actions: value.array_or_empty("actions", |items| {
+            items.iter().map(decode_ui_action).collect()
+        }),
+        on_find: value.optional_text("on_find"),
+    }
 }
 
 fn decode_list_badges(item: &Value) -> Result<Vec<ListBadge>, WasmPythonError> {
     let Some(badges) = item.get("badges").filter(|badges| !badges.is_null()) else {
         return Ok(Vec::new());
     };
-    let badges = badges.as_array().ok_or_else(|| {
-        WasmPythonError::BridgeJson("ListItem badges must be an array".into())
-    })?;
-    badges.iter().map(|badge| Ok(ListBadge {
-        text: required_string(badge, "text")?,
-        color: decode_badge_color(&required_string(badge, "color")?)?,
-    })).collect()
+    let badges = badges
+        .as_array()
+        .ok_or_else(|| WasmPythonError::BridgeJson("ListItem badges must be an array".into()))?;
+    badges
+        .iter()
+        .map(|badge| {
+            Ok(ListBadge {
+                text: required_string(badge, "text")?,
+                color: decode_badge_color(&required_string(badge, "color")?)?,
+            })
+        })
+        .collect()
 }
 
 fn decode_folded(value: &Value, owner: &str) -> Result<bool, WasmPythonError> {
     match value.get("folded") {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(folded)) => Ok(*folded),
-        _ => Err(WasmPythonError::BridgeJson(format!("{owner} folded must be a boolean"))),
+        _ => Err(WasmPythonError::BridgeJson(format!(
+            "{owner} folded must be a boolean"
+        ))),
     }
 }
 
-fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
-    let items = value.get("items").and_then(Value::as_array).ok_or_else(|| {
-        WasmPythonError::BridgeJson("SelectList requires an items array".into())
-    })?;
-    let items = items.iter().map(|item| {
-        Ok(ListItem {
-            key: required_string(item, "key")?,
-            label: required_string(item, "label")?,
-            detail: optional_ui_text(item, "detail")?,
-            actions: decode_ui_actions(item, "ListItem")?,
-            status: optional_ui_text(item, "status")?
-                .map(|color| decode_badge_color(&color))
-                .transpose()?,
-            badges: decode_list_badges(item)?,
-            parent: optional_ui_text(item, "parent")?,
-            group: optional_ui_text(item, "group")?,
-            folded: decode_folded(item, "ListItem")?,
+fn decode_select_list(value: &UiFields) -> SelectList {
+    let items = value.array_or_empty("items", |items| {
+        items.iter().map(decode_select_list_item).collect()
+    });
+    let groups = value.array_or_empty("groups", |groups| {
+        groups.iter().map(decode_select_list_group).collect()
+    });
+    let initial_selection = value.optional_text("initial_selection");
+    let on_selection_change = value.optional_text("on_selection_change");
+    let shortcuts = value
+        .optional("shortcuts", |shortcuts| {
+            serde_json::from_value(shortcuts.clone()).map_err(|_| {
+                WasmPythonError::BridgeJson(
+                    "SelectList shortcuts must contain key and action ID pairs".into(),
+                )
+            })
         })
-    }).collect::<Result<Vec<_>, WasmPythonError>>()?;
-    let groups = match value.get("groups") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(groups) => groups.as_array().ok_or_else(|| {
-            WasmPythonError::BridgeJson("SelectList groups must be an array".into())
-        })?.iter().map(|group| Ok(ListGroup {
-            key: required_string(group, "key")?,
-            label: required_string(group, "label")?,
-            folded: decode_folded(group, "ListGroup")?,
-        })).collect::<Result<Vec<_>, WasmPythonError>>()?,
-    };
-    Ok(SelectList {
+        .unwrap_or_default();
+    SelectList {
         items,
         groups,
-        initial_selection: optional_ui_text(value, "initial_selection")?,
-        on_selection_change: optional_ui_text(value, "on_selection_change")?,
-        shortcuts: value.get("shortcuts").map(|shortcuts| {
-            serde_json::from_value(shortcuts.clone()).map_err(|_| {
-                WasmPythonError::BridgeJson("SelectList shortcuts must contain key and action ID pairs".into())
-            })
-        }).transpose()?.unwrap_or_default(),
+        initial_selection,
+        on_selection_change,
+        shortcuts,
+    }
+}
+
+fn decode_select_list_item(item: &Value) -> Result<ListItem, WasmPythonError> {
+    Ok(ListItem {
+        key: required_string(item, "key")?,
+        label: required_string(item, "label")?,
+        detail: optional_ui_text(item.get("detail"), "detail")?,
+        actions: decode_ui_actions(item.get("actions"), "ListItem")?,
+        status: optional_ui_text(item.get("status"), "status")?
+            .map(|color| decode_badge_color(&color))
+            .transpose()?,
+        badges: decode_list_badges(item)?,
+        parent: optional_ui_text(item.get("parent"), "parent")?,
+        group: optional_ui_text(item.get("group"), "group")?,
+        folded: decode_folded(item, "ListItem")?,
+    })
+}
+
+fn decode_select_list_group(group: &Value) -> Result<ListGroup, WasmPythonError> {
+    Ok(ListGroup {
+        key: required_string(group, "key")?,
+        label: required_string(group, "label")?,
+        folded: decode_folded(group, "ListGroup")?,
     })
 }
 
 fn decode_text_tone(
-    data: &Value,
+    tone: Option<&str>,
 ) -> Option<super::wasm_view::bindings::plexi::platform::types::TextTone> {
     use super::wasm_view::bindings::plexi::platform::types::TextTone;
-    // Preserve the existing color override and the legacy hint spelling.
-    if data.get("color").and_then(Value::as_str).is_some_and(|color| !color.is_empty()) {
-        return None;
-    }
-    Some(match data.get("tone")?.as_str()? {
+    Some(match tone? {
         "body" => TextTone::Body,
         "muted" => TextTone::Muted,
         "accent" => TextTone::Accent,
@@ -9338,276 +9477,214 @@ fn decode_text_tone(
     })
 }
 
-fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| WasmPythonError::BridgeJson("ui node missing string 'type'".to_string()))?;
-    match kind {
-        "Empty" => Ok(UiNodeData::Empty),
-        "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
-        "select_list" => Ok(UiNodeData::SelectList(decode_select_list(value)?)),
-        "Text" | "text" | "label" => Ok(UiNodeData::Text(TextNode {
-            text: required_string(value, "text")?,
-            tone: decode_text_tone(value),
-            size: optional_f32(value, "size")?.or(optional_f32(value, "font_size")?),
-            bold: value.get("bold").and_then(Value::as_bool).unwrap_or(false),
-            color: decode_text_color(value)?,
-            truncate: value
-                .get("truncate")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            align: decode_alignment(
-                value
-                    .get("align")
-                    .and_then(Value::as_str)
-                    .unwrap_or("start"),
-            )?,
-        })),
-        "SurfaceHeader" | "surface_header" | "surface-header" => {
-            Ok(UiNodeData::SurfaceHeader(SurfaceHeaderNode {
-                title: required_string(value, "title")?,
-                subtitle: value
-                    .get("subtitle")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            }))
+fn decode_node_data(value: &Value) -> Result<DecodedNodeData, WasmPythonError> {
+    decode_node_fields(&UiFields::new(value))
+}
+
+fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPythonError> {
+    let kind = value.node_type()?;
+    let mut text_role = None;
+    let mut canvas_fit = None;
+    let data = match kind {
+        "Empty" => UiNodeData::Empty,
+        "view_root" => UiNodeData::ViewRoot(decode_view_root(value)),
+        "select_list" => UiNodeData::SelectList(decode_select_list(value)),
+        "text" => {
+            use super::wasm_render::TextRole;
+            let tone = value.optional_str("tone");
+            let (color, role, tone) = value
+                .optional("color", |color| {
+                    let role = decode_text_role(color)?;
+                    let literal = if role.is_none() && color.as_str() != Some("") {
+                        Some(decode_color(color)?)
+                    } else {
+                        None
+                    };
+                    // A nonempty string color overrides the tone.
+                    let tone = match color.as_str() {
+                        Some(raw) if !raw.is_empty() => None,
+                        _ => decode_text_tone(tone),
+                    };
+                    Ok((literal, role, tone))
+                })
+                .unwrap_or_else(|| {
+                    let role = (tone == Some("hint")).then_some(TextRole::Muted);
+                    (None, role, decode_text_tone(tone))
+                });
+            text_role = role;
+            UiNodeData::Text(TextNode {
+                text: value.str_or("text", "").to_owned(),
+                tone,
+                size: value.optional_f32("size"),
+                bold: value.bool_or("bold", false),
+                color,
+                truncate: value.bool_or("truncate", false),
+                align: value
+                    .checked(decode_alignment(value.str_or("align", "start")))
+                    .unwrap_or(Alignment::Start),
+            })
         }
-        "FooterKeys" | "footer_keys" | "footer-keys" => {
-            Ok(UiNodeData::FooterKeys(FooterKeysNode {
-                entries: value
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        WasmPythonError::BridgeJson("missing array field 'entries'".to_string())
-                    })?
-                    .iter()
-                    .map(decode_footer_key_entry)
-                    .collect::<Result<Vec<_>, _>>()?,
-                divider: value
-                    .get("divider")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-            }))
-        }
-        "Pinned" | "pinned" => Ok(UiNodeData::Pinned(PinnedNode {
-            edge: decode_pinned_edge(
-                value
-                    .get("edge")
-                    .and_then(Value::as_str)
-                    .unwrap_or("bottom"),
-            )?,
-            child: required_u32(value, "child")?,
-        })),
-        "Markdown" | "markdown" => Ok(UiNodeData::Markdown(MarkdownNode {
-            text: required_string(value, "text")?,
-        })),
-        "Spinner" | "spinner" => Ok(UiNodeData::Spinner(SpinnerNode {
-            label: value
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        })),
-        "Column" | "column" => Ok(UiNodeData::Column(ColumnNode {
-            children: u32_list(value, "children")?,
+        "surface_header" => UiNodeData::SurfaceHeader(SurfaceHeaderNode {
+            title: value.str_or("title", "").to_owned(),
+            subtitle: value.str_or("subtitle", "").to_owned(),
+        }),
+        "footer_keys" => UiNodeData::FooterKeys(FooterKeysNode {
+            entries: value.array_or_empty("entries", |entries| {
+                entries.iter().map(decode_footer_key_entry).collect()
+            }),
+            divider: value.bool_or("divider", true),
+        }),
+        "pinned" => UiNodeData::Pinned(PinnedNode {
+            edge: value
+                .checked(decode_pinned_edge(value.str_or("edge", "bottom")))
+                .unwrap_or(PinnedEdge::Bottom),
+            child: value.u32("child"),
+        }),
+        "markdown" => UiNodeData::Markdown(MarkdownNode {
+            text: value.str_or("text", "").to_owned(),
+        }),
+        "spinner" => UiNodeData::Spinner(SpinnerNode {
+            label: value.str_or("label", "").to_owned(),
+        }),
+        "column" => UiNodeData::Column(ColumnNode {
+            children: value.u32_list_or_empty("children"),
             // Default inter-child spacing when the plugin declares none. Absence
             // means "use the good default"; an explicit `gap: 0.0` still wins
             // and packs children flush (stint 0445).
-            gap: optional_f32(value, "gap")?.unwrap_or(crate::ui::style::SPACE_MD),
-            align: decode_alignment(
-                value
-                    .get("align")
-                    .and_then(Value::as_str)
-                    .unwrap_or("start"),
-            )?,
-            justify: decode_justify(value)?,
-            grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "Table" | "table" | "DataTable" | "data_table" => {
-            reject_pre_row_fields(value, "Table", PRE_ROW_STATE_FIELDS)?;
-            reject_pre_row_fields(value, "Table", &["children"])?;
-            Ok(UiNodeData::Table(TableNode {
-                columns: string_list(value, "columns")?,
-                rows: row_ids(value, "Table")?,
-            }))
-        }
-        "TableRow" | "table_row" | "table-row" => Ok(UiNodeData::TableRow(TableRowNode {
-            cells: string_list(value, "cells")?,
-            selected: value
-                .get("selected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            gap: value.f32_or("gap", crate::ui::style::SPACE_MD),
+            align: value
+                .checked(decode_alignment(value.str_or("align", "start")))
+                .unwrap_or(Alignment::Start),
+            justify: value
+                .checked(decode_justify(value.str_or("justify", "start")))
+                .unwrap_or(Justify::Start),
+            grow: value.bool_or("grow", false),
+        }),
+        "table" => UiNodeData::Table(TableNode {
+            columns: value.string_list_or_empty("columns"),
+            rows: value.array_or_empty("rows", decode_table_rows),
+        }),
+        "table_row" => UiNodeData::TableRow(TableRowNode {
+            cells: value.string_list_or_empty("cells"),
+            selected: value.bool_or("selected", false),
             on_select: row_action(value),
-        })),
-        "ListItem" | "list_item" | "list-item" => Ok(UiNodeData::ListItem(ListItemNode {
-            child: required_u32(value, "child")?,
-            selected: value
-                .get("selected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+        }),
+        "list_item" => UiNodeData::ListItem(ListItemNode {
+            child: value.u32("child"),
+            selected: value.bool_or("selected", false),
             on_select: row_action(value),
-        })),
-        "Button" | "button" => Ok(UiNodeData::Button(ButtonNode {
-            label: required_string(value, "label")?,
-            on_click: required_string(value, "on_click")?,
-            style: decode_button_style(
-                value
-                    .get("style")
-                    .and_then(Value::as_str)
-                    .unwrap_or("secondary"),
-            )?,
-            disabled: value
-                .get("disabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            selected: value
-                .get("selected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })),
-        "TextInput" | "text_input" | "text-input" => Ok(UiNodeData::TextInput(TextInputNode {
-            value: value
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            placeholder: value
-                .get("placeholder")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            on_change: value
-                .get("on_change")
-                .or_else(|| value.get("on-change"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            on_submit: value
-                .get("on_submit")
-                .or_else(|| value.get("on-submit"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            password: value
-                .get("password")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            autofocus: value
-                .get("autofocus")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            multiline: value
-                .get("multiline")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            on_cancel: optional_ui_text(value, "on_cancel")?,
-        })),
-        "Row" | "row" => Ok(UiNodeData::Row(RowNode {
-            children: u32_list(value, "children")?,
+        }),
+        "button" => UiNodeData::Button(ButtonNode {
+            label: value.str_or("label", "").to_owned(),
+            on_click: value.str_or("on_click", "").to_owned(),
+            style: value
+                .checked(decode_button_style(value.str_or("style", "secondary")))
+                .unwrap_or(ButtonStyle::Secondary),
+            disabled: value.bool_or("disabled", false),
+            selected: value.bool_or("selected", false),
+        }),
+        "TextInput" => UiNodeData::TextInput(TextInputNode {
+            value: value.str_or("value", "").to_owned(),
+            placeholder: value.str_or("placeholder", "").to_owned(),
+            on_change: value.str_or("on_change", "").to_owned(),
+            on_submit: value.str_or("on_submit", "").to_owned(),
+            password: value.bool_or("password", false),
+            autofocus: value.bool_or("autofocus", false),
+            multiline: value.bool_or("multiline", false),
+            on_cancel: value.optional_text("on_cancel"),
+        }),
+        "row" => UiNodeData::Row(RowNode {
+            children: value.u32_list_or_empty("children"),
             // Rows sit tighter than columns by default; absence uses the token,
             // an explicit `gap: 0.0` still packs children flush (stint 0445).
-            gap: optional_f32(value, "gap")?.unwrap_or(crate::ui::style::SPACE_SM),
+            gap: value.f32_or("gap", crate::ui::style::SPACE_SM),
             // `align` is the cross axis. A row that does not say centers its
             // children vertically, which is what every row did before the
             // renderer read the field.
-            align: decode_alignment(
-                value
-                    .get("align")
-                    .and_then(Value::as_str)
-                    .unwrap_or("center"),
-            )?,
-            justify: decode_justify(value)?,
-            grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "Divider" | "divider" => Ok(UiNodeData::Divider),
-        "Space" | "spacer" => Ok(UiNodeData::Space(SpaceNode {
-            size: optional_f32(value, "size")?.unwrap_or(0.0),
-            grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "ProgressBar" | "progress_bar" | "progress-bar" => {
-            Ok(UiNodeData::ProgressBar(ProgressBarNode {
-                value: optional_f32(value, "value")?.unwrap_or(0.0),
-                max: optional_f32(value, "max")?.unwrap_or(1.0),
-                color: None,
-                label: value
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            }))
-        }
-        "Badge" | "badge" => Ok(UiNodeData::Badge(
+            align: value
+                .checked(decode_alignment(value.str_or("align", "center")))
+                .unwrap_or(Alignment::Center),
+            justify: value
+                .checked(decode_justify(value.str_or("justify", "start")))
+                .unwrap_or(Justify::Start),
+            grow: value.bool_or("grow", false),
+        }),
+        "divider" => UiNodeData::Divider,
+        "spacer" => UiNodeData::Space(SpaceNode {
+            size: value.f32_or("size", 0.0),
+            grow: value.bool_or("grow", false),
+        }),
+        "progress-bar" => UiNodeData::ProgressBar(ProgressBarNode {
+            value: value.f32_or("value", 0.0),
+            max: value.f32_or("max", 1.0),
+            color: None,
+            label: value.optional_text("label"),
+        }),
+        "badge" => UiNodeData::Badge(
             super::wasm_view::bindings::plexi::platform::types::BadgeNode {
-                text: value
-                    .get("text")
-                    .or_else(|| value.get("label"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or_else(|| {
-                        WasmPythonError::BridgeJson("missing string field 'text'".to_string())
-                    })?,
-                color: decode_badge_color(
-                    value
-                        .get("color")
-                        .and_then(Value::as_str)
-                        .unwrap_or("neutral"),
-                )?,
+                text: value.str_or("text", "").to_owned(),
+                color: value
+                    .checked(decode_badge_color(value.str_or("color", "neutral")))
+                    .unwrap_or(BadgeColor::Neutral),
             },
-        )),
-        "ListView" | "list_view" | "list-view" => {
-            reject_pre_row_fields(value, "ListView", PRE_ROW_STATE_FIELDS)?;
-            Ok(UiNodeData::ListView(ListNode {
-                items: u32_list(value, "items")?,
-            }))
+        ),
+        "list_view" => UiNodeData::ListView(ListNode {
+            items: value.u32_list_or_empty("items"),
+        }),
+        "scroll" => UiNodeData::Scroll(ScrollNode {
+            child: value.u32("child"),
+            horizontal: value.bool_or("horizontal", false),
+        }),
+        "padding" => UiNodeData::Padding(PaddingNode {
+            child: value.u32("child"),
+            top: value.f32_or("top", 0.0),
+            right: value.f32_or("right", 0.0),
+            bottom: value.f32_or("bottom", 0.0),
+            left: value.f32_or("left", 0.0),
+        }),
+        "card" => {
+            let pad = value.f32_or("padding", crate::ui::style::SPACE_MD);
+            UiNodeData::Padding(PaddingNode {
+                child: value.u32("child"),
+                top: pad,
+                right: pad,
+                bottom: pad,
+                left: pad,
+            })
         }
-        "Scroll" | "scroll" => Ok(UiNodeData::Scroll(ScrollNode {
-            child: required_u32(value, "child")?,
-            horizontal: value
-                .get("horizontal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })),
-        "Padding" | "padding" => {
-            let pad = optional_f32(value, "padding")?.unwrap_or(0.0);
-            Ok(UiNodeData::Padding(PaddingNode {
-                child: required_u32(value, "child")?,
-                top: optional_f32(value, "top")?.unwrap_or(pad),
-                right: optional_f32(value, "right")?.unwrap_or(pad),
-                bottom: optional_f32(value, "bottom")?.unwrap_or(pad),
-                left: optional_f32(value, "left")?.unwrap_or(pad),
-            }))
+        "canvas" => {
+            use super::wasm_render::CanvasFit;
+            canvas_fit = value.checked(
+                match value.str_or("fit", "fill") {
+                    "fill" => Ok(CanvasFit::Fill),
+                    "contain" => Ok(CanvasFit::Contain),
+                    other => Err(WasmPythonError::BridgeJson(format!(
+                        "canvas fit must be 'fill' or 'contain', got {other:?}"
+                    ))),
+                },
+            );
+            UiNodeData::Canvas(CanvasNode {
+                width: value.f32_or("width", 640.0),
+                height: value.f32_or("height", 360.0),
+                grow: value.bool_or("grow", true),
+                commands: value.array_or_empty("commands", |commands| {
+                    commands.iter().map(decode_canvas_command).collect()
+                }),
+            })
         }
-        "Card" | "card" => {
-            let pad = optional_f32(value, "padding")?.unwrap_or(crate::ui::style::SPACE_MD);
-            Ok(UiNodeData::Padding(PaddingNode {
-                child: required_u32(value, "child")?,
-                top: optional_f32(value, "top")?.unwrap_or(pad),
-                right: optional_f32(value, "right")?.unwrap_or(pad),
-                bottom: optional_f32(value, "bottom")?.unwrap_or(pad),
-                left: optional_f32(value, "left")?.unwrap_or(pad),
-            }))
+        other => {
+            return Err(WasmPythonError::BridgeJson(format!(
+                "unsupported CPython-WASM UINode type: {other}"
+            )))
         }
-        "Canvas" | "canvas" => Ok(UiNodeData::Canvas(CanvasNode {
-            width: optional_f32(value, "width")?.unwrap_or(640.0),
-            height: optional_f32(value, "height")?.unwrap_or(360.0),
-            grow: value.get("grow").and_then(Value::as_bool).unwrap_or(true),
-            commands: canvas_commands(value, "commands")?,
-        })),
-        other => Err(WasmPythonError::BridgeJson(format!(
-            "unsupported CPython-WASM UINode type: {other}"
-        ))),
-    }
-}
-
-fn canvas_commands(value: &Value, field: &str) -> Result<Vec<CanvasCommand>, WasmPythonError> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing array field '{field}'")))?
-        .iter()
-        .map(decode_canvas_command)
-        .collect()
+    };
+    value.finish(kind)?;
+    Ok(DecodedNodeData {
+        data,
+        text_role,
+        canvas_fit,
+        is_card: kind == "card",
+    })
 }
 
 fn decode_canvas_command(value: &Value) -> Result<CanvasCommand, WasmPythonError> {
@@ -9697,14 +9774,14 @@ fn decode_hex_color(hex: &str) -> Result<Color, WasmPythonError> {
         u8::from_str_radix(s, 16)
             .map_err(|e| WasmPythonError::BridgeJson(format!("invalid color '{hex}': {e}")))
     };
-    match value.len() {
-        6 => Ok(Color {
+    match (value.is_ascii(), value.len()) {
+        (true, 6) => Ok(Color {
             r: parse(&value[0..2])?,
             g: parse(&value[2..4])?,
             b: parse(&value[4..6])?,
             a: 255,
         }),
-        8 => Ok(Color {
+        (true, 8) => Ok(Color {
             r: parse(&value[0..2])?,
             g: parse(&value[2..4])?,
             b: parse(&value[4..6])?,
@@ -9747,16 +9824,22 @@ fn decode_tool_decl(value: &Value) -> Result<ToolDecl, WasmPythonError> {
 }
 
 fn required_string(value: &Value, field: &str) -> Result<String, WasmPythonError> {
+    field_string(value.get(field), field)
+}
+
+fn field_string(value: Option<&Value>, field: &str) -> Result<String, WasmPythonError> {
     value
-        .get(field)
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing string field '{field}'")))
 }
 
 fn required_u32(value: &Value, field: &str) -> Result<u32, WasmPythonError> {
+    field_u32(value.get(field), field)
+}
+
+fn field_u32(value: Option<&Value>, field: &str) -> Result<u32, WasmPythonError> {
     let n = value
-        .get(field)
         .and_then(Value::as_u64)
         .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing u32 field '{field}'")))?;
     u32::try_from(n)
@@ -9773,7 +9856,11 @@ fn required_u8(value: &Value, field: &str) -> Result<u8, WasmPythonError> {
 }
 
 fn optional_f32(value: &Value, field: &str) -> Result<Option<f32>, WasmPythonError> {
-    match value.get(field) {
+    field_f32(value.get(field), field)
+}
+
+fn field_f32(value: Option<&Value>, field: &str) -> Result<Option<f32>, WasmPythonError> {
+    match value {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_f64()
@@ -9863,72 +9950,29 @@ fn headers_field(value: &Value, field: &str) -> Result<Vec<(String, String)>, Wa
     }
 }
 
-/// Every spelling the pre-0.4 decoder read row state from on a `ListView` or
-/// `DataTable` parent. A stale SDK sending any of them must fail, not decode
-/// into a list that silently drops selection.
-const PRE_ROW_STATE_FIELDS: &[&str] = &["selected", "selected_idx", "on_select", "on-select"];
-
-/// A list or table that still carries row state on itself is the pre-0.4
-/// shape: selection and the action now live on each row node. Refuse it by
-/// name instead of guessing, so a stale SDK fails loudly at decode.
-fn reject_pre_row_fields(
-    value: &Value,
-    kind: &str,
-    fields: &[&str],
-) -> Result<(), WasmPythonError> {
-    match fields.iter().find(|field| value.get(**field).is_some()) {
-        Some(field) => Err(WasmPythonError::BridgeJson(format!(
-            "{kind} field '{field}' is the pre-0.4 shape: row state and actions now live on \
-             each ListItem/TableRow node; update plexi_sdk"
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// A table's `rows` are `TableRow` node ids. Cell arrays are the pre-0.4
 /// `DataTable` blob and are refused by field name.
-fn row_ids(value: &Value, kind: &str) -> Result<Vec<u32>, WasmPythonError> {
-    let legacy = value
-        .get("rows")
-        .and_then(Value::as_array)
-        .is_some_and(|rows| rows.iter().any(Value::is_array));
-    if legacy {
-        return Err(WasmPythonError::BridgeJson(format!(
-            "{kind} field 'rows' holds cell arrays, the pre-0.4 DataTable shape: rows are now \
+fn decode_table_rows(rows: &[Value]) -> Result<Vec<u32>, WasmPythonError> {
+    if rows.iter().any(Value::is_array) {
+        return Err(WasmPythonError::BridgeJson(
+            "Table field 'rows' holds cell arrays, the pre-0.4 DataTable shape: rows are now \
              TableRow node ids; update plexi_sdk"
-        )));
+                .into(),
+        ));
     }
-    u32_list(value, "rows")
+    decode_u32_list(rows, "rows")
 }
 
 /// A row's complete action, as the SDK wrote it. Empty means none.
-fn row_action(value: &Value) -> Option<String> {
+fn row_action(value: &UiFields<'_>) -> Option<String> {
     value
-        .get("on_select")
-        .and_then(Value::as_str)
+        .optional_str("on_select")
         .filter(|action| !action.is_empty())
-        .map(str::to_string)
+        .map(str::to_owned)
 }
 
-fn string_list(value: &Value, field: &str) -> Result<Vec<String>, WasmPythonError> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing array field '{field}'")))?
-        .iter()
-        .map(|item| {
-            item.as_str().map(str::to_string).ok_or_else(|| {
-                WasmPythonError::BridgeJson(format!("field '{field}' contains a non-string"))
-            })
-        })
-        .collect()
-}
-
-fn u32_list(value: &Value, field: &str) -> Result<Vec<u32>, WasmPythonError> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing array field '{field}'")))?
+fn decode_u32_list(items: &[Value], field: &str) -> Result<Vec<u32>, WasmPythonError> {
+    items
         .iter()
         .map(|item| {
             let n = item.as_u64().ok_or_else(|| {
@@ -9954,21 +9998,15 @@ fn decode_alignment(value: &str) -> Result<Alignment, WasmPythonError> {
 
 /// A row's or column's `justify`: main-axis placement. Absent is `start`,
 /// which places children as rows and columns always have.
-fn decode_justify(node: &Value) -> Result<Justify, WasmPythonError> {
+fn decode_justify(value: &str) -> Result<Justify, WasmPythonError> {
     const ACCEPTED: &str = "start, center, end, space-between";
-    match node.get("justify") {
-        None | Some(Value::Null) => Ok(Justify::Start),
-        Some(Value::String(value)) => match value.as_str() {
-            "start" => Ok(Justify::Start),
-            "center" => Ok(Justify::Center),
-            "end" => Ok(Justify::End),
-            "space-between" => Ok(Justify::SpaceBetween),
-            other => Err(WasmPythonError::BridgeJson(format!(
-                "unknown justify {other:?}; accepted: {ACCEPTED}"
-            ))),
-        },
-        Some(other) => Err(WasmPythonError::BridgeJson(format!(
-            "justify must be a string ({ACCEPTED}), got {other}"
+    match value {
+        "start" => Ok(Justify::Start),
+        "center" => Ok(Justify::Center),
+        "end" => Ok(Justify::End),
+        "space-between" => Ok(Justify::SpaceBetween),
+        other => Err(WasmPythonError::BridgeJson(format!(
+            "unknown justify {other:?}; accepted: {ACCEPTED}"
         ))),
     }
 }
@@ -12657,6 +12695,93 @@ mod tests {
             .contains("unsupported CPython-WASM UINode type: Accordion"));
     }
 
+    #[test]
+    fn sdk_node_rejects_an_unread_key() {
+        let error = decode_node_data(&json!({
+            "type": "TextInput",
+            "multline": true,
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("TextInput"), "{error}");
+        assert!(error.contains("multline"), "{error}");
+    }
+
+    #[test]
+    fn raw_button_defaults_to_no_click_action() {
+        let node =
+            decode_node_data(&json!({"type": "button", "label": "Disabled", "disabled": true}))
+                .expect("a disabled button can omit its action");
+        let UiNodeData::Button(button) = node.data else {
+            panic!("expected button");
+        };
+        assert!(button.disabled);
+        assert!(button.on_click.is_empty());
+    }
+
+    #[test]
+    fn raw_column_defaults_to_empty_children() {
+        let node = decode_node_data(&json!({"type": "column"})).expect("an empty column is valid");
+        let UiNodeData::Column(column) = node.data else {
+            panic!("expected column");
+        };
+        assert!(column.children.is_empty());
+    }
+
+    #[test]
+    fn sdk_node_rejects_non_ascii_hex_colors_without_panicking() {
+        for color in ["#aé000", "#aé00000"] {
+            let error = decode_node_data(&json!({"type": "text", "text": "Color", "color": color}))
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid color"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unread_ui_keys_are_logged_for_full_and_delta_updates() {
+        let logs = crate::testing::test_log::capture();
+        let node = json!({"id": 0, "key": "0", "data": {"type": "markdown", "txet": "Hello"}});
+        let mut admitted = None;
+        let result = decode_full_tree(
+            "typo-probe",
+            &json!({"tree": {"root": 0, "nodes": [node.clone()]}}),
+            Default::default(),
+            0,
+            &mut admitted,
+        );
+        assert!(
+            matches!(result, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("markdown") && reason.contains("txet"))
+        );
+        assert!(admitted.is_none());
+
+        let base = decode_python_ui_tree_value(&json!({
+            "root": 0, "nodes": [{"id": 0, "key": "0", "data": {"type": "TextInput"}}],
+        }))
+        .expect("valid base");
+        let result = decode_tree_delta(
+            "typo-probe",
+            &json!({"changed": [node]}),
+            Default::default(),
+            0,
+            &Some(Arc::new(base)),
+        );
+        assert!(
+            matches!(result, Err(reason) if reason.contains("markdown") && reason.contains("txet"))
+        );
+        assert_eq!(
+            logs.records()
+                .iter()
+                .filter(|(level, message)| {
+                    *level == log::Level::Info
+                        && ["typo-probe", "markdown", "txet"]
+                            .iter()
+                            .all(|part| message.contains(part))
+                })
+                .count(),
+            2,
+        );
+    }
+
     // Stint 0445: good-by-default inter-child spacing. When a plugin declares no
     // `gap`, the decoder fills in the design-token default; an explicit value
     // (including `0.0`, meaning "pack flush") always wins over the default.
@@ -12664,7 +12789,7 @@ mod tests {
     fn container_gap_defaults_when_unset_and_explicit_value_wins() {
         let col_default =
             decode_node_data(&json!({"type": "column", "children": []})).expect("decode column");
-        let UiNodeData::Column(c) = col_default else {
+        let UiNodeData::Column(c) = col_default.data else {
             panic!("expected column");
         };
         assert_eq!(
@@ -12675,7 +12800,7 @@ mod tests {
 
         let row_default =
             decode_node_data(&json!({"type": "row", "children": []})).expect("decode row");
-        let UiNodeData::Row(r) = row_default else {
+        let UiNodeData::Row(r) = row_default.data else {
             panic!("expected row");
         };
         assert_eq!(
@@ -12691,14 +12816,14 @@ mod tests {
 
         let col_zero = decode_node_data(&json!({"type": "column", "children": [], "gap": 0.0}))
             .expect("decode column");
-        let UiNodeData::Column(c) = col_zero else {
+        let UiNodeData::Column(c) = col_zero.data else {
             panic!("expected column");
         };
         assert_eq!(c.gap, 0.0, "an explicit gap=0 must pack children flush");
 
         let row_explicit = decode_node_data(&json!({"type": "row", "children": [], "gap": 20.0}))
             .expect("decode row");
-        let UiNodeData::Row(r) = row_explicit else {
+        let UiNodeData::Row(r) = row_explicit.data else {
             panic!("expected row");
         };
         assert_eq!(r.gap, 20.0, "an explicit row gap must be honored verbatim");
@@ -12772,7 +12897,7 @@ mod tests {
         let frame_id = scheduler.poll_render(now).expect("first frame");
         let pending_tree = decode_python_ui_tree_value(
             &serde_json::from_str(
-                r#"{"root":0,"nodes":[{"id":0,"key":"0","data":{"type":"Text","text":"new"}}]}"#,
+                r#"{"root":0,"nodes":[{"id":0,"key":"0","data":{"type":"text","text":"new"}}]}"#,
             )
             .expect("valid JSON"),
         )
@@ -13599,7 +13724,8 @@ mod tests {
             .iter()
             .find(|message| message.get("type") == Some(&json!("component_tree")))
             .and_then(|message| message.get("tree"))
-            .and_then(|tree| decode_ui_tree_value(tree).ok())
+            .and_then(|tree| decode_python_ui_tree_value(tree).ok())
+            .map(|decoded| decoded.tree)
             .expect("decoded runtime tree");
         assert!(tree.nodes.iter().any(|node| matches!(
             node.data,
@@ -15820,7 +15946,7 @@ default = true
             r#"{
                 "root":0,
                 "nodes":[
-                    {"id":0,"key":"0","data":{"type":"Text","text":"ok","bold":true,"align":"center"}}
+                    {"id":0,"key":"0","data":{"type":"text","text":"ok","bold":true,"align":"center"}}
                 ]
             }"#,
         )
@@ -15838,7 +15964,7 @@ default = true
             r#"{
                 "root":0,
                 "nodes":[
-                    {"id":0,"key":"0","data":{"type":"Text","text":"ok","size":null}}
+                    {"id":0,"key":"0","data":{"type":"text","text":"ok","size":null}}
                 ]
             }"#,
         )
@@ -15856,11 +15982,11 @@ default = true
             r#"{
                 "root":0,
                 "nodes":[
-                    {"id":0,"key":"0","data":{"type":"Column","children":[1,2,3,4],"gap":4.0}},
+                    {"id":0,"key":"0","data":{"type":"column","children":[1,2,3,4],"gap":4.0}},
                     {"id":1,"key":"0/input","data":{"type":"TextInput","value":"draft","placeholder":"New item","on_change":"draft","on_submit":"submit"}},
-                    {"id":2,"key":"0/item","data":{"type":"Text","text":"Write tests"}},
-                    {"id":3,"key":"0/list","data":{"type":"ListView","items":[2]}},
-                    {"id":4,"key":"0/progress","data":{"type":"ProgressBar","value":3.0,"max":5.0,"label":"3 / 5"}}
+                    {"id":2,"key":"0/item","data":{"type":"text","text":"Write tests"}},
+                    {"id":3,"key":"0/list","data":{"type":"list_view","items":[2]}},
+                    {"id":4,"key":"0/progress","data":{"type":"progress-bar","value":3.0,"max":5.0,"label":"3 / 5"}}
                 ]
             }"#,
         )
@@ -15880,7 +16006,7 @@ default = true
             r#"{
                 "root":0,
                 "nodes":[
-                    {"id":0,"key":"0","data":{"type":"Column","children":[1,2],"gap":4.0}},
+                    {"id":0,"key":"0","data":{"type":"column","children":[1,2],"gap":4.0}},
                     {"id":1,"key":"0/a","data":{"type":"TextInput","value":"","placeholder":"p","autofocus":true}},
                     {"id":2,"key":"0/b","data":{"type":"TextInput","value":"","placeholder":"p"}}
                 ]
@@ -15903,7 +16029,7 @@ default = true
                 "root":0,
                 "nodes":[
                     {"id":0,"key":"0","data":{
-                        "type":"Canvas",
+                        "type":"canvas",
                         "width":320.0,
                         "height":180.0,
                         "grow":true,
@@ -15941,8 +16067,8 @@ default = true
     const FULL_TREE_JSON: &str = r##"{
         "root": 0,
         "nodes": [
-            {"id":0,"key":"0","data":{"type":"Column","children":[1,2],"align":"start","grow":false}},
-            {"id":1,"key":"0/0","data":{"type":"Text","text":"score=0"}},
+            {"id":0,"key":"0","data":{"type":"column","children":[1,2],"align":"start","grow":false}},
+            {"id":1,"key":"0/0","data":{"type":"text","text":"score=0"}},
             {"id":2,"key":"0/1","data":{"type":"canvas","width":640.0,"height":360.0,"grow":true,"fit":"fill","commands":[
                 {"type":"rect","x":0.0,"y":0.0,"w":640.0,"h":360.0,"fill":"#000000","radius":0.0},
                 {"type":"rect","x":0.0,"y":100.0,"w":20.0,"h":20.0,"fill":"#ff0000","radius":0.0}
@@ -15974,7 +16100,7 @@ default = true
         let full = |label, text| json!({"tree": {"root": 0, "nodes": [root(label), row(text)]}});
         let mut admitted = None;
         let valid = full("Restore", "Project notes".into());
-        decode_full_tree(&valid, Default::default(), 0, &mut admitted);
+        decode_full_tree("test-plugin", &valid, Default::default(), 0, &mut admitted);
         let base = admitted.as_ref().unwrap().clone();
         let long_label = "x".repeat(5 * 1024 * 1024);
         let patched = apply_tree_delta(&base, &[row(long_label.clone())], None, None)
@@ -15988,7 +16114,7 @@ default = true
             .err()
             .expect("validate the resulting tree after a delta");
         assert!(failure.to_string().contains("single-line label"));
-        let failure = decode_full_tree(&invalid, Default::default(), 0, &mut admitted);
+        let failure = decode_full_tree("test-plugin", &invalid, Default::default(), 0, &mut admitted);
         assert!(
             matches!(failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("single-line label"))
         );
@@ -16009,13 +16135,13 @@ default = true
         };
         let mut admitted = None;
         let at_cap = "x".repeat(admission::MAX_MARKDOWN_BYTES);
-        decode_full_tree(&full(at_cap), Default::default(), 0, &mut admitted);
+        decode_full_tree("test-plugin", &full(at_cap), Default::default(), 0, &mut admitted);
         let base = admitted
             .as_ref()
             .expect("a body at the cap is admitted")
             .clone();
         let over = "x".repeat(admission::MAX_MARKDOWN_BYTES + 1);
-        let failure = decode_full_tree(&full(over.clone()), Default::default(), 0, &mut admitted);
+        let failure = decode_full_tree("test-plugin", &full(over.clone()), Default::default(), 0, &mut admitted);
         assert!(
             matches!(&failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("Markdown text is")),
             "oversized markdown must be refused at admission"
@@ -16047,7 +16173,7 @@ default = true
         let base = decode_python_ui_tree_value(&encoded_value(FULL_TREE_JSON)).expect("base");
         // The text node (arena slot 1) changed to score=7: a full-node patch.
         let changed = [encoded_value(
-            r#"{"id":1,"key":"0/0","data":{"type":"Text","text":"score=7"}}"#,
+            r#"{"id":1,"key":"0/0","data":{"type":"text","text":"score=7"}}"#,
         )];
         let patched = apply_tree_delta(&base, &changed, None, None).expect("apply delta");
 
@@ -16097,16 +16223,16 @@ default = true
     fn keyed_delta_adds_removes_and_reorders_stable_nodes() {
         let base = decode_python_ui_tree_value(&encoded_value(r#"{
             "root":0,"nodes":[
-              {"id":0,"key":"0","data":{"type":"Column","children":[1,2],"align":"start","grow":false}},
-              {"id":1,"key":"0/@a","data":{"type":"Text","text":"a"}},
-              {"id":2,"key":"0/@b","data":{"type":"Text","text":"b"}}
+              {"id":0,"key":"0","data":{"type":"column","children":[1,2],"align":"start","grow":false}},
+              {"id":1,"key":"0/@a","data":{"type":"text","text":"a"}},
+              {"id":2,"key":"0/@b","data":{"type":"text","text":"b"}}
             ]
         }"#)).expect("base");
         let changed = [encoded_value(
-            r#"{"id":0,"key":"0","data":{"type":"Column","children":[3,1],"align":"start","grow":false}}"#,
+            r#"{"id":0,"key":"0","data":{"type":"column","children":[3,1],"align":"start","grow":false}}"#,
         )];
         let added = vec![encoded_value(
-            r#"{"id":3,"key":"0/@new","data":{"type":"Text","text":"new"}}"#,
+            r#"{"id":3,"key":"0/@new","data":{"type":"text","text":"new"}}"#,
         )];
         let removed = vec![json!(2)];
         let patched = apply_tree_delta(&base, &changed, Some(&added), Some(&removed))
@@ -16124,7 +16250,7 @@ default = true
     fn keyed_delta_duplicate_added_id_is_a_desync_error() {
         let base = decode_python_ui_tree_value(&encoded_value(FULL_TREE_JSON)).expect("base");
         let added = vec![encoded_value(
-            r#"{"id":1,"key":"duplicate","data":{"type":"Text","text":"x"}}"#,
+            r#"{"id":1,"key":"duplicate","data":{"type":"text","text":"x"}}"#,
         )];
         assert!(apply_tree_delta(&base, &[], Some(&added), None).is_err());
     }
@@ -16133,12 +16259,12 @@ default = true
     fn keyed_delta_with_dangling_child_is_a_desync_error() {
         let base = decode_python_ui_tree_value(&encoded_value(r#"{
             "root":0,"nodes":[
-              {"id":0,"key":"0","data":{"type":"Column","children":[1],"align":"start","grow":false}},
-              {"id":1,"key":"0/0","data":{"type":"Text","text":"a"}}
+              {"id":0,"key":"0","data":{"type":"column","children":[1],"align":"start","grow":false}},
+              {"id":1,"key":"0/0","data":{"type":"text","text":"a"}}
             ]
         }"#)).expect("base");
         let changed = [encoded_value(
-            r#"{"id":0,"key":"0","data":{"type":"Column","children":[1],"align":"start","grow":false}}"#,
+            r#"{"id":0,"key":"0","data":{"type":"column","children":[1],"align":"start","grow":false}}"#,
         )];
         let removed = vec![json!(1)];
         assert!(apply_tree_delta(&base, &changed, None, Some(&removed)).is_err());
@@ -16178,18 +16304,18 @@ default = true
                 Ok(_) => Some(format!("{path}: '{field}' decoded")),
                 Err(error) => {
                     let message = error.to_string();
-                    (!message.contains(&format!("'{field}'"))
-                        || !message.contains("update plexi_sdk"))
+                    (!message.contains(&format!("{field:?}"))
+                        && !message.contains(&format!("'{field}'")))
                     .then(|| format!("{path}: '{field}' wrong error: {message}"))
                 }
             }
         }
         let base = decode_python_ui_tree_value(&json!({"root": 0, "nodes": [
-            {"id": 0, "key": "0", "data": {"type": "Column", "children": [1, 3]}},
-            {"id": 1, "key": "0/0", "data": {"type": "ListView", "items": [2]}},
-            {"id": 2, "key": "0/0/0", "data": {"type": "ListItem", "child": 4, "selected": false, "on_select": "pick:0"}},
-            {"id": 3, "key": "0/1", "data": {"type": "Table", "columns": [], "rows": []}},
-            {"id": 4, "key": "0/0/0/0", "data": {"type": "Text", "text": "a"}}
+            {"id": 0, "key": "0", "data": {"type": "column", "children": [1, 3]}},
+            {"id": 1, "key": "0/0", "data": {"type": "list_view", "items": [2]}},
+            {"id": 2, "key": "0/0/0", "data": {"type": "list_item", "child": 4, "selected": false, "on_select": "pick:0"}},
+            {"id": 3, "key": "0/1", "data": {"type": "table", "columns": [], "rows": []}},
+            {"id": 4, "key": "0/0/0/0", "data": {"type": "text", "text": "a"}}
         ]}))
         .expect("current shape decodes");
         let with_alias = |mut data: Value, field: &str| {
@@ -16202,31 +16328,26 @@ default = true
             data
         };
         let mut cases = Vec::new();
-        // Spelled out, not read from `PRE_ROW_STATE_FIELDS`: the spellings the
-        // pre-0.4 decoder accepted (alpha 388606fc0 `decode_node_data` and
-        // `encode_table_node_key`).
         for field in ["selected", "selected_idx", "on_select", "on-select"] {
             cases.push((
                 1,
-                with_alias(json!({"type": "ListView", "items": [2]}), field),
+                with_alias(json!({"type": "list_view", "items": [2]}), field),
                 field,
             ));
-            for kind in ["Table", "DataTable"] {
-                cases.push((
-                    3,
-                    with_alias(json!({"type": kind, "columns": [], "rows": []}), field),
-                    field,
-                ));
-            }
+            cases.push((
+                3,
+                with_alias(json!({"type": "table", "columns": [], "rows": []}), field),
+                field,
+            ));
         }
         cases.push((
             3,
-            json!({"type": "DataTable", "columns": [], "rows": [["a"], ["b"]]}),
+            json!({"type": "table", "columns": [], "rows": [["a"], ["b"]]}),
             "rows",
         ));
         cases.push((
             3,
-            json!({"type": "Table", "columns": [], "rows": [], "children": []}),
+            json!({"type": "table", "columns": [], "rows": [], "children": []}),
             "children",
         ));
         let mut gaps = Vec::new();
@@ -16234,14 +16355,14 @@ default = true
             let kind = data["type"].as_str().unwrap_or_default().to_string();
             let node = json!({"id": id, "key": format!("0/{}", id / 2), "data": data});
             let full = json!({"root": 0, "nodes": [
-                {"id": 0, "key": "0", "data": {"type": "Column", "children": [id]}},
+                {"id": 0, "key": "0", "data": {"type": "column", "children": [id]}},
                 node.clone()
             ]});
             let full = if id == 1 {
                 let mut full = full;
                 full["nodes"].as_array_mut().unwrap().extend([
-                    json!({"id": 2, "key": "0/0/0", "data": {"type": "ListItem", "child": 4, "selected": false, "on_select": "pick:0"}}),
-                    json!({"id": 4, "key": "0/0/0/0", "data": {"type": "Text", "text": "a"}}),
+                    json!({"id": 2, "key": "0/0/0", "data": {"type": "list_item", "child": 4, "selected": false, "on_select": "pick:0"}}),
+                    json!({"id": 4, "key": "0/0/0/0", "data": {"type": "text", "text": "a"}}),
                 ]);
                 full
             } else {
@@ -16265,8 +16386,8 @@ default = true
     fn table_key_is_its_raw_identity() {
         let tree = decode_ui_tree(
             &json!({"root": 0, "nodes": [
-                {"id": 0, "key": "0/@table", "data": {"type": "Table", "columns": ["name"], "rows": [1]}},
-                {"id": 1, "key": "0/@table/0", "data": {"type": "TableRow", "cells": ["a"], "selected": true, "on_select": "pick:0"}}
+                {"id": 0, "key": "0/@table", "data": {"type": "table", "columns": ["name"], "rows": [1]}},
+                {"id": 1, "key": "0/@table/0", "data": {"type": "table_row", "cells": ["a"], "selected": true, "on_select": "pick:0"}}
             ]})
             .to_string(),
         )
@@ -16525,7 +16646,7 @@ default = true
         stdout.push_bytes(full.as_bytes());
         stdout.push_bytes(b"\n");
         stdout.push_bytes(
-            br#"{"type":"tree_delta","frame_id":2,"changed":[{"id":1,"key":"0/0","data":{"type":"Text","text":"score=7"}}]}"#,
+            br#"{"type":"tree_delta","frame_id":2,"changed":[{"id":1,"key":"0/0","data":{"type":"text","text":"score=7"}}]}"#,
         );
         stdout.push_bytes(b"\n");
 
@@ -16711,9 +16832,9 @@ default = true
             r##"{
                 "root":0,
                 "nodes":[
-                    {"id":0,"key":"0","data":{"type":"Column","children":[1,2],"gap":0.0}},
-                    {"id":1,"key":"0/title","data":{"type":"Text","text":"Balls"}},
-                    {"id":2,"key":"0/canvas","data":{"type":"Canvas","width":640.0,"height":360.0,"grow":true,"commands":[
+                    {"id":0,"key":"0","data":{"type":"column","children":[1,2],"gap":0.0}},
+                    {"id":1,"key":"0/title","data":{"type":"text","text":"Balls"}},
+                    {"id":2,"key":"0/canvas","data":{"type":"canvas","width":640.0,"height":360.0,"grow":true,"commands":[
                         {"type":"circle","x":41.0,"y":42.0,"radius":8.0,"fill":"#abcdef"}
                     ]}}
                 ]
@@ -17103,7 +17224,7 @@ default = true
     #[test]
     fn decode_text_node_preserves_color_truncate_align_and_hint_tone() {
         let hex_node = decode_node_data(&json!({
-            "type": "Text",
+            "type": "text",
             "text": "Alert",
             "size": 16.0,
             "bold": true,
@@ -17112,7 +17233,7 @@ default = true
             "align": "end",
         }))
         .expect("hex Text decodes");
-        match hex_node {
+        match hex_node.data {
             UiNodeData::Text(t) => {
                 assert_eq!(t.text, "Alert");
                 assert_eq!(t.size, Some(16.0));
@@ -17126,13 +17247,13 @@ default = true
         }
 
         let role_node = decode_node_data(&json!({
-            "type": "Text",
+            "type": "text",
             "text": "Accent role",
             "color": "accent",
             "align": "center",
         }))
         .expect("role Text decodes");
-        match role_node {
+        match role_node.data {
             UiNodeData::Text(t) => {
                 assert!(
                     t.color.is_none(),
@@ -17149,7 +17270,7 @@ default = true
             "tone": "hint",
         }))
         .expect("hint tone Text decodes");
-        match hint_node {
+        match hint_node.data {
             UiNodeData::Text(t) => {
                 assert!(t.color.is_none(), "hint tone must retain semantic intent");
             }
@@ -17157,7 +17278,7 @@ default = true
         }
 
         let err = decode_node_data(&json!({
-            "type": "Text",
+            "type": "text",
             "text": "Bad color",
             "color": "chartreuse",
         }))
@@ -17175,12 +17296,8 @@ default = true
                         "id": 0,
                         "key": "root-card",
                         "data": {
-                            "type": "Padding",
-                            "card": true,
-                            "top": 12.0,
-                            "right": 12.0,
-                            "bottom": 12.0,
-                            "left": 12.0,
+                            "type": "card",
+                            "padding": 12.0,
                             "child": 1
                         }
                     },
@@ -17188,7 +17305,7 @@ default = true
                         "id": 1,
                         "key": "tbl",
                         "data": {
-                            "type": "Table",
+                            "type": "table",
                             "columns": ["Host", "State"],
                             "rows": [2, 3]
                         }
@@ -17197,7 +17314,7 @@ default = true
                         "id": 2,
                         "key": "tbl/0",
                         "data": {
-                            "type": "TableRow",
+                            "type": "table_row",
                             "cells": ["alpha", "up"],
                             "selected": false,
                             "on_select": "pick_host:0"
@@ -17207,7 +17324,7 @@ default = true
                         "id": 3,
                         "key": "tbl/1",
                         "data": {
-                            "type": "TableRow",
+                            "type": "table_row",
                             "cells": ["beta", "idle"],
                             "selected": true,
                             "on_select": "pick_host:1"
@@ -17246,7 +17363,7 @@ mod text_role_tests {
     #[test]
     fn semantic_text_roles_survive_full_and_delta_frames() {
         let base = serde_json::json!({"root":0,"nodes":[
-            {"id":0,"key":"stable-label","data":{"type":"Text","text":"Description","tone":"hint"}}
+            {"id":0,"key":"stable-label","data":{"type":"text","text":"Description","tone":"hint"}}
         ]});
         let decoded = decode_python_ui_tree_value(&base).unwrap();
         assert_eq!(
@@ -17263,7 +17380,7 @@ mod text_role_tests {
             "#eeeeee",
         ] {
             let changed = serde_json::json!({"id":0,"key":"stable-label",
-                "data":{"type":"Text","text":"Description","color":color}});
+                "data":{"type":"text","text":"Description","color":color}});
             let patched =
                 apply_tree_delta(&decoded, std::slice::from_ref(&changed), None, None).unwrap();
             let full =

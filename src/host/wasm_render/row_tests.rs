@@ -251,10 +251,10 @@ fn list_row_without_handler_leaves_its_button_working_and_background_inert() {
 fn a_row_outside_its_container_still_delivers_its_own_action() {
     let tree = crate::host::wasm_python::decode_ui_tree(
         r#"{"root":0,"nodes":[
-            {"id":0,"key":"0","data":{"type":"Column","children":[1,3]}},
-            {"id":1,"key":"0/0","data":{"type":"ListItem","child":2,"selected":false,"on_select":"item"}},
-            {"id":2,"key":"0/0/0","data":{"type":"Text","text":"orphan item"}},
-            {"id":3,"key":"0/1","data":{"type":"TableRow","cells":["orphan row"],"selected":false,"on_select":"row"}}
+            {"id":0,"key":"0","data":{"type":"column","children":[1,3]}},
+            {"id":1,"key":"0/0","data":{"type":"list_item","child":2,"selected":false,"on_select":"item"}},
+            {"id":2,"key":"0/0/0","data":{"type":"text","text":"orphan item"}},
+            {"id":3,"key":"0/1","data":{"type":"table_row","cells":["orphan row"],"selected":false,"on_select":"row"}}
         ]}"#,
     )
     .expect("decode");
