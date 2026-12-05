@@ -192,17 +192,17 @@ pub(crate) enum SealReason {
 }
 
 impl SealReason {
-    /// What the pane's notice and every refusal from it say.
-    pub(crate) fn explanation(self) -> &'static str {
+    pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::OlderSave => "this pane was restored from an older save; open a new pane",
-            Self::UnreadableRecord => {
-                "this pane's saved permissions could not be read; open a new pane"
-            }
-            Self::Unestablished => {
-                "this pane's permissions were never established; open a new pane"
-            }
+            Self::OlderSave => "this pane was restored from an older save",
+            Self::UnreadableRecord => "this pane's saved permissions could not be read",
+            Self::Unestablished => "this pane's permissions were never established",
         }
+    }
+
+    /// The reason with the generic recovery instruction used in refusals.
+    pub(crate) fn explanation(self) -> String {
+        format!("{}; open a new pane", self.description())
     }
 }
 
