@@ -1811,8 +1811,8 @@ impl PlexiApp {
 
     /// Explicit activation of an attention item from the queue or Tree Atlas.
     ///
-    /// For asks, jumps to the source pane and opens the Decision Overlay if there are options.
-    /// For notices, opens the Decision Overlay in place.
+    /// For asks with options and notices, opens the Decision Overlay in place.
+    /// For optionless asks, jumps to the source pane.
     /// For results, navigates to the resolved destination (live parent, source pane,
     /// or result artifact) while leaving the child result reachable in the queue.
     pub fn activate_attention_bar(&mut self, bar: &QueueBar) -> AttentionDestination {
@@ -1826,9 +1826,6 @@ impl PlexiApp {
 
         match &dest {
             AttentionDestination::DecisionOverlay(ask_id) => {
-                if bar.category == QueueCategory::Ask && bar.pane_id != 0 {
-                    self.jump_to_pane_at_columns(bar.pane_id);
-                }
                 self.open_decision_overlay_for_ask(ask_id);
             }
             AttentionDestination::LiveParent(parent_id) => {
@@ -2499,7 +2496,7 @@ impl PlexiApp {
 
     /// Handle keyboard input when the Attention Queue list (`Cmd+I`) is open.
     /// Bars never answer inline (`a`/`d` do nothing); `j`/`k` move selection,
-    /// `Enter` jumps to the bar's pane (and opens Decision Overlay for asks),
+    /// `Enter` opens the selected item,
     /// `x` dismisses non-ask bars and questions with nothing to pick.
     pub(crate) fn handle_attention_queue_list_input(
         &mut self,
@@ -2770,7 +2767,7 @@ impl PlexiApp {
                             );
                             HintBar::new(&[
                                 HintGroup::alternatives(&[&["j"], &["k"]], "move"),
-                                HintGroup::new(&["Enter"], "jump"),
+                                HintGroup::new(&["Enter"], "open"),
                                 HintGroup::new(&["x"], "dismiss"),
                                 HintGroup::new(&["Esc"], "close"),
                             ])
@@ -4532,9 +4529,15 @@ mod tests {
         );
         assert!(bar.options.is_empty());
         assert_eq!(
-            h.app.activate_attention_bar(&bar),
+            h.app.resolve_attention_destination(&bar),
             AttentionDestination::SourcePane(pane_id)
         );
+        let other_pane = h.add_focused_terminal();
+        assert_eq!(h.app.active_focused_pane_id(), Some(other_pane));
+        h.frame(crate::app::key_str_to_egui_raw_input("cmd+i").unwrap());
+        h.frame(crate::app::key_str_to_egui_raw_input("enter").unwrap());
+        assert_eq!(h.app.active_focused_pane_id(), Some(pane_id));
+        assert!(h.app.attention_queue.decision_overlay.is_none());
         assert!(monitor
             .host_records()
             .question(&item.id)
@@ -6078,7 +6081,7 @@ mod tests {
             AttentionDestination::DecisionOverlay("ask-test".into())
         );
         h.app.activate_attention_bar(&bar_ask);
-        assert_eq!(h.app.active_focused_pane_id(), Some(p_ask));
+        assert_eq!(h.app.active_focused_pane_id(), Some(p_parent));
         assert!(h.app.attention_queue.decision_overlay.is_some());
         assert_eq!(
             h.app
@@ -6256,10 +6259,49 @@ mod tests {
         assert_background_pane_answer_keeps_key_until_release("2", b"2", true);
     }
 
+    #[test]
+    fn queue_ask_enter_answers_in_place() {
+        assert_background_pane_answer("enter", b"\r", false, |h| {
+            h.frame(crate::app::key_str_to_egui_raw_input("cmd+i").unwrap());
+            assert!(h.app.attention_queue.open);
+            h.frame(crate::app::key_str_to_egui_raw_input("enter").unwrap());
+        });
+    }
+
+    #[test]
+    fn queue_ask_click_answers_in_place() {
+        assert_background_pane_answer("2", b"2", false, |h| {
+            h.frame(crate::app::key_str_to_egui_raw_input("cmd+i").unwrap());
+            assert!(h.app.attention_queue.open);
+            h.run_frames(2);
+            let bar_id = h.app.attention_queue.selected_bar_id.as_ref().unwrap();
+            let row = h
+                .app
+                .ctx
+                .read_response(egui::Id::new(("queue_bar_activate", bar_id)))
+                .expect("rendered attention queue row");
+            h.frame(egui::RawInput {
+                events: BrokerDecision::click_events(row.rect.center()),
+                ..Default::default()
+            });
+        });
+    }
+
     fn assert_background_pane_answer_keeps_key_until_release(
         key: &str,
         terminal_bytes: &[u8],
         lose_focus_before_release: bool,
+    ) {
+        assert_background_pane_answer(key, terminal_bytes, lose_focus_before_release, |h| {
+            h.frame(crate::app::key_str_to_egui_raw_input("cmd+alt+b").unwrap());
+        });
+    }
+
+    fn assert_background_pane_answer(
+        key: &str,
+        terminal_bytes: &[u8],
+        lose_focus_before_release: bool,
+        open: impl FnOnce(&mut HostHarness),
     ) {
         let mut h = HostHarness::new();
         let focused = h.add_focused_terminal();
@@ -6289,14 +6331,19 @@ mod tests {
             assert_eq!(h.app.windows[win].zoomed_pane, Some(tile));
         };
         assert_location(&h);
-        h.frame(crate::app::key_str_to_egui_raw_input("cmd+alt+b").unwrap());
+        h.terminal_backend(focused).enable_input_tap();
+        h.app
+            .terminal_incarnation(asking)
+            .unwrap()
+            .backend
+            .enable_input_tap();
+        open(&mut h);
         assert_location(&h);
         h.run_frames(2);
         let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
         assert_eq!(overlay.pane_id, asking);
         assert_eq!(overlay.selected_idx, 0);
 
-        h.terminal_backend(focused).enable_input_tap();
         h.frame(crate::app::key_str_to_egui_raw_input("y").unwrap());
         h.press_key(egui::Key::ArrowDown, egui::Modifiers::NONE);
         assert_location(&h);
@@ -6324,6 +6371,15 @@ mod tests {
         assert!(
             h.terminal_backend(focused).take_input_tap().is_empty(),
             "typing, navigation and submission must stay out of the focused terminal"
+        );
+        assert!(
+            h.app
+                .terminal_incarnation(asking)
+                .unwrap()
+                .backend
+                .take_input_tap()
+                .is_empty(),
+            "only the hook reply should deliver the answer to the asking pane"
         );
         h.run_frames(2);
         let reply = read_claude_question_reply(&response);

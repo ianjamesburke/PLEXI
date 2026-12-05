@@ -1490,6 +1490,9 @@ impl PlexiApp {
             .first_ask_for_context(target_ctx)
             .cloned()
         {
+            if ask.pane_id != 0 && !ask.options.is_empty() {
+                self.jump_to_pane_at_columns(ask.pane_id);
+            }
             self.activate_attention_bar(&ask);
             return true;
         }
