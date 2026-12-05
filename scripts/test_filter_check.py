@@ -324,6 +324,9 @@ class TableParity(unittest.TestCase):
         return subprocess.run(["bash", "scripts/scoped-tests.sh", *paths], cwd=ROOT,
                               capture_output=True, text=True, check=True).stdout.splitlines()
 
+    def test_wasm_python_selects_the_plugin_check_decoder_tests(self):
+        self.assertIn("cli::plugin_check::", self.select("src/host/wasm_python.rs"))
+
     def rows(self):
         for line in (ROOT / "scripts/scoped-tests.table").read_text().splitlines():
             if line and not line.startswith("#"):

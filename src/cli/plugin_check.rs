@@ -2692,7 +2692,7 @@ mod gauntlet_probe_tests {
     fn frame_json_includes_text_input_value_and_placeholder() {
         let frame = super::ui_tree_to_json(&tree(
             r#"{"root":0,"nodes":[
-                {"id":0,"key":"0","data":{"type":"text_input","value":"calm","placeholder":"Mood"}}
+                {"id":0,"key":"0","data":{"type":"TextInput","value":"calm","placeholder":"Mood"}}
             ]}"#,
         ));
         assert_eq!(frame["nodes"][0]["data"]["value"], "calm", "{frame}");
@@ -2751,7 +2751,7 @@ mod gauntlet_probe_tests {
         ))
         .expect("golden parses");
         let frame = super::ui_tree_to_json(&tree(&golden.to_string()));
-        let checked = ["view_root", "Button", "TextInput", "select_list", "markdown"];
+        let checked = ["view_root", "button", "TextInput", "select_list", "markdown"];
         let mut seen = std::collections::HashSet::new();
         for node in golden["nodes"].as_array().expect("nodes") {
             let mut wire = node["data"].clone();
@@ -2794,7 +2794,7 @@ mod gauntlet_probe_tests {
     fn seeded_value_shown_only_in_a_text_input_or_canvas_matches() {
         let input = super::ui_tree_to_json(&tree(
             r#"{"root":0,"nodes":[
-                {"id":0,"key":"0","data":{"type":"text_input","value":"Buy milk"}}
+                {"id":0,"key":"0","data":{"type":"TextInput","value":"Buy milk"}}
             ]}"#,
         ));
         assert!(super::frame_shows(&input, &text("buy milk")));
@@ -3090,7 +3090,7 @@ mod layout_finding_tests {
             r#"{"root":0,"nodes":[
             {"id":0,"key":"0","data":{"type":"column","children":[1,5,6,7,8,14]}},
             {"id":1,"key":"1","data":{"type":"row","children":[2,3,4],"gap":8.0}},
-            {"id":2,"key":"2","data":{"type":"badge","label":"warning","color":"warning"}},
+            {"id":2,"key":"2","data":{"type":"badge","text":"warning","color":"warning"}},
             {"id":3,"key":"3","data":{"type":"text","text":"Sync paused: the remote copy changed while you were offline"}},
             {"id":4,"key":"4","data":{"type":"button","label":"Dismiss","on_click":"dismiss","style":"ghost"}},
             {"id":5,"key":"5","data":{"type":"spacer","size":0.0,"grow":true}},
