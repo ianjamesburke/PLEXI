@@ -1871,10 +1871,12 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(root.join("generations")).context("list retained generations")? {
         let entry = entry.context("read generation")?;
+        // Only real directories: a link's target is not ours to remove.
+        if !entry.file_type().context("inspect generation")?.is_dir() {
+            continue;
+        }
         // Staging and prune tombstones are installer scratch, often partial.
-        if entry.file_name().to_string_lossy().starts_with(".stage-")
-            && entry.file_type().context("inspect generation")?.is_dir()
-        {
+        if entry.file_name().to_string_lossy().starts_with(".stage-") {
             fs::remove_dir_all(entry.path())
                 .context(format!("remove {}", entry.path().display()))?;
         } else if entry.path().join("package.json").is_file() {
@@ -3448,6 +3450,22 @@ mod tests {
         fs::remove_file(partial.root.join("plexi-installer")).unwrap();
         uninstall_in(&fixture.root, &fixture.places.home).unwrap();
         assert!(!fixture.root.exists());
+    }
+
+    /// Stint 2048: uninstall never follows a link in `generations`; the link
+    /// and the valid package it points at both survive.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_keeps_a_linked_package_and_its_target() {
+        let fixture = PruneFixture::new();
+        let receipt = fixture.install("one");
+        let outside = fixture.package_in(&fixture.base, "outside", PRUNE_CHANNEL);
+        let link = fixture.generations().join("linked");
+        std::os::unix::fs::symlink(&outside.root, &link).unwrap();
+        uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert!(!receipt.active.path.exists());
+        assert!(link.is_symlink());
+        outside.validate().unwrap();
     }
 
     fn fixture_receipt(root: &Path) -> Receipt {
