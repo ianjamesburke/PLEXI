@@ -14,23 +14,20 @@ key. This module owns both halves of that contract:
 
 from __future__ import annotations
 
-# Wire type aliases map to their child fields, each with whether it contains a list.
-# Keep this aligned with decode_node_data and validate_python_ui_tree in the host.
+# Child edges shared by the arena encoder and delta validation.
 CONTAINER_FIELDS = {
     "view_root": (("body", True), ("detail", True)),
-    **dict.fromkeys(("column", "row"), (("children", True),)),
-    **dict.fromkeys(("table", "datatable", "data_table"), (("rows", True),)),
-    **dict.fromkeys(("listview", "list_view", "list-view"), (("items", True),)),
-    **dict.fromkeys(
-        ("scroll", "padding", "card", "pinned", "listitem", "list_item", "list-item"),
-        (("child", False),),
-    ),
+    "column": (("children", True),),
+    "row": (("children", True),),
+    "table": (("rows", True),),
+    "list_view": (("items", True),),
+    **dict.fromkeys(("scroll", "padding", "card", "pinned", "list_item"), (("child", False),)),
 }
 
 
 def child_refs(data: dict) -> list:
     refs = []
-    for field, many in CONTAINER_FIELDS.get(data.get("type", "").lower(), ()):
+    for field, many in CONTAINER_FIELDS.get(data.get("type"), ()):
         refs.extend(data.get(field, []) if many else [data.get(field)])
     return refs
 
@@ -56,7 +53,7 @@ def node_patch(node: dict, old: dict) -> dict:
     data = node["data"]
     old_data = old["data"]
     if (
-        data.get("type") in ("canvas", "Canvas")
+        data.get("type") == "canvas"
         and data.get("type") == old_data.get("type")
         and len(data.get("commands", ())) == len(old_data.get("commands", ()))
         and {k: v for k, v in data.items() if k != "commands"}

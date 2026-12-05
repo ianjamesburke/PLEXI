@@ -12,7 +12,7 @@ fn board(detail: &str) -> UiTree {
                 "type": "view_root", "title": "Board", "body": [1, 2], "detail": detail_ids(detail),
                 "actions": [{"id": "open", "label": "Open"}],
             }},
-            {"id": 1, "key": "intro", "data": {"type": "Text", "text": "Body intro"}},
+            {"id": 1, "key": "intro", "data": {"type": "text", "text": "Body intro"}},
             {"id": 2, "key": "tasks", "data": {
                 "type": "select_list",
                 "items": [
@@ -21,7 +21,7 @@ fn board(detail: &str) -> UiTree {
                 ],
                 "groups": [], "initial_selection": "a", "on_selection_change": null, "shortcuts": [],
             }},
-            {"id": 3, "key": "title", "data": {"type": "Text", "text": "Detail title"}},
+            {"id": 3, "key": "title", "data": {"type": "text", "text": "Detail title"}},
         ]})
         .to_string(),
     )
@@ -139,7 +139,7 @@ fn a_view_with_an_absent_or_empty_detail_is_one_column_at_every_width() {
         {"id": 0, "key": "board", "data": {
             "type": "view_root", "title": "Board", "body": [1], "actions": [],
         }},
-        {"id": 1, "key": "intro", "data": {"type": "Text", "text": "Body intro"}},
+        {"id": 1, "key": "intro", "data": {"type": "text", "text": "Body intro"}},
     ]});
     let absent = crate::host::wasm_python::decode_ui_tree(&without.to_string()).expect("decodes");
     let mut empty = absent.clone();
@@ -216,23 +216,23 @@ fn the_layout_trace_logs_once_per_layout_not_once_per_frame() {
 /// the body starts with a wrapping paragraph followed by `lines` short lines.
 fn wrapping_view(region: &str, lines: u32) -> UiTree {
     let paragraph = "The paragraph wraps at the scroll area's content width, which must not change when the list grows past the pane and the scrollbar appears. ".repeat(3);
-    let mut nodes = vec![serde_json::json!({"id": 1, "key": "para", "data": {"type": "Text", "text": paragraph}})];
+    let mut nodes = vec![serde_json::json!({"id": 1, "key": "para", "data": {"type": "text", "text": paragraph}})];
     let mut ids = vec![1];
     for n in 0..lines {
-        nodes.push(serde_json::json!({"id": 10 + n, "key": format!("line{n}"), "data": {"type": "Text", "text": format!("Line {n}")}}));
+        nodes.push(serde_json::json!({"id": 10 + n, "key": format!("line{n}"), "data": {"type": "text", "text": format!("Line {n}")}}));
         ids.push(10 + n);
     }
     let (body, detail) = match region {
         "body" => (ids, vec![]),
         "detail" => (vec![2], ids),
         "scroll" => {
-            nodes.push(serde_json::json!({"id": 3, "key": "column", "data": {"type": "Column", "children": ids, "gap": 0.0}}));
-            nodes.push(serde_json::json!({"id": 4, "key": "scroll", "data": {"type": "Scroll", "child": 3, "horizontal": false}}));
+            nodes.push(serde_json::json!({"id": 3, "key": "column", "data": {"type": "column", "children": ids, "gap": 0.0}}));
+            nodes.push(serde_json::json!({"id": 4, "key": "scroll", "data": {"type": "scroll", "child": 3, "horizontal": false}}));
             (vec![4], vec![])
         }
         other => panic!("unknown region {other}"),
     };
-    nodes.push(serde_json::json!({"id": 2, "key": "intro", "data": {"type": "Text", "text": "Body intro"}}));
+    nodes.push(serde_json::json!({"id": 2, "key": "intro", "data": {"type": "text", "text": "Body intro"}}));
     nodes.push(serde_json::json!({"id": 0, "key": "view", "data": {
         "type": "view_root", "title": "Wrap", "body": body, "detail": detail, "actions": [],
     }}));

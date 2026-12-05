@@ -423,14 +423,11 @@ class Card(Component):
             if n is None:
                 return None
             children.append(n)
-        out: dict[str, Any] = {
-            "type": "card",
-            "padding": self.padding,
-            "children": children,
-        }
+        body = {"type": "column", "children": children}
         if self.gap is not None:
-            out["gap"] = self.gap
-        return out
+            body["gap"] = self.gap
+        return {"type": "card", "padding": self.padding, "child": body}
+
 
 
 class Scrollable(Component):
@@ -619,7 +616,7 @@ class Label(Component):
 
     def to_node(self) -> dict:
         node: dict[str, Any] = {
-            "type": "label",
+            "type": "text",
             "text": self.text,
             "tone": self.tone,
             "size": self.size,
@@ -669,8 +666,6 @@ class Text(Component):
             "text": self.text,
             "size": self.size,
             "bold": self.bold,
-            "italic": self.italic,
-            "monospace": self.monospace,
             "truncate": self.truncate,
             "align": self.align,
         }
@@ -748,7 +743,6 @@ class Badge(Component):
         return {
             "type": "badge",
             "text": self.label,
-            "label": self.label,
             "color": self.color,
         }
 
@@ -1322,7 +1316,7 @@ class SelectList(Component):
             if isinstance(item, (str, Component)):
                 continue
             if isinstance(item, dict):
-                if "name" not in item and "label" not in item and "type" not in item and "kind" not in item:
+                if "name" not in item and "label" not in item and "type" not in item:
                     raise ValueError(
                         f"SelectList items[{i}] dict is missing required 'name' key. "
                         f"Got keys: {list(item.keys())}."
@@ -1419,7 +1413,7 @@ class SelectList(Component):
                 del fields["children"]
                 items.append({**fields, "parent": parent, "group": group})
             return {
-                "type": "keyed_select_list",
+                "type": "select_list",
                 "_declared_list_key": self.key,
                 "items": items,
                 "groups": [
@@ -1430,12 +1424,74 @@ class SelectList(Component):
                 "on_selection_change": self.on_selection_change,
                 "shortcuts": list(self.shortcuts.items()),
             }
-        return {
-            "type": "select_list",
-            "items": self.items,
-            "selected_idx": self.selected_idx,
-            "on_select": self.on_select,
-        }
+        rows = []
+        for idx, item in enumerate(self.items):
+            # An explicitly keyed item gives its key to its selectable row.
+            row_key = ""
+            if isinstance(item, Keyed):
+                row_key = item.key
+                item = item.child
+            if hasattr(item, "to_node"):
+                item_node: Any = item.to_node()
+            elif isinstance(item, dict) and "type" in item:
+                item_node = item
+            else:
+                text = (
+                    str(item.get("name", item.get("label", "")))
+                    if isinstance(item, dict)
+                    else str(item)
+                )
+                description = ""
+                leading = ""
+                trailing = ""
+                if isinstance(item, dict):
+                    description = str(item.get("description", "") or "")
+                    leading = str(item.get("leading", "") or "")
+                    trailing = str(item.get("trailing", "") or "")
+                if description:
+                    main: Any = {
+                        "type": "column",
+                        "children": [
+                            {"type": "text", "text": text, "bold": True},
+                            {
+                                "type": "text",
+                                "text": description,
+                                "size": 12.0,
+                                "color": "muted",
+                            },
+                        ],
+                        "gap": 2.0,
+                    }
+                else:
+                    main = {"type": "text", "text": text}
+                if leading or trailing:
+                    row_children: list[dict[str, Any]] = []
+                    if leading:
+                        row_children.append({"type": "text", "text": leading})
+                    row_children.append(main)
+                    if trailing:
+                        row_children.append(
+                            {
+                                "type": "text",
+                                "text": trailing,
+                                "size": 12.0,
+                                "color": "muted",
+                            }
+                        )
+                    item_node = {"type": "row", "children": row_children, "gap": 8.0}
+                else:
+                    item_node = main
+            row = {
+                "type": "list_item",
+                "child": item_node,
+                "selected": idx == self.selected_idx,
+                "on_select": f"{self.on_select}:{idx}" if self.on_select else None,
+            }
+            if row_key:
+                row["_plexi_key"] = row_key
+            rows.append(row)
+        return {"type": "list_view", "items": rows}
+
 
 
 class Breadcrumb(Component):
@@ -1650,7 +1706,7 @@ class Banner(Component):
     def to_node(self) -> dict:
         badge_label = self.title or self.tone
         children: list[dict] = [
-            {"type": "badge", "label": badge_label, "color": self.tone},
+            {"type": "badge", "text": badge_label, "color": self.tone},
             {"type": "text", "text": self.text},
         ]
         if self.dismissible and self.node_id:
@@ -1795,13 +1851,12 @@ class CodeBlock(Component):
         if self.language:
             children.append({
                 "type": "badge",
-                "label": self.language,
+                "text": self.language,
                 "color": "neutral",
             })
         children.append({
             "type": "text",
             "text": self.code,
-            "monospace": True,
         })
         return {"type": "column", "children": children, "gap": 4.0}
 
@@ -1816,7 +1871,7 @@ class Avatar(Component):
     def to_node(self) -> dict:
         parts = [p for p in self.label.strip().split() if p]
         initials = "".join(p[0].upper() for p in parts[:2]) or "?"
-        return {"type": "badge", "label": initials, "color": "accent"}
+        return {"type": "badge", "text": initials, "color": "accent"}
 
 
 class Icon(Component):
@@ -1908,7 +1963,7 @@ class EmptyState(Component):
         else:
             children.append({
                 "type": "badge",
-                "label": "empty",
+                "text": "empty",
                 "color": "neutral",
             })
         children.append({
@@ -2145,8 +2200,6 @@ class Canvas(Component):
             "fit": self.fit,
             "commands": serialized,
         }
-        if self.on_click:
-            node["on_click"] = self.on_click
         return node
 
 

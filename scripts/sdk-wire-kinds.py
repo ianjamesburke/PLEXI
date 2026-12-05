@@ -42,6 +42,34 @@ def _ends_in_raising_else(fn: ast.FunctionDef) -> bool:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--ui"]:
+        sys.path[:0] = [str(SDK.parent), str(SDK.parent / "tests")]
+        from _ui_widget_samples import widget_samples
+        from plexi_sdk._adapter import _encode_uitree
+        from plexi_sdk._v3_delta import child_refs
+
+        samples = widget_samples()
+        # These wire nodes have no public Python widget.
+        samples["raw empty"] = {"type": "Empty"}
+        samples["raw padding"] = {
+            "type": "padding", "child": {"type": "Empty"},
+            "top": 1, "right": 2, "bottom": 3, "left": 4,
+        }
+        # The Python widget composes its label above the bar. Raw nodes can
+        # still use the bar's own label, which the renderer draws inside it.
+        samples["raw progress label"] = {
+            "type": "progress-bar", "value": 2, "max": 4, "label": "2 / 4",
+        }
+        trees = {}
+        for name, widget in samples.items():
+            tree = _encode_uitree(widget)
+            trees[name] = {
+                "tree": tree,
+                "children": [child_refs(node["data"]) for node in tree["nodes"]],
+            }
+        print(json.dumps(trees, allow_nan=False))
+        return 0
+
     tree = ast.parse(RUNTIME.read_text(), filename=str(RUNTIME))
     emits = set()
     for node in ast.walk(tree):

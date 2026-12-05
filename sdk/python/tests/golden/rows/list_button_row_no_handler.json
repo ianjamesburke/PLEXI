@@ -5,7 +5,7 @@
         "items": [
           1
         ],
-        "type": "ListView"
+        "type": "list_view"
       },
       "id": 0,
       "key": "0"
@@ -15,7 +15,7 @@
         "child": 2,
         "on_select": null,
         "selected": true,
-        "type": "ListItem"
+        "type": "list_item"
       },
       "id": 1,
       "key": "0/0"
@@ -27,7 +27,7 @@
         "on_click": "run",
         "selected": false,
         "style": "secondary",
-        "type": "Button"
+        "type": "button"
       },
       "id": 2,
       "key": "0/0/0"

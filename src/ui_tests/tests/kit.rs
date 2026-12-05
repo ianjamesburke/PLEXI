@@ -67,14 +67,14 @@ fn on_accent_text_prefers_white_and_clears_small_text_floor() {
     }
     let button = |id: u32, label: &str, style: &str| {
         serde_json::json!({"id": id, "key": format!("0/{id}"), "data": {
-            "type": "Button", "label": label, "on_click": label, "style": style}})
+            "type": "button", "label": label, "on_click": label, "style": style}})
     };
     let badge = |id: u32, text: &str, color: &str| {
         serde_json::json!({"id": id, "key": format!("0/{id}"), "data": {
-            "type": "Badge", "text": text, "color": color}})
+            "type": "badge", "text": text, "color": color}})
     };
     let tree = serde_json::json!({"root": 0, "nodes": [
-        {"id": 0, "key": "0", "data": {"type": "Row", "children": [1, 2, 3, 4, 5, 6, 7], "gap": 4.0}},
+        {"id": 0, "key": "0", "data": {"type": "row", "children": [1, 2, 3, 4, 5, 6, 7], "gap": 4.0}},
         button(1, "Overview", "primary"),
         button(2, "Details", "secondary"),
         button(3, "Logs", "secondary"),

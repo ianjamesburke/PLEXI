@@ -279,7 +279,7 @@ def test_app_harness_exercises_github_issues_tools_end_to_end():
         assert opened["selected"] == 1
         trees = [c for c in h._events_seen if c.get("type") == "component_tree"]
         by_id = {n["id"]: n["data"] for n in trees[-1]["tree"]["nodes"]}
-        list_views = [d for d in by_id.values() if d.get("type") == "ListView"]
+        list_views = [d for d in by_id.values() if d.get("type") == "list_view"]
         assert list_views
         assert [by_id[row]["selected"] for row in list_views[0]["items"]].index(True) == 1
 
@@ -298,7 +298,7 @@ def test_no_repo_view_renders_interactive_input_and_detail_view_uses_card():
     assert no_repo_scroll["type"] == "scroll"
     repo_card = no_repo_scroll["child"]["children"][0]
     assert repo_card["type"] == "card"
-    assert any(c.get("type") == "TextInput" for c in repo_card["children"])
+    assert any(c.get("type") == "TextInput" for c in repo_card["child"]["children"])
 
     # Submitting owner/repo updates repo state and starts loading.
     effects = app.update(UiValueChange("issues-repo-change", "plexiapp/plexi"))

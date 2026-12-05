@@ -285,98 +285,6 @@ def test_action_bar_rejects_non_button_actions() -> None:
         ActionBar([TextEdit("not-a-button")])  # type: ignore[list-item]
 
 
-# ── CPython-WASM decoder drift guard ────────────────────────────────────────
-#
-# Mirrors the `match kind { ... }` arms of `decode_node_data` in
-# `src/host/wasm_python.rs`.
-_DECODER_SUPPORTED_ROOT_TYPES = {
-    "row", "column", "button", "text", "progress-bar", "badge",
-    "divider", "spinner", "TextInput", "card", "Card", "DataTable",
-    "data_table", "table", "Table",
-}
-
-
-@pytest.mark.parametrize(
-    "widget_factory",
-    [
-        lambda: Tabs([("Tab 1", _TextNode("Panel A")), ("Tab 2", _TextNode("Panel B"))], active=0),
-        lambda: Tabs([]),
-        lambda: Grid(2, [_TextNode("a"), _TextNode("b"), _TextNode("c")]),
-        lambda: Grid(1, [_TextNode("a")]),
-        lambda: Toggle("dark_mode", value=True),
-        lambda: Toggle("dark_mode", value=True, label="Dark mode"),
-        lambda: ProgressBar(0.5),
-    ],
-    ids=[
-        "tabs", "tabs-empty", "grid", "grid-single-col",
-        "toggle-no-label", "toggle-with-label", "progress_bar",
-    ],
-)
-def test_v3_5_uinode_widgets_emit_decoder_supported_root_type(widget_factory) -> None:
-    node = widget_factory().to_node()
-    assert node["type"] in _DECODER_SUPPORTED_ROOT_TYPES, (
-        f"{node['type']!r} has no CPython-WASM decode arm in "
-        "src/host/wasm_python.rs decode_node_data — this widget will crash "
-        "any live Python-WASM app that renders it"
-    )
-
-
-@pytest.mark.parametrize(
-    "widget_factory",
-    [
-        lambda: Checkbox("c", label="I agree", checked=True),
-        lambda: Checkbox("c"),
-        lambda: Switch("s", label="Notifications", on=False),
-        lambda: Switch("s"),
-        lambda: Radio("r", options=["Low", "Medium", "High"], selected=1),
-        lambda: Slider("sl", value=0.4),
-        lambda: Select("se", options=["Red", "Green", "Blue"], selected=0, placeholder="Pick"),
-        lambda: Select("se", options=["Red", "Green", "Blue"]),
-        lambda: DateTimePicker("d", value="2026-01-01", mode="date"),
-        lambda: TextEdit("te", value="hi"),
-        lambda: Breadcrumb(items=["Home", "Plugins", "Gallery"]),
-        lambda: TabBar("tb", tabs=["Overview", "Details"], active=0),
-        lambda: Pagination("p", page=0, total=5),
-        lambda: Banner("Saved.", tone="success", title="Success"),
-        lambda: Progress(value=0.5, label="Upload"),
-        lambda: Progress(indeterminate=True, label="Syncing"),
-        lambda: Skeleton(rows=3),
-        lambda: KeyValue(rows=[("Region", "us-east-1")]),
-        lambda: Table(columns=["Name"], rows=[["Ada"]]),
-        lambda: CodeBlock(code="x = 1", language="python"),
-        lambda: Card(children=[Text("hi")]),
-        lambda: Avatar(label="Ian Burke"),
-        lambda: Icon(name="gear"),
-        lambda: Tooltip(text="hint", child=Text("hover me")),
-        lambda: Accordion("a", title="Advanced", child=Text("hidden"), open=True),
-        lambda: Accordion("a", title="Advanced", child=Text("hidden"), open=False),
-        lambda: EmptyState(title="No results", description="Try again", icon="∅"),
-        lambda: Modal("m", title="Confirm", child=Text("Are you sure?")),
-        lambda: Section("Buttons"),
-        lambda: ActionBar([Button("Save", "save")]),
-    ],
-    ids=[
-        "checkbox-labeled", "checkbox-bare", "switch-labeled", "switch-bare",
-        "radio", "slider", "select-with-placeholder", "select-bare",
-        "date-time-picker", "text-edit", "breadcrumb", "tab-bar", "pagination",
-        "banner", "progress", "progress-indeterminate", "skeleton", "key-value",
-        "table", "code-block", "card", "avatar", "icon", "tooltip",
-        "accordion-open", "accordion-closed", "empty-state", "modal", "section",
-        "action-bar",
-    ],
-)
-def test_stint_0407_widgets_emit_decoder_supported_root_type(widget_factory) -> None:
-    node = widget_factory().to_node()
-    assert node["type"] in _DECODER_SUPPORTED_ROOT_TYPES, (
-        f"{node['type']!r} has no CPython-WASM decode arm in "
-        "src/host/wasm_python.rs decode_node_data — this widget will crash "
-        "any live Python-WASM app that renders it"
-    )
-
-
-# ── Stint 0816: Text / Card / Section / SelectList / DataTable / HTTP / State ──
-
-
 def test_text_emits_color_truncate_and_align_and_validates_color() -> None:
     from plexi_sdk import theme
     from plexi_sdk.ui import Heading, Label, TEXT_COLORS
@@ -409,9 +317,8 @@ def test_card_and_section_and_datatable_and_select_list_wire_encoding() -> None:
 
     card_tree = _encode_uitree(Card([Text("inside card")], padding=16.0))
     root_card = card_tree["nodes"][card_tree["root"]]["data"]
-    assert root_card["type"] == "Card"
-    assert root_card["card"] is True
-    assert root_card["top"] == 16.0
+    assert root_card["type"] == "card"
+    assert root_card["padding"] == 16.0
 
     sec_with_children = Section("Group", [Text("one"), Text("two")]).to_node()
     assert sec_with_children is not None
@@ -429,7 +336,7 @@ def test_card_and_section_and_datatable_and_select_list_wire_encoding() -> None:
     )
     dt_tree = _encode_uitree(dt)
     dt_root = dt_tree["nodes"][dt_tree["root"]]["data"]
-    assert dt_root == {"type": "Table", "columns": ["ID", "Name"], "rows": [1, 2]}
+    assert dt_root == {"type": "table", "columns": ["ID", "Name"], "rows": [1, 2]}
     dt_rows = [dt_tree["nodes"][i]["data"] for i in dt_root["rows"]]
     assert [r["cells"] for r in dt_rows] == [["1", "Alpha"], ["2", "Beta"]]
     assert [r["selected"] for r in dt_rows] == [False, True]
@@ -438,7 +345,7 @@ def test_card_and_section_and_datatable_and_select_list_wire_encoding() -> None:
     sl = SelectList(["Alpha", Label("Beta"), {"name": "Gamma"}], selected=2, on_select="pick_item")
     sl_tree = _encode_uitree(sl)
     sl_root = sl_tree["nodes"][sl_tree["root"]]["data"]
-    assert sl_root["type"] == "ListView"
+    assert sl_root["type"] == "list_view"
     sl_rows = [sl_tree["nodes"][i]["data"] for i in sl_root["items"]]
     assert [r["selected"] for r in sl_rows] == [False, False, True]
     assert [r["on_select"] for r in sl_rows] == ["pick_item:0", "pick_item:1", "pick_item:2"]
@@ -525,8 +432,8 @@ def test_select_list_mutes_secondary_and_trailing_and_empty_state_uses_card_chro
     assert empty_dict["padding"] == 24.0
     encoded_empty = _encode_uitree(empty)
     root_node = encoded_empty["nodes"][encoded_empty["root"]]["data"]
-    assert root_node["type"] == "Card"
-    assert root_node["card"] is True
+    assert root_node["type"] == "card"
+    assert root_node["padding"] == 24.0
     desc_nodes = [
         n["data"]
         for n in encoded_empty["nodes"]

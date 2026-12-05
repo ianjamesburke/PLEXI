@@ -223,7 +223,7 @@ def test_seeded_todos_list_renders_with_trailing_status() -> None:
     _seeded_items = [_item("Ship V1"), _item("Audit UX", True)]
     _set_state(_seeded(_seeded_items))
     root = todo.view().to_node()
-    select_list = next(n for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list")
+    select_list = next(n for n in _flatten(todo.view()) if n.get("type") == "select_list")
     assert [(r["label"], r["detail"]) for r in select_list["items"]] == [
         ("○ Ship V1", "open"),
         ("✓ Audit UX", "done"),
@@ -365,7 +365,7 @@ def test_ids_are_minted_once_and_kept_with_bodies_across_edits():
 def test_row_action_kept_across_a_reorder_toggles_the_row_it_was_rendered_for():
     a, b = _item("A", id="aaaaaaaa"), _item("B", id="bbbbbbbb")
     _set_state(_seeded([a, b]))
-    select = next(n for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list")
+    select = next(n for n in _flatten(todo.view()) if n.get("type") == "select_list")
     kept = select["items"][1]  # B's row, kept from the first render
     assert kept["key"] == b["id"]
     _set_state(_seeded([b, a]))
@@ -383,7 +383,7 @@ def test_no_positional_select_callbacks_remain():
 
 def test_item_written_without_an_id_is_minted_at_init_and_hidden_until_then():
     _set_state(_seeded([{"text": "by hand", "done": False}]))
-    assert not any(n.get("type") == "keyed_select_list" and n["items"]
+    assert not any(n.get("type") == "select_list" and n["items"]
                    for n in _flatten(todo.view()))
     minted = _document(todo.init((80, 24), {}))
     assert len(minted[0]["id"]) == 8
@@ -419,7 +419,7 @@ def test_duplicate_whitespace_and_int_str_ids_are_repaired_not_refused():
         {"id": "x", "text": "x2", "done": False},
     ]
     _set_state(_seeded(entries))
-    shown = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list"
+    shown = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "select_list"
              for n in n["items"]]
     assert shown == ["1", "x"]  # holders to be re-minted wait for the save
 
@@ -429,7 +429,7 @@ def test_duplicate_whitespace_and_int_str_ids_are_repaired_not_refused():
     assert len(set(_ids(repaired))) == 5 and all(_ids(repaired))
 
     _set_state(_seeded(repaired))
-    keys = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "keyed_select_list"
+    keys = [n["key"] for n in _flatten(todo.view()) if n.get("type") == "select_list"
             for n in n["items"]]
     assert keys == _ids(repaired)
 

@@ -105,7 +105,7 @@ impl TextureLoader for RecordingLoader {
 fn markdown_tree(text: &str) -> UiTree {
     crate::host::wasm_python::decode_ui_tree(
         &serde_json::json!({"root": 0, "nodes": [
-            {"id": 0, "key": "root", "data": {"type": "Column", "children": [1]}},
+            {"id": 0, "key": "root", "data": {"type": "column", "children": [1]}},
             {"id": 1, "key": "body", "data": {"type": "markdown", "text": text}},
         ]})
         .to_string(),

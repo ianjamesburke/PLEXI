@@ -47,7 +47,7 @@ def test_select_list_mouse_selection_and_refresh_subtitle():
     assert header["type"] == "surface_header"
     assert header["subtitle"] == "market ticker · refreshing…"
     select_list = node["children"][1]
-    assert select_list["on_select"] == "pair"
+    assert select_list["items"][0]["on_select"] == "pair:0"
     detail_card = node["children"][2]
     assert detail_card["type"] == "card"
 

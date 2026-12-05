@@ -295,11 +295,11 @@ def test_clicking_select_list_row_dispatches_on_select_and_opens_article():
     # Verify SelectList in list mode carries on_select="wiki-open-row" and descriptions.
     tree = _encode_uitree(app.view())
     list_nodes = [
-        n["data"] for n in tree["nodes"] if n["data"].get("type") == "ListView"
+        n["data"] for n in tree["nodes"] if n["data"].get("type") == "list_view"
     ]
     assert len(list_nodes) == 1
     row_actions = [
-        n["data"]["on_select"] for n in tree["nodes"] if n["data"].get("type") == "ListItem"
+        n["data"]["on_select"] for n in tree["nodes"] if n["data"].get("type") == "list_item"
     ]
     assert row_actions and row_actions[0] == "wiki-open-row:0"
     text_values = [
@@ -350,8 +350,8 @@ def test_article_mode_back_navigation_and_next_prev_cycling():
     # Article view renders full-height Scrollable without SelectList or TextInput.
     article_tree = _encode_uitree(app.view())
     article_types = {n["data"].get("type") for n in article_tree["nodes"]}
-    assert "Scroll" in article_types
-    assert "ListView" not in article_types
+    assert "scroll" in article_types
+    assert "list_view" not in article_types
     assert "TextInput" not in article_types
 
     # "n" advances to result 1 ("Ada Lovelace").
@@ -689,6 +689,6 @@ def test_app_harness_search_snippets_open_article_and_navigate_back():
         trees = [c for c in cmds if c.get("type") == "component_tree"]
         assert trees
         by_id = {n["id"]: n["data"] for n in trees[-1]["tree"]["nodes"]}
-        list_views = [d for d in by_id.values() if d.get("type") == "ListView"]
+        list_views = [d for d in by_id.values() if d.get("type") == "list_view"]
         assert list_views
         assert [by_id[row]["selected"] for row in list_views[0]["items"]].index(True) == 1

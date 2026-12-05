@@ -36,7 +36,7 @@
         ],
         "grow": false,
         "justify": "start",
-        "type": "Row"
+        "type": "row"
       },
       "id": 1,
       "key": "board/0"
@@ -48,7 +48,7 @@
         "on_click": "chip:ready",
         "selected": true,
         "style": "secondary",
-        "type": "Button"
+        "type": "button"
       },
       "id": 2,
       "key": "board/0/0"
@@ -60,7 +60,7 @@
         "on_click": "chip:blocked",
         "selected": false,
         "style": "secondary",
-        "type": "Button"
+        "type": "button"
       },
       "id": 3,
       "key": "board/0/1"

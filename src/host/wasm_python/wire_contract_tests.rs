@@ -9,10 +9,11 @@
 //! SDK kept the old name, the host dropped the message with a warning, and
 //! plugin state silently stopped persisting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
+use serde_json::Value;
 use syn::visit::Visit;
 
 /// Guest-to-host kinds the host accepts but the SDK runtime has no effect to
@@ -253,10 +254,11 @@ struct SdkWire {
     effect_refused: BTreeSet<String>,
 }
 
-fn sdk_wire_kinds() -> SdkWire {
+fn sdk_wire_output(args: &[&str]) -> Value {
     let output = std::process::Command::new("python3")
-        .arg("-I")
+        .args(["-I", "-B"])
         .arg(repo_root().join("scripts/sdk-wire-kinds.py"))
+        .args(args)
         .output()
         .expect("run scripts/sdk-wire-kinds.py");
     assert!(
@@ -264,8 +266,11 @@ fn sdk_wire_kinds() -> SdkWire {
         "sdk-wire-kinds.py failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("sdk-wire-kinds.py prints JSON");
+    serde_json::from_slice(&output.stdout).expect("sdk-wire-kinds.py prints JSON")
+}
+
+fn sdk_wire_kinds() -> SdkWire {
+    let parsed = sdk_wire_output(&[]);
     let set = |key: &str| -> BTreeSet<String> {
         parsed[key]
             .as_array()
@@ -281,6 +286,80 @@ fn sdk_wire_kinds() -> SdkWire {
         effect_arms: set("effect_arms"),
         effect_refused: set("effect_refused"),
     }
+}
+
+#[derive(Default)]
+struct NodeKinds(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for NodeKinds {
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        if matches!(&*node.expr, syn::Expr::Path(p) if p.path.is_ident("kind")) {
+            for arm in &node.arms {
+                assert!(!matches!(arm.pat, syn::Pat::Or(_)), "UI node kind alias");
+                pat_strings(&arm.pat, &mut self.0);
+            }
+        }
+        syn::visit::visit_expr_match(self, node);
+    }
+}
+
+#[test]
+fn sdk_and_host_agree_on_ui_node_fields() {
+    let samples = sdk_wire_output(&["--ui"]);
+    let mut fields_by_kind = BTreeMap::<&str, (BTreeSet<&str>, BTreeSet<&str>)>::new();
+    for (name, sample) in samples.as_object().expect("widget samples") {
+        let tree = super::decode_python_ui_tree_value(&sample["tree"])
+            .unwrap_or_else(|error| panic!("{name} cannot be decoded: {error}"));
+        let nodes = sample["tree"]["nodes"].as_array().expect("wire nodes");
+        let children = sample["children"].as_array().expect("SDK child refs");
+        for ((wire, node), expected_children) in nodes.iter().zip(&tree.tree.nodes).zip(children) {
+            let value = &wire["data"];
+            let kind = value["type"].as_str().expect("node type");
+            let fields = super::UiFields {
+                value,
+                read: Default::default(),
+            };
+            super::decode_node_fields(&fields).expect("same node already decoded");
+            let (emitted, read) = fields_by_kind.entry(kind).or_default();
+            emitted.extend(
+                value
+                    .as_object()
+                    .expect("node data")
+                    .keys()
+                    .map(String::as_str),
+            );
+            read.extend(fields.read.into_inner());
+            assert_eq!(
+                serde_json::json!(crate::host::wasm_view::children(&node.data)),
+                *expected_children,
+                "{name} {kind}: SDK and host disagree on child references"
+            );
+        }
+    }
+    for (kind, (emitted, read)) in &fields_by_kind {
+        let missing: Vec<_> = read.difference(emitted).collect();
+        assert!(
+            missing.is_empty(),
+            "{kind} fields read by the host but never emitted by the SDK: {missing:?}"
+        );
+    }
+
+    let host = parse(&repo_root().join("src/host/wasm_python.rs"));
+    let decoder = host
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == "decode_node_fields" => Some(f),
+            _ => None,
+        })
+        .expect("UI node decoder");
+    let mut kinds = NodeKinds::default();
+    kinds.visit_item_fn(decoder);
+    let sampled: BTreeSet<_> = fields_by_kind.keys().map(ToString::to_string).collect();
+    assert_eq!(
+        kinds.0, sampled,
+        "every canonical node type must have a sample"
+    );
 }
 
 #[test]
