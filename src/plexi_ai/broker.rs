@@ -438,7 +438,7 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
     // Test channels only: take the key straight from the environment so the
     // Keychain (and its human-only access dialog) is never touched.
     let channel = crate::config::build_channel();
-    if let Some(key) = test_channel_api_key(channel.as_deref(), |name| std::env::var(name).ok()) {
+    if let Some(key) = test_channel_api_key(channel.as_deref(), crate::host::env::var) {
         log::info!(
             "ai_broker: resolved API key from {TEST_CHANNEL_API_KEY_ENV} (test channel {}) — Keychain skipped",
             channel.as_deref().unwrap_or("?")
@@ -447,7 +447,7 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
     }
 
     // An empty value is treated as unset so it falls through to the keychain.
-    let process_env = std::env::var(API_KEY_NAME).ok().filter(|v| !v.is_empty());
+    let process_env = crate::host::env::var(API_KEY_NAME).filter(|v| !v.is_empty());
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {

@@ -91,7 +91,7 @@ impl Tools {
         #[cfg(not(test))]
         {
             let _ = self.wtp;
-            Helper::new("wtp")
+            crate::host::env::helper("wtp")
         }
         #[cfg(test)]
         {
@@ -109,7 +109,7 @@ impl Tools {
 
     /// `git -C <dir>`, never prompting.
     fn git(&self, dir: &Path) -> Helper {
-        let mut helper = bounded::git_at(&self.git);
+        let mut helper = bounded::git(crate::host::env::helper(&self.git));
         helper.arg("-C").arg(dir);
         helper
     }

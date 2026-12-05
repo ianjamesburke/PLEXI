@@ -2,7 +2,6 @@ use super::reply::OutputMode;
 use super::{is_executable, print_tip, PlexiCommands, UserCommandScope};
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
 
 const RUN_CHAIN_ENV: &str = "PLEXI_RUN_CALL_CHAIN";
 
@@ -681,11 +680,7 @@ fn spawn_plexi_subcommand(
             return 1;
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "foreground: `plexi run` hands the terminal to the command and passes its exit code through"
-    )]
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::host::env::command(exe);
     cmd.args(&argv[1..]);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -713,11 +708,7 @@ fn run_shell_snippet(
     cwd: Option<&std::path::Path>,
     env_vars: &[(String, String)],
 ) -> i32 {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "foreground: `plexi run` hands the terminal to the command and passes its exit code through"
-    )]
-    let mut child_cmd = Command::new("sh");
+    let mut child_cmd = crate::host::env::command("sh");
     child_cmd.arg("-c").arg(snippet).arg("--");
     for arg in extra_args {
         child_cmd.arg(arg);
@@ -1041,11 +1032,7 @@ fn run_command_with_chain(
     let (scope, mut run_snippet, mut steps, mut on_load, secret_keys) = match target {
         ResolvedRunTarget::GlobalScript(script_path) => {
             log::info!("cli: running global script {:?}", script_path);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "foreground: `plexi run` hands the terminal to the command and passes its exit code through"
-            )]
-            let mut child_cmd = Command::new(&script_path);
+            let mut child_cmd = crate::host::env::command(&script_path);
             for arg in extra_args {
                 child_cmd.arg(arg);
             }
@@ -1175,11 +1162,7 @@ fn run_command_with_chain(
     // PLEXI_CONFIG_DIR lets scripts reference channel-correct paths without hardcoding ~/.plexi/.
     // Extra positional args from `plexi run <cmd> -- arg1 arg2` are passed via `sh -c '...' -- arg1 arg2`,
     // making them available as $1, $2, … inside the shell snippet.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "foreground: `plexi run` hands the terminal to the command and passes its exit code through"
-    )]
-    let mut child_cmd = Command::new("sh");
+    let mut child_cmd = crate::host::env::command("sh");
     child_cmd.arg("-c").arg(&run_snippet).arg("--");
     for arg in extra_args {
         child_cmd.arg(arg);

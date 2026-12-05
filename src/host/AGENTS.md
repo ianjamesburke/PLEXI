@@ -77,12 +77,22 @@ An experiment owns its storage in its own versioned location and never writes co
 
 - **macOS can hide a system binary's process environment.** `sysinfo::Process::environ` and `ps eww` can both return no environment for pane shells and `sleep`, even when the host supplied a marker. Shutdown must retain root PID/start-time identity and walk descendants as well as matching `PLEXI_HOST_SESSION`. A fully reparented process with an unreadable or scrubbed marker cannot be safely attributed to the host.
 
-- **The host's launch env leaks into every pane.** Anything not overridden in
-  `build_env` is inherited by PTY children from whatever launched the host. A
-  sandbox/agent session exporting `NO_COLOR=1 FORCE_COLOR=0` turned every Linux
-  pane monochrome despite `COLORTERM=truecolor`, because color libraries check
-  those first. `scrub_launcher_color_overrides` clears them at host startup, before
-  the login-shell probes (which would otherwise re-adopt the inherited value).
+- **The host's children get the host env, never the process env.** The login
+  shell's PATH and vars are data in `crate::host::env`, merged with the launcher
+  env; the process env is never mutated. Start every child with
+  `host::env::helper`/`command` and read any variable the login shell could
+  supply with `host::env::var`; `env_guard_tests` fails on a bypass. A pane
+  starts from exactly `build_env_with_secrets` (`pane_pty` clears the inherited
+  env). The launcher's `NO_COLOR` / `FORCE_COLOR` describe its own output and
+  never reach a child: they turned panes monochrome despite
+  `COLORTERM=truecolor`. A raw `std::env::var` is allowed only for `PLEXI_*`
+  names and the skip list (`env::SKIP`) other than PATH, so a `PLEXI_*` variable
+  set only in a shell rc does not reach a host launched from Finder.
+- **A host reader can wait on the login shell.** The probe starts when a host
+  launch is claimed and readers block until it answers (at most
+  `LOGIN_SHELL_PROBE_LIMIT`); each wait is logged as `host_env: <caller> on
+  thread <name> waited`. Do not read the host env on the UI thread before the
+  window exists.
 - **Agent pane env is scrubbed in `make_backend_settings`.** `scrub_pane_env`
   runs for every pane. Pass `agent_pane: true` from `PaneLaunchSpec.agent` or
   the profile path stays in the environment. The contract is in `src/cli/AGENTS.md`.
@@ -132,7 +142,7 @@ An experiment owns its storage in its own versioned location and never writes co
 - **Command handler data:** Store all required data in command fields; never look up from ambient state at dispatch time.
 - **Context targeting:** `create_page_at` takes an explicit `context_id`. Never switch `active_window` or `router.active` to steer it.
 - **Thread data through arguments:** Pass explicit parameters instead of mutating global focus/active state.
-- **Login shell probes:** Host-spawned probes must be setsid-isolated (no controlling TTY, stdin=/dev/null, capture stdio). Use `run_login_shell_probe` in `src/host/shell.rs`.
+- **Login shell probes:** Host-spawned probes must be setsid-isolated (no controlling TTY, stdin=/dev/null, capture stdio). Use `run_login_shell_probe` in `src/host/env.rs`.
 
 ## Approval keyboard ownership
 

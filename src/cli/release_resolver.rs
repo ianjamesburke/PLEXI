@@ -39,7 +39,12 @@ pub fn resolve_latest(
 ) -> Result<Option<ReleaseTag>, String> {
     use plexi_distribution::release;
     let platform = release::platform().map_err(|e| e.to_string())?;
-    let api = release::GithubApi::new(agent, release::REPO_API_URL, release::Retry::GITHUB);
+    let api = release::GithubApi::new(
+        agent,
+        release::REPO_API_URL,
+        release::Retry::GITHUB,
+        release::github_token(crate::host::env::var),
+    );
     let chosen = release::resolve(&api, channel.key(), &platform, Some(&current.raw))
         .map_err(|e| e.to_string())?;
     Ok(chosen.and_then(|r| ReleaseTag::parse(&r.tag_name)))

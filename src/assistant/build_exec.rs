@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use plexi_distribution::bounded::{Helper, Output, RunError};
+use plexi_distribution::bounded::{Output, RunError};
 
 use crate::platform::text;
 
@@ -73,7 +73,7 @@ pub(crate) fn run_build_command(
 ) -> Result<BuildCommandOutput, String> {
     let started = Instant::now();
     let what = format!("plexi {}", args.join(" "));
-    let run = Helper::new(exe)
+    let run = crate::host::env::helper(exe)
         .args(args)
         .current_dir(cwd)
         .run_any_exit(&what, timeout);

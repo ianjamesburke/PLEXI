@@ -348,7 +348,7 @@ fn write_choice(kind: LinuxBackend) {
 fn secret_service_available() -> bool {
     // A session bus can hang while activating a locked service.
     const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-    let exited = match plexi_distribution::bounded::Helper::new("secret-tool")
+    let exited = match crate::host::env::helper("secret-tool")
         .args(["lookup", "plexi.user-secret.probe", "absent"])
         .run_any_exit("secret-tool availability probe", PROBE_LIMIT)
     {
@@ -485,8 +485,8 @@ fn secret_tool(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<plexi_distribution::bounded::Exited, SecretError> {
-    use plexi_distribution::bounded::{Helper, OutputPolicy};
-    let mut helper = Helper::new("secret-tool");
+    use plexi_distribution::bounded::OutputPolicy;
+    let mut helper = crate::host::env::helper("secret-tool");
     helper
         .args(args)
         .stdout(OutputPolicy::Memory {

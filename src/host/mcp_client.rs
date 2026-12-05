@@ -106,7 +106,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -491,11 +491,7 @@ impl McpConnection {
             .map(PathBuf::from)
             .unwrap_or_else(|| default_cwd.to_path_buf());
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "supervised: the MCP client owns the server lifetime and its limits"
-        )]
-        let mut command = Command::new(&config.command);
+        let mut command = crate::host::env::command(&config.command);
         command
             .args(&config.args)
             .current_dir(&cwd)
@@ -512,7 +508,7 @@ impl McpConnection {
             command.process_group(0);
         }
         for key in INHERITED_ENV {
-            if let Ok(value) = std::env::var(key) {
+            if let Some(value) = crate::host::env::var(key) {
                 let value = if *key == "PATH" {
                     format!("{PATH_FALLBACK}:{value}")
                 } else {

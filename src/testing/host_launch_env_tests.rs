@@ -151,8 +151,8 @@ fn host_launched_from_a_zsh_pane_adopts_the_persons_startup_files() {
     const TEST: &str = "testing::host_launch_env_tests::host_launched_from_a_zsh_pane_adopts_the_persons_startup_files";
     const ADOPTED: [&str; 4] = ["FROM_ZSHENV", "FROM_ZSHRC", "ZDOTDIR", "LANG"];
     if let Some(out) = std::env::var_os(HOST_ROLE) {
-        crate::host::shell::install_login_shell_env();
-        let adopted = ADOPTED.map(|name| std::env::var(name).unwrap_or_default());
+        crate::host::env::start_login_probe(None);
+        let adopted = ADOPTED.map(|name| crate::host::env::var(name).unwrap_or_default());
         return std::fs::write(out, adopted.join("\n")).unwrap();
     }
 
@@ -217,4 +217,112 @@ fn host_launched_from_a_zsh_pane_adopts_the_persons_startup_files() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Stint 2066: a pane starts from the host env and nothing else. The login
+/// shell's answer is injected as data; the test process's own environment
+/// (cargo's `CARGO_MANIFEST_DIR`) must not reach the child.
+fn injected_host_env(
+    home: &Path,
+    login_path: Option<&str>,
+    login: &[(&str, &str)],
+) -> crate::host::env::HostEnv {
+    let launcher: Vec<(OsString, OsString)> = [
+        ("HOME", home.as_os_str()),
+        ("PATH", "/usr/bin:/bin".as_ref()),
+        ("SHARED_2066", "launcher".as_ref()),
+        ("NO_COLOR", "1".as_ref()),
+        ("FORCE_COLOR", "0".as_ref()),
+        // Launcher names a pane must never carry: the inherited parent
+        // identity and the permission MAC `scrub_pane_env` redacts.
+        ("PLEXI_PARENT_PANE", "99".as_ref()),
+        ("PLEXI_AGENT_ROLE", "launcher-role".as_ref()),
+        ("PLEXI_PERMISSION_MAC", "launcher-mac".as_ref()),
+    ]
+    .map(|(key, value)| (key.into(), value.into()))
+    .into();
+    let login = login
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    crate::host::env::HostEnv::resolve(launcher, login_path.map(str::to_owned), Some(login))
+}
+
+#[test]
+fn a_pane_starts_from_the_host_env_only() {
+    let home = tempfile::tempdir().unwrap();
+    let _env = crate::host::env::set_test_env(injected_host_env(
+        home.path(),
+        Some("/login-2066/bin:/usr/bin:/bin"),
+        &[
+            ("ADOPTED_2066", "login"),
+            ("SHARED_2066", "login"),
+            ("HOME", "/login/home"),
+            ("SSH_AUTH_SOCK", "/login/agent.sock"),
+            ("NO_COLOR", "1"),
+            ("FORCE_COLOR", "0"),
+        ],
+    ));
+    let out = tempfile::tempdir().unwrap();
+    let mut h = HostHarness::new();
+    h.add_test_pane();
+    let (record, _shell) = recording_shell(out.path(), "pane");
+    h.app
+        .new_context(crate::broker::pane_authority::GrantSource::DesktopInput);
+    wait_for(&mut h, &record);
+
+    let recorded = std::fs::read_to_string(&record).unwrap();
+    let env: std::collections::HashMap<&str, &str> =
+        recorded.lines().filter_map(|l| l.split_once('=')).collect();
+    assert_eq!(env.get("ADOPTED_2066"), Some(&"login"), "adopted var");
+    assert_eq!(env.get("SHARED_2066"), Some(&"launcher"), "launcher wins");
+    assert_eq!(env.get("HOME").copied(), home.path().to_str(), "skip list");
+    assert_eq!(env.get("SSH_AUTH_SOCK"), None, "skip list");
+    let path = env.get("PATH").expect("PATH");
+    assert!(
+        path.split(':').any(|d| d == "/login-2066/bin"),
+        "login PATH: {path}"
+    );
+    // Names only: a failure must not print an environment.
+    let present: Vec<&str> = [
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "PLEXI_PARENT_PANE",
+        "PLEXI_AGENT_ROLE",
+        "PLEXI_PERMISSION_MAC",
+        "CARGO_MANIFEST_DIR",
+    ]
+    .into_iter()
+    .filter(|name| env.contains_key(name))
+    .collect();
+    assert!(present.is_empty(), "reached the pane: {present:?}");
+}
+
+#[test]
+fn a_failed_probe_gives_a_pane_the_fallback_path_and_no_adopted_vars() {
+    let home = tempfile::tempdir().unwrap();
+    let launcher = injected_host_env(home.path(), None, &[]);
+    let _env = crate::host::env::set_test_env(launcher);
+    let mut h = HostHarness::new();
+    let root = h.workspace_root();
+    let launch = h.app.terminal_launch(
+        crate::broker::pane_authority::GrantSource::DesktopInput,
+        crate::pane_ops::create::PaneContextEnv {
+            context_id: 1,
+            name: "ctx".to_string(),
+            description: String::new(),
+            root: Some(root.clone()),
+            depth: 0,
+        },
+        Some(root),
+        None,
+    );
+    let env = crate::pane_ops::construct::probes::env_at_backend_entry(launch);
+    let path = env.get("PATH").expect("PATH");
+    assert!(
+        path.split(':').any(|d| d == "/opt/homebrew/bin"),
+        "fallback PATH: {path}"
+    );
+    assert!(!env.contains_key("ADOPTED_2066"));
+    assert_eq!(env.get("SHARED_2066").map(String::as_str), Some("launcher"));
 }

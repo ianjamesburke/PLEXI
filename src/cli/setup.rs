@@ -90,7 +90,7 @@ pub fn completions_installed() -> bool {
         }
         // Prefer Homebrew site-functions; fall back to ~/.zfunc
         const BREW_PREFIX_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-        let brew_ok = plexi_distribution::bounded::Helper::new("brew")
+        let brew_ok = crate::host::env::helper("brew")
             .arg("--prefix")
             .run("`brew --prefix`", BREW_PREFIX_LIMIT)
             .ok()
@@ -259,7 +259,7 @@ pub fn is_installed() -> bool {
     if user_home_dir().is_some_and(|h| h.join(".local/bin").join(&name).is_file()) {
         return true;
     }
-    std::env::var_os("PATH")
+    crate::host::env::var("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).exists()))
 }
 
@@ -500,7 +500,8 @@ pub fn external_shell_status() -> serde_json::Value {
     let shim_exists = shim_path.is_file() || is_installed();
     let bin_dir = shim_path.parent().map(Path::to_path_buf);
     let in_path = bin_dir.as_ref().is_some_and(|dir| {
-        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|p| p == *dir))
+        crate::host::env::var("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|p| p == *dir))
     });
     let rc_configured = crate::distribution::installed()
         .ok()

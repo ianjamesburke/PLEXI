@@ -570,9 +570,9 @@ pub fn workspace_secret_delete(friendly: &str, global: bool) -> i32 {
 
 fn read_secret_value(name: &str, from_env: bool) -> Result<zeroize::Zeroizing<String>, i32> {
     let value = if from_env {
-        match std::env::var(name) {
-            Ok(value) => value,
-            Err(_) => {
+        match crate::host::env::var(name) {
+            Some(value) => value,
+            None => {
                 log::warn!("secret_set: env var {name} is not set");
                 eprintln!("error: env var {name} is not set");
                 return Err(1);

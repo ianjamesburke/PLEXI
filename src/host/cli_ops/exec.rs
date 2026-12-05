@@ -30,7 +30,7 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use plexi_distribution::bounded::{Helper, OutputPolicy, RunError};
+use plexi_distribution::bounded::{OutputPolicy, RunError};
 use sha2::{Digest, Sha256};
 
 use crate::app::cli_operation::hex;
@@ -511,7 +511,7 @@ pub fn spawn_supervised(spec: LaunchSpec, wake: Wake) -> Result<RunningOperation
     spec.sealed.verify()?;
     let path = spec.sealed.path().to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut helper = Helper::new(&path);
+    let mut helper = crate::host::env::helper(&path);
     helper
         .arg0(&spec.display_name)
         .args(&spec.argv)

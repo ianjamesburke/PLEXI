@@ -446,10 +446,6 @@ pub fn config_check(scope: ConfigScope) -> i32 {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "foreground: the editor owns the terminal until the user quits it"
-)]
 pub fn config_edit(scope: ConfigScope) -> i32 {
     let path = match writable_config_path(scope) {
         Ok(path) => path,
@@ -463,14 +459,14 @@ pub fn config_edit(scope: ConfigScope) -> i32 {
         path.display()
     );
 
-    if let Ok(editor_env) = std::env::var("EDITOR") {
+    if let Some(editor_env) = crate::host::env::var("EDITOR") {
         if editor_env.trim().is_empty() {
             log::warn!("config_edit: EDITOR is set but empty, falling through to system default");
         } else {
             let mut parts = editor_env.split_whitespace();
             if let Some(editor_bin) = parts.next() {
                 let args: Vec<&str> = parts.collect();
-                match std::process::Command::new(editor_bin)
+                match crate::host::env::command(editor_bin)
                     .args(&args)
                     .arg(&path)
                     .status()

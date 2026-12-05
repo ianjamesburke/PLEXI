@@ -2594,7 +2594,7 @@ pub fn open_file_with_fallback(path: &std::path::Path) -> bool {
     // its descendant, so the helper's session ending does not touch it.
     const OPEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
     for args in candidates {
-        let opened = plexi_distribution::bounded::Helper::new("open")
+        let opened = crate::host::env::helper("open")
             .args(*args)
             .arg(path)
             .run("`open`", OPEN_LIMIT);
@@ -2636,11 +2636,7 @@ pub fn open_file_with_fallback(path: &std::path::Path) -> bool {
 #[cfg(target_os = "linux")]
 pub fn open_file_with_fallback(path: &std::path::Path) -> bool {
     for opener in ["code", "xdg-open"] {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "detached: the editor the opener starts must outlive it, so its session is not killed"
-        )]
-        let mut command = std::process::Command::new(opener);
+        let mut command = crate::host::env::command(opener);
         match command
             .arg(path)
             .stdin(std::process::Stdio::null())

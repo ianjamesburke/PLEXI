@@ -324,6 +324,11 @@ fn main() -> eframe::Result {
                     )
                 }
             };
+            // The login-shell env for this host's children, probed in the
+            // background (stint 2066). CLI commands run no probe: they
+            // already have the terminal's env, and `zsh -i` there would take
+            // the terminal's SIGINT.
+            crate::host::env::start_login_probe(adopted_root.clone());
             match crate::config::initialize_claimed_profile(&profile_init_lock) {
                 Ok(true) => seed_initialized_profile(is_plugin_prune_command),
                 Ok(false) => {}
@@ -390,9 +395,9 @@ fn main() -> eframe::Result {
         }
     }
     let frame_tick = crate::platform::logging::new_frame_tick();
-    // Note: spawn_heartbeat is deferred to just before eframe::run_native so
-    // the shell probes below don't trigger false FREEZE alerts. The heartbeat
-    // should only monitor actual eframe operation, not pre-startup work.
+    // Note: spawn_heartbeat is deferred to just before eframe::run_native.
+    // The heartbeat should only monitor actual eframe operation, not
+    // pre-startup work.
 
     // Capture Rust panics into the log file so they survive process death.
     // Without this, panics on the UI thread only appear in Console.plugin and are
@@ -2153,16 +2158,8 @@ fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
         .expect("failed to load plugin icon");
 
-    // Resolve the login-shell PATH and adopt API keys only for the GUI.
-    // CLI subcommands already inherit the full shell environment from the
-    // calling terminal — running this there corrupts terminal signal state
-    // (zsh -i hijacks SIGINT) and spams the user's stdout with log noise.
-    crate::host::shell::scrub_launcher_color_overrides();
-    crate::host::shell::install_login_shell_path();
-    crate::host::shell::install_login_shell_env();
-
-    // Shell probes are done. Start the heartbeat now so it only monitors
-    // eframe operation — not pre-startup shell work (#588).
+    // Start the heartbeat now so it only monitors eframe operation, not
+    // pre-startup work (#588).
     let heartbeat_ctx = crate::platform::logging::new_heartbeat_ctx_slot();
     let ui_phase = crate::platform::logging::new_ui_phase_tracker();
     crate::platform::logging::spawn_heartbeat(
@@ -2234,8 +2231,16 @@ fn main() -> eframe::Result {
     eframe::run_native(
         env!("CARGO_PKG_NAME"),
         native_options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            log::info!(
+                "startup: window created {}ms after main entry",
+                process_start.elapsed().as_millis()
+            );
             let mut app = app::PlexiApp::new(cc, frame_tick, heartbeat_ctx, ui_phase);
+            log::info!(
+                "startup: app ready {}ms after main entry",
+                process_start.elapsed().as_millis()
+            );
             app.surface_launch_notices();
             Ok(Box::new(app))
         }),

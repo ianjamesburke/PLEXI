@@ -104,7 +104,7 @@ pub fn validate_cli(path: &str) -> i32 {
             } else if entry.ends_with(".py") {
                 // Python syntax check via AST parse (no import, no SDK needed)
                 const SYNTAX_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-                let py_check = plexi_distribution::bounded::Helper::new("python3")
+                let py_check = crate::host::env::helper("python3")
                     .arg("-c")
                     .arg("import ast, sys; ast.parse(open(sys.argv[1]).read())")
                     .arg(&entry_path)

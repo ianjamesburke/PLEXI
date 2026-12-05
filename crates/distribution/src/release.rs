@@ -149,10 +149,12 @@ pub fn rate_limit_message(
     ))
 }
 
-fn github_token() -> Option<String> {
+/// The GitHub token in an environment, read through `lookup` so the caller
+/// decides which environment that is.
+pub fn github_token(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
     ["GITHUB_TOKEN", "GH_TOKEN"]
         .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()))
+        .find_map(|name| lookup(name).filter(|token| !token.is_empty()))
 }
 
 /// The alpha installer consumes alpha builds first. A stable package can be
@@ -280,6 +282,7 @@ pub struct GithubApi<'a> {
     agent: &'a ureq::Agent,
     repo: String,
     retry: Retry,
+    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -295,11 +298,18 @@ enum Failure {
 }
 
 impl<'a> GithubApi<'a> {
-    pub fn new(agent: &'a ureq::Agent, repo: impl Into<String>, retry: Retry) -> Self {
+    /// `token` authenticates every request (`github_token`).
+    pub fn new(
+        agent: &'a ureq::Agent,
+        repo: impl Into<String>,
+        retry: Retry,
+        token: Option<String>,
+    ) -> Self {
         Self {
             agent,
             repo: repo.into(),
             retry,
+            token,
         }
     }
 
@@ -336,7 +346,7 @@ impl<'a> GithubApi<'a> {
             .set("User-Agent", "plexi-installer")
             .set("Accept", "application/vnd.github+json")
             .timeout(self.retry.timeout);
-        let request = if let Some(token) = github_token() {
+        let request = if let Some(token) = &self.token {
             request.set("Authorization", &format!("Bearer {token}"))
         } else {
             request
@@ -775,7 +785,7 @@ mod tests {
             ok(&release_json("v0.5.2", "stable")),
         ]);
         let agent = ureq::Agent::new();
-        let latest = GithubApi::new(&agent, base, FAST).latest().unwrap();
+        let latest = GithubApi::new(&agent, base, FAST, None).latest().unwrap();
         assert_eq!(latest.unwrap().tag_name, "v0.5.2");
         let requests = server.join().unwrap();
         assert_eq!(first_lines(&requests), ["GET /releases/latest HTTP/1.1"; 2]);
@@ -785,7 +795,7 @@ mod tests {
     fn github_request_retries_a_timeout() {
         let (base, server) = stub(vec![None, ok(&release_json("v0.5.2", "stable"))]);
         let agent = ureq::Agent::new();
-        let latest = GithubApi::new(&agent, base, FAST).latest().unwrap();
+        let latest = GithubApi::new(&agent, base, FAST, None).latest().unwrap();
         assert_eq!(latest.unwrap().tag_name, "v0.5.2");
         assert_eq!(server.join().unwrap().len(), 2);
     }
@@ -796,7 +806,7 @@ mod tests {
             Some("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".into());
         let (base, server) = stub(vec![truncated, ok(&release_json("v0.5.2", "stable"))]);
         let agent = ureq::Agent::new();
-        let latest = GithubApi::new(&agent, base, FAST).latest().unwrap();
+        let latest = GithubApi::new(&agent, base, FAST, None).latest().unwrap();
         assert_eq!(latest.unwrap().tag_name, "v0.5.2");
         assert_eq!(server.join().unwrap().len(), 2);
     }
@@ -806,7 +816,9 @@ mod tests {
         let (base, server) = stub(vec![gateway_timeout(); 3]);
         let agent = ureq::Agent::new();
         let started = std::time::Instant::now();
-        let error = GithubApi::new(&agent, base, FAST).latest().unwrap_err();
+        let error = GithubApi::new(&agent, base, FAST, None)
+            .latest()
+            .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(error.to_string(), "GitHub is slow, try again");
         let Error::GithubSlow { detail } = &error else {
@@ -837,7 +849,9 @@ mod tests {
         for (response, expected) in cases {
             let (base, server) = stub(vec![response]);
             let agent = ureq::Agent::new();
-            let error = GithubApi::new(&agent, base, FAST).latest().unwrap_err();
+            let error = GithubApi::new(&agent, base, FAST, None)
+                .latest()
+                .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
             assert!(!matches!(error, Error::GithubSlow { .. }));
             assert_eq!(server.join().unwrap().len(), 1);
@@ -845,7 +859,7 @@ mod tests {
         let (base, server) = stub(vec![reply("404 Not Found", "", "")]);
         let agent = ureq::Agent::new();
         assert!(
-            GithubApi::new(&agent, base, FAST)
+            GithubApi::new(&agent, base, FAST, None)
                 .latest()
                 .unwrap()
                 .is_none()
@@ -868,7 +882,7 @@ mod tests {
             ok(&release_json("v0.5.0-alpha.6", "alpha")),
         ]);
         let agent = ureq::Agent::new();
-        let api = GithubApi::new(&agent, base, FAST);
+        let api = GithubApi::new(&agent, base, FAST, None);
         let chosen = resolve(&api, "alpha", "macos-arm64", None).unwrap();
         assert_eq!(chosen.unwrap().tag_name, "v0.5.0-alpha.6");
         assert_eq!(
@@ -885,7 +899,7 @@ mod tests {
     fn stable_resolution_reads_only_the_latest_release() {
         let (base, server) = stub(vec![ok(&release_json("v0.5.2", "stable"))]);
         let agent = ureq::Agent::new();
-        let api = GithubApi::new(&agent, base, FAST);
+        let api = GithubApi::new(&agent, base, FAST, None);
         let chosen = resolve(&api, "main", "macos-arm64", Some("v0.5.1")).unwrap();
         assert_eq!(chosen.unwrap().tag_name, "v0.5.2");
         assert_eq!(
@@ -1015,15 +1029,11 @@ mod tests {
     #[test]
     fn github_request_sends_token_when_available() {
         let (base, server) = stub(vec![ok("[]")]);
-        let previous = std::env::var_os("GITHUB_TOKEN");
-        unsafe { std::env::set_var("GITHUB_TOKEN", "distribution-test-token") };
+        let token = github_token(|name| {
+            (name == "GH_TOKEN").then(|| "distribution-test-token".to_string())
+        });
         let agent = ureq::Agent::new();
-        let result = GithubApi::new(&agent, base, FAST).tags();
-        if let Some(value) = previous {
-            unsafe { std::env::set_var("GITHUB_TOKEN", value) };
-        } else {
-            unsafe { std::env::remove_var("GITHUB_TOKEN") };
-        }
+        let result = GithubApi::new(&agent, base, FAST, token).tags();
         assert!(result.unwrap().is_empty());
         assert!(
             server.join().unwrap()[0].contains("Authorization: Bearer distribution-test-token")

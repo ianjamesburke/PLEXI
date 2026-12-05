@@ -223,7 +223,12 @@ fn run(args: Args) -> Result<i32> {
         } else {
             let repo = std::env::var("PLEXI_GITHUB_REPO_API")
                 .unwrap_or_else(|_| release::REPO_API_URL.into());
-            let api = release::GithubApi::new(&agent, repo, release::Retry::GITHUB);
+            let api = release::GithubApi::new(
+                &agent,
+                repo,
+                release::Retry::GITHUB,
+                release::github_token(|name| std::env::var(name).ok()),
+            );
             release::resolve(&api, channel, &platform, None)?
                 .ok_or_else(|| {
                     Error::Invalid(format!(

@@ -92,7 +92,7 @@ pub fn detect_shell() -> String {
             return path;
         }
     }
-    if let Ok(comspec) = std::env::var("ComSpec") {
+    if let Some(comspec) = crate::host::env::var("ComSpec") {
         if Path::new(&comspec).exists() {
             log::info!("detect_shell: falling back to %ComSpec% -> {comspec}");
             return comspec;
@@ -106,7 +106,7 @@ pub fn detect_shell() -> String {
 /// to `where.exe` would cost a subprocess on every pane spawn.
 #[cfg(windows)]
 fn which_on_path(name: &str) -> Option<String> {
-    let path_env = std::env::var_os("PATH")?;
+    let path_env = crate::host::env::var("PATH")?;
     for dir in std::env::split_paths(&path_env) {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -114,257 +114,6 @@ fn which_on_path(name: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Resolve the user's login-shell PATH and install it as the process PATH.
-///
-/// macOS GUI bundles (launched from LaunchServices / Dock / Spotlight) inherit
-/// a minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`) with no Homebrew, no
-/// `~/.local/bin`, no asdf/nvm/pyenv shims. Every subprocess Plexi spawns
-/// (process plugins, terminals, `gh` calls from plugins) inherits that broken PATH
-/// too, so `shutil.which("gh") == None` even when `gh` is installed.
-///
-/// Fix: at startup, ask the user's login shell what its PATH is and adopt it
-/// as the process PATH. Cheap and robust; falls back to a static prepend of
-/// common macOS bin dirs if the shell probe fails.
-///
-/// Idempotent — safe to call when already launched from a terminal (the
-/// login-shell probe returns the same PATH we already have).
-pub fn install_login_shell_path() {
-    let resolved = probe_login_shell_path().or_else(fallback_path_with_homebrew);
-    if let Some(new_path) = resolved {
-        log::info!("Resolved login-shell PATH: {new_path}");
-        // SAFETY: called once, early in `main()`, before any subprocess spawns
-        // and before any thread reads PATH. All downstream reads see the new
-        // value. On non-macOS platforms the fallback returns None and we
-        // leave the inherited PATH untouched.
-        unsafe {
-            std::env::set_var("PATH", new_path);
-        }
-    }
-}
-
-/// Color-suppression vars that describe the *launcher's* output, not a pane's.
-///
-/// `NO_COLOR` / `FORCE_COLOR=0` exported by whatever started the host (a
-/// sandbox session, CI wrapper, agent harness) are inherited by every PTY
-/// child, and chalk/supports-color/Node's `getColorDepth` put them ahead of
-/// `COLORTERM` — so a pane advertising truecolor still renders monochrome
-/// (Claude Code loses its orange). A pane is a fresh terminal whose
-/// capabilities `build_env` states explicitly; a user who wants these set in
-/// panes sets them in their shell rc, which the pane's login shell sources.
-const LAUNCHER_COLOR_OVERRIDES: &[&str] = &["NO_COLOR", "FORCE_COLOR"];
-
-fn launcher_color_overrides_present(
-    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Vec<(&'static str, String)> {
-    LAUNCHER_COLOR_OVERRIDES
-        .iter()
-        .filter_map(|&k| lookup(k).map(|v| (k, v.to_string_lossy().into_owned())))
-        .collect()
-}
-
-/// Drop launcher color overrides from the host process env so no PTY child
-/// or login-shell probe inherits them. Must run before
-/// `install_login_shell_path`/`install_login_shell_env`, otherwise the probe
-/// shell inherits the launcher's value and it is re-adopted as if the user's
-/// profile had set it.
-pub fn scrub_launcher_color_overrides() {
-    let present = launcher_color_overrides_present(|k| std::env::var_os(k));
-    if present.is_empty() {
-        return;
-    }
-    for (k, _) in &present {
-        // SAFETY: called once, early in main(), before any threads read env.
-        unsafe {
-            std::env::remove_var(k);
-        }
-    }
-    let summary: Vec<String> = present.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    log::info!(
-        "shell: scrubbed launcher color overrides from pane env: [{}]",
-        summary.join(", ")
-    );
-}
-
-/// Adopt user-defined env vars from the login shell that are missing from the
-/// process environment.
-///
-/// macOS GUI bundles only inherit a minimal environment — API keys, tokens,
-/// and other secrets set in `~/.zshrc` or `~/.zsh_secrets` are invisible to
-/// Plexi and every plugin it spawns. This probes the login shell for its full
-/// `env` output and sets any var not already present in the process env.
-///
-/// Skips system vars (HOME, USER, SHELL, PWD, etc.) and vars already set —
-/// never overwrites existing values so the GUI context wins on conflicts.
-/// Called after `install_login_shell_path` since PATH is already handled.
-pub fn install_login_shell_env() {
-    // System/terminal vars that are either already correct in the GUI context
-    // or that build_env() sets explicitly later. Never adopt these from the shell.
-    const SKIP: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "TMPDIR",
-        "TERM",
-        "TERM_PROGRAM",
-        "TERM_PROGRAM_VERSION",
-        "COLORTERM",
-        "NO_COLOR",
-        "FORCE_COLOR",
-        "TERMINFO",
-        "SHLVL",
-        "OLDPWD",
-        "PWD",
-        "_",
-        "PS1",
-        "PS2",
-        "XPC_FLAGS",
-        "XPC_SERVICE_NAME",
-        "APPLE_SECURITY_ASSESSMENT",
-        "COMMAND_MODE",
-        "SECURITYSESSIONID",
-        "SSH_AUTH_SOCK",
-    ];
-
-    let Some(vars) = probe_login_shell_env() else {
-        return;
-    };
-    let mut adopted_keys: Vec<&str> = Vec::new();
-    for (k, v) in &vars {
-        if SKIP.contains(&k.as_str()) {
-            continue;
-        }
-        if std::env::var(k).is_err() {
-            // SAFETY: called once, early in main(), before any threads read env.
-            unsafe {
-                std::env::set_var(k, v);
-            }
-            adopted_keys.push(k.as_str());
-        }
-    }
-    if !adopted_keys.is_empty() {
-        log::info!(
-            "Adopted {} env vars from login shell: [{}]",
-            adopted_keys.len(),
-            adopted_keys.join(", ")
-        );
-    }
-}
-
-/// A login shell that has not answered by now is hung in the user's profile
-/// chain (a prompt, a network call, a `sudo`); startup goes on without it.
-pub(crate) const LOGIN_SHELL_PROBE_LIMIT: Duration = Duration::from_secs(15);
-
-/// Run a one-shot login-shell probe fully isolated from the launching session.
-///
-/// Plexi may be launched attached to a terminal (`plexi` run directly, before
-/// the GUI window opens). A login/interactive shell spawned to read the user's
-/// env or PATH otherwise inherits that controlling terminal, so anything the
-/// profile chain touches — job control, `sudo`, `tput` — can steal the user's
-/// keystrokes or write onto their prompt (the documented "`zsh -i` hijacks
-/// SIGINT" hazard). A footgun as ordinary as a `sleep()` shell function that
-/// shells out to `sudo` then bleeds `sudo: a terminal is required` onto the
-/// launching session.
-///
-/// `plexi_distribution::bounded::Helper` gives the probe its own session with
-/// no controlling terminal, a null stdin and file-captured output, and kills
-/// the probe and its descendants at `limit` and when it exits: a background
-/// job the profile starts dies with the probe. Output past the capture limit,
-/// a non-zero exit or a timeout is None, so nothing partial is adopted.
-/// Captured stderr is routed to the channel log, never silently discarded.
-pub(crate) fn run_login_shell_probe(
-    shell: &str,
-    args: &[&str],
-    limit: Duration,
-) -> Option<plexi_distribution::bounded::Output> {
-    let what = format!("login-shell probe `{shell} {}`", args.join(" "));
-    let output = match plexi_distribution::bounded::Helper::new(shell)
-        .args(args)
-        .run(&what, limit)
-    {
-        Ok(output) => output,
-        Err(error) => {
-            log::warn!("Login-shell probe failed: {error}");
-            return None;
-        }
-    };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
-    if !stderr.is_empty() {
-        log::warn!("{what} wrote to stderr: {stderr}");
-    }
-    Some(output)
-}
-
-fn probe_login_shell_env() -> Option<HashMap<String, String>> {
-    probe_login_shell_env_of(&detect_shell())
-}
-
-fn probe_login_shell_env_of(shell: &str) -> Option<HashMap<String, String>> {
-    // `-i -l`: interactive + login. Login alone loads `~/.zprofile` /
-    // `~/.zlogin` but NOT `~/.zshrc`, so secrets sourced from `.zshrc` (e.g.
-    // `~/.zsh_secrets`) are invisible. Interactive forces `.zshrc` to load.
-    let output = run_login_shell_probe(shell, &["-i", "-l", "-c", "env"], LOGIN_SHELL_PROBE_LIMIT)?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        // Only parse lines that look like KEY=value; skip shell functions and
-        // multiline continuations from the previous key.
-        if let Some((k, v)) = line.split_once('=') {
-            if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                map.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    Some(map)
-}
-
-fn probe_login_shell_path() -> Option<String> {
-    let shell = detect_shell();
-    let output = run_login_shell_probe(
-        &shell,
-        &["-l", "-c", "printf %s \"$PATH\""],
-        LOGIN_SHELL_PROBE_LIMIT,
-    )?;
-    let path = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    if path.is_empty() {
-        return None;
-    }
-    Some(path)
-}
-
-fn fallback_path_with_homebrew() -> Option<String> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let current = std::env::var("PATH").unwrap_or_default();
-    let extras = [
-        "/opt/homebrew/bin",
-        "/opt/homebrew/sbin",
-        "/usr/local/bin",
-        "/usr/local/sbin",
-    ];
-    let missing: Vec<&str> = extras
-        .into_iter()
-        .filter(|p| !current.split(':').any(|seg| seg == *p))
-        .collect();
-    if missing.is_empty() {
-        return None;
-    }
-    let prefix = missing.join(":");
-    if current.is_empty() {
-        Some(prefix)
-    } else {
-        Some(format!("{prefix}:{current}"))
-    }
-}
-
-#[cfg(test)]
-pub fn build_env(working_directory: Option<&Path>) -> HashMap<String, String> {
-    build_env_with_secrets(working_directory, true, None)
 }
 
 /// Resolve the user's startup-file directory without accepting Plexi's own
@@ -395,13 +144,16 @@ fn is_plexi_zsh_integration_dir(candidate: &str) -> bool {
     })
 }
 
-/// Resolve workspace values only for a terminal eligible to receive them.
+/// A terminal's complete environment: the host env (`crate::host::env`)
+/// plus the terminal settings below, with workspace values only for a
+/// terminal eligible to receive them. The pane starts from exactly this map.
+#[track_caller]
 pub(crate) fn build_env_with_secrets(
     workspace_root: Option<&Path>,
     inject_workspace_secrets: bool,
     context_id: Option<u64>,
 ) -> HashMap<String, String> {
-    let mut env = HashMap::new();
+    let mut env: HashMap<String, String> = crate::host::env::vars().into_iter().collect();
 
     env.insert("TERM".into(), "xterm-256color".into());
     log::info!("shell::build_env: TERM=xterm-256color");
@@ -419,19 +171,15 @@ pub(crate) fn build_env_with_secrets(
         crate::config::config_dir().display().to_string(),
     );
 
-    env.insert(
-        "LANG".into(),
-        std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()),
-    );
-    env.insert(
-        "LC_ALL".into(),
-        std::env::var("LC_ALL").unwrap_or_else(|_| "en_US.UTF-8".into()),
-    );
+    env.entry("LANG".into())
+        .or_insert_with(|| "en_US.UTF-8".into());
+    env.entry("LC_ALL".into())
+        .or_insert_with(|| "en_US.UTF-8".into());
 
     // PATH: inherit the resolved login-shell PATH and ensure the Plexi CLI bin
     // directory (~/.local/bin or managed receipt bin_dir) is prepended inside
     // every Plexi pane, even when user dotfiles (.zshrc/.bashrc) were not edited.
-    if let Some(pane_path) = augmented_pane_path() {
+    if let Some(pane_path) = augmented_pane_path_from(env.get("PATH").map(String::as_str)) {
         env.insert("PATH".into(), pane_path);
     }
 
@@ -509,10 +257,10 @@ pub(crate) fn build_env_with_secrets(
     if shell.ends_with("/zsh") || shell.ends_with("/zsh-5") {
         match ensure_shell_integration() {
             Ok(zdotdir) => {
-                let home = std::env::var("HOME").unwrap_or_default();
+                let home = env.get("HOME").cloned().unwrap_or_default();
                 let orig = resolve_orig_zdotdir(
-                    std::env::var("PLEXI_ORIG_ZDOTDIR").ok().as_deref(),
-                    std::env::var("ZDOTDIR").ok().as_deref(),
+                    env.get("PLEXI_ORIG_ZDOTDIR").map(String::as_str),
+                    env.get("ZDOTDIR").map(String::as_str),
                     &home,
                 );
                 env.insert("PLEXI_ORIG_ZDOTDIR".into(), orig);
@@ -963,9 +711,14 @@ fn pid_cwd_backend_name() -> &'static str {
     "libproc"
 }
 
+/// The host env's PATH with the Plexi CLI bin directories prepended.
+#[track_caller]
 pub(crate) fn augmented_pane_path() -> Option<String> {
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let existing: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    augmented_pane_path_from(crate::host::env::var("PATH").as_deref())
+}
+
+fn augmented_pane_path_from(current: Option<&str>) -> Option<String> {
+    let existing: Vec<PathBuf> = std::env::split_paths(current.unwrap_or_default()).collect();
     let mut prepend: Vec<PathBuf> = Vec::new();
     let mut push_unique = |dir: PathBuf| {
         if !dir.as_os_str().is_empty()
@@ -1217,145 +970,6 @@ pub(crate) fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
-    struct LauncherColorEnvGuard {
-        prev_no_color: Option<std::ffi::OsString>,
-        prev_force_color: Option<std::ffi::OsString>,
-        _socket_lock: crate::cli::test_env::SocketEnvGuard,
-    }
-
-    impl LauncherColorEnvGuard {
-        fn new() -> Self {
-            let socket_lock = crate::cli::test_env::socket_env_guard();
-            Self {
-                prev_no_color: std::env::var_os("NO_COLOR"),
-                prev_force_color: std::env::var_os("FORCE_COLOR"),
-                _socket_lock: socket_lock,
-            }
-        }
-    }
-
-    impl Drop for LauncherColorEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: serialized via SocketEnvGuard.
-            unsafe {
-                match self.prev_no_color.as_deref() {
-                    Some(v) => std::env::set_var("NO_COLOR", v),
-                    None => std::env::remove_var("NO_COLOR"),
-                }
-                match self.prev_force_color.as_deref() {
-                    Some(v) => std::env::set_var("FORCE_COLOR", v),
-                    None => std::env::remove_var("FORCE_COLOR"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn launcher_color_overrides_are_detected_for_scrubbing() {
-        let found = launcher_color_overrides_present(|k| match k {
-            "NO_COLOR" => Some("1".into()),
-            "FORCE_COLOR" => Some("0".into()),
-            _ => None,
-        });
-        assert_eq!(
-            found,
-            vec![
-                ("NO_COLOR", "1".to_string()),
-                ("FORCE_COLOR", "0".to_string())
-            ]
-        );
-        assert!(launcher_color_overrides_present(|_| None).is_empty());
-    }
-
-    #[test]
-    fn scrub_launcher_color_overrides_clears_process_and_pane_env() {
-        let _env_guard = LauncherColorEnvGuard::new();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let profile = tmp.path().join("profile");
-        let shared = tmp.path().join("shared");
-        let cwd = tmp.path().join("cwd");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::create_dir_all(&shared).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        let _profile_guard = crate::config::set_test_profile_dir(profile.clone());
-        let _shared_guard = crate::config::set_test_shared_dir(shared);
-
-        // SAFETY: serialized via LauncherColorEnvGuard (holds SocketEnvGuard).
-        unsafe {
-            std::env::set_var("NO_COLOR", "1");
-            std::env::set_var("FORCE_COLOR", "0");
-        }
-
-        scrub_launcher_color_overrides();
-
-        assert!(std::env::var_os("NO_COLOR").is_none());
-        assert!(std::env::var_os("FORCE_COLOR").is_none());
-
-        let built = build_env(Some(&cwd));
-        assert!(!built.contains_key("NO_COLOR"));
-        assert!(!built.contains_key("FORCE_COLOR"));
-        assert_eq!(
-            built.get("COLORTERM").map(String::as_str),
-            Some("truecolor")
-        );
-
-        let colors = crate::ui::theme::Colors::from_config(&crate::config::ThemeConfig::default());
-        let context = crate::pane_ops::create::PaneContextEnv {
-            context_id: 1,
-            name: "main".to_string(),
-            description: String::new(),
-            root: Some(cwd.clone()),
-            depth: 0,
-        };
-        for (pane_id, agent_pane) in [(9_200_001, false), (9_200_002, true)] {
-            let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let record = seen.clone();
-            let _probe = crate::pane_ops::construct::probes::on_backend_entry(move |settings| {
-                *record.borrow_mut() = Some(settings.env.clone());
-                Err("stopped at backend entry".into())
-            });
-            let (tx, _rx) = std::sync::mpsc::channel();
-            let mut grant = crate::broker::pane_authority::PaneAuthority::for_test(
-                pane_id,
-                crate::broker::pane_authority::Ceiling::Baseline,
-                context.context_id,
-                cwd.clone(),
-            );
-            if !agent_pane {
-                grant.ownership = crate::broker::pane_authority::Ownership::Desktop;
-            }
-            let launch = crate::pane_ops::construct::TerminalLaunch {
-                authority: crate::broker::pane_authority::LivePaneAuthority::admitted(grant),
-                context: context.clone(),
-                cwd: Some(cwd.clone()),
-                command: None,
-                ephemeral: false,
-                env: Vec::new(),
-                mcp: crate::pane_ops::construct::McpBearer::Pane,
-                profile_dir: profile.clone(),
-            };
-            assert!(crate::app::PlexiApp::construct_terminal_in(
-                &egui::Context::default(),
-                &tx,
-                &colors,
-                14.0,
-                launch
-            )
-            .is_err());
-            let env = seen.borrow_mut().take().expect("backend entry reached");
-            assert!(
-                !env.contains_key("NO_COLOR"),
-                "NO_COLOR leaked into a constructed terminal (agent_pane={agent_pane})"
-            );
-            assert!(
-                !env.contains_key("FORCE_COLOR"),
-                "FORCE_COLOR leaked into a constructed terminal (agent_pane={agent_pane})"
-            );
-            assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn pid_cwd_fresh_bypasses_recent_cached_directory() {
         let root = tempfile::tempdir().unwrap();
@@ -1421,97 +1035,6 @@ mod tests {
     fn shell_join_special_chars_quoted() {
         let args = vec!["echo".to_string(), "$HOME".to_string()];
         assert_eq!(shell_join(&args), "echo '$HOME'");
-    }
-
-    #[test]
-    fn login_shell_probe_captures_stderr_not_inherited() {
-        // Regression (stint 0443): a probe shell that writes to stderr must have
-        // that output captured in `Output`, never inherited onto the launching
-        // session's fds. A dotfiles footgun like a `sleep()` function shelling
-        // out to `sudo` used to bleed `sudo: a terminal is required` onto the
-        // terminal Plexi was launched from.
-        let out = run_login_shell_probe(
-            "/bin/sh",
-            &["-c", "printf out; printf err 1>&2"],
-            LOGIN_SHELL_PROBE_LIMIT,
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "out");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
-    }
-
-    #[test]
-    fn login_shell_probe_stdin_is_null_no_hang() {
-        // Regression (stint 0443): stdin is redirected to /dev/null, so a probe
-        // shell that reads stdin hits EOF immediately instead of blocking on —
-        // or stealing keystrokes from — the launching terminal.
-        let out = run_login_shell_probe(
-            "/bin/sh",
-            &["-c", "cat; printf done"],
-            LOGIN_SHELL_PROBE_LIMIT,
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "done");
-    }
-
-    /// Stint 1610 (ruling 3): a background job the profile starts during
-    /// the probe dies when the probe ends. Session isolation itself is
-    /// covered in `plexi_distribution::bounded`.
-    #[cfg(unix)]
-    #[test]
-    fn a_background_job_started_by_the_profile_dies_with_the_probe() {
-        let out = run_login_shell_probe(
-            "/bin/sh",
-            &["-l", "-c", "sleep 600 & echo $!"],
-            LOGIN_SHELL_PROBE_LIMIT,
-        )
-        .unwrap();
-        let sleeper: libc::pid_t = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        // SAFETY: signal 0 only checks whether the pid exists.
-        let exists = || unsafe { libc::kill(sleeper, 0) } == 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let survived = exists();
-        // SAFETY: test cleanup of a process this test started.
-        unsafe { libc::kill(sleeper, libc::SIGKILL) };
-        assert!(!survived, "profile job {sleeper} outlived the probe");
-    }
-
-    /// Stint 1610: a profile that prints past the capture limit yields no
-    /// environment, so nothing partial is adopted.
-    #[cfg(unix)]
-    #[test]
-    fn an_oversized_env_probe_adopts_nothing() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let shell = dir.path().join("noisy-shell");
-        std::fs::write(
-            &shell,
-            format!(
-                "#!/bin/sh\nhead -c {} /dev/zero | tr '\\0' x\necho\necho FOO=bar\n",
-                plexi_distribution::bounded::CAPTURE_LIMIT
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(probe_login_shell_env_of(shell.to_str().unwrap()), None);
-    }
-
-    /// Stint 1610: a login shell hung in its profile chain is stopped at the
-    /// limit and the probe reports nothing instead of holding startup.
-    #[test]
-    fn a_hung_login_shell_probe_is_stopped_at_its_limit() {
-        let started = Instant::now();
-        let out =
-            run_login_shell_probe("/bin/sh", &["-c", "sleep 600"], Duration::from_millis(500));
-        assert!(out.is_none(), "a hung probe must not report output");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     #[test]

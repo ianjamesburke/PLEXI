@@ -36,8 +36,14 @@ pub(crate) type RestartScheduler = fn() -> Result<(), String>;
 pub(crate) fn schedule_installed_restart() -> Result<(), String> {
     let receipt = crate::distribution::installed()?
         .ok_or_else(|| "no managed installation available for restart".to_string())?;
-    plexi_distribution::transaction::schedule_restart(&receipt, std::process::id())
-        .map_err(|e| e.to_string())
+    plexi_distribution::transaction::schedule_restart(
+        &receipt,
+        std::process::id(),
+        crate::host::env::vars()
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into())),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

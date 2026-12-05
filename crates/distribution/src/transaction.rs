@@ -2302,7 +2302,13 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-pub fn schedule_restart(receipt: &Receipt, pid: u32) -> Result<()> {
+/// `env` is the restart helper's whole environment: the scheduling host's
+/// children env, which the relaunched host inherits as its launcher env.
+pub fn schedule_restart(
+    receipt: &Receipt,
+    pid: u32,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<()> {
     let installer = receipt.active.path.join(if cfg!(windows) {
         "plexi-installer.exe"
     } else {
@@ -2320,8 +2326,11 @@ pub fn schedule_restart(receipt: &Receipt, pid: u32) -> Result<()> {
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    clean_environment(&mut command);
+        .stderr(Stdio::null())
+        .env_clear();
+    let env: Vec<_> = env.into_iter().collect();
+    command.envs(env.iter().map(|(k, v)| (k, v)));
+    clean_environment_from(&mut command, env.into_iter());
     command
         .spawn()
         .context("schedule restart of installed generation")?;

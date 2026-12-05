@@ -723,17 +723,9 @@ pub fn open_http_url(url: &str) -> Result<(), String> {
         ));
     }
     #[cfg(target_os = "macos")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "detached: the browser must outlive the opener"
-    )]
-    let result = std::process::Command::new("open").arg(url).spawn();
+    let result = crate::host::env::command("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "detached: the browser must outlive the opener"
-    )]
-    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    let result = crate::host::env::command("xdg-open").arg(url).spawn();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let result: std::io::Result<std::process::Child> =
         Err(std::io::Error::other("URL open is macOS/Linux-only"));
@@ -795,11 +787,7 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "detached: the opened app must outlive the opener"
-        )]
-        let spawned = std::process::Command::new(&program).args(&args).spawn();
+        let spawned = crate::host::env::command(&program).args(&args).spawn();
         match spawned {
             Ok(_) => {
                 log::debug!("OpenArtifact: spawned `{program}` for {path:?} reveal={reveal}");

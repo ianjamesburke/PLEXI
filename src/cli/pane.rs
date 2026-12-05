@@ -1370,7 +1370,7 @@ pub(super) fn open_github_ephemeral(
         eprintln!("Cloning github:{owner}/{repo}...");
         // A network clone; the limit only stops a hung one.
         const CLONE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
-        if let Err(error) = plexi_distribution::bounded::git()
+        if let Err(error) = plexi_distribution::bounded::git(crate::host::env::helper("git"))
             .args(["clone", "--depth=1"])
             .arg(&url)
             .arg(&cache_dir)

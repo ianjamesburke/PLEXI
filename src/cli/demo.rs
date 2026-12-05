@@ -336,8 +336,7 @@ fn wait_for_enter() {
 
 fn terminal_width() -> usize {
     terminal_width_from_tty().unwrap_or_else(|| {
-        std::env::var("COLUMNS")
-            .ok()
+        crate::host::env::var("COLUMNS")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(72)
     })

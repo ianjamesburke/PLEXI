@@ -130,6 +130,9 @@ pub(super) fn prepare(
     command.stderr(slave.try_clone()?);
     command.stdout(slave);
     let pane_id = pane.to_string();
+    // `settings.env` is the shell's complete environment: nothing is
+    // inherited from this process.
+    command.env_clear();
     command.env("ALACRITTY_WINDOW_ID", &pane_id);
     command.env("USER", env_or_passwd("USER", |pw| pw.0)?);
     command.env("HOME", env_or_passwd("HOME", |pw| pw.1)?);

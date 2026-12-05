@@ -162,7 +162,7 @@ fn spawn_marked_shell_step(
     wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
 ) -> HostStepOutcome {
     let command_chars = script.chars().count();
-    let mut helper = plexi_distribution::bounded::Helper::new("sh");
+    let mut helper = crate::host::env::helper("sh");
     helper
         .arg("-c")
         .arg(script)
