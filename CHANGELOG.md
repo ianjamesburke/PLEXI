@@ -1,6 +1,23 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.10] — 2026-12-05
+
+### Changes
+- fix(agents): refresh stale Claude hook files on startup (#3520)
+- Keep Needs-you queue actions attached to the selected row ID (#3522)
+- fix(agents): add New chat to the command palette. Reuse the named-agent archive and launch flow, focus the fresh pane after closing the old chat, and show the palette route in sealed-chat notices. Cover the sealed resume and unsealed replacement with HostHarness. (#3521)
+- Use launch checkout metadata in the quit regression (#3519)
+- Decision overlay answers an agent question without moving focus (#3517)
+- fix(attention): withdraw agent questions on exit (#3518)
+- Fix plugin_check fixtures for typed UI node kinds; select cli::plugin_check on wasm_python.rs changes (#3516)
+- Reject unread keys in Python plugin UI nodes (#3513)
+- fix(merge-pr): compile alpha host test targets after squash (#3515)
+- Delete the folder secrets experiment (#3514)
+- Add just test-changed: run exactly what the selector prints (#3512)
+- Seed Cargo debug targets when wtp add creates a worktree (#3511)
+- Fix docs-only selection for generated OUT_DIR includes. Resolve the plugin guide's Markdown input from the matching build-script function's Cargo declarations, require the gate when resolution fails, and use verified docs-only paths in the selector selftest. (#3510)
+- fix: embedded changelog no longer quotes a test hook name, which failed release builds (#3509)
 ## [0.6.9] — 2026-12-05
 
 ### Changes
