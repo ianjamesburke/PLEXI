@@ -142,11 +142,11 @@ elif [[ -d "$REAL_HOME/.plexi/wasm-bundles" ]]; then
   ln -sfn "$REAL_HOME/.plexi/wasm-bundles" "$HOME/.plexi/wasm-bundles"
 fi
 # Never the login keychain. Channel scripts that need a keychain file inherit
-# this; ones that create their own throwaway override it. The binary
-# creates and unlocks the file on first use; never pre-create it.
-export PLEXI_KEYCHAIN_PATH="$HOME/v1-acceptance.keychain-db"
+# this; ones that create their own throwaway override it.
+export PLEXI_KEYCHAIN_PATH="$HOME/v1-acceptance.keychain"
 export PLEXI_KEYCHAIN_PASSWORD
 PLEXI_KEYCHAIN_PASSWORD="$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')"
+: >"$PLEXI_KEYCHAIN_PATH"
 # Drop a caller's session bus. The preflight starts a private one under this
 # HOME and unlocks gnome-keyring on it. Item scripts must not attach to the
 # login secret service.

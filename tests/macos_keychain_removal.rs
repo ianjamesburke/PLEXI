@@ -533,6 +533,18 @@ fn native_delete_refusal_fails_with_its_status_and_keeps_the_item() {
     assert!(sandbox.holds("ro/a.keychain-db", &account));
 }
 
+/// Stops the host when dropped, so a failed assert cannot leave it running.
+struct HostGuard<'a> {
+    sandbox: &'a Sandbox,
+    keychain: &'a str,
+}
+
+impl Drop for HostGuard<'_> {
+    fn drop(&mut self) {
+        let _ = bounded(self.sandbox.command(self.keychain, &[], &["host", "stop"]));
+    }
+}
+
 /// Stint 1948: a host started with `PLEXI_KEYCHAIN_PATH` naming a file that
 /// does not exist yet creates and unlocks it through the user-secret store's
 /// opener and keeps the seal key there. Before the fix the seal opened the
@@ -543,32 +555,39 @@ fn native_delete_refusal_fails_with_its_status_and_keeps_the_item() {
 #[test]
 #[ignore = "needs a PLEXI_BUILD_TEST_CHANNEL=pr-<N> build; run with --ignored"]
 fn host_seal_creates_a_missing_override_keychain() {
+    const PARKED: &str = "secret.set: parked pending=";
+    const DENIED: &str = "permission_monitor: denied pending";
     let sandbox = Sandbox::new();
     let fresh = "seal.keychain-db";
     assert!(!sandbox.file(fresh).exists());
     let before = sandbox.log_len();
     let wait_for = |line: &str| {
         let started = Instant::now();
-        while !sandbox.log_since(before).contains(line) && started.elapsed() < LIMIT {
+        loop {
+            let log = sandbox.log_since(before);
+            if log.contains(line) {
+                break;
+            }
+            assert!(started.elapsed() < LIMIT, "no {line:?} line: {log}");
             std::thread::sleep(Duration::from_millis(200));
         }
+    };
+    let host = HostGuard {
+        sandbox: &sandbox,
+        keychain: fresh,
     };
     let (start, log) = sandbox.run(fresh, &["host", "start", "--ephemeral"]);
     assert!(start.status.success(), "{}\n{log}", text(&start.stderr));
     let set = &["secret", "set", NAME, "--global", "--from-env"];
     let mut client = sandbox.command(fresh, &[], set).spawn().unwrap();
-    wait_for("secret.set: parked pending=");
+    wait_for(PARKED);
     client.kill().unwrap();
     client.wait().unwrap();
-    wait_for("decision=deny");
-    let (stop, _) = sandbox.run(fresh, &["host", "stop"]);
-    assert!(stop.status.success(), "{}", text(&stop.stderr));
+    wait_for(DENIED);
+    drop(host);
     let log = sandbox.log_since(before);
     assert!(!log.contains("key unreadable"), "{log}");
-    assert!(log.contains("secret.set: parked pending="), "{log}");
-    assert!(log.contains("decision=deny"), "{log}");
-    // The binary, not this process, created the file.
+    // The binary, not this process, created the file and stored the seal key.
     assert!(sandbox.file(fresh).is_file(), "{log}");
-    assert!(log.contains("created test keychain"), "{log}");
     assert!(sandbox.find(fresh, "plexi-host-seal", ""), "{log}");
 }

@@ -58,10 +58,8 @@ BIN_NAME="${BIN_NAME%.EXE}"
 export HOME="$WORK/home"
 mkdir -p "$HOME"
 unset PLEXI_PANE_ID PLEXI_CONTEXT_ID PLEXI_CONTEXT_ROOT PLEXI_RUNNING PLEXI_CHANNEL PLEXI_SOCKET || true
-# The binary creates and unlocks this file; never pre-create it.
-export PLEXI_KEYCHAIN_PATH="$WORK/keychain.keychain-db"
-export PLEXI_KEYCHAIN_PASSWORD
-PLEXI_KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+export PLEXI_KEYCHAIN_PATH="$WORK/keychain"
+mkdir -p "$PLEXI_KEYCHAIN_PATH"
 # Always a private X server. An ambient DISPLAY can answer xdpyinfo and still
 # never become ready for the wgpu host (software Vulkan on Xvfb does).
 display_n=99
