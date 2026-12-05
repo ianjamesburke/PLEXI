@@ -2,11 +2,13 @@
 //!
 //! An id open that admission answers with [`LaunchError::Waiting`] is held
 //! here instead of refused, when its caller can still hear the answer: a CLI
-//! connection, an in-process caller or a palette window. Each logic pass, and
-//! right before a desktop decision is applied, every held open is checked.
-//! Allow replays the open; Deny, a caller that left, the asking pane gone or
-//! the clock running out ends it, and an undecided ask is retired so a later
-//! click starts nothing. The host raises the ask with the arm delay kept.
+//! connection, an in-process caller or a palette window. The person's Allow
+//! on the card is the only authority, as on alpha; a hold only decides
+//! whether the view also opens. Each logic pass checks every hold: Allow
+//! replays the open after checking caller, clock and destination once more;
+//! Deny ends it; a caller that left, the asking pane gone or the clock
+//! running out drops it, and its ask stays an ordinary ask under the bell.
+//! The host raises the ask with the arm delay kept.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,7 +25,7 @@ pub(crate) const HELD_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// One open waiting on a person's answer to its plugin's load ask.
 pub(crate) struct HeldOpen {
     pending_request_id: String,
-    /// Owns the ask: it is read and retired through this principal.
+    /// Owns the ask: its decision is read through this principal.
     principal: Principal,
     /// The id the caller opened, for messages.
     plugin: String,
@@ -271,8 +273,10 @@ impl PlexiApp {
         self.windows.iter().any(|win| win.panes.contains_key(pane))
     }
 
-    /// Settle every held open: run each logic pass and right before a desktop
-    /// decision is applied, so a caller that left cannot be answered.
+    /// Settle every held open, each logic pass. A hold only decides whether
+    /// the view also opens: it never retires its ask. Deny ends it; Allow
+    /// replays it; a caller gone, an origin or destination gone or the clock
+    /// run out drops it, and the ask stays an ordinary ask under the bell.
     pub(crate) fn service_held_opens(&mut self) {
         if self.held_opens.is_empty() {
             return;
@@ -284,75 +288,21 @@ impl PlexiApp {
                 return;
             }
         };
-        let now = Instant::now();
         let mut allowed = Vec::new();
-        let mut ended = Vec::new();
         for held in std::mem::take(&mut self.held_opens) {
-            let decision = monitor
-                .records_for(&held.principal)
-                .decision(&held.pending_request_id);
-            let origin_current = match &held.caller {
-                HeldCaller::Cli {
-                    origin,
-                    request,
-                    scope_revision,
-                    ..
-                } => {
-                    self.deferred_origin_is_current(origin, *scope_revision)
-                        .is_ok()
-                        // A saved command names the pane it acts for; that
-                        // pane closing ends the hold too (review F6).
-                        && self.named_pane_open(request)
-                }
-                HeldCaller::Palette { .. } => true,
-            } && match self.destination_window(&held) {
-                Ok(_) => true,
-                Err(why) => {
-                    log::info!(
-                        "held_open: destination gone plugin={}: {why}",
-                        shown(&held.plugin)
-                    );
-                    false
-                }
-            };
-            match (decision, self.held_caller_live(&held.caller)) {
-                (Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways), _) => {
-                    ended.push((held, End::Denied))
-                }
-                (_, false) => ended.push((held, End::CallerGone)),
-                _ if !origin_current => ended.push((held, End::OriginGone)),
-                // An Allow recorded after the clock ran out does not launch.
-                _ if now >= held.expires_at => ended.push((held, End::Timeout)),
-                (Some(_), true) => allowed.push(held),
-                (None, true) => self.held_opens.push(held),
-            }
-        }
-        let mut retired = std::collections::HashSet::new();
-        for (held, end) in ended {
-            let undecided = monitor
+            match monitor
                 .records_for(&held.principal)
                 .decision(&held.pending_request_id)
-                .is_none();
-            let still_held = self
-                .held_opens
-                .iter()
-                .any(|other| other.pending_request_id == held.pending_request_id);
-            if undecided && !still_held && retired.insert(held.pending_request_id.clone()) {
-                monitor
-                    .records_for(&held.principal)
-                    .retire_pending(std::slice::from_ref(&held.pending_request_id));
-                // The ask is gone with its open; so is its overlay.
-                if self
-                    .attention_queue
-                    .decision_overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.ask_id == held.pending_request_id)
-                {
-                    self.attention_queue.decision_overlay = None;
-                    self.sync_attention_queue_layer();
+            {
+                Some(ApprovalChoice::Deny | ApprovalChoice::DenyAlways) => {
+                    self.end_held_open(held, End::Denied, false)
                 }
+                Some(_) => allowed.push(held),
+                None => match self.held_open_check(&held) {
+                    Ok(_) => self.held_opens.push(held),
+                    Err(end) => self.end_held_open(held, end, true),
+                },
             }
-            self.end_held_open(held, end);
         }
         for held in allowed {
             self.resume_held_open(held);
@@ -365,7 +315,47 @@ impl PlexiApp {
         }
     }
 
-    fn end_held_open(&mut self, held: HeldOpen, end: End) {
+    /// Whether `held` may still open: its caller is live, its clock has not
+    /// run out and where it came from and goes to are unchanged. The window
+    /// it opens in, or why it may not.
+    fn held_open_check(&mut self, held: &HeldOpen) -> Result<usize, End> {
+        if !self.held_caller_live(&held.caller) {
+            return Err(End::CallerGone);
+        }
+        if Instant::now() >= held.expires_at {
+            return Err(End::Timeout);
+        }
+        if let HeldCaller::Cli {
+            origin,
+            request,
+            scope_revision,
+            ..
+        } = &held.caller
+        {
+            if let Err(why) = self.deferred_origin_is_current(origin, *scope_revision) {
+                log::info!(
+                    "held_open: origin gone plugin={}: {why}",
+                    shown(&held.plugin)
+                );
+                return Err(End::OriginGone);
+            }
+            // A saved command names the pane it acts for (review F6).
+            if !self.named_pane_open(request) {
+                return Err(End::OriginGone);
+            }
+        }
+        self.destination_window(held).map_err(|why| {
+            log::info!(
+                "held_open: destination gone plugin={}: {why}",
+                shown(&held.plugin)
+            );
+            End::OriginGone
+        })
+    }
+
+    /// Drop `held` with no launch, telling a caller still there. `ask_open`:
+    /// its ask is undecided and stays under the bell.
+    fn end_held_open(&mut self, held: HeldOpen, end: End, ask_open: bool) {
         log::info!(
             "held_open: ended plugin={} caller={} why={} pending={}",
             shown(&held.plugin),
@@ -373,17 +363,22 @@ impl PlexiApp {
             end.as_str(),
             held.pending_request_id
         );
+        let stays = if ask_open {
+            " Its ask stays under the bell."
+        } else {
+            ""
+        };
         let message = match end {
             End::Denied => format!(
                 "Did not open {}: loading it was denied in the Plexi window.",
                 shown(&held.plugin)
             ),
             End::Timeout => format!(
-                "Did not open {}: no answer in 2 minutes.",
+                "Did not open {}: no answer in 2 minutes.{stays}",
                 shown(&held.plugin)
             ),
             End::OriginGone => format!(
-                "Did not open {}: where it was opened from closed or changed.",
+                "Did not open {}: where it was opened from closed or changed.{stays}",
                 shown(&held.plugin)
             ),
             End::CallerGone => {
@@ -437,8 +432,21 @@ impl PlexiApp {
         Ok(win)
     }
 
+    /// Test hook: replay the first held open as if the sweep had found it
+    /// Allowed, skipping the sweep's own classification.
+    #[cfg(test)]
+    pub(crate) fn resume_first_held_open_for_test(&mut self) {
+        let held = self.held_opens.remove(0);
+        self.resume_held_open(held);
+    }
+
     fn resume_held_open(&mut self, held: HeldOpen) {
-        let target_win = self.destination_window(&held);
+        // Checked again right before the launch: a caller can leave, or the
+        // clock run out, after the sweep classified this hold (review 2 #3).
+        let target_win = match self.held_open_check(&held) {
+            Ok(win) => win,
+            Err(end) => return self.end_held_open(held, end, false),
+        };
         log::info!(
             "held_open: opened on Allow plugin={} caller={} pending={}",
             shown(&held.plugin),
@@ -447,29 +455,14 @@ impl PlexiApp {
         );
         match held.caller {
             HeldCaller::Cli {
-                origin,
-                request,
-                reply,
-                scope_revision,
-                ..
+                origin, request, ..
             } => {
-                if let Err(error) = self.deferred_origin_is_current(&origin, scope_revision) {
-                    log::info!("held_open: not replayed: {error}");
-                    crate::rpc::write_json_response(
-                        &reply,
-                        serde_json::json!({"error": error, "error_code": "permission_denied"}),
-                    );
-                    return;
-                }
-                // Checked this pass: replay launches exactly where it was held.
-                self.held_replay_window = Some(held.dest.window_id);
+                // Replay launches exactly where it was held.
+                self.held_replay_window = Some(self.windows[target_win].window_id);
                 self.handle_pane_ipc_request(origin, *request);
                 self.held_replay_window = None;
             }
             HeldCaller::Palette { source, workspace } => {
-                let Ok(target_win) = target_win else {
-                    return;
-                };
                 if let Err(reason) =
                     self.open_from_palette(target_win, &held.plugin, source, workspace)
                 {

@@ -2165,7 +2165,8 @@ impl PlexiApp {
                     )
                     .map_err(DecisionFailure::from)
                     .and_then(|evidence| {
-                        self.decide_pending_from_desktop(&monitor, &evidence, request_id, choice)
+                        monitor
+                            .decide_pending(&evidence, request_id, choice)
                             .map_err(DecisionFailure::from)
                     });
                 match decided {

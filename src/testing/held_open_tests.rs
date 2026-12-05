@@ -1,7 +1,7 @@
 //! Stint 2034: a plugin's first open waits for the person's Allow and then
 //! opens the view it was asked for. The open is held with a live waiter and a
-//! clock; when either ends, the ask is retired and a later click starts
-//! nothing.
+//! clock; when either ends, the hold is dropped and the ask stays an
+//! ordinary ask under the bell: a later Allow grants and opens nothing.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -244,18 +244,17 @@ impl Rig {
         self.h.run_frames(2);
     }
 
-    /// An Allow after the open ended: refused, and no start follows.
-    fn assert_late_allow_starts_nothing(&mut self, ask: &str) {
-        assert!(
-            Self::monitor()
-                .approve_pending(ask, ApprovalChoice::Always)
-                .is_err(),
-            "a click after the open ended was accepted"
-        );
+    /// After the hold ended, its ask stays under the bell as on alpha; a
+    /// later Allow grants the load and opens nothing (stint 2034 ruling B).
+    fn assert_ask_stays_and_late_allow_opens_nothing(&mut self, ask: &str) {
+        assert!(self.h.app.held_opens.is_empty(), "the hold was not dropped");
+        assert_eq!(Self::ask().as_deref(), Some(ask), "a hold retired its ask");
+        Self::monitor()
+            .approve_pending(ask, ApprovalChoice::Always)
+            .expect("the ask still takes the person's Allow");
         self.h.run_frames(3);
-        assert!(self.panes().is_empty(), "a late Allow started the plugin");
-        assert!(Self::ask().is_none(), "the ended open left its ask");
-        assert!(self.h.app.held_opens.is_empty());
+        assert!(self.panes().is_empty(), "a late Allow opened the view");
+        assert_load_grant();
     }
 }
 
@@ -344,7 +343,7 @@ fn closing_the_palette_window_ends_the_held_open() {
     let ask = Rig::ask().unwrap();
     rig.h.app.delete_window(window);
     rig.h.run_frames(2);
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 #[test]
@@ -373,7 +372,9 @@ fn the_clock_ends_a_held_palette_open() {
     let hint = rig.h.app.attention_queue.transient_hint.clone();
     assert_eq!(
         hint.map(|(text, _)| text),
-        Some(format!("Did not open {ID}: no answer in 2 minutes."))
+        Some(format!(
+            "Did not open {ID}: no answer in 2 minutes. Its ask stays under the bell."
+        ))
     );
     assert!(
         log.lines()
@@ -382,7 +383,7 @@ fn the_clock_ends_a_held_palette_open() {
         "{:#?}",
         log.lines()
     );
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// An in-process caller (a `plexi run` step) is held and answered with the
@@ -416,7 +417,7 @@ fn the_clock_ends_a_held_cli_open_with_approval_timeout() {
     let reply = crate::testing::reply::json(&reply);
     assert_eq!(reply["error_code"], "approval_timeout", "{reply}");
     assert_eq!(reply["timeout"], true, "{reply}");
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// The in-pane `view open`, over a real socket with the real client
@@ -500,7 +501,7 @@ fn an_in_pane_caller_that_disconnects_ends_the_held_open() {
         "{:#?}",
         log.lines()
     );
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// Queue an outside-pane `view open` naming the receipt `label`, as
@@ -599,7 +600,7 @@ fn a_queued_caller_that_disconnects_ends_the_held_open() {
     assert_eq!(rig.h.app.held_opens.len(), 1);
     drop(client);
     rig.h.run_frames(2);
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// A queue file naming a label the host does not hold has no waiter, so the
@@ -716,7 +717,9 @@ fn a_held_open_behind_another_decision_waits_under_the_bell_and_times_out() {
             .transient_hint
             .clone()
             .map(|(text, _)| text),
-        Some(format!("Did not open {ID}: no answer in 2 minutes."))
+        Some(format!(
+            "Did not open {ID}: no answer in 2 minutes. Its ask stays under the bell."
+        ))
     );
     let pending: Vec<String> = Rig::monitor()
         .host_records()
@@ -724,7 +727,7 @@ fn a_held_open_behind_another_decision_waits_under_the_bell_and_times_out() {
         .into_iter()
         .map(|row| row.pending_request_id)
         .collect();
-    assert!(!pending.contains(&second), "the timed-out ask was retired");
+    assert!(pending.contains(&second), "the timed-out ask stays");
     assert!(pending.contains(&first), "the other ask still waits");
     assert_eq!(
         rig.h
@@ -852,7 +855,7 @@ fn closing_an_unfocused_palette_window_ends_the_held_open() {
     assert_ne!(rig.h.app.active_window, window, "another window has focus");
     rig.h.app.delete_window(window);
     rig.h.run_frames(2);
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 fn inventory_caller(agent: bool) -> crate::broker::gate::PermissionCaller {
@@ -932,6 +935,24 @@ fn inventory_allow(requested: Option<ApprovalChoice>) -> (String, String) {
     (ask, needs_you_id)
 }
 
+/// The standing load grants written for the fixture.
+fn load_grants() -> Vec<crate::broker::gate::PermissionEntry> {
+    Rig::monitor()
+        .host_records()
+        .entries()
+        .into_iter()
+        .filter(|entry| {
+            entry.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL
+                && entry.kind == "allow"
+        })
+        .collect()
+}
+
+/// The person's Allow wrote a standing load grant.
+fn assert_load_grant() {
+    assert!(!load_grants().is_empty(), "no load grant was written");
+}
+
 /// No standing load grant was written for the fixture.
 fn assert_no_load_grant() {
     let grants: Vec<_> = Rig::monitor()
@@ -975,15 +996,15 @@ fn an_inventory_allow_of_the_load_ask_files_a_card_and_the_open_follows_it() {
             assert_eq!(rig.h.app.held_opens.len(), 1);
             assert_no_load_grant();
             rig.expire_holds();
-            rig.assert_late_allow_starts_nothing(&ask);
+            rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
         }
     }
 }
 
-/// Review F3: the caller leaves after the last logic pass and before the
-/// inventory card is approved. The approval sweeps first: no grant, no pane.
+/// The caller leaves before the inventory card is approved. The person's
+/// approval still grants, as on alpha; the view does not open.
 #[test]
-fn an_inventory_confirmation_after_the_caller_left_grants_nothing() {
+fn an_inventory_confirmation_after_the_caller_left_grants_and_opens_nothing() {
     let mut rig = Rig::new();
     let terminal = rig.h.add_focused_terminal();
     let (_token, client) = rig.open_from_pane(terminal);
@@ -993,15 +1014,15 @@ fn an_inventory_confirmation_after_the_caller_left_grants_nothing() {
     approve_on_card(&mut rig, &card);
     rig.h.run_frames(3);
     assert!(rig.panes().is_empty(), "a gone caller's open launched");
-    assert_no_load_grant();
-    assert!(Rig::ask().is_none(), "the ask was retired");
-    let _ = ask;
+    assert!(rig.h.app.held_opens.is_empty());
+    assert_load_grant();
+    assert!(Rig::ask().is_none(), "the person's approval decided {ask}");
 }
 
-/// Review F3: the clock ran out before the inventory card was approved. The
-/// approval sweeps first and the expired hold never launches or grants.
+/// The clock ran out before the inventory card was approved. The approval
+/// grants, as on alpha; the expired hold never launches.
 #[test]
-fn an_inventory_confirmation_after_the_clock_ran_out_grants_nothing() {
+fn an_inventory_confirmation_after_the_clock_ran_out_grants_and_opens_nothing() {
     let mut rig = Rig::new();
     rig.open_from_palette();
     rig.h.run_frames(2);
@@ -1010,7 +1031,7 @@ fn an_inventory_confirmation_after_the_clock_ran_out_grants_nothing() {
     approve_on_card(&mut rig, &card);
     rig.h.run_frames(3);
     assert!(rig.panes().is_empty(), "an expired hold launched");
-    assert_no_load_grant();
+    assert_load_grant();
     assert!(rig.h.app.held_opens.is_empty());
 }
 
@@ -1064,7 +1085,7 @@ fn closing_the_asking_pane_ends_its_held_open() {
         }
         other => panic!("the caller is told the open ended: {other:?}"),
     }
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// Review F6: a saved-command `view open` names the pane it acts for (its
@@ -1096,7 +1117,7 @@ fn closing_the_pane_a_saved_command_open_names_ends_its_held_open() {
     assert!(rig.h.app.held_opens.is_empty());
     let reply = crate::testing::reply::json(&reply);
     assert_eq!(reply["error_code"], "permission_denied", "{reply}");
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// Review F6: a socket hold keeps the caller's process start time, so a
@@ -1206,6 +1227,38 @@ fn a_host_raised_card_arms_only_after_it_is_painted() {
     assert!(Rig::ask().is_none());
 }
 
+/// Review 2 finding 3: the check that guards a launch runs in the replay
+/// itself, right before it starts, not only in the sweep that classified
+/// the hold. An Allowed hold whose clock ran out, or whose socket caller
+/// left, after classification does not launch.
+#[test]
+fn a_replay_checks_its_caller_and_clock_right_before_launching() {
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.h.app.held_opens[0].expires_at = Instant::now();
+    rig.h.app.resume_first_held_open_for_test();
+    rig.h.run_frames(1);
+    assert!(rig.panes().is_empty(), "an expired replay launched");
+
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let (_token, client) = rig.open_from_pane(terminal);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    drop(client);
+    rig.h.app.resume_first_held_open_for_test();
+    rig.h.run_frames(1);
+    assert!(rig.panes().is_empty(), "a gone caller's replay launched");
+}
+
 /// The context of the window holding `pane`.
 fn context_of(rig: &Rig, pane: u64) -> u64 {
     rig.h
@@ -1245,7 +1298,7 @@ fn a_held_open_replays_in_the_context_it_was_held_in() {
 }
 
 /// Review F4: if the id now resolves to a different copy of the plugin, the
-/// hold ends with no launch and its ask retired.
+/// hold ends with no launch and its ask stays.
 #[test]
 fn a_held_open_whose_plugin_now_resolves_elsewhere_ends_without_launching() {
     let log = crate::testing::test_log::capture();
@@ -1274,7 +1327,7 @@ fn a_held_open_whose_plugin_now_resolves_elsewhere_ends_without_launching() {
         "{:#?}",
         log.lines()
     );
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// Review F4: closing the window a CLI open was held for ends it.
@@ -1289,7 +1342,7 @@ fn closing_the_window_a_cli_open_was_held_for_ends_it() {
     let ask = Rig::ask().unwrap();
     rig.h.app.delete_window(window);
     rig.h.run_frames(2);
-    rig.assert_late_allow_starts_nothing(&ask);
+    rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
 /// Review F7: only a profile install (one copy) is held. An id that resolves

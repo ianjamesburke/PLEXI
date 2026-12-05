@@ -1080,20 +1080,6 @@ impl PlexiApp {
         }
     }
 
-    /// Decide broker ask `id` with the evidence the surface showing it
-    /// issued. Like every desktop decision, it settles held opens first, so
-    /// an open whose caller left or whose clock ran out is never answered.
-    pub(crate) fn decide_pending_from_desktop(
-        &mut self,
-        monitor: &crate::broker::gate::PermissionMonitor,
-        evidence: &crate::broker::consent::DecisionEvidence,
-        id: &str,
-        choice: crate::broker::gate::ApprovalChoice,
-    ) -> Result<(), String> {
-        self.service_held_opens();
-        monitor.decide_pending(evidence, id, choice)
-    }
-
     /// Approve a Needs-you record with the evidence the surface showing it
     /// issued (stint 1285). Resolving a record never mints a plugin grant.
     pub(crate) fn approve_from_desktop(
@@ -1102,8 +1088,6 @@ impl PlexiApp {
         id: &str,
         label: &str,
     ) -> Result<(), String> {
-        // An inventory change can decide a held open's ask: settle holds first.
-        self.service_held_opens();
         let monitor =
             crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
                 .map_err(|error| error.to_string())?;
@@ -1113,7 +1097,6 @@ impl PlexiApp {
     /// Refuse or dismiss a Needs-you record at the desktop. It narrows, so
     /// it needs real input but no arm delay and no evidence.
     pub(crate) fn refuse_from_desktop(&mut self, id: &str, label: &str) -> Result<(), String> {
-        self.service_held_opens();
         if self.synthetic_input_frame {
             log::info!("permission_seal: ignored synthetic {label} refusal id={id}");
             return Err("Ignored: only the person at the desktop can do this.".to_string());
@@ -1172,7 +1155,6 @@ impl PlexiApp {
         answer: &str,
         label: &str,
     ) -> Result<(), String> {
-        self.service_held_opens();
         let monitor =
             crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
                 .map_err(|error| error.to_string())?;
