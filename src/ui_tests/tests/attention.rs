@@ -405,7 +405,21 @@ fn screenshot_claude_question_decision_overlay() {
         PermissionMonitor,
     };
     let mut h = PlexiUiHarness::new_sized(1100.0, 760.0);
-    let pane_id = add_focused_pane(&mut h);
+    let focused = add_focused_pane(&mut h);
+    h.run_steps(2);
+    let pane_id = h.with_app_mut(|app| {
+        app.router.get_mut(0).name = "Release planning".into();
+        let id = app.split_focused(true, None, false, false, None).unwrap();
+        let terminal = app.windows[app.active_window]
+            .panes
+            .get_mut(&id)
+            .and_then(Pane::as_terminal_mut)
+            .unwrap();
+        terminal.name = Some("Research agent".into());
+        terminal.name_locked = true;
+        id
+    });
+    h.focus_pane(focused).unwrap();
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
     let question = "Which color do you pick?";
     let id = monitor
@@ -439,8 +453,16 @@ fn screenshot_claude_question_decision_overlay() {
             }),
         )
         .unwrap();
-    h.with_app_mut(|app| assert!(app.open_decision_overlay_for_ask(&id)));
+    h.with_app_mut(|app| {
+        app.summon_decision_overlay();
+        assert_eq!(app.active_focused_pane_id(), Some(focused));
+        assert_eq!(
+            app.attention_queue.decision_overlay.as_ref().unwrap().ask_id,
+            id
+        );
+    });
     h.run_steps(3);
+    assert!(h.host_has_label("· Research agent (Release planning)"));
     assert!(h.host_has_label(question));
     assert!(h.host_has_label("Match the warm palette"));
     assert!(h.host_has_label("Match the cool palette"));

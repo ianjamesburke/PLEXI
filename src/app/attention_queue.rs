@@ -1543,8 +1543,7 @@ impl PlexiApp {
         }
     }
 
-    /// Open the Decision Overlay for a specific ask ID, jumping to its context and pane
-    /// at `ZoomLevel::Columns`.
+    /// Open a decision in place. Optionless asks open their source pane directly.
     pub fn open_decision_overlay_for_ask(&mut self, ask_id: &str) -> bool {
         self.sync_attention_queue();
         let Some(bar) = self
@@ -1566,10 +1565,6 @@ impl PlexiApp {
         }
         if bar.category == QueueCategory::Notice {
             self.attention_queue.seen_notice_ids.insert(bar.id.clone());
-        }
-        // Host notices are not about any pane: stay where the person is.
-        if bar.category != QueueCategory::Notice && bar.pane_id != 0 {
-            self.jump_to_pane_at_columns(bar.pane_id);
         }
         // The person opening the overlay on real input is the evidence that
         // nothing appeared by surprise (stint 1954); one the host raises, or
@@ -1617,7 +1612,7 @@ impl PlexiApp {
             .open(crate::app::FocusKind::AttentionQueue, Some(bar.id.clone()));
         self.sync_attention_queue();
         log::info!(
-            "decision_overlay: opened ask_id={} pane_id={}",
+            "decision_overlay: opened without jumping ask_id={} pane_id={}",
             bar.id,
             bar.pane_id
         );
@@ -1807,9 +1802,10 @@ impl PlexiApp {
         )
     }
 
-    /// Single destination helper for mouse and keyboard activation from attention items.
+    /// Explicit activation of an attention item from the queue or Tree Atlas.
     ///
-    /// For asks and notices, opens the Decision Overlay.
+    /// For asks, jumps to the source pane and opens the Decision Overlay if there are options.
+    /// For notices, opens the Decision Overlay in place.
     /// For results, navigates to the resolved destination (live parent, source pane,
     /// or result artifact) while leaving the child result reachable in the queue.
     pub fn activate_attention_bar(&mut self, bar: &QueueBar) -> AttentionDestination {
@@ -1823,6 +1819,9 @@ impl PlexiApp {
 
         match &dest {
             AttentionDestination::DecisionOverlay(ask_id) => {
+                if bar.category == QueueCategory::Ask && bar.pane_id != 0 {
+                    self.jump_to_pane_at_columns(bar.pane_id);
+                }
                 self.open_decision_overlay_for_ask(ask_id);
             }
             AttentionDestination::LiveParent(parent_id) => {
@@ -1908,7 +1907,7 @@ impl PlexiApp {
     /// `Cmd+Alt+B`:
     /// - If inside the Decision Overlay: defer current ask and advance to the next ask.
     /// - Else if the focused pane has an open ask: open the Decision Overlay on it.
-    /// - Else jump to the oldest ask and open the Decision Overlay.
+    /// - Else open the oldest ask.
     /// - If no asks exist: show a 1.5s hint.
     pub fn summon_decision_overlay(&mut self) {
         self.sync_attention_queue();
@@ -6052,6 +6051,7 @@ mod tests {
             AttentionDestination::DecisionOverlay("ask-test".into())
         );
         h.app.activate_attention_bar(&bar_ask);
+        assert_eq!(h.app.active_focused_pane_id(), Some(p_ask));
         assert!(h.app.attention_queue.decision_overlay.is_some());
         assert_eq!(
             h.app
@@ -6212,6 +6212,79 @@ mod tests {
 
     fn read_claude_question_reply(response: &str) -> serde_json::Value {
         crate::testing::reply::json(response)
+    }
+
+    #[test]
+    fn decision_overlay_answers_a_background_pane_without_moving_focus() {
+        let mut h = HostHarness::new();
+        let focused = h.add_focused_terminal();
+        let asking = h.add_focused_terminal();
+        assert!(h
+            .app
+            .wrap_panes_to_subcontext(&[asking], asking, Some("Research".into())));
+        let origin = h.origin_from_pane(asking);
+        let (pre, permission) = claude_question_fixture();
+        assert_eq!(
+            read_claude_question_reply(&send_claude_question_event(&mut h, &origin, &pre))["ok"],
+            true
+        );
+        let response = send_claude_question_event(&mut h, &origin, &permission);
+        assert!(!crate::testing::reply::answered(&response));
+
+        assert!(h.app.jump_to_pane_at_columns(focused));
+        let win = h.app.active_window;
+        let context = h.app.router.active().context_id;
+        let tile = h.app.windows[win].focused_pane.unwrap();
+        assert_ne!(h.app.find_pane_in_any_window(asking).unwrap().0, win);
+        h.app.windows[win].zoom_to(tile);
+        let assert_location = |h: &HostHarness| {
+            assert_eq!(h.app.active_focused_pane_id(), Some(focused));
+            assert_eq!(h.app.active_window, win);
+            assert_eq!(h.app.router.active().context_id, context);
+            assert_eq!(h.app.windows[win].zoomed_pane, Some(tile));
+        };
+        assert_location(&h);
+        h.frame(crate::app::key_str_to_egui_raw_input("cmd+alt+b").unwrap());
+        assert_location(&h);
+        h.run_frames(2);
+        let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
+        assert_eq!(overlay.pane_id, asking);
+        assert_eq!(overlay.selected_idx, 0);
+
+        h.terminal_backend(focused).enable_input_tap();
+        h.frame(crate::app::key_str_to_egui_raw_input("y").unwrap());
+        h.press_key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_location(&h);
+        assert_eq!(
+            h.app
+                .attention_queue
+                .decision_overlay
+                .as_ref()
+                .unwrap()
+                .selected_idx,
+            1,
+            "ArrowDown must reach the decision overlay"
+        );
+        assert!(!crate::testing::reply::answered(&response));
+
+        h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_location(&h);
+        assert!(h.app.attention_queue.decision_overlay.is_none());
+        assert!(
+            h.terminal_backend(focused).take_input_tap().is_empty(),
+            "typing, navigation and submission must stay out of the focused terminal"
+        );
+        h.run_frames(2);
+        h.frame(crate::app::key_str_to_egui_raw_input("y").unwrap());
+        assert_eq!(h.terminal_backend(focused).take_input_tap(), b"y");
+
+        let reply = read_claude_question_reply(&response);
+        assert_eq!(
+            reply["decision"]["hookSpecificOutput"]["decision"]["updatedInput"]["answers"]
+                ["Which color do you pick?"],
+            "Blue",
+            "{reply}"
+        );
     }
 
     #[test]
