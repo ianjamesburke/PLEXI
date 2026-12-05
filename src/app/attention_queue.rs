@@ -6323,12 +6323,12 @@ mod tests {
 
         if lose_focus_before_release {
             // The key-up never arrives: another app owned it.
-            for focused in [false, true] {
-                h.frame(egui::RawInput {
-                    events: vec![egui::Event::WindowFocused(focused)],
-                    ..Default::default()
-                });
-            }
+            // Covered by another app: eframe runs `logic` but never `ui`.
+            h.hidden_frame_with(vec![egui::Event::WindowFocused(false)]);
+            h.frame(egui::RawInput {
+                events: vec![egui::Event::WindowFocused(true)],
+                ..Default::default()
+            });
         } else {
             let mut release_input = key_tap();
             release_input.events.drain(..release_input.events.len() - 1);

@@ -586,6 +586,11 @@ impl HostHarness {
     /// passes alone; anything only drained in `ui` wedges until the window is
     /// next uncovered.
     pub fn hidden_frame(&mut self) -> &mut Self {
+        self.hidden_frame_with(Vec::new())
+    }
+
+    /// A hidden pass that also delivers `events`.
+    pub fn hidden_frame_with(&mut self, events: Vec<egui::Event>) -> &mut Self {
         let app = &mut self.app;
         use eframe::App;
         let viewport_id = egui::ViewportId::ROOT;
@@ -594,6 +599,7 @@ impl HostHarness {
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
             )),
+            events,
             ..Default::default()
         };
         input.viewports.entry(viewport_id).or_default().occluded = Some(true);
