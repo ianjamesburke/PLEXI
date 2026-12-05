@@ -220,9 +220,8 @@ impl PlexiApp {
         })
     }
 
-    /// `origin` as it will be once pane `closing` is gone: unchanged unless
-    /// the caller is that pane, then classified again from its kernel
-    /// witness without it (no parent pane is named for it).
+    /// Launch source after `closing` is gone. Drop a retired UI anchor and
+    /// reclassify a socket caller from its kernel witness without that pane.
     fn origin_without_pane(
         &self,
         origin: &crate::broker::caller::RequestOrigin,
@@ -231,6 +230,9 @@ impl PlexiApp {
     ) -> (crate::broker::caller::RequestOrigin, Option<u64>) {
         use crate::broker::caller::{RequestOrigin, SocketCaller};
         match (origin, closing) {
+            (RequestOrigin::HostUi, Some(closing)) if caller == Some(closing) => {
+                (RequestOrigin::HostUi, None)
+            }
             (RequestOrigin::Socket(SocketCaller::Pane(pane)), Some(closing))
                 if pane.visible_pane == closing || pane.terminal_pane == closing =>
             {

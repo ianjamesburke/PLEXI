@@ -31,6 +31,11 @@ const CLOSE: RowAction = RowAction {
     label: "Close pane",
     chord: None,
 };
+const NEW_CHAT: RowAction = RowAction {
+    id: "new-chat",
+    label: "New chat",
+    chord: None,
+};
 
 #[derive(Default)]
 pub(crate) struct PaletteAgents {
@@ -163,6 +168,7 @@ impl LoadedAgentSource {
                     chord: Some("Enter"),
                     ..FOCUS
                 });
+                entry.row.actions.push(NEW_CHAT);
                 entry
             })
             .collect();
@@ -278,6 +284,9 @@ impl AgentEntry {
         }
         entry.row.actions.extend([FOCUS, CLOSE]);
         entry.row.actions[0].chord = Some("Enter");
+        if agent.definition_id.is_some() && !agent.ephemeral {
+            entry.row.actions.push(NEW_CHAT);
+        }
         entry.printed = printed;
         entry
     }
@@ -578,6 +587,29 @@ impl PlexiApp {
             }
             (AgentTarget::Definition(name), "focus") => {
                 self.open_named_agent(
+                    &name,
+                    &origin.cwd,
+                    origin.caller,
+                    &crate::broker::caller::RequestOrigin::from_input(input),
+                )?;
+            }
+            (target, "new-chat") => {
+                // A fresh chat can replace the invoking pane and receives a new grant.
+                if input != InputOrigin::Human {
+                    return Err(
+                        "Use the keyboard or mouse to start a new chat from the palette".into(),
+                    );
+                }
+                let name = match target {
+                    AgentTarget::Definition(name) => name,
+                    AgentTarget::Pane { id, .. } => self
+                        .terminal_incarnation(id)
+                        .filter(|terminal| !terminal.ephemeral)
+                        .and_then(|terminal| terminal.agent_role.clone())
+                        .ok_or("The selected pane no longer holds a named chat")?,
+                };
+                log::info!("palette agents: starting a new chat for {name}");
+                self.new_named_agent_chat(
                     &name,
                     &origin.cwd,
                     origin.caller,
