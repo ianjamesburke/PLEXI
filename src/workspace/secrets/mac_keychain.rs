@@ -329,6 +329,42 @@ pub(super) fn write<N: Native>(
     }
 }
 
+/// Whether the override file exists. A directory, another non-file, or an
+/// empty file is refused here with the path and the fix, before
+/// Security.framework turns it into a bare status.
+#[cfg(any(test, target_os = "macos"))]
+fn test_keychain_exists(path: &std::path::Path) -> Result<bool, SecretError> {
+    use crate::config::test_hooks::KEYCHAIN_PATH;
+    let refuse = |what: &str, fix: &str| {
+        Err(SecretError::Backend(format!(
+            "{KEYCHAIN_PATH} {} {what}; {fix}",
+            path.display()
+        )))
+    };
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => refuse(
+            &format!("could not be inspected ({error})"),
+            "check its permissions",
+        ),
+        Ok(meta) if meta.is_dir() => refuse(
+            "is a directory",
+            "name a keychain file inside it; Plexi creates a missing file",
+        ),
+        Ok(meta) if !meta.is_file() => refuse(
+            "is not a regular file",
+            "name a keychain file; Plexi creates a missing file",
+        ),
+        Ok(meta) if meta.len() == 0 => refuse(
+            "is an empty file, not a keychain",
+            "delete it so Plexi creates the keychain",
+        ),
+        Ok(_) => Ok(true),
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use production::open_test_keychain;
 #[cfg(all(target_os = "macos", not(test)))]
 pub(super) use production::SecurityFramework;
 
@@ -401,7 +437,10 @@ mod production {
         ))
     }
 
-    fn open_test_file(path: &std::path::Path, password: &str) -> Result<SecKeychain, SecretError> {
+    /// Opens the `PLEXI_KEYCHAIN_PATH` file, creating it when missing, and
+    /// unlocks it. The one opener for user secrets and the host seal.
+    pub(crate) fn open_test_keychain(path: &std::path::Path) -> Result<SecKeychain, SecretError> {
+        let password = test_password()?;
         let open_error = |status: i32| {
             log::warn!(
                 "workspace_secrets: test keychain {} failed to open: {status}",
@@ -412,7 +451,7 @@ mod production {
                 status,
             }
         };
-        let mut keychain = if path.is_file() {
+        let mut keychain = if super::test_keychain_exists(path)? {
             SecKeychain::open(path).map_err(|error| open_error(error.code()))?
         } else {
             if let Some(parent) = path
@@ -426,14 +465,19 @@ mod production {
                     ))
                 })?;
             }
-            CreateOptions::new()
-                .password(password)
+            let created = CreateOptions::new()
+                .password(&password)
                 .prompt_user(false)
                 .create(path)
-                .map_err(|error| open_error(error.code()))?
+                .map_err(|error| open_error(error.code()))?;
+            log::info!(
+                "workspace_secrets: created test keychain {}",
+                path.display()
+            );
+            created
         };
         keychain
-            .unlock(Some(password))
+            .unlock(Some(&password))
             .map_err(|error| open_error(error.code()))?;
         Ok(keychain)
     }
@@ -485,7 +529,7 @@ mod production {
                 );
             });
             Ok(Domain {
-                search: vec![open_test_file(&path, &test_password()?)?],
+                search: vec![open_test_keychain(&path)?],
                 destination: Destination::OnlyFile,
             })
         }
@@ -652,6 +696,33 @@ mod production {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn test_keychain_path_refuses_a_directory_and_an_empty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("new.keychain-db");
+        assert!(!test_keychain_exists(&missing).unwrap());
+        let refusal = |path: &std::path::Path| test_keychain_exists(path).unwrap_err().to_string();
+        let error = refusal(temp.path());
+        assert!(
+            error.contains(&temp.path().display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains("is a directory") && error.contains("name a keychain file"),
+            "{error}"
+        );
+        let empty = temp.path().join("empty.keychain-db");
+        std::fs::write(&empty, b"").unwrap();
+        let error = refusal(&empty);
+        assert!(error.contains(&empty.display().to_string()), "{error}");
+        assert!(
+            error.contains("empty file") && error.contains("delete it"),
+            "{error}"
+        );
+        std::fs::write(&empty, b"not empty").unwrap();
+        assert!(test_keychain_exists(&empty).unwrap());
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {

@@ -53,6 +53,8 @@ pub(crate) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::fr
 mod index;
 
 #[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use mac_keychain::open_test_keychain;
+#[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use store::keychain_call_lock;
 pub use store::{DeleteOutcome, NonDestructiveStore, SecretStore};
 #[cfg(all(target_os = "macos", not(test)))]
