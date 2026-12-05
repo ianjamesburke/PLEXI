@@ -1,6 +1,25 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.9] — 2026-12-05
+
+### Changes
+- Installer prunes old install generations after activation (#3507)
+- Host seal creates a missing PLEXI_KEYCHAIN_PATH keychain (#3508)
+- Plugin outline primitives: selected buttons, Markdown, list badges, nested folding lists, ViewRoot detail (#3503)
+- fix(todo): repair duplicate ids, keep unknown item keys, assistant tools by id
+- feat(plugin-state)!: JSON-only plugin state in plugin_states; Todo rows keyed by id (#3500)
+- Alpha green: stale SDK and Actions order tests, SearchBar layout gate (#3502)
+- feat(palette): palette command feedback (#3495)
+- Six small v1 fixes: To-do opens beside, one ack reply, routine symlinks, dead notification state, SDK docs wrap, flaky submit test (#3501)
+- fix(merge-pr): close stints before lane cleanup; failed cleanup reports, never strands closeout
+- Agents palette: preview shows output, search matches what agents printed (#3499)
+- feat(sdk): multiline TextInput on both runtimes (#3498)
+- feat(explorer): Cmd+F filters this folder, a second Cmd+F searches subfolders and contents (#3496)
+- feat(plugin-state): native WASM state goes through the shared state service (#3497)
+- fix(editor): saving through a symlink writes the target and keeps the link (#3493)
+- fix(quit): Cmd+Q confirms with three presses before asking about unsaved files (#3494)
+- fix(test): wait for the Explorer to land on the parent folder before searching
 ## [0.6.8] — 2026-12-03
 
 ### Changes
