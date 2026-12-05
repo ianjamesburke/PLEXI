@@ -35,7 +35,7 @@ impl AgentState {
     }
 }
 
-/// The identity a harness hook payload carries.
+/// Provenance carried with a harness hook report.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentHookCall {
     /// Set when the hook fired inside a subagent.
@@ -45,6 +45,9 @@ pub struct AgentHookCall {
     /// no tool use id, can be told from another call of the same tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
+    /// The legacy shell wrapper supplied an event without its hook payload.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_report: bool,
 }
 
 /// A reported blocking condition. Unknown preserves legacy reports without guessing.
@@ -517,7 +520,7 @@ pub enum HostRequest {
         event: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_reason: Option<AgentBlockedReason>,
-        /// Which part of the harness the hook fired in; absent for other reports.
+        /// Provenance supplied by hook reporters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<AgentHookCall>,
     },

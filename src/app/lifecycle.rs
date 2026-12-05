@@ -4813,6 +4813,16 @@ impl PlexiApp {
                 if agent_exited {
                     self.withdraw_exited_agent_attention(*pane_id);
                 }
+                if hook.as_ref().is_some_and(|hook| hook.legacy_report)
+                    && !self.stale_agent_hook_warned
+                {
+                    self.stale_agent_hook_warned = true;
+                    let script = crate::cli::agent::agent_state_script_path();
+                    log::warn!(
+                        "agent_hook: stale script {} sent a legacy report without the hook payload",
+                        script.display()
+                    );
+                }
                 let already_completed = self
                     .pane_results
                     .get(pane_id)
