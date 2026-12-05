@@ -1,7 +1,7 @@
 use crate::app::registry::PluginManifest;
 use crate::host::wasm_python::PythonLaunchConfig;
 use crate::host::wasm_view::UiTree;
-use plexi_distribution::bounded::{Helper, RunError};
+use plexi_distribution::bounded::RunError;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1531,7 +1531,7 @@ fn run_python_type_check_with(
         }
         // One-time install into the plugin venv, mirroring how plugin
         // dependencies land there (`python_env::install_dependencies`).
-        let install = Helper::new(uv)
+        let install = crate::host::env::helper(uv)
             .args(["pip", "install", "--python"])
             .arg(python)
             .arg("mypy")
@@ -1547,7 +1547,7 @@ fn run_python_type_check_with(
     }
     let plugin_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
     let cache_dir = plugin_dir.join(".venv").join("mypy_cache");
-    let exited = Helper::new(python)
+    let exited = crate::host::env::helper(python)
         .args([
             "-m",
             "mypy",
@@ -1594,7 +1594,7 @@ const MYPY_LIMIT: Duration = Duration::from_secs(300);
 const PYTHON_PROBE_LIMIT: Duration = Duration::from_secs(60);
 
 fn probe_mypy(python: &Path) -> Result<(), RunError> {
-    Helper::new(python)
+    crate::host::env::helper(python)
         .args(["-m", "mypy", "--version"])
         .run(
             &format!("`{} -m mypy --version`", python.display()),
@@ -1744,7 +1744,7 @@ for node in ast.walk(tree):
 json.dump({"functions": functions, "legacy_plugin_classes": legacy_plugin_classes, "warnings": warnings, "timer_uses": timer_uses}, sys.stdout)
 "#;
 
-    let output = Helper::new(python)
+    let output = crate::host::env::helper(python)
         .arg("-c")
         .arg(script)
         .arg(entry_path)
@@ -2419,7 +2419,7 @@ mod type_check_tests {
         }
         let limit = crate::testing::load_aware_timeout(PYTHON_PROBE_LIMIT);
         let python_query = |python: &Path, script: &str| {
-            let output = Helper::new(python)
+            let output = plexi_distribution::bounded::Helper::new(python)
                 .args(["-IB", "-c", script])
                 .run("query fixture Python", limit)
                 .unwrap();
@@ -2431,7 +2431,7 @@ mod type_check_tests {
         let venv = root.join(".venv");
         let python = venv.join("bin/python");
         let base = repo_python.canonicalize().unwrap();
-        Helper::new("uv")
+        plexi_distribution::bounded::Helper::new("uv")
             .args([
                 "--no-config",
                 "venv",

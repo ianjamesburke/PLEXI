@@ -17,6 +17,9 @@ pub mod command_view;
 pub mod context;
 pub mod context_state;
 pub mod editor_positions;
+pub(crate) mod env;
+#[cfg(test)]
+mod env_guard_tests;
 pub mod event_log;
 pub mod event_subscriptions;
 pub(crate) mod focus_stack;

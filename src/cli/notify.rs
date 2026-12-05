@@ -188,12 +188,12 @@ pub fn notify_cli(args: NotifyCliArgs<'_>) -> i32 {
 
 /// A pane-identity variable: absent, or a number. Anything else is refused.
 fn caller_env_id(key: &str) -> Result<Option<u64>, i32> {
-    match std::env::var(key) {
-        Ok(value) => value.parse::<u64>().map(Some).map_err(|_| {
+    match crate::host::env::var(key) {
+        Some(value) => value.parse::<u64>().map(Some).map_err(|_| {
             eprintln!("error: {key} is not a valid number: {value}");
             1
         }),
-        Err(_) => Ok(None),
+        None => Ok(None),
     }
 }
 

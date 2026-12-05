@@ -2212,7 +2212,7 @@ mod queued_spawn_tests {
 }
 
 pub(super) fn binary_in_path(name: &str) -> bool {
-    std::env::var_os("PATH")
+    crate::host::env::var("PATH")
         .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
 }
@@ -2512,7 +2512,7 @@ pub fn host_action_cli(
     mode: OutputMode,
 ) -> i32 {
     if let Some((field, explicit, env)) = identity {
-        let id = explicit.or_else(|| std::env::var(env).ok()?.parse().ok());
+        let id = explicit.or_else(|| crate::host::env::var(env)?.parse().ok());
         let Some(id) = id else {
             eprintln!("error: supply {field} explicitly outside a Plexi pane");
             return 1;

@@ -902,8 +902,7 @@ pub fn default_video_device() -> Arc<dyn VideoDecoder> {
 
 #[cfg(not(test))]
 fn parse_env<T: std::str::FromStr>(key: &str, default: T) -> T {
-    std::env::var(key)
-        .ok()
+    crate::host::env::var(key)
         .and_then(|v| v.parse::<T>().ok())
         .unwrap_or(default)
 }

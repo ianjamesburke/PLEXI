@@ -89,7 +89,7 @@ fn child_pids_via_pgrep(pid: u32) -> Vec<u32> {
 /// not a failure, just an empty inventory. A read-only probe, so any error
 /// degrades to an empty inventory.
 fn child_pids_with(pgrep: &str, pid: u32, limit: std::time::Duration) -> Vec<u32> {
-    let run = plexi_distribution::bounded::Helper::new(pgrep)
+    let run = crate::host::env::helper(pgrep)
         .arg("-P")
         .arg(pid.to_string())
         .run_any_exit("pgrep -P", limit);

@@ -9371,10 +9371,12 @@ fn perf_gate_new_context_latency() {
     for _ in 0..5 {
         let start = std::time::Instant::now();
         let shell = crate::host::shell::detect_shell();
-        let output = crate::host::shell::run_login_shell_probe(
+        let output = crate::host::env::run_login_shell_probe(
             &shell,
             &["-l", "-i", "-c", "printf '__PLEXI_SHELL_READY__\\n'"],
-            crate::host::shell::LOGIN_SHELL_PROBE_LIMIT,
+            crate::host::env::LOGIN_SHELL_PROBE_LIMIT,
+            &crate::host::env::vars(),
+            None,
         )
         .expect("login shell probe must exit 0 for latency measurement");
         let elapsed = start.elapsed();

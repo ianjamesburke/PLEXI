@@ -137,7 +137,7 @@ fn placement_to_layout(spec: &PaneSpec) -> Result<&'static str, String> {
 /// in. The launcher may be a pane, whose environment carries its injected
 /// secrets and its Plexi identity, and every pane the new host opens inherits
 /// the host's environment. The rest of the user's environment comes from the
-/// login shell (`install_login_shell_env`), as it does for a Dock launch.
+/// login shell (`crate::host::env`), as it does for a Dock launch.
 ///
 /// Names whose value in a pane is Plexi's and not the person's stay off this
 /// list, or the login shell's own value is never adopted: the zsh integration
@@ -942,7 +942,10 @@ pub fn host_start_cli(
         }
     }
 
-    let parent_env: HostEnv = std::env::vars_os().collect();
+    let parent_env: HostEnv = crate::host::env::vars()
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
     let child_env = host_child_env(
         parent_env.clone(),
         target.channel.as_deref(),
@@ -1110,11 +1113,7 @@ fn spawn_detached_host(
     args: &[String],
     child_env: &[(OsString, OsString)],
 ) -> std::io::Result<LaunchedHost> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "detached: the host outlives the CLI that starts it"
-    )]
-    let mut cmd = std::process::Command::new(binary);
+    let mut cmd = crate::host::env::command(binary);
     cmd.args(args)
         .env_clear()
         .envs(child_env.iter().cloned())
@@ -1239,11 +1238,7 @@ fn restart_coordinator_command(
     old_pid: u32,
     stop: IpcStream,
 ) -> std::process::Command {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "detached: the restart coordinator must outlive this CLI"
-    )]
-    let mut command = std::process::Command::new(exe);
+    let mut command = crate::host::env::command(exe);
     command
         .args(["host", "restart", "--after-pid"])
         .arg(old_pid.to_string())
@@ -1315,7 +1310,10 @@ pub fn host_restart_cli(yes: bool, json: bool, after_pid: Option<NonZeroU32>) ->
             },
             |old_pid, stop| {
                 let exe = std::env::current_exe()?;
-                let parent_env: HostEnv = std::env::vars_os().collect();
+                let parent_env: HostEnv = crate::host::env::vars()
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect();
                 let dropped = dropped_names(
                     &parent_env,
                     &restart_coordinator_env(parent_env.clone(), target.channel.as_deref()),
@@ -1625,7 +1623,7 @@ fn run_host_step(
     target: &HostTarget,
     limit: Duration,
 ) -> Result<plexi_distribution::bounded::Exited, plexi_distribution::bounded::RunError> {
-    plexi_distribution::bounded::Helper::new(exe)
+    crate::host::env::helper(exe)
         .args(["host", step])
         .args(target.profile_args())
         .run_any_exit(&format!("host {step}"), limit)

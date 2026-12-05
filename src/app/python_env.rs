@@ -1,4 +1,4 @@
-use plexi_distribution::bounded::{Helper, RunError};
+use plexi_distribution::bounded::RunError;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -99,7 +99,7 @@ fn ensure_plugin_venv_using(
         )));
     }
 
-    Helper::new(uv)
+    crate::host::env::helper(uv)
         .arg("--version")
         .run("`uv --version`", limits.probe)
         .map_err(|e| {
@@ -112,7 +112,7 @@ fn ensure_plugin_venv_using(
             }
         })?;
 
-    Helper::new(uv)
+    crate::host::env::helper(uv)
         .args(["venv", "--python", PYTHON_APP_VENV_VERSION])
         .arg(&venv_path)
         .run(
@@ -191,7 +191,7 @@ fn install_dependencies(
     if dependencies.is_empty() {
         return Ok(());
     }
-    Helper::new(uv)
+    crate::host::env::helper(uv)
         .args(["pip", "install", "--python"])
         .arg(python)
         .args(dependencies)
@@ -208,7 +208,7 @@ fn install_dependencies(
 }
 
 fn check_python_version(python: &Path, limit: Duration) -> Result<String, VenvError> {
-    let exited = Helper::new(python)
+    let exited = crate::host::env::helper(python)
         .arg("-c")
         .arg(
             "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'); sys.exit(0 if sys.version_info >= (3, 11) else 42)",

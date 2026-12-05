@@ -22,7 +22,7 @@ pub struct RealRunner;
 impl DescriptorRunner for RealRunner {
     fn run(&self, command: &str, args: &[&str]) -> std::io::Result<RunOutput> {
         let what = format!("`{command} {}`", args.join(" "));
-        let exited = plexi_distribution::bounded::Helper::new(command)
+        let exited = crate::host::env::helper(command)
             .args(args)
             .run_any_exit(&what, NATIVE_PROBE_TIMEOUT)
             .map_err(std::io::Error::other)?;

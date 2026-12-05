@@ -829,13 +829,10 @@ impl Sink {
 /// empty `GIT_ASKPASS` stops git looking further), and ssh's `SSH_ASKPASS`
 /// (cleared and refused). Credentials must come from an ssh key or agent or
 /// a credential helper; `git_error` says so when they are missing.
-pub fn git() -> Helper {
-    git_at("git")
-}
-
-/// As `git`, for the git at `program` (a caller's injected fake in tests).
-pub fn git_at(program: impl AsRef<OsStr>) -> Helper {
-    let mut helper = Helper::new(program);
+///
+/// `helper` is the caller's helper for the git program, built with the
+/// environment the caller's children get; the policy is applied on top.
+pub fn git(mut helper: Helper) -> Helper {
     helper
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
@@ -1574,10 +1571,13 @@ mod tests {
         assert_eq!(exited.output.stderr, b"why\n");
     }
 
-    /// Stint 1610: git never prompts. Every prompt route is shut.
+    /// Stint 1610: git never prompts. Every prompt route is shut, also when
+    /// the caller's environment carries one (stint 2066).
     #[test]
     fn git_runs_with_every_prompt_route_shut() {
-        let helper = git();
+        let mut base = Helper::new("git");
+        base.env_clear().env("SSH_ASKPASS", "/bin/askpass");
+        let helper = git(base);
         let envs: std::collections::HashMap<_, _> = helper
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(|v| v.to_owned())))

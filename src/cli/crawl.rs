@@ -16,7 +16,7 @@
 use crate::app::plexi_descriptor::{
     ArgSpec, ArgType, Command, PlexiDescriptor, UiHint, ROOT_COMMAND_NAME,
 };
-use plexi_distribution::bounded::{Helper, RunError};
+use plexi_distribution::bounded::RunError;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -73,14 +73,14 @@ pub struct RealRunner;
 impl HelpRunner for RealRunner {
     fn run_help_args(&self, cli: &str, args: &[&str]) -> Result<(bool, String), RunError> {
         let what = format!("`{cli} {}`", args.join(" "));
-        let exited = Helper::new(cli)
+        let exited = crate::host::env::helper(cli)
             .args(args)
             .run_any_exit(&what, HELP_TIMEOUT)?;
         Ok((exited.status.success(), help_text(&exited.output)))
     }
 
     fn run_version(&self, cli: &str) -> Option<String> {
-        let exited = Helper::new(cli)
+        let exited = crate::host::env::helper(cli)
             .arg("--version")
             .run_any_exit(&format!("`{cli} --version`"), HELP_TIMEOUT)
             .ok()?;

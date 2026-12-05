@@ -185,7 +185,7 @@ fn checkout_outcome(
 }
 
 fn git_in(dir: &Path) -> Helper {
-    let mut helper = plexi_distribution::bounded::git();
+    let mut helper = plexi_distribution::bounded::git(crate::host::env::helper("git"));
     helper.current_dir(dir);
     helper
 }
@@ -193,7 +193,7 @@ fn git_in(dir: &Path) -> Helper {
 impl Cloner for GitCloner {
     fn clone(&self, url: &str, target_dir: &Path) -> Result<(), String> {
         run_git(
-            plexi_distribution::bounded::git()
+            plexi_distribution::bounded::git(crate::host::env::helper("git"))
                 .args(["clone", "--depth", "1", url])
                 .arg(target_dir),
             &format!("git clone {url}"),
@@ -2412,6 +2412,57 @@ mod core_pack_tests {
             "candidate discovery must not delete anything"
         );
         assert!(stale.join("main.py").exists());
+    }
+
+    /// Stint 2066: seeding runs before the login-shell probe answers and
+    /// under a launcher PATH without `uv`; the Python plugin environment is
+    /// still set up with the `uv` on the login PATH.
+    #[test]
+    fn seeding_finds_uv_on_the_login_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = tempfile::tempdir().unwrap();
+        let login_bin = tempfile::tempdir().unwrap();
+        let calls = login_bin.path().join("uv-calls");
+        let uv = login_bin.path().join("uv");
+        std::fs::write(
+            &uv,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n\
+                 if [ \"$1\" = venv ]; then\n\
+                 for last; do :; done\n\
+                 /bin/mkdir -p \"$last/bin\"\n\
+                 printf '#!/bin/sh\\necho 3.12.0\\n' > \"$last/bin/python\"\n\
+                 /bin/chmod +x \"$last/bin/python\"\n\
+                 fi\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = [("PATH", "/usr/bin:/bin")].map(|(k, v)| (k.into(), v.into()));
+        let _env = crate::host::env::set_test_env(crate::host::env::HostEnv::resolve(
+            launcher,
+            Some(format!("{}:/usr/bin:/bin", login_bin.path().display())),
+            None,
+        ));
+
+        let outcomes = apply_core_pack_always(&MockCloner::new(), target.path());
+
+        let failed: Vec<_> = outcomes
+            .iter()
+            .filter(|o| !matches!(o.status, InstallStatus::Installed(_)))
+            .map(|o| format!("{}: {:?}", o.id, o.status))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        let calls = std::fs::read_to_string(&calls).expect("uv was never run");
+        assert!(calls.lines().any(|l| l == "--version"), "{calls}");
+        assert!(
+            target
+                .path()
+                .join("github-issues/.venv/bin/python")
+                .exists(),
+            "the Python plugin has its environment"
+        );
     }
 
     #[test]

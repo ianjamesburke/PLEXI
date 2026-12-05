@@ -414,7 +414,7 @@ fn quit_helper(
             stderr: Vec::new(),
         });
     }
-    plexi_distribution::bounded::Helper::new(program)
+    crate::host::env::helper(program)
         .args(args)
         .run_any_exit(&what, limit)
 }

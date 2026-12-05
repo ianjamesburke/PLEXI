@@ -80,7 +80,7 @@ fn detect_hardware() -> HardwareReport {
 const HARDWARE_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn run_sysctl(key: &str) -> Option<String> {
-    let out = plexi_distribution::bounded::Helper::new("sysctl")
+    let out = crate::host::env::helper("sysctl")
         .arg("-n")
         .arg(key)
         .run(&format!("`sysctl -n {key}`"), HARDWARE_PROBE_LIMIT)
@@ -95,7 +95,7 @@ fn run_sysctl(key: &str) -> Option<String> {
 
 fn detect_gpu(is_apple_silicon: bool, ram_gb: Option<f64>) -> (Option<String>, Option<f64>) {
     // Try system_profiler for GPU name; unified memory is the VRAM on Apple Silicon.
-    let profile = plexi_distribution::bounded::Helper::new("system_profiler")
+    let profile = crate::host::env::helper("system_profiler")
         .arg("SPDisplaysDataType")
         .arg("-json")
         .run("`system_profiler SPDisplaysDataType`", HARDWARE_PROBE_LIMIT)
@@ -163,7 +163,7 @@ fn detect_disk_free() -> Option<f64> {
 
 #[cfg(unix)]
 fn detect_disk_free_via_df(path: &str) -> Option<f64> {
-    let out = plexi_distribution::bounded::Helper::new("df")
+    let out = crate::host::env::helper("df")
         .arg("-k")
         .arg(path)
         .run(&format!("`df -k {path}`"), HARDWARE_PROBE_LIMIT)

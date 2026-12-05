@@ -409,11 +409,7 @@ pub fn plexi_uninstall_cli(keep_data: bool, mut delete_data: bool, assume_yes: b
                 let stderr = log
                     .try_clone()
                     .map_err(|e| format!("clone uninstall log: {e}"))?;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "detached: the removal helper must outlive this CLI to delete its files"
-                )]
-                let mut remove = std::process::Command::new(helper);
+                let mut remove = crate::host::env::command(helper);
                 remove
                     .arg("remove")
                     .arg("--receipt")
