@@ -6107,7 +6107,7 @@ impl LivePythonPane {
         if self.runtime.is_finished() || self.error.is_some() {
             log::info!(
                 "plugin::{}: cli_operation from an exited or failed guest dropped",
-                self.plugin_id
+                guest_text::shown(&self.plugin_id)
             );
             return;
         }
@@ -10176,6 +10176,32 @@ mod tests {
     #[test]
     fn admission_summary_wakes_a_fatal_pane() {
         assert_admission_summary_wake(true);
+    }
+
+    /// Review 2, low 8: a dropped call from a failed guest logs its plugin
+    /// id escaped and bounded.
+    #[test]
+    fn a_call_from_a_failed_guest_logs_a_bounded_plugin_id() {
+        let dir = tempdir().expect("profile directory");
+        let _profile = crate::config::set_test_profile_dir(dir.path().join("profile"));
+        let _shared = crate::config::set_test_shared_dir(dir.path().join("shared"));
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.py"), "def init(size, args): return []\n").unwrap();
+        let id = format!("test.{}", "x".repeat(1000));
+        let mut pane = LivePythonPane::launch_for_test(state_test_config(&app, &id))
+            .expect("launch fixture pane");
+        pane.fail_for_test("failed");
+        let logs = crate::testing::test_log::capture();
+        pane.handle_message(json!({
+            "type": "cli_operation", "request_id": "r", "operation_id": "op", "values": {}
+        }));
+        let line = logs
+            .lines()
+            .into_iter()
+            .find(|l| l.contains("cli_operation from an exited or failed guest dropped"))
+            .expect("the drop is logged");
+        assert!(!line.contains(&id), "{line}");
     }
 
     fn admission_test_pane(dir: &Path) -> LivePythonPane {

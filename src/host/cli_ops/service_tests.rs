@@ -1946,3 +1946,23 @@ fn a_call_runs_on_a_siblings_standing_grant_instead_of_parking() {
     assert!(!is_start_ask(&own_list));
     drop(first);
 }
+
+/// Review 2, low 7: an answered call-time ask is no longer kept as owned,
+/// whether it was denied or approved.
+#[test]
+fn answered_call_asks_leave_nothing_owned() {
+    let mut rig = Rig::new();
+    assert!(rig
+        .submit("d", "fixture.echo", json!({"word": "no"}))
+        .is_empty());
+    assert_eq!(rig.service.owned_len_for_test(), 1);
+    rig.decide(ApprovalChoice::Deny);
+    assert_eq!(code_of(&rig.replies(1)[0]), "denied");
+    assert_eq!(rig.service.owned_len_for_test(), 0, "after a denial");
+    assert!(rig
+        .submit("o", "fixture.echo", json!({"word": "yes"}))
+        .is_empty());
+    rig.decide(ApprovalChoice::Once);
+    assert_eq!(rig.replies(1)[0]["ok"], json!(true));
+    assert_eq!(rig.service.owned_len_for_test(), 0, "after an approval");
+}

@@ -397,6 +397,12 @@ impl CliOpService {
         Ok(counts)
     }
 
+    /// Test hook: how many ask ids this service still owns.
+    #[cfg(test)]
+    pub(crate) fn owned_len_for_test(&self) -> usize {
+        self.owned.len()
+    }
+
     /// Whether any request or start ask is still this service's.
     pub fn holds_asks(&self) -> bool {
         !self.entries.is_empty() || !self.start_asks.is_empty()
@@ -708,6 +714,17 @@ impl CliOpService {
             }
         }
         self.retire_asks(timed_out, "approval timed out");
+        // An answered ask needs no retiring: keep only ids still waited on.
+        let waited: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.stage {
+                Stage::Parked { pending_id, .. } => Some(pending_id.as_str()),
+                Stage::Running(_) => None,
+            })
+            .chain(self.start_asks.iter().map(|ask| ask.pending_id.as_str()))
+            .collect();
+        self.owned.retain(|id| waited.contains(id.as_str()));
         replies
     }
 
