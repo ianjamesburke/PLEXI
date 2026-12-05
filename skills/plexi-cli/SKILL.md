@@ -273,10 +273,7 @@ signature may require authorizing Plexi in Keychain Access or re-running
 `secret set NAME` with the current channel binary. Keychain authentication may
 show a system dialog; it does not always use Touch ID.
 
-Folder bindings require the `folder_secrets` experiment, which is off by
-default. Disabled bindings appear as a hidden count. Enable it with
-`plexi experiments enable folder_secrets` and restart using `plexi host restart`.
-A restart restores the saved workspace. From a pane of the host being restarted,
+`plexi host restart` restores the saved workspace. From a pane of the host being restarted,
 `--yes` confirms that the pane will close; a detached coordinator completes the
 restart. From another host or terminal, restart waits and prints the new pid and
 pane count (`--json` is supported).
