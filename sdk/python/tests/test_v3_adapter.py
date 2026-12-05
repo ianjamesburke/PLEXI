@@ -134,7 +134,7 @@ def test_events_decode_key_event_with_modifiers() -> None:
 
 
 def test_ui_tree_flattens_v3_components() -> None:
-    tree = _encode_uitree(Column([Text("hi"), Button("Run", "run")], padding=0))
+    tree = _encode_uitree(Column([Text("hi"), Button("Run", "run")]))
     assert tree["root"] == 0
     assert len(tree["nodes"]) == 3
     assert tree["nodes"][0]["data"]["type"] == "column"
@@ -150,7 +150,7 @@ def test_ui_tree_preserves_unrecognized_fields_for_the_host() -> None:
 def test_ui_tree_carries_row_and_column_justify() -> None:
     """Stint 1358: the adapter forwards ``justify`` for rows and columns."""
     tree = _encode_uitree(
-        Column([Row([Text("a")], justify="space-between")], justify="center", padding=0)
+        Column([Row([Text("a")], justify="space-between")], justify="center")
     )
     assert tree["nodes"][0]["data"]["justify"] == "center"
     assert tree["nodes"][1]["data"]["type"] == "row"
@@ -173,7 +173,6 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
                     selected_idx=1,
                 ),
             ],
-            padding=0,
         )
     )
 
@@ -197,7 +196,7 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
 
 def test_ui_tree_serializes_button_selected() -> None:
     tree = _encode_uitree(
-        Column([Button("On", "on", selected=True), Button("Off", "off")], padding=0)
+        Column([Button("On", "on", selected=True), Button("Off", "off")])
     )
 
     assert [tree["nodes"][i]["data"]["selected"] for i in (1, 2)] == [True, False]

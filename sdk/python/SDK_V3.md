@@ -725,7 +725,7 @@ from __future__ import annotations
 from plexi_sdk import log, state
 from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import KeyEvent, UiAction
-from plexi_sdk.ui import ActionBar, SurfaceHeader, Button, Column, FooterKeys, SPACE_MD, Spacer, Text
+from plexi_sdk.ui import ActionBar, SurfaceHeader, Button, Column, FooterKeys, Spacer, Text
 
 
 def init(size, args):
@@ -763,7 +763,7 @@ def view():
             Button("Reset", "counter-reset", style="ghost"),
         ]),
         FooterKeys([("+", "increment"), ("-", "decrement"), ("r", "reset")]),
-    ], grow=True, padding=SPACE_MD)
+    ], grow=True)
 ```
 
 ---

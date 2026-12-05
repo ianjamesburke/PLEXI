@@ -1023,8 +1023,9 @@ is not a list navigation key or ``count <= 0``.
 
 Base class for all declarative UI components.
 
-Every concrete component implements :meth:`to_node` returning a JSON-serializable
-dictionary consumed by the host UI decoder.
+Every concrete component implements :meth:`to_node` returning a node
+dictionary. The SDK flattens child components into arena references before
+sending the tree to the host UI decoder.
 
 ### `Keyed`
 
@@ -1093,7 +1094,6 @@ Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 Column(
     children: Sequence[Component] | None = None,
     gap: float | None = None,
-    padding: float | tuple[float, float] | tuple[float, float, float, float] = 0.0,
     *,
     align: str = 'start',
     justify: str = 'start',
@@ -1143,10 +1143,6 @@ Card(
     children: Sequence[Component] | None = None,
     padding: float = SPACE_MD,
     gap: float | None = SPACE_SM,
-    *,
-    bg_color: str | None = None,
-    border_color: str | None = None,
-    radius: float = RADIUS_MD,
 )
 ```
 
@@ -1171,7 +1167,7 @@ Multi-column grid layout composed onto rows and columns.
 ### `SurfaceHeader`
 
 ```python
-SurfaceHeader(title: str, subtitle: str = '', *, accent: str | None = None)
+SurfaceHeader(title: str, subtitle: str = '')
 ```
 
 Top application header bar with title and optional subtitle.
@@ -1230,8 +1226,7 @@ Text(
     size: float = 13.0,
     color: str = '',
     bold: bool = False,
-    italic: bool = False,
-    monospace: bool = False,
+    *,
     truncate: bool = False,
     align: str = 'left',
     tone: str = '',
@@ -1268,10 +1263,6 @@ Fixed or flex gap.
 height with every other grow spacer in it.
 
 ### `Divider`
-
-```python
-Divider(color: str | None = None)
-```
 
 Horizontal rule separating vertical sections.
 
@@ -1434,7 +1425,7 @@ Slider(
     value: float = 0.0,
     min: float = 0.0,
     max: float = 1.0,
-    step: float = 0.01,
+    *,
     disabled: bool = False,
 )
 ```
@@ -1458,12 +1449,7 @@ Single-choice option selector.
 ### `DateTimePicker`
 
 ```python
-DateTimePicker(
-    node_id: str,
-    value: str = '',
-    mode: str = 'date',
-    disabled: bool = False,
-)
+DateTimePicker(node_id: str, value: str = '', mode: str = 'date')
 ```
 
 Date/time input field.
@@ -1528,7 +1514,6 @@ applies at first appearance only.
 SelectList(
     items: list[Any] | None = None,
     selected_idx: int = 0,
-    scroll_height: float = 0,
     *,
     selected: int | None = None,
     on_select: str | None = None,
@@ -1655,7 +1640,7 @@ Animated indeterminate loading spinner.
 ### `Skeleton`
 
 ```python
-Skeleton(rows: int = 1, height: float = 14.0)
+Skeleton(rows: int = 1)
 ```
 
 Placeholder loading lines.
@@ -1687,7 +1672,7 @@ Monospace code block with optional language badge.
 ### `Avatar`
 
 ```python
-Avatar(label: str = '', size: float = 28.0)
+Avatar(label: str = '')
 ```
 
 Initials badge derived from a display name.
@@ -1797,7 +1782,6 @@ Canvas(
     grow: bool = True,
     fit: str = 'fill',
     key: str = '',
-    on_click: str = '',
 )
 ```
 

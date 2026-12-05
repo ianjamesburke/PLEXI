@@ -311,5 +311,4 @@ def view():
             ]),
         ],
         grow=True,
-        padding=12,
     )

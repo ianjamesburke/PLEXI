@@ -503,8 +503,6 @@ wherever your tree declares none, and any explicit value you set wins:
   bottom. Children after the spacer are never pushed off the pane.
   Grow spacers share a column's spare height: `[Spacer(grow=True), child,
   Spacer(grow=True)]` centers `child`.
-  You no longer set root padding: `Column(padding=...)` does not affect the
-  declarative tree (it survives only for legacy canvas-mode layout).
 - **Inter-child spacing.** Leave `gap` unset on `Column`/`HStack` and the host
   spaces children (columns get `SPACE_MD`, rows get the tighter `SPACE_SM`).
   Pass an explicit `gap=` to override; `gap=0` packs children flush.

@@ -48,7 +48,7 @@ def main() -> int:
         from plexi_sdk._adapter import _encode_uitree
         from plexi_sdk._v3_delta import child_refs
 
-        samples = widget_samples()
+        samples = widget_samples(check_parameters=True)
         # These wire nodes have no public Python widget.
         samples["raw empty"] = {"type": "Empty"}
         samples["raw padding"] = {

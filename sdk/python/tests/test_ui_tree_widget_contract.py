@@ -17,6 +17,10 @@ def test_select_list_refuses_duplicate_item_keys_at_construction():
         SelectList([ListItem("grant:1", "Allow"), ListItem("grant:1", "Deny")], key="grants")
 
 
+def test_widget_constructor_arguments_affect_the_wire() -> None:
+    widget_samples(check_parameters=True)
+
+
 _SAMPLES = widget_samples()
 
 
@@ -44,12 +48,50 @@ def test_select_list_leading_trailing_reach_the_wire() -> None:
     assert "chevron" in texts
 
 
-def test_divider_color_is_not_emitted_on_the_wire() -> None:
-    """Regression: the WIT `divider` variant is a bare unit with no fields;
-    a color in the wire dict would silently be ignored by the host, so
-    to_node() must not emit one at all."""
-    node = ui.Divider(color="#ff0000").to_node()
-    assert node == {"type": "divider"}
+def test_divider_wire_shape() -> None:
+    assert ui.Divider().to_node() == {"type": "divider"}
+
+
+@pytest.mark.parametrize(
+    ("widget", "args", "field", "value"),
+    [
+        (ui.Text, ("Text",), "italic", True),
+        (ui.Text, ("Text",), "monospace", True),
+        (ui.Canvas, (), "on_click", "pick"),
+        (ui.Divider, (), "color", "#ff0000"),
+        (ui.Column, (), "padding", 8),
+        (ui.Card, (), "bg_color", "#ffffff"),
+        (ui.Card, (), "border_color", "#ffffff"),
+        (ui.Card, (), "radius", 8),
+        (ui.SurfaceHeader, ("Title",), "accent", "success"),
+        (ui.DateTimePicker, ("date-id",), "disabled", True),
+        (ui.Avatar, ("Name",), "size", 16),
+        (ui.Skeleton, (), "height", 16),
+        (ui.SelectList, (["Item"],), "scroll_height", 20),
+        (ui.Slider, ("slider-id",), "step", 0.25),
+    ],
+)
+def test_unsupported_widget_options_raise(widget, args, field, value) -> None:
+    with pytest.raises(TypeError):
+        widget(*args, **{field: value})
+
+
+@pytest.mark.parametrize(
+    ("widget", "args"),
+    [
+        (ui.Text, ("Text", 13, "", False, True)),
+        (ui.Slider, ("slider-id", 0.5, 0.0, 1.0, 0.25)),
+    ],
+)
+def test_removed_positional_options_do_not_rebind(widget, args) -> None:
+    with pytest.raises(TypeError):
+        widget(*args)
+
+
+def test_select_list_preserves_component_key() -> None:
+    tree = _encode_uitree(ui.SelectList([ui.Canvas(key="plot")]))
+    canvas, = (node for node in tree["nodes"] if node["data"]["type"] == "canvas")
+    assert canvas["key"] == "0/0/@plot"
 
 
 def test_pending_renders_placeholder_or_child_by_active() -> None:

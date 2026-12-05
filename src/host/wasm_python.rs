@@ -9152,28 +9152,58 @@ print(json.dumps({
 struct UiFields<'a> {
     value: &'a Value,
     read: std::cell::RefCell<Vec<&'static str>>,
+    error: std::cell::RefCell<Option<WasmPythonError>>,
 }
 
 impl<'a> UiFields<'a> {
+    fn new(value: &'a Value) -> Self {
+        Self {
+            value,
+            read: Default::default(),
+            error: Default::default(),
+        }
+    }
+
     fn get(&self, field: &'static str) -> Option<&'a Value> {
         self.read.borrow_mut().push(field);
         self.value.get(field)
     }
 
-    fn string(&self, field: &'static str) -> Result<String, WasmPythonError> {
-        field_string(self.get(field), field)
+    // Continue reading sibling fields after a validation error. finish()
+    // rejects the whole node before any of these placeholders can escape.
+    fn checked<T>(&self, result: Result<T, WasmPythonError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(error);
+                None
+            }
+        }
     }
 
-    fn u32(&self, field: &'static str) -> Result<u32, WasmPythonError> {
-        field_u32(self.get(field), field)
+    fn string(&self, field: &'static str) -> String {
+        self.checked(field_string(self.get(field), field))
+            .unwrap_or_default()
     }
 
-    fn optional_f32(&self, field: &'static str) -> Result<Option<f32>, WasmPythonError> {
-        field_f32(self.get(field), field)
+    fn u32(&self, field: &'static str) -> u32 {
+        self.checked(field_u32(self.get(field), field))
+            .unwrap_or_default()
     }
 
-    fn optional_text(&self, field: &'static str) -> Result<Option<String>, WasmPythonError> {
-        optional_ui_text(self.get(field), field)
+    fn optional_f32(&self, field: &'static str) -> Option<f32> {
+        self.checked(field_f32(self.get(field), field)).flatten()
+    }
+
+    fn optional_text(&self, field: &'static str) -> Option<String> {
+        self.checked(optional_ui_text(self.get(field), field))
+            .flatten()
+    }
+
+    fn optional_u32_list(&self, field: &'static str) -> Vec<u32> {
+        self.get(field)
+            .and_then(|items| self.checked(u32_list(Some(items), field)))
+            .unwrap_or_default()
     }
 
     fn finish(&self, kind: &str) -> Result<(), WasmPythonError> {
@@ -9187,7 +9217,7 @@ impl<'a> UiFields<'a> {
             .cloned()
             .collect();
         if keys.is_empty() {
-            Ok(())
+            self.error.borrow_mut().take().map_or(Ok(()), Err)
         } else {
             Err(WasmPythonError::UnreadUiKeys {
                 kind: kind.to_owned(),
@@ -9285,19 +9315,19 @@ fn decode_ui_actions(value: Option<&Value>, owner: &str) -> Result<Vec<Action>, 
         .collect()
 }
 
-fn decode_view_root(value: &UiFields) -> Result<ViewRoot, WasmPythonError> {
-    Ok(ViewRoot {
-        title: value.optional_text("title")?,
-        subtitle: value.optional_text("subtitle")?,
-        body: u32_list(value, "body")?,
-        detail: if value.get("detail").is_some() {
-            u32_list(value, "detail")?
-        } else {
-            Vec::new()
-        },
-        actions: decode_ui_actions(value.get("actions"), "ViewRoot")?,
-        on_find: value.optional_text("on_find")?,
-    })
+fn decode_view_root(value: &UiFields) -> ViewRoot {
+    ViewRoot {
+        title: value.optional_text("title"),
+        subtitle: value.optional_text("subtitle"),
+        body: value
+            .checked(u32_list(value.get("body"), "body"))
+            .unwrap_or_default(),
+        detail: value.optional_u32_list("detail"),
+        actions: value
+            .checked(decode_ui_actions(value.get("actions"), "ViewRoot"))
+            .unwrap_or_default(),
+        on_find: value.optional_text("on_find"),
+    }
 }
 
 fn decode_list_badges(item: &Value) -> Result<Vec<ListBadge>, WasmPythonError> {
@@ -9328,12 +9358,39 @@ fn decode_folded(value: &Value, owner: &str) -> Result<bool, WasmPythonError> {
     }
 }
 
-fn decode_select_list(value: &UiFields) -> Result<SelectList, WasmPythonError> {
+fn decode_select_list(value: &UiFields) -> SelectList {
     let items = value
-        .get("items")
+        .checked(decode_select_list_items(value.get("items")))
+        .unwrap_or_default();
+    let groups = value
+        .checked(decode_select_list_groups(value.get("groups")))
+        .unwrap_or_default();
+    let initial_selection = value.optional_text("initial_selection");
+    let on_selection_change = value.optional_text("on_selection_change");
+    let shortcuts = value
+        .get("shortcuts")
+        .and_then(|shortcuts| {
+            value.checked(serde_json::from_value(shortcuts.clone()).map_err(|_| {
+                WasmPythonError::BridgeJson(
+                    "SelectList shortcuts must contain key and action ID pairs".into(),
+                )
+            }))
+        })
+        .unwrap_or_default();
+    SelectList {
+        items,
+        groups,
+        initial_selection,
+        on_selection_change,
+        shortcuts,
+    }
+}
+
+fn decode_select_list_items(value: Option<&Value>) -> Result<Vec<ListItem>, WasmPythonError> {
+    let items = value
         .and_then(Value::as_array)
         .ok_or_else(|| WasmPythonError::BridgeJson("SelectList requires an items array".into()))?;
-    let items = items
+    items
         .iter()
         .map(|item| {
             Ok(ListItem {
@@ -9350,9 +9407,12 @@ fn decode_select_list(value: &UiFields) -> Result<SelectList, WasmPythonError> {
                 folded: decode_folded(item, "ListItem")?,
             })
         })
-        .collect::<Result<Vec<_>, WasmPythonError>>()?;
-    let groups = match value.get("groups") {
-        None | Some(Value::Null) => Vec::new(),
+        .collect()
+}
+
+fn decode_select_list_groups(value: Option<&Value>) -> Result<Vec<ListGroup>, WasmPythonError> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(groups) => groups
             .as_array()
             .ok_or_else(|| {
@@ -9366,25 +9426,8 @@ fn decode_select_list(value: &UiFields) -> Result<SelectList, WasmPythonError> {
                     folded: decode_folded(group, "ListGroup")?,
                 })
             })
-            .collect::<Result<Vec<_>, WasmPythonError>>()?,
-    };
-    Ok(SelectList {
-        items,
-        groups,
-        initial_selection: value.optional_text("initial_selection")?,
-        on_selection_change: value.optional_text("on_selection_change")?,
-        shortcuts: value
-            .get("shortcuts")
-            .map(|shortcuts| {
-                serde_json::from_value(shortcuts.clone()).map_err(|_| {
-                    WasmPythonError::BridgeJson(
-                        "SelectList shortcuts must contain key and action ID pairs".into(),
-                    )
-                })
-            })
-            .transpose()?
-            .unwrap_or_default(),
-    })
+            .collect(),
+    }
 }
 
 fn decode_text_tone(
@@ -9411,10 +9454,7 @@ fn decode_text_tone(
 }
 
 fn decode_node_data(value: &Value) -> Result<DecodedNodeData, WasmPythonError> {
-    decode_node_fields(&UiFields {
-        value,
-        read: Default::default(),
-    })
+    decode_node_fields(&UiFields::new(value))
 }
 
 fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPythonError> {
@@ -9425,127 +9465,143 @@ fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPytho
     let mut text_role = None;
     let mut canvas_fit = None;
     let data = match kind {
-        "Empty" => Ok(UiNodeData::Empty),
-        "view_root" => Ok(UiNodeData::ViewRoot(decode_view_root(value)?)),
-        "select_list" => Ok(UiNodeData::SelectList(decode_select_list(value)?)),
+        "Empty" => UiNodeData::Empty,
+        "view_root" => UiNodeData::ViewRoot(decode_view_root(value)),
+        "select_list" => UiNodeData::SelectList(decode_select_list(value)),
         "text" => {
             let color = value.get("color");
             let tone = value.get("tone");
-            text_role = decode_text_role(color, tone)?;
+            text_role = value.checked(decode_text_role(color, tone)).flatten();
             let color_value = match color {
                 Some(color)
                     if text_role.is_none() && !color.is_null() && color.as_str() != Some("") =>
                 {
-                    Some(decode_color(color)?)
+                    value.checked(decode_color(color))
                 }
                 _ => None,
             };
-            Ok(UiNodeData::Text(TextNode {
-                text: value.string("text")?,
+            UiNodeData::Text(TextNode {
+                text: value.string("text"),
                 tone: decode_text_tone(color, tone),
-                size: value.optional_f32("size")?,
+                size: value.optional_f32("size"),
                 bold: value.get("bold").and_then(Value::as_bool).unwrap_or(false),
                 color: color_value,
                 truncate: value
                     .get("truncate")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                align: decode_alignment(
-                    value
-                        .get("align")
-                        .and_then(Value::as_str)
-                        .unwrap_or("start"),
-                )?,
-            }))
+                align: value
+                    .checked(decode_alignment(
+                        value
+                            .get("align")
+                            .and_then(Value::as_str)
+                            .unwrap_or("start"),
+                    ))
+                    .unwrap_or(Alignment::Start),
+            })
         }
-        "surface_header" => Ok(UiNodeData::SurfaceHeader(SurfaceHeaderNode {
-            title: value.string("title")?,
+        "surface_header" => UiNodeData::SurfaceHeader(SurfaceHeaderNode {
+            title: value.string("title"),
             subtitle: value
                 .get("subtitle")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-        })),
-        "footer_keys" => Ok(UiNodeData::FooterKeys(FooterKeysNode {
+        }),
+        "footer_keys" => UiNodeData::FooterKeys(FooterKeysNode {
             entries: value
-                .get("entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    WasmPythonError::BridgeJson("missing array field 'entries'".to_string())
-                })?
-                .iter()
-                .map(decode_footer_key_entry)
-                .collect::<Result<Vec<_>, _>>()?,
+                .checked(
+                    value
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            WasmPythonError::BridgeJson("missing array field 'entries'".to_string())
+                        })
+                        .and_then(|entries| entries.iter().map(decode_footer_key_entry).collect()),
+                )
+                .unwrap_or_default(),
             divider: value
                 .get("divider")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-        })),
-        "pinned" => Ok(UiNodeData::Pinned(PinnedNode {
-            edge: decode_pinned_edge(
-                value
-                    .get("edge")
-                    .and_then(Value::as_str)
-                    .unwrap_or("bottom"),
-            )?,
-            child: value.u32("child")?,
-        })),
-        "markdown" => Ok(UiNodeData::Markdown(MarkdownNode {
-            text: value.string("text")?,
-        })),
-        "spinner" => Ok(UiNodeData::Spinner(SpinnerNode {
+        }),
+        "pinned" => UiNodeData::Pinned(PinnedNode {
+            edge: value
+                .checked(decode_pinned_edge(
+                    value
+                        .get("edge")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bottom"),
+                ))
+                .unwrap_or(PinnedEdge::Bottom),
+            child: value.u32("child"),
+        }),
+        "markdown" => UiNodeData::Markdown(MarkdownNode {
+            text: value.string("text"),
+        }),
+        "spinner" => UiNodeData::Spinner(SpinnerNode {
             label: value
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-        })),
-        "column" => Ok(UiNodeData::Column(ColumnNode {
-            children: u32_list(value, "children")?,
+        }),
+        "column" => UiNodeData::Column(ColumnNode {
+            children: value.optional_u32_list("children"),
             // Default inter-child spacing when the plugin declares none. Absence
             // means "use the good default"; an explicit `gap: 0.0` still wins
             // and packs children flush (stint 0445).
             gap: value
-                .optional_f32("gap")?
+                .optional_f32("gap")
                 .unwrap_or(crate::ui::style::SPACE_MD),
-            align: decode_alignment(
-                value
-                    .get("align")
-                    .and_then(Value::as_str)
-                    .unwrap_or("start"),
-            )?,
-            justify: decode_justify(value)?,
+            align: value
+                .checked(decode_alignment(
+                    value
+                        .get("align")
+                        .and_then(Value::as_str)
+                        .unwrap_or("start"),
+                ))
+                .unwrap_or(Alignment::Start),
+            justify: value
+                .checked(decode_justify(value))
+                .unwrap_or(Justify::Start),
             grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "table" => Ok(UiNodeData::Table(TableNode {
-            columns: string_list(value, "columns")?,
-            rows: row_ids(value, "Table")?,
-        })),
-        "table_row" => Ok(UiNodeData::TableRow(TableRowNode {
-            cells: string_list(value, "cells")?,
+        }),
+        "table" => UiNodeData::Table(TableNode {
+            columns: value
+                .checked(string_list(value, "columns"))
+                .unwrap_or_default(),
+            rows: value.checked(row_ids(value, "Table")).unwrap_or_default(),
+        }),
+        "table_row" => UiNodeData::TableRow(TableRowNode {
+            cells: value
+                .checked(string_list(value, "cells"))
+                .unwrap_or_default(),
             selected: value
                 .get("selected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             on_select: row_action(value),
-        })),
-        "list_item" => Ok(UiNodeData::ListItem(ListItemNode {
-            child: value.u32("child")?,
+        }),
+        "list_item" => UiNodeData::ListItem(ListItemNode {
+            child: value.u32("child"),
             selected: value
                 .get("selected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             on_select: row_action(value),
-        })),
-        "button" => Ok(UiNodeData::Button(ButtonNode {
-            label: value.string("label")?,
-            on_click: value.string("on_click")?,
-            style: decode_button_style(
-                value
-                    .get("style")
-                    .and_then(Value::as_str)
-                    .unwrap_or("secondary"),
-            )?,
+        }),
+        "button" => UiNodeData::Button(ButtonNode {
+            label: value.string("label"),
+            on_click: value.optional_text("on_click").unwrap_or_default(),
+            style: value
+                .checked(decode_button_style(
+                    value
+                        .get("style")
+                        .and_then(Value::as_str)
+                        .unwrap_or("secondary"),
+                ))
+                .unwrap_or(ButtonStyle::Secondary),
             disabled: value
                 .get("disabled")
                 .and_then(Value::as_bool)
@@ -9554,8 +9610,8 @@ fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPytho
                 .get("selected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        })),
-        "TextInput" => Ok(UiNodeData::TextInput(TextInputNode {
+        }),
+        "TextInput" => UiNodeData::TextInput(TextInputNode {
             value: value
                 .get("value")
                 .and_then(Value::as_str)
@@ -9588,105 +9644,115 @@ fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPytho
                 .get("multiline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            on_cancel: value.optional_text("on_cancel")?,
-        })),
-        "row" => Ok(UiNodeData::Row(RowNode {
-            children: u32_list(value, "children")?,
+            on_cancel: value.optional_text("on_cancel"),
+        }),
+        "row" => UiNodeData::Row(RowNode {
+            children: value.optional_u32_list("children"),
             // Rows sit tighter than columns by default; absence uses the token,
             // an explicit `gap: 0.0` still packs children flush (stint 0445).
             gap: value
-                .optional_f32("gap")?
+                .optional_f32("gap")
                 .unwrap_or(crate::ui::style::SPACE_SM),
             // `align` is the cross axis. A row that does not say centers its
             // children vertically, which is what every row did before the
             // renderer read the field.
-            align: decode_alignment(
-                value
-                    .get("align")
-                    .and_then(Value::as_str)
-                    .unwrap_or("center"),
-            )?,
-            justify: decode_justify(value)?,
+            align: value
+                .checked(decode_alignment(
+                    value
+                        .get("align")
+                        .and_then(Value::as_str)
+                        .unwrap_or("center"),
+                ))
+                .unwrap_or(Alignment::Start),
+            justify: value
+                .checked(decode_justify(value))
+                .unwrap_or(Justify::Start),
             grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "divider" => Ok(UiNodeData::Divider),
-        "spacer" => Ok(UiNodeData::Space(SpaceNode {
-            size: value.optional_f32("size")?.unwrap_or(0.0),
+        }),
+        "divider" => UiNodeData::Divider,
+        "spacer" => UiNodeData::Space(SpaceNode {
+            size: value.optional_f32("size").unwrap_or(0.0),
             grow: value.get("grow").and_then(Value::as_bool).unwrap_or(false),
-        })),
-        "progress-bar" => Ok(UiNodeData::ProgressBar(ProgressBarNode {
-            value: value.optional_f32("value")?.unwrap_or(0.0),
-            max: value.optional_f32("max")?.unwrap_or(1.0),
+        }),
+        "progress-bar" => UiNodeData::ProgressBar(ProgressBarNode {
+            value: value.optional_f32("value").unwrap_or(0.0),
+            max: value.optional_f32("max").unwrap_or(1.0),
             color: None,
             label: value
                 .get("label")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-        })),
-        "badge" => Ok(UiNodeData::Badge(
+        }),
+        "badge" => UiNodeData::Badge(
             super::wasm_view::bindings::plexi::platform::types::BadgeNode {
-                text: value.string("text")?,
-                color: decode_badge_color(
-                    value
-                        .get("color")
-                        .and_then(Value::as_str)
-                        .unwrap_or("neutral"),
-                )?,
+                text: value.string("text"),
+                color: value
+                    .checked(decode_badge_color(
+                        value
+                            .get("color")
+                            .and_then(Value::as_str)
+                            .unwrap_or("neutral"),
+                    ))
+                    .unwrap_or(BadgeColor::Neutral),
             },
-        )),
-        "list_view" => Ok(UiNodeData::ListView(ListNode {
-            items: u32_list(value, "items")?,
-        })),
-        "scroll" => Ok(UiNodeData::Scroll(ScrollNode {
-            child: value.u32("child")?,
+        ),
+        "list_view" => UiNodeData::ListView(ListNode {
+            items: value
+                .checked(u32_list(value.get("items"), "items"))
+                .unwrap_or_default(),
+        }),
+        "scroll" => UiNodeData::Scroll(ScrollNode {
+            child: value.u32("child"),
             horizontal: value
                 .get("horizontal")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        })),
-        "padding" => Ok(UiNodeData::Padding(PaddingNode {
-            child: value.u32("child")?,
-            top: value.optional_f32("top")?.unwrap_or(0.0),
-            right: value.optional_f32("right")?.unwrap_or(0.0),
-            bottom: value.optional_f32("bottom")?.unwrap_or(0.0),
-            left: value.optional_f32("left")?.unwrap_or(0.0),
-        })),
+        }),
+        "padding" => UiNodeData::Padding(PaddingNode {
+            child: value.u32("child"),
+            top: value.optional_f32("top").unwrap_or(0.0),
+            right: value.optional_f32("right").unwrap_or(0.0),
+            bottom: value.optional_f32("bottom").unwrap_or(0.0),
+            left: value.optional_f32("left").unwrap_or(0.0),
+        }),
         "card" => {
             let pad = value
-                .optional_f32("padding")?
+                .optional_f32("padding")
                 .unwrap_or(crate::ui::style::SPACE_MD);
-            Ok(UiNodeData::Padding(PaddingNode {
-                child: value.u32("child")?,
+            UiNodeData::Padding(PaddingNode {
+                child: value.u32("child"),
                 top: pad,
                 right: pad,
                 bottom: pad,
                 left: pad,
-            }))
+            })
         }
         "canvas" => {
             use super::wasm_render::CanvasFit;
-            canvas_fit = Some(
+            canvas_fit = value.checked(
                 match value.get("fit").and_then(Value::as_str).unwrap_or("fill") {
-                    "fill" => CanvasFit::Fill,
-                    "contain" => CanvasFit::Contain,
-                    other => {
-                        return Err(WasmPythonError::BridgeJson(format!(
-                            "canvas fit must be 'fill' or 'contain', got {other:?}"
-                        )))
-                    }
+                    "fill" => Ok(CanvasFit::Fill),
+                    "contain" => Ok(CanvasFit::Contain),
+                    other => Err(WasmPythonError::BridgeJson(format!(
+                        "canvas fit must be 'fill' or 'contain', got {other:?}"
+                    ))),
                 },
             );
-            Ok(UiNodeData::Canvas(CanvasNode {
-                width: value.optional_f32("width")?.unwrap_or(640.0),
-                height: value.optional_f32("height")?.unwrap_or(360.0),
+            UiNodeData::Canvas(CanvasNode {
+                width: value.optional_f32("width").unwrap_or(640.0),
+                height: value.optional_f32("height").unwrap_or(360.0),
                 grow: value.get("grow").and_then(Value::as_bool).unwrap_or(true),
-                commands: canvas_commands(value, "commands")?,
-            }))
+                commands: value
+                    .checked(canvas_commands(value, "commands"))
+                    .unwrap_or_default(),
+            })
         }
-        other => Err(WasmPythonError::BridgeJson(format!(
-            "unsupported CPython-WASM UINode type: {other}"
-        ))),
-    }?;
+        other => {
+            return Err(WasmPythonError::BridgeJson(format!(
+                "unsupported CPython-WASM UINode type: {other}"
+            )))
+        }
+    };
     value.finish(kind)?;
     Ok(DecodedNodeData {
         data,
@@ -9796,14 +9862,14 @@ fn decode_hex_color(hex: &str) -> Result<Color, WasmPythonError> {
         u8::from_str_radix(s, 16)
             .map_err(|e| WasmPythonError::BridgeJson(format!("invalid color '{hex}': {e}")))
     };
-    match value.len() {
-        6 => Ok(Color {
+    match (value.is_ascii(), value.len()) {
+        (true, 6) => Ok(Color {
             r: parse(&value[0..2])?,
             g: parse(&value[2..4])?,
             b: parse(&value[4..6])?,
             a: 255,
         }),
-        8 => Ok(Color {
+        (true, 8) => Ok(Color {
             r: parse(&value[0..2])?,
             g: parse(&value[2..4])?,
             b: parse(&value[4..6])?,
@@ -9985,7 +10051,7 @@ fn row_ids(value: &UiFields<'_>, kind: &str) -> Result<Vec<u32>, WasmPythonError
              TableRow node ids; update plexi_sdk"
         )));
     }
-    u32_list(value, "rows")
+    u32_list(value.get("rows"), "rows")
 }
 
 /// A row's complete action, as the SDK wrote it. Empty means none.
@@ -10011,9 +10077,8 @@ fn string_list(value: &UiFields<'_>, field: &'static str) -> Result<Vec<String>,
         .collect()
 }
 
-fn u32_list(value: &UiFields<'_>, field: &'static str) -> Result<Vec<u32>, WasmPythonError> {
+fn u32_list(value: Option<&Value>, field: &str) -> Result<Vec<u32>, WasmPythonError> {
     value
-        .get(field)
         .and_then(Value::as_array)
         .ok_or_else(|| WasmPythonError::BridgeJson(format!("missing array field '{field}'")))?
         .iter()
@@ -12757,9 +12822,39 @@ mod tests {
     }
 
     #[test]
+    fn raw_button_defaults_to_no_click_action() {
+        let node =
+            decode_node_data(&json!({"type": "button", "label": "Disabled", "disabled": true}))
+                .expect("a disabled button can omit its action");
+        let UiNodeData::Button(button) = node.data else {
+            panic!("expected button");
+        };
+        assert!(button.disabled);
+        assert!(button.on_click.is_empty());
+    }
+
+    #[test]
+    fn raw_column_defaults_to_empty_children() {
+        let node = decode_node_data(&json!({"type": "column"})).expect("an empty column is valid");
+        let UiNodeData::Column(column) = node.data else {
+            panic!("expected column");
+        };
+        assert!(column.children.is_empty());
+    }
+
+    #[test]
+    fn sdk_node_rejects_non_ascii_hex_colors_without_panicking() {
+        for color in ["#aé000", "#aé00000"] {
+            let error = decode_node_data(&json!({"type": "text", "text": "Color", "color": color}))
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid color"), "{error}");
+        }
+    }
+
+    #[test]
     fn unread_ui_keys_are_logged_for_full_and_delta_updates() {
         let logs = crate::testing::test_log::capture();
-        let node = json!({"id": 0, "key": "0", "data": {"type": "TextInput", "multline": true}});
+        let node = json!({"id": 0, "key": "0", "data": {"type": "markdown", "txet": "Hello"}});
         let mut admitted = None;
         let result = decode_full_tree(
             "typo-probe",
@@ -12768,7 +12863,9 @@ mod tests {
             0,
             &mut admitted,
         );
-        assert!(matches!(result, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("multline")));
+        assert!(
+            matches!(result, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("markdown") && reason.contains("txet"))
+        );
         assert!(admitted.is_none());
 
         let base = decode_python_ui_tree_value(&json!({
@@ -12782,13 +12879,15 @@ mod tests {
             0,
             &Some(Arc::new(base)),
         );
-        assert!(matches!(result, Err(reason) if reason.contains("multline")));
+        assert!(
+            matches!(result, Err(reason) if reason.contains("markdown") && reason.contains("txet"))
+        );
         assert_eq!(
             logs.records()
                 .iter()
                 .filter(|(level, message)| {
                     *level == log::Level::Info
-                        && ["typo-probe", "TextInput", "multline"]
+                        && ["typo-probe", "markdown", "txet"]
                             .iter()
                             .all(|part| message.contains(part))
                 })

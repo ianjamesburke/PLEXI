@@ -56,7 +56,6 @@ def view():
             Canvas(_draw(selected), width=CANVAS_W, height=CANVAS_H, grow=True, fit="contain"),
             FooterKeys([("click", "select cell")]),
         ],
-        padding=0,
         gap=0,
         grow=True,
     )

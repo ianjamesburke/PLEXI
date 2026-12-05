@@ -171,7 +171,6 @@ def view():
             Canvas(_draw(data), width=CANVAS_W, height=CANVAS_H, grow=True),
             FooterKeys([("+", "add"), ("-", "remove")]),
         ],
-        padding=0,
         gap=0,
         grow=True,
     )

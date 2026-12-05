@@ -315,10 +315,7 @@ fn sdk_and_host_agree_on_ui_node_fields() {
         for ((wire, node), expected_children) in nodes.iter().zip(&tree.tree.nodes).zip(children) {
             let value = &wire["data"];
             let kind = value["type"].as_str().expect("node type");
-            let fields = super::UiFields {
-                value,
-                read: Default::default(),
-            };
+            let fields = super::UiFields::new(value);
             super::decode_node_fields(&fields).expect("same node already decoded");
             let (emitted, read) = fields_by_kind.entry(kind).or_default();
             emitted.extend(
