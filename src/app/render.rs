@@ -137,6 +137,7 @@ impl PlexiApp {
             return;
         }
         self.drain_update_events();
+        self.drain_stray_scan();
         crate::platform::logging::time_drain("refresh_command_palette", || {
             self.refresh_command_palette()
         });

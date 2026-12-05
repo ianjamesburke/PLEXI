@@ -2,7 +2,56 @@
 //! old copies of the plugin lying around, did the saved workspace fail to
 //! restore, and does the profile still hold a data shape Plexi no longer
 //! converts? Each is reported, never acted on.
-use super::PlexiApp;
+use super::{ui_mailbox, PlexiApp};
+
+/// Everything the stray scan reads, owned so it can move to the scan thread.
+pub(crate) struct StrayScanRequest {
+    pub(crate) channel: String,
+    pub(crate) home: std::path::PathBuf,
+    pub(crate) receipt: Option<plexi_distribution::transaction::Receipt>,
+    pub(crate) dirs: Vec<std::path::PathBuf>,
+}
+
+/// A finished stray scan, delivered to the UI thread through a mailbox.
+pub(crate) struct StrayScan {
+    pub(crate) channel: String,
+    pub(crate) found: Vec<std::path::PathBuf>,
+    pub(crate) elapsed_ms: u128,
+}
+
+/// Starts the stray scan off the UI thread; headless hosts record instead.
+pub(crate) type StrayScanLauncher =
+    fn(StrayScanRequest, ui_mailbox::UiMailbox<StrayScan>) -> std::io::Result<()>;
+
+/// Production launcher: the scan reads every bundle's Info.plist and spawns
+/// `plutil` per binary plist, so it never runs on the UI thread.
+pub(crate) fn spawn_stray_scan(
+    request: StrayScanRequest,
+    mailbox: ui_mailbox::UiMailbox<StrayScan>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("stray-scan".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let found = plexi_distribution::strays::find_for_installation(
+                &request.channel,
+                &request.home,
+                request.receipt.as_ref(),
+                &request.dirs,
+            );
+            let scan = StrayScan {
+                channel: request.channel,
+                found,
+                elapsed_ms: started.elapsed().as_millis(),
+            };
+            if mailbox.send(scan).is_err() {
+                log::warn!(
+                    "launch identity: host stopped listening before the stray scan finished"
+                );
+            }
+        })
+        .map(|_| ())
+}
 
 impl PlexiApp {
     /// Log and notify once at startup. Build identity is compared by build id,
@@ -135,23 +184,57 @@ impl PlexiApp {
         &mut self,
         receipt: Option<&plexi_distribution::transaction::Receipt>,
     ) {
-        use plexi_distribution::{release, strays};
+        use plexi_distribution::release;
         let Some(home) = dirs::home_dir() else {
             return;
         };
         let channel = crate::config::build_channel().unwrap_or_else(|| "stable".into());
-        let channel = release::normalized_channel(&channel);
-        let dirs = [
+        let channel = release::normalized_channel(&channel).to_string();
+        let dirs = vec![
             std::path::PathBuf::from("/Applications"),
             home.join("Applications"),
         ];
-        let found = strays::find_for_installation(channel, &home, receipt, &dirs);
+        let (mailbox, rx) =
+            ui_mailbox::UiMailbox::channel(std::sync::Arc::clone(&self.ui_wake), "stray_scan");
+        let request = StrayScanRequest {
+            channel,
+            home,
+            receipt: receipt.cloned(),
+            dirs,
+        };
+        match (self.stray_scan_launcher)(request, mailbox) {
+            Ok(()) => self.stray_rx = Some(rx),
+            Err(error) => log::error!("launch identity: could not start the stray scan: {error}"),
+        }
+    }
+
+    /// Apply the finished stray scan: the same notice the launch used to
+    /// queue inline, arriving after first paint.
+    pub(crate) fn drain_stray_scan(&mut self) {
+        let Some(rx) = &self.stray_rx else {
+            return;
+        };
+        let scan = match rx.try_recv() {
+            Ok(scan) => scan,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("launch identity: stray scan thread ended without a result");
+                self.stray_rx = None;
+                return;
+            }
+        };
+        self.stray_rx = None;
+        let StrayScan {
+            channel,
+            found,
+            elapsed_ms,
+        } = scan;
         if found.is_empty() {
-            log::info!("launch identity: no stray {channel} bundles");
+            log::info!("launch identity: no stray {channel} bundles (scan {elapsed_ms}ms)");
             return;
         }
         log::warn!(
-            "launch identity: {} stray {channel} bundles: {found:?}",
+            "launch identity: {} stray {channel} bundles in {elapsed_ms}ms: {found:?}",
             found.len()
         );
         let list = found
@@ -177,5 +260,114 @@ impl PlexiApp {
                 ..Default::default()
             },
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_launcher {
+    //! Headless launcher: runs no scan, records the mailbox on this thread so
+    //! a test can deliver a result through the real drain path.
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAUNCHED: RefCell<Vec<ui_mailbox::UiMailbox<StrayScan>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(
+        _request: StrayScanRequest,
+        mailbox: ui_mailbox::UiMailbox<StrayScan>,
+    ) -> std::io::Result<()> {
+        LAUNCHED.with(|launched| launched.borrow_mut().push(mailbox));
+        Ok(())
+    }
+
+    pub(crate) fn take() -> Vec<ui_mailbox::UiMailbox<StrayScan>> {
+        LAUNCHED.with(|launched| std::mem::take(&mut *launched.borrow_mut()))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn titles(h: &crate::testing::HostHarness) -> Vec<String> {
+        h.app
+            .pending_notifications
+            .iter()
+            .map(|n| n.title.clone())
+            .collect()
+    }
+
+    #[test]
+    fn stray_scan_launch_does_not_scan_or_notify_on_the_calling_thread() {
+        let mut h = crate::testing::HostHarness::new();
+        test_launcher::take();
+        h.app.surface_stray_bundles(None);
+        assert_eq!(
+            test_launcher::take().len(),
+            1,
+            "scan handed to the launcher"
+        );
+        assert!(h.app.stray_rx.is_some());
+        assert!(!titles(&h).iter().any(|t| t == "Old Plexi copies found"));
+    }
+
+    #[test]
+    fn stray_scan_result_queues_the_notice_with_paths() {
+        let mut h = crate::testing::HostHarness::new();
+        h.app.notifications_enabled = true;
+        test_launcher::take();
+        h.app.surface_stray_bundles(None);
+        let mailbox = test_launcher::take().remove(0);
+        mailbox
+            .send(StrayScan {
+                channel: "alpha".into(),
+                found: vec!["/Applications/Plexi Old.app".into()],
+                elapsed_ms: 12,
+            })
+            .unwrap();
+        h.app.drain_stray_scan();
+        let notice = h
+            .app
+            .pending_notifications
+            .iter()
+            .find(|n| n.title == "Old Plexi copies found")
+            .expect("a stray result queues the notice");
+        assert!(notice.body.contains("/Applications/Plexi Old.app"));
+        assert!(h.app.stray_rx.is_none());
+    }
+
+    #[test]
+    fn stray_scan_empty_result_queues_nothing() {
+        let mut h = crate::testing::HostHarness::new();
+        test_launcher::take();
+        h.app.surface_stray_bundles(None);
+        let mailbox = test_launcher::take().remove(0);
+        mailbox
+            .send(StrayScan {
+                channel: "alpha".into(),
+                found: Vec::new(),
+                elapsed_ms: 3,
+            })
+            .unwrap();
+        h.app.drain_stray_scan();
+        assert!(!titles(&h).iter().any(|t| t == "Old Plexi copies found"));
+        assert!(h.app.stray_rx.is_none());
+    }
+
+    #[test]
+    fn stray_scan_launch_failure_is_logged_not_fatal() {
+        fn failing(
+            _: StrayScanRequest,
+            _: ui_mailbox::UiMailbox<StrayScan>,
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("no threads"))
+        }
+        let mut h = crate::testing::HostHarness::new();
+        h.app.stray_scan_launcher = failing;
+        h.app.surface_stray_bundles(None);
+        assert!(h.app.stray_rx.is_none());
     }
 }
