@@ -13611,6 +13611,55 @@ mod tests {
         )));
     }
 
+    /// Stint 2048: a running guest holds its stdlib and SDK directories open
+    /// for its whole life. The installer's prune reads these through libproc
+    /// to keep a generation a running host still reads from, whatever path
+    /// the host's executable has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_python_guest_holds_its_runtime_directories_open() {
+        let app = tempdir().expect("plugin dir");
+        std::fs::write(
+            app.path().join("main.py"),
+            "from plexi_sdk.ui import Text\ndef init(size, args): return []\ndef update(event): return []\ndef view(): return Text('held')\n",
+        )
+        .expect("write plugin");
+        let config = PythonLaunchConfig {
+            plugin_id: "test.wasm-python-held".to_string(),
+            plugin_dir: app.path().to_path_buf(),
+            entry: app.path().join("main.py"),
+            module_name: "main".to_string(),
+            launch_args: Vec::new(),
+            workspace_root: app.path().to_path_buf(),
+            capabilities: Vec::new(),
+            declared_capabilities: Vec::new(),
+            allowed_hosts: Vec::new(),
+            theme: crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default())
+                .to_theme_map(),
+            state_scopes: crate::host::state_scope::default_scopes(),
+            context_root: app.path().to_path_buf(),
+        };
+        let stdlib = resolve_default_cpython_bundle()
+            .expect("CPython bundle")
+            .parent()
+            .expect("bundle directory")
+            .join("Lib")
+            .canonicalize()
+            .expect("stdlib");
+        let sdk = unbundled_python_sdk().canonicalize().expect("SDK");
+        let held = || plexi_distribution::transaction::paths_in_use().expect("paths in use");
+        let runtime = WasmPythonRuntime::launch(&config).expect("launch CPython WASM");
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(30));
+        while !runtime.has_started() {
+            assert!(std::time::Instant::now() < deadline, "guest never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let paths = held();
+        assert!(paths.contains(&stdlib), "{} not held", stdlib.display());
+        assert!(paths.contains(&sdk), "{} not held", sdk.display());
+    }
+
     #[test]
     fn persistent_cpython_runtime_drop_finishes_when_guest_spins_at_import() {
         let app = tempdir().expect("plugin dir");
