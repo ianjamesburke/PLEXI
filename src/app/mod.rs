@@ -618,6 +618,10 @@ pub struct PlexiApp {
         Option<ui_mailbox::MailboxReceiver<crate::host::update_status::UpdateEvent>>,
     /// Starts update check threads; headless hosts never touch the network.
     pub(crate) update_check_launcher: update_check::UpdateCheckLauncher,
+    /// Receiver for the launch stray-bundle scan; `None` once drained.
+    pub(crate) stray_rx: Option<ui_mailbox::MailboxReceiver<launch_notices::StrayScan>>,
+    /// Starts the stray scan thread; headless hosts record instead.
+    pub(crate) stray_scan_launcher: launch_notices::StrayScanLauncher,
     /// Schedules the relaunch for an update restart; headless hosts record.
     pub(crate) restart_scheduler: quit::RestartScheduler,
     /// Last time the host scheduled an update-check thread. Used to re-check
@@ -2109,6 +2113,8 @@ impl PlexiApp {
                     ui_wake: std::sync::Arc::clone(&ui_wake),
                     update_rx,
                     update_check_launcher: crate::cli::updater::spawn_update_check,
+                    stray_rx: None,
+                    stray_scan_launcher: launch_notices::spawn_stray_scan,
                     restart_scheduler: quit::schedule_installed_restart,
                     last_update_check,
                     display_version: read_display_version(),
@@ -2405,6 +2411,8 @@ impl PlexiApp {
             ui_wake: std::sync::Arc::clone(&ui_wake),
             update_rx,
             update_check_launcher: crate::cli::updater::spawn_update_check,
+            stray_rx: None,
+            stray_scan_launcher: launch_notices::spawn_stray_scan,
             restart_scheduler: quit::schedule_installed_restart,
             last_update_check,
             display_version: read_display_version(),
@@ -3386,6 +3394,8 @@ impl PlexiApp {
             ui_wake,
             update_rx: None,
             update_check_launcher: update_check::test_launcher::record,
+            stray_rx: None,
+            stray_scan_launcher: launch_notices::test_launcher::record,
             restart_scheduler: quit::test_restart_scheduler::record,
             last_update_check: std::time::Instant::now(),
             display_version: read_display_version(),
