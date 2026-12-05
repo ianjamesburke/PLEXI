@@ -2,7 +2,7 @@
 # merge-pr.sh — PLEXI squash-merge pipeline
 #
 # Usage:
-#   scripts/merge-pr.sh <PR>                   full flow (squash→fast-forward alpha→lane cleanup→close)
+#   scripts/merge-pr.sh <PR>                   full flow (squash→sync alpha→closeout→compile→cleanup)
 #   scripts/merge-pr.sh <PR> no-issue          standalone PR — skips issue/stint close
 #   scripts/merge-pr.sh sync                   fast-forward alpha without discarding local work
 #   scripts/merge-pr.sh cleanup <PR> <BRANCH> <HEAD>  remove pr-<PR> channel, clean lane worktree and branches
@@ -52,6 +52,54 @@ do_sync() {
         return 1
     fi
 }
+
+do_compile() (
+    local PR="$1" ALPHA_SHA MERGE_SHA LOG PATHNAME SELECTION DIRTY START RC
+    local PATHS=()
+    ALPHA_SHA=$(git rev-parse HEAD) || return 1
+    # Ask for the actual squash commit. HEAD can be newer when resuming a merge.
+    if ! MERGE_SHA=$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty') ||
+        ! [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+        ! git merge-base --is-ancestor "$MERGE_SHA" "$ALPHA_SHA"; then
+        echo "ERROR: cannot verify the squash commit for PR #$PR on alpha $ALPHA_SHA; compile check incomplete." >&2
+        return 1
+    fi
+
+    LOG=$(mktemp) || return 1
+    trap '/bin/rm -f "$LOG"' EXIT
+    if ! git diff --name-only --no-renames -z "$MERGE_SHA^" "$MERGE_SHA" -- > "$LOG"; then
+        echo "ERROR: cannot read the merged files for PR #$PR on alpha $ALPHA_SHA; compile check incomplete." >&2
+        return 1
+    fi
+    while IFS= read -r -d '' PATHNAME; do
+        PATHS+=("$PATHNAME")
+    done < "$LOG"
+    if ! SELECTION=$(bash "$SCRIPT_DIR/scoped-tests.sh" --compile-inputs "${PATHS[@]+"${PATHS[@]}"}"); then
+        echo "ERROR: cannot classify the merged files for PR #$PR on alpha $ALPHA_SHA; compile check incomplete." >&2
+        return 1
+    fi
+    if [ -z "$SELECTION" ]; then
+        echo "==> Skipping alpha test-target compile for PR #$PR (no Rust build inputs changed)"
+        return 0
+    fi
+
+    DIRTY=$(git status --porcelain) || return 1
+    echo "==> Compiling alpha test targets for PR #$PR at $ALPHA_SHA"
+    START=$SECONDS
+    if RUSTFLAGS="${RUSTFLAGS:--D warnings}" CARGO_TERM_COLOR=never bash "$SCRIPT_DIR/cargo-with-lease.sh" \
+        python3 "$SCRIPT_DIR/cargo-channel-inputs.py" test --bin plexi --no-run </dev/null > "$LOG" 2>&1; then
+        echo "==> Alpha test targets compiled in $((SECONDS - START))s"
+        return 0
+    else
+        RC=$?
+    fi
+    echo "ERROR: PR #$PR, alpha commit $ALPHA_SHA: alpha does not compile. Fix or revert now." >&2
+    if [ -n "$DIRTY" ]; then
+        echo "WARNING: alpha checkout is dirty; local changes may contribute to the failure." >&2
+    fi
+    awk '/^error(\[[^]]+\])?:/ { print; if (++errors == 8) exit } END { exit !errors }' "$LOG" >&2 || tail -n 12 "$LOG" >&2
+    return "$RC"
+)
 
 assert_clean_lane() {
     local BRANCH="$1" WORKTREE_PATH="$ROOT/worktrees/$1"
@@ -465,6 +513,7 @@ test_resolve_issue() {
         do_sync() { :; }
         assert_clean_lane() { :; }
         do_cleanup() { :; }
+        do_compile() { :; }
         task_file_for_stint() { echo "$1-fixture.md"; }
         stint() { echo "mock stint $*"; }
         set -- 3202
@@ -496,6 +545,7 @@ test_resolve_issue() {
         do_sync() { :; }
         assert_clean_lane() { echo "assert_clean_lane must not gate an already-merged closeout" >&2; return 1; }
         do_cleanup() { false; echo "cleanup continued past a failure"; }
+        do_compile() { :; }
         task_file_for_stint() { echo "$1-fixture.md"; }
         stint() { echo "mock stint $*"; }
         set -e
@@ -510,7 +560,98 @@ test_resolve_issue() {
         return 1
     }
 
+    test_resolve_post_merge_compile
     echo "resolve_issue tests passed (branch rejection, explicit links, stint-only merge)"
+}
+
+test_resolve_post_merge_compile() {
+    local SCENARIO ACTUAL RC
+    local FIXTURE_ALPHA=2222222222222222222222222222222222222222
+    local FIXTURE_MERGE=3333333333333333333333333333333333333333
+    for SCENARIO in rust-failure docs-only rust-success; do
+        set +e
+        ACTUAL=$(
+            exec 2>&1
+            set -e
+            unset RUSTFLAGS
+            gh() {
+                case "$*" in
+                    'pr view 3202 --json mergeCommit '*) printf '%s\n' "$FIXTURE_MERGE" ;;
+                    'pr view 3202 --json closingIssuesReferences '*) echo 2138 ;;
+                    'pr view 3202 '*)
+                        echo '{"branch":"feature/1347-x","head":"0000000000000000000000000000000000000001","base":"alpha","state":"OPEN","body":"Stint: 1347"}' ;;
+                    'pr merge 3202 --squash') echo "mock squash" ;;
+                    *) echo "unexpected gh call: $*" >&2; return 1 ;;
+                esac
+            }
+            git() {
+                case "$*" in
+                    'rev-parse HEAD') printf '%s\n' "$FIXTURE_ALPHA" ;;
+                    "merge-base --is-ancestor $FIXTURE_MERGE $FIXTURE_ALPHA") ;;
+                    "diff --name-only --no-renames -z $FIXTURE_MERGE^ $FIXTURE_MERGE --")
+                        if [ "$SCENARIO" = docs-only ]; then
+                            printf '%s\0' NORTH_STAR.md
+                        else
+                            printf '%s\0' src/main.rs
+                        fi ;;
+                    'status --porcelain')
+                        if [ "$SCENARIO" = rust-failure ]; then echo ' M src/main.rs'; fi ;;
+                    *) echo "unexpected git call: $*" >&2; return 1 ;;
+                esac
+            }
+            bash() {
+                if [ "$1" = "$SCRIPT_DIR/cargo-with-lease.sh" ]; then
+                    if [ "$SCENARIO" = docs-only ] || [ "$PWD" != "$ROOT" ] ||
+                        [ "$RUSTFLAGS" != '-D warnings' ] ||
+                        [ "$*" != "$SCRIPT_DIR/cargo-with-lease.sh python3 $SCRIPT_DIR/cargo-channel-inputs.py test --bin plexi --no-run" ]; then
+                        echo "unexpected compile call: $*" >&2
+                        return 1
+                    fi
+                    if [ "$SCENARIO" = rust-failure ]; then
+                        printf '%s\n' '   Compiling plexi' 'error[E0412]: cannot find type Fixture' 'error: could not compile plexi' >&2
+                        return 101
+                    fi
+                else
+                    command bash "$@"
+                fi
+            }
+            do_sync() { echo "mock sync"; }
+            assert_clean_lane() { :; }
+            do_close() { echo "mock issue $*"; }
+            do_close_stints() { echo "mock stint $*"; }
+            do_cleanup() { echo "mock cleanup"; }
+            task_file_for_stint() { echo "$1-fixture.md"; }
+            report_roadmap_drift() { :; }
+            set -- 3202
+            eval "$(sed -n '/^# --- Dispatch ---/,$p' "$SCRIPT_DIR/merge-pr.sh")"
+        )
+        RC=$?
+        set -e
+
+        local BEFORE='mock sync*mock squash*mock sync*mock issue 2138 3202*mock stint 3202 1347'
+        if ! [[ "$ACTUAL" == *$BEFORE* ]]; then
+            printf 'expected sync, merge, and closeout in order for %s, got rc=%s\n%s\n' "$SCENARIO" "$RC" "$ACTUAL" >&2
+            return 1
+        fi
+        case "$SCENARIO" in
+            rust-failure)
+                if [ "$RC" -ne 101 ] || ! [[ "$ACTUAL" == *$BEFORE*"PR #3202"*"$FIXTURE_ALPHA"*"alpha does not compile"*'dirty'*'error[E0412]: cannot find type'*'mock cleanup'* ]]; then
+                    printf 'expected failed compile diagnostics and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
+                    return 1
+                fi ;;
+            docs-only)
+                if [ "$RC" -ne 0 ] || ! [[ "$ACTUAL" == *$BEFORE*'Skipping alpha test-target compile'*'mock cleanup'* ]]; then
+                    printf 'expected docs-only skip and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
+                    return 1
+                fi ;;
+            rust-success)
+                if [ "$RC" -ne 0 ] || ! [[ "$ACTUAL" == *$BEFORE*'Alpha test targets compiled in '*s*'mock cleanup'* ]]; then
+                    printf 'expected compile timing and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
+                    return 1
+                fi ;;
+        esac
+    done
+    echo "post-merge compile tests passed (failure and cleanup, docs-only skip, success timing)"
 }
 
 test_resolve_stints() {
@@ -808,7 +949,7 @@ case "$CMD" in
             assert_clean_lane "$BRANCH"
             do_merge "$PR"
         else
-            echo "==> PR already merged — skipping squash; resuming sync, closeout and cleanup"
+            echo "==> PR already merged — skipping squash; resuming sync, closeout, compile and cleanup"
         fi
 
         do_sync
@@ -825,8 +966,10 @@ case "$CMD" in
             fi
         fi
 
-        # Subshell keeps errexit live inside do_cleanup; a failure is reported, not fatal.
+        # Keep errexit live inside each step and attempt cleanup even if compile fails.
         set +e
+        ( set -e; do_compile "$PR" )
+        COMPILE_RC=$?
         ( set -e; do_cleanup "$PR" "$BRANCH" "$HEAD_SHA" )
         CLEANUP_RC=$?
         set -e
@@ -842,7 +985,10 @@ case "$CMD" in
         fi
         if [ "$CLEANUP_RC" -ne 0 ]; then
             echo "ERROR: lane cleanup for PR #$PR failed (see above); merge and closeout are done. Inspect $ROOT/worktrees/$BRANCH, then rerun: just merge-cleanup $PR $BRANCH $HEAD_SHA" >&2
-            exit "$CLEANUP_RC"
         fi
+        if [ "$COMPILE_RC" -ne 0 ]; then
+            exit "$COMPILE_RC"
+        fi
+        exit "$CLEANUP_RC"
         ;;
 esac

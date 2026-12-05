@@ -188,6 +188,8 @@ if [ "$1 $2" = 'pr view' ]; then
   if [ -f "$TEST_GH_STATE" ]; then state=MERGED; else state=OPEN; fi
   if [[ "$*" == *closingIssuesReferences* ]]; then
     printf '\n'
+  elif [[ "$*" == *'--json mergeCommit '* ]]; then
+    cat "$TEST_GH_STATE"
   elif [[ "$*" == *'--jq'* ]]; then
     printf '{"branch":"%s","head":"%s","state":"%s","base":"alpha","body":"Stint: 1234"}\n' "$TEST_BRANCH" "$TEST_SHA" "$state"
   else
@@ -203,7 +205,7 @@ elif [ "$1 $2" = 'pr merge' ]; then
   git -C "$tmp" merge -q --squash FETCH_HEAD
   git -C "$tmp" commit -qm squash
   git -C "$tmp" push -q origin alpha
-  touch "$TEST_GH_STATE"
+  git -C "$tmp" rev-parse HEAD > "$TEST_GH_STATE"
 fi
 """)
         self.env['TEST_GH_MERGE_LOG'] = str(self.base / 'gh-merge-calls')
@@ -216,6 +218,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / 'a').read_text(), 'feature\n')
         self.assertEqual((self.root / 'b').read_text(), 'remote\n')
+        self.assertIn('Skipping alpha test-target compile for PR #1', result.stdout)
         self.assertFalse(lane.exists())
         self.assertEqual((self.base / 'gh-merge-calls').read_text(),
                          'pr merge 1 --squash\n')
@@ -470,6 +473,8 @@ if [ "$1 $2" = 'pr view' ]; then
   if [ -f "$TEST_GH_STATE" ]; then state=MERGED; else state=OPEN; fi
   if [[ "$*" == *closingIssuesReferences* ]]; then
     printf '\n'
+  elif [[ "$*" == *'--json mergeCommit '* ]]; then
+    cat "$TEST_GH_STATE"
   elif [[ "$*" == *"--json headRefName --jq"* ]]; then
     printf '%s\n' "$TEST_BRANCH"
   elif [[ "$*" == *'--jq'* ]]; then
@@ -486,7 +491,7 @@ elif [ "$1 $2" = 'pr merge' ]; then
   git -C "$tmp" merge -q --squash FETCH_HEAD
   git -C "$tmp" commit -qm squash
   git -C "$tmp" push -q origin alpha
-  touch "$TEST_GH_STATE"
+  git -C "$tmp" rev-parse HEAD > "$TEST_GH_STATE"
 fi
 """)
         (self.root / 'a').write_text('overlap\n')
