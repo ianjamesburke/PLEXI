@@ -4056,6 +4056,8 @@ impl eframe::App for PlexiApp {
         crate::platform::logging::time_drain("service_python_pane_runtimes", || {
             self.service_python_pane_runtimes(ctx)
         });
+        // In `logic`, not `ui`: a covered window skips `ui` but still sees the blur.
+        self.release_decision_keys_on_focus_loss(ctx);
         self.sync_python_pane_presence(ctx);
 
         // Host agent runtime (Phase C): consume queued event deliveries and

@@ -1490,7 +1490,7 @@ impl PlexiApp {
             .first_ask_for_context(target_ctx)
             .cloned()
         {
-            let _ = self.open_decision_overlay_for_ask(&ask.id);
+            self.activate_attention_bar(&ask);
             return true;
         }
 
