@@ -46,11 +46,22 @@ pub(crate) struct Waiting {
 }
 
 /// The destination recorded when an open is held.
+/// Folders are kept as resolved when held and never resolved again from the
+/// saved side, so a symlink swapped later cannot follow it (review 2 #2).
 struct Destination {
     window_id: u64,
     context_id: u64,
-    context_root: Option<PathBuf>,
-    plugin_root: PathBuf,
+    context_root: ContextRoot,
+    /// The resolved folder of the copy the ask named; `None` if it could
+    /// not be resolved when held, which no later check matches.
+    plugin_root: Option<PathBuf>,
+}
+
+/// A context's folder as named and as resolved.
+#[derive(PartialEq)]
+struct ContextRoot {
+    named: Option<PathBuf>,
+    resolved: Option<PathBuf>,
 }
 
 /// Who waits for the open, and how it resumes on Allow.
@@ -212,11 +223,19 @@ impl PlexiApp {
             target_win,
         } = waiting;
         let window = &self.windows[target_win];
+        let plugin_root = std::fs::canonicalize(&root)
+            .inspect_err(|error| {
+                log::warn!(
+                    "held_open: plugin folder {} not resolved when held: {error}",
+                    shown(&root.display().to_string())
+                )
+            })
+            .ok();
         let dest = Destination {
             window_id: window.window_id,
             context_id: window.context_id,
-            context_root: self.context_root_for(window.context_id),
-            plugin_root: root,
+            context_root: self.context_root(window.context_id),
+            plugin_root,
         };
         log::info!(
             "held_open: held plugin={} caller={} pending={pending_request_id}",
@@ -417,19 +436,32 @@ impl PlexiApp {
         if self.windows[win].context_id != dest.context_id {
             return Err("its window now belongs to another context".to_string());
         }
-        if self.context_root_for(dest.context_id) != dest.context_root {
+        if self.context_root(dest.context_id) != dest.context_root {
             return Err("its context's folder changed".to_string());
         }
-        // Admission names the copy by its resolved path; the registry may not.
+        // The registry the replay launches from, as the first launch read it.
+        let registry_root = match &held.caller {
+            HeldCaller::Palette { workspace, .. } => Some(
+                crate::pane_ops::create::palette_registry_root(workspace.as_deref()),
+            ),
+            HeldCaller::Cli { .. } => None,
+        };
         let root = self
-            .registries
-            .view_for_context(dest.context_id, &self.router)
+            .launch_registry(dest.context_id, registry_root.as_deref())
             .get(&held.plugin)
             .and_then(|app| std::fs::canonicalize(&app.plugin_dir).ok());
-        if root.is_none() || root != std::fs::canonicalize(&dest.plugin_root).ok() {
+        if root.is_none() || root != dest.plugin_root {
             return Err("its id now names another copy of the plugin".to_string());
         }
         Ok(win)
+    }
+
+    fn context_root(&self, context_id: u64) -> ContextRoot {
+        let named = self.context_root_for(context_id);
+        let resolved = named
+            .as_deref()
+            .and_then(|root| std::fs::canonicalize(root).ok());
+        ContextRoot { named, resolved }
     }
 
     /// Test hook: replay the first held open as if the sweep had found it

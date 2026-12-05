@@ -3463,8 +3463,7 @@ impl PlexiApp {
         source: crate::app::registry::RegistrySource,
         workspace: Option<&Path>,
     ) -> Result<Option<PaneId>, LaunchError> {
-        let home = dirs::home_dir();
-        let registry_root = workspace.or(home.as_deref()).unwrap_or(Path::new("/"));
+        let registry_root = palette_registry_root(workspace);
         self.launch_view_by_id_in_registry(
             IdViewLaunchOptions {
                 target_win,
@@ -3475,7 +3474,7 @@ impl PlexiApp {
             None,
             &[],
             None,
-            Some((registry_root, source)),
+            Some((&registry_root, source)),
         )
     }
 
@@ -3617,7 +3616,7 @@ impl PlexiApp {
         self.resolve_launch_id_at(context_id, id, None)
     }
 
-    fn launch_registry(
+    pub(crate) fn launch_registry(
         &mut self,
         context_id: u64,
         registry_root: Option<&Path>,
@@ -5178,6 +5177,14 @@ pub(crate) struct WorkerSpawn<'a> {
     pub(crate) run_token: Option<&'a str>,
     pub(crate) conjoined: bool,
     pub(crate) origin_context_id: Option<u64>,
+}
+
+/// The registry a palette launch reads: its workspace, else home.
+pub(crate) fn palette_registry_root(workspace: Option<&Path>) -> PathBuf {
+    workspace
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 #[cfg(test)]

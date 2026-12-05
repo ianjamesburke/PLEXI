@@ -1368,6 +1368,61 @@ fn a_held_open_whose_plugin_now_resolves_elsewhere_ends_without_launching() {
     rig.assert_ask_stays_and_late_allow_opens_nothing(&ask);
 }
 
+/// Review 2 finding 2: the plugin folder the ask named is swapped for a
+/// symlink to another copy while the open waits. The id and its path are
+/// unchanged; the copy is not, so the Allow grants and nothing opens.
+#[test]
+fn a_held_open_whose_plugin_folder_becomes_a_symlink_to_another_copy_opens_nothing() {
+    let log = crate::testing::test_log::capture();
+    let mut rig = Rig::new();
+    let _reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    let held = rig.h.profile_dir().join("plugins").join(ID);
+    let other = tempfile::tempdir().unwrap();
+    let copy = other.path().join(ID);
+    std::fs::rename(&held, &copy).unwrap();
+    std::os::unix::fs::symlink(&copy, &held).unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty(), "the swapped copy opened");
+    assert!(rig.h.app.held_opens.is_empty());
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("held_open: ended") && l.contains("why=origin_gone")),
+        "{:#?}",
+        log.lines()
+    );
+}
+
+/// Review 2 finding 2: the context's folder is a symlink retargeted while
+/// the open waits. Its path reads the same; the folder is not the one held
+/// for, so nothing opens.
+#[test]
+fn a_held_open_whose_workspace_symlink_is_retargeted_opens_nothing() {
+    let mut rig = Rig::new();
+    let folders = tempfile::tempdir().unwrap();
+    let (first, second) = (folders.path().join("first"), folders.path().join("second"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let link = folders.path().join("workspace");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let active = rig.h.app.router.active_idx();
+    rig.h.app.router.get_mut(active).root = link.clone();
+    let _reply = rig.open_in_process();
+    let ask = Rig::ask().unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty(), "opened in the retargeted folder");
+    assert!(rig.h.app.held_opens.is_empty());
+}
+
 /// Review F4: closing the window a CLI open was held for ends it.
 #[test]
 fn closing_the_window_a_cli_open_was_held_for_ends_it() {
