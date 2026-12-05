@@ -811,7 +811,7 @@ impl PlexiApp {
         };
         if let Some(sealed) = pane_caller.and_then(|pane| pane.authority.grant().sealed_reason()) {
             return Err(FileOpenError::CallerUnidentified {
-                reason: sealed.explanation().to_string(),
+                reason: sealed.explanation(),
             });
         }
         let (anchor, context_id) = match (pane_caller, from_pane_id) {

@@ -80,7 +80,6 @@ fn standby_view_rects(
     (banner_rect, tail_rect, hint_rect)
 }
 
-/// Render one frame of a terminal pane. Returns `true` if the process has
 /// The notice a sealed pane shows above its shell: why Plexi commands that
 /// need permission are refused here, and the way out (stint 1632).
 fn sealed_notice(
@@ -89,12 +88,17 @@ fn sealed_notice(
     reason: crate::broker::pane_authority::SealReason,
     colors: &Colors,
 ) {
-    let text = format!(
-        "Plexi commands that need permission are refused here: {}.",
+    let named_chat = terminal.agent_role.is_some() && !terminal.ephemeral;
+    let explanation = if named_chat {
+        format!(
+            "{}. For a fresh chat, press Cmd+P, select this agent in Agents, then press Cmd+Enter and choose New chat",
+            reason.description()
+        )
+    } else {
         reason.explanation()
-    );
-    // A wrapped label over a kit button, inset like the terminal grid: the
-    // reason is never clipped and clears the pane's ring.
+    };
+    let text = format!("Plexi commands that need permission are refused because {explanation}.");
+    // Inset the wrapped notice like the terminal grid so it clears the pane's ring.
     let inset = crate::ui::style::PANE_CONTENT_INSET as i8;
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(inset, 2))
@@ -104,9 +108,10 @@ fn sealed_notice(
                     .size((terminal.font_size - 1.0).max(9.0))
                     .color(colors.text_primary),
             );
-            if ui
-                .add(crate::ui::button::KitButton::new("Open a new pane", colors).compact())
-                .clicked()
+            if !named_chat
+                && ui
+                    .add(crate::ui::button::KitButton::new("Open a new pane", colors).compact())
+                    .clicked()
             {
                 log::info!(
                     "sealed_notice: pane {} asked for a new pane in its place",
@@ -117,6 +122,7 @@ fn sealed_notice(
         });
 }
 
+/// Render one frame of a terminal pane. Returns `true` if the process has
 /// exited and the user pressed a key (the caller should close the tile).
 /// Returns (close_exited, tab_action).
 #[allow(clippy::too_many_arguments)]

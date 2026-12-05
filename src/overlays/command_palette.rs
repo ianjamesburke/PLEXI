@@ -6426,11 +6426,18 @@ default = true
         assert_eq!(picker.rows()[0].chips, ["not running"]);
         assert_eq!(
             picker.visible_actions(),
-            [&RowAction {
-                id: "focus",
-                label: "Focus",
-                chord: Some("Enter"),
-            }]
+            [
+                &RowAction {
+                    id: "focus",
+                    label: "Focus",
+                    chord: Some("Enter"),
+                },
+                &RowAction {
+                    id: "new-chat",
+                    label: "New chat",
+                    chord: None,
+                },
+            ]
         );
         assert!(palette_test_log::take_activations().is_empty());
         h.run_hidden_frames(3);

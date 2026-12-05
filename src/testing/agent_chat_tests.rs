@@ -134,6 +134,117 @@ fn new_chat_archives_the_current_chat() {
 }
 
 #[test]
+fn palette_new_chat_replaces_a_sealed_resume_with_an_unsealed_chat() {
+    use crate::broker::caller::RequestOrigin;
+    use crate::broker::pane_authority::{PaneAuthority, Provenance, SealReason};
+    use plexi_host_model::picker::{
+        ActivationInput, InputOrigin, PickerCommand, PickerId, AGENTS_SOURCE,
+    };
+
+    let mut h = HostHarness::new();
+    let fx = AgentFocusFixture::new();
+    let _shell = use_inert_agent_shell(fx.home.path());
+    let _pi = seed_pi_session(&fx.home.path().join("pi-sessions"), "sess-sealed");
+    let anchor = h.add_test_pane();
+    h.focus_pane(anchor);
+    let cwd = h.workspace_root();
+    let mut record = researcher_history_record(&cwd, "sess-sealed", "pi");
+    let context = h.app.pane_context_env_for_window(h.app.active_window);
+    record.authority = Some(
+        serde_json::to_value(PaneAuthority::sealed(
+            SealReason::Unestablished,
+            &fx.profile_dir,
+            record.pane_id,
+            Provenance::VerifiedPane { pane_id: anchor },
+            Some(anchor),
+            format!("pane:{anchor}"),
+            crate::pane_ops::grant::credential_scope(&context, Some(&cwd)),
+        ))
+        .unwrap(),
+    );
+    h.app.fleet_history.borrow_mut().push(record);
+    let resumed = h
+        .app
+        .open_named_agent("researcher", &cwd, Some(anchor), &RequestOrigin::HostUi)
+        .expect("resume recorded chat");
+    let AgentOpenOutcome::Resumed {
+        pane_id: sealed,
+        session_id,
+    } = resumed
+    else {
+        panic!("expected a resume, got {resumed:?}");
+    };
+    assert_eq!(session_id, "sess-sealed");
+    assert_eq!(
+        terminal(&h, sealed).sealed_reason(),
+        Some(SealReason::Unestablished)
+    );
+    assert_eq!(h.app.active_focused_pane_id(), Some(sealed));
+
+    let choose_new_chat = |h: &mut HostHarness, input| {
+        h.app.open_command_palette("");
+        h.app
+            .apply_palette_command(PickerCommand::SetStop(AGENTS_SOURCE));
+        h.app.set_palette_query("researcher");
+        let deadline =
+            std::time::Instant::now() + load_aware_timeout(std::time::Duration::from_secs(5));
+        while h.app.palette_agents_load_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Agents snapshot did not load"
+            );
+            h.hidden_frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.app.apply_palette_command(PickerCommand::ShowActions);
+        let picker = h.app.host.picker(PickerId::Palette).expect("palette");
+        assert_eq!(
+            picker.selected().unwrap().as_str(),
+            format!("agents:pane/{sealed}")
+        );
+        let action = picker
+            .visible_actions()
+            .into_iter()
+            .find(|action| action.label == "New chat")
+            .expect("the named agent's palette actions include New chat");
+        h.app.apply_palette_command(PickerCommand::Accept(
+            Some(action.id),
+            ActivationInput {
+                origin: input,
+                ..Default::default()
+            },
+        ));
+        h.run_frames(2);
+    };
+
+    choose_new_chat(&mut h, InputOrigin::Synthetic(Some(sealed)));
+    assert!(
+        pane_exists(&h, sealed),
+        "injected input left the current chat open"
+    );
+    assert!(!crate::workspace::load_agent_history()
+        .iter()
+        .any(|record| record.chat_archived));
+    choose_new_chat(&mut h, InputOrigin::Human);
+
+    let fresh = h.app.active_focused_pane_id().expect("new chat focused");
+    assert_ne!(fresh, sealed);
+    assert!(!pane_exists(&h, sealed), "the sealed chat's pane closed");
+    assert!(pane_exists(&h, anchor), "the placement pane stayed open");
+    assert_eq!(terminal_role(&h, fresh).as_deref(), Some("researcher"));
+    assert_eq!(terminal(&h, fresh).agent_session_id, None);
+    assert!(h.app.pane_authority(fresh).is_some_and(|authority| {
+        matches!(authority.grant().provenance, Provenance::DesktopInput)
+            && authority.grant().sealed_reason().is_none()
+    }));
+    assert!(crate::workspace::load_agent_history().iter().any(|record| {
+        record.pane_id == sealed
+            && record.chat_archived
+            && record.session_id.as_deref() == Some("sess-sealed")
+    }));
+}
+
+#[test]
 fn new_chat_archives_the_last_closed_chat_when_no_pane_holds_it() {
     let mut h = HostHarness::new();
     let fx = AgentFocusFixture::new();

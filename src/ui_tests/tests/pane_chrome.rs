@@ -1961,11 +1961,7 @@ fn tab_titles_truncate_to_single_line() {
         .expect("screenshot failed");
 }
 
-/// Ledger row 155: a sealed pane says why in itself, and its notice opens
-/// a new pane beside it, owned by the person.
-#[test]
-fn screenshot_sealed_pane_notice_and_new_pane() {
-    let mut h = PlexiUiHarness::new_sized(1100.0, 600.0);
+fn seed_sealed_terminal(h: &mut PlexiUiHarness, agent: Option<&str>) -> u64 {
     h.step();
     let root = h.workspace.path().to_path_buf();
     let sealed = h.with_app_mut(|app| {
@@ -1980,7 +1976,7 @@ fn screenshot_sealed_pane_notice_and_new_pane() {
             "unknown".into(),
             crate::pane_ops::grant::credential_scope(&context, Some(&root)),
         );
-        let pane = app
+        let mut pane = app
             .construct_terminal(crate::pane_ops::construct::TerminalLaunch {
                 authority: crate::broker::pane_authority::LivePaneAuthority::admitted(grant),
                 context,
@@ -1992,6 +1988,7 @@ fn screenshot_sealed_pane_notice_and_new_pane() {
                 profile_dir: crate::config::config_dir(),
             })
             .expect("terminal starts");
+        pane.agent_role = agent.map(str::to_owned);
         let win = &mut app.windows[app.active_window];
         win.panes
             .insert(pane_id, Pane::Terminal(Box::new(pane)))
@@ -2002,6 +1999,15 @@ fn screenshot_sealed_pane_notice_and_new_pane() {
         pane_id
     });
     h.run_steps(3);
+    sealed
+}
+
+/// Ledger row 155: a sealed pane says why in itself, and its notice opens
+/// a new pane beside it, owned by the person.
+#[test]
+fn screenshot_sealed_pane_notice_and_new_pane() {
+    let mut h = PlexiUiHarness::new_sized(1100.0, 600.0);
+    let sealed = seed_sealed_terminal(&mut h, None);
     let notice = h
         .harness()
         .get_by_label_contains("restored from an older save; open a new pane");
@@ -2030,6 +2036,42 @@ fn screenshot_sealed_pane_notice_and_new_pane() {
     let opened = opened.expect("a new pane opened beside the sealed one");
     assert!(h.with_app(|app| app.terminal_incarnation(opened).is_some_and(|t| t.is_desktop_granted())));
     assert!(h.with_app(|app| app.terminal_incarnation(sealed).is_some()));
+}
+
+#[test]
+fn screenshot_sealed_named_chat_points_to_palette_new_chat() {
+    let mut h = PlexiUiHarness::new_sized(1100.0, 600.0);
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
+    seed_sealed_terminal(&mut h, Some("researcher"));
+
+    let notice = h.harness().get_by_label_contains("choose New chat");
+    assert!(
+        notice.rect().width() > 0.0,
+        "the recovery instruction is painted"
+    );
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(2);
+    h.harness()
+        .get_by_role_and_label(egui::accesskit::Role::Tab, "Agents")
+        .click();
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while h.with_app(|app| app.palette_agents_load_count()) == 0 {
+        assert!(Instant::now() < deadline, "Agents snapshot did not load");
+        h.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    h.harness().get_by_label("New chat");
+    h.save_screenshot(&evidence_png!("_actions"))
+        .expect("screenshot failed");
+    h.with_app_mut(PlexiApp::close_command_palette);
+    h.run_steps(2);
+    h.save_screenshot(&evidence_png!())
+        .expect("screenshot failed");
 }
 
 /// Stint 0755: when `outside_workspace` is active on a terminal pane,
