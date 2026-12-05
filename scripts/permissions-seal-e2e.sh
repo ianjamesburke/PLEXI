@@ -49,10 +49,10 @@ SOCKET="$PROFILE/notify.sock"
 mkdir -p "$PROFILE"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  export PLEXI_KEYCHAIN_PATH="$WORK/throwaway.keychain"
-  security create-keychain -p "" "$PLEXI_KEYCHAIN_PATH" >/dev/null
-  security set-keychain-settings "$PLEXI_KEYCHAIN_PATH" >/dev/null
-  security unlock-keychain -p "" "$PLEXI_KEYCHAIN_PATH" >/dev/null
+  # The binary creates and unlocks this file; never pre-create it.
+  export PLEXI_KEYCHAIN_PATH="$WORK/throwaway.keychain-db"
+  export PLEXI_KEYCHAIN_PASSWORD
+  PLEXI_KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
 fi
 
 stop_host() {
