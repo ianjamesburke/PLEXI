@@ -999,8 +999,13 @@ fn retained_previous(before: Option<&Receipt>, generation: &Generation) -> Optio
 /// failure is logged and never undoes the install. Returns what was removed.
 fn prune_generations(receipt: &Receipt, running: std::io::Result<Vec<PathBuf>>) -> Vec<PathBuf> {
     let generations = receipt.root.join("generations");
-    let running = match running {
-        Ok(running) => running,
+    // Both sides canonical, so a linked HOME or the /private prefix cannot
+    // make a live generation look unused.
+    let running: Vec<PathBuf> = match running {
+        Ok(running) => running
+            .into_iter()
+            .map(|exe| exe.canonicalize().unwrap_or(exe))
+            .collect(),
         Err(error) => {
             log::warn!(
                 "distribution: kept every generation in {}: cannot list running executables: {error}",
@@ -1009,8 +1014,11 @@ fn prune_generations(receipt: &Receipt, running: std::io::Result<Vec<PathBuf>>) 
             return vec![];
         }
     };
-    let entries = match fs::read_dir(&generations) {
-        Ok(entries) => entries,
+    let (real_generations, entries) = match generations
+        .canonicalize()
+        .and_then(|real| Ok((real, fs::read_dir(&generations)?)))
+    {
+        Ok(listing) => listing,
         Err(error) => {
             log::warn!(
                 "distribution: cannot list generations in {}: {error}",
@@ -1036,7 +1044,8 @@ fn prune_generations(receipt: &Receipt, running: std::io::Result<Vec<PathBuf>>) 
         {
             continue;
         }
-        if let Some(exe) = running.iter().find(|exe| exe.starts_with(&path)) {
+        let real = real_generations.join(entry.file_name());
+        if let Some(exe) = running.iter().find(|exe| exe.starts_with(&real)) {
             log::info!(
                 "distribution: kept generation {} in use by running {}",
                 path.display(),
@@ -1044,7 +1053,7 @@ fn prune_generations(receipt: &Receipt, running: std::io::Result<Vec<PathBuf>>) 
             );
             continue;
         }
-        match prunable(&entry, &receipt.channel) {
+        match prunable(&entry, &real, &receipt.channel) {
             Ok(true) => {}
             Ok(false) => {
                 log::info!(
@@ -1074,7 +1083,7 @@ fn prune_generations(receipt: &Receipt, running: std::io::Result<Vec<PathBuf>>) 
 
 /// A real directory (never a link) that is installer staging scratch or a
 /// valid package of `channel`, the check `uninstall` applies.
-fn prunable(entry: &fs::DirEntry, channel: &str) -> Result<bool> {
+fn prunable(entry: &fs::DirEntry, real: &Path, channel: &str) -> Result<bool> {
     if !entry.file_type().context("inspect generation")?.is_dir() {
         return Ok(false);
     }
@@ -1086,7 +1095,7 @@ fn prunable(entry: &fs::DirEntry, channel: &str) -> Result<bool> {
         return Ok(false);
     }
     let package = Package::load(&path)?;
-    if package.root != path || package.manifest.channel != channel {
+    if package.root != real || package.manifest.channel != channel {
         return Ok(false);
     }
     package.validate()?;
@@ -1103,7 +1112,8 @@ fn running_executables() -> std::io::Result<Vec<PathBuf>> {
         // SAFETY: proc_pidpath writes at most `buffer.len()` bytes into `buffer`.
         let written =
             unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        // 0: the process exited after the listing, or its path is unreadable.
+        // 0: exited since the listing, or unreadable. Every process of this
+        // user has a readable path, so a skip is never one of our hosts.
         if written > 0 {
             buffer.truncate(written as usize);
             paths.push(PathBuf::from(std::ffi::OsString::from_vec(buffer)));
@@ -2989,6 +2999,13 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
+        // libproc really reports another process's executable path.
+        let exe = first.active.executable().canonicalize().unwrap();
+        assert!(
+            running_executables().unwrap().contains(&exe),
+            "{} not among running executables",
+            exe.display()
+        );
         for build in ["two", "three"] {
             install_generation(&root, &prune_package(&sources, build, "alpha"));
         }
@@ -3005,6 +3022,41 @@ mod tests {
         let before = generation_names(&root);
         assert!(prune_generations(&fourth, Err(std::io::Error::other("no list"))).is_empty());
         assert_eq!(generation_names(&root), before);
+    }
+
+    /// Stint 2048: a root reached through a linked directory and a process
+    /// started through another link still match, so the generation stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_generation_behind_linked_paths_survives() {
+        let (dir, root, sources) = prune_fixture();
+        let first = install_generation(&root, &prune_package(&sources, "one", "alpha"));
+        let (root_link, exe_link) = (dir.path().join("root-link"), dir.path().join("exe-link"));
+        for link in [&root_link, &exe_link] {
+            std::os::unix::fs::symlink(root.parent().unwrap(), link).unwrap();
+        }
+        let via_link = |path: &Path, link: &Path| {
+            link.join(path.strip_prefix(root.parent().unwrap()).unwrap())
+        };
+        let linked_exe = via_link(&first.active.executable(), &exe_link);
+        let mut process = Command::new(&linked_exe).arg("60").spawn().unwrap();
+        for build in ["two", "three"] {
+            install_generation(&root, &prune_package(&sources, build, "alpha"));
+        }
+        let mut linked = read_receipt(&root).unwrap().unwrap();
+        linked.root = via_link(&linked.root, &root_link);
+        linked.active.path = via_link(&linked.active.path, &root_link);
+        let previous = linked.previous.as_mut().unwrap();
+        previous.path = via_link(&previous.path, &root_link);
+        assert!(prune_generations(&linked, Ok(vec![linked_exe.clone()])).is_empty());
+        assert!(prune_generations(&linked, running_executables()).is_empty());
+        assert!(generation_names(&root).contains(&name_of(&first.active)));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        assert_eq!(
+            prune_generations(&linked, running_executables()),
+            vec![via_link(&first.active.path, &root_link)]
+        );
     }
 
     /// Stint 2048: a generation that cannot be removed is logged and kept;
