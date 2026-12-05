@@ -1792,16 +1792,11 @@ impl PlexiApp {
                 runtime.origin().root(),
             )
             .and_then(|resolved| {
-                let declared = resolved
-                    .installed
-                    .as_ref()
-                    .map(|installed| &installed.manifest.capabilities)
-                    .ok_or_else(|| format!("{} has no manifest", resolved.root.display()))?;
                 crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                     &resolved,
                     |admitted| {
                         runtime
-                            .relaunch(admitted, declared)
+                            .relaunch(admitted)
                             .map_err(|error| error.to_string())
                     },
                 )

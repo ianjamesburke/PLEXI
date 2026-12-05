@@ -1103,6 +1103,31 @@ fn a_guest_that_exits_while_covered_leaves_no_start_ask() {
     );
 }
 
+/// Stint 2044: a reload to a manifest that names a different host never
+/// leaves the pane with an empty host list, which means any host.
+#[test]
+fn a_reload_to_another_allowed_host_never_empties_the_host_list() {
+    let caps = r#"capabilities = ["cli.operations", "timer"]"#;
+    let manifest = |host: &str| {
+        START_MANIFEST.replace(
+            caps,
+            &format!(
+                "capabilities = [\"cli.operations\", \"timer\", \"net.http\"]\nallowed_hosts = [\"{host}\"]"
+            ),
+        )
+    };
+    let mut e2e = E2e::with(&manifest("a.example"), START_PY, true);
+    let pane = e2e.launch("idle");
+    e2e.h.run_frames(2);
+    assert_eq!(e2e.python(pane).allowed_hosts_for_test(), ["a.example"]);
+    std::fs::write(e2e.plugin_dir.join("manifest.toml"), manifest("b.example")).unwrap();
+    assert!(e2e.h.app.reload_view_pane(pane, "test"), "relaunch");
+    assert!(
+        !e2e.python(pane).allowed_hosts_for_test().is_empty(),
+        "an empty list allows every host"
+    );
+}
+
 /// R3: a guest marked failed files no start asks and submits no call, even
 /// while its thread runs on and its messages are still drained.
 #[test]

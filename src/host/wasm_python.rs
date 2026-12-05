@@ -3454,6 +3454,12 @@ impl LivePythonPane {
         self.held_intake.is_some()
     }
 
+    /// Test hook: the hosts this guest's `net.http` may reach.
+    #[cfg(test)]
+    pub(crate) fn allowed_hosts_for_test(&self) -> &[String] {
+        &self.config.allowed_hosts
+    }
+
     /// Test hook: report this guest failed, as a fatal error would.
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, error: &str) {
@@ -7363,11 +7369,6 @@ impl LivePythonPane {
     /// of the runtime. Compiled out of non-test builds.
     #[cfg(test)]
     pub(crate) fn relaunch_for_test(&mut self) -> Result<(), WasmPythonError> {
-        let declared = crate::app::registry::PluginCapabilities {
-            capabilities: self.config.declared_capabilities.clone(),
-            allowed_hosts: self.config.allowed_hosts.clone(),
-            ..Default::default()
-        };
         let admitted = crate::host::plugin_admission::AdmittedPlugin::with_basis_for_test(
             &self.plugin_id,
             crate::app::registry::ManifestType::Python,
@@ -7375,17 +7376,15 @@ impl LivePythonPane {
             &self.config.entry,
             self.origin.basis(),
         );
-        self.relaunch(admitted, &declared)
+        self.relaunch(admitted)
     }
 
     /// Restart this pane's guest from its files. The permit must name this
     /// pane's own plugin and root; the entry comes from it, so an edited
-    /// manifest entry runs the file that was just resolved, and `declared`
-    /// is what the admitted manifest declares.
+    /// manifest entry runs the file that was just resolved.
     pub(crate) fn relaunch(
         &mut self,
         admitted: crate::host::plugin_admission::AdmittedPlugin<'_>,
-        declared: &crate::app::registry::PluginCapabilities,
     ) -> Result<(), WasmPythonError> {
         if admitted.kind() != crate::app::registry::ManifestType::Python
             || admitted.owner() != self.origin.owner()
@@ -7399,20 +7398,6 @@ impl LivePythonPane {
             )));
         }
         let start = admitted.commit();
-        // The launch set only narrows here: a capability added by the
-        // reload is granted when the pane is next opened.
-        self.config.declared_capabilities = declared.capabilities.clone();
-        self.config
-            .capabilities
-            .retain(|capability| declared.capabilities.contains(capability));
-        self.config
-            .allowed_hosts
-            .retain(|host| declared.allowed_hosts.contains(host));
-        log::info!(
-            "plugin::{}: relaunch declares {}",
-            self.plugin_id,
-            guest_text::shown_list(&self.config.declared_capabilities)
-        );
         let origin = start.origin.clone();
         self.config.module_name = origin
             .entry()
@@ -15457,13 +15442,7 @@ default = true
         );
 
         // Re-admitted as a folder copy: trust does not survive the reload.
-        let declared = crate::app::registry::resolve_plugin_dir(&dir)
-            .expect("resolve")
-            .installed
-            .expect("manifest")
-            .manifest
-            .capabilities;
-        pane.relaunch(permit(Basis::TrustedFolder), &declared)
+        pane.relaunch(permit(Basis::TrustedFolder))
             .expect("relaunch as a folder copy");
         assert_eq!(pane.permission_ui(), PermissionUiTrust::Untrusted);
         assert!(seeded_entry_ids(&pane).is_empty());
@@ -15472,7 +15451,7 @@ default = true
         assert_eq!(rows(&monitor), before, "a folder copy cannot decide");
 
         // Re-admitted as the bundled copy: trust returns with the new guest.
-        pane.relaunch(permit(Basis::Bundled), &declared)
+        pane.relaunch(permit(Basis::Bundled))
             .expect("relaunch bundled");
         assert_eq!(
             pane.permission_ui(),
@@ -15484,6 +15463,47 @@ default = true
             "the bundled guest may revoke"
         );
         assert!(Arc::ptr_eq(&monitor, &monitor_profile.monitor()));
+    }
+
+    /// Stint 2044: a reload whose new guest fails to start leaves the running
+    /// guest's capability snapshot as it was.
+    #[test]
+    fn a_failed_relaunch_keeps_the_running_guests_capabilities() {
+        use crate::host::plugin_admission::{AdmittedPlugin, Basis};
+        let root = tempdir().expect("root");
+        let dir =
+            crate::cli::install_host::test_support::extract_bundled("permissions", root.path())
+                .canonicalize()
+                .unwrap();
+        let ctx = tempdir().expect("context");
+        let mut pane = LivePythonPane::launch_with_basis_for_test(
+            bridge_pane_config(&dir, ctx.path()),
+            Basis::Bundled,
+        )
+        .expect("launch");
+        let before = (
+            pane.config.declared_capabilities.clone(),
+            pane.config.capabilities.clone(),
+            pane.config.allowed_hosts.clone(),
+        );
+        // An entry outside the plugin root cannot start.
+        let outside = tempdir().expect("outside");
+        let permit = AdmittedPlugin::with_basis_for_test(
+            "permissions",
+            crate::app::registry::ManifestType::Python,
+            &dir,
+            &outside.path().join("main.py"),
+            Basis::Bundled,
+        );
+        assert!(pane.relaunch(permit).is_err());
+        assert_eq!(
+            (
+                pane.config.declared_capabilities.clone(),
+                pane.config.capabilities.clone(),
+                pane.config.allowed_hosts.clone(),
+            ),
+            before
+        );
     }
 
     /// Stint 1238 matrix cell flipped by stint 1264. Was: any Python guest's
