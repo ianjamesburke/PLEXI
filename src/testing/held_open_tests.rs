@@ -1449,6 +1449,36 @@ fn a_held_open_of_a_contributed_view_id_opens_after_allow() {
     assert_eq!(rig.panes(), vec![pane]);
 }
 
+/// Review 2 finding 6: a socket caller names, as its reply label, a label a
+/// saved command is waiting on in-process. The waiter is chosen by where
+/// the request came from, so the socket caller leaving drops the hold; the
+/// in-process slot does not keep it alive.
+#[test]
+fn a_socket_caller_reusing_an_in_process_label_is_held_as_a_socket() {
+    let mut rig = Rig::new();
+    let terminal = rig.h.add_focused_terminal();
+    let label = crate::testing::reply::expect("spawn-pane-response");
+    let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let line = serde_json::to_string(&rig.spawn_request(&label)).unwrap();
+    let ancestry = [rig.h.shell_pid(terminal)];
+    crate::app::handle_socket_line(&line, &rig.h.ipc_tx, Some(&ancestry), &mut server);
+    drop(server);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    assert_eq!(rig.h.app.held_opens.len(), 1);
+    drop(client);
+    rig.h.run_frames(3);
+    assert!(
+        rig.h.app.held_opens.is_empty(),
+        "an in-process slot kept a gone socket caller's hold"
+    );
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.h.run_frames(3);
+    assert!(rig.panes().is_empty());
+}
+
 /// Review F4: closing the window a CLI open was held for ends it.
 #[test]
 fn closing_the_window_a_cli_open_was_held_for_ends_it() {

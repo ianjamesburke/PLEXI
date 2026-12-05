@@ -146,9 +146,16 @@ impl PlexiApp {
         let Some(reply) = reply else {
             return false;
         };
-        let waiter = if crate::rpc::InProcessReply::waiting(reply) {
+        // The waiter follows where the request came from, never the label
+        // alone: a socket caller can name any label (review 2 #6).
+        let socket_borne = matches!(
+            origin,
+            crate::broker::caller::RequestOrigin::Socket(_)
+                | crate::broker::caller::RequestOrigin::SpawnQueue
+        );
+        let waiter = if !socket_borne && crate::rpc::InProcessReply::waiting(reply) {
             CliWaiter::InProcess
-        } else if crate::rpc::ReplyRegistry::connected(reply) == Some(true) {
+        } else if socket_borne && crate::rpc::ReplyRegistry::connected(reply) == Some(true) {
             let peer = origin
                 .socket_caller()
                 .and_then(crate::broker::caller::SocketCaller::peer)

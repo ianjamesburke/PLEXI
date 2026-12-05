@@ -80,33 +80,34 @@ pub(crate) fn wait(
     let read = read_reply(receipt, &mut reply, timeout, person_wait, &mut held);
     let why = match read {
         ReceiptRead::Reply(reply) => return SpawnOutcome::Answered(reply),
+        ReceiptRead::TimedOut if held => format!(
+            "the host held the open on a person and sent no answer within {}s",
+            person_wait.as_secs()
+        ),
         ReceiptRead::TimedOut => timeout_message(),
         ReceiptRead::Closed => {
             "the host closed the connection before answering the queued spawn".to_string()
         }
         ReceiptRead::Failed(error) => format!("could not read queued spawn response: {error}"),
     };
-    if held {
-        // A marker proves the host claimed it: there is nothing to cancel,
-        // and an unheld claim's "accepted" would misreport a stalled hold.
-        log::info!("queued spawn: held request {queue_file:?} got no answer: {why}");
-        return SpawnOutcome::Unanswered(format!(
-            "{why}; the host held the open on a person and sent no answer"
-        ));
-    }
-    reconcile(queue_file, receipt, reply, why, person_wait)
+    // A marker does not prove the host took this caller's own file (another
+    // entry can name the receipt, stint 2041): reconcile as always.
+    reconcile(queue_file, receipt, reply, why, person_wait, held)
 }
 
 /// Both host and client must win the unlink of the queue file before
 /// claiming or cancelling it. Removed here: cancelled, proved. Already gone:
 /// a host took it, so a late answer is read, else it is pending. Not
-/// removable: cancellation is not proved, so it is pending too.
+/// removable: cancellation is not proved, so it is pending too. After the
+/// host said it held the open (`held`), an unanswered end is a failure, never
+/// the "accepted" of a pending claim.
 fn reconcile(
     queue_file: &Path,
     receipt: &mut IpcStream,
     mut reply: Vec<u8>,
     why: String,
     person_wait: Duration,
+    mut held: bool,
 ) -> SpawnOutcome {
     match std::fs::remove_file(queue_file) {
         Ok(()) => {
@@ -117,7 +118,6 @@ fn reconcile(
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             log::info!("queued spawn: host claimed request {queue_file:?}; {why}");
-            let mut held = false;
             match read_reply(
                 receipt,
                 &mut reply,
@@ -129,9 +129,8 @@ fn reconcile(
                 // The final read is too short for a hold to matter: a marker
                 // here still has no answer behind it.
                 ReceiptRead::TimedOut | ReceiptRead::Closed | ReceiptRead::Failed(_) if held => {
-                    SpawnOutcome::Unanswered(format!(
-                        "{why}; the host held the open on a person and sent no answer"
-                    ))
+                    log::info!("queued spawn: held request {queue_file:?} got no answer: {why}");
+                    SpawnOutcome::Unanswered(why)
                 }
                 ReceiptRead::TimedOut | ReceiptRead::Closed | ReceiptRead::Failed(_) => {
                     SpawnOutcome::Pending
@@ -141,6 +140,9 @@ fn reconcile(
         Err(error) => {
             log::warn!("queued spawn: cancellation unavailable for {queue_file:?}: {error}");
             eprintln!("queued pane is still pending; cancellation failed: {error}. Do not retry; check host status.");
+            if held {
+                return SpawnOutcome::Unanswered(why);
+            }
             SpawnOutcome::Pending
         }
     }
@@ -237,7 +239,8 @@ mod tests {
                 &mut receipt,
                 Vec::new(),
                 "timed out".into(),
-                Duration::ZERO
+                Duration::ZERO,
+                false
             ),
             SpawnOutcome::Answered(r#"{"pane_id":42}"#.into())
         );
@@ -323,6 +326,31 @@ mod tests {
             elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_millis(1500),
             "ended after {elapsed:?}"
         );
+    }
+
+    /// Review 2 finding 5: a marker on the receipt does not prove the host
+    /// took *this* caller's queue file (another entry can name the receipt,
+    /// stint 2041). A held wait that runs out still reconciles: the caller's
+    /// own file, unclaimed, is removed and nothing launches.
+    #[test]
+    fn a_held_wait_that_runs_out_still_cancels_its_own_unclaimed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("request.json");
+        std::fs::write(&queue, "{}").unwrap();
+        let (mut receipt, mut host) = UnixStream::pair().unwrap();
+        host.write_all(crate::rpc::AWAITING_PERSON).unwrap();
+        let outcome = wait(
+            &queue,
+            &mut receipt,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        );
+        drop(host);
+        assert!(
+            matches!(&outcome, SpawnOutcome::Cancelled(why) if why.contains("nothing was launched")),
+            "{outcome:?}"
+        );
+        assert!(!queue.exists(), "the caller's own request was left queued");
     }
 
     /// The real outside-pane wait outlives the queue's 10 seconds once held.
