@@ -57,7 +57,7 @@ def free_bytes(path):
         raise DiskFloorError(f"floor check failed: could not read free space on {path}: {error}") from error
 
 
-def require_free_space(path, floor, free=None):
+def require_free_space(path, floor, free=None, *, report=True):
     """Refuse to build when the volume holding `path` has less than `floor` free."""
     free = free_bytes(path) if free is None else free
     if free < floor:
@@ -66,11 +66,17 @@ def require_free_space(path, floor, free=None):
             f"floor {floor / GIB:.1f} GiB (PLEXI_BUILD_MIN_FREE_BYTES). Reclaim space with "
             f"`just clean-stale-targets` (merged worktrees' target dirs), `just trim-targets` "
             f"(debug and incremental output), or a lower PLEXI_BUILD_CACHE_TOTAL_MAX_BYTES.")
-    print(f"build-cache: free_bytes={free} floor_bytes={floor} volume={path}", flush=True)
+    if report:
+        print(f"build-cache: free_bytes={free} floor_bytes={floor} volume={path}", flush=True)
 
 
-def seed_codex(source, worktree):
-    """Clone a warm debug tree before launching Codex in a fresh worktree.
+def skip_worktree_seed(reason):
+    print(f"build-cache: worktree seed skipped: {' '.join(str(reason).splitlines())}; "
+          "first build will be cold", flush=True)
+
+
+def seed_worktree(source, worktree):
+    """Clone a warm debug tree into a fresh worktree.
 
     `source` is named `<warm tree>/target/<profile>`. With a build volume, the
     intermediates of both trees are in their build dirs there instead."""
@@ -80,16 +86,16 @@ def seed_codex(source, worktree):
     target = lane.build if lane and lane.volume else worktree / "target"
     volume = build_volume.existing(target.parent)
     if target.is_symlink() or (target.exists() and (not target.is_dir() or any(target.iterdir()))):
-        print(f"build-cache: skip Codex seed: target already populated path={target}", flush=True)
+        print(f"build-cache: worktree seed skipped: target already populated path={target}", flush=True)
         return
     fingerprints = source / ".fingerprint"
     if source.is_symlink() or fingerprints.is_symlink() or not fingerprints.is_dir():
-        print(f"build-cache: skip Codex seed: no warm target path={source}", flush=True)
+        skip_worktree_seed(f"no warm target path={source}")
         return
     if (sys.platform != "darwin" or source.stat().st_dev != volume.stat().st_dev
             or subprocess.run(["/bin/df", "-T", "apfs", str(volume)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
-        print("build-cache: skip Codex seed: source and destination need the same APFS volume", flush=True)
+        skip_worktree_seed("source and destination need the same APFS volume")
         return
 
     floor = positive_bytes("PLEXI_BUILD_MIN_FREE_BYTES", DEFAULT_MIN_FREE_BYTES)
@@ -102,19 +108,20 @@ def seed_codex(source, worktree):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print(f"build-cache: skip Codex seed: warm target busy path={source}", flush=True)
+                skip_worktree_seed(f"warm target busy path={source}")
                 return
         size = tree_bytes(source)
         free = free_bytes(volume)
         if free - size < floor:
-            print(f"build-cache: skip Codex seed: free_bytes={free} reserve_bytes={size} "
-                  f"PLEXI_BUILD_MIN_FREE_BYTES={floor}", flush=True)
+            skip_worktree_seed(f"low disk space: free_bytes={free} reserve_bytes={size} "
+                               f"PLEXI_BUILD_MIN_FREE_BYTES={floor}")
             return
         target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".seed-", dir=target) as stage:
             debug = Path(stage) / "debug"
-            subprocess.run(["/bin/cp", "-c", "-R", str(source), str(debug)], check=True)
-            require_free_space(volume, floor)
+            subprocess.run(["/bin/cp", "-c", "-R", str(source), str(debug)],
+                           check=True, capture_output=True, text=True)
+            require_free_space(volume, floor, report=False)
 
             # Cargo keys path packages by relative source paths and mtimes.
             # Force a rebuild even if a different checkout has older files.
@@ -124,10 +131,10 @@ def seed_codex(source, worktree):
                 if fingerprint.name.rpartition("-")[0] in local_names:
                     shutil.rmtree(fingerprint)
             if any(entry != Path(stage) for entry in target.iterdir()):
-                print(f"build-cache: skip Codex seed: target already populated path={target}", flush=True)
+                print(f"build-cache: worktree seed skipped: target already populated path={target}", flush=True)
                 return
             debug.rename(target / "debug")
-    print(f"build-cache: seeded Codex target source={source} path={target / 'debug'} bytes={size}", flush=True)
+    print(f"build-cache: seeded worktree target source={source} path={target / 'debug'} bytes={size}", flush=True)
 
 
 def prune_slot(slot):
@@ -467,12 +474,17 @@ def run(channel, command):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "seed-worktree":
+        try:
+            seed_worktree(Path(sys.argv[2]), Path(sys.argv[3]))
+        except subprocess.CalledProcessError as error:
+            skip_worktree_seed(error.stderr.strip() if error.stderr else error)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            skip_worktree_seed(error)
+        sys.exit(0)
     try:
         if sys.argv[1:] == ["sync-sources"]:
             sys.exit(sync_from_environment())
-        if len(sys.argv) == 4 and sys.argv[1] == "seed-codex":
-            seed_codex(Path(sys.argv[2]), Path(sys.argv[3]))
-            sys.exit(0)
         sys.exit(run(sys.argv[1], sys.argv[2:]))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"build-cache: {error}", file=sys.stderr)
