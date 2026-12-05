@@ -326,6 +326,198 @@ fn waiting_reads_waiting_claude() {
     an_agent_waiting_on_the_person_reads_waiting_until_answered(Reporter::Claude);
 }
 
+fn ask_with_choices(h: &mut HostHarness, pane: u64) -> String {
+    let response_file = crate::testing::reply::expect("ask-with-choices");
+    h.inject_from_pane(
+        pane,
+        HostRequest::NeedsYouApi {
+            op: "ask".into(),
+            payload: json!({"summary": ASK, "choices": ["Notes", "Explorer"]}),
+            response_file: response_file.clone(),
+        },
+    );
+    h.hidden_frame();
+    let asked = crate::testing::reply::json(&response_file);
+    assert_eq!(asked["ok"], true, "{asked}");
+    let id = asked["id"].as_str().unwrap().to_owned();
+    assert!(in_needs_you(h, &id));
+    assert_eq!(listed(h, pane), "needs_you");
+    id
+}
+
+fn assert_withdrawn_on_exit(h: &mut HostHarness, id: &str) {
+    use crate::broker::gate::{ContinuationState, NeedsYouResolution};
+
+    let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+    let records = monitor.host_records();
+    assert_eq!(
+        records.question(id).unwrap().resolution,
+        Some(NeedsYouResolution::Denied),
+        "agent exit should withdraw {id}"
+    );
+    let run = records.run(id).unwrap();
+    assert_eq!(run.state, ContinuationState::Canceled);
+    assert_eq!(run.run_outcome.as_deref(), Some("canceled"));
+    assert!(records
+        .audit()
+        .iter()
+        .any(|fact| { fact.operation_id == id && fact.decision == "withdrawn:agent_exited" }));
+    assert!(!in_needs_you(h, id));
+}
+
+fn report_state(h: &mut HostHarness, pane: u64, state: AgentState, event: Option<&str>) {
+    h.inject_from_pane(
+        pane,
+        HostRequest::SetAgentState {
+            pane_id: pane,
+            state,
+            agent: "pi".into(),
+            detail: None,
+            session_id: None,
+            event: event.map(str::to_owned),
+            blocked_reason: None,
+            hook: None,
+        },
+    );
+    h.hidden_frame();
+}
+
+#[test]
+fn agent_exit_harness_report_withdraws_attention() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    report_state(&mut h, pane, AgentState::Blocked, None);
+    let blocked = PermissionMonitor::for_profile(h.profile_dir())
+        .unwrap()
+        .host_records()
+        .open()
+        .into_iter()
+        .find(|row| row.kind == NeedsYouKind::BlockedRun)
+        .unwrap();
+    let question = ask_with_choices(&mut h, pane);
+
+    report_state(&mut h, pane, AgentState::Failed, Some("HarnessExit"));
+
+    assert_withdrawn_on_exit(&mut h, &question);
+    assert_withdrawn_on_exit(&mut h, &blocked.id);
+    assert_eq!(listed(&mut h, pane), "failed");
+}
+
+#[test]
+fn agent_exit_unreported_state_withdraws_attention() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    Reporter::Pi.report(&mut h, pane, Moment::TurnStart, "");
+    let question = ask_with_choices(&mut h, pane);
+
+    report_state(&mut h, pane, AgentState::ExitedUnreported, None);
+
+    assert_withdrawn_on_exit(&mut h, &question);
+    assert_eq!(listed(&mut h, pane), "exited_unreported");
+}
+
+fn wait_for_pty(what: &str, mut ready: impl FnMut() -> bool) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn write_pty(h: &mut HostHarness, pane: u64, bytes: impl Into<Vec<u8>>) {
+    h.terminal_backend(pane)
+        .process_command(egui_term::BackendCommand::Write(bytes.into()));
+}
+
+#[test]
+#[ignore = "requires-pty"]
+fn agent_exit_observed_with_a_background_job_withdraws_attention() {
+    let _shell = crate::host::shell::set_test_shell_override("/bin/sh");
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let shell_pid = h.shell_pid(pane);
+    // Use a disposable foreground process with Pi's name and no hooks.
+    let pi = h.workspace_root().join("pi");
+    std::fs::copy("/bin/sleep", &pi).unwrap();
+    write_pty(
+        &mut h,
+        pane,
+        format!("set -m; /bin/sleep 30 & '{}' 30\n", pi.display()),
+    );
+    wait_for_pty("Pi in the foreground", || {
+        h.app.tick_terminal_activity();
+        terminal(&mut h, pane)
+            .observed_agent
+            .as_ref()
+            .is_some_and(|agent| agent.agent == "pi")
+    });
+    let agent_pid = h.terminal_backend(pane).foreground_pid().unwrap();
+    Reporter::PiPackage.report(&mut h, pane, Moment::TurnStart, "");
+    let question = ask_with_choices(&mut h, pane);
+    Reporter::PiPackage.report(&mut h, pane, Moment::TurnEnd, "");
+    assert!(in_needs_you(&mut h, &question));
+    assert_eq!(listed(&mut h, pane), "needs_you");
+
+    write_pty(&mut h, pane, [0x1a]); // Ctrl+Z suspends the agent.
+    wait_for_pty("the shell after suspension", || {
+        h.terminal_backend(pane).foreground_pid() == Some(shell_pid as i32)
+    });
+    h.app.tick_terminal_activity();
+    assert!(in_needs_you(&mut h, &question));
+    assert_eq!(listed(&mut h, pane), "needs_you");
+
+    write_pty(&mut h, pane, b"fg\n".as_slice());
+    wait_for_pty("Pi back in the foreground", || {
+        h.terminal_backend(pane).foreground_pid() == Some(agent_pid)
+    });
+    write_pty(&mut h, pane, [0x03]); // Ctrl+C exits the agent.
+    wait_for_pty(
+        "the shell after Pi exits, with only the background job",
+        || {
+            h.terminal_backend(pane).foreground_pid() == Some(shell_pid as i32)
+                && matches!(crate::host::shell::pid_child_count(shell_pid), Ok(1))
+        },
+    );
+    h.app.tick_terminal_activity();
+
+    assert_withdrawn_on_exit(&mut h, &question);
+    assert!(h.app.windows[0].panes[&pane].effective_agent().is_none());
+    write_pty(&mut h, pane, b"kill %1\n".as_slice());
+}
+
+#[test]
+#[ignore = "requires-pty"]
+fn agent_exit_pty_event_withdraws_attention_from_retained_pane() {
+    let _shell = crate::host::shell::set_test_shell_override("/bin/sh");
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let shell_pid = h.shell_pid(pane);
+    // The agent replaces the shell in the same process and exits on EOF.
+    let pi = h.workspace_root().join("pi");
+    std::fs::copy("/bin/cat", &pi).unwrap();
+    write_pty(&mut h, pane, format!("exec '{}'\n", pi.display()));
+    wait_for_pty("the shell PID to become Pi", || {
+        matches!(
+            crate::host::shell::get_pid_agent_probe(shell_pid),
+            crate::host::shell::AgentProcessProbe::Known("pi")
+        )
+    });
+    Reporter::PiPackage.report(&mut h, pane, Moment::TurnStart, "");
+    let question = ask_with_choices(&mut h, pane);
+    Reporter::PiPackage.report(&mut h, pane, Moment::TurnEnd, "");
+
+    write_pty(&mut h, pane, [0x04]); // Ctrl+D sends EOF.
+    wait_for_pty("the retained pane's PTY exit", || {
+        h.app.drain_pty_events();
+        terminal(&mut h, pane).exited
+    });
+
+    assert_withdrawn_on_exit(&mut h, &question);
+    assert_eq!(listed(&mut h, pane), "idle");
+}
+
 /// The shell that started the agent answers with `plexi agent message`.
 fn a_message_from_the_starting_shell_answers_the_question(reporter: Reporter) {
     let mut h = HostHarness::new();

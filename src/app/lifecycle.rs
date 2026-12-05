@@ -1,5 +1,6 @@
 //! Lifecycle methods — per-frame drain and tick operations on PlexiApp.
 
+use crate::host::pane::ObservedAgentProcess;
 use crate::host::pane_lifecycle::{ExitStatus, PaneLifecycleEvent, Provenance, Source};
 use egui_term::PtyEvent;
 
@@ -449,6 +450,14 @@ impl PlexiApp {
             Err(error) => log::info!("needs_you: could not file for pane {pane_id}: {error}"),
         }
         filed
+    }
+
+    fn withdraw_exited_agent_attention(&mut self, pane_id: u64) {
+        self.forget_prompts(pane_id);
+        self.withdraw_agent_attention_items(
+            pane_id,
+            crate::broker::gate::AgentQuestionEnd::AgentExited,
+        );
     }
 
     /// Admit `caller` to read the agents dashboard of `workspace`: a pane
@@ -4798,6 +4807,12 @@ impl PlexiApp {
                     log::info!("pane_ipc: kind=set_agent_state refused: {error}");
                     return;
                 }
+                let harness_exit = event.as_deref() == Some("HarnessExit");
+                let agent_exited =
+                    harness_exit || *state == plexi_protocol::AgentState::ExitedUnreported;
+                if agent_exited {
+                    self.withdraw_exited_agent_attention(*pane_id);
+                }
                 let already_completed = self
                     .pane_results
                     .get(pane_id)
@@ -4808,10 +4823,7 @@ impl PlexiApp {
                         .find_map(|w| w.panes.get(pane_id))
                         .and_then(|p| p.as_terminal())
                         .is_some_and(|t| t.agent_completed || t.slots.contains_key("completed"));
-                if (event.as_deref() == Some("HarnessExit")
-                    || *state == plexi_protocol::AgentState::ExitedUnreported)
-                    && already_completed
-                {
+                if agent_exited && already_completed {
                     log::info!(
                         "pane_ipc: kind=set_agent_state pane_id={pane_id} agent={agent} state=Completed (harness_exit_after_done)"
                     );
@@ -4849,8 +4861,7 @@ impl PlexiApp {
                     "pane_ipc: kind=set_agent_state pane_id={pane_id} agent={agent} state={state:?} detail_present={}",
                     detail.is_some()
                 );
-                if event.as_deref() == Some("HarnessExit") {
-                    self.forget_prompts(*pane_id);
+                if harness_exit {
                     let has_terminal = self.terminal_incarnation(*pane_id).is_some();
                     let (tail, parent_pane_id, child_agent) = self
                         .windows
@@ -4970,7 +4981,9 @@ impl PlexiApp {
                     );
                     return;
                 }
-                if self.hold_report(*pane_id, agent, state, event.as_deref(), hook.as_ref()) {
+                if !agent_exited
+                    && self.hold_report(*pane_id, agent, state, event.as_deref(), hook.as_ref())
+                {
                     if event.as_deref() == Some("UserPromptSubmit") {
                         self.end_agent_completion(*pane_id);
                         self.withdraw_agent_attention_items(
@@ -5144,11 +5157,12 @@ impl PlexiApp {
                             .file_pane_needs_you(*pane_id, kind, summary, session_id.clone(), false)
                             .ok();
                         self.note_prompt_row(*pane_id, event.as_deref(), filed);
-                    } else if !matches!(
-                        state,
-                        plexi_protocol::AgentState::NeedsYou
-                            | plexi_protocol::AgentState::Blocked
-                    ) {
+                    } else if !agent_exited
+                        && !matches!(
+                            state,
+                            plexi_protocol::AgentState::NeedsYou | plexi_protocol::AgentState::Blocked
+                        )
+                    {
                         let end = match event.as_deref() {
                             Some("UserPromptSubmit" | "before_agent_start") => {
                                 self.end_agent_completion(*pane_id);
@@ -6452,6 +6466,7 @@ impl PlexiApp {
         use plexi_protocol::AgentState;
         let mut transitions = Vec::new();
         let mut departed_history = Vec::new();
+        let mut exited_agents = Vec::new();
         let mut live_agents = Vec::new();
         let mut observed_dirty = false;
         for window in self.windows.iter_mut() {
@@ -6598,20 +6613,25 @@ impl PlexiApp {
                         }
                     })
                 };
-                // A manually started agent can return to the shell without
-                // exiting the terminal. Retire a stale working or idle hook only when
-                // the detector saw that same foreground agent and the shell
-                // has no remaining job. Preserve explicit attention/failure.
-                if let Some(agent) = &observed {
-                    t.last_observed_agent = Some(agent.agent.clone());
+                // A shell can regain the foreground while its agent is suspended.
+                // Keep tracking that process until the kernel confirms its exit.
+                let departed = if let Some((pid, agent)) = fg.zip(observed.as_ref()) {
+                    if let Some(process) = ObservedAgentProcess::new(pid as u32, &agent.agent) {
+                        t.last_observed_agent = Some(process);
+                    }
                     live_agents.push(*pane_id);
-                }
-                if !t.exited
-                    && observed.is_none()
-                    && fg == Some(shell_pid as i32)
-                    && t.activity.is_none()
+                    None
+                } else if !t.exited
+                    && t.last_observed_agent
+                        .as_ref()
+                        .is_some_and(ObservedAgentProcess::has_exited)
                 {
-                    let departed = t.last_observed_agent.take();
+                    t.last_observed_agent.take()
+                } else {
+                    None
+                };
+                if let Some(departed) = departed {
+                    exited_agents.push(*pane_id);
                     let hand_launched = t.parent_pane_id.is_none()
                         && t.is_desktop_granted()
                         && !t
@@ -6627,8 +6647,7 @@ impl PlexiApp {
                             .iter()
                             .any(|run| run.members.iter().any(|(id, _)| id == pane_id));
                     if t.agent.as_ref().is_some_and(|hook| {
-                        hook.state == AgentState::Idle
-                            && Some(hook.agent.as_str()) == departed.as_deref()
+                        hook.state == AgentState::Idle && hook.agent == departed.name
                     }) && hand_launched
                     {
                         if let Some(record) = t.build_history_record(
@@ -6646,15 +6665,21 @@ impl PlexiApp {
                         t.definition_source = None;
                         t.agent_session_id = None;
                         t.set_reported_7501(None);
-                        log::info!("observed agent: pane {pane_id} returned to shell; cleared idle hand-launched agent");
+                        log::info!("observed agent: pane {pane_id} agent process exited; cleared idle hand-launched agent");
                         observed_dirty = true;
                     } else if let Some(hook) = t.agent.as_mut().filter(|hook| {
-                        hook.state == AgentState::Working
-                            && Some(hook.agent.as_str()) == departed.as_deref()
+                        matches!(
+                            hook.state,
+                            AgentState::Working | AgentState::Blocked | AgentState::NeedsYou
+                        ) && hook.agent == departed.name
                     }) {
+                        if matches!(hook.state, AgentState::Blocked | AgentState::NeedsYou) {
+                            hook.detail = None;
+                            t.last_blocked_reason = None;
+                        }
                         hook.state = AgentState::Interrupted;
                         log::info!(
-                            "observed agent: pane {pane_id} returned to shell; marking {:?}",
+                            "observed agent: pane {pane_id} agent process exited; marking {:?}",
                             hook.state
                         );
                         transitions.push((*pane_id, hook.clone()));
@@ -6736,6 +6761,9 @@ impl PlexiApp {
                     }
                 }
             }
+        }
+        for pane_id in exited_agents {
+            self.withdraw_exited_agent_attention(pane_id);
         }
         for record in departed_history {
             if let Err(error) = crate::workspace::append_agent_history(&record) {
@@ -7221,6 +7249,7 @@ impl PlexiApp {
                         }
                     }
                     if newly_exited {
+                        self.withdraw_exited_agent_attention(id);
                         self.emit_pane_lifecycle(id, PaneLifecycleEvent::Exited { status });
                     }
                 }
