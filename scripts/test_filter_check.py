@@ -3,6 +3,7 @@
 import fnmatch
 import importlib.util
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -123,6 +124,7 @@ class HostFlow(unittest.TestCase):
         (self.root / "src").mkdir()
         (self.root / "src/main.rs").write_text("fn main() {}\n")
         (self.root / "scripts/filter_check.py").write_text((ROOT / "scripts/filter_check.py").read_text())
+        (self.root / "scripts/run_logged.py").write_text((ROOT / "scripts/run_logged.py").read_text())
         (self.root / "scripts/scoped-tests.sh").write_text((ROOT / "scripts/scoped-tests.sh").read_text())
         (self.root / "scripts/scoped-tests.table").write_text((ROOT / "scripts/scoped-tests.table").read_text())
         (self.root / "scripts/docs_gate_scope.py").write_text("import sys\nsys.exit(1)\n")
@@ -131,6 +133,8 @@ class HostFlow(unittest.TestCase):
             "import os, sys\n"
             "args = sys.argv[1:]\n"
             "open(os.environ['FC_LOG'], 'a').write('cargo ' + ' '.join(args) + '\\n')\n"
+            "if '-p' in args:\n"
+            "    sys.exit(int(os.environ.get('FC_PACKAGE_EXIT', '0')))\n"
             "names = os.environ['FC_NAMES'].split(',')\n"
             "rest = args[args.index('--') + 1:]\n"
             "if '--list' in rest:\n"
@@ -144,12 +148,19 @@ class HostFlow(unittest.TestCase):
             "        os.kill(os.getpid(), 9)\n"
             "    print(f'running {len(ran)} tests')\n"
             "    sys.exit(int(os.environ.get('FC_EXIT', '0')))\n")
+        (self.root / "scripts/check-ui-layout.py").write_text(
+            "import os, sys\n"
+            "open(os.environ['FC_LOG'], 'a').write('layout ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(int(os.environ.get('FC_LAYOUT_EXIT', '0')))\n")
+        (self.root / "scripts/test-python-suites.sh").write_text(
+            'printf "python suites\\n" >> "$FC_LOG"\nexit "${FC_PYTHON_EXIT:-0}"\n')
         self.log = Path(self.temp.name) / "log"
         self.cache = Path(self.temp.name) / "cache"
 
     def run_fc(self, *argv, names=None, **extra):
-        env = {**os.environ, "FC_LOG": str(self.log), "FC_NAMES": ",".join(names or NAMES),
-               FC.CACHE_ENV: str(self.cache), **extra}
+        env = {key: value for key, value in os.environ.items() if key != "PLEXI_RUN_LOGGED_ACTIVE"}
+        env.update({"FC_LOG": str(self.log), "FC_NAMES": ",".join(names or NAMES),
+                    FC.CACHE_ENV: str(self.cache), "PLEXI_RUN_LOG_DIR": str(self.root / "logs"), **extra})
         return subprocess.run([sys.executable, str(self.root / "scripts/filter_check.py"), *argv],
                               cwd=self.root, env=env, capture_output=True, text=True)
 
@@ -219,7 +230,7 @@ class HostFlow(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("--skip excluded every one", result.stderr)
 
-    def test_test_for_table_entry_fallback_and_empty(self):
+    def test_test_for_keeps_broad_and_empty_selections(self):
         (self.root / "src/host").mkdir()
         (self.root / "src/host/model.rs").write_text("//\n")
         (self.root / "src/newmod").mkdir()
@@ -228,20 +239,56 @@ class HostFlow(unittest.TestCase):
         names = NAMES + ["newmod::thing::tests::works", "ui_tests::focus"]
         result = self.run_fc("for", "src/host/model.rs", names=names)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("scripts/scoped-tests.table filters: host::", result.stderr)
-        self.assertNotIn("FALLBACK", result.stderr)
+        self.assertIn("cargo test --bin plexi -- host:: testing:: ui_tests::", self.commands())
         result = self.run_fc("for", "src/newmod/thing.rs", names=names)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("FALLBACK", result.stderr)
-        self.assertIn("newmod::thing::", result.stderr)
+        self.assertIn("cargo test --bin plexi -- ::", self.commands())
         result = self.run_fc("for", "scripts/x.sh")
         self.assertEqual(result.returncode, 0)
         self.assertIn("just test-infra-scripts", result.stderr)
         self.assertEqual(self.run_fc("for", "src/missing.rs").returncode, 2)
-        self.assertEqual(self.run_fc("for", "src/main.rs").returncode, 2)
-        # a mapped file whose module has no tests is the zero-match error, not a pass
-        (self.root / "src/newmod/empty.rs").write_text("//\n")
-        self.assertEqual(self.run_fc("for", "src/newmod/empty.rs", names=names).returncode, 1)
+
+    def branch_diff(self, *paths):
+        # A controlled Git diff, using the real selector's no-argument path.
+        bin_path = self.root / "bin"
+        bin_path.mkdir()
+        git = bin_path / "git"
+        git.write_text("#!/bin/bash\n"
+                       'if [[ "$1" == rev-parse ]]; then pwd; '
+                       'elif [[ "$1" == merge-base ]]; then echo base; '
+                       f'elif [[ "$3" == diff ]]; then printf "%s\\0" {shlex.join(paths)}; fi\n')
+        git.chmod(0o755)
+        return {"PATH": str(bin_path) + os.pathsep + os.environ["PATH"]}
+
+    def test_changed_sdk_only_runs_python_and_reports_selection(self):
+        result = self.run_fc("changed", **self.branch_diff("sdk/python/plexi_sdk/ui.py"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["python suites"])
+        summary = result.stdout.splitlines()[-1]
+        self.assertIn("RESULT name=test-changed status=pass exit=0", summary)
+        self.assertTrue(summary.endswith("selection=suite:python"), summary)
+        status, = (self.root / "logs").glob("*.status")
+        self.assertEqual(status.read_text().strip(), summary)
+
+    def test_changed_python_failure_is_the_recipe_failure(self):
+        result = self.run_fc("changed", FC_PYTHON_EXIT="7", **self.branch_diff("plugins/todo/app.py"))
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(self.commands(), ["python suites"])
+        self.assertIn("status=fail exit=7", result.stdout.splitlines()[-1])
+
+    def test_changed_layout_failure_precedes_any_cargo(self):
+        result = self.run_fc("changed", FC_LAYOUT_EXIT="6", **self.branch_diff("src/overlays/palette.rs"))
+        self.assertEqual(result.returncode, 6, result.stderr)
+        self.assertEqual(self.commands(), ["layout --test"])
+        self.assertIn("status=fail exit=6", result.stdout.splitlines()[-1])
+
+    def test_changed_runs_the_exact_host_filters_and_package(self):
+        result = self.run_fc("changed", names=NAMES + ["ui_tests::focus"], FC_PACKAGE_EXIT="5",
+                             **self.branch_diff("src/host/model.rs", "crates/plexi-host-model/src/model.rs"))
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertEqual(self.commands(), ["layout --test", "lease", "cargo test --bin plexi -- --list",
+                                          "cargo test --bin plexi -- host:: testing:: ui_tests::",
+                                          "lease", "cargo test -p plexi-host-model"])
 
     def test_suite_announces_skips_before_and_after_and_keeps_the_exit_code(self):
         names = NAMES + ["ui::context_changes_active::t", "changes::t"]
@@ -262,21 +309,20 @@ class HostFlow(unittest.TestCase):
         (self.root / "scripts/scoped-tests.table").unlink()
         result = subprocess.run(["bash", str(self.root / "scripts/scoped-tests.sh"), "src/host/model.rs"],
                                 cwd=self.root, capture_output=True, text=True)
-        self.assertEqual(result.stdout.split(), ["::"])
+        self.assertEqual(result.stdout.split(), ["::", "check:ui-layout"])
         self.assertIn("cannot read a path table", result.stderr)
         (self.root / "scripts/scoped-tests.table").write_text("# comments only, no rows\n")
         result = subprocess.run(["bash", str(self.root / "scripts/scoped-tests.sh"), "src/host/model.rs"],
                                 cwd=self.root, capture_output=True, text=True)
-        self.assertEqual(result.stdout.split(), ["::"])
-
-    def test_module_filter(self):
-        self.assertEqual(FC.module_filter("src/host/model.rs"), "host::model::")
-        self.assertEqual(FC.module_filter("src/cli/mod.rs"), "cli::")
-        self.assertIsNone(FC.module_filter("src/main.rs"))
+        self.assertEqual(result.stdout.split(), ["::", "check:ui-layout"])
 
 
 class TableParity(unittest.TestCase):
     """The path table is hand-kept; it must not outlive the tree it describes."""
+
+    def select(self, *paths):
+        return subprocess.run(["bash", "scripts/scoped-tests.sh", *paths], cwd=ROOT,
+                              capture_output=True, text=True, check=True).stdout.splitlines()
 
     def rows(self):
         for line in (ROOT / "scripts/scoped-tests.table").read_text().splitlines():
@@ -301,6 +347,34 @@ class TableParity(unittest.TestCase):
         self.assertIn("editor_gate", selected)
         self.assertIn("app::text_editor_view::", selected)
         self.assertNotIn("::", selected)
+
+    def test_each_previously_unmapped_module_has_a_scoped_row(self):
+        module_filters = {module: f"{module}::" for module in (
+            "agent", "app", "assistant", "broker", "cloud", "file_browser", "media", "pane_ops",
+            "platform", "plexi_ai", "program_status", "release", "search", "spatial")}
+        module_filters["strip"] = "app::tests::strip_regression_tests"
+        for module, filter_ in module_filters.items():
+            with self.subTest(module=module):
+                selected = self.select(f"src/{module}/mod.rs")
+                self.assertIn(filter_, selected)
+                self.assertIn("check:ui-layout", selected)
+                self.assertNotIn("::", selected)
+                if module in ("app", "pane_ops"):
+                    self.assertTrue({"app::", "pane_ops::", "host::", "testing::"}.issubset(selected))
+
+    def test_explorer_diff_covers_both_previously_missed_tests(self):
+        selected = self.select("src/file_browser/mod.rs", "src/ui/search_bar.rs",
+                               "src/ui_tests/tests/file_browser.rs", "docs/explorer.md")
+        self.assertNotIn("::", selected)
+        for name in ("ui_tests::tests::actions_submenu::actions_lists_folder_commands_before_selection_commands",
+                     "ui::layout_guard_tests::registered_surfaces_have_fixtures_or_explicit_gaps"):
+            self.assertTrue(any(filter_ in name for filter_ in selected), name)
+        self.assertIn("ui_tests::tests::actions", self.select("src/file_browser/mod.rs"))
+        self.assertIn("ui::layout_guard", self.select("src/file_browser/mod.rs"))
+
+    def test_python_selection_is_deduplicated_and_has_no_rust_filter(self):
+        self.assertEqual(self.select("sdk/python/plexi_sdk/ui.py", "plugins/todo/app.py"), ["suite:python"])
+        self.assertEqual(self.select("scripts/test-python-suites.sh"), [])
 
     def test_a_removed_path_is_detected(self):
         tracked = ["src/host/model.rs"]

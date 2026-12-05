@@ -111,9 +111,10 @@ def error_tail(log_path):
 
 
 class Run:
-    def __init__(self, name, command, directory, tee, heartbeat):
+    def __init__(self, name, command, directory, tee, heartbeat, result_selection=None):
         self.name, self.command, self.tee, self.heartbeat = name, command, tee, heartbeat
         self.directory = directory
+        self.result_selection = result_selection
         self.log = None      # Path while logging, None when unlogged
         self.status = None   # Path while the status file is writable
         self.logfile = None
@@ -275,6 +276,8 @@ class Run:
     def finish(self, code, started, tail):
         seconds = int(time.monotonic() - started)
         line = result_line(self.name, "pass" if code == 0 else "fail", code, seconds, self.log or "-")
+        if self.result_selection is not None:
+            line += f" selection={self.result_selection}"
         self.put_status(line)
         if tail:
             say(f"run-logged: {self.name} failed (exit {code}); error lines from the log (max {TAIL_LINES}):")
@@ -293,6 +296,7 @@ def main(argv):
     parser.add_argument("--tee", action="store_true")
     parser.add_argument("--dir")
     parser.add_argument("--heartbeat", type=float, default=30.0)
+    parser.add_argument("--result-selection", help="append a comma-separated test selection to RESULT")
     parser.add_argument("name")
     options = parser.parse_args(argv[:split])
     command = argv[split + 1:]
@@ -304,7 +308,8 @@ def main(argv):
         return 2
     if os.environ.get(ACTIVE_ENV):
         os.execvp(command[0], command)
-    return Run(options.name, command, log_dir(options.dir), options.tee, options.heartbeat).execute()
+    return Run(options.name, command, log_dir(options.dir), options.tee, options.heartbeat,
+               options.result_selection).execute()
 
 
 if __name__ == "__main__":

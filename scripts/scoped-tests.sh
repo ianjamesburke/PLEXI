@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Print libtest filters, one per line; pass them AFTER cargo test --bin plexi --. A `package:<crate>` line names a member crate to test with `cargo test -p <crate>` instead.
+# Print one test selection token per line for filter_check.py. See the table for
+# libtest filters and suite tokens.
 # Taxonomy and scene selection: src/testing/TESTING.md.
 # Unknown src/ module relationships report ::, never no tests; replace that
 # broad fallback with reviewed relevant filters.
@@ -9,31 +10,30 @@
 # actual PR base for aggregate lanes. Detection failure conservatively selects ::.
 # The path table lives in scoped-tests.table (tested for drift by test_filter_check.py).
 # Selection always exits 0. --selftest is a diagnostic and exits 1 on failure.
-# Markdown selects filters only when the sibling docs_gate_scope.py says it is
-# embedded in code.
+# The sibling docs_gate_scope.py classifies Markdown for the Rust suite.
 
 table_file="$(dirname "$0")/scoped-tests.table"
+layout_check=check:ui-layout
 
 # Path -> filters comes from scoped-tests.table (first matching row wins).
 select_filters() {
     local path patterns filters pattern filter
     local -a pats words
-    # A table that cannot be read must never read as "no tests apply": select the broad
-    # fallback, which pretests refuse until filters are reviewed by hand.
+    # An unreadable table must never read as "no tests apply".
     if ! grep -q $'\t' "$table_file" 2>/dev/null; then
-        printf 'scoped-tests: cannot read a path table with rows at %s; selecting :: (reviewed filters required)\n' "$table_file" >&2
-        printf '%s\n' ::
+        printf 'scoped-tests: cannot read a path table with rows at %s; selecting the full host suite\n' "$table_file" >&2
+        printf '%s\n' :: "$layout_check"
         return 0
     fi
     for path in "$@"; do
         path=${path#./}
-        # Markdown is docs only when the classifier positively says skip (exit 0).
-        # Binding markdown, a classifier crash or a missing python3 all select ::.
-        if [[ "$path" == *.md ]]; then
-            if ! python3 "$(dirname "$0")/docs_gate_scope.py" "$path" >/dev/null 2>&1; then
-                printf '%s\n' ::
-            fi
-            continue
+        if [[ "$path" == src/* ]]; then
+            printf '%s\n' "$layout_check"
+        fi
+        # The Markdown classifier decides whether Rust tests apply. Other
+        # suites still come from the path table.
+        if [[ "$path" == *.md ]] && ! python3 "$(dirname "$0")/docs_gate_scope.py" "$path" >/dev/null 2>&1; then
+            printf '%s\n' ::
         fi
         while IFS=$'\t' read -r patterns filters || [[ -n "$patterns" ]]; do
             [[ -z "$patterns" || "$patterns" == \#* ]] && continue
@@ -42,7 +42,11 @@ select_filters() {
                 # shellcheck disable=SC2053 # the table entry is a glob
                 if [[ "$path" == $pattern ]]; then
                     read -ra words <<< "$filters"
-                    for filter in "${words[@]}"; do printf '%s\n' "$filter"; done
+                    for filter in "${words[@]}"; do
+                        if [[ "$path" != *.md || "$filter" == suite:* ]]; then
+                            printf '%s\n' "$filter"
+                        fi
+                    done
                     break 2
                 fi
             done
@@ -58,7 +62,7 @@ selftest() {
     got=$(select_filters docs/CONFIG.md)
     [[ "$got" == :: ]] || { printf 'FAIL embedded markdown: %s\n' "$got"; return 1; }
     got=$(select_filters plugins/AGENTS.md)
-    [[ "$got" == :: ]] || { printf 'FAIL include_dir markdown: %s\n' "$got"; return 1; }
+    [[ "$got" == "::"$'\n'suite:python ]] || { printf 'FAIL include_dir markdown: %s\n' "$got"; return 1; }
     printf 'PASS embedded markdown -> :: (code)\n'
     got=$(select_filters src/host/model.rs)
     [[ "$got" == *host::* && "$got" == *testing::* ]] || { printf 'FAIL host: %s\n' "$got"; return 1; }
@@ -75,9 +79,10 @@ selftest() {
     [[ "$first" == "$second" ]] || { printf 'FAIL determinism\n'; return 1; }
     [[ "$first" == "$(select_filters src/host/model.rs src/ui/widgets.rs)" ]] || return 1
     printf 'PASS determinism: byte-identical, sorted and deduplicated\n'
-    [[ "$(select_filters src/future/module.rs)" == :: ]] || return 1
-    [[ -z "$(select_filters scripts/example.sh plugins/example/app.py sdk/python/example.py)" ]] || return 1
-    printf 'PASS unknown src: ::; scripts/PGAP: <empty>\n'
+    [[ "$(select_filters src/future/module.rs)" == "::"$'\n'"$layout_check" ]] || return 1
+    [[ -z "$(select_filters scripts/example.sh)" ]] || return 1
+    [[ "$(select_filters plugins/example/app.py sdk/python/example.py)" == suite:python ]] || return 1
+    printf 'PASS unknown src: :: and layout guard; scripts: <empty>; PGAP: suite:python\n'
 }
 
 if [[ "${1:-}" == --selftest ]]; then
@@ -90,8 +95,8 @@ else
     root=$(git rev-parse --show-toplevel) &&
         base=$(git merge-base "${SCOPED_TEST_BASE:-origin/alpha}" HEAD)
     if [[ $? -ne 0 ]]; then
-        printf 'scoped-tests: cannot detect base; selecting all test paths\n' >&2
-        printf '%s\n' ::
+        printf 'scoped-tests: cannot detect base; selecting the full host suite\n' >&2
+        printf '%s\n' :: "$layout_check"
     else
         paths=()
         # NUL delimiters preserve spaces, Unicode, newlines and Git-quoted names.
