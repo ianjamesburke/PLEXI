@@ -1259,6 +1259,44 @@ fn a_replay_checks_its_caller_and_clock_right_before_launching() {
     assert!(rig.panes().is_empty(), "a gone caller's replay launched");
 }
 
+/// Review 2 finding 1: a `plexi host screenshot` of a covered window runs the
+/// UI pass and paints offscreen, but nobody sees that frame. It must not
+/// start the arm delay: a second later, Enter on the first frame the person
+/// can see still decides nothing.
+#[test]
+fn a_capture_of_a_covered_window_does_not_arm_a_host_raised_card() {
+    let mut rig = Rig::new();
+    rig.open_from_palette();
+    let ask = Rig::ask().unwrap();
+    // The capture frame: logic and UI run, the window reports hidden.
+    let mut capture = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    capture
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .occluded = Some(true);
+    rig.h.frame(capture);
+    std::thread::sleep(crate::broker::consent::ARM_DELAY + Duration::from_millis(200));
+    rig.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    rig.release_keys();
+    assert_eq!(
+        Rig::ask(),
+        Some(ask.clone()),
+        "an Enter decided a card armed by an unseen capture"
+    );
+    assert!(rig.panes().is_empty());
+    // Once seen for the delay, a fresh key decides.
+    std::thread::sleep(crate::broker::consent::ARM_DELAY + Duration::from_millis(200));
+    rig.h.press_key(egui::Key::Num1, egui::Modifiers::NONE);
+    rig.until("the view to open", |rig| !rig.panes().is_empty());
+}
+
 /// The context of the window holding `pane`.
 fn context_of(rig: &Rig, pane: u64) -> u64 {
     rig.h

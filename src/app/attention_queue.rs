@@ -2906,7 +2906,10 @@ impl PlexiApp {
         let Some(overlay) = self.attention_queue.decision_overlay.as_mut() else {
             return;
         };
-        if overlay.raised_by_host && !overlay.painted {
+        // A screenshot of a hidden window runs this pass too, offscreen:
+        // only a frame the window shows can start the delay (review 2 #1).
+        let shown = ctx.input(|i| i.viewport().visible()) != Some(false);
+        if overlay.raised_by_host && !overlay.painted && shown {
             // This frame is the first a person can see it: the delay starts now.
             overlay.painted = true;
             let request = crate::broker::consent::consent_request_key(&overlay.ask_id);
