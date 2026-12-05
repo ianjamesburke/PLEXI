@@ -212,6 +212,9 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
         return {
             **data,
             "body": [flatten(child, f"{key}/{idx}") for idx, child in enumerate(data["body"])],
+            "detail": [
+                flatten(child, f"{key}/detail/{idx}") for idx, child in enumerate(data.get("detail", []))
+            ],
         }
     if node_type == "pinned":
         child = data.get("child")
@@ -324,6 +327,7 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
             "on_click": data.get("on_click", ""),
             "style": data.get("style", "secondary"),
             "disabled": data.get("disabled", False),
+            "selected": data.get("selected", False),
         }
     if node_type in ("TextInput", "text_input", "text-input"):
         return {
@@ -335,6 +339,7 @@ def _normalize_node_data(data: dict[str, Any], key: str, flatten) -> dict[str, A
             "password": data.get("password", False),
             "autofocus": data.get("autofocus", False),
             "multiline": data.get("multiline", False),
+            "on_cancel": data.get("on_cancel"),
         }
     if node_type == "select_list":
         items = data.get("items", [])

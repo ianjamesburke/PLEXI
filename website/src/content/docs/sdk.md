@@ -1061,7 +1061,9 @@ ViewRoot(
     key: str,
     title: str | None = None,
     subtitle: str | None = None,
+    detail: list[Component] | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
+    on_find: str | None = None,
 )
 ```
 
@@ -1069,6 +1071,19 @@ A view with a scrolling body and a fixed region for named actions.
 
 Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
 keyword. The host preserves the action names as available space changes.
+
+`detail` is a second region, such as the task a list row opens. The host
+draws it beside the body when the pane is wide and under the body in one
+scrolling column when narrow; beside the body each region scrolls on its
+own. Keyboard focus and list keys stay with the body, and Ctrl+D and
+Ctrl+U scroll the detail by half a page. Authors set no width and read no
+pane width. An empty `detail` leaves the single column.
+
+`on_find` names the `UiAction` Cmd+F sends while the view is focused, even
+from inside a text field; without it Cmd+F does nothing in the view.
+A `FooterKeys` as the last `body` child is drawn in the fixed bottom region
+beside the actions, not in the scroll, and drops entries from the end when
+the pane is narrow.
 
 Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
 
@@ -1228,6 +1243,19 @@ Readable text with optional semantic tone.
 Tones are `body`, `muted`, `accent`, `success`, `warning`, and `danger`.
 The host resolves their foreground against the painted background.
 
+### `Markdown`
+
+```python
+Markdown(text: str = '')
+```
+
+A markdown string the host draws in the kit's typography.
+
+Headings, paragraphs, bullet and numbered lists, task items, emphasis,
+inline code and fenced code blocks. Inert: images draw their alt text and
+links their text, with nothing loaded or opened; raw HTML draws as text.
+The host refuses a tree whose markdown is over 64 KiB.
+
 ### `Spacer`
 
 ```python
@@ -1268,13 +1296,27 @@ FooterKeys(shortcuts: list[tuple[Any, str]] = list(), divider: bool = True)
 
 Bottom-pinned keybinding hint bar.
 
+As the last `body` child of a `ViewRoot` it is drawn in the view's fixed
+bottom region beside the actions, so it never scrolls away.
+
 ### `Button`
 
 ```python
-Button(label: str, on_click: str = '', style: str = 'secondary', disabled: bool = False)
+Button(
+    label: str,
+    on_click: str = '',
+    style: str = 'secondary',
+    disabled: bool = False,
+    selected: bool = False,
+)
 ```
 
 Interactive button dispatching ``UiAction(on_click)`` when activated.
+
+``selected=True`` draws the button as the active member of a group, for a
+row of filter chips where the on ones read as on. It keeps the button's
+``style`` and never takes the Primary look. The plugin owns the selection:
+flip the flag in state when ``on_click`` arrives.
 
 ### `Actions`
 
@@ -1308,6 +1350,7 @@ TextInput(
     *,
     autofocus: bool = False,
     multiline: bool = False,
+    on_cancel: str = '',
     node_id: str = '',
 )
 ```
@@ -1322,6 +1365,11 @@ to ``id``.
 ``on_submit``, Shift+Enter inserts a newline, and the field fills the space
 left in its column, scrolling its own text. Place it last in its column.
 A multiline input cannot be a password field.
+
+Escape in the focused field leaves it, so the view's keys work again. An
+``autofocus`` field does not take focus back until it leaves the tree or
+its ``autofocus`` goes ``False`` then ``True``. ``on_cancel`` also sends
+``UiAction(on_cancel)`` on that Escape.
 
 ### `FormField`
 
@@ -1420,6 +1468,14 @@ DateTimePicker(
 
 Date/time input field.
 
+### `ListBadge`
+
+```python
+ListBadge(text: str, color: BadgeColor = 'neutral')
+```
+
+A short trailing label on a ``ListItem`` row, drawn as a pill in ``color``.
+
 ### `ListItem`
 
 ```python
@@ -1428,6 +1484,10 @@ ListItem(
     label: str,
     detail: str | None = None,
     actions: tuple[Action, ...] | list[Action] = (),
+    status: BadgeColor | None = None,
+    badges: tuple[ListBadge, ...] | list[ListBadge] = (),
+    children: tuple['ListItem', ...] | list['ListItem'] = (),
+    folded: bool = False,
 )
 ```
 
@@ -1436,11 +1496,37 @@ A keyed item with a label, optional detail, and named actions.
 The first action is the default activation. Keys are opaque, nonblank,
 and unique within a list. Keep the key when an item moves or changes label.
 
+``status`` is a ``BadgeColor`` drawn as a mark before the label. ``badges``
+are ``ListBadge`` pills drawn after it, in order. The label elides first;
+when the row is still too narrow the host drops badges from the right.
+
+``children`` are ``ListItem`` rows drawn indented beneath this one. Keys
+are unique across every depth. ``folded`` folds the item the first time it
+appears; after that the host owns folding (Left/Right, ``h``/``l``, Enter,
+the fold mark) and keeps it by key across refreshes.
+
+### `ListGroup`
+
+```python
+ListGroup(
+    key: str,
+    label: str,
+    items: tuple[ListItem, ...] | list[ListItem] = (),
+    folded: bool = False,
+)
+```
+
+A named, non-selectable header over ``items`` in a keyed ``SelectList``.
+
+The host draws the label with a count of the group's top-level items (the
+ones with no parent) and folds the group like a parent item; ``folded``
+applies at first appearance only.
+
 ### `SelectList`
 
 ```python
 SelectList(
-    items: list[Any],
+    items: list[Any] | None = None,
     selected_idx: int = 0,
     scroll_height: float = 0,
     *,
@@ -1450,14 +1536,19 @@ SelectList(
     initial_selection: str | None = None,
     on_selection_change: str | None = None,
     shortcuts: dict[str, str] | None = None,
+    groups: list[ListGroup] | None = None,
 )
 ```
 
 Scrollable, selectable list view with keyboard and click navigation.
 
 Pass ``ListItem`` values with a stable list ``key`` to let the host own
-selection and keyboard movement. ``initial_selection`` seeds a new list.
-Clicking a row selects it. Enter on a row invokes its first action.
+selection and keyboard movement. Items nest through ``ListItem.children``;
+pass ``groups=[ListGroup(...)]`` instead of ``items`` to draw them under
+named headers. Left/Right and ``h``/``l`` fold and unfold, and are not
+available as ``shortcuts``. ``initial_selection`` seeds a new list.
+Clicking a row selects it. Enter on a row with children folds or unfolds
+it; Enter on any other row invokes its first action.
 ``on_selection_change`` receives a ``UiValueChange`` with the selected
 item key as its value (empty when cleared). Activating a named item
 action separately delivers ``UiAction`` with ``node_key``, ``item_key``,

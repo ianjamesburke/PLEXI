@@ -15,6 +15,7 @@ from plexi_sdk.effects import SetState, SetTitle
 from plexi_sdk.events import UiAction, UiValueChange
 from plexi_sdk.ui import (
     Accordion,
+    Action,
     ActionBar,
     SurfaceHeader,
     Avatar,
@@ -34,6 +35,10 @@ from plexi_sdk.ui import (
     Icon,
     KeyValue,
     Label,
+    ListBadge,
+    ListGroup,
+    ListItem,
+    Markdown,
     Modal,
     Pagination,
     Progress,
@@ -51,6 +56,7 @@ from plexi_sdk.ui import (
     Text,
     TextEdit,
     Tooltip,
+    ViewRoot,
 )
 
 # State keys for the interactive controls.
@@ -64,7 +70,10 @@ ACCORDION = "accordion"
 SELECT = "select"
 MODAL = "modal"
 NOTE = "note"
+CHIPS = "chips"
+CHIP_LABELS = ["Running", "Ready", "Blocked"]
 LIST = "list"
+DETAIL = "detail"
 
 
 def init(size, args) -> list:
@@ -82,7 +91,9 @@ def init(size, args) -> list:
             SELECT: state.get(SELECT, 0),
             MODAL: state.get(MODAL, False),
             NOTE: state.get(NOTE, ""),
+            CHIPS: state.get(CHIPS, [True, False, True]),
             LIST: state.get(LIST, 0),
+            DETAIL: args[:1] == ["detail"],
         }),
     ]
 
@@ -107,6 +118,11 @@ def update(event) -> list:
             return _set(NOTE, str(v))
     if isinstance(event, UiAction):
         h = event.handler_id
+        if h.startswith("gallery-chip:"):
+            chips = list(state.get(CHIPS, [True, False, True]))
+            at = int(h.split(":", 1)[1])
+            chips[at] = not chips[at]
+            return _set(CHIPS, chips)
         if h == "gallery-check":
             return _set(CHECK, not state.get(CHECK, True))
         if h == "gallery-switch":
@@ -136,7 +152,28 @@ def update(event) -> list:
     return []
 
 
+def _detail_view():
+    """`detail` arg: a ViewRoot with a body list and a detail region. The host
+    puts the detail beside the list when the pane is wide and under it when
+    narrow; the plugin never reads the pane width."""
+    return ViewRoot(
+        [SelectList([
+            ListItem("1996", "ViewRoot detail region", status="accent"),
+            ListItem("2001", "Stale SDK multiline test", status="success", badges=[ListBadge("p3")]),
+        ], key="detail-tasks", initial_selection="1996")],
+        detail=[
+            Label("ViewRoot detail region", tone="caption"),
+            Markdown("## Scope\n\nBeside the list when wide, under it when narrow. "
+                     "Ctrl+D and Ctrl+U scroll this region."),
+        ],
+        key="gallery-detail", title="Component Gallery",
+        actions=[Action("open", "Open", selected_list="detail-tasks")],
+    )
+
+
 def view():
+    if state.get(DETAIL, False):
+        return _detail_view()
     children = [
         Label("Every host-rendered SDK primitive (stint 0328). "
               "Scroll with j/k.", tone="caption"),
@@ -148,6 +185,15 @@ def view():
             Button("Ghost", "gallery-noop", style="ghost"),
             Button("Danger", "gallery-noop", style="danger"),
             Button("Disabled", "gallery-noop", disabled=True),
+        ]),
+        HStack(children=[
+            Button(f"{style.title()} on", "gallery-noop", style=style, selected=True)
+            for style in ("primary", "secondary", "ghost", "danger")
+        ]),
+        HStack(children=[
+            Button(label, f"gallery-chip:{i}", selected=on)
+            for i, (label, on) in enumerate(
+                zip(CHIP_LABELS, state.get(CHIPS, [True, False, True])))
         ]),
 
         Section("Form controls"),
@@ -166,6 +212,33 @@ def view():
             {"name": "Second item"},
             {"name": "Third item"},
         ], selected_idx=state.get(LIST, 0)),
+        SelectList(items=[
+            ListItem("1994", "Keyed lists nest: child rows, group headers, host-owned folding",
+                     status="accent",
+                     badges=[ListBadge("frees 3"), ListBadge("2h 10m"),
+                             ListBadge("p2", "warning"), ListBadge("L", "accent")]),
+            ListItem("1993", "Keyed list rows show a status mark and trailing badges",
+                     status="success",
+                     badges=[ListBadge("1h 5m"), ListBadge("p2", "warning"), ListBadge("M", "accent")]),
+            ListItem("1996", "ViewRoot detail region", status="danger",
+                     badges=[ListBadge("blocked", "danger"), ListBadge("p1", "danger")]),
+        ], key="gallery-tasks", initial_selection="1993"),
+        SelectList(groups=[
+            ListGroup("running", "Running", items=[
+                ListItem("1993", "Keyed list rows show a status mark and trailing badges", status="accent",
+                         children=[
+                             ListItem("1994", "Keyed lists nest: child rows, group headers, host-owned folding",
+                                      children=[ListItem("1996", "ViewRoot detail region")]),
+                         ]),
+            ]),
+            ListGroup("next", "Up next", items=[
+                ListItem("2001", "Stale SDK multiline test", status="success",
+                         badges=[ListBadge("p3")]),
+            ]),
+            ListGroup("backlog", "Backlog", folded=True, items=[
+                ListItem("1181", "Stint board redesign workshop"),
+            ]),
+        ], key="gallery-outline", initial_selection="1993"),
 
         Section("Navigation"),
         Breadcrumb(items=["Home", "Plugins", "Gallery"]),
@@ -190,6 +263,8 @@ def view():
                     ["Lin", "Editor", "invited"],
                     ["Sam", "Viewer", "active"]]),
         CodeBlock(code="def view():\n    return Column([...])", language="python"),
+        Markdown("## Task body\n\n- Bullets with `inline code`\n- [x] Task items\n"
+                 "- A [link](https://plexiapp.com) draws as text\n\n1. Numbered\n2. Lists"),
 
         Section("Media & misc"),
         Card(children=[

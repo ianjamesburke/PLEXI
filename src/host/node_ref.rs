@@ -13,9 +13,10 @@
 //! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
     BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
-    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListItem, ListItemNode, ListNode,
-    PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode,
-    SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode, TextInputNode, TextNode,
+    CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListBadge, ListGroup, ListItem,
+    ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
+    SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode,
+    TextInputNode, TextNode,
 };
 use super::wasm_view::{Action, IndexedNode, UiNodeData, UiTree};
 use sha2::{Digest, Sha256};
@@ -59,6 +60,8 @@ pub(crate) enum Activation {
     /// A pointer-equivalent click that changes a keyed list's selection.
     SelectListItem(ListItemClick),
     TargetedAction(super::wasm_view::list_input::TargetedAction),
+    /// Fold or unfold an outline item or group header.
+    Fold(super::wasm_view::FoldClick),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,7 +140,7 @@ impl<'a> TreeIndex<'a> {
             if nodes.insert(id, node).is_some() {
                 continue;
             }
-            for child in super::wasm_view::children(&node.data) {
+            for child in super::wasm_view::children(&node.data).iter() {
                 parents.entry(*child).or_default().push(id);
                 stack.push(*child);
             }
@@ -166,7 +169,7 @@ impl<'a> TreeIndex<'a> {
         let mut stack: Vec<u32> = ambiguous.iter().copied().collect();
         while let Some(id) = stack.pop() {
             if let Some(node) = nodes.get(&id) {
-                for child in super::wasm_view::children(&node.data) {
+                for child in super::wasm_view::children(&node.data).iter() {
                     if nodes.contains_key(child) && ambiguous.insert(*child) {
                         stack.push(*child);
                     }
@@ -257,7 +260,7 @@ impl<'a> TreeIndex<'a> {
         hash_data(h, data);
         let kids = super::wasm_view::children(data);
         h.u32(kids.len() as u32);
-        for child in kids {
+        for child in kids.iter() {
             self.hash_subtree(*child, root, h, seen);
         }
     }
@@ -397,6 +400,57 @@ pub(crate) fn list_item_ref(
     }
 }
 
+/// A fold toggle's ref names the target and the state it will leave, so a
+/// ref read before someone else folded the same row is stale.
+pub(crate) fn fold_ref(
+    node: &IndexedNode,
+    target: &super::wasm_view::outline::FoldKey,
+    fold: bool,
+    epoch: u128,
+) -> NodeRef {
+    use super::wasm_view::outline::FoldKey;
+    let mut h = FieldHasher::default();
+    h.0.update(epoch.to_le_bytes());
+    h.tag(b'F');
+    h.str(&node.key);
+    match target {
+        FoldKey::Item(key) => {
+            h.tag(b'I');
+            h.str(key);
+        }
+        FoldKey::Group(key) => {
+            h.tag(b'G');
+            h.str(key);
+        }
+    }
+    h.bool(fold);
+    NodeRef {
+        id: node.id,
+        digest: u64::from_le_bytes(h.0.finalize()[..8].try_into().expect("SHA-256 prefix")),
+    }
+}
+
+/// Every fold toggle a list offers now: each visible parent's and each group
+/// header's, with the state a click leaves it in.
+pub(crate) fn fold_targets(
+    list: &SelectList,
+    outline: &super::wasm_view::outline::Outline,
+) -> Vec<(super::wasm_view::outline::FoldKey, bool)> {
+    use super::wasm_view::outline::{FoldKey, Row};
+    outline
+        .visible_rows()
+        .filter_map(|row| match row {
+            Row::Group(group) => Some((
+                FoldKey::Group(list.groups[group].key.clone()),
+                !outline.group_folded(group),
+            )),
+            Row::Item(item) => outline
+                .folded(item)
+                .map(|folded| (FoldKey::Item(list.items[item].key.clone()), !folded)),
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_activation(
     tree: &UiTree,
     epoch: u128,
@@ -408,6 +462,7 @@ pub(crate) fn resolve_activation(
     let index = TreeIndex::new(tree.root, &tree.nodes);
     let mut matched_row = None;
     let mut matched_action = None;
+    let mut matched_fold = None;
     for node in index.nodes.values() {
         let UiNodeData::SelectList(list) = &node.data else {
             continue;
@@ -415,7 +470,25 @@ pub(crate) fn resolve_activation(
         if index.ambiguous.contains(&node.id) {
             continue;
         }
-        for item in &list.items {
+        let outline = selections.outline(&node.key, list);
+        for (target, fold) in fold_targets(list, &outline) {
+            if fold_ref(node, &target, fold, epoch).digest == reference.digest
+                && matched_fold
+                    .replace(super::wasm_view::FoldClick {
+                        list_key: node.key.clone(),
+                        target,
+                        fold,
+                    })
+                    .is_some()
+            {
+                return Err(format!("ref {reference} is ambiguous. Re-read pane state."));
+            }
+        }
+        for (position, item) in list.items.iter().enumerate() {
+            // A row inside a fold is not shown, so nothing may act on it.
+            if outline.hidden(position) {
+                continue;
+            }
             if list_item_ref(node, list, item, epoch).digest == reference.digest
                 && matched_row.replace((*node, list, item)).is_some()
             {
@@ -449,6 +522,12 @@ pub(crate) fn resolve_activation(
                 }
             }
         }
+    }
+    if let Some(fold) = matched_fold {
+        return match (find_indexed_ref(&index, epoch, reference)?, matched_row, matched_action) {
+            (None, None, None) => Ok(Activation::Fold(fold)),
+            _ => Err(format!("ref {reference} is ambiguous. Re-read pane state.")),
+        };
     }
     match (find_indexed_ref(&index, epoch, reference)?, matched_row, matched_action) {
         (Some(id), None, None) => activation_indexed(&index, id),
@@ -585,12 +664,14 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             on_click,
             style,
             disabled,
+            selected,
         }) => {
             h.tag(2);
             h.str(label);
             h.str(on_click);
             h.tag(*style as u8);
             h.bool(*disabled);
+            h.bool(*selected);
         }
         UiNodeData::TextInput(TextInputNode {
             value,
@@ -600,6 +681,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             password,
             autofocus,
             multiline,
+            on_cancel,
         }) => {
             h.tag(3);
             // A password value never enters a hash a caller can read.
@@ -610,6 +692,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.bool(*password);
             h.bool(*autofocus);
             h.bool(*multiline);
+            h.opt(on_cancel.as_deref(), FieldHasher::str);
         }
         UiNodeData::Row(RowNode {
             children: _,
@@ -761,6 +844,10 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.tag(18);
             h.str(label);
         }
+        UiNodeData::Markdown(MarkdownNode { text }) => {
+            h.tag(25);
+            h.str(text);
+        }
         UiNodeData::ViewRoot(root) => {
             h.tag(23);
             h.opt(root.title.as_deref(), FieldHasher::str);
@@ -769,6 +856,7 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             for action in &root.actions {
                 hash_action(h, action);
             }
+            h.opt(root.on_find.as_deref(), FieldHasher::str);
         }
         UiNodeData::SelectList(list) => {
             h.tag(24);
@@ -778,6 +866,12 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             for (key, action) in &list.shortcuts {
                 h.str(key);
                 h.str(action);
+            }
+            h.u32(list.groups.len() as u32);
+            for ListGroup { key, label, folded } in &list.groups {
+                h.str(key);
+                h.str(label);
+                h.bool(*folded);
             }
             h.u32(list.items.len() as u32);
             for item in &list.items {
@@ -793,10 +887,24 @@ fn hash_list_item(h: &mut FieldHasher, item: &ListItem) {
         label,
         detail,
         actions,
+        status,
+        badges,
+        parent,
+        group,
+        folded,
     } = item;
     h.str(key);
     h.str(label);
     h.opt(detail.as_deref(), FieldHasher::str);
+    h.opt(parent.as_deref(), FieldHasher::str);
+    h.opt(group.as_deref(), FieldHasher::str);
+    h.bool(*folded);
+    h.opt(status.as_ref(), |h, color| h.tag(*color as u8));
+    h.u32(badges.len() as u32);
+    for ListBadge { text, color } in badges {
+        h.str(text);
+        h.tag(*color as u8);
+    }
     h.u32(actions.len() as u32);
     for action in actions {
         hash_action(h, action);
@@ -914,6 +1022,7 @@ mod tests {
             on_click: on_click.to_string(),
             style: ButtonStyle::Secondary,
             disabled: false,
+            selected: false,
         })
     }
 
@@ -926,6 +1035,7 @@ mod tests {
             password: false,
             autofocus: false,
             multiline: false,
+            on_cancel: None,
         })
     }
 
@@ -1071,6 +1181,11 @@ mod tests {
                     b.disabled = true
                 }
             }),
+            ("button selected", 2, |d| {
+                if let UiNodeData::Button(b) = d {
+                    b.selected = true
+                }
+            }),
             ("text text", 1, |d| {
                 if let UiNodeData::Text(t) = d {
                     t.text.push('!')
@@ -1134,6 +1249,11 @@ mod tests {
             ("input autofocus", 3, |d| {
                 if let UiNodeData::TextInput(t) = d {
                     t.autofocus = true
+                }
+            }),
+            ("input on_cancel", 3, |d| {
+                if let UiNodeData::TextInput(t) = d {
+                    t.on_cancel = Some("cancel".into())
                 }
             }),
             ("column gap", 0, |d| {

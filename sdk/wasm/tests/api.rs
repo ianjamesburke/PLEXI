@@ -178,3 +178,69 @@ fn set_justify_places_rows_and_columns_and_refuses_other_nodes() {
     assert!(matches!(justify_of(row), Some(Justify::SpaceBetween)));
     assert!(matches!(justify_of(column), Some(Justify::Center)));
 }
+
+/// A chip is a secondary button that carries the host's selected state.
+#[test]
+fn button_chip_carries_selected_and_stays_secondary() {
+    let mut tree = ui::Tree::new();
+    let on = tree.button_chip("on", "Running", "chip:running", true);
+    let off = tree.button_chip("off", "Ready", "chip:ready", false);
+    let row = tree.row("row", [on, off]);
+    let tree = tree.finish(row);
+    let chip = |id: u32| match &tree.nodes.iter().find(|n| n.id == id).unwrap().data {
+        UiNodeData::Button(b) => (b.selected, b.style),
+        other => panic!("expected a button, got {other:?}"),
+    };
+    assert_eq!(chip(on), (true, plexi_wasm_sdk::ButtonStyle::Secondary));
+    assert_eq!(chip(off), (false, plexi_wasm_sdk::ButtonStyle::Secondary));
+}
+
+/// A keyed row carries its status tone and ordered badges to the host.
+#[test]
+fn list_item_carries_status_and_ordered_badges() {
+    use plexi_wasm_sdk::{BadgeColor, ListBadge, ListItem, SelectList};
+    let mut tree = ui::Tree::new();
+    let list = tree
+        .select_list("tasks", SelectList {
+            items: vec![ListItem {
+                key: "1994".into(),
+                label: "Keyed lists nest".into(),
+                detail: None,
+                actions: Vec::new(),
+                status: Some(BadgeColor::Accent),
+                badges: vec![
+                    ListBadge { text: "2h 10m".into(), color: BadgeColor::Neutral },
+                    ListBadge { text: "p2".into(), color: BadgeColor::Warning },
+                ],
+                parent: None,
+                group: None,
+                folded: false,
+            }],
+            groups: Vec::new(),
+            initial_selection: None,
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        })
+        .unwrap();
+    let tree = tree.finish(list);
+    match &tree.nodes[0].data {
+        UiNodeData::SelectList(list) => {
+            assert_eq!(list.items[0].status, Some(BadgeColor::Accent));
+            let texts: Vec<_> = list.items[0].badges.iter().map(|b| b.text.as_str()).collect();
+            assert_eq!(texts, ["2h 10m", "p2"]);
+        }
+        other => panic!("expected select list, got {other:?}"),
+    }
+}
+
+/// A markdown node carries its source text unchanged for the host to draw.
+#[test]
+fn markdown_carries_its_source_text() {
+    let mut tree = ui::Tree::new();
+    let body = tree.markdown("body", "## Scope\n- `ui.py` gains `Markdown`");
+    let tree = tree.finish(body);
+    match &tree.nodes[0].data {
+        UiNodeData::Markdown(md) => assert_eq!(md.text, "## Scope\n- `ui.py` gains `Markdown`"),
+        other => panic!("expected markdown, got {other:?}"),
+    }
+}

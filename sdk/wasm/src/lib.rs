@@ -290,6 +290,7 @@ pub mod ui {
             password: false,
             autofocus: false,
             multiline: false,
+            on_cancel: None,
         }
     }
 
@@ -357,8 +358,25 @@ pub mod ui {
                 }),
             )
         }
+        /// A markdown string the host draws: headings, lists, task items,
+        /// emphasis, inline and fenced code. Inert: images and links draw as
+        /// plain text. The host refuses a tree whose markdown is over 64 KiB.
+        pub fn markdown(&mut self, key: impl Into<String>, text: impl Into<String>) -> u32 {
+            self.push(
+                key,
+                UiNodeData::Markdown(MarkdownNode { text: text.into() }),
+            )
+        }
+
         /// Declare the root. The body scrolls independently of its actions.
+        /// A non-empty `detail` is drawn beside the body when the pane is wide
+        /// and under it when narrow; the host picks the width, and Ctrl+D and
+        /// Ctrl+U scroll it by half a page.
         /// A root action's `selected_list` binds its input to that list's selection.
+        /// `on_find` names the action Cmd+F sends while the view is focused.
+        /// A `FooterKeys` node (bare or bottom-`Pinned`) as the last body child
+        /// is drawn in the fixed bottom region beside the actions instead of
+        /// scrolling with the body.
         pub fn view_root(&mut self, key: impl Into<String>, root: ViewRoot) -> u32 {
             self.push(key, UiNodeData::ViewRoot(root))
         }
@@ -366,18 +384,55 @@ pub mod ui {
         /// Declare a keyed list whose selection and navigation are owned by the host.
         /// Shortcuts target the selected item. Row actions with `selected_only`
         /// are offered only for the selected item.
+        ///
+        /// An outline travels flat: an item's `parent` names the key it nests
+        /// under and its `group` the `ListGroup` header it sits beneath. When
+        /// the list declares groups, every item names one, and a child names
+        /// its parent's. `folded` applies at first appearance; the host owns
+        /// folding after that, and Left/Right and `h`/`l` are its fold keys.
         pub fn select_list(&mut self, key: impl Into<String>, list: SelectList) -> Result<u32, String> {
             let key = key.into();
             if key.trim().is_empty() {
                 return Err("SelectList requires a nonblank key".into());
             }
-            let mut seen = std::collections::HashSet::new();
+            let mut items = std::collections::HashMap::new();
             for item in &list.items {
                 if item.key.trim().is_empty() {
                     return Err("ListItem requires a nonblank key".into());
                 }
-                if !seen.insert(&item.key) {
+                if items.insert(item.key.as_str(), item).is_some() {
                     return Err(format!("SelectList has duplicate item key {:?}", item.key));
+                }
+            }
+            let mut groups = std::collections::HashSet::new();
+            for group in &list.groups {
+                if !groups.insert(group.key.as_str()) {
+                    return Err(format!("SelectList has duplicate group key {:?}", group.key));
+                }
+            }
+            for item in &list.items {
+                match &item.group {
+                    Some(group) if !groups.contains(group.as_str()) => {
+                        return Err(format!("ListItem {:?} names unknown group {group:?}", item.key));
+                    }
+                    None if !groups.is_empty() => {
+                        return Err(format!("ListItem {:?} needs a group: the list declares groups", item.key));
+                    }
+                    _ => {}
+                }
+                let mut seen = std::collections::HashSet::from([item.key.as_str()]);
+                let mut at = item;
+                while let Some(parent) = &at.parent {
+                    let Some(next) = items.get(parent.as_str()) else {
+                        return Err(format!("ListItem {:?} names unknown parent {parent:?}", at.key));
+                    };
+                    if next.group != at.group {
+                        return Err(format!("ListItem {:?} is not in its parent {parent:?}'s group", at.key));
+                    }
+                    if !seen.insert(parent.as_str()) {
+                        return Err(format!("ListItem {parent:?} is its own ancestor"));
+                    }
+                    at = next;
                 }
             }
             Ok(self.push(key, UiNodeData::SelectList(list)))
@@ -396,6 +451,29 @@ pub mod ui {
                     on_click: on_click.into(),
                     style: ButtonStyle::Primary,
                     disabled: false,
+                    selected: false,
+                }),
+            )
+        }
+
+        /// A filter chip: a secondary button drawn as the active member of a
+        /// group when `selected`, never as primary. The plugin owns the
+        /// selection and sends the next tree on each click.
+        pub fn button_chip(
+            &mut self,
+            key: impl Into<String>,
+            label: impl Into<String>,
+            on_click: impl Into<String>,
+            selected: bool,
+        ) -> u32 {
+            self.push(
+                key,
+                UiNodeData::Button(ButtonNode {
+                    label: label.into(),
+                    on_click: on_click.into(),
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    selected,
                 }),
             )
         }
@@ -425,6 +503,12 @@ pub mod ui {
         ) -> u32 {
             let node = text_input_node(value, placeholder, on_change, on_submit);
             self.push(key, UiNodeData::TextInput(TextInputNode { autofocus: true, ..node }))
+        }
+
+        /// A text input from its full record, for fields that set `on_cancel`:
+        /// Escape leaves the focused field and sends `ui-action(on_cancel)`.
+        pub fn text_input_with(&mut self, key: impl Into<String>, node: TextInputNode) -> u32 {
+            self.push(key, UiNodeData::TextInput(node))
         }
 
         /// A multi-line editor: Enter fires `on_submit`, Shift+Enter inserts a
@@ -654,10 +738,16 @@ mod tests {
             label: "Allow".into(),
             detail: None,
             actions: Vec::new(),
+            status: None,
+            badges: Vec::new(),
+            parent: None,
+            group: None,
+            folded: false,
         };
         let mut tree = Tree::default();
         let result = tree.select_list("grants", SelectList {
             items: vec![item.clone(), item],
+            groups: Vec::new(),
             initial_selection: None,
             on_selection_change: None,
             shortcuts: Vec::new(),
@@ -665,5 +755,42 @@ mod tests {
         assert!(result.unwrap_err().contains("duplicate item key \"grant:1\""));
         let root = tree.text("root", "Still empty");
         assert_eq!(root, 0);
+    }
+
+    fn item(key: &str, parent: Option<&str>) -> ListItem {
+        ListItem {
+            key: key.into(),
+            label: format!("Task {key}"),
+            detail: None,
+            actions: Vec::new(),
+            status: None,
+            badges: Vec::new(),
+            parent: parent.map(Into::into),
+            group: None,
+            folded: false,
+        }
+    }
+
+    fn outline(items: Vec<ListItem>) -> Result<u32, String> {
+        Tree::default().select_list("tasks", SelectList {
+            items,
+            groups: Vec::new(),
+            initial_selection: None,
+            on_selection_change: None,
+            shortcuts: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn select_list_refuses_a_malformed_outline_naming_the_key() {
+        outline(vec![item("a", None), item("a1", Some("a")), item("a1x", Some("a1"))]).expect("three levels");
+        for (items, key) in [
+            (vec![item("a", None), item("a1", Some("a")), item("a1", Some("a"))], "\"a1\""),
+            (vec![item("a", Some("zz"))], "\"zz\""),
+            (vec![item("x", Some("y")), item("y", Some("x"))], "own ancestor"),
+        ] {
+            let error = outline(items).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
     }
 }

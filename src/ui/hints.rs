@@ -81,6 +81,9 @@ pub(crate) enum HintBarMode {
     PaneFooterBand { divider: bool },
     /// Single-row right-aligned hint groups inside an existing horizontal status bar row (used by `FileBrowserView`).
     InlineStatusBar,
+    /// Single row of whole groups from the left of a fixed lane, dropping
+    /// groups from the end that do not fit (the plugin `ViewRoot` key footer).
+    Lane,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +116,23 @@ impl<'a> HintBar<'a> {
         self
     }
 
+    pub(crate) fn lane(mut self) -> Self {
+        self.mode = HintBarMode::Lane;
+        self
+    }
+
+    /// How many leading groups fit one row of `width`, gaps included.
+    pub(crate) fn fitting(&self, ui: &egui::Ui, width: f32) -> usize {
+        let mut used = 0.0;
+        for (index, group) in self.groups.iter().enumerate() {
+            used += group.width(ui) + if index > 0 { style::SPACE_MD } else { 0.0 };
+            if used > width {
+                return index;
+            }
+        }
+        self.groups.len()
+    }
+
     /// Total height of a `PaneFooterBand` at the current `ui.available_width()`,
     /// accounting for wrapped rows and the optional 1px top divider.
     pub(crate) fn band_height(&self, ui: &egui::Ui, divider: bool) -> f32 {
@@ -139,7 +159,41 @@ impl<'a> HintBar<'a> {
                 self.show_pane_footer_band(ui, colors, divider)
             }
             HintBarMode::InlineStatusBar => self.show_inline_status_bar(ui, colors),
+            HintBarMode::Lane => self.show_lane(ui, colors),
         }
+    }
+
+    fn show_lane(self, ui: &mut egui::Ui, colors: &Colors) -> HintBarResponse {
+        let lane = ui.max_rect();
+        let shown = self.fitting(ui, lane.width());
+        let mut resp = HintBarResponse {
+            rect: egui::Rect::NOTHING,
+            chip_rects: Vec::new(),
+            label_rects: Vec::new(),
+        };
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(lane)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (gi, group) in self.groups[..shown].iter().enumerate() {
+                    if gi > 0 {
+                        ui.add_space(style::SPACE_MD);
+                    }
+                    let (chips, label) = group.show_inline(ui, colors);
+                    for c in &chips {
+                        resp.rect = resp.rect.union(*c);
+                    }
+                    if let Some(l) = label {
+                        resp.rect = resp.rect.union(l);
+                        resp.label_rects.push(l);
+                    }
+                    resp.chip_rects.extend(chips);
+                }
+            },
+        );
+        resp
     }
 
     fn show_modal_footer(self, ui: &mut egui::Ui, colors: &Colors) -> HintBarResponse {

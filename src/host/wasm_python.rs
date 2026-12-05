@@ -40,8 +40,8 @@ use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
     Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
     CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListItem, ListItemNode, ListNode, PaddingNode, PinnedEdge, PinnedNode, ProgressBarNode, RowNode,
-    ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    ListBadge, ListGroup, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
+    ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
     TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
@@ -7183,6 +7183,18 @@ impl LivePythonPane {
                         })
                 })?;
             }
+            Activation::Fold(click) => {
+                self.list_selections.fold_by_ref(click, &tree.tree, |event| {
+                    self.runtime
+                        .send(&ui_value_change_message(event))
+                        .map_err(|error| {
+                            format!(
+                                "plugin {}: sending list selection to the guest failed: {error}",
+                                self.plugin_id
+                            )
+                        })
+                })?;
+            }
             Activation::Focus(_) => self.focus_request = Some(*reference),
             Activation::TargetedAction(action) => {
                 self.check_list_action(action.clone(), response_file)?;
@@ -9238,8 +9250,31 @@ fn decode_view_root(value: &Value) -> Result<ViewRoot, WasmPythonError> {
         title: optional_ui_text(value, "title")?,
         subtitle: optional_ui_text(value, "subtitle")?,
         body: u32_list(value, "body")?,
+        detail: if value.get("detail").is_some() { u32_list(value, "detail")? } else { Vec::new() },
         actions: decode_ui_actions(value, "ViewRoot")?,
+        on_find: optional_ui_text(value, "on_find")?,
     })
+}
+
+fn decode_list_badges(item: &Value) -> Result<Vec<ListBadge>, WasmPythonError> {
+    let Some(badges) = item.get("badges").filter(|badges| !badges.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let badges = badges.as_array().ok_or_else(|| {
+        WasmPythonError::BridgeJson("ListItem badges must be an array".into())
+    })?;
+    badges.iter().map(|badge| Ok(ListBadge {
+        text: required_string(badge, "text")?,
+        color: decode_badge_color(&required_string(badge, "color")?)?,
+    })).collect()
+}
+
+fn decode_folded(value: &Value, owner: &str) -> Result<bool, WasmPythonError> {
+    match value.get("folded") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(folded)) => Ok(*folded),
+        _ => Err(WasmPythonError::BridgeJson(format!("{owner} folded must be a boolean"))),
+    }
 }
 
 fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
@@ -9252,10 +9287,28 @@ fn decode_select_list(value: &Value) -> Result<SelectList, WasmPythonError> {
             label: required_string(item, "label")?,
             detail: optional_ui_text(item, "detail")?,
             actions: decode_ui_actions(item, "ListItem")?,
+            status: optional_ui_text(item, "status")?
+                .map(|color| decode_badge_color(&color))
+                .transpose()?,
+            badges: decode_list_badges(item)?,
+            parent: optional_ui_text(item, "parent")?,
+            group: optional_ui_text(item, "group")?,
+            folded: decode_folded(item, "ListItem")?,
         })
     }).collect::<Result<Vec<_>, WasmPythonError>>()?;
+    let groups = match value.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(groups) => groups.as_array().ok_or_else(|| {
+            WasmPythonError::BridgeJson("SelectList groups must be an array".into())
+        })?.iter().map(|group| Ok(ListGroup {
+            key: required_string(group, "key")?,
+            label: required_string(group, "label")?,
+            folded: decode_folded(group, "ListGroup")?,
+        })).collect::<Result<Vec<_>, WasmPythonError>>()?,
+    };
     Ok(SelectList {
         items,
+        groups,
         initial_selection: optional_ui_text(value, "initial_selection")?,
         on_selection_change: optional_ui_text(value, "on_selection_change")?,
         shortcuts: value.get("shortcuts").map(|shortcuts| {
@@ -9347,6 +9400,9 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
             )?,
             child: required_u32(value, "child")?,
         })),
+        "Markdown" | "markdown" => Ok(UiNodeData::Markdown(MarkdownNode {
+            text: required_string(value, "text")?,
+        })),
         "Spinner" | "spinner" => Ok(UiNodeData::Spinner(SpinnerNode {
             label: value
                 .get("label")
@@ -9406,6 +9462,10 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
                 .get("disabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            selected: value
+                .get("selected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })),
         "TextInput" | "text_input" | "text-input" => Ok(UiNodeData::TextInput(TextInputNode {
             value: value
@@ -9442,6 +9502,7 @@ fn decode_node_data(value: &Value) -> Result<UiNodeData, WasmPythonError> {
                 .get("multiline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            on_cancel: optional_ui_text(value, "on_cancel")?,
         })),
         "Row" | "row" => Ok(UiNodeData::Row(RowNode {
             children: u32_list(value, "children")?,
@@ -15884,6 +15945,42 @@ default = true
         );
         assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
         assert!(base.tree.visible_text().contains("Project notes"));
+    }
+
+    /// Stint 1995: a Markdown node over the admission cap is refused like any
+    /// other inadmissible tree (ViewRefused, last good tree kept), on the
+    /// shared `admission::admit` path the native runtime also takes.
+    #[test]
+    fn oversized_markdown_is_refused_at_admission_and_keeps_the_last_good_tree() {
+        let full = |text: String| {
+            json!({"tree": {"root": 0, "nodes": [
+                {"id": 0, "key": "root", "data": {"type": "column", "children": [1]}},
+                {"id": 1, "key": "body", "data": {"type": "markdown", "text": text}},
+            ]}})
+        };
+        let mut admitted = None;
+        let at_cap = "x".repeat(admission::MAX_MARKDOWN_BYTES);
+        decode_full_tree(&full(at_cap), Default::default(), 0, &mut admitted);
+        let base = admitted
+            .as_ref()
+            .expect("a body at the cap is admitted")
+            .clone();
+        let over = "x".repeat(admission::MAX_MARKDOWN_BYTES + 1);
+        let failure = decode_full_tree(&full(over.clone()), Default::default(), 0, &mut admitted);
+        assert!(
+            matches!(&failure, Some(DecodedOutput::ViewRefused(reason)) if reason.contains("Markdown text is")),
+            "oversized markdown must be refused at admission"
+        );
+        assert!(Arc::ptr_eq(admitted.as_ref().unwrap(), &base));
+        let failure = apply_tree_delta(
+            &base,
+            &[json!({"id": 1, "key": "body", "data": {"type": "markdown", "text": over}})],
+            None,
+            None,
+        )
+        .err()
+        .expect("a delta is admitted on its resulting tree");
+        assert!(failure.to_string().contains("Markdown text is"));
     }
 
     #[test]

@@ -13,8 +13,8 @@ use crate::ui::style;
 use crate::ui::theme::Colors;
 
 use super::wasm_view::bindings::plexi::platform::types::{
-    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextNode,
-    UiActionEvent, UiValueChangeEvent,
+    CanvasCommand, FooterKeysNode, ListItemNode, PinnedEdge, RowNode, TableRowNode, TextInputNode,
+    TextNode, UiActionEvent, UiValueChangeEvent,
 };
 use super::wasm_view::{
     Alignment, BadgeColor, ButtonStyle, Color, IndexedNode, Justify, ListSelections, UiNodeData,
@@ -638,6 +638,11 @@ fn headless_tree_harness(
     // not hit this because `setup_fonts` runs once at startup, long before any
     // plugin frame.
     let mut fonts_ready = false;
+    // One selection store for the harness's life, as the live pane keeps one:
+    // a fresh store each pass forgets what the last pass settled, so a list
+    // whose selected row is off screen or gone re-scrolls or re-reports its
+    // selection every pass and the harness never settles.
+    let selections = ListSelections::default();
     egui_kittest::Harness::builder()
         .with_size(egui::Vec2::new(width, height))
         .with_pixels_per_point(pixels_per_point)
@@ -662,7 +667,7 @@ fn headless_tree_harness(
                         None,
                         None,
                         0,
-                        &ListSelections::default(),
+                        &selections,
                         0,
                         RenderResult {
                             node_paint: layout_sink.as_ref().map(|_| Vec::new()),
@@ -674,6 +679,18 @@ fn headless_tree_harness(
                     }
                 });
         })
+}
+
+/// The theme fill a badge tone paints with: the one mapping the `Badge` node,
+/// a keyed row's trailing badges and its status mark all use.
+fn badge_fill(colors: &Colors, tone: BadgeColor) -> Color32 {
+    match tone {
+        BadgeColor::Accent => colors.accent,
+        BadgeColor::Success => colors.success,
+        BadgeColor::Warning => colors.warning,
+        BadgeColor::Danger => colors.danger,
+        BadgeColor::Neutral => colors.bg_active,
+    }
 }
 
 fn rgba(c: &Color) -> Color32 {
@@ -1211,7 +1228,9 @@ fn render_button_node(
     let kind = match b.style {
         // The SDK encodes selected state for Checkbox/Toggle/Radio/Segmented/Tabs
         // as primary vs secondary (sdk/python/plexi_sdk/ui.py); Primary is the
-        // accent-filled kind, visibly distinct from Secondary.
+        // accent-filled kind, visibly distinct from Secondary. A plain button's
+        // `selected` flag is separate: it keeps the style and takes the kit's
+        // selected look.
         ButtonStyle::Primary => ButtonKind::Primary,
         ButtonStyle::Secondary => ButtonKind::Secondary,
         ButtonStyle::Danger => ButtonKind::Danger,
@@ -1222,6 +1241,7 @@ fn render_button_node(
             !b.disabled,
             KitButton::new(&b.label, colors)
                 .kind(kind)
+                .selected(b.selected)
                 .min_size(min_size)
                 .wrap_mode(egui::TextWrapMode::Wrap),
         )
@@ -1247,6 +1267,9 @@ fn render_button_node(
         add_button(ui)
     };
     if response.clicked() {
+        if b.selected {
+            log::info!("l1_button: selected button clicked node={id} label={:?}", b.label);
+        }
         let _ = push_activation(out, env.root, env.nodes, id);
     }
 }
@@ -1931,6 +1954,52 @@ fn render_row_node(
     });
 }
 
+/// Escape leaving a declarative `TextInput` (stint 2033). Key dispatch notes
+/// the pane whose focused field this pass's bare Escape left; the field that
+/// lost focus in that pass is the one left. It sends `on_cancel` once, and an
+/// `autofocus` field is latched off the pane's default surface. The latch
+/// holds while the field draws every pass with `autofocus`; a pass that draws
+/// it without `autofocus`, or a pass without it, ends it. Returns whether the
+/// latch holds.
+fn text_input_escape(
+    ui: &egui::Ui,
+    key: crate::ui::focus::SurfaceKey,
+    node: u32,
+    ti: &TextInputNode,
+    resp: &egui::Response,
+    in_row_measure: bool,
+    out: &mut RenderResult,
+) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let latch_id = resp.id.with("plexi_escape_latch");
+    let handled_id = resp.id.with("plexi_escape_handled");
+    let escaped = !(in_row_measure || ui.is_sizing_pass())
+        && matches!(key, crate::ui::focus::SurfaceKey::Pane(pane)
+            if crate::app::input_owner::text_input_escaped_this_pass(ctx, pane))
+        && resp.lost_focus()
+        && ctx.data(|d| d.get_temp::<u64>(handled_id)) != Some(pass);
+    if escaped {
+        ctx.data_mut(|d| d.insert_temp(handled_id, pass));
+        log::info!(
+            "l1_text_input: Escape left the field pane={key:?} node={node} on_cancel={} autofocus_latched={}",
+            ti.on_cancel.as_deref().map_or_else(|| "none".to_owned(), crate::host::guest_text::shown),
+            ti.autofocus
+        );
+        if let Some(on_cancel) = &ti.on_cancel {
+            out.actions.push(on_cancel.clone());
+        }
+    }
+    let held = ctx.data(|d| d.get_temp::<u64>(latch_id)).is_some_and(|seen| seen + 1 >= pass);
+    if ti.autofocus && (escaped || held) {
+        ctx.data_mut(|d| d.insert_temp(latch_id, pass));
+        true
+    } else {
+        ctx.data_mut(|d| d.remove::<u64>(latch_id));
+        false
+    }
+}
+
 fn render_node(
     ui: &mut egui::Ui,
     env: TreeRenderEnv<'_>,
@@ -2072,12 +2141,16 @@ fn render_node_inner(
                 (resp, submitted)
             };
             if let Some(key) = surface_key {
+                let dismissed = text_input_escape(ui, key, id, ti, &resp, in_row_measure, out);
                 // `autofocus` declares this field the pane's default text
                 // surface: the reconciler focuses it when the pane owns input
                 // and holds no focused surface, so a plugin that reveals an
                 // entry form gets a live cursor with no imperative focus
                 // command and no key-routing code of its own (stint 0674).
-                if ti.autofocus {
+                // A field the user left with Escape stays a plain surface
+                // until it leaves the tree or autofocus goes false then true
+                // (stint 2033), or it would take every key straight back.
+                if ti.autofocus && !dismissed {
                     // Edge-triggered: one line the first time this widget id
                     // claims the pane default, so a duplicate registration for
                     // one node in one frame is visible in the log.
@@ -2213,21 +2286,16 @@ fn render_node_inner(
         }
 
         UiNodeData::Badge(b) => {
-            let fill = match b.color {
-                BadgeColor::Accent => colors.accent,
-                BadgeColor::Success => colors.success,
-                BadgeColor::Warning => colors.warning,
-                BadgeColor::Danger => colors.danger,
-                BadgeColor::Neutral => colors.bg_active,
-            };
-            crate::ui::badge::badge(ui, &b.text, fill, colors);
+            crate::ui::badge::badge(ui, &b.text, badge_fill(colors, b.color), colors);
         }
 
         UiNodeData::ListView(l) => {
+            let content_width = crate::ui::list::scroll_content_width(ui);
             egui::ScrollArea::vertical()
                 .id_salt(stable_node_id(ui, "l1_list_view", node))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.set_width(content_width);
                     for item_id in &l.items {
                         render_node(ui, env, *item_id, out, depth + 1);
                     }
@@ -2249,14 +2317,18 @@ fn render_node_inner(
         }
 
         UiNodeData::Scroll(s) => {
-            let area = if s.horizontal {
-                egui::ScrollArea::horizontal()
+            if s.horizontal {
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    render_node(ui, env, s.child, out, depth + 1);
+                });
             } else {
-                egui::ScrollArea::vertical()
-            };
-            area.show(ui, |ui| {
-                render_node(ui, env, s.child, out, depth + 1);
-            });
+                // Gutter reserved up front: see `list::scroll_content_width`.
+                let content_width = crate::ui::list::scroll_content_width(ui);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(content_width);
+                    render_node(ui, env, s.child, out, depth + 1);
+                });
+            }
         }
 
         UiNodeData::Padding(p) => {
@@ -2500,6 +2572,27 @@ fn render_node_inner(
             render_node(ui, env, p.child, out, depth + 1);
         }
 
+        UiNodeData::Markdown(md) => {
+            let color = ui
+                .visuals()
+                .override_text_color
+                .unwrap_or(colors.text_primary);
+            // Edge-triggered: one line the first time a node draws this text.
+            let logged = stable_node_id(ui, "l1_markdown", node).with(md.text.len());
+            let seen = ui.ctx().memory_mut(|m| {
+                let seen = m.data.get_temp::<bool>(logged).unwrap_or(false);
+                m.data.insert_temp(logged, true);
+                seen
+            });
+            if !seen {
+                log::info!(
+                    "l1_markdown: drawing inert markdown node={id} bytes={}",
+                    md.text.len()
+                );
+            }
+            crate::ui::markdown::show_inert(ui, colors, &md.text, color, style::TEXT_BODY);
+        }
+
         UiNodeData::Spinner(sp) => {
             ui.horizontal(|ui| {
                 let (rect, _) =
@@ -2674,10 +2767,12 @@ fn render_table(
         ui.add_space(2.0);
     }
 
+    let content_width = crate::ui::list::scroll_content_width(ui);
     egui::ScrollArea::vertical()
         .id_salt(ui.id().with(("l1_data_table", node.key.as_str())))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.set_width(content_width);
             for row_id in rows {
                 match find_node(env.nodes, *row_id).map(|n| &n.data) {
                     Some(UiNodeData::TableRow(row)) => {
@@ -2969,6 +3064,7 @@ mod tests {
                         password: false,
                         autofocus: false,
                         multiline: false,
+                        on_cancel: None,
                     }),
                 ),
             ],
@@ -3360,6 +3456,7 @@ mod tests {
                     on_click: "x".to_string(),
                     style: ButtonStyle::Primary,
                     disabled: false,
+                    selected: false,
                 }),
             )],
         };
@@ -3626,6 +3723,7 @@ mod tests {
                         on_click: "add".to_string(),
                         style: ButtonStyle::Primary,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
                 node(
@@ -3635,6 +3733,7 @@ mod tests {
                         on_click: "delete".to_string(),
                         style: ButtonStyle::Danger,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
                 node(
@@ -3823,6 +3922,7 @@ mod tests {
                 on_click: label.to_string(),
                 style: ButtonStyle::Secondary,
                 disabled: false,
+                selected: false,
             }),
         )
     }
@@ -3967,6 +4067,7 @@ mod tests {
                         on_click: "info".to_string(),
                         style: ButtonStyle::Primary,
                         disabled: false,
+                        selected: false,
                     }),
                 ),
             ],
@@ -5810,6 +5911,7 @@ mod tests {
                         password: false,
                         autofocus,
                         multiline: false,
+                        on_cancel: None,
                     }),
                 )],
             };
@@ -6614,3 +6716,19 @@ mod contrast_tests;
 #[cfg(test)]
 #[path = "wasm_render/row_tests.rs"]
 mod row_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/markdown_tests.rs"]
+mod markdown_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/list_badge_tests.rs"]
+mod list_badge_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/outline_tests.rs"]
+mod outline_tests;
+
+#[cfg(test)]
+#[path = "wasm_render/view_detail_tests.rs"]
+mod view_detail_tests;

@@ -1839,6 +1839,7 @@ impl View {
                 on_click: handler.to_string(),
                 style,
                 disabled,
+                selected: false,
             }),
         )
     }

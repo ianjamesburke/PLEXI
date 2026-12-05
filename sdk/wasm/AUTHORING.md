@@ -173,13 +173,16 @@ first and returns the numeric node ID used by parent nodes.
 |---|---|
 | `empty` | none |
 | `text` | text |
+| `markdown` | markdown text (drawn inert: images and links as plain text) |
 | `button` | label, click handler ID |
+| `button_chip` | label, click handler ID, selected (a secondary button drawn as on when selected; never primary) |
 | `text_input` | value, placeholder, change handler ID, submit handler ID |
 | `row`, `column` | child node IDs |
 | `progress_bar` | value, maximum |
 | `badge` | text |
 | `list_view` | `list_item` node IDs |
 | `list_item` | child node ID, selected flag, optional complete action (`"pick:0"`) |
+| `select_list` | a `SelectList` of keyed `ListItem`s; an item's `status` (a `BadgeColor`) is a mark before the label and its ordered `badges` (`ListBadge`) are pills after it. An outline travels flat: an item's `parent` names the key it nests under and its `group` a `ListGroup` header in `groups`; `folded` applies at first appearance, then the host owns folding |
 | `table` | column headers, `table_row` node IDs |
 | `table_row` | cells, selected flag, optional complete action |
 | `scroll` | child node ID, horizontal flag |

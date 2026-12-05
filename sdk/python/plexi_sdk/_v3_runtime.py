@@ -841,11 +841,10 @@ class PluginRuntime:
         self._next_tree_node_id = next_id
         def remap_data(data: dict) -> dict:
             data = dict(data)
-            spec = CONTAINER_FIELDS.get(data.get("type", "").lower())
-            if spec is not None:
-                field, many = spec
-                data[field] = ([mapping[item] for item in child_refs(data)] if many
-                               else mapping[data[field]])
+            for field, many in CONTAINER_FIELDS.get(data.get("type", "").lower(), ()):
+                if field in data:
+                    data[field] = ([mapping[item] for item in data[field]] if many
+                                   else mapping[data[field]])
             return data
         return {"root": mapping[encoded["root"]], "nodes": [
             {**node, "id": mapping[node["id"]], "data": remap_data(node["data"])}

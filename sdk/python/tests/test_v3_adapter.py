@@ -182,11 +182,20 @@ def test_ui_tree_serializes_text_input_and_select_list() -> None:
         "password": False,
         "autofocus": False,
         "multiline": False,
+        "on_cancel": None,
     }
     assert nodes[2]["data"] == {"type": "ListView", "items": [3, 5]}
     assert [nodes[i]["data"]["selected"] for i in (3, 5)] == [False, True]
     assert nodes[7]["data"]["text"] == "two"
     assert "size" not in nodes[7]["data"]
+
+
+def test_ui_tree_serializes_button_selected() -> None:
+    tree = _encode_uitree(
+        Column([Button("On", "on", selected=True), Button("Off", "off")], padding=0)
+    )
+
+    assert [tree["nodes"][i]["data"]["selected"] for i in (1, 2)] == [True, False]
 
 
 def test_text_input_handlers_default_to_its_id() -> None:

@@ -1,0 +1,60 @@
+# Stint 2033: a FooterKeys that ends a ViewRoot body documents the view's keys.
+# The host draws it in the fixed bottom region on the actions' row, left of
+# Open and Close, instead of scrolling it away under the long list, and drops
+# entries from the end when the pane is narrow (320x240). The view's autofocus
+# filter field is left with Escape, so the list keys work (Down here: the key
+# verb sends a bare letter as text, not a key press). The same view on the
+# CPython-WASM runtime (node-click-probe, a bottom-Pinned FooterKeys) and the
+# native WASM runtime (counter, a bare FooterKeys).
+sizes = [[800.0, 600.0], [320.0, 240.0]]
+themes = ["plexi-night", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["keyboard"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Row a", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-keys-py.png"
+
+[[steps]]
+key = { target = "py", value = "escape" }
+
+[[steps]]
+run_steps = 2
+
+[[steps]]
+key = { target = "py", value = "down" }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Row b", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-keys-list-py.png"
+
+[[steps]]
+close = "py"
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["keyboard"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Row a", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-keys-native.png"

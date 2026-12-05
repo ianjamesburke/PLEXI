@@ -296,14 +296,24 @@ impl PlexiApp {
             }
         }
 
-        // Grant the owner its surface: explicit claim, else keep a focused
-        // owner surface, else the owner's default.
+        // Grant the owner its surface: explicit claim, else a default that
+        // appeared this frame, else keep a focused owner surface, else the
+        // owner's default. A default that appears (a field revealed with
+        // `autofocus`, or one whose autofocus just turned on) takes focus
+        // from a focused list row or button, so revealing an entry field
+        // and typing into it is one keypress (stint 2033).
         if let Some(key) = owner_key {
             let current = ctx.memory(|m| m.focused());
             let owner_changed = ctx.data(|data| {
                 data.get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID)) != Some(owner)
             });
-            let target = registry.claim_for(key).or_else(|| {
+            let appeared_default = registry
+                .default_for(key)
+                .filter(|id| previous.default_for(key) != Some(*id) && current != Some(*id));
+            if let Some(id) = appeared_default {
+                log::info!("input_owner: default text surface {id:?} appeared for {owner:?}, granting focus");
+            }
+            let target = registry.claim_for(key).or(appeared_default).or_else(|| {
                 if current.is_some_and(|id| registry.is_surface_of(key, id)) {
                     current
                 } else {
@@ -393,6 +403,24 @@ pub(crate) fn focused_pane_text_surface(ctx: &egui::Context, pane_id: PaneId) ->
             .get_temp::<SurfaceRegistry>(id)
             .is_some_and(|registry| registry.is_text_surface_of(SurfaceKey::Pane(pane_id), focused))
     })
+}
+
+/// Memory slot for the pass in which a bare Escape left a pane's focused
+/// declarative `TextInput` (stint 2033).
+const TEXT_INPUT_ESCAPE_ID: &str = "plexi_text_input_escape";
+
+/// Record that this pass's bare Escape left `pane_id`'s focused `TextInput`.
+/// Key dispatch knows the pane but not the field; the field's render pass
+/// pairs this with egui's `lost_focus` to find the field that was left.
+pub(crate) fn note_text_input_escape(ctx: &egui::Context, pane_id: PaneId) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)), pass));
+}
+
+/// True when [`note_text_input_escape`] ran for `pane_id` in this pass.
+pub(crate) fn text_input_escaped_this_pass(ctx: &egui::Context, pane_id: PaneId) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)))) == Some(pass)
 }
 
 /// True when the production pass can deliver queued IPC text to `pane_id`

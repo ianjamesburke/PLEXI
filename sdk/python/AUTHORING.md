@@ -409,7 +409,7 @@ Import from `plexi_sdk.ui`. Read `sdk.md` (UI Components section) for the full
 API; the widgets you reach for most:
 
 <!-- drift-check:components -->
-`ViewRoot`, `Action`, `SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Heading`,
+`ViewRoot`, `Action`, `SurfaceHeader`, `ActionBar`, `Column`, `HStack`, `Row`, `Label`, `Text`, `Markdown`, `Heading`,
 `Spacer`, `Divider`, `FooterKeys`, `SelectList`, `Pending`, `TextEdit`, `Card`,
 `Section`, `Tabs`, `TabBar`, `Grid`, `Toggle`, `Switch`, `Scrollable`,
 `Button`, `Badge`, `Banner`, `Actions`, `FormField`, `TextInput`,
@@ -423,14 +423,25 @@ API; the widgets you reach for most:
 Use `from plexi_sdk.ui import Action, ViewRoot` for a scrolling body with named
 actions that stay available while the body scrolls.
 
+`ViewRoot(body, detail=[...])` adds a detail region, such as the task a list row
+opens. The host draws it beside the body when the pane is wide and under the
+body, in the one scrolling column, when narrow. Never read the pane width to
+choose a layout, and set no width: the host picks both. Beside the body each
+region scrolls on its own; keyboard focus and list keys stay with the body, and
+Ctrl+D and Ctrl+U scroll the detail by half a page. An empty `detail` is the
+single column. The component gallery shows it with the `detail` arg.
+
 Widget selection rules:
 
+- **Outlines:** a keyed `ListItem` takes `children=[ListItem(...)]`, and `SelectList(groups=[ListGroup(key, label, items=[...])], key=...)` draws named, non-selectable headers with a count of their top-level items (nested rows are counted by their parent's own "N folded" badge). Keys stay unique at every depth. The host owns folding: Left folds an open parent or moves to its parent, Right unfolds or moves to the first child (`h`/`l` alike), Enter on a parent folds or unfolds it and activates nothing (Enter on a leaf invokes its first action), movement skips folded rows, and a click on the fold mark never activates the row. `folded=True` on an item or group applies only at first appearance; after that the host keeps fold state by key across refreshes. Left, Right, `h` and `l` cannot be list `shortcuts`.
+- **List rows with state:** a keyed `ListItem` takes `status=` (a badge tone, drawn as a mark before the label) and `badges=[ListBadge(text, color)]` (pills after it). The label elides first, then the host drops badges from the right; never build a row from `Row`/`Badge` children.
 - **List + detail navigation:** use `SelectList` (and `SelectList.move_cursor(event, len(items), selected)` in `update()`). Set `on_select="pick"` to receive `UiAction("pick:<idx>")` when a row is clicked. Never reimplement list scrolling or hit-testing by hand.
 - **Tables:** use `DataTable(columns=[...], rows=[...], selected=idx, on_select="row")` (`Table` is an alias). Clicking row `i` dispatches `UiAction("row:<i>")`.
 - **Loading states:** wrap only the region whose fetch is in flight in
   `Pending(active=..., child=..., placeholder=Skeleton(rows=N))`. Placeholder
   is always explicit, sized to the eventual content so nothing jumps. Never
   thread a loading boolean through multiple view branches.
+- **Markdown:** show a markdown string (a task body, a note) with `Markdown(text)`; never parse it into `Text` lines by hand. Images and links draw as plain text.
 - **Text entry:** use `TextInput` (`TextEdit` alias) in the component tree. Never read raw keys for
   text. It is single-line unless `multiline=True`, which makes an editor that
   fills the rest of its column (place it last) and scrolls its own text;
@@ -505,6 +516,10 @@ wherever your tree declares none, and any explicit value you set wins:
   further lines when the pane is narrow.
 - **Main-axis placement.** `Column` and `HStack` take `justify="start"` (the
   default), `"center"`, `"end"` or `"space-between"`.
+- **Filter chips.** A row of `Button(label, on_click, selected=flag)` marks the
+  on chips with the kit's selected look and keeps their `style`; never use
+  `style="primary"` to mean on. Flip the flag in state when `on_click` arrives.
+  There is no toggle-group component: the plugin owns the selection.
 - **Button targets.** Buttons get a comfortable minimum click/touch size, so
   single-glyph buttons (calculator keys, toolbar chips) are never cramped.
 
@@ -530,7 +545,8 @@ CSS name inline.
 Keys arrive in `update(event)` as `KeyEvent`. Key strings are lowercase
 canonical — never match `"Enter"`, `"Escape"`, `"plus"`, `"minus"`, `"equals"`,
 `"slash"`, or `"asterisk"`.
-Command-key chords are host shortcuts and never reach plugins. App shortcuts may
+Command-key chords are host shortcuts and never arrive as `KeyEvent`; Cmd+F
+reaches a view only as its `on_find` action (below). App shortcuts may
 use unmodified keys and the Ctrl, Shift, or Alt modifier fields.
 `event.pressed` is `True` on key-down and `False` on key-up. Track held keys by
 adding on press and removing on release; do not toggle state on every event.
@@ -554,6 +570,20 @@ adding on press and removing on release; do not toggle state on every event.
 
 Convention: Enter = open/confirm. Escape (+ optional Backspace) = exit/cancel.
 Every focused sub-view must be escapable.
+
+A view is drivable by keys alone:
+
+- **Escape leaves a text field.** A focused `TextInput` takes every key; Escape
+  hands the keys back to the view, so list keys work again. An `autofocus` field
+  does not take focus back until it leaves the tree or its `autofocus` goes
+  `False` then `True`. `TextInput(on_cancel="...")` also sends that `UiAction`
+  on the Escape.
+- **Cmd+F is find.** `ViewRoot(on_find="...")` turns Cmd+F in the focused view,
+  including inside its field, into that `UiAction`. A filter field that should
+  regain focus sets `autofocus=False` on `on_cancel` and `True` on `on_find`.
+- **`FooterKeys` documents the view.** As the last child of a `ViewRoot` body
+  it is drawn in the fixed bottom region beside the actions, dropping entries
+  from the end when the pane is narrow. List every key the view answers to.
 
 ## State
 

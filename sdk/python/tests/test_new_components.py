@@ -206,6 +206,7 @@ def test_textedit_to_node_fields() -> None:
         "password": False,
         "autofocus": False,
         "multiline": False,
+        "on_cancel": None,
     }
 
 
@@ -258,6 +259,7 @@ def test_action_bar_to_node_composes_row_of_buttons() -> None:
             "on_click": "save",
             "style": "primary",
             "disabled": False,
+            "selected": False,
         },
         {
             "type": "button",
@@ -265,8 +267,17 @@ def test_action_bar_to_node_composes_row_of_buttons() -> None:
             "on_click": "cancel",
             "style": "ghost",
             "disabled": False,
+            "selected": False,
         },
     ]
+
+
+def test_button_selected_is_carried_and_keeps_its_style() -> None:
+    node = Button("Running", "chip:running", style="secondary", selected=True).to_node()
+
+    assert node["selected"] is True
+    assert node["style"] == "secondary"
+    assert Button("Ready", "chip:ready").to_node()["selected"] is False
 
 
 def test_action_bar_rejects_non_button_actions() -> None:
@@ -527,3 +538,107 @@ def test_select_list_mutes_secondary_and_trailing_and_empty_state_uses_card_chro
     assert desc_nodes[0]["align"] == "center"
 
 
+
+
+def test_list_item_carries_status_and_badges_to_the_wire():
+    from plexi_sdk.ui import ListBadge, ListItem, SelectList
+
+    row = ListItem("1994", "Keyed lists nest", status="accent",
+                   badges=[ListBadge("2h 10m"), ListBadge("p2", "warning")])
+    node = SelectList([row, ListItem("2001", "Plain")], key="tasks").to_node()
+    assert node["items"][0]["status"] == "accent"
+    assert node["items"][0]["badges"] == [
+        {"text": "2h 10m", "color": "neutral"}, {"text": "p2", "color": "warning"},
+    ]
+    assert node["items"][1]["status"] is None and not node["items"][1]["badges"]
+
+
+def test_list_item_refuses_unknown_tone_and_blank_badge_text():
+    import pytest
+    from plexi_sdk.ui import ListBadge, ListItem, SelectList
+
+    for row in (
+        ListItem("a", "A", status="purple"),
+        ListItem("a", "A", badges=[ListBadge("p2", "purple")]),
+        ListItem("a", "A", badges=[ListBadge(" ")]),
+        ListItem("a", "A", badges=["p2"]),
+    ):
+        with pytest.raises(Exception):
+            SelectList([row], key="tasks")
+
+
+def test_nested_items_and_groups_travel_flat_with_parent_and_group_keys():
+    from plexi_sdk.ui import ListGroup, ListItem, SelectList
+
+    node = SelectList(groups=[
+        ListGroup("run", "Running", items=[
+            ListItem("a", "A", children=[ListItem("a1", "A1", children=[ListItem("a1x", "A1x")])]),
+            ListItem("b", "B", folded=True, children=[ListItem("b1", "B1")]),
+        ]),
+        ListGroup("backlog", "Backlog", folded=True, items=[ListItem("e", "E")]),
+    ], key="tasks").to_node()
+    assert [(i["key"], i["parent"], i["group"], i["folded"]) for i in node["items"]] == [
+        ("a", None, "run", False), ("a1", "a", "run", False), ("a1x", "a1", "run", False),
+        ("b", None, "run", True), ("b1", "b", "run", False), ("e", None, "backlog", False),
+    ]
+    assert all("children" not in item for item in node["items"])
+    assert node["groups"] == [
+        {"key": "run", "label": "Running", "folded": False},
+        {"key": "backlog", "label": "Backlog", "folded": True},
+    ]
+    flat = SelectList([ListItem("a", "A")], key="tasks").to_node()
+    assert flat["groups"] == [] and flat["items"][0]["parent"] is None
+
+
+def test_outline_refuses_a_duplicate_key_at_any_depth_naming_it():
+    import pytest
+    from plexi_sdk.ui import ListGroup, ListItem, SelectList
+
+    with pytest.raises(Exception, match="'a1x'"):
+        SelectList([ListItem("a", "A", children=[ListItem("a1x", "A1x")]),
+                    ListItem("c", "C", children=[ListItem("a1x", "Copy")])], key="tasks")
+    with pytest.raises(Exception, match="'g'"):
+        SelectList(groups=[ListGroup("g", "One"), ListGroup("g", "Two")], key="tasks")
+    with pytest.raises(Exception):
+        SelectList([ListItem("a", "A")], groups=[ListGroup("g", "One")], key="tasks")
+
+
+def test_markdown_emits_its_source_text_unchanged():
+    from plexi_sdk.ui import Markdown
+
+    body = "## Scope\n- `ui.py` gains `Markdown`\n- [ ] Native fixture"
+    assert Markdown(body).to_node() == {"type": "markdown", "text": body}
+
+
+def test_view_root_detail_travels_beside_body_and_is_optional():
+    from plexi_sdk._adapter import _encode_uitree as encode_ui_tree
+    from plexi_sdk._v3_delta import child_refs
+    from plexi_sdk.ui import Text, ViewRoot
+
+    plain = ViewRoot([Text("body")], key="board").to_node()
+    assert plain["detail"] == []
+    with pytest.raises(TypeError, match="ViewRoot detail"):
+        ViewRoot([Text("body")], detail=[object()], key="board")
+
+    tree = encode_ui_tree(ViewRoot([Text("list")], detail=[Text("task"), Text("more")], key="board"))
+    root = next(node for node in tree["nodes"] if node["id"] == tree["root"])["data"]
+    texts = {node["id"]: node["data"]["text"] for node in tree["nodes"] if node["data"].get("type") == "text"}
+    assert [texts[i] for i in root["body"]] == ["list"]
+    assert [texts[i] for i in root["detail"]] == ["task", "more"]
+    assert child_refs(root) == [*root["body"], *root["detail"]]
+
+
+def test_text_input_on_cancel_travels_and_defaults_to_none():
+    from plexi_sdk.ui import TextInput
+
+    assert TextInput("q", autofocus=True, on_cancel="leave").to_node()["on_cancel"] == "leave"
+    assert TextInput("q").to_node()["on_cancel"] is None
+
+
+def test_view_root_on_find_travels_and_is_optional():
+    from plexi_sdk.ui import Text, ViewRoot
+
+    assert ViewRoot([Text("body")], key="board").to_node()["on_find"] is None
+    assert ViewRoot([Text("body")], key="board", on_find="find").to_node()["on_find"] == "find"
+    with pytest.raises(ValueError, match="on_find"):
+        ViewRoot([Text("body")], key="board", on_find=" ")

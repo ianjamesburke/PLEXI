@@ -17,7 +17,7 @@ Usage::
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace as _replace
 from collections.abc import Sequence
 from typing import Any, Literal, TypeAlias
 
@@ -216,6 +216,19 @@ class ViewRoot(Component):
     Pass the stable `key`, optional `title` and `subtitle`, and `actions` by
     keyword. The host preserves the action names as available space changes.
 
+    `detail` is a second region, such as the task a list row opens. The host
+    draws it beside the body when the pane is wide and under the body in one
+    scrolling column when narrow; beside the body each region scrolls on its
+    own. Keyboard focus and list keys stay with the body, and Ctrl+D and
+    Ctrl+U scroll the detail by half a page. Authors set no width and read no
+    pane width. An empty `detail` leaves the single column.
+
+    `on_find` names the `UiAction` Cmd+F sends while the view is focused, even
+    from inside a text field; without it Cmd+F does nothing in the view.
+    A `FooterKeys` as the last `body` child is drawn in the fixed bottom region
+    beside the actions, not in the scroll, and drops entries from the end when
+    the pane is narrow.
+
     Import both types with `from plexi_sdk.ui import Action, ViewRoot`.
     """
 
@@ -226,9 +239,13 @@ class ViewRoot(Component):
         key: str,
         title: str | None = None,
         subtitle: str | None = None,
+        detail: list[Component] | None = None,
         actions: tuple[Action, ...] | list[Action] = (),
+        on_find: str | None = None,
     ) -> None:
         _validate_component_list(body, "ViewRoot")
+        detail = [] if detail is None else detail
+        _validate_component_list(detail, "ViewRoot detail")
         if not isinstance(key, str) or not key.strip():
             raise ValueError("ViewRoot key must be a nonblank string")
         if any(not isinstance(action, Action) for action in actions):
@@ -237,7 +254,11 @@ class ViewRoot(Component):
         self.key = key
         self.title = title
         self.subtitle = subtitle
+        self.detail = detail
         self.actions = actions
+        if on_find is not None and (not isinstance(on_find, str) or not on_find.strip()):
+            raise ValueError("ViewRoot on_find must be a nonblank handler ID")
+        self.on_find = on_find
 
     def to_node(self) -> dict:
         return {
@@ -245,7 +266,9 @@ class ViewRoot(Component):
             "title": self.title,
             "subtitle": self.subtitle,
             "body": [child for component in self.body if (child := component.to_node()) is not None],
+            "detail": [child for component in self.detail if (child := component.to_node()) is not None],
             "actions": [asdict(action) for action in self.actions],
+            "on_find": self.on_find,
         }
 
 
@@ -659,6 +682,22 @@ class Text(Component):
 
 
 @dataclass
+class Markdown(Component):
+    """A markdown string the host draws in the kit's typography.
+
+    Headings, paragraphs, bullet and numbered lists, task items, emphasis,
+    inline code and fenced code blocks. Inert: images draw their alt text and
+    links their text, with nothing loaded or opened; raw HTML draws as text.
+    The host refuses a tree whose markdown is over 64 KiB.
+    """
+
+    text: str = ""
+
+    def to_node(self) -> dict:
+        return {"type": "markdown", "text": self.text}
+
+
+@dataclass
 class Spacer(Component):
     """Fixed or flex gap.
 
@@ -716,7 +755,11 @@ class Badge(Component):
 
 @dataclass
 class FooterKeys(Component):
-    """Bottom-pinned keybinding hint bar."""
+    """Bottom-pinned keybinding hint bar.
+
+    As the last `body` child of a `ViewRoot` it is drawn in the view's fixed
+    bottom region beside the actions, so it never scrolls away.
+    """
 
     shortcuts: list[tuple[Any, str]] = field(default_factory=list)
     divider: bool = True
@@ -747,12 +790,19 @@ class FooterKeys(Component):
 
 @dataclass
 class Button(Component):
-    """Interactive button dispatching ``UiAction(on_click)`` when activated."""
+    """Interactive button dispatching ``UiAction(on_click)`` when activated.
+
+    ``selected=True`` draws the button as the active member of a group, for a
+    row of filter chips where the on ones read as on. It keeps the button's
+    ``style`` and never takes the Primary look. The plugin owns the selection:
+    flip the flag in state when ``on_click`` arrives.
+    """
 
     label: str
     on_click: str = ""
     style: str = "secondary"
     disabled: bool = False
+    selected: bool = False
 
     def to_node(self) -> dict:
         return {
@@ -761,6 +811,7 @@ class Button(Component):
             "on_click": self.on_click,
             "style": self.style,
             "disabled": self.disabled,
+            "selected": self.selected,
         }
 
 
@@ -816,6 +867,11 @@ class TextInput(Component):
     ``on_submit``, Shift+Enter inserts a newline, and the field fills the space
     left in its column, scrolling its own text. Place it last in its column.
     A multiline input cannot be a password field.
+
+    Escape in the focused field leaves it, so the view's keys work again. An
+    ``autofocus`` field does not take focus back until it leaves the tree or
+    its ``autofocus`` goes ``False`` then ``True``. ``on_cancel`` also sends
+    ``UiAction(on_cancel)`` on that Escape.
     """
 
     def __init__(
@@ -829,6 +885,7 @@ class TextInput(Component):
         *,
         autofocus: bool = False,
         multiline: bool = False,
+        on_cancel: str = "",
         node_id: str = "",
     ) -> None:
         if multiline and password:
@@ -843,6 +900,7 @@ class TextInput(Component):
         self.password = bool(password)
         self.autofocus = bool(autofocus)
         self.multiline = bool(multiline)
+        self.on_cancel = on_cancel
 
     def to_node(self) -> dict:
         return {
@@ -854,6 +912,7 @@ class TextInput(Component):
             "password": self.password,
             "autofocus": self.autofocus,
             "multiline": self.multiline,
+            "on_cancel": self.on_cancel or None,
         }
 
 
@@ -1127,25 +1186,65 @@ class DateTimePicker(Component):
 
 
 @dataclass(frozen=True)
+class ListBadge:
+    """A short trailing label on a ``ListItem`` row, drawn as a pill in ``color``."""
+
+    text: str
+    color: BadgeColor = "neutral"
+
+
+@dataclass(frozen=True)
 class ListItem:
     """A keyed item with a label, optional detail, and named actions.
 
     The first action is the default activation. Keys are opaque, nonblank,
     and unique within a list. Keep the key when an item moves or changes label.
+
+    ``status`` is a ``BadgeColor`` drawn as a mark before the label. ``badges``
+    are ``ListBadge`` pills drawn after it, in order. The label elides first;
+    when the row is still too narrow the host drops badges from the right.
+
+    ``children`` are ``ListItem`` rows drawn indented beneath this one. Keys
+    are unique across every depth. ``folded`` folds the item the first time it
+    appears; after that the host owns folding (Left/Right, ``h``/``l``, Enter,
+    the fold mark) and keeps it by key across refreshes.
     """
 
     key: str
     label: str
     detail: str | None = None
     actions: tuple[Action, ...] | list[Action] = ()
+    status: BadgeColor | None = None
+    badges: tuple[ListBadge, ...] | list[ListBadge] = ()
+    children: tuple["ListItem", ...] | list["ListItem"] = ()
+    folded: bool = False
+
+
+@dataclass(frozen=True)
+class ListGroup:
+    """A named, non-selectable header over ``items`` in a keyed ``SelectList``.
+
+    The host draws the label with a count of the group's top-level items (the
+    ones with no parent) and folds the group like a parent item; ``folded``
+    applies at first appearance only.
+    """
+
+    key: str
+    label: str
+    items: tuple[ListItem, ...] | list[ListItem] = ()
+    folded: bool = False
 
 
 class SelectList(Component):
     """Scrollable, selectable list view with keyboard and click navigation.
 
     Pass ``ListItem`` values with a stable list ``key`` to let the host own
-    selection and keyboard movement. ``initial_selection`` seeds a new list.
-    Clicking a row selects it. Enter on a row invokes its first action.
+    selection and keyboard movement. Items nest through ``ListItem.children``;
+    pass ``groups=[ListGroup(...)]`` instead of ``items`` to draw them under
+    named headers. Left/Right and ``h``/``l`` fold and unfold, and are not
+    available as ``shortcuts``. ``initial_selection`` seeds a new list.
+    Clicking a row selects it. Enter on a row with children folds or unfolds
+    it; Enter on any other row invokes its first action.
     ``on_selection_change`` receives a ``UiValueChange`` with the selected
     item key as its value (empty when cleared). Activating a named item
     action separately delivers ``UiAction`` with ``node_key``, ``item_key``,
@@ -1168,7 +1267,7 @@ class SelectList(Component):
 
     def __init__(
         self,
-        items: list[Any],
+        items: list[Any] | None = None,
         selected_idx: int = 0,
         scroll_height: float = 0,
         *,
@@ -1178,7 +1277,15 @@ class SelectList(Component):
         initial_selection: str | None = None,
         on_selection_change: str | None = None,
         shortcuts: dict[str, str] | None = None,
+        groups: list[ListGroup] | None = None,
     ) -> None:
+        if groups is not None:
+            if items is not None:
+                raise _InvalidSelectListError("SelectList takes items or groups, not both")
+            if not isinstance(groups, list) or any(not isinstance(group, ListGroup) for group in groups):
+                raise _InvalidSelectListError("SelectList groups must be a list of ListGroup")
+            items = [item for group in groups for item in group.items]
+        self.groups = groups
         if not isinstance(items, list):
             raise TypeError(
                 f"SelectList items must be a list, got {type(items).__name__}."
@@ -1192,7 +1299,7 @@ class SelectList(Component):
         self.initial_selection = initial_selection
         self.on_selection_change = on_selection_change
         self.shortcuts = shortcuts if shortcuts is not None else {}
-        if key is not None or any(isinstance(item, ListItem) for item in items):
+        if key is not None or groups is not None or any(isinstance(item, ListItem) for item in items):
             if not isinstance(key, str) or not key.strip():
                 raise _InvalidSelectListError("SelectList requires a nonblank list key")
             if on_select is not None or selected is not None or selected_idx != 0 or scroll_height != 0:
@@ -1230,11 +1337,41 @@ class SelectList(Component):
         self.selected_idx = int(resolved_sel) if resolved_sel is not None else 0
         self.on_select = on_select
 
+    def _outline(self) -> list[tuple[ListItem, str | None, str | None]]:
+        """Every item, depth first, with its parent key and group key."""
+        rows: list[tuple[ListItem, str | None, str | None]] = []
+
+        def walk(items: Any, parent: str | None, group: str | None) -> None:
+            if not isinstance(items, (tuple, list)):
+                raise _InvalidSelectListError("ListItem children must be a list of ListItem")
+            for item in items:
+                if not isinstance(item, ListItem):
+                    raise _InvalidSelectListError("Keyed SelectList items must be ListItem instances")
+                rows.append((item, parent, group))
+                walk(item.children, item.key, group)
+
+        if self.groups is None:
+            walk(self.items, None, None)
+        else:
+            group_keys = set()
+            for group in self.groups:
+                if not isinstance(group.key, str) or not group.key.strip():
+                    raise _InvalidSelectListError("ListGroup requires a nonblank key")
+                if group.key in group_keys:
+                    raise _InvalidSelectListError(f"SelectList has duplicate group key {group.key!r}")
+                group_keys.add(group.key)
+                if not isinstance(group.label, str) or not group.label.strip():
+                    raise _InvalidSelectListError(f"ListGroup {group.key!r} requires a nonblank label")
+                if not isinstance(group.folded, bool):
+                    raise _InvalidSelectListError("ListGroup folded must be a boolean")
+                walk(group.items, None, group.key)
+        return rows
+
     def _validate_keyed_items(self) -> None:
         keys = set()
-        for item in self.items:
-            if not isinstance(item, ListItem):
-                raise _InvalidSelectListError("Keyed SelectList items must be ListItem instances")
+        for item, _parent, _group in self._outline():
+            if not isinstance(item.folded, bool):
+                raise _InvalidSelectListError("ListItem folded must be a boolean")
             if not isinstance(item.key, str) or not item.key.strip():
                 raise _InvalidSelectListError("ListItem requires a nonblank key")
             if item.key in keys:
@@ -1246,6 +1383,14 @@ class SelectList(Component):
                 raise _InvalidSelectListError("ListItem detail must be text")
             if not isinstance(item.actions, (tuple, list)) or any(not isinstance(action, Action) for action in item.actions):
                 raise _InvalidSelectListError("ListItem actions must contain Action instances")
+            if item.status is not None:
+                _validate_badge_color(item.status, widget="ListItem status")
+            if not isinstance(item.badges, (tuple, list)) or any(not isinstance(badge, ListBadge) for badge in item.badges):
+                raise _InvalidSelectListError("ListItem badges must contain ListBadge instances")
+            for badge in item.badges:
+                if not isinstance(badge.text, str) or not badge.text.strip():
+                    raise _InvalidSelectListError("ListBadge requires nonblank text")
+                _validate_badge_color(badge.color, widget="ListBadge")
 
     def handle_key(self, event_or_key: Any, count: int | None = None, selected: int = 0) -> Any:
         """Move selection for ``j``/``k``/``up``/``down``/``g``/``G``/``home``/``end``.
@@ -1268,10 +1413,19 @@ class SelectList(Component):
     def to_node(self) -> dict:
         if self.key is not None:
             self._validate_keyed_items()
+            items = []
+            for item, parent, group in self._outline():
+                fields = asdict(_replace(item, children=()))
+                del fields["children"]
+                items.append({**fields, "parent": parent, "group": group})
             return {
                 "type": "keyed_select_list",
                 "_declared_list_key": self.key,
-                "items": [asdict(item) for item in self.items],
+                "items": items,
+                "groups": [
+                    {"key": group.key, "label": group.label, "folded": group.folded}
+                    for group in self.groups or []
+                ],
                 "initial_selection": self.initial_selection,
                 "on_selection_change": self.on_selection_change,
                 "shortcuts": list(self.shortcuts.items()),
@@ -2013,13 +2167,13 @@ __all__ = [
     # Layout containers
     "Column", "HStack", "Row", "Card", "Scrollable", "Grid",
     # Chrome & typography
-    "SurfaceHeader", "Section", "Heading", "Label", "Text", "Spacer", "Divider",
+    "SurfaceHeader", "Section", "Heading", "Label", "Text", "Markdown", "Spacer", "Divider",
     "Badge", "FooterKeys",
     # Buttons & form controls
     "Button", "Actions", "ActionBar", "TextInput", "TextEdit", "FormField",
     "Checkbox", "Toggle", "Switch", "Radio", "Slider", "Select", "DateTimePicker",
     # Lists, navigation & tables
-    "SelectList", "ListItem", "Breadcrumb", "Tabs", "TabBar", "Pagination",
+    "SelectList", "ListItem", "ListBadge", "ListGroup", "Breadcrumb", "Tabs", "TabBar", "Pagination",
     "DataTable", "Table",
     # Feedback & status
     "Banner", "ProgressBar", "Progress", "Spinner", "Skeleton", "Pending",

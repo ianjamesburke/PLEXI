@@ -27,6 +27,11 @@ pub(crate) fn action_args(
     Ok(args)
 }
 
+/// The most bytes a `Markdown` node may carry. Unlike a `Text` label, whose
+/// galley egui caches, markdown is parsed again on every frame it is drawn,
+/// so its size is bounded where the tree is admitted.
+pub(crate) const MAX_MARKDOWN_BYTES: usize = crate::host::guest_text::MAX_BLOCK_BYTES;
+
 pub(crate) fn admit(tree: &UiTree) -> Result<(), String> {
     let result = validate(tree);
     if let Err(reason) = &result {
@@ -55,9 +60,20 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 node.id
             ));
         }
+        if let UiNodeData::Markdown(markdown) = &node.data {
+            if markdown.text.len() > MAX_MARKDOWN_BYTES {
+                return Err(format!(
+                    "Markdown text is {} bytes; a Markdown node carries at most {MAX_MARKDOWN_BYTES}",
+                    markdown.text.len()
+                ));
+            }
+        }
         if let UiNodeData::TextInput(input) = &node.data {
             if input.multiline && input.password {
                 return Err("TextInput cannot be both multiline and password".into());
+            }
+            if input.on_cancel.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err("TextInput on_cancel must be a nonblank handler ID".into());
             }
         }
         if let UiNodeData::ViewRoot(root) = &node.data {
@@ -65,6 +81,9 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 return Err("ViewRoot must be the tree root and have a nonblank key".into());
             }
             validate_actions(&root.actions, "ViewRoot")?;
+            if root.on_find.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err("ViewRoot on_find must be a nonblank handler ID".into());
+            }
         }
         if let UiNodeData::SelectList(list) = &node.data {
             if node.key.trim().is_empty() || !list_keys.insert(node.key.as_str()) {
@@ -98,8 +117,12 @@ fn validate(tree: &UiTree) -> Result<(), String> {
                 if item.label.trim().is_empty() {
                     return Err("ListItem requires a nonblank label".into());
                 }
+                if item.badges.iter().any(|badge| badge.text.trim().is_empty()) {
+                    return Err("ListItem badges require nonblank text".into());
+                }
                 validate_actions(&item.actions, "ListItem")?;
             }
+            super::outline::validate(list)?;
         }
     }
     validate_acyclic(&nodes)?;
@@ -160,9 +183,9 @@ fn validate_acyclic(nodes: &HashMap<u32, &types::IndexedNode>) -> Result<(), Str
             continue;
         };
         entry.insert(Visit::Active);
-        stack.push((start, children(&nodes[&start].data).iter()));
+        stack.push((start, children(&nodes[&start].data).into_owned().into_iter()));
         while let Some((id, edges)) = stack.last_mut() {
-            let Some(&child) = edges.next() else {
+            let Some(child) = edges.next() else {
                 visited.insert(*id, Visit::Done);
                 stack.pop();
                 continue;
@@ -174,7 +197,7 @@ fn validate_acyclic(nodes: &HashMap<u32, &types::IndexedNode>) -> Result<(), Str
                 Entry::Occupied(_) => {}
                 Entry::Vacant(entry) => {
                     entry.insert(Visit::Active);
-                    stack.push((child, children(&nodes[&child].data).iter()));
+                    stack.push((child, children(&nodes[&child].data).into_owned().into_iter()));
                 }
             }
         }

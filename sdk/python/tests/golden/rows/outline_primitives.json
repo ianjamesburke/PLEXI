@@ -1,0 +1,164 @@
+{
+  "nodes": [
+    {
+      "data": {
+        "actions": [
+          {
+            "id": "open-selected",
+            "label": "Open",
+            "selected_list": "tasks",
+            "selected_only": false,
+            "unavailable_reason": null
+          }
+        ],
+        "body": [
+          1,
+          4,
+          5
+        ],
+        "detail": [
+          6
+        ],
+        "on_find": "find",
+        "subtitle": "Outline",
+        "title": "Board",
+        "type": "view_root"
+      },
+      "id": 0,
+      "key": "board"
+    },
+    {
+      "data": {
+        "align": "center",
+        "children": [
+          2,
+          3
+        ],
+        "grow": false,
+        "justify": "start",
+        "type": "Row"
+      },
+      "id": 1,
+      "key": "board/0"
+    },
+    {
+      "data": {
+        "disabled": false,
+        "label": "Ready",
+        "on_click": "chip:ready",
+        "selected": true,
+        "style": "secondary",
+        "type": "Button"
+      },
+      "id": 2,
+      "key": "board/0/0"
+    },
+    {
+      "data": {
+        "disabled": false,
+        "label": "Blocked",
+        "on_click": "chip:blocked",
+        "selected": false,
+        "style": "secondary",
+        "type": "Button"
+      },
+      "id": 3,
+      "key": "board/0/1"
+    },
+    {
+      "data": {
+        "autofocus": true,
+        "multiline": false,
+        "on_cancel": "leave-filter",
+        "on_change": "filter",
+        "on_submit": "filter",
+        "password": false,
+        "placeholder": "Filter",
+        "type": "TextInput",
+        "value": ""
+      },
+      "id": 4,
+      "key": "board/1"
+    },
+    {
+      "data": {
+        "groups": [
+          {
+            "folded": false,
+            "key": "run",
+            "label": "Running"
+          },
+          {
+            "folded": true,
+            "key": "later",
+            "label": "Later"
+          }
+        ],
+        "initial_selection": "a",
+        "items": [
+          {
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open",
+                "selected_list": null,
+                "selected_only": false,
+                "unavailable_reason": null
+              },
+              {
+                "id": "done",
+                "label": "Done",
+                "selected_list": null,
+                "selected_only": true,
+                "unavailable_reason": null
+              }
+            ],
+            "badges": [
+              {
+                "color": "warning",
+                "text": "p2"
+              }
+            ],
+            "detail": "detail",
+            "folded": true,
+            "group": "run",
+            "key": "a",
+            "label": "Task A",
+            "parent": null,
+            "status": "accent"
+          },
+          {
+            "actions": [],
+            "badges": [],
+            "detail": null,
+            "folded": false,
+            "group": "run",
+            "key": "a1",
+            "label": "Task A1",
+            "parent": "a",
+            "status": null
+          }
+        ],
+        "on_selection_change": "select",
+        "shortcuts": [
+          [
+            "x",
+            "done"
+          ]
+        ],
+        "type": "select_list"
+      },
+      "id": 5,
+      "key": "tasks"
+    },
+    {
+      "data": {
+        "text": "# Task A\n\nBody",
+        "type": "markdown"
+      },
+      "id": 6,
+      "key": "board/detail/0"
+    }
+  ],
+  "root": 0
+}

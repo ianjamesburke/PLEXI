@@ -1,0 +1,40 @@
+# Stint 1996: below the split width the detail sits under the body in the one
+# scrolling column. The short board (one parent and one child per group) ends
+# well inside a 360x640 pane, so one screenshot shows the end of the body, the
+# start of the detail and the named actions still pinned at the bottom. The
+# same view on the CPython-WASM runtime (node-click-probe) and the native WASM
+# runtime (counter).
+sizes = [[360.0, 640.0]]
+themes = ["plexi-night", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["task-board-short"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-stacked-py.png"
+
+[[steps]]
+close = "py"
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["task-board-short"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "native", tree_contains = "Stint 1996: ViewRoot detail region", layout_valid = true, layout_surfaces = ["titlebar", "view_root"] }
+
+[[steps]]
+shot = "view-root-detail-stacked-native.png"

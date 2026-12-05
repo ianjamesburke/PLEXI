@@ -1,0 +1,28 @@
+# Stint 1997: a plugin Button takes `selected`, drawn with the kit's selected
+# look and never as Primary. The same chip row on the CPython-WASM runtime
+# (node-click-probe) and the native WASM runtime (counter), in every theme.
+sizes = [[800.0, 400.0], [320.0, 300.0]]
+themes = ["plexi-night", "plexi-dusk", "plexi-dawn", "plexi-day"]
+experiments = ["wasm_apps"]
+suite = true
+
+[[steps]]
+open = { kind = "process", path = "plugins/dev/node-click-probe", as = "py", args = ["chips"] }
+
+[[steps]]
+open = { kind = "wasm", path = "tests/wasm-fixtures/counter.wasm", as = "native", args = ["chips"] }
+
+[[steps]]
+wait_view_frame = { target = "py", timeout_s = 30.0 }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "py", tree_contains = "Chips: Running,Blocked" }
+
+[[steps]]
+assert = { target = "native", tree_contains = "Chips: Running,Blocked", layout_valid = true, layout_surfaces = ["titlebar"] }
+
+[[steps]]
+shot = "button-selected-chips.png"

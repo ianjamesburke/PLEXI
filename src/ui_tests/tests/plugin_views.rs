@@ -727,7 +727,8 @@ fn keyed_list_node_click_selects_and_enter_activates() {
         h.harness().key_press(egui::Key::D);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        // Removing the selected row selects the row that took its place.
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         let refused = click(&mut h);
         assert_eq!(refused["delivered"], false);
         assert!(refused["error"].as_str().unwrap().contains("stale"));
@@ -767,7 +768,7 @@ fn keyed_list_keyboard_selection_action_and_refused_update_match_both_runtimes()
         h.harness().key_press(egui::Key::D);
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(h.pane_has_label(pane, "Activations: /b"));
     }
 }
@@ -946,8 +947,10 @@ fn keyed_list_fix_round_uses_the_literal_declared_list_key() {
     }
 }
 
+/// Removing the selected row selects the row that took its place, so Enter
+/// acts on that neighbour and never on the removed key.
 #[test]
-fn keyed_list_fix_round_requires_navigation_after_removal() {
+fn keyed_list_fix_round_selects_the_neighbour_after_removal() {
     for native in [true, false] {
         let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
         let pane = keyed_list_fixture(&mut h, native, "normal");
@@ -959,16 +962,11 @@ fn keyed_list_fix_round_requires_navigation_after_removal() {
             h.step();
             wait_for_keyed_list_label(&mut h, pane, label);
         }
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
-        h.harness().key_press(egui::Key::Enter);
-        h.step();
-        h.harness().key_press(egui::Key::ArrowDown);
-        h.step();
-        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(h.pane_has_label(pane, "Activations: "));
         h.harness().key_press(egui::Key::Enter);
         h.step();
-        wait_for_keyed_list_label(&mut h, pane, "Activations: /a");
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /c");
     }
 }
 
@@ -1045,7 +1043,7 @@ fn keyed_list_fix_round_refuses_action_after_selection_callback_removes_item() {
         ));
         h.step();
         wait_for_keyed_list_label(&mut h, pane, "Inventory: remove");
-        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: c");
         assert!(
             capture.lines().iter().any(|line| line.contains("stale or unavailable list action")),
             "expected a target refusal from native={native}",
@@ -1084,6 +1082,327 @@ fn screenshot_keyed_select_list_at_normal_and_narrow_width() {
         assert_layout_surface(&mut h, "list");
         h.save_screenshot(&evidence_png!(&format!("_{width}x{height}")))
             .expect("keyed select list screenshot");
+    }
+}
+
+/// Pane state for the outline fixture's rows and group headers, read as the
+/// JSON `plexi pane state` prints, keyed by label.
+fn outline_state(h: &PlexiUiHarness, pane: u64) -> std::collections::HashMap<String, serde_json::Value> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state()
+            .nodes
+            .iter()
+            .map(|node| serde_json::to_value(node).expect("pane state node serializes"))
+            .filter(|node| matches!(node["role"].as_str(), Some("list_item" | "list_group")))
+            .filter_map(|node| Some((node["label"].as_str()?.to_owned(), node)))
+            .collect()
+    })
+}
+
+fn press_outline_key(h: &mut PlexiUiHarness, pane: u64, key: egui::Key, label: &str) {
+    h.harness().key_press(key);
+    h.step();
+    wait_for_keyed_list_label(h, pane, label);
+}
+
+fn wait_for_outline_row(h: &mut PlexiUiHarness, pane: u64, label: &str, shown: bool) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while h.pane_has_label(pane, label) != shown {
+        assert!(Instant::now() < deadline, "row {label:?} never became shown={shown}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `plexi pane click --node` on `reference`, returning its JSON reply.
+fn click_outline_ref(h: &mut PlexiUiHarness, pane: u64, reference: &str) -> serde_json::Value {
+    let response = crate::testing::reply::expect("outline-node-click");
+    h.with_app_mut(|app| {
+        app.handle_pane_ipc_request(
+            crate::broker::caller::RequestOrigin::HostSystem,
+            plexi_protocol::HostRequest::ClickPaneNode {
+                pane_id: pane,
+                node_ref: reference.to_owned(),
+                response_file: Some(response.clone()),
+            },
+        );
+    });
+    crate::testing::reply::json(&response)
+}
+
+/// The ref of the fold toggle on the row labelled `label`.
+fn fold_ref(h: &PlexiUiHarness, pane: u64, label: &str) -> String {
+    h.with_app(|app| {
+        let state = app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state();
+        let row = state
+            .nodes
+            .iter()
+            .find(|node| node.role == "list_item" && node.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no row {label:?}"));
+        state
+            .nodes
+            .iter()
+            .find(|node| row.children.contains(&node.id) && node.role == "disclosure")
+            .and_then(|node| node.r#ref.clone())
+            .unwrap_or_else(|| panic!("row {label:?} has no fold toggle ref"))
+    })
+}
+
+#[test]
+fn outline_first_appearance_folds_and_reports_depth_folded_and_group_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+        for (label, shown) in [
+            ("Task A", true), ("Task A1", true), ("Task A1x", true), ("Task B", true),
+            ("Task B1", false), ("Task C", true), ("Task E", false),
+        ] {
+            assert_eq!(h.pane_has_label(pane, label), shown, "{label} native={native}");
+        }
+        let state = outline_state(&h, pane);
+        let row = |label: &str| &state[label];
+        assert_eq!(row("Task A")["depth"], 0, "native={native}");
+        assert_eq!(row("Task A1")["depth"], 1);
+        assert_eq!(row("Task A1x")["depth"], 2);
+        assert_eq!(row("Task A")["folded"], false);
+        assert_eq!(row("Task B")["folded"], true, "an item folded at first appearance");
+        assert_eq!(row("Task B")["hides"], 1, "a folded parent says how many rows it hides");
+        assert_eq!(row("Task B1")["hidden"], true);
+        assert!(row("Task B1").get("ref").is_none(), "a hidden row has no ref");
+        assert!(row("Task A1x").get("folded").is_none(), "a leaf has no fold state");
+        assert_eq!(row("Task A1x")["group"], "running");
+        assert_eq!(row("Task C")["group"], "next");
+        assert_eq!(row("Backlog")["folded"], true, "a group folded at first appearance");
+        assert_eq!(row("Backlog")["value"], "1");
+        assert_eq!(row("Running")["value"], "2", "top-level items only");
+        assert_eq!(row("Running")["folded"], false);
+        assert_eq!(row("Task E")["hidden"], true);
+    }
+}
+
+#[test]
+fn outline_folding_hides_descendants_and_movement_skips_them_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", false);
+        assert!(h.pane_has_label(pane, "Selection: a1"), "Left folds an open parent in place");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a2");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+        h.harness().key_press(egui::Key::ArrowRight);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        assert!(h.pane_has_label(pane, "Selection: b"), "Right unfolds a folded parent in place");
+        press_outline_key(&mut h, pane, egui::Key::ArrowRight, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::ArrowLeft, "Selection: b");
+        h.harness().key_press(egui::Key::H);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", false);
+        h.harness().key_press(egui::Key::L);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        press_outline_key(&mut h, pane, egui::Key::L, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::H, "Selection: b");
+        press_outline_key(&mut h, pane, egui::Key::End, "Selection: d");
+        press_outline_key(&mut h, pane, egui::Key::K, "Selection: c");
+        press_outline_key(&mut h, pane, egui::Key::K, "Selection: b1");
+        press_outline_key(&mut h, pane, egui::Key::Home, "Selection: a");
+        // Ian's ruling (stint 2033): Enter on a row with children toggles its
+        // fold and activates nothing; Enter on a leaf activates it.
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A2", false);
+        assert!(!h.pane_has_label(pane, "Task A1"), "Enter folds an open parent");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A2", true);
+        assert!(h.pane_has_label(pane, "Selection: a"), "folding by Enter keeps the selection");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a1");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", true);
+        assert!(h.pane_has_label(pane, "Activations: "), "native={native}: a parent never activates on Enter");
+        press_outline_key(&mut h, pane, egui::Key::J, "Selection: a1x");
+        h.harness().key_press(egui::Key::Enter);
+        h.step();
+        wait_for_keyed_list_label(&mut h, pane, "Activations: /a1x");
+        assert!(!h.pane_has_label(pane, "Activations: unexpected raw key"), "native={native}");
+    }
+}
+
+#[test]
+fn outline_refresh_that_reorders_or_removes_rows_keeps_fold_and_selection_by_key() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task A1x", false);
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a2");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+        h.harness().key_press(egui::Key::ArrowRight);
+        h.step();
+        wait_for_outline_row(&mut h, pane, "Task B1", true);
+        press_outline_key(&mut h, pane, egui::Key::ArrowUp, "Selection: a2");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 4");
+
+        press_outline_key(&mut h, pane, egui::Key::S, "Inventory: outline-reorder");
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Task A2"], "native={native}");
+        assert!(h.pane_has_label(pane, "Selection: a2"));
+        assert!(h.pane_has_label(pane, "Changes: 4"), "a reorder delivers no selection change");
+        assert!(!h.pane_has_label(pane, "Task A1x"), "the folded item stays folded");
+        assert!(h.pane_has_label(pane, "Task B1"), "an unfolded first-appearance fold stays open");
+        assert!(!h.pane_has_label(pane, "Task E"), "the folded group stays folded");
+        // Reordered, A's children run A2 then A1: movement follows the new order.
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+
+        press_outline_key(&mut h, pane, egui::Key::D, "Inventory: outline-remove");
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), ["Task A1"], "native={native}");
+        assert!(!h.pane_has_label(pane, "Task A1x"));
+        assert!(!h.pane_has_label(pane, "Task A2"));
+        assert!(h.pane_has_label(pane, "Task B1"));
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: b");
+    }
+}
+
+#[test]
+fn outline_selection_inside_a_fold_moves_to_the_visible_ancestor_once_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
+        press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1x");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 2");
+
+        // Folding A hides A1 and A1x: selection lands on A, the nearest
+        // visible ancestor, and the guest hears about it once.
+        let fold_a = fold_ref(&h, pane, "Task A");
+        assert_eq!(click_outline_ref(&mut h, pane, &fold_a), serde_json::json!({"ok": true}));
+        wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        wait_for_outline_row(&mut h, pane, "Task A1", false);
+        h.run_steps(5);
+        assert!(h.pane_has_label(pane, "Changes: 3"), "exactly one selection change, native={native}");
+        assert_eq!(selected_list_rows(&h, pane), ["Task A"]);
+        assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+        let stale = click_outline_ref(&mut h, pane, &fold_a);
+        assert_eq!(stale["delivered"], false, "a fold ref read before the fold is stale");
+        assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+        assert!(h.pane_has_label(pane, "Activations: "), "folding never activates");
+
+        // The same toggle unfolds, and selection stays where it is.
+        let unfold_a = fold_ref(&h, pane, "Task A");
+        assert_eq!(click_outline_ref(&mut h, pane, &unfold_a), serde_json::json!({"ok": true}));
+        wait_for_outline_row(&mut h, pane, "Task A1x", true);
+        h.run_steps(3);
+        assert!(h.pane_has_label(pane, "Changes: 3"));
+
+        // A group header folds by its own ref. Its rows have no visible
+        // ancestor, so the selection inside it clears, once.
+        press_outline_key(&mut h, pane, egui::Key::End, "Selection: d");
+        wait_for_keyed_list_label(&mut h, pane, "Changes: 4");
+        let group = outline_state(&h, pane)["Up next"]["ref"]
+            .as_str()
+            .expect("group header ref")
+            .to_owned();
+        assert_eq!(click_outline_ref(&mut h, pane, &group), serde_json::json!({"ok": true}));
+        wait_for_outline_row(&mut h, pane, "Task D", false);
+        wait_for_keyed_list_label(&mut h, pane, "Selection: ");
+        h.run_steps(5);
+        assert!(h.pane_has_label(pane, "Changes: 5"), "native={native}");
+        assert!(selected_list_rows(&h, pane).is_empty());
+    }
+}
+
+#[test]
+fn outline_duplicate_nested_key_is_refused_naming_the_key_in_both_runtimes() {
+    for native in [true, false] {
+        let capture = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+        h.harness().key_press(egui::Key::M);
+        h.step();
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        while !capture
+            .lines()
+            .iter()
+            .any(|line| line.contains("duplicate item key") && line.contains("a1x"))
+        {
+            assert!(Instant::now() < deadline, "the nested duplicate was never refused, native={native}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.pane_has_label(pane, "Inventory: outline"), "the last good outline stays");
+    }
+}
+
+#[test]
+fn screenshot_outline_folded_and_unfolded_at_two_sizes() {
+    for (width, height) in [(800.0, 600.0), (320.0, 240.0)] {
+        for native in [true, false] {
+            let mut h = PlexiUiHarness::new_sized(width, height);
+            let pane = keyed_list_fixture(&mut h, native, "outline");
+            wait_for_keyed_list_label(&mut h, pane, "Inventory: outline");
+            assert_layout_surface(&mut h, "list");
+            let runtime = if native { "native" } else { "python" };
+            h.save_screenshot(&evidence_png!(&format!("_{runtime}_initial_{width}x{height}")))
+                .expect("outline screenshot");
+            for fold in ["Task A", "Task B"] {
+                let reference = fold_ref(&h, pane, fold);
+                assert_eq!(click_outline_ref(&mut h, pane, &reference), serde_json::json!({"ok": true}));
+            }
+            // At 320x240 B1 may sit below the viewport, so read pane state.
+            let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+            while outline_state(&h, pane)["Task B1"].get("hidden").is_some() {
+                assert!(Instant::now() < deadline, "Task B1 never unfolded");
+                h.step();
+            }
+            h.run_steps(3);
+            assert_eq!(outline_state(&h, pane)["Task A"]["folded"], true);
+            assert_layout_surface(&mut h, "list");
+            h.save_screenshot(&evidence_png!(&format!("_{runtime}_toggled_{width}x{height}")))
+                .expect("outline screenshot");
+        }
+    }
+}
+
+/// A declared group draws its header with its count, zero included, when the
+/// list has no items at all (tester finding on PR 3503).
+#[test]
+fn outline_with_no_items_still_draws_every_group_header_with_a_zero_count_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyed_list_fixture(&mut h, native, "outline-empty");
+        wait_for_keyed_list_label(&mut h, pane, "Inventory: outline-empty");
+        for header in ["Running", "Up next", "Backlog"] {
+            assert!(h.pane_has_label(pane, header), "{header} draws, native={native}");
+        }
+        let state = outline_state(&h, pane);
+        for header in ["Running", "Up next", "Backlog"] {
+            assert_eq!(state[header]["value"], "0", "{header} counts zero, native={native}");
+        }
+        // Headers alone lay out no list rows; the ViewRoot around them still
+        // reports and must stay clean.
+        assert_layout_surface(&mut h, "view_root");
+        let runtime = if native { "native" } else { "python" };
+        h.save_screenshot(&evidence_png!(&format!("_{runtime}")))
+            .expect("empty outline screenshot");
     }
 }
 
@@ -1771,5 +2090,582 @@ fn screenshot_multiline_text_input_fills_at_three_sizes() {
         );
         h.save_screenshot(&evidence_png!(&format!("_{width}x{height}")))
             .expect("seeded multiline screenshot");
+    }
+}
+
+fn chips_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["chips".to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the chips fixture through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first chips frame");
+    h.focus_pane(pane).expect("chips pane owns input");
+    h.run_steps(3);
+    wait_for_keyed_list_label(h, pane, "Chips: Running,Blocked");
+    pane
+}
+
+/// The `(label, selected)` of every button `plexi pane state` reports.
+fn chip_states(h: &mut PlexiUiHarness, pane: u64) -> Vec<(String, bool)> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "button")
+            .map(|node| (node.label.unwrap_or_default(), node.selected))
+            .collect()
+    })
+}
+
+/// Stint 1997: a button's `selected` flag reaches the host on both runtimes,
+/// is reported by pane state, and a click flips it through the plugin.
+#[test]
+fn selected_button_chips_report_state_and_toggle_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = chips_fixture(&mut h, native);
+        let chip = |name: &str, selected: bool| (name.to_owned(), selected);
+        assert_eq!(
+            chip_states(&mut h, pane),
+            vec![chip("Running", true), chip("Ready", false), chip("Blocked", true)],
+            "native={native}"
+        );
+        h.harness().get_by_label("Ready").click();
+        wait_for_keyed_list_label(&mut h, pane, "Chips: Running,Ready,Blocked");
+        h.harness().get_by_label("Running").click();
+        wait_for_keyed_list_label(&mut h, pane, "Chips: Ready,Blocked");
+        assert_eq!(
+            chip_states(&mut h, pane),
+            vec![chip("Running", false), chip("Ready", true), chip("Blocked", true)],
+            "native={native}"
+        );
+    }
+}
+
+/// The source text of every `markdown` node `plexi pane state` reports.
+fn markdown_sources(h: &mut PlexiUiHarness, pane: u64) -> Vec<String> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "markdown")
+            .filter_map(|node| node.label)
+            .collect()
+    })
+}
+
+/// Stint 1995: both runtimes send the same task body as a `Markdown` node;
+/// pane state reports its source text and the host draws it as markdown, with
+/// the link and image as plain text.
+#[test]
+fn markdown_task_body_reports_source_and_draws_in_both_runtimes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    for native in [true, false] {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let args = vec!["markdown".to_owned()];
+        let pane = if native {
+            h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+        } else {
+            h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+        }
+        .expect("open the markdown fixture through its pane runtime");
+        h.wait_for_view_frame(pane, Duration::from_secs(15))
+            .expect("first markdown frame");
+        h.run_steps(3);
+        let reported = markdown_sources(&mut h, pane);
+        assert_eq!(reported.len(), 1, "native={native}: one markdown node");
+        assert!(
+            reported[0].starts_with("## Scope\n"),
+            "native={native}: source text"
+        );
+        for drawn in [
+            "Scope",
+            "Done When",
+            "Python fixture",
+            "the spec",
+            "diagram",
+        ] {
+            h.harness().get_by_label(drawn);
+        }
+        sources.extend(reported);
+    }
+    assert_eq!(
+        sources[0], sources[1],
+        "both runtimes carry the same task body"
+    );
+}
+
+/// The `list_item` rows `plexi pane state` reports: key label, status, badges.
+fn task_row_state(h: &mut PlexiUiHarness, pane: u64) -> Vec<serde_json::Value> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .unwrap()
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "list_item")
+            .map(|node| {
+                serde_json::json!({
+                    "label": node.label,
+                    "status": node.status,
+                    "badges": node.badges.iter()
+                        .map(|badge| format!("{}:{}", badge.text, badge.tone))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    })
+}
+
+/// Stint 1993: both runtimes declare the same task list with a status mark and
+/// trailing badges and pane state reports the same rows from each. What the
+/// host paints is `list_badge_tests` and the `list-row-status-badges` scene.
+#[test]
+fn keyed_task_rows_report_status_and_badges_in_both_runtimes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut reported = Vec::new();
+    for native in [true, false] {
+        let _experiments =
+            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let args = vec!["task-rows".to_owned()];
+        let pane = if native {
+            h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+        } else {
+            h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+        }
+        .expect("open the task-rows fixture through its pane runtime");
+        h.wait_for_view_frame(pane, Duration::from_secs(15))
+            .expect("first task-rows frame");
+        h.run_steps(3);
+        let rows = task_row_state(&mut h, pane);
+        assert_eq!(rows.len(), 4, "native={native}: four task rows");
+        assert_eq!(rows[0]["status"], "accent", "native={native}");
+        assert_eq!(
+            rows[0]["badges"],
+            serde_json::json!(["frees 3:neutral", "2h 10m:neutral", "p2:warning", "L:accent"]),
+            "native={native}"
+        );
+        reported.push(rows);
+    }
+    assert_eq!(reported[0], reported[1], "both runtimes declare the same rows");
+}
+
+/// Open the `task-board` fixture (a long nested list in the body, one task in
+/// the detail) in `native` or Python and focus its pane.
+fn task_board_fixture(h: &mut PlexiUiHarness, native: bool) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let args = vec!["task-board".to_owned()];
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the task board through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first task board frame");
+    h.focus_pane(pane).expect("task board pane owns input");
+    h.run_steps(4);
+    pane
+}
+
+const BOARD_FIRST_ROW: &str = "Stint 1000: a parent task";
+const BOARD_NEXT_ROW: &str = "Stint 2000: a child task";
+const BOARD_DETAIL_TITLE: &str = "Stint 1996: ViewRoot detail region";
+
+fn label_rect(h: &mut PlexiUiHarness, label: &str) -> egui::Rect {
+    h.harness().get_by_label(label).rect()
+}
+
+fn press_ctrl(h: &mut PlexiUiHarness, key: egui::Key) {
+    h.harness().key_press_modifiers(egui::Modifiers::CTRL, key);
+    h.run_steps(3);
+}
+
+/// Stint 1996: with a wide pane the detail sits to the right of the list,
+/// Ctrl+D and Ctrl+U scroll only the detail, the wheel over the list scrolls
+/// only the list, and the list keys keep working after the detail scrolled.
+#[test]
+fn wide_detail_scrolls_on_its_own_and_list_keys_still_work_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(1200.0, 800.0);
+        let pane = task_board_fixture(&mut h, native);
+        let row = label_rect(&mut h, BOARD_FIRST_ROW);
+        let title = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            title.min.x > row.max.x,
+            "native={native}: detail {title:?} is not beside the list row {row:?}"
+        );
+        assert!(
+            title.min.y < row.max.y,
+            "native={native}: beside means level with the body, not under it"
+        );
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_FIRST_ROW]);
+
+        // Ctrl+D scrolls the detail by half a page; the list does not move.
+        press_ctrl(&mut h, egui::Key::D);
+        press_ctrl(&mut h, egui::Key::D);
+        let scrolled = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            scrolled.min.y < title.min.y - 100.0,
+            "native={native}: Ctrl+D moved the detail title from {title:?} to {scrolled:?}"
+        );
+        assert_eq!(label_rect(&mut h, BOARD_FIRST_ROW), row, "native={native}: the list stayed put");
+
+        // List keys keep working after the detail has scrolled, and moving the
+        // selection does not undo the detail's offset.
+        h.harness().key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_NEXT_ROW], "native={native}");
+        h.harness().key_press(egui::Key::J);
+        h.run_steps(3);
+        h.harness().key_press(egui::Key::K);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_NEXT_ROW], "native={native}: j then k");
+        h.harness().key_press(egui::Key::ArrowLeft);
+        h.run_steps(3);
+        assert_eq!(selected_list_rows(&h, pane), [BOARD_FIRST_ROW], "native={native}: Left to the parent");
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), scrolled, "native={native}: detail kept its offset");
+
+        // Ctrl+U walks back up.
+        press_ctrl(&mut h, egui::Key::U);
+        press_ctrl(&mut h, egui::Key::U);
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), title, "native={native}: Ctrl+U returns");
+
+        // The wheel over the list moves the list and leaves the detail alone.
+        h.harness().hover_at(row.center());
+        h.harness().event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        });
+        h.run_steps(3);
+        assert_eq!(label_rect(&mut h, BOARD_DETAIL_TITLE), title, "native={native}: detail unmoved by list wheel");
+        assert!(
+            h.harness().query_by_label(BOARD_FIRST_ROW).is_none_or(|node| node.rect().min.y < row.min.y - 100.0),
+            "native={native}: the list scrolled under the wheel"
+        );
+    }
+}
+
+/// The text the board's filter field holds, as the accessibility tree says it.
+fn board_filter_value(h: &mut PlexiUiHarness) -> String {
+    h.harness()
+        .get_by_role(egui::accesskit::Role::TextInput)
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn wait_for_board_filter(h: &mut PlexiUiHarness, want: &str, native: bool) {
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while board_filter_value(h) != want {
+        assert!(
+            Instant::now() < deadline,
+            "native={native}: filter field holds {:?}, want {want:?}",
+            board_filter_value(h)
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stint 1996: a focused TextInput keeps the Ctrl keys for itself, so Ctrl+D
+/// does not scroll the detail (egui's text field has no Ctrl+D binding, so the
+/// key is inert there) and Ctrl+U edits the field instead of scrolling; once
+/// focus is back on the list the same keys scroll the detail.
+#[test]
+fn a_focused_text_field_keeps_ctrl_d_and_ctrl_u_and_the_list_scrolls_the_detail_in_both_runtimes() {
+    for native in [true, false] {
+        let mut h = PlexiUiHarness::new_sized(1200.0, 800.0);
+        let _pane = task_board_fixture(&mut h, native);
+        let title = label_rect(&mut h, BOARD_DETAIL_TITLE);
+
+        h.harness().get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(3);
+        send_events(&mut h, vec![egui::Event::Text("abc".into())]);
+        wait_for_board_filter(&mut h, "abc", native);
+        press_ctrl(&mut h, egui::Key::D);
+        assert_eq!(
+            label_rect(&mut h, BOARD_DETAIL_TITLE),
+            title,
+            "native={native}: Ctrl+D in the focused field must not scroll the detail"
+        );
+        assert_eq!(board_filter_value(&mut h), "abc", "native={native}: Ctrl+D is inert in the field");
+        press_ctrl(&mut h, egui::Key::U);
+        wait_for_board_filter(&mut h, "", native);
+        assert_eq!(
+            label_rect(&mut h, BOARD_DETAIL_TITLE),
+            title,
+            "native={native}: Ctrl+U in the focused field edits the field and must not scroll the detail"
+        );
+
+        // Focus returns to the list: the same key now scrolls the detail.
+        h.harness().get_by_label(BOARD_FIRST_ROW).click();
+        h.run_steps(3);
+        press_ctrl(&mut h, egui::Key::D);
+        let scrolled = label_rect(&mut h, BOARD_DETAIL_TITLE);
+        assert!(
+            scrolled.min.y < title.min.y - 100.0,
+            "native={native}: Ctrl+D with the list focused moved the detail title from {title:?} to {scrolled:?}"
+        );
+    }
+}
+
+/// The named actions stay visible whatever the layout, and a view with no
+/// detail is the single column it always was.
+#[test]
+fn board_actions_stay_visible_in_wide_and_narrow_panes() {
+    for (width, height) in [(1200.0, 800.0), (800.0, 600.0), (320.0, 240.0)] {
+        for native in [true, false] {
+            let mut h = PlexiUiHarness::new_sized(width, height);
+            let _pane = task_board_fixture(&mut h, native);
+            for label in ["Open", "Close"] {
+                let rect = label_rect(&mut h, label);
+                assert!(
+                    rect.min.y >= 0.0 && rect.max.y <= height && rect.max.x <= width,
+                    "{width}x{height} native={native}: action {label} at {rect:?} is off screen"
+                );
+            }
+        }
+    }
+}
+
+/// Open the `keyboard` fixture (an autofocus filter field above a long keyed
+/// list and a trailing FooterKeys) in `native` or Python, `plain` without
+/// on_cancel, on_find or the footer, and focus its pane.
+fn keyboard_fixture(h: &mut PlexiUiHarness, native: bool, plain: bool) -> u64 {
+    keyboard_fixture_variant(h, native, plain.then_some("plain"))
+}
+
+/// [`keyboard_fixture`] with the variant arg (`plain`, `search`) spelled out.
+fn keyboard_fixture_variant(h: &mut PlexiUiHarness, native: bool, variant: Option<&str>) -> u64 {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut args = vec!["keyboard".to_owned()];
+    args.extend(variant.map(str::to_owned));
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let pane = if native {
+        h.open_wasm_at_with_args(&root.join("tests/wasm-fixtures/counter.wasm"), args)
+    } else {
+        h.open_view_at(&root.join("plugins/dev/node-click-probe"), &args)
+    }
+    .expect("open the keyboard fixture through its pane runtime");
+    h.wait_for_view_frame(pane, Duration::from_secs(15))
+        .expect("first keyboard frame");
+    h.focus_pane(pane).expect("keyboard pane owns input");
+    h.run_steps(4);
+    pane
+}
+
+/// The fixture's `<prefix>` text line, e.g. `Cancels: 1`.
+fn fixture_line(h: &PlexiUiHarness, pane: u64, prefix: &str) -> Option<String> {
+    h.with_app(|app| {
+        app.windows[app.active_window].panes[&pane]
+            .as_view()
+            .expect("plugin pane")
+            .semantic_state()
+            .nodes
+            .into_iter()
+            .filter_map(|node| node.label)
+            .find(|label| label.starts_with(prefix))
+    })
+}
+
+fn wait_for_fixture_line(h: &mut PlexiUiHarness, pane: u64, want: &str, context: &str) {
+    let prefix = want.split(':').next().expect("prefix");
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    while fixture_line(h, pane, prefix).as_deref() != Some(want) {
+        assert!(
+            Instant::now() < deadline,
+            "{context}: {prefix} line is {:?}, want {want:?}; {:?}",
+            fixture_line(h, pane, prefix),
+            fixture_line(h, pane, "Events")
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn press(h: &mut PlexiUiHarness, modifiers: egui::Modifiers, key: egui::Key) {
+    h.harness().key_press_modifiers(modifiers, key);
+    h.run_steps(3);
+}
+
+/// Stint 2033: an autofocus field no longer traps the keyboard. Type into it,
+/// press Escape, and `j` moves the list selection; the field keeps its text
+/// and does not take focus back on later frames. With `on_cancel` every
+/// Escape that leaves the field sends one `UiAction(on_cancel)`.
+#[test]
+fn escape_leaves_an_autofocus_field_and_j_moves_the_list_in_both_runtimes() {
+    for native in [true, false] {
+        for plain in [true, false] {
+            let context = format!("native={native} plain={plain}");
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyboard_fixture(&mut h, native, plain);
+            let logs = crate::testing::test_log::capture();
+            send_events(&mut h, vec![egui::Event::Text("ab".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: ab", &context);
+            assert_eq!(selected_list_rows(&h, pane), ["Row a"], "{context}");
+
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            h.run_steps(4);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::J);
+            assert_eq!(selected_list_rows(&h, pane), ["Row b"], "{context}: j after Escape");
+            h.run_steps(6);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::K);
+            assert_eq!(selected_list_rows(&h, pane), ["Row a"], "{context}: k, focus stayed off the field");
+            assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: ab"), "{context}: j and k typed nothing");
+            let left = logs.lines().iter().filter(|line| line.contains("l1_text_input: Escape left the field")).count();
+            assert_eq!(left, 1, "{context}: one info trace per Escape surrender");
+            if plain {
+                continue;
+            }
+            wait_for_fixture_line(&mut h, pane, "Cancels: 1", &context);
+
+            // Back in the field by pointer, a second Escape cancels once more.
+            h.harness().get_by_role(egui::accesskit::Role::TextInput).click();
+            h.run_steps(3);
+            send_events(&mut h, vec![egui::Event::Text("c".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: abc", &context);
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            wait_for_fixture_line(&mut h, pane, "Cancels: 2", &context);
+            h.run_steps(6);
+            assert_eq!(fixture_line(&h, pane, "Cancels").as_deref(), Some("Cancels: 2"), "{context}: once per Escape");
+            let events = fixture_line(&h, pane, "Events").unwrap_or_default();
+            assert_eq!(events.matches("a:cancel").count(), 2, "{context}: {events}");
+        }
+    }
+}
+
+/// Stint 2033: Cmd+F in a view that set `on_find` sends one
+/// `UiAction(on_find)`, from the list and from inside the focused field; a
+/// view without it receives nothing, as no command chord arrives as a key.
+#[test]
+fn cmd_f_sends_on_find_once_and_nothing_without_it_in_both_runtimes() {
+    for native in [true, false] {
+        for plain in [true, false] {
+            let context = format!("native={native} plain={plain}");
+            let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+            let pane = keyboard_fixture(&mut h, native, plain);
+            let logs = crate::testing::test_log::capture();
+            // The autofocus field holds focus: Cmd+F works from inside it.
+            send_events(&mut h, vec![egui::Event::Text("x".into())]);
+            wait_for_fixture_line(&mut h, pane, "Filter: x", &context);
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            h.run_steps(6);
+            if plain {
+                assert_eq!(fixture_line(&h, pane, "Events").as_deref(), Some("Events: "), "{context}");
+                assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: x"), "{context}: Cmd+F typed nothing");
+                continue;
+            }
+            wait_for_fixture_line(&mut h, pane, "Finds: 1", &context);
+            assert!(
+                logs.lines().iter().any(|line| line.contains("plugin view find: Cmd+F dispatched view=keyboard on_find=find")),
+                "{context}: find is traced"
+            );
+            assert_eq!(fixture_line(&h, pane, "Events").as_deref(), Some("Events: a:find"), "{context}");
+            assert_eq!(fixture_line(&h, pane, "Filter").as_deref(), Some("Filter: x"), "{context}: Cmd+F typed nothing");
+
+            // From the list, after Escape left the field.
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            wait_for_fixture_line(&mut h, pane, "Finds: 2", &context);
+            h.run_steps(6);
+            assert_eq!(fixture_line(&h, pane, "Finds").as_deref(), Some("Finds: 2"), "{context}: once per press");
+        }
+    }
+}
+
+/// Stint 2033, from Ian driving the Stint board: Cmd+F opens a field that
+/// appears with `autofocus` while its pane owns input, and the field takes
+/// focus that frame even though a list row held it, so one keypress is
+/// enough to type. Escape closes it; the next Cmd+F works the same way.
+#[test]
+fn cmd_f_opens_an_autofocus_field_that_takes_the_caret_every_time_in_both_runtimes() {
+    for native in [true, false] {
+        let context = format!("native={native}");
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let pane = keyboard_fixture_variant(&mut h, native, Some("search"));
+        assert!(h.harness().query_by_role(egui::accesskit::Role::TextInput).is_none(), "{context}: no field until find");
+        for (round, text) in [(1, "ab"), (2, "c")] {
+            press(&mut h, egui::Modifiers::COMMAND, egui::Key::F);
+            wait_for_fixture_line(&mut h, pane, &format!("Finds: {round}"), &context);
+            h.run_steps(3);
+            send_events(&mut h, vec![egui::Event::Text(text.into())]);
+            wait_for_fixture_line(&mut h, pane, &format!("Filter: {text}"), &format!("{context} round {round}"));
+            press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+            wait_for_fixture_line(&mut h, pane, &format!("Cancels: {round}"), &context);
+            h.run_steps(3);
+        }
+    }
+}
+
+/// Stint 2033: a FooterKeys that ends a ViewRoot body is drawn in the fixed
+/// bottom region on the actions' row, ending before the first action, instead
+/// of scrolling away under a long list. It drops entries from the end when the
+/// pane is narrow. The native fixture's footer is a bare FooterKeys, the
+/// Python one the SDK's bottom-Pinned wrapper.
+#[test]
+fn trailing_footer_keys_sit_beside_the_actions_under_a_long_list_in_both_runtimes() {
+    for native in [true, false] {
+        let logs = crate::testing::test_log::capture();
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let _pane = keyboard_fixture(&mut h, native, false);
+        let open = label_rect(&mut h, "Open");
+        let actions_left = open.min.x.min(label_rect(&mut h, "Close").min.x);
+        // The band starts at the view's left edge. A FooterKeys left in the
+        // scroll draws centered in its own band, clipped out of sight under
+        // the list, with its labels still in the accessibility tree.
+        let first = label_rect(&mut h, "down");
+        assert!(first.min.x < 100.0, "native={native}: the footer {first:?} starts at the view's left edge");
+        for label in ["down", "up", "find", "leave field"] {
+            let rect = label_rect(&mut h, label);
+            assert!(
+                rect.max.x <= actions_left && rect.center().y > open.min.y && rect.center().y < open.max.y,
+                "native={native}: key label {label} at {rect:?} is not on the action row left of the actions {open:?}"
+            );
+        }
+        assert!(
+            logs.lines().iter().any(|line| line.contains("plugin view keys footer: shown=4/4")),
+            "native={native}: the footer layout is traced"
+        );
+
+        let mut h = PlexiUiHarness::new_sized(320.0, 240.0);
+        let _pane = keyboard_fixture(&mut h, native, false);
+        let down = label_rect(&mut h, "down");
+        let close = label_rect(&mut h, "Close");
+        assert!(
+            down.max.y <= 240.0 && down.center().y > close.min.y && down.max.x <= close.min.x,
+            "native={native}: at 320x240 the first key {down:?} is in the pane, on the action row left of {close:?}"
+        );
+        assert!(
+            h.harness().query_by_label("leave field").is_none(),
+            "native={native}: the last key elides at 320 wide"
+        );
+
+        let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+        let _pane = keyboard_fixture(&mut h, native, true);
+        assert!(h.harness().query_by_label("leave field").is_none(), "native={native}: no keys, no footer");
     }
 }
