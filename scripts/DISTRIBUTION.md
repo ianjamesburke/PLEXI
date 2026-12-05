@@ -188,7 +188,11 @@ deletes only that channel's registration and files. PR installs skip completions
 doctor compares them by equality, including rollback divergence.
 
 Removal deletes recorded integrations and validated package generations and
-retains user data by default. Interactive uninstall offers a data-deletion choice;
+retains user data by default. It applies the prune's rule to `generations`:
+links, other channels' packages and anything that does not validate stay, and
+it names each item it left in place. Once it starts removing it runs to the
+end, so no receipt names a deleted generation. An owned item it could not
+remove makes the command fail, naming each path to delete before reinstalling. Interactive uninstall offers a data-deletion choice;
 `uninstall --delete-data --yes` explicitly deletes the selected channel's profile
 and its permission seal, audit tip and Needs you journal tip from the OS credential
 store. `--keep-data` skips that choice. The flags are mutually exclusive.
@@ -216,6 +220,19 @@ receipt and integrations before activation. File activation uses atomic writes
 on the destination filesystem. The installed target must pass the runtime probe
 before the journal is cleared. An interrupted transaction recovers on the next
 installer or launcher invocation; prior generations remain available.
+
+As the last step of every committed activation, still under the channel lock,
+the installer removes generations the receipt no longer names as active or
+previous, and abandoned `.stage-*` scratch. It removes only real directories
+that validate as a package of this channel; links and anything unrecognized
+stay. A generation any live process holds (its executable, working directory or
+an open file or directory, such as the runtime a host opened from the
+Applications copy mounts for its Python apps) stays until a later activation
+finds it unused; if the process list cannot be read, nothing more is removed.
+Each removal first renames the generation to a `.stage-*` tombstone, so an
+interrupted delete is finished by the next activation or by uninstall. Each
+removal is logged at `info`; a failure is logged and leaves the activation in
+place.
 
 `plexi update --rollback` uses the same activation path for the retained previous
 package. Foreground and background updates call the distribution library

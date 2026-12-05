@@ -58,7 +58,9 @@ fn is_plexi_target(target: &str) -> bool {
     if target == egui_term::PANE_LIFECYCLE_LOG_TARGET {
         return true;
     }
-    ["plexi", "app"].iter().any(|prefix| {
+    // The installer library runs in-process for update and rollback; its
+    // per-generation records belong in the profile log (stint 2048).
+    ["plexi", "app", "plexi_distribution"].iter().any(|prefix| {
         target
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
@@ -910,6 +912,28 @@ mod tests {
             "egui_term::backend",
             log::Level::Info,
             log::LevelFilter::Info
+        ));
+    }
+
+    /// Stint 2048: the distribution library's records (prune, rollback,
+    /// update) follow the plexi level when it runs inside the host or CLI.
+    #[test]
+    fn distribution_library_records_follow_the_plexi_level() {
+        let target = "plexi_distribution::transaction";
+        assert!(log_allowed(
+            target,
+            log::Level::Info,
+            log::LevelFilter::Info
+        ));
+        assert!(!log_allowed(
+            target,
+            log::Level::Debug,
+            log::LevelFilter::Info
+        ));
+        assert!(!log_allowed(
+            "plexi_distributionx::transaction",
+            log::Level::Info,
+            log::LevelFilter::Debug
         ));
     }
 

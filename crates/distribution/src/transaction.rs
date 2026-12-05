@@ -144,10 +144,11 @@ pub fn xdg_data_dir() -> Option<PathBuf> {
 }
 
 pub fn registry_path(channel: &str) -> Result<PathBuf> {
+    registry_path_in(&default_root()?, channel)
+}
+fn registry_path_in(home: &Path, channel: &str) -> Result<PathBuf> {
     release::validate_channel(channel)?;
-    Ok(default_root()?
-        .join("installations")
-        .join(format!("{channel}.json")))
+    Ok(home.join("installations").join(format!("{channel}.json")))
 }
 
 pub fn read_receipt(root: &Path) -> Result<Option<Receipt>> {
@@ -654,7 +655,11 @@ fn completion_script(executable: &Path, shell: &str, name: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
-fn integration_files(package: &Package, receipt: &Receipt) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+fn integration_files(
+    package: &Package,
+    receipt: &Receipt,
+    home: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let name = release::command_name(&receipt.channel);
     let mut files = Vec::new();
     #[cfg(unix)]
@@ -720,7 +725,7 @@ fn integration_files(package: &Package, receipt: &Receipt) -> Result<Vec<(PathBu
         ));
     }
     files.push((
-        registry_path(&receipt.channel)?,
+        registry_path_in(home, &receipt.channel)?,
         serde_json::to_vec(&receipt.root)?,
     ));
     #[cfg(target_os = "linux")]
@@ -790,20 +795,39 @@ pub fn display_name(channel: &str) -> String {
     }
 }
 
+/// Where an activation writes outside its installation root: the channel
+/// profile (`installed_tag`) and the distribution home (registry, locks).
+#[derive(Clone, Debug)]
+struct InstallPlaces {
+    profile_dir: PathBuf,
+    home: PathBuf,
+}
+impl InstallPlaces {
+    fn for_channel(channel: &str) -> Result<Self> {
+        Ok(Self {
+            profile_dir: channel_profile_dir(channel)?,
+            home: default_root()?,
+        })
+    }
+}
+
 pub fn install(package: &Package, options: InstallOptions) -> Result<Receipt> {
-    install_checked(package, options, None)
+    let places = InstallPlaces::for_channel(&options.channel)?;
+    install_checked(package, options, None, &places)
 }
 
 /// Refuse an update if another installer or rollback changed the selected base
 /// while the release was downloading. The comparison runs under the channel lock.
 pub fn update(package: &Package, options: InstallOptions, expected_build: &str) -> Result<Receipt> {
-    install_checked(package, options, Some(expected_build))
+    let places = InstallPlaces::for_channel(&options.channel)?;
+    install_checked(package, options, Some(expected_build), &places)
 }
 
 fn install_checked(
     package: &Package,
     options: InstallOptions,
     expected_build: Option<&str>,
+    places: &InstallPlaces,
 ) -> Result<Receipt> {
     package.validate()?;
     if package.manifest.channel != options.channel
@@ -813,7 +837,6 @@ fn install_checked(
             "package channel or platform does not match the requested installation".into(),
         ));
     }
-    let profile_dir = channel_profile_dir(&options.channel)?;
     let mut options = options;
     for path in [&mut options.bin_dir, &mut options.applications_dir] {
         fs::create_dir_all(&*path).context("create integration directory")?;
@@ -822,7 +845,7 @@ fn install_checked(
             .context("resolve integration directory")?;
     }
     let _lock = lock(&options.root)?;
-    let _integration_lock = lock(&default_root()?.join("integration-lock"))?;
+    let _integration_lock = lock(&places.home.join("integration-lock"))?;
     let root = options
         .root
         .canonicalize()
@@ -832,36 +855,9 @@ fn install_checked(
     if let Some(expected) = expected_build {
         check_update_base(before.as_ref(), expected)?;
     }
-    let generations = root.join("generations");
-    fs::create_dir_all(&generations).context("create generations directory")?;
-    let digest = hash_file(&package.root.join("package.json"))?;
-    let destination = generations.join(&digest);
-    if !destination.exists() {
-        let stage = tempfile::Builder::new()
-            .prefix(".stage-")
-            .tempdir_in(&generations)
-            .context("stage package beside destination")?;
-        copy_package(package, stage.path())?;
-        Package::load(stage.path())?.validate()?;
-        fs::rename(stage.path(), &destination).context("commit verified package generation")?;
-        sync_dir(&generations)?;
-    }
-    let installed = Package::load(&destination)?;
-    installed.validate()?;
-    let generation = Generation {
-        path: destination,
-        build_id: installed.manifest.build_id.clone(),
-        tag: installed.manifest.tag.clone(),
-        executable: installed.manifest.executable.clone(),
-    };
+    let (installed, generation) = commit_generation(package, &root.join("generations"))?;
     verify_target(&generation)?;
-    let previous = before.as_ref().and_then(|r| {
-        if r.active.path == generation.path {
-            r.previous.clone()
-        } else {
-            Some(r.active.clone())
-        }
-    });
+    let previous = retained_previous(before.as_ref(), &generation);
     let mut receipt = Receipt {
         schema: 1,
         channel: options.channel,
@@ -880,7 +876,7 @@ fn install_checked(
             .unwrap_or_default(),
         windows_path_added: before.as_ref().is_some_and(|r| r.windows_path_added),
     };
-    let files = integration_files(&installed, &receipt)?;
+    let files = integration_files(&installed, &receipt, &places.home)?;
     let mut changes = Vec::new();
     for (path, bytes) in files {
         if path.exists() || path.is_symlink() {
@@ -974,8 +970,337 @@ fn install_checked(
         root.display()
     );
     let tag = installed_tag_text(&receipt.active.tag, &receipt.active.build_id);
-    write_installed_tag(&profile_dir, &receipt.channel, &tag)?;
+    write_installed_tag(&places.profile_dir, &receipt.channel, &tag)?;
+    // Last, still under both locks: the activation owes nothing more here,
+    // and LaunchServices already forgot these bundles above.
+    prune_generations(&receipt, paths_in_use);
     Ok(receipt)
+}
+
+/// Copy `package` into `generations` under its manifest digest (reused when
+/// already there) and return the verified copy.
+fn commit_generation(package: &Package, generations: &Path) -> Result<(Package, Generation)> {
+    fs::create_dir_all(generations).context("create generations directory")?;
+    let digest = hash_file(&package.root.join("package.json"))?;
+    let destination = generations.join(&digest);
+    if !destination.exists() {
+        let stage = tempfile::Builder::new()
+            .prefix(".stage-")
+            .tempdir_in(generations)
+            .context("stage package beside destination")?;
+        copy_package(package, stage.path())?;
+        Package::load(stage.path())?.validate()?;
+        fs::rename(stage.path(), &destination).context("commit verified package generation")?;
+        sync_dir(generations)?;
+    }
+    let installed = Package::load(&destination)?;
+    installed.validate()?;
+    let generation = Generation {
+        path: destination,
+        build_id: installed.manifest.build_id.clone(),
+        tag: installed.manifest.tag.clone(),
+        executable: installed.manifest.executable.clone(),
+    };
+    Ok((installed, generation))
+}
+
+/// The rollback target once `generation` is active: the displaced active, or
+/// the old previous when the active build is installed again.
+fn retained_previous(before: Option<&Receipt>, generation: &Generation) -> Option<Generation> {
+    before.and_then(|r| {
+        if r.active.path == generation.path {
+            r.previous.clone()
+        } else {
+            Some(r.active.clone())
+        }
+    })
+}
+
+/// Remove what `generations` holds beyond the receipt's `active` and
+/// `previous` (stint 2048): packages of this channel and abandoned `.stage-*`
+/// scratch. Anything a live process holds (its executable, working directory
+/// or an open file or directory, such as a running host's Python guest
+/// mounts) stays, and so does anything unrecognized. Runs under the channel
+/// lock after the activation committed, so a failure is logged and never
+/// undoes the install. Returns what was removed.
+fn prune_generations(
+    receipt: &Receipt,
+    in_use: impl Fn() -> std::io::Result<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let generations = receipt.root.join("generations");
+    let listing = generations.canonicalize().and_then(|real| {
+        let entries = fs::read_dir(&generations)?.collect::<std::io::Result<Vec<_>>>()?;
+        Ok((real, entries))
+    });
+    let (real_generations, entries) = match listing {
+        Ok(listing) => listing,
+        Err(error) => {
+            log::warn!(
+                "distribution: removed no generation: cannot list {}: {error}",
+                generations.display()
+            );
+            return vec![];
+        }
+    };
+    if !entries.iter().any(|e| e.path() == receipt.active.path) {
+        log::warn!(
+            "distribution: removed no generation: active {} is not in the listing of {}",
+            receipt.active.path.display(),
+            generations.display()
+        );
+        return vec![];
+    }
+    let old: Vec<_> = entries
+        .into_iter()
+        .filter(|e| {
+            let path = e.path();
+            path != receipt.active.path && receipt.previous.as_ref().is_none_or(|p| p.path != path)
+        })
+        .collect();
+    if old.is_empty() {
+        return vec![];
+    }
+    log::info!(
+        "distribution: pruning up to {} old generations in {}",
+        old.len(),
+        generations.display()
+    );
+    let mut removed = Vec::new();
+    for entry in old {
+        let path = entry.path();
+        let real = real_generations.join(entry.file_name());
+        match prunable(&entry, &real, &receipt.channel) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!(
+                    "distribution: preserved unrecognized {} in generations",
+                    path.display()
+                );
+                continue;
+            }
+            Err(error) => {
+                log::warn!("distribution: preserved {}: {error}", path.display());
+                continue;
+            }
+        }
+        // Read right before each removal; the first prune can run long.
+        let held = match in_use() {
+            Ok(held) => held,
+            Err(error) => {
+                log::warn!(
+                    "distribution: stopped pruning {}: cannot list what live processes hold: {error}",
+                    generations.display()
+                );
+                break;
+            }
+        };
+        // Both sides canonical, so a linked HOME or the /private prefix
+        // cannot make a live generation look unused.
+        if let Some(held) = held
+            .into_iter()
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .find(|p| p.starts_with(&real))
+        {
+            log::info!(
+                "distribution: kept generation {} held by a live process at {}",
+                path.display(),
+                held.display()
+            );
+            continue;
+        }
+        // Renamed out of the way first, so an interrupted or failed delete
+        // leaves `.stage-*` scratch the next prune and uninstall remove.
+        let tombstone = match tempfile::Builder::new()
+            .prefix(".stage-pruned-")
+            .tempdir_in(&generations)
+        {
+            Ok(dir) => dir.keep(),
+            Err(error) => {
+                log::warn!(
+                    "distribution: could not remove generation {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if let Err(error) = fs::rename(&path, &tombstone) {
+            log::warn!(
+                "distribution: could not remove generation {}: {error}",
+                path.display()
+            );
+            if let Err(error) = fs::remove_dir(&tombstone) {
+                log::warn!(
+                    "distribution: could not remove empty {}: {error}",
+                    tombstone.display()
+                );
+            }
+            continue;
+        }
+        match fs::remove_dir_all(&tombstone) {
+            Ok(()) => {
+                log::info!("distribution: removed generation {}", path.display());
+                removed.push(path);
+            }
+            Err(error) => log::warn!(
+                "distribution: could not finish removing generation {} (left as {}): {error}",
+                path.display(),
+                tombstone.display()
+            ),
+        }
+    }
+    removed
+}
+
+/// A real directory (never a link) that is installer staging scratch or a
+/// valid package of `channel`, the check `uninstall` applies.
+fn prunable(entry: &fs::DirEntry, real: &Path, channel: &str) -> Result<bool> {
+    if !entry.file_type().context("inspect generation")?.is_dir() {
+        return Ok(false);
+    }
+    let path = entry.path();
+    if entry.file_name().to_string_lossy().starts_with(".stage-") {
+        return Ok(true);
+    }
+    if !path.join("package.json").is_file() {
+        return Ok(false);
+    }
+    let package = Package::load(&path)?;
+    if package.root != real || package.manifest.channel != channel {
+        return Ok(false);
+    }
+    package.validate()?;
+    Ok(true)
+}
+
+/// Paths live processes hold: each one's executable, working directory and
+/// open files and directories. A process whose details cannot be read
+/// (exited since the listing, or another user's) is skipped; every process
+/// of this user is readable.
+#[cfg(target_os = "macos")]
+pub fn paths_in_use() -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for pid in crate::bounded::all_pids()? {
+        process_paths(pid, &mut paths);
+    }
+    Ok(paths)
+}
+#[cfg(not(target_os = "macos"))]
+pub fn paths_in_use() -> std::io::Result<Vec<PathBuf>> {
+    Err(std::io::Error::other(
+        "paths held by live processes are only read on macOS",
+    ))
+}
+
+/// `struct proc_fileinfo` from `<sys/proc_info.h>`; libc lacks it.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+/// `struct vnode_fdinfowithpath`, filled by `PROC_PIDFDVNODEPATHINFO`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
+#[cfg(target_os = "macos")]
+const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+#[cfg(target_os = "macos")]
+fn vnode_path(info: &libc::vnode_info_path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes: Vec<u8> = info
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&c| c as u8)
+        .take_while(|&b| b != 0)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+/// Append `pid`'s executable, working directory and open vnode paths.
+#[cfg(target_os = "macos")]
+fn process_paths(pid: libc::pid_t, paths: &mut Vec<PathBuf>) {
+    use std::mem::{size_of, zeroed};
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most `buffer.len()` bytes into `buffer`.
+    let written =
+        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if written > 0 {
+        buffer.truncate(written as usize);
+        paths.push(PathBuf::from(std::ffi::OsString::from_vec(buffer)));
+    }
+    // SAFETY: a zeroed proc_vnodepathinfo is a valid out-parameter.
+    let mut dirs: libc::proc_vnodepathinfo = unsafe { zeroed() };
+    let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `dirs`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut dirs).cast(),
+            size,
+        )
+    };
+    if written == size {
+        paths.extend(vnode_path(&dirs.pvi_cdir));
+    }
+    let entry = size_of::<libc::proc_fdinfo>();
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut capacity = 64;
+    loop {
+        // SAFETY: a zeroed proc_fdinfo is plain data.
+        fds.resize_with(capacity, || unsafe { zeroed() });
+        let bytes = (capacity * entry) as libc::c_int;
+        // SAFETY: proc_pidinfo writes at most `bytes` bytes into `fds`.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        if written <= 0 {
+            return;
+        }
+        // A full buffer may have cut the list short.
+        if written < bytes {
+            fds.truncate(written as usize / entry);
+            break;
+        }
+        capacity *= 2;
+    }
+    for fd in fds
+        .iter()
+        .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
+    {
+        // SAFETY: a zeroed vnode_fdinfowithpath is a valid out-parameter.
+        let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
+        let size = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        // SAFETY: proc_pidfdinfo writes at most `size` bytes into `info`.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if written == size {
+            paths.extend(vnode_path(&info.pvip));
+        }
+    }
 }
 
 fn installed_tag_text(tag: &str, build_id: &str) -> String {
@@ -1184,7 +1509,7 @@ fn finish_bundle_swap(swap: &BundleSwap) {
 /// bundle, the registration only tells Finder and Spotlight about the
 /// bundle, and LaunchServices rescans bundles itself. The installed files
 /// are correct either way.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn lsregister(flag: &str, path: &Path) {
     const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
     match Helper::new(LSREGISTER)
@@ -1208,6 +1533,21 @@ fn lsregister(flag: &str, path: &Path) {
             path.display()
         ),
     }
+}
+
+/// Tests never touch the user's LaunchServices database; they read the calls.
+#[cfg(all(target_os = "macos", test))]
+fn lsregister(flag: &str, path: &Path) {
+    LSREGISTER_CALLS.with(|calls| {
+        calls
+            .borrow_mut()
+            .push((flag.to_string(), path.to_path_buf()))
+    });
+}
+#[cfg(all(target_os = "macos", test))]
+thread_local! {
+    static LSREGISTER_CALLS: std::cell::RefCell<Vec<(String, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Bundles inside the generation store, which LaunchServices must forget so
@@ -1492,9 +1832,19 @@ fn remove_path_registration(receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall(root: &Path) -> Result<()> {
+/// Remove the managed installation. Returns what was kept by rule: entries in
+/// `generations` that are not this channel's packages (logged and kept, as
+/// the prune keeps them). Once removal has started it runs to the end, so the
+/// receipt never outlives the generations it names; if anything then failed
+/// to go, the result is an error naming each path, since with no receipt a
+/// reinstall refuses those paths as unowned.
+pub fn uninstall(root: &Path) -> Result<Vec<PathBuf>> {
+    uninstall_in(root, &default_root()?)
+}
+
+fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     let _lock = lock(root)?;
-    let _integration_lock = lock(&default_root()?.join("integration-lock"))?;
+    let _integration_lock = lock(&home.join("integration-lock"))?;
     recover(root)?;
     let receipt = read_receipt(root)?
         .ok_or_else(|| Error::Invalid("no managed installation found; no files removed".into()))?;
@@ -1509,8 +1859,28 @@ pub fn uninstall(root: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     windows_remove(&receipt)?;
+    let mut left = Vec::new();
+    let mut keep = |path: &Path, why: &dyn std::fmt::Display| {
+        log::warn!(
+            "distribution: uninstall left {} in place: {why}",
+            path.display()
+        );
+        left.push(path.to_path_buf());
+    };
+    let mut failed = Vec::new();
+    let mut fail = |path: &Path, error: &dyn std::fmt::Display| {
+        log::error!(
+            "distribution: uninstall could not remove {}: {error}",
+            path.display()
+        );
+        failed.push(format!("  {}: {error}", path.display()));
+    };
     #[cfg(unix)]
-    remove_path_registration(&receipt)?;
+    if let Err(error) = remove_path_registration(&receipt) {
+        for edit in &receipt.path_edits {
+            fail(&edit.path, &error);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         unregister_generation_bundles(root);
@@ -1523,30 +1893,45 @@ pub fn uninstall(root: &Path) -> Result<()> {
         }
     }
     for owned in &receipt.integrations {
-        remove_owned(owned)?;
-    }
-    for entry in fs::read_dir(root.join("generations")).context("list retained generations")? {
-        let entry = entry.context("read generation")?;
-        if entry.path().join("package.json").is_file() {
-            let package = Package::load(&entry.path())?;
-            package.validate()?;
-            fs::remove_dir_all(&package.root)
-                .context(format!("remove generation {}", package.root.display()))?;
+        if let Err(error) = remove_owned(owned) {
+            fail(&owned.path, &error);
         }
+    }
+    // The prune's rule: only real directories that are this channel's
+    // packages, and `.stage-*` scratch. Links and anything else stay.
+    let generations = root.join("generations");
+    let listing = generations.canonicalize().and_then(|real| {
+        let entries = fs::read_dir(&generations)?.collect::<std::io::Result<Vec<_>>>()?;
+        Ok((real, entries))
+    });
+    match listing {
+        Ok((real, entries)) => {
+            for entry in entries {
+                let path = entry.path();
+                match prunable(&entry, &real.join(entry.file_name()), &receipt.channel) {
+                    Ok(true) => {
+                        if let Err(error) = fs::remove_dir_all(&path) {
+                            fail(&path, &error);
+                        }
+                    }
+                    Ok(false) => keep(&path, &"not a package of this channel"),
+                    Err(error) => keep(&path, &error),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => fail(&generations, &error),
     }
     // Activation backups can contain old shell configuration and receipts.
     // They are installer-owned scratch, not retained user profile data.
     match fs::remove_dir_all(root.join("transaction")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(Error::Io {
-                action: "remove installer transaction scratch".into(),
-                source,
-            });
-        }
+        Err(error) => fail(&root.join("transaction"), &error),
     }
-    remove_if_present(&root.join(RECEIPT))?;
+    if let Err(error) = remove_if_present(&root.join(RECEIPT)) {
+        fail(&root.join(RECEIPT), &error);
+    }
     for shell in ["zsh", "bash", "fish"] {
         let _ = fs::remove_dir(root.join("completions").join(shell));
     }
@@ -1556,14 +1941,42 @@ pub fn uninstall(root: &Path) -> Result<()> {
     let _ = fs::remove_file(root.join("install.lock"));
     let _ = fs::remove_dir(root);
     log::info!(
-        "distribution: removed managed channel={} root={}; user data retained",
+        "distribution: removed managed channel={} root={}; user data retained; {} items left in place, {} failed",
         receipt.channel,
-        root.display()
+        root.display(),
+        left.len(),
+        failed.len()
     );
-    Ok(())
+    if !failed.is_empty() {
+        let kept = left_in_place_notice(&left)
+            .map(|notice| format!("\n{notice}"))
+            .unwrap_or_default();
+        return Err(Error::Invalid(format!(
+            "Could not remove {} items; delete these before reinstalling:\n{}{kept}",
+            failed.len(),
+            failed.join("\n")
+        )));
+    }
+    Ok(left)
+}
+
+/// The line `uninstall`'s callers print when it left items in place.
+pub fn left_in_place_notice(left: &[PathBuf]) -> Option<String> {
+    (!left.is_empty()).then(|| {
+        let paths: Vec<String> = left.iter().map(|p| format!("  {}", p.display())).collect();
+        format!(
+            "Left {} items in place (not this installation's):\n{}",
+            left.len(),
+            paths.join("\n")
+        )
+    })
 }
 
 pub fn rollback(root: &Path) -> Result<Receipt> {
+    rollback_in(root, InstallPlaces::for_channel)
+}
+
+fn rollback_in(root: &Path, places: impl FnOnce(&str) -> Result<InstallPlaces>) -> Result<Receipt> {
     // install takes the same lock, performs the same checks and retains the
     // displaced generation, so rolling forward again uses the same path.
     let receipt =
@@ -1572,7 +1985,8 @@ pub fn rollback(root: &Path) -> Result<Receipt> {
         .previous
         .ok_or_else(|| Error::Invalid("no retained rollback generation".into()))?;
     let package = Package::load(&previous.path)?;
-    install(
+    let places = places(&receipt.channel)?;
+    install_checked(
         &package,
         InstallOptions {
             channel: receipt.channel,
@@ -1581,6 +1995,8 @@ pub fn rollback(root: &Path) -> Result<Receipt> {
             applications_dir: receipt.applications_dir,
             modify_path: !receipt.path_edits.is_empty(),
         },
+        None,
+        &places,
     )
 }
 
@@ -2671,6 +3087,519 @@ mod tests {
             Launched::Deferred(RunningHost { pid: Some(5151) })
         );
         assert!(calls(&receipt.root, "c").is_empty());
+    }
+
+    const PRUNE_CHANNEL: &str = "pr-2048";
+    const PRUNE_APP: &str = "Plexi PR2048.app";
+
+    /// A private installation of `pr-2048`: every place an activation
+    /// writes (root, commands, Applications, profile, registry) is in a temp
+    /// dir, and LaunchServices calls are only recorded.
+    struct PruneFixture {
+        dir: tempfile::TempDir,
+        base: PathBuf,
+        root: PathBuf,
+        places: InstallPlaces,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl PruneFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let places = InstallPlaces {
+                profile_dir: base.join(".plexi-pr-2048"),
+                home: base.join("plexi"),
+            };
+            Self {
+                root: places.home.join(PRUNE_CHANNEL),
+                dir,
+                base,
+                places,
+            }
+        }
+
+        fn options(&self) -> InstallOptions {
+            InstallOptions {
+                channel: PRUNE_CHANNEL.into(),
+                root: self.root.clone(),
+                bin_dir: self.base.join("bin"),
+                applications_dir: self.base.join("Applications"),
+                modify_path: false,
+            }
+        }
+
+        /// A valid package of build `build` in the channel `channel`. Its
+        /// host answers the runtime check; `bin/sleep` is a real program a
+        /// test can run from the installed generation.
+        fn package_in(&self, dir: &Path, build: &str, channel: &str) -> Package {
+            use crate::package::{STDLIB_FILE, WASI_FILE};
+            use std::os::unix::fs::PermissionsExt;
+            let root = dir.join(build);
+            let contents = format!("{PRUNE_APP}/Contents");
+            let host = format!("{contents}/MacOS/plexi-pr-2048");
+            let script = format!(
+                "#!/bin/sh\n[ \"$1\" = --distribution-check ] && printf '{{\"build_id\":\"{build}\",\"tag\":\"v1.0.0-{build}\"}}'\n"
+            );
+            for (name, body) in [
+                ("plexi-installer".to_string(), script.clone()),
+                (host.clone(), script),
+                (format!("{contents}/Info.plist"), "<plist/>".into()),
+                (format!("{contents}/Resources/{WASI_FILE}"), build.into()),
+                (format!("{contents}/Resources/{STDLIB_FILE}"), build.into()),
+                (
+                    format!("{contents}/Resources/sdk/plexi_sdk/_v3_process.py"),
+                    build.into(),
+                ),
+                (
+                    format!("{contents}/Resources/smoke-app/manifest.toml"),
+                    build.into(),
+                ),
+            ] {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, body).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::create_dir_all(root.join("bin")).unwrap();
+            fs::copy("/bin/sleep", root.join("bin/sleep")).unwrap();
+            let manifest = crate::package::Manifest {
+                schema: 1,
+                version: "1.0.0".into(),
+                tag: format!("v1.0.0-{build}"),
+                build_id: build.into(),
+                source_commit: build.into(),
+                channel: channel.into(),
+                platform: release::platform().unwrap(),
+                executable: host,
+                resources: format!("{contents}/Resources"),
+                files: crate::package::inventory(&root).unwrap(),
+            };
+            write_json(&root.join("package.json"), &manifest).unwrap();
+            Package::load(&root).unwrap()
+        }
+
+        /// `install_checked` of a fresh build, as `install` runs it.
+        fn install(&self, build: &str) -> Receipt {
+            let package = self.package_in(&self.base.join("sources"), build, PRUNE_CHANNEL);
+            install_checked(&package, self.options(), None, &self.places).unwrap()
+        }
+
+        fn rollback(&self) -> Receipt {
+            rollback_in(&self.root, |_| Ok(self.places.clone())).unwrap()
+        }
+
+        fn generations(&self) -> PathBuf {
+            self.root.join("generations")
+        }
+
+        fn names(&self) -> std::collections::BTreeSet<String> {
+            fs::read_dir(self.generations())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+
+    fn name_of(generation: &Generation) -> String {
+        generation
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Stint 2048: three installs through `install_checked` leave only
+    /// `active` and `previous`; abandoned staging goes too, removed bundles
+    /// were unregistered from LaunchServices, and `installed_tag` is written.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn three_installs_leave_only_active_and_previous() {
+        let fixture = PruneFixture::new();
+        let first = fixture.install("one");
+        let stage = fixture.generations().join(".stage-abandoned");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("plexi"), b"partial").unwrap();
+        fixture.install("two");
+        let receipt = fixture.install("three");
+        assert_eq!(receipt.active.build_id, "three");
+        assert_eq!(receipt.previous.as_ref().unwrap().build_id, "two");
+        assert_eq!(
+            fixture.names(),
+            [
+                name_of(&receipt.active),
+                name_of(receipt.previous.as_ref().unwrap())
+            ]
+            .into()
+        );
+        let unregistered = ("-u".to_string(), first.active.path.join(PRUNE_APP));
+        assert!(LSREGISTER_CALLS.with(|calls| calls.borrow().contains(&unregistered)));
+        assert_eq!(
+            fs::read_to_string(fixture.places.profile_dir.join("installed_tag")).unwrap(),
+            "v1.0.0-three"
+        );
+    }
+
+    /// Stint 2048: `rollback` after a prune restores `previous`, and the
+    /// rollback's own prune keeps both builds it still references.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rollback_works_after_a_prune() {
+        let fixture = PruneFixture::new();
+        for build in ["one", "two", "three"] {
+            fixture.install(build);
+        }
+        // Left by an earlier interrupted prune; the rollback's prune clears it.
+        let tombstone = fixture.generations().join(".stage-pruned-left");
+        fs::create_dir_all(&tombstone).unwrap();
+        let rolled = fixture.rollback();
+        assert_eq!(rolled.active.build_id, "two");
+        assert_eq!(rolled.previous.as_ref().unwrap().build_id, "three");
+        assert_eq!(
+            fixture.names(),
+            [
+                name_of(&rolled.active),
+                name_of(rolled.previous.as_ref().unwrap())
+            ]
+            .into()
+        );
+        let copy = fixture
+            .options()
+            .applications_dir
+            .join(PRUNE_APP)
+            .join("Contents/MacOS/plexi-pr-2048");
+        assert_eq!(
+            hash_file(&copy).unwrap(),
+            hash_file(&rolled.active.executable()).unwrap()
+        );
+        assert_eq!(fixture.rollback().active.build_id, "three");
+    }
+
+    /// Stint 2048: only packages of this channel are removed. A foreign
+    /// directory, another channel's package, a corrupted package, a file and
+    /// a link to a package elsewhere all survive, and so does the target.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unrecognized_entries_in_generations_survive_a_prune() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        let generations = fixture.generations();
+        let foreign = generations.join("notes");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("todo.txt"), b"mine").unwrap();
+        fs::write(generations.join("stray-file"), b"mine").unwrap();
+        fixture.package_in(&generations, "beta-build", "beta");
+        let outside = fixture.package_in(&fixture.base, "outside", PRUNE_CHANNEL);
+        std::os::unix::fs::symlink(&outside.root, generations.join("linked")).unwrap();
+        let corrupt = fixture.package_in(&generations, "corrupt", PRUNE_CHANNEL);
+        fs::write(corrupt.root.join("plexi-installer"), b"changed").unwrap();
+        fixture.install("two");
+        fixture.install("three");
+        let names = fixture.names();
+        for kept in ["notes", "stray-file", "beta-build", "linked", "corrupt"] {
+            assert!(names.contains(kept), "{kept} was removed: {names:?}");
+        }
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert!(foreign.join("todo.txt").is_file());
+        outside.validate().unwrap();
+    }
+
+    /// Stint 2048: the root guard refuses a package that loads from
+    /// anywhere but the entry's own canonical path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_package_whose_root_is_not_the_entry_is_not_prunable() {
+        let fixture = PruneFixture::new();
+        let generations = fixture.base.join("generations");
+        fixture.package_in(&generations, "old", PRUNE_CHANNEL);
+        let entry = fs::read_dir(&generations).unwrap().next().unwrap().unwrap();
+        let real = generations.join("old");
+        assert!(prunable(&entry, &real, PRUNE_CHANNEL).unwrap());
+        assert!(!prunable(&entry, &fixture.base.join("elsewhere"), PRUNE_CHANNEL).unwrap());
+        assert!(!prunable(&entry, &real, "beta").unwrap());
+    }
+
+    /// Stint 2048: a generation a live process executes from survives the
+    /// prune and goes with the first prune after that process exits. The
+    /// process list comes from libproc, not a mock.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_generation_in_use_by_a_live_process_survives() {
+        let fixture = PruneFixture::new();
+        let first = fixture.install("one");
+        let sleep = first.active.path.join("bin/sleep");
+        let mut process = Command::new(&sleep).arg("60").spawn().unwrap();
+        assert!(
+            paths_in_use().unwrap().contains(&sleep),
+            "{} not among paths in use",
+            sleep.display()
+        );
+        fixture.install("two");
+        fixture.install("three");
+        assert!(fixture.names().contains(&name_of(&first.active)));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        fixture.install("four");
+        assert!(!fixture.names().contains(&name_of(&first.active)));
+        // An unreadable process list keeps everything rather than guessing.
+        fixture.install("five");
+        let receipt = read_receipt(&fixture.root).unwrap().unwrap();
+        fixture.install("six");
+        let before = fixture.names();
+        assert!(prune_generations(&receipt, || Err(std::io::Error::other("no list"))).is_empty());
+        assert_eq!(fixture.names(), before);
+    }
+
+    /// Stint 2048: a host on build A, opened from the Applications copy, holds
+    /// generation A's directories open for its Python guests. Installs B and
+    /// C keep A while that host runs; the first install after it exits
+    /// removes A.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_host_on_build_a_keeps_generation_a_through_installs_b_and_c() {
+        let fixture = PruneFixture::new();
+        let a = fixture.install("a");
+        // The host's executable is outside every generation, as the copy is.
+        let host = fixture.base.join("host-copy/plexi-pr-2048");
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &host).unwrap();
+        let sdk = a
+            .active
+            .path
+            .join(format!("{PRUNE_APP}/Contents/Resources/sdk"));
+        let mut process = Command::new("/bin/sh")
+            .args(["-c", "exec 3< \"$1\"; exec \"$2\" 60", "sh"])
+            .arg(&sdk)
+            .arg(&host)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !paths_in_use().unwrap().contains(&host) {
+            assert!(Instant::now() < deadline, "host never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(paths_in_use().unwrap().contains(&sdk));
+        fixture.install("b");
+        let c = fixture.install("c");
+        assert_eq!(c.previous.as_ref().unwrap().build_id, "b");
+        assert!(fixture.names().contains(&name_of(&a.active)));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        fixture.install("d");
+        assert!(!fixture.names().contains(&name_of(&a.active)));
+    }
+
+    /// Stint 2048: a root reached through a linked directory and a process
+    /// started through another link still match, so the generation stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_generation_behind_linked_paths_survives() {
+        let fixture = PruneFixture::new();
+        let first = fixture.install("one");
+        let (root_link, exe_link) = (
+            fixture.dir.path().join("root-link"),
+            fixture.dir.path().join("exe-link"),
+        );
+        for link in [&root_link, &exe_link] {
+            std::os::unix::fs::symlink(&fixture.base, link).unwrap();
+        }
+        let via = |path: &Path, link: &Path| link.join(path.strip_prefix(&fixture.base).unwrap());
+        let linked_exe = via(&first.active.path.join("bin/sleep"), &exe_link);
+        let mut process = Command::new(&linked_exe).arg("60").spawn().unwrap();
+        fixture.install("two");
+        fixture.install("three");
+        let mut linked = read_receipt(&fixture.root).unwrap().unwrap();
+        linked.root = via(&linked.root, &root_link);
+        linked.active.path = via(&linked.active.path, &root_link);
+        let previous = linked.previous.as_mut().unwrap();
+        previous.path = via(&previous.path, &root_link);
+        assert!(prune_generations(&linked, || Ok(vec![linked_exe.clone()])).is_empty());
+        assert!(prune_generations(&linked, paths_in_use).is_empty());
+        assert!(fixture.names().contains(&name_of(&first.active)));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        assert_eq!(
+            prune_generations(&linked, paths_in_use),
+            vec![via(&first.active.path, &root_link)]
+        );
+    }
+
+    /// Stint 2048: what live processes hold is read again right before each
+    /// removal, so a process that starts mid-prune still keeps its generation.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_use_is_read_again_before_each_removal() {
+        let fixture = PruneFixture::new();
+        let receipt = fixture.install("one");
+        let first = fixture.package_in(&fixture.generations(), "old-1", PRUNE_CHANNEL);
+        let second = fixture.package_in(&fixture.generations(), "old-2", PRUNE_CHANNEL);
+        let reads = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let removed = prune_generations(&receipt, || {
+            // After the first read, both old generations count as held.
+            let held = reads.borrow().clone();
+            reads
+                .borrow_mut()
+                .extend([first.root.clone(), second.root.clone()]);
+            Ok(held)
+        });
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(first.root.is_dir() != second.root.is_dir());
+    }
+
+    /// Stint 2048: nothing is removed when the listing does not show the
+    /// receipt's `active`, so a misspelled receipt cannot cost `previous`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_removed_unless_active_is_listed() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        fixture.install("two");
+        let mut receipt = fixture.install("three");
+        let old = fixture.package_in(&fixture.generations(), "old", PRUNE_CHANNEL);
+        receipt.active.path = fixture.generations().join("missing");
+        assert!(prune_generations(&receipt, paths_in_use).is_empty());
+        assert!(old.root.is_dir());
+    }
+
+    /// Stint 2048: a removal that fails leaves the install successful and a
+    /// `.stage-*` tombstone; the next prune clears it, and uninstall succeeds
+    /// after a failed removal and over a partial tombstone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_removal_failure_leaves_the_install_successful() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = PruneFixture::new();
+        let stuck = fixture.install("one");
+        fixture.install("two");
+        let locked = stuck
+            .active
+            .path
+            .join(format!("{PRUNE_APP}/Contents/Resources/sdk/plexi_sdk"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let receipt = fixture.install("three");
+        let tombstones: Vec<PathBuf> = fs::read_dir(fixture.generations())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".stage-pruned-")
+            })
+            .collect();
+        assert_eq!(tombstones.len(), 1, "{:?}", fixture.names());
+        assert!(!fixture.names().contains(&name_of(&stuck.active)));
+        assert_eq!(
+            read_receipt(&fixture.root).unwrap().unwrap().active.path,
+            receipt.active.path
+        );
+        fs::set_permissions(
+            tombstones[0].join(format!("{PRUNE_APP}/Contents/Resources/sdk/plexi_sdk")),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fixture.install("four");
+        assert!(!tombstones[0].exists(), "{:?}", fixture.names());
+        // A delete cut short after the rename: a partial package as scratch.
+        let partial =
+            fixture.package_in(&fixture.generations(), ".stage-pruned-cut", PRUNE_CHANNEL);
+        fs::remove_file(partial.root.join("plexi-installer")).unwrap();
+        assert!(
+            uninstall_in(&fixture.root, &fixture.places.home)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!fixture.root.exists());
+    }
+
+    /// Stint 2048: uninstall never follows a link in `generations`; the link
+    /// and the valid package it points at both survive.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_keeps_a_linked_package_and_its_target() {
+        let fixture = PruneFixture::new();
+        let receipt = fixture.install("one");
+        let outside = fixture.package_in(&fixture.base, "outside", PRUNE_CHANNEL);
+        let link = fixture.generations().join("linked");
+        std::os::unix::fs::symlink(&outside.root, &link).unwrap();
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![link.clone()]);
+        assert!(!receipt.active.path.exists());
+        assert!(link.is_symlink());
+        outside.validate().unwrap();
+    }
+
+    /// Stint 2048: an entry whose `package.json` does not load is reported
+    /// and kept; uninstall still removes everything it owns, receipt last,
+    /// so no receipt names a deleted generation.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_completes_and_keeps_a_directory_with_a_corrupt_package_json() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        let receipt = fixture.install("two");
+        let broken = fixture.generations().join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("package.json"), br#"{"schema": 1,"#).unwrap();
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![broken.clone()]);
+        assert!(broken.join("package.json").is_file());
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
+        assert!(!fixture.root.join(RECEIPT).exists());
+        for generation in [&receipt.active, receipt.previous.as_ref().unwrap()] {
+            assert!(!generation.path.exists(), "{}", generation.path.display());
+        }
+        for owned in &receipt.integrations {
+            assert!(!owned.path.exists(), "{}", owned.path.display());
+        }
+        assert!(
+            left_in_place_notice(&left)
+                .unwrap()
+                .contains(&broken.display().to_string())
+        );
+    }
+
+    /// Stint 2048: an owned item that cannot be removed makes uninstall fail
+    /// with its path, after finishing everything else; items kept by rule
+    /// alone still succeed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_bundle_removal_fails_uninstall_and_names_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = PruneFixture::new();
+        let receipt = fixture.install("one");
+        let beta = fixture.package_in(&fixture.generations(), "beta-build", "beta");
+        let applications = fixture.options().applications_dir;
+        let bundle = applications.join(PRUNE_APP);
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = uninstall_in(&fixture.root, &fixture.places.home);
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Could not remove 1 items; delete these before reinstalling"),
+            "{error}"
+        );
+        assert!(error.contains(&bundle.display().to_string()), "{error}");
+        assert!(error.contains(&beta.root.display().to_string()), "{error}");
+        assert!(bundle.exists());
+        // Everything else still went, receipt last.
+        assert!(!receipt.active.path.exists());
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
+    }
+
+    /// Stint 2048: another channel's package in `generations` survives
+    /// uninstall, as it survives the prune.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_keeps_another_channels_package() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        let beta = fixture.package_in(&fixture.generations(), "beta-build", "beta");
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![beta.root.clone()]);
+        beta.validate().unwrap();
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
     }
 
     fn fixture_receipt(root: &Path) -> Receipt {

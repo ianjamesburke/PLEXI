@@ -1026,7 +1026,7 @@ fn live_session_members(session: libc::pid_t, pids: Vec<libc::pid_t>) -> Vec<lib
 }
 
 #[cfg(target_os = "macos")]
-fn all_pids() -> std::io::Result<Vec<libc::pid_t>> {
+pub(crate) fn all_pids() -> std::io::Result<Vec<libc::pid_t>> {
     // SAFETY: proc_listallpids writes at most `size` bytes into `buffer`.
     all_pids_with(|buffer, size| unsafe { libc::proc_listallpids(buffer, size) })
 }
@@ -1050,17 +1050,27 @@ fn all_pids_with(
     if count <= 0 {
         return Err(failed("count", count));
     }
-    // Room for processes started between the two calls.
-    let mut pids = vec![0 as libc::pid_t; count as usize + 64];
-    let written = list(
-        pids.as_mut_ptr().cast(),
-        std::mem::size_of_val(pids.as_slice()) as libc::c_int,
-    );
-    if written <= 0 {
-        return Err(failed("list", written));
+    // Room for processes started between the two calls. A full buffer may
+    // have cut the list short, so it grows until the list fits.
+    let mut capacity = count as usize + 64;
+    for _ in 0..4 {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let written = list(
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+        );
+        if written <= 0 {
+            return Err(failed("list", written));
+        }
+        if (written as usize) < capacity {
+            pids.truncate(written as usize);
+            return Ok(pids);
+        }
+        capacity *= 2;
     }
-    pids.truncate(written as usize);
-    Ok(pids)
+    Err(std::io::Error::other(format!(
+        "proc_listallpids filled a {capacity}-pid buffer on every try; the list may be incomplete"
+    )))
 }
 
 #[cfg(target_os = "macos")]
@@ -1430,6 +1440,31 @@ mod tests {
         assert!(all_pids_with(|_, _| 0).is_err());
         assert!(all_pids_with(|buffer, _| if buffer.is_null() { 3 } else { 0 }).is_err());
         assert!(all_pids_with(|_, _| -1).is_err());
+    }
+
+    /// Stint 2048: a list that fills its buffer may be cut short, so it is
+    /// read again larger, and refused if it never fits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_pid_buffer_is_read_again_or_refused() {
+        let pid_size = std::mem::size_of::<libc::pid_t>() as libc::c_int;
+        let always_full = |buffer: *mut libc::c_void, size| {
+            if buffer.is_null() { 3 } else { size / pid_size }
+        };
+        assert!(all_pids_with(always_full).is_err());
+        let calls = std::cell::Cell::new(0);
+        let fits_second_time = |buffer: *mut libc::c_void, size| {
+            if buffer.is_null() {
+                return 3;
+            }
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                size / pid_size
+            } else {
+                70
+            }
+        };
+        assert_eq!(all_pids_with(fits_second_time).unwrap().len(), 70);
     }
 
     /// Stint 1610: the limit is checked before an exit is accepted, so an

@@ -391,7 +391,13 @@ pub fn plexi_uninstall_cli(keep_data: bool, mut delete_data: bool, assume_yes: b
         super::host::stop_for_uninstall(&target)?;
         remove_then_delete_data(&profile, delete_data, || {
             #[cfg(not(windows))]
-            plexi_distribution::transaction::uninstall(&receipt.root).map_err(|e| e.to_string())?;
+            {
+                let left = plexi_distribution::transaction::uninstall(&receipt.root)
+                    .map_err(|e| e.to_string())?;
+                if let Some(notice) = plexi_distribution::transaction::left_in_place_notice(&left) {
+                    eprintln!("{notice}");
+                }
+            }
             #[cfg(windows)]
             {
                 let helper = std::env::temp_dir()
