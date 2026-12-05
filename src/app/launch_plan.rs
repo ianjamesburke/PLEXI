@@ -4650,25 +4650,6 @@ mod tests {
         assert!(!branch_exists(&root, &branch), "new branch deleted");
     }
 
-    /// The checkout git lists for `branch` in `root`, if any.
-    fn checkout_of(root: &std::path::Path, branch: &str) -> Option<std::path::PathBuf> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .expect("git runs");
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let wanted = format!("branch refs/heads/{branch}");
-        text.split("\n\n").find_map(|entry| {
-            if !entry.lines().any(|line| line == wanted) {
-                return None;
-            }
-            let path = entry.lines().next()?.strip_prefix("worktree ")?;
-            Some(std::path::PathBuf::from(path))
-        })
-    }
-
     /// Review rounds 1 and 2 of PR 3495: quit settles every launch still
     /// waiting on its checkout without waiting for any worker. Each caller
     /// hears exactly one refusal at once, and no checkout is removed: one
@@ -4692,10 +4673,12 @@ mod tests {
         let held = crate::testing::reply::expect("quit-held");
         h.inject_in_process(spawn_in_checkout(&h, &held_branch, &held));
         assert_eq!(h.app.pending_launches.len(), 2);
-        prepared_done
+        // The shim creates clones outside Git's linked worktree registry.
+        let prepared_wt = prepared_done
             .recv_timeout(worker_limit)
-            .expect("the first checkout worker finished");
-        let prepared_path = checkout_of(&root, &prepared_branch).expect("prepared checkout");
+            .expect("the first checkout worker finished")
+            .expect("prepared checkout");
+        assert_eq!(prepared_wt.branch, prepared_branch);
 
         let start = std::time::Instant::now();
         h.app.settle_launches_for_exit();
@@ -4709,22 +4692,35 @@ mod tests {
             let answer = crate::testing::reply::json(reply);
             let error = answer["error"].as_str().unwrap_or_else(|| panic!("{answer}"));
             assert!(error.contains("Plexi quit"), "{error}");
+            if reply == &prepared {
+                let report: crate::host::worktree::WorktreeCloseReport =
+                    serde_json::from_value(answer["worktree"].clone()).expect("retained checkout");
+                assert_eq!(report.action, "retained");
+                assert_eq!(report.branch, prepared_wt.branch);
+                assert_eq!(report.path, prepared_wt.path);
+            } else {
+                assert!(answer["worktree"].is_null(), "{answer}");
+            }
             assert!(crate::testing::reply::take(reply).is_some());
         }
+
+        drop(release);
+        let held_wt = held_done
+            .recv_timeout(worker_limit)
+            .expect("the held checkout worker finished after quit")
+            .expect("held checkout");
+        assert_eq!(held_wt.branch, held_branch);
         h.run_hidden_frames(3);
         for reply in [&prepared, &held] {
             assert_eq!(crate::testing::reply::take(reply), None, "answered once");
         }
-
-        drop(release);
-        held_done
-            .recv_timeout(worker_limit)
-            .expect("the held checkout worker finished after quit");
-        let held_path = checkout_of(&root, &held_branch).expect("held checkout");
-        for (branch, path) in [(&prepared_branch, &prepared_path), (&held_branch, &held_path)] {
-            assert!(path.exists(), "quit removed {}", path.display());
-            assert!(branch_exists(&root, branch), "quit deleted branch {branch}");
-            assert_eq!(checkout_of(&root, branch).as_ref(), Some(path));
+        for wt in [&prepared_wt, &held_wt] {
+            assert!(wt.path.is_dir(), "quit removed {}", wt.path.display());
+            assert!(
+                branch_exists(&root, &wt.branch),
+                "quit deleted {}",
+                wt.branch
+            );
         }
 
         // (b) Launching the same branch again after quit retained it.
@@ -4743,10 +4739,19 @@ mod tests {
             refused.error
         );
         assert!(refused.worktree.is_none(), "nothing was prepared to dispose of");
-        assert!(prepared_path.exists(), "the relaunch removed the retained checkout");
-        assert_eq!(checkout_of(&root, &prepared_branch).as_ref(), Some(&prepared_path));
-        for (branch, path) in [(&prepared_branch, &prepared_path), (&held_branch, &held_path)] {
-            remove_checkout(&root, path, branch);
+        assert!(
+            prepared_wt.path.is_dir(),
+            "the relaunch removed the retained checkout"
+        );
+        for wt in [&prepared_wt, &held_wt] {
+            let report = crate::host::worktree::reclaim_or_retain_worktree(wt);
+            assert_eq!(report.action, "reclaimed", "{report:?}");
+            assert!(!wt.path.exists(), "cleanup left {}", wt.path.display());
+            assert!(
+                !branch_exists(&root, &wt.branch),
+                "cleanup left {}",
+                wt.branch
+            );
         }
     }
 
