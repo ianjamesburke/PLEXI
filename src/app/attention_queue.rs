@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 const SECRET_FOLDER_QUESTION: &str = "Let this folder use saved secrets?";
 pub const OVERLAY_QUESTION: &str = "What would you do here?";
 pub const NO_ASKS_HINT: &str = "No open asks in queue";
+const MISSING_QUEUE_ROW_HINT: &str = "Selected item is no longer in the queue";
 const OTHER_ANSWER_FIELD: &str = "decision_overlay_other";
 
 /// Unresolved Needs-you records from the loaded profile monitor, oldest first.
@@ -345,8 +346,11 @@ fn cli_operation_ask_options() -> Vec<QueueOption> {
 pub struct AttentionQueueState {
     /// True when the queue bar list (`Cmd+I`) is expanded.
     pub open: bool,
-    /// Selected bar index in `items` when `open` is true.
-    pub selected_idx: usize,
+    /// Keep the selected ID even when its row disappears. Only an explicit
+    /// selection or a fresh opening can move selection to a different row.
+    pub selected_bar_id: Option<String>,
+    /// Transient feedback for an action on a queue row.
+    list_hint: Option<(String, Instant)>,
     /// Computed ordered list of bars (index 0 is locked when focused pane has an unresolved ask).
     pub items: Vec<QueueBar>,
     /// Synthetic / test / direct items injected into the queue.
@@ -1341,11 +1345,6 @@ impl PlexiApp {
         }
 
         self.attention_queue.items = bars;
-        if self.attention_queue.items.is_empty() {
-            self.attention_queue.selected_idx = 0;
-        } else if self.attention_queue.selected_idx >= self.attention_queue.items.len() {
-            self.attention_queue.selected_idx = self.attention_queue.items.len() - 1;
-        }
 
         self.clear_seen_notices();
 
@@ -1517,31 +1516,38 @@ impl PlexiApp {
 
     /// Toggle the pulled-up attention queue bar list (`Cmd+I`).
     pub fn toggle_attention_queue_list(&mut self) {
+        if !self.attention_queue.open {
+            self.open_attention_queue_list();
+            return;
+        }
         self.sync_attention_queue();
         // Covered by another surface: the toggle hands input back to the
         // queue rather than closing it.
-        if self.attention_queue.open
-            && self.focus_stack.top() != Some(crate::app::FocusKind::AttentionQueue)
-        {
+        if self.focus_stack.top() != Some(crate::app::FocusKind::AttentionQueue) {
             self.focus_stack
                 .promote(crate::app::FocusKind::AttentionQueue);
             log::info!("attention_queue: list brought back to the top");
             return;
         }
-        self.attention_queue.open = !self.attention_queue.open;
+        self.attention_queue.open = false;
         self.sync_attention_queue_layer();
-        if self.attention_queue.open {
-            self.mark_notices_seen();
-            self.attention_queue.selected_idx = 0;
-            log::info!(
-                "attention_queue: opened list (items={}, asks={})",
-                self.attention_queue.total_count(),
-                self.attention_queue.ask_count()
-            );
-        } else {
-            self.sync_attention_queue();
-            log::info!("attention_queue: closed list");
-        }
+        self.sync_attention_queue();
+        log::info!("attention_queue: closed list");
+    }
+
+    pub(crate) fn open_attention_queue_list(&mut self) {
+        self.sync_attention_queue();
+        self.attention_queue.open = true;
+        self.attention_queue.selected_bar_id =
+            self.attention_queue.items.first().map(|bar| bar.id.clone());
+        self.attention_queue.list_hint = None;
+        self.sync_attention_queue_layer();
+        self.mark_notices_seen();
+        log::info!(
+            "attention_queue: opened list (items={}, asks={})",
+            self.attention_queue.total_count(),
+            self.attention_queue.ask_count()
+        );
     }
 
     /// Open a decision in place. Optionless asks open their source pane directly.
@@ -2502,14 +2508,13 @@ impl PlexiApp {
         if !self.attention_queue.open {
             return KeyDisposition::Passthrough;
         }
-        self.sync_attention_queue();
-
         if input.consume_key(egui::Modifiers::NONE, Key::Escape)
             || input.consume_key(egui::Modifiers::COMMAND, Key::Escape)
             || input.consume_key(egui::Modifiers::CTRL, Key::Escape)
             || input.consume_key(egui::Modifiers::COMMAND, Key::I)
             || input.consume_key(egui::Modifiers::CTRL, Key::I)
         {
+            self.sync_attention_queue();
             self.attention_queue.open = false;
             self.sync_attention_queue_layer();
             self.sync_attention_queue();
@@ -2544,65 +2549,45 @@ impl PlexiApp {
             }
         }
 
-        if press_enter {
-            if let Some(bar) = self
-                .attention_queue
-                .items
-                .get(self.attention_queue.selected_idx)
-                .cloned()
-            {
-                self.activate_attention_bar(&bar);
-            } else {
-                self.attention_queue.open = false;
-                self.sync_attention_queue_layer();
-            }
-            input.clear();
-            return KeyDisposition::Consumed;
-        }
-
-        if press_x {
-            if let Some(bar) = self
-                .attention_queue
-                .items
-                .get(self.attention_queue.selected_idx)
-                .cloned()
-            {
-                if let QueueSource::NeedsYou {
-                    request_id,
-                    dismissible: true,
-                    ..
-                } = &bar.source
-                {
-                    if let Err(error) = self.dismiss_typed_question(request_id) {
-                        log::info!("attention: dismiss {request_id} not applied: {error}");
-                        self.attention_queue.transient_hint = Some((error, Instant::now()));
+        if press_enter || press_x {
+            if let Some(id) = self.attention_queue.selected_bar_id.clone() {
+                if let Some(bar) = self.resolve_queue_bar(&id) {
+                    if press_enter {
+                        self.activate_attention_bar(&bar);
+                    } else {
+                        self.dismiss_queue_selection(&bar);
                     }
-                    self.sync_attention_queue();
-                } else if bar.category == QueueCategory::Ask {
-                    // `x` never dismisses an ask the person can decide (R37).
-                    self.record_edge_bump(crate::host::keys::Direction::Right);
-                } else {
-                    self.dismiss_queue_bar(&bar.id);
+                }
+            } else if press_enter {
+                self.sync_attention_queue();
+                if self.attention_queue.items.is_empty() {
+                    self.attention_queue.open = false;
+                    self.sync_attention_queue_layer();
                 }
             }
-            input.clear();
-            return KeyDisposition::Consumed;
-        }
-
-        if move_delta != 0 {
-            let len = self.attention_queue.items.len();
-            if len == 0 {
-                self.record_edge_bump(crate::host::keys::Direction::Down);
-            } else if move_delta > 0 {
-                if self.attention_queue.selected_idx + 1 < len {
-                    self.attention_queue.selected_idx += 1;
-                } else {
-                    self.record_edge_bump(crate::host::keys::Direction::Down);
-                }
-            } else if self.attention_queue.selected_idx > 0 {
-                self.attention_queue.selected_idx -= 1;
+        } else if move_delta != 0 {
+            self.sync_attention_queue();
+            let queue = &mut self.attention_queue;
+            let selected_id = queue.selected_bar_id.as_deref();
+            let position = queue
+                .items
+                .iter()
+                .position(|bar| Some(bar.id.as_str()) == selected_id);
+            let next = match position {
+                None => queue.items.first(),
+                Some(pos) if move_delta > 0 => queue.items.get(pos + 1),
+                Some(pos) => pos.checked_sub(1).and_then(|prev| queue.items.get(prev)),
+            };
+            if let Some(bar) = next {
+                queue.selected_bar_id = Some(bar.id.clone());
+                queue.list_hint = None;
             } else {
-                self.record_edge_bump(crate::host::keys::Direction::Up);
+                let direction = if move_delta > 0 {
+                    crate::host::keys::Direction::Down
+                } else {
+                    crate::host::keys::Direction::Up
+                };
+                self.record_edge_bump(direction);
             }
         }
 
@@ -2611,18 +2596,52 @@ impl PlexiApp {
         KeyDisposition::Consumed
     }
 
-    /// Dismiss a non-ask bar by ID (`Failed`, `Result`, `Done`). Never dismisses an `Ask`.
-    pub fn dismiss_queue_bar(&mut self, bar_id: &str) -> bool {
+    /// Resolve an action against the current list, even if its last paint showed
+    /// a different order or included a row that has since disappeared.
+    fn resolve_queue_bar(&mut self, bar_id: &str) -> Option<QueueBar> {
         self.sync_attention_queue();
-        let Some(bar) = self
+        let bar = self
             .attention_queue
             .items
             .iter()
             .find(|b| b.id == bar_id)
-            .cloned()
-        else {
-            return false;
+            .cloned();
+        self.attention_queue.list_hint = if bar.is_none() {
+            log::info!("attention_queue: row action refused because id={bar_id} is gone");
+            Some((MISSING_QUEUE_ROW_HINT.to_string(), Instant::now()))
+        } else {
+            None
         };
+        bar
+    }
+
+    fn dismiss_queue_selection(&mut self, bar: &QueueBar) {
+        if let QueueSource::NeedsYou {
+            request_id,
+            dismissible: true,
+            ..
+        } = &bar.source
+        {
+            if let Err(error) = self.dismiss_typed_question(request_id) {
+                log::info!("attention: dismiss {request_id} not applied: {error}");
+                self.attention_queue.list_hint = Some((error, Instant::now()));
+            }
+            self.sync_attention_queue();
+        } else if bar.category == QueueCategory::Ask {
+            // `x` never dismisses an ask the person can decide (R37).
+            self.record_edge_bump(crate::host::keys::Direction::Right);
+        } else {
+            self.dismiss_resolved_queue_bar(bar);
+        }
+    }
+
+    /// Dismiss a non-ask bar by ID (`Failed`, `Result`, `Done`). Never dismisses an `Ask`.
+    pub fn dismiss_queue_bar(&mut self, bar_id: &str) -> bool {
+        self.resolve_queue_bar(bar_id)
+            .is_some_and(|bar| self.dismiss_resolved_queue_bar(&bar))
+    }
+
+    fn dismiss_resolved_queue_bar(&mut self, bar: &QueueBar) -> bool {
         if bar.category == QueueCategory::Ask {
             return false;
         }
@@ -2679,6 +2698,10 @@ impl PlexiApp {
     }
 
     fn draw_attention_queue_list_panel(&mut self, ctx: &egui::Context) {
+        if self.attention_queue.selected_bar_id.is_none() {
+            self.attention_queue.selected_bar_id =
+                self.attention_queue.items.first().map(|bar| bar.id.clone());
+        }
         let colors = self.colors;
         let screen = ctx.content_rect();
 
@@ -2713,7 +2736,7 @@ impl PlexiApp {
                     .max(crate::platform::titlebar::toolbar_height(ctx) + style::SPACE_SM),
         );
 
-        let mut clicked_idx: Option<usize> = None;
+        let mut clicked_id = None;
         let mut dismiss_id: Option<String> = None;
 
         egui::Area::new(egui::Id::new("attention_queue_panel"))
@@ -2756,6 +2779,20 @@ impl PlexiApp {
                         });
                         ui.add_space(style::SPACE_SM);
 
+                        if let Some((hint, at)) = &self.attention_queue.list_hint {
+                            let remaining =
+                                Duration::from_millis(1600).saturating_sub(at.elapsed());
+                            if !remaining.is_zero() {
+                                ui.label(
+                                    RichText::new(hint)
+                                        .size(style::TEXT_HINT)
+                                        .color(colors.zoom_needs),
+                                );
+                                ui.add_space(style::SPACE_XS);
+                                ctx.request_repaint_after(remaining);
+                            }
+                        }
+
                         if self.attention_queue.items.is_empty() {
                             ui.label(
                                 RichText::new("Queue is calm — no pending asks or results.")
@@ -2765,8 +2802,9 @@ impl PlexiApp {
                             return;
                         }
 
-                        for (idx, bar) in self.attention_queue.items.iter().enumerate() {
-                            let is_selected = idx == self.attention_queue.selected_idx;
+                        for bar in &self.attention_queue.items {
+                            let is_selected =
+                                self.attention_queue.selected_bar_id.as_ref() == Some(&bar.id);
                             let state = match bar.category {
                                 QueueCategory::Ask => CardState::NeedsYou,
                                 QueueCategory::Failed => CardState::Failed,
@@ -2824,10 +2862,18 @@ impl PlexiApp {
                             };
                             let row_w = ui.available_width();
                             let layout = layout_card(ctx, CardForm::Bar, &spec, row_w);
-                            let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(row_w, layout.height),
-                                Sense::click(),
-                            );
+                            let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, layout.height));
+                            let clicked = |rect, action| {
+                                let hit = ui.interact(
+                                    rect,
+                                    egui::Id::new((action, &bar.id)),
+                                    Sense::click(),
+                                );
+                                hit.clicked()
+                            };
+                            if clicked(row_rect, "queue_bar_activate") {
+                                clicked_id = Some(bar.id.clone());
+                            }
                             let badge_rect = paint_card(
                                 &ui.painter_at(row_rect),
                                 row_rect,
@@ -2837,18 +2883,13 @@ impl PlexiApp {
                                 colors.tile_bg,
                                 is_selected,
                             );
-                            if !is_ask {
-                                let hit = ui.interact(
+                            if !is_ask
+                                && clicked(
                                     badge_rect.expand2(Vec2::new(4.0, 6.0)),
-                                    egui::Id::new(("queue_bar_dismiss", &bar.id)),
-                                    Sense::click(),
-                                );
-                                if hit.clicked() {
-                                    dismiss_id = Some(bar.id.clone());
-                                }
-                            }
-                            if resp.clicked() {
-                                clicked_idx = Some(idx);
+                                    "queue_bar_dismiss",
+                                )
+                            {
+                                dismiss_id = Some(bar.id.clone());
                             }
                             ui.add_space(style::SPACE_XS);
                         }
@@ -2862,9 +2903,9 @@ impl PlexiApp {
 
         if let Some(id) = dismiss_id {
             self.dismiss_queue_bar(&id);
-        } else if let Some(idx) = clicked_idx {
-            self.attention_queue.selected_idx = idx;
-            if let Some(bar) = self.attention_queue.items.get(idx).cloned() {
+        } else if let Some(id) = clicked_id {
+            if let Some(bar) = self.resolve_queue_bar(&id) {
+                self.attention_queue.selected_bar_id = Some(id);
                 self.activate_attention_bar(&bar);
             }
         }
@@ -5455,14 +5496,13 @@ mod tests {
 
         h.app.toggle_attention_queue_list();
         assert!(h.app.attention_queue.open);
-        let notice_idx = h
+        assert!(h
             .app
             .attention_queue
             .items
             .iter()
-            .position(|b| b.id == notice_id && b.category == QueueCategory::Notice)
-            .expect("notice item in attention queue");
-        h.app.attention_queue.selected_idx = notice_idx;
+            .any(|b| b.id == notice_id && b.category == QueueCategory::Notice));
+        h.app.attention_queue.selected_bar_id = Some(notice_id.clone());
 
         let mut enter_input = PlexiInput::synthetic(
             vec![egui::Event::Key {
@@ -5788,14 +5828,7 @@ mod tests {
         // Enter activation jumps to parent
         h.app.toggle_attention_queue_list();
         assert!(h.app.attention_queue.open);
-        let idx = h
-            .app
-            .attention_queue
-            .items
-            .iter()
-            .position(|b| b.id == bar.id)
-            .unwrap();
-        h.app.attention_queue.selected_idx = idx;
+        h.app.attention_queue.selected_bar_id = Some(bar.id.clone());
 
         let mut enter_input = PlexiInput::synthetic(
             vec![egui::Event::Key {
@@ -6021,14 +6054,7 @@ mod tests {
 
         // 1. Enter drives the real queue activation path to the live parent.
         h.app.toggle_attention_queue_list();
-        let result_idx = h
-            .app
-            .attention_queue
-            .items
-            .iter()
-            .position(|bar| bar.id == bar_res.id)
-            .expect("result bar");
-        h.app.attention_queue.selected_idx = result_idx;
+        h.app.attention_queue.selected_bar_id = Some(bar_res.id.clone());
         let mut enter_input = PlexiInput::synthetic(
             vec![egui::Event::Key {
                 key: egui::Key::Enter,
@@ -7279,19 +7305,10 @@ mod tests {
         assert!(!is_open(&h, &id));
     }
 
-    fn press_x(h: &mut HostHarness, id: &str) {
-        h.app.attention_queue.open = true;
-        h.app.sync_attention_queue();
-        h.app.attention_queue.selected_idx = h
-            .app
-            .attention_queue
-            .items
-            .iter()
-            .position(|bar| bar.id == id)
-            .unwrap();
+    fn press_queue_key(h: &mut HostHarness, key: Key) {
         let mut input = PlexiInput::synthetic(
             vec![egui::Event::Key {
-                key: Key::X,
+                key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -7299,7 +7316,18 @@ mod tests {
             }],
             egui::Modifiers::NONE,
         );
-        h.app.handle_attention_queue_list_input(&mut input);
+        assert!(matches!(
+            h.app.handle_attention_queue_list_input(&mut input),
+            KeyDisposition::Consumed
+        ));
+    }
+
+    fn press_x(h: &mut HostHarness, id: &str) {
+        h.app.attention_queue.open = true;
+        h.app.sync_attention_queue();
+        assert!(h.app.attention_queue.items.iter().any(|bar| bar.id == id));
+        h.app.attention_queue.selected_bar_id = Some(id.to_string());
+        press_queue_key(h, Key::X);
     }
 
     fn assert_dismissed(h: &HostHarness, id: &str) {
@@ -7309,6 +7337,90 @@ mod tests {
         assert_eq!(run.run_outcome.as_deref(), Some("dismissed"));
         assert_eq!(run.state, crate::broker::gate::ContinuationState::Canceled);
         assert!(h.app.attention_queue.items.iter().all(|bar| bar.id != id));
+    }
+
+    #[test]
+    fn queue_selection_x_keeps_its_target_after_insertion() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        let other_pane = h.add_focused_terminal();
+        file_ask(&mut h, pane, &[]);
+        file_ask(&mut h, other_pane, &[]);
+        h.app.windows[0].focused_pane = None;
+        h.app.toggle_attention_queue_list();
+        assert_eq!(h.app.attention_queue.items.len(), 2);
+        let neighbor = h.app.attention_queue.items[0].id.clone();
+        let target = h.app.attention_queue.items[1].id.clone();
+        press_queue_key(&mut h, Key::J);
+
+        h.app
+            .enqueue_ask("arrival", 0, "New arrival", 0, Vec::new());
+        assert_eq!(h.app.attention_queue.items[0].id, "arrival");
+        assert_eq!(h.app.attention_queue.items[1].id, neighbor);
+        assert_eq!(h.app.attention_queue.items[2].id, target);
+        press_queue_key(&mut h, Key::X);
+
+        assert!(is_open(&h, &neighbor), "the neighbor must remain open");
+        assert_dismissed(&h, &target);
+        assert_eq!(h.app.attention_queue.items[0].id, "arrival");
+    }
+
+    #[test]
+    fn queue_selection_enter_keeps_its_target_after_focus_lock_reorder() {
+        let mut h = HostHarness::new();
+        let target_pane = h.add_focused_terminal();
+        let neighbor_pane = h.add_focused_terminal();
+        let target = file_ask(&mut h, target_pane, &[]);
+        let neighbor = file_ask(&mut h, neighbor_pane, &[]);
+        h.focus_pane(target_pane);
+        h.app.toggle_attention_queue_list();
+        assert_eq!(h.app.attention_queue.items[0].id, target);
+        assert!(h.app.attention_queue.items[0].locked);
+
+        h.focus_pane(neighbor_pane);
+        h.app.sync_attention_queue();
+        assert_eq!(h.app.attention_queue.items[0].id, neighbor);
+        assert!(h.app.attention_queue.items[0].locked);
+        press_queue_key(&mut h, Key::Enter);
+
+        assert_eq!(h.app.active_focused_pane_id(), Some(target_pane));
+        assert!(is_open(&h, &target));
+        assert!(is_open(&h, &neighbor));
+    }
+
+    #[test]
+    fn queue_selection_keys_refuse_a_vanished_target() {
+        let mut h = HostHarness::new();
+        let target_pane = h.add_focused_terminal();
+        let neighbor_pane = h.add_focused_terminal();
+        let target = file_ask(&mut h, target_pane, &[]);
+        let neighbor = file_ask(&mut h, neighbor_pane, &[]);
+        h.focus_pane(target_pane);
+        h.app.toggle_attention_queue_list();
+        assert_eq!(h.app.attention_queue.items[0].id, target);
+
+        let canceled = serde_json::json!({"id": target, "state": "canceled"});
+        let reply = needs_you_call(&mut h, target_pane, "complete", &canceled);
+        assert_eq!(reply["ok"], true, "{reply}");
+        for key in [Key::Enter, Key::X] {
+            h.app.attention_queue.list_hint = None;
+            press_queue_key(&mut h, key);
+            assert_eq!(h.app.active_focused_pane_id(), Some(target_pane));
+            assert!(h.app.attention_queue.open);
+            assert!(is_open(&h, &neighbor));
+            assert_eq!(
+                h.app
+                    .attention_queue
+                    .list_hint
+                    .as_ref()
+                    .map(|(hint, _)| hint.as_str()),
+                Some(MISSING_QUEUE_ROW_HINT)
+            );
+        }
+
+        press_queue_key(&mut h, Key::J);
+        press_queue_key(&mut h, Key::Enter);
+        assert_eq!(h.app.active_focused_pane_id(), Some(neighbor_pane));
     }
 
     #[test]
