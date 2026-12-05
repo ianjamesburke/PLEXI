@@ -6,7 +6,9 @@ markdown that no Rust source in the tree can observe. A path is *binding*
 (not skippable) when any tracked `.rs` file, in any workspace crate or
 `build.rs`:
 
-  * names it with `include_str!` or `include_bytes!` (shipped or test);
+  * names it with `include_str!` or `include_bytes!` (shipped or test), or
+    declares it as a Cargo input in the build-script function that generates
+    an `OUT_DIR` file read by `include_str!`;
   * embeds a directory containing it with `include_dir!` (so `plugins/**` and
     `sdk/python/plexi_sdk/**` are compiled into the binary);
   * names it, or a directory containing it, as a string literal inside the
@@ -23,8 +25,9 @@ directory binds its target. The binding set is recomputed from the tree on
 every call, so a new reference moves a path into the required set with no
 list to edit. A hand-maintained list is a bug.
 
-These fail closed (the gate is required): an `include_*!` argument that is
-neither a literal nor `concat!(env!("CARGO_MANIFEST_DIR"), "...")`, an
+These fail closed (the gate is required): an unsupported `include_*!`
+argument, an `OUT_DIR` string include without a matching generator and
+statically declared inputs in its crate's build script, an
 `include_dir!` with another variable, a reference that escapes the
 repository, a templated `.md` literal with no static directory in a
 manifest-rooted item, a scanner that loses literal sync, and any git error.
@@ -63,6 +66,14 @@ RAW_RE = re.compile(r'[bc]?r(#*)"')
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 FN_RE = re.compile(r"\bfn\s+[A-Za-z_]\w*")
 MANIFEST = "CARGO_MANIFEST_DIR"
+OUT_DIR_ARGS_RE = re.compile(r"\s*env!\s*\(\s*\x00\s*\)\s*,\s*\x00\s*,?\s*\)")
+OUT_DIR_JOIN_RE = re.compile(
+    r"\bPath::new\s*\(\s*&\s*(?:std::env::)?var_os\s*\(\s*(\x00)\s*\)"
+    r"\s*\.expect\s*\(\s*(\x00)\s*\)\s*\)\s*\.join\s*\(\s*(\x00)\s*\)"
+)
+STR_CONST_RE = re.compile(r"\bconst\s+([A-Za-z_]\w*)\s*:\s*&str\s*=\s*(\x00)\s*;")
+PRINTLN_RE = re.compile(r"\bprintln!\s*\(\s*(\x00)")
+RERUN_RE = re.compile(r"cargo::?rerun-if-changed=(.*)")
 
 
 class ScopeError(RuntimeError):
@@ -265,6 +276,48 @@ def _resolve(path: str | None, links: dict[str, str]) -> str | None:
     raise ScopeError(f"symlink loop resolving {path}")
 
 
+def _literal_markers(blanked: str, offsets) -> str:
+    """Mark literal starts for token patterns without exposing their contents."""
+    marked = list(blanked)
+    for offset in offsets:
+        marked[offset] = "\0"
+    return "".join(marked)
+
+
+def _generated_inputs(build: str, output: str) -> list[str]:
+    """Read static Cargo inputs from the function naming this OUT_DIR output."""
+    blanked, literals, _ = _scan(build)
+    marked = _literal_markers(blanked, literals)
+    generators = []
+    for function in FN_RE.finditer(blanked):
+        start, end = _item_span(blanked, function.start())
+        for match in OUT_DIR_JOIN_RE.finditer(marked, start, end):
+            if [literals[match.start(i)] for i in (1, 2, 3)] == ["OUT_DIR", "OUT_DIR", output]:
+                generators.append((start, end))
+    if len(generators) != 1:
+        return []
+    start, end = generators[0]
+    constants = list(STR_CONST_RE.finditer(marked, start, end))
+    inputs = []
+    for match in PRINTLN_RE.finditer(marked, start, end):
+        directive = RERUN_RE.fullmatch(literals[match.start(1)])
+        if not directive:
+            continue
+        if not re.match(r"\s*,?\s*\)", marked[match.end():end]):
+            return []
+        path = directive[1]
+        capture = re.fullmatch(r"\{([A-Za-z_]\w*)\}", path)
+        if capture:
+            values = [literals[item.start(2)] for item in constants if item[1] == capture[1]]
+            if len(values) != 1:
+                return []
+            path = values[0]
+        if not path or path.startswith("/") or any(char in path for char in "{}\\"):
+            return []
+        inputs.append(path)
+    return inputs
+
+
 def binding_paths(root: Path | str, rev: str | None = None) -> dict[str, dict]:
     """Map each binding repo path (file or directory) to {"mode", "how"}.
 
@@ -324,12 +377,23 @@ def binding_paths(root: Path | str, rev: str | None = None) -> dict[str, dict]:
             concat = CONCAT_RE.match(blanked, rest)
             if concat:
                 end = _closing(blanked, concat.end() - 1, "()")
-                parts = [value for offset, value in sorted(literals.items()) if concat.end() <= offset < end]
+                offsets = [offset for offset in literals if concat.end() <= offset < end]
+                parts = [literals[offset] for offset in offsets]
                 if len(parts) == 2 and parts[0] == MANIFEST:
                     target = _normalize(crate / parts[1].lstrip("/"))
                     if kind == "dir" or parts[1].lower().endswith(".md"):
                         bind(target, mode, "include_dir" if kind == "dir" else "include_str", source)
                     continue
+                if kind == "str" and len(parts) == 2 and parts[0] == "OUT_DIR" and parts[1].startswith("/"):
+                    args = _literal_markers(blanked[concat.end():end], (i - concat.end() for i in offsets))
+                    build = (crate / "build.rs").as_posix()
+                    if OUT_DIR_ARGS_RE.fullmatch(args) and build in sources:
+                        inputs = _generated_inputs(sources[build], parts[1][1:])
+                        targets = [_normalize(crate / path) for path in inputs]
+                        if targets and all(path in tracked or path in dirs for path in targets):
+                            for path in targets:
+                                bind(path, mode, "generated-include", source)
+                            continue
             raise ScopeError(f"{source}: cannot resolve include_{kind}! argument")
 
         manifest = []

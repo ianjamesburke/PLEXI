@@ -198,6 +198,56 @@ class DecisionTests(unittest.TestCase):
         })
         self.assert_required(["templates/T.md"], root, "templates/ is bound by manifest-read")
 
+    def test_out_dir_include_binds_its_generator_input(self):
+        root = make_root({
+            "crates/guide/Cargo.toml": "[package]\n",
+            "crates/guide/src/lib.rs": (
+                'const DOC: &str = include_str!(concat!(env!("OUT_DIR"), "/guide.md"));'
+            ),
+            "crates/guide/build.rs": (
+                'fn generate_guide() {\n'
+                '    const SOURCE: &str = "INPUT.md";\n'
+                '    println!("cargo:rerun-if-changed={SOURCE}");\n'
+                '    let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR"))\n'
+                '        .join("guide.md");\n'
+                '    std::fs::write(target, std::fs::read_to_string(SOURCE).unwrap()).unwrap();\n'
+                '}\n'
+            ),
+            "crates/guide/INPUT.md": "generated content",
+            "crates/guide/OTHER.md": "other documentation",
+        })
+        self.addCleanup(shutil.rmtree, root)
+        for rev in (None, commit(root)):
+            with self.subTest(rev=rev):
+                skippable, reasons = scope.decide(["crates/guide/OTHER.md"], root, rev)
+                self.assertTrue(skippable, reasons)
+                skippable, reasons = scope.decide(["crates/guide/INPUT.md"], root, rev)
+                self.assertFalse(skippable, reasons)
+                self.assertIn("bound by generated-include", reasons[0])
+
+    def test_out_dir_include_without_resolvable_input_fails_closed(self):
+        root = make_root({
+            "src/lib.rs": 'const DOC: &str = include_str!(concat!(env!("OUT_DIR"), "/guide.md"));',
+            "docs/OTHER.md": "other documentation",
+        })
+        self.addCleanup(shutil.rmtree, root)
+        for directive in (
+            "",
+            'println!("cargo:rerun-if-changed=docs/MISSING.md");',
+            'println!("cargo:rerun-if-changed={}", input_path());',
+        ):
+            with self.subTest(directive=directive):
+                write(root, {"build.rs": (
+                    'fn unrelated() { println!("cargo:rerun-if-changed=docs/OTHER.md"); }\n'
+                    'fn generate_guide() {\n'
+                    f'    {directive}\n'
+                    '    let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR"))\n'
+                    '        .join("guide.md");\n'
+                    '    std::fs::write(target, "generated").unwrap();\n'
+                    '}\n'
+                )})
+                self.assert_required(["docs/OTHER.md"], root, "binding set unavailable")
+
     def test_exact_repository_path_literal_binds_anywhere(self):
         root = make_root({
             "src/lib.rs": 'fn parity(root: &Path) { read(root.join("docs/cli/PARITY.md")); }\n',
@@ -365,19 +415,21 @@ class RealRepoSanityTests(unittest.TestCase):
     def test_real_repo_binding_markdown_is_required(self):
         root = Path(__file__).resolve().parent.parent
         bindings = scope.binding_paths(root)
-        for path in ("src/assistant/AGENT.md", "docs/CONFIG.md", "README.md"):
+        for path in ("src/assistant/AGENT.md", "docs/CONFIG.md", "README.md", "sdk/python/AUTHORING.md"):
             self.assertIn(path, bindings)
         for path in ("src/assistant/AGENT.md", "docs/CONFIG.md", "README.md",
+                     "sdk/python/AUTHORING.md",
                      "plugins/AGENTS.md", "plugins/brand-new-app/README.md",
                      "sdk/python/plexi_sdk/templates/plugin-contract.md",
                      "sdk/python/plexi_sdk/NEW.md", "registry/NEW.md",
                      "skills/plexi-cli/SKILL.md", "docs/cli/PARITY.md",
                      "website/src/content/docs/config.md", "CHANGELOG.md",
-                     "src/testing/TESTING.md", "src/cli/AGENTS.md"):
+                     "src/testing/TESTING.md", "src/cli/AGENTS.md", "scripts/AGENTS.md"):
             with self.subTest(path=path):
                 self.assertFalse(scope.decide_with([path], bindings)[0], path)
         # Narrowed groups: a file-level include leaves its siblings skippable.
-        for path in ("AGENTS.md", "NORTH_STAR.md", "docs/AGENTS.md", "docs/palette-picker.md",
+        for path in ("AGENTS.md", "NORTH_STAR.md", "docs/AGENTS.md", "docs/explorer.md",
+                     "docs/palette-picker.md",
                      "website/src/content/docs/getting-started.md", "website/src/content/docs/NEW.md"):
             with self.subTest(path=path):
                 self.assertTrue(scope.decide_with([path], bindings)[0], path)

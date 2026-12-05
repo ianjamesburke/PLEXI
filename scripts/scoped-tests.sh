@@ -52,7 +52,7 @@ select_filters() {
 
 selftest() {
     local got first second
-    got=$(select_filters notes/guide.md scripts/AGENTS.md)
+    got=$(select_filters NORTH_STAR.md docs/explorer.md)
     [[ -z "$got" ]] || { printf 'FAIL docs-only selected: %s\n' "$got"; return 1; }
     printf 'PASS non-embedded docs-only: <empty>\n'
     got=$(select_filters docs/CONFIG.md)
@@ -62,14 +62,14 @@ selftest() {
     printf 'PASS embedded markdown -> :: (code)\n'
     got=$(select_filters src/host/model.rs)
     [[ "$got" == *host::* && "$got" == *testing::* ]] || { printf 'FAIL host: %s\n' "$got"; return 1; }
-    printf 'PASS host:\n%s\n' "$got"
+    printf 'PASS host: %s\n' "${got//$'\n'/ }"
     got=$(select_filters src/ui/widgets.rs)
     [[ "$got" == *ui_tests::* && "$got" != *scene_suite* ]] || { printf 'FAIL UI: %s\n' "$got"; return 1; }
     [[ "$(select_filters src/scenes.rs)" == *scene_suite* ]] || { printf 'FAIL shared scene runner requires suite\n'; return 1; }
     [[ "$(select_filters tests/scenes/example.toml)" != *scene_suite* ]] || { printf 'FAIL individual scene selected entire suite\n'; return 1; }
     [[ "$(select_filters src/editor/example.rs)" != *scene_suite* ]] || { printf 'FAIL editor selected entire suite\n'; return 1; }
     printf 'PASS targeted UI and editor; shared scene runner selects suite\n'
-    printf 'PASS UI:\n%s\n' "$got"
+    printf 'PASS UI: %s\n' "${got//$'\n'/ }"
     first=$(select_filters src/ui/widgets.rs src/host/model.rs src/host/model.rs)
     second=$(select_filters src/ui/widgets.rs src/host/model.rs src/host/model.rs)
     [[ "$first" == "$second" ]] || { printf 'FAIL determinism\n'; return 1; }
