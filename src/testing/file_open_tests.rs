@@ -401,12 +401,15 @@ fn a_leading_dash_name_opens_as_a_file() {
 fn missing_binary_and_unresolvable_targets_are_typed_and_open_nothing() {
     let (mut h, caller, pid) = caller();
     let root = h.workspace_root();
-    std::fs::write(root.join("blob"), [0u8, 159, 146, 150]).unwrap();
+    std::fs::write(root.join("run.command"), [0u8, 159, 146, 150]).unwrap();
     let before = pane_count(&h);
 
     let cases = [
         (Open::new("missing.md", &root, caller), "not_found"),
-        (Open::new("blob", &root, caller), "no_handler"),
+        (
+            Open::new("run.command", &root, caller),
+            "launch_type_refused",
+        ),
         (
             Open {
                 cwd: None,
@@ -991,6 +994,21 @@ fn an_os_opener_failure_is_reported() {
     let reply = Open::new("a.txt", &root, caller).send(&mut h, &[pid]);
     assert_eq!(reply["status"], "external_dispatched", "{reply}");
     assert!(reply["pane_id"].is_null(), "{reply}");
+}
+
+/// A file no Plexi handler claims goes to the OS default app: no pane.
+#[test]
+fn a_pdf_goes_to_the_os_default_app() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    std::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n\x00\x01").unwrap();
+    let before = pane_count(&h);
+    crate::app::canvas_bindings::set_test_opener(Some("/usr/bin/true"));
+    let reply = Open::new("paper.pdf", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["status"], "external_dispatched", "{reply}");
+    assert_eq!(reply["matched_by"], "os_default", "{reply}");
+    assert!(reply["pane_id"].is_null(), "{reply}");
+    assert_eq!(pane_count(&h), before);
 }
 
 /// Finding 6: `--tab --no-focus` leaves the caller's tab showing.

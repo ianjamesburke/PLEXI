@@ -494,7 +494,7 @@ impl PlexiApp {
         prepared: super::file_open::PreparedOpen,
         palette_may_reread: bool,
     ) {
-        use super::file_open::{handler_arg, FileOpenError, MatchedBy, OpenHandler};
+        use super::file_open::{handler_arg, MatchedBy, OpenHandler};
         let super::file_open::PreparedOpen {
             target,
             cwd,
@@ -507,13 +507,10 @@ impl PlexiApp {
         loop {
             let chosen = match classified {
                 Ok(chosen) => chosen,
-                Err(error @ FileOpenError::SpecialFile { .. }) => {
-                    log::warn!("open: {target:?} refused ({error})");
-                    return;
-                }
+                // The cascade already ends at the OS default app; anything
+                // it refuses is never handed to the OS.
                 Err(error) => {
-                    log::info!("open: {target:?} → OS default ({error})");
-                    let _logged = shell_open(target, false);
+                    log::warn!("open: {target:?} refused ({error})");
                     return;
                 }
             };
@@ -564,10 +561,14 @@ impl PlexiApp {
                         log::warn!(
                             "open: manifest handler '{id}' failed — OS fallback for '{path}'"
                         );
-                        let _logged = shell_open(target, false);
+                        if super::file_open::refuse_launch_type(target).is_ok() {
+                            let _logged = shell_open(target, false);
+                        }
                     } else {
                         log::warn!("open: handler '{id}' unavailable — OS fallback for '{path}'");
-                        let _logged = shell_open(target, false);
+                        if super::file_open::refuse_launch_type(target).is_ok() {
+                            let _logged = shell_open(target, false);
+                        }
                     }
                 }
             }
@@ -766,7 +767,8 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
             args.push("-R".as_ref());
         }
         args.push(path.as_os_str());
-        (opener_program("open"), args)
+        // Absolute: an `open` shim earlier on PATH must not intercept this.
+        (opener_program("/usr/bin/open"), args)
     };
     #[cfg(target_os = "linux")]
     let (program, args) = {

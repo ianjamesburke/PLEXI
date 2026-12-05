@@ -1870,8 +1870,11 @@ a name that starts with `-`.
 
 A directory opens in Explorer. A file opens with your `[file_handlers]`
 association, then a plugin that declares its type, then the built-in media
-players, then the text editor for text. The new pane opens right of the calling
-pane unless a placement flag says otherwise.
+players, then the text editor for text, and last the macOS default app (no
+pane). A file that would launch or run something (an executable, script,
+application or installer) is refused, never handed to the OS
+(launch_type_refused). The new pane opens right of the calling pane unless a
+placement flag says otherwise.
 
 A file that does not exist is an error (not_found). In a terminal, `plexi open`
 first asks whether to create it; --create skips the question and opens the
@@ -1880,7 +1883,7 @@ until you save, and the parent directory must already exist.
 
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
-error_code such as not_found, no_handler or stale_caller.
+error_code such as not_found, launch_type_refused or stale_caller.
 
 Example: plexi open README.md
 Example: plexi file open docs --down --no-focus
