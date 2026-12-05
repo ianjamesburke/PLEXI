@@ -11,9 +11,12 @@
 # The path table lives in scoped-tests.table (tested for drift by test_filter_check.py).
 # Selection always exits 0. --selftest is a diagnostic and exits 1 on failure.
 # The sibling docs_gate_scope.py classifies Markdown for the Rust suite.
+# --compile-inputs applies that same classification to an explicit merged path
+# list, including Rust and Cargo files that have no scoped host test filter.
 
 table_file="$(dirname "$0")/scoped-tests.table"
 layout_check=check:ui-layout
+compile_inputs=0
 
 # Path -> filters comes from scoped-tests.table (first matching row wins).
 select_filters() {
@@ -27,6 +30,13 @@ select_filters() {
     fi
     for path in "$@"; do
         path=${path#./}
+        if [[ "$compile_inputs" == 1 ]]; then
+            case "$path" in
+                *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|rust-toolchain|rust-toolchain.toml|.cargo/config|.cargo/config.toml)
+                    printf '%s\n' ::
+                    continue ;;
+            esac
+        fi
         if [[ "$path" == src/* ]]; then
             printf '%s\n' "$layout_check"
         fi
@@ -84,6 +94,14 @@ selftest() {
     [[ "$(select_filters plugins/example/app.py sdk/python/example.py)" == suite:python ]] || return 1
     printf 'PASS unknown src: :: and layout guard; scripts: <empty>; PGAP: suite:python\n'
 }
+
+if [[ "${1:-}" == --compile-inputs ]]; then
+    shift
+    compile_inputs=1
+    set -o pipefail
+    select_filters "$@" | sed '/^check:/d; /^suite:/d'
+    exit $?
+fi
 
 if [[ "${1:-}" == --selftest ]]; then
     selftest

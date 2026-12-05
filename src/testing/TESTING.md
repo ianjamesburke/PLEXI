@@ -15,7 +15,10 @@ How Plexi is tested, which layer owns what, and how to add coverage.
 - Add a test if the changed behavior has no coverage. A filter that matches zero tests fails the run.
 - Visible UI change: run the scene that shows it and look at the screenshot.
 - If a person needs to try it: open a PR and run `just pr-install <N>`.
-- On approval: `just merge-pr <N>`. Nothing is re-run after approval.
+- On approval, run `just merge-pr <N>`. After the squash, alpha sync and closeout,
+  it compiles alpha's host test targets when the merged diff affects Rust build
+  inputs. A compile failure reports the PR and alpha commit, runs lane cleanup,
+  and exits nonzero. Test execution is covered by the separate test gates.
 - The beta release runs the full suite, release build and packaging once (`scripts/RELEASE_CHANNELS.md`).
 - `just python-suites` runs the SDK suite and every bundled plugin pytest suite (uv only). The beta package job and the manual Rust host workflow run it.
 
