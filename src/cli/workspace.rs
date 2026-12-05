@@ -155,8 +155,7 @@ fn confirmed_workspace_scope(reply: &Value) -> bool {
         )
 }
 
-/// The host checks the cwd against its verified pane (including nested folder
-/// secrets). Only workspace metadata is read in the CLI.
+/// The host checks the cwd against the verified pane and nested workspaces.
 fn workspace_caller_context(cwd: &Path, op: &str) -> Result<Value, i32> {
     let socket = super::resolve_secret_socket();
     let reply = request_workspace_scope(&socket, cwd).map_err(|error| {
@@ -328,7 +327,7 @@ fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
     let label = format!("secret {op}");
     let reply = receive_secret(&label, payload, HostReply::decode)?;
     let unconfirmed = || {
-        if matches!(op, "get" | "read") {
+        if matches!(op, "get") {
             eprintln!("No value was received from Plexi");
         } else {
             eprintln!("Plexi did not confirm the outcome");
@@ -358,12 +357,8 @@ fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
 
 fn secret_result(op: &str, name: &str, reply: Value) -> Result<Value, i32> {
     match (reply["status"].as_str(), op) {
-        (Some("value"), "get" | "read") if reply["value"].is_string() => Ok(reply),
-        (Some("ok"), "set" | "delete" | "rm") => Ok(reply),
-        (Some("not_found"), "read") => {
-            eprintln!("error: secret '{name}' not found");
-            Err(1)
-        }
+        (Some("value"), "get") if reply["value"].is_string() => Ok(reply),
+        (Some("ok"), "set" | "delete") => Ok(reply),
         (Some("not_found"), _) => {
             eprintln!("error: {}", secret_not_set(name));
             Err(1)
@@ -460,19 +455,10 @@ pub fn workspace_secret_list(
         Ok(reply) => reply,
         Err(code) => return code,
     };
-    let result = serde_json::from_str::<Value>(&reply)
+    let result = serde_json::from_str(&reply)
         .map_err(|error| error.to_string())
-        .and_then(|mut body| {
-            let backend = body
-                .as_object_mut()
-                .and_then(|fields| fields.remove("folder_backend"));
-            let inventory = serde_json::from_value(body).map_err(|error| error.to_string())?;
-            write_secret_inventory(
-                &inventory,
-                backend.as_ref().and_then(Value::as_str),
-                mode.is_json(),
-                &mut std::io::stdout().lock(),
-            )
+        .and_then(|inventory| {
+            write_secret_inventory(&inventory, mode.is_json(), &mut std::io::stdout().lock())
         });
     match result {
         Ok(()) => 0,
@@ -486,7 +472,6 @@ pub fn workspace_secret_list(
 
 fn write_secret_inventory(
     inventory: &crate::workspace::secrets::manager::SecretInventory,
-    folder_backend: Option<&str>,
     json: bool,
     output: &mut impl std::io::Write,
 ) -> Result<(), String> {
@@ -529,22 +514,6 @@ fn write_secret_inventory(
             }
         }
     }
-    let mut folders = entries
-        .iter()
-        .filter_map(|entry| match &entry.target {
-            SecretTarget::Folder(folder) => Some((&entry.name, folder)),
-            _ => None,
-        })
-        .peekable();
-    if folders.peek().is_some() {
-        if let Some(backend) = folder_backend {
-            eprintln!("folder secrets backend: {backend}");
-        }
-        writeln!(output, "Folder scope:").map_err(|e| e.to_string())?;
-        for (name, folder) in folders {
-            writeln!(output, "  {name}  {}", folder.display()).map_err(|e| e.to_string())?;
-        }
-    }
     if let Some(note) = &inventory.grant_details_unavailable {
         writeln!(output, "{note}").map_err(|e| e.to_string())?;
     }
@@ -560,12 +529,8 @@ fn write_secret_inventory(
             }
             SkippedSecrets::FolderNotApproved { count, message, .. } => {
                 let names = count.map_or("Workspace".into(), |count| format!("{count} workspace"));
-                writeln!(output, "{names} secret name(s) held back. {message}").map_err(|e| e.to_string())?;
-            }
-            SkippedSecrets::ExperimentDisabled {
-                count, experiment, ..
-            } => {
-                writeln!(output, "{count} folder secret(s) hidden: {experiment} experiment is off (plexi experiments enable {experiment})").map_err(|e| e.to_string())?;
+                writeln!(output, "{names} secret name(s) held back. {message}")
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
@@ -608,7 +573,7 @@ fn read_secret_value(name: &str, from_env: bool) -> Result<zeroize::Zeroizing<St
         match std::env::var(name) {
             Ok(value) => value,
             Err(_) => {
-                log::warn!("folder_secrets: env var {name} is not set");
+                log::warn!("secret_set: env var {name} is not set");
                 eprintln!("error: env var {name} is not set");
                 return Err(1);
             }
@@ -619,7 +584,7 @@ fn read_secret_value(name: &str, from_env: bool) -> Result<zeroize::Zeroizing<St
         match read_secret_from_stdin() {
             Ok(value) => value,
             Err(err) => {
-                log::warn!("folder_secrets: stdin read failed: {err}");
+                log::warn!("secret_set: stdin read failed: {err}");
                 eprintln!("\nerror: failed to read secret: {err}");
                 return Err(1);
             }
@@ -630,169 +595,6 @@ fn read_secret_value(name: &str, from_env: bool) -> Result<zeroize::Zeroizing<St
         return Err(1);
     }
     Ok(zeroize::Zeroizing::new(value))
-}
-
-/// The CLI refuses, logs, and writes no audit row: the sealed audit belongs
-/// to the host process (stint 1291).
-fn audit_folder_denial(actor: &str, resource: &str, call_id: &str) {
-    log::info!(
-        "folder_secrets: refused actor={actor} resource={resource} call_id={call_id}; not audited, the CLI process does not write the sealed audit"
-    );
-}
-
-fn actor_from_flags(
-    agent: Option<&str>,
-    app: Option<&str>,
-) -> Result<crate::workspace::secrets::SecretActor, i32> {
-    match (agent, app) {
-        (Some(id), None) => Ok(crate::workspace::secrets::SecretActor::agent(id)),
-        (None, Some(id)) => Ok(crate::workspace::secrets::SecretActor::app(id)),
-        _ => {
-            eprintln!("error: pass --agent <id> or --plugin <id>");
-            Err(1)
-        }
-    }
-}
-
-/// Relative flags belong to the caller's cwd. The host canonicalizes the
-/// absolute path before checking the caller's authority.
-fn secret_folder_path(path: &Path) -> Result<String, i32> {
-    let absolute = std::path::absolute(path).map_err(|error| {
-        eprintln!("error: folder {}: {error}", path.display());
-        1
-    })?;
-    absolute.into_os_string().into_string().map_err(|_| {
-        eprintln!("error: folder path must be valid UTF-8");
-        1
-    })
-}
-
-fn folder_feature_available() -> bool {
-    let feature = crate::release::ReleaseFeature::FolderSecrets;
-    if crate::release::feature_enabled(feature) {
-        return true;
-    }
-    eprintln!("{}", crate::release::feature_unavailable_message(feature));
-    false
-}
-
-/// `plexi secret set NAME --folder <path>`.
-pub fn folder_secret_set(
-    name: &str,
-    from_env: bool,
-    global: bool,
-    alias: Option<&str>,
-    folder: &std::path::Path,
-) -> i32 {
-    if !folder_feature_available() {
-        return 1;
-    }
-    if global {
-        eprintln!("error: --folder cannot be combined with --global");
-        return 1;
-    }
-    if alias.is_some() {
-        eprintln!("error: --folder cannot be combined with --alias");
-        return 1;
-    }
-    let folder = match secret_folder_path(folder) {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
-    if !crate::workspace::secrets::manager::valid_env_name(name) {
-        eprintln!("error: secret name '{name}' is not an environment variable name");
-        return 1;
-    }
-    let value = match read_secret_value(name, from_env) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
-    let request = serde_json::json!({"type":"folder_secret_set", "name":name, "folder":folder, "value":value.as_str()});
-    match send_secret("set", name, request) {
-        Ok(reply) => {
-            let (Some(path), Some(backend)) = (
-                reply["target"]["Folder"].as_str(),
-                reply["backend"].as_str(),
-            ) else {
-                eprintln!("error: secret set reply is missing the folder or backend");
-                return 1;
-            };
-            println!("Stored '{name}' for {path} ({backend})");
-            0
-        }
-        Err(code) => code,
-    }
-}
-
-/// `plexi secret rm NAME --folder <path>`.
-pub fn folder_secret_rm(name: &str, folder: &Path) -> i32 {
-    if !folder_feature_available() {
-        return 1;
-    }
-    let folder = match secret_folder_path(folder) {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
-    let request = serde_json::json!({"type":"folder_secret_rm", "name":name, "folder":folder});
-    match send_secret("rm", name, request) {
-        Ok(_) => {
-            println!("Removed '{name}'");
-            0
-        }
-        Err(code) => code,
-    }
-}
-
-/// `plexi secret grant NAME --agent <id>`.
-///
-/// The CLI holds no authority to allow a read, so it refuses every valid
-/// request with `permission_denied` without discovering a folder or opening a
-/// secret store. The host admits a read on its own pending request in Needs you.
-pub fn folder_secret_grant(
-    name: &str,
-    agent: Option<&str>,
-    app: Option<&str>,
-    folder: Option<&std::path::Path>,
-) -> i32 {
-    if !folder_feature_available() {
-        return 1;
-    }
-    let actor = match actor_from_flags(agent, app) {
-        Ok(actor) => actor,
-        Err(code) => return code,
-    };
-    let resource = match folder {
-        Some(folder) => format!("{name}@{}", folder.display()),
-        None => format!("{name}@<folder not supplied>"),
-    };
-    let call_id = format!("secret-grant-{}", uuid::Uuid::new_v4());
-    audit_folder_denial(&actor.id, &resource, &call_id);
-    println!("permission_denied");
-    1
-}
-
-/// Read one folder account through the host's command socket.
-pub fn folder_secret_read(name: &str, folder: Option<&Path>) -> i32 {
-    if !folder_feature_available() {
-        return 1;
-    }
-    let folder = match folder.map(secret_folder_path).transpose() {
-        Ok(folder) => folder,
-        Err(code) => return code,
-    };
-    let cwd = match secret_folder_path(Path::new(".")) {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
-    let request =
-        serde_json::json!({"type":"folder_secret_read", "name":name, "folder":folder, "cwd":cwd});
-    match send_secret("read", name, request) {
-        Ok(reply) => {
-            println!("{}", reply["value"].as_str().expect("validated read reply"));
-            0
-        }
-        Err(code) => code,
-    }
 }
 
 pub(super) fn request_bundle(
@@ -843,61 +645,10 @@ pub(super) fn request_bundle(
     }
 }
 
-/// Run the program with the environment released on this invocation's connection.
-pub fn folder_secret_exec(cwd: &std::path::Path, command: &[String]) -> i32 {
-    if !folder_feature_available() {
-        return 1;
-    }
-    if command.is_empty() {
-        eprintln!("error: secret exec needs a command");
-        return 1;
-    }
-    let cwd = match secret_folder_path(cwd) {
-        Ok(folder) => std::path::PathBuf::from(folder),
-        Err(code) => return code,
-    };
-    let bundle = match request_bundle(
-        "secret exec",
-        serde_json::json!({"type":"folder_secret_exec","cwd":cwd}),
-    ) {
-        Ok(bundle) => bundle,
-        Err(code) => return code,
-    };
-    let pane_env = crate::host::shell::build_env_with_secrets(
-        None,
-        None,
-        crate::host::shell::SecretPolicy::NONE,
-        None,
-    );
-    log::info!(
-        "folder_secrets: exec cwd={} program={}",
-        bundle.cwd.display(),
-        command[0]
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "foreground: the command owns the terminal and its exit code is passed through"
-    )]
-    let mut child = std::process::Command::new(&command[0]);
-    child.args(&command[1..]).current_dir(&bundle.cwd);
-    child.envs(pane_env);
-    for entry in &bundle.values {
-        child.env(&entry.name, &entry.value.0);
-    }
-    match child.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(err) => {
-            eprintln!("error: failed to spawn {}: {err}", command[0]);
-            1
-        }
-    }
-}
-
 // ── plexi plugin subcommands ─────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod secret_set_tests {
-    use super::folder_secret_grant;
     use std::fs;
     use tempfile::TempDir;
 
@@ -978,8 +729,6 @@ pub(crate) mod secret_set_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(dir.path().join("profile"));
-        let _enabled =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let approved = dir.path().canonicalize().unwrap().join("approved");
         let other = dir.path().join("other");
         fs::create_dir(&approved).unwrap();
@@ -991,116 +740,47 @@ pub(crate) mod secret_set_tests {
         )
         .unwrap();
         let snippet = "pwd -P > \"$1\"";
-        for kind in ["folder_secret_exec", "run_secrets"] {
-            let output = dir.path().join(format!("{kind}.cwd"));
-            let args = [output.to_str().unwrap().to_owned()];
-            let link = dir.path().join(kind);
-            symlink(&approved, &link).unwrap();
-            let other = other.clone();
-            BUNDLE_RESPONSE.set(Some(Box::new(move |wire| {
-                assert_eq!(wire["type"], kind);
-                let cwd = std::path::Path::new(wire["cwd"].as_str().unwrap());
-                let canonical = cwd.canonicalize().unwrap();
-                fs::remove_file(cwd).unwrap();
-                symlink(other, cwd).unwrap();
-                serde_json::json!({
-                    "status": "values", "cwd": canonical, "values": [],
-                    "run": snippet, "steps": [], "on_load": []
-                })
-                .to_string()
-            })));
-            let code = if kind == "folder_secret_exec" {
-                let command = [
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    snippet.into(),
-                    "--".into(),
-                    args[0].clone(),
-                ];
-                super::folder_secret_exec(&link, &command)
-            } else {
-                crate::cli::run::run_command_for_root(
-                    Some(&approved),
-                    &link,
-                    "build",
-                    &args,
-                    super::OutputMode::Text,
-                )
-                .exit_code
-            };
-            assert_eq!(code, 0, "{kind}");
-            let observed = fs::read_to_string(&output).unwrap();
-            assert_eq!(
-                std::path::Path::new(observed.trim_end()),
-                approved,
-                "{kind}"
-            );
-        }
+        let output = dir.path().join("run_secrets.cwd");
+        let args = [output.to_str().unwrap().to_owned()];
+        let link = dir.path().join("link");
+        symlink(&approved, &link).unwrap();
+        let other = other.clone();
+        BUNDLE_RESPONSE.set(Some(Box::new(move |wire| {
+            assert_eq!(wire["type"], "run_secrets");
+            let cwd = std::path::Path::new(wire["cwd"].as_str().unwrap());
+            let canonical = cwd.canonicalize().unwrap();
+            fs::remove_file(cwd).unwrap();
+            symlink(other, cwd).unwrap();
+            serde_json::json!({
+                "status": "values", "cwd": canonical, "values": [],
+                "run": snippet, "steps": [], "on_load": []
+            })
+            .to_string()
+        })));
+        let code = crate::cli::run::run_command_for_root(
+            Some(&approved),
+            &link,
+            "build",
+            &args,
+            super::OutputMode::Text,
+        )
+        .exit_code;
+        assert_eq!(code, 0);
+        let observed = fs::read_to_string(&output).unwrap();
+        assert_eq!(std::path::Path::new(observed.trim_end()), approved);
     }
 
     #[test]
     fn secret_commands_require_a_final_reply() {
         let pending =
             serde_json::json!({"status":"permission_required","pending_request_id":"old"});
-        for op in ["get", "set", "delete", "read", "rm"] {
+        for op in ["get", "set", "delete"] {
             assert_eq!(
                 super::secret_result(op, "KEY", pending.clone()),
                 Err(1),
                 "{op}"
             );
         }
-    }
-
-    /// Stint 1635: the CLI refuses a grant without touching any store, with
-    /// or without `--folder`, and writes no allow or audit.
-    #[test]
-    fn cli_secret_grant_refuses_without_touching_the_store() {
-        let _enabled =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("profile");
-        let _guard = crate::config::set_test_profile_dir(profile.clone());
-        let folder = dir.path().join("B");
-        fs::create_dir(&folder).unwrap();
-        // A stored binding gives folder discovery something to find.
-        crate::workspace::secrets::set_folder_secret(
-            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-            "FOLDER_B_SECRET_1635",
-            &folder,
-            "test-only",
-        )
-        .unwrap();
-        for (agent, app, folder) in [
-            (Some("me"), None, Some(folder.as_path())),
-            (Some("me"), None, None),
-            (None, Some("mail"), Some(folder.as_path())),
-            (None, Some("mail"), None),
-        ] {
-            crate::workspace::secrets::take_test_store_calls();
-            let code = folder_secret_grant("FOLDER_B_SECRET_1635", agent, app, folder);
-            assert_eq!(code, 1);
-            assert_eq!(
-                crate::workspace::secrets::take_test_store_calls(),
-                0,
-                "a grant refusal must not open the store (folder={folder:?})"
-            );
-        }
-        assert!(
-            !profile.join("grants.toml").exists(),
-            "the cli must not record a folder-secret allow"
-        );
-        // Stint 1291: the CLI process does not write the sealed audit; the
-        // refusal is logged only.
-        assert!(
-            !profile.join("permission-audit.jsonl").exists(),
-            "the cli must not write the sealed audit"
-        );
-        crate::workspace::secrets::remove_folder_secret(
-            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-            "FOLDER_B_SECRET_1635",
-            &folder,
-        )
-        .unwrap();
     }
 
     use crate::host::anchor::check_workspace_init_root;
@@ -1222,7 +902,7 @@ mod secret_list_tests {
         manager::{mutate_secret, Mutation, SecretTarget},
     };
 
-    fn check_listing(global: bool, folders_enabled: bool, json: bool) {
+    fn check_listing(global: bool, json: bool) {
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().into());
         let root = tempfile::tempdir().unwrap();
@@ -1231,27 +911,16 @@ mod secret_list_tests {
         let root_path = crate::platform::path::canonical_or_self(root.path());
         let monitor = crate::broker::gate::PermissionMonitor::for_profile(profile.path()).unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let names = [
-            format!("GLOBAL_{suffix}"),
-            format!("WORKSPACE_{suffix}"),
-            format!("FOLDER_{suffix}"),
-        ];
+        let names = [format!("GLOBAL_{suffix}"), format!("WORKSPACE_{suffix}")];
         let targets = [
             SecretTarget::Global,
             SecretTarget::Workspace {
                 id: cfg.id,
-                root: root_path.clone(),
+                root: root_path,
             },
-            SecretTarget::Folder(root_path),
         ];
-        let _enabled =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         for (name, target) in names.iter().zip(&targets) {
-            let store = if matches!(target, SecretTarget::Folder(_)) {
-                secrets::folder_store(crate::broker::custody::TEST_HOST)
-            } else {
-                secrets::system_store(crate::broker::custody::TEST_HOST)
-            };
+            let store = secrets::system_store(crate::broker::custody::TEST_HOST);
             mutate_secret(
                 store,
                 &monitor,
@@ -1262,12 +931,6 @@ mod secret_list_tests {
             .unwrap();
         }
         secrets::write_terminal_env_inject(root.path(), &names[1], true).unwrap();
-        let enabled = if folders_enabled {
-            vec![crate::release::ReleaseFeature::FolderSecrets]
-        } else {
-            vec![]
-        };
-        let _experiment = crate::release::set_test_experiments(&enabled);
         let child = root.path().join("child");
         std::fs::create_dir(&child).unwrap();
         let mut output = Vec::new();
@@ -1278,7 +941,7 @@ mod secret_list_tests {
             &crate::broker::principal::Principal::External,
         )
         .unwrap();
-        write_secret_inventory(&inventory, Some("in-memory"), json, &mut output).unwrap();
+        write_secret_inventory(&inventory, json, &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains(&names[0]), "global entry missing: {output}");
         assert_eq!(
@@ -1286,19 +949,7 @@ mod secret_list_tests {
             !global,
             "workspace visibility: {output}"
         );
-        assert_eq!(
-            output.contains(&names[2]),
-            !global && folders_enabled,
-            "folder visibility: {output}"
-        );
         assert!(!output.contains("never-print-this-secret-canary"));
-        if !global && !folders_enabled {
-            assert!(output.contains(if json {
-                "experiment_disabled"
-            } else {
-                "folder secret(s) hidden"
-            }));
-        }
         if json {
             let rows: serde_json::Value = serde_json::from_str(&output).unwrap();
             if global {
@@ -1317,41 +968,27 @@ mod secret_list_tests {
                 "injection annotation: {output}"
             );
         }
-        let _cleanup =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         for (name, target) in names.iter().zip(&targets) {
-            let store = if matches!(target, SecretTarget::Folder(_)) {
-                secrets::folder_store(crate::broker::custody::TEST_HOST)
-            } else {
-                secrets::system_store(crate::broker::custody::TEST_HOST)
-            };
+            let store = secrets::system_store(crate::broker::custody::TEST_HOST);
             mutate_secret(store, &monitor, target, name, Mutation::Delete).unwrap();
         }
     }
 
     #[test]
-    fn text_global_omits_workspace_and_folders() {
-        check_listing(true, true, false);
+    fn text_global_omits_workspace() {
+        check_listing(true, false);
     }
     #[test]
-    fn json_global_omits_workspace_and_folders() {
-        check_listing(true, true, true);
+    fn json_global_omits_workspace() {
+        check_listing(true, true);
     }
     #[test]
-    fn text_folder_experiment_off_omits_folders() {
-        check_listing(false, false, false);
+    fn text_workspace_includes_injection() {
+        check_listing(false, false);
     }
     #[test]
-    fn json_folder_experiment_off_omits_folders() {
-        check_listing(false, false, true);
-    }
-    #[test]
-    fn text_folder_experiment_on_includes_folders_and_injection() {
-        check_listing(false, true, false);
-    }
-    #[test]
-    fn json_folder_experiment_on_includes_folders() {
-        check_listing(false, true, true);
+    fn json_workspace_includes_global_and_workspace() {
+        check_listing(false, true);
     }
 }
 

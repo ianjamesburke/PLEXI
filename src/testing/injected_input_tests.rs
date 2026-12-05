@@ -115,10 +115,7 @@ fn opened(h: &HostHarness, before: &[PaneId]) -> Vec<PaneAuthority> {
 
 fn holds_nothing(grant: &PaneAuthority, receiver: PaneId) {
     assert!(!grant.is_desktop(), "{grant:?}");
-    assert!(
-        !grant.secrets.workspace_terminal_env && !grant.secrets.folder,
-        "{grant:?}"
-    );
+    assert!(!grant.secrets.workspace_terminal_env, "{grant:?}");
     assert_eq!(
         grant.provenance,
         Provenance::VerifiedPane { pane_id: receiver }

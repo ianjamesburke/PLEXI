@@ -34,35 +34,18 @@ impl PlexiApp {
         origin: &crate::broker::caller::RequestOrigin,
         response_file: &str,
     ) {
-        self.serve_secret_read(
+        self.run_secret_request(
+            "secret.get",
             name,
             SecretAsk::workspace(global, workspace_root),
             origin,
             response_file,
-        );
-    }
-
-    pub(super) fn serve_secret_read(
-        &self,
-        name: &str,
-        ask: SecretAsk,
-        origin: &RequestOrigin,
-        response_file: &str,
-    ) {
-        let tool = if ask.is_folder() {
-            crate::workspace::secrets::SECRET_READ_TOOL
-        } else {
-            "secret.get"
-        };
-        self.run_secret_request(
-            tool,
-            name,
-            ask,
-            origin,
-            response_file,
             |request, monitor| {
-                if let SecretTarget::One { scope, .. } = &request.target {
-                    request.read_and_release(&monitor, scope.store(&request.host));
+                if matches!(request.target, SecretTarget::One { .. }) {
+                    request.read_and_release(
+                        &monitor,
+                        crate::workspace::secrets::system_store(&request.host),
+                    );
                 }
             },
         );
@@ -87,7 +70,7 @@ impl PlexiApp {
             "{tool}: caller={} name={name} scope={ask:?}",
             origin.class()
         );
-        if let Err(error) = ask.validate(name) {
+        if let Err(error) = ask.validate() {
             stream_reply(
                 &reply_path,
                 serde_json::json!({"status":"error","error":error}),
@@ -116,27 +99,19 @@ impl PlexiApp {
                 let scope = AdmittedScope::of(&pane.authority);
                 let authority = self.pane_context_authority_root(id);
                 let target = match &ask {
-                    SecretAsk::Folder(path)
-                    | SecretAsk::Workspace(Some(path))
+                    SecretAsk::Workspace(Some(path))
                     | SecretAsk::Bundle { cwd: path, .. } => Some(path),
-                    SecretAsk::DiscoverFolder(_) => authority.as_ref(),
                     SecretAsk::Global | SecretAsk::Inventory(_) | SecretAsk::Workspace(None) => None,
                 };
                 if target.is_some_and(|root| {
                     authority.as_ref() != Some(root) || !self.pane_may_access_context_root(id, root)
-                }) || matches!(&ask, SecretAsk::Bundle { command: Some((_, Some(root))), .. } if Some(root) != authority.as_ref())
-                    || (matches!(ask, SecretAsk::DiscoverFolder(_)) && authority.is_none())
+                }) || matches!(&ask, SecretAsk::Bundle { command: (_, Some(root)), .. } if Some(root) != authority.as_ref())
                 {
-                    let prefix = if ask.is_folder() && tool != crate::workspace::secrets::SECRET_READ_TOOL {
-                        "folder:"
-                    } else {
-                        ""
-                    };
                     let path = target.map(|p| p.display().to_string()).unwrap_or_default();
                     monitor.note_denial(
                         &crate::broker::principal::RecordOwner::requester(&pane.principal()),
                         tool,
-                        &format!("{name}@{prefix}{path}"),
+                        &format!("{name}@{path}"),
                         "",
                         "context_scope_violation",
                     );
@@ -271,17 +246,15 @@ struct FolderGate<'a> {
     wait: &'a dyn Fn(HeldFolder) -> Result<(), TargetError>,
 }
 
-/// Scope requested on the wire. Folder discovery runs on the secret worker.
+/// Scope requested on the wire.
 #[derive(Debug)]
 pub(super) enum SecretAsk {
     Global,
     Inventory(Box<Inventory>),
     Workspace(Option<PathBuf>),
-    Folder(PathBuf),
-    DiscoverFolder(PathBuf),
     Bundle {
         cwd: PathBuf,
-        command: Option<(String, Option<PathBuf>)>,
+        command: (String, Option<PathBuf>),
     },
 }
 
@@ -294,40 +267,14 @@ impl SecretAsk {
         }
     }
 
-    fn is_folder(&self) -> bool {
-        matches!(self, Self::Folder(_) | Self::DiscoverFolder(_))
-    }
-
-    fn validate(&mut self, name: &str) -> Result<(), String> {
+    fn validate(&mut self) -> Result<(), String> {
         if let Self::Bundle { cwd, command } = self {
-            let feature = crate::release::ReleaseFeature::FolderSecrets;
-            if command.is_none() && !crate::release::feature_enabled(feature) {
-                return Err(crate::release::feature_unavailable_message(feature));
-            }
-            *cwd = crate::workspace::secrets::canonical_folder(cwd)?;
-            if let Some((_, Some(root))) = command {
-                *root = crate::workspace::secrets::canonical_folder(root)?;
+            *cwd = bundle::canonical_directory(cwd)?;
+            if let Some(root) = &mut command.1 {
+                *root = bundle::canonical_directory(root)?;
             }
             if cwd.to_str().is_none() {
                 return Err("The canonical working directory must be valid UTF-8.".into());
-            }
-            return Ok(());
-        }
-        if self.is_folder() {
-            let feature = crate::release::ReleaseFeature::FolderSecrets;
-            if !crate::release::feature_enabled(feature) {
-                return Err(crate::release::feature_unavailable_message(feature));
-            }
-            if !crate::workspace::secrets::manager::valid_env_name(name) {
-                return Err(format!(
-                    "secret name '{name}' is not an environment variable name"
-                ));
-            }
-            if let Self::Folder(path) = self {
-                *path = crate::workspace::secrets::canonical_folder(path)?;
-                if path.to_str().is_none() {
-                    return Err("The canonical folder path must be valid UTF-8.".into());
-                }
             }
         }
         Ok(())
@@ -412,41 +359,6 @@ impl SecretAsk {
                 } else {
                     Err("No workspace found. Run plexi workspace init or use --global.".into())
                 }
-            }
-            Self::Folder(path) => Ok(SecretScope::Folder { path }),
-            Self::DiscoverFolder(cwd) => {
-                let cwd = crate::workspace::secrets::canonical_folder(&cwd)?;
-                let folders: Vec<_> = crate::workspace::secrets::scan_folder_secrets(
-                    crate::workspace::secrets::folder_store(host),
-                )?
-                .into_iter()
-                .filter(|meta| {
-                    meta.name == name && discovery_root.is_none_or(|root| root == meta.folder)
-                })
-                .map(|meta| meta.folder)
-                .collect();
-                let nearest = folders
-                    .iter()
-                    .filter(|path| cwd.starts_with(path))
-                    .max_by_key(|path| path.components().count());
-                let path = match (nearest, folders.as_slice()) {
-                    (Some(path), _) | (None, [path]) => path.clone(),
-                    (_, []) => return Err(format!("secret '{name}' not found").into()),
-                    _ => {
-                        return Err(format!(
-                            "secret '{name}' is set on more than one folder; pass --folder"
-                        )
-                        .into())
-                    }
-                };
-                if path.to_str().is_none()
-                    || crate::workspace::secrets::canonical_folder(&path)? != path
-                {
-                    return Err(TargetError::Unavailable(
-                        "The stored folder no longer has a canonical UTF-8 path.".into(),
-                    ));
-                }
-                Ok(SecretScope::Folder { path })
             }
         };
         Ok(SecretTarget::One {
@@ -888,7 +800,6 @@ mod worker_test {
             scanned: std::sync::mpsc::Sender<()>,
             resume: std::sync::mpsc::Receiver<()>,
         },
-        ObserveStoreBeforeClick(std::sync::mpsc::Sender<usize>),
         DropReply,
     }
     thread_local! {
@@ -930,12 +841,6 @@ mod worker_test {
 
     pub(super) fn deadline(real: Instant, claim: bool) -> Instant {
         TIMING.with_borrow_mut(|mode| match mode {
-            Timing::ObserveStoreBeforeClick(tx) if !claim => {
-                tx.send(crate::workspace::secrets::take_test_store_calls())
-                    .unwrap();
-                *mode = Timing::Normal;
-                real
-            }
             Timing::PauseAfterAsk(resume) if !claim => {
                 resume
                     .recv_timeout(std::time::Duration::from_secs(10))
@@ -955,18 +860,12 @@ mod worker_test {
         run: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         let timing = TIMING.take();
-        let feature = crate::release::ReleaseFeature::FolderSecrets;
-        let features: Vec<_> = crate::release::feature_enabled(feature)
-            .then_some(feature)
-            .into_iter()
-            .collect();
         let listing = crate::workspace::secrets::test_listing();
         let worker = std::thread::Builder::new()
             .name(tool.into())
             .spawn(move || {
                 let _listing = crate::workspace::secrets::share_test_listing(listing);
                 let _profile = crate::config::set_test_profile_dir(profile);
-                let _experiments = crate::release::set_test_experiments(&features);
                 TIMING.replace(timing);
                 let logs = crate::testing::test_log::capture_with_debug();
                 run();
@@ -1293,149 +1192,6 @@ mod list_tests {
         assert!(super::worker_test::join().0 > 0, "the worker must scan");
     }
 
-    /// A nested folder binding isolates its subtree from the parent pane. The
-    /// profile index can be missing or stale, so the store itself decides.
-    #[test]
-    fn nested_folder_isolation_survives_a_stale_secret_index() {
-        use secrets::TestListing::{Exact, ScanFails, StaleIndex};
-
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let mut h = HostHarness::new();
-        let root = h.workspace_root().canonicalize().unwrap();
-        let cfg = secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
-        let nested = root.join("nested");
-        std::fs::create_dir(&nested).unwrap();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let (hidden, parent) = (format!("HIDDEN_{suffix}"), format!("PARENT_{suffix}"));
-        let account = secrets::workspace_account_for_test(&cfg.id, &parent);
-        let host = crate::broker::custody::TEST_HOST;
-        secrets::set_folder_secret(secrets::folder_store(host), &hidden, &nested, "fixture").unwrap();
-        secrets::system_store(host).set(&account, "fixture").unwrap();
-        let pane = h.add_focused_terminal();
-        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
-        let frame = serde_json::json!({"type":"secret_list","cwd":nested,"global":false});
-        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        for listing in [Exact, StaleIndex] {
-            let _listing = secrets::set_test_listing(listing);
-            send(&mut h, frame.clone(), Some(peer.clone()));
-            monitor
-                .approve_pending(&pending_secret_list(&monitor).pending_request_id, ApprovalChoice::Once)
-                .unwrap();
-            let allowed = send(&mut h, frame.clone(), Some(peer.clone()));
-            assert!(allowed["entries"].is_array(), "{allowed}");
-            let body = allowed.to_string();
-            assert!(!body.contains(&hidden) && !body.contains(&parent), "{body}");
-            assert_eq!(allowed["skipped"][0]["reason"], "outside_pane_context");
-        }
-        let _listing = secrets::set_test_listing(ScanFails);
-        let refused = send(&mut h, frame, Some(peer));
-        assert_eq!(refused["error_code"], "permission_denied", "{refused}");
-        assert!(refused["error"].as_str().unwrap().contains("scan"), "{refused}");
-        assert!(monitor.host_records().pending().is_empty());
-        secrets::remove_folder_secret(secrets::folder_store(host), &hidden, &nested).unwrap();
-        secrets::system_store(host).delete(&account).unwrap();
-    }
-
-    /// Listing a name must leave every other reader able to see it: the event
-    /// thread reads only the index, so the scan behind a listing rebuilds it.
-    #[test]
-    fn a_secret_list_rebuilds_the_index_the_host_thread_reads() {
-        let mut h = HostHarness::new();
-        let root = h.workspace_root().canonicalize().unwrap();
-        let nested = root.join("nested");
-        std::fs::create_dir(&nested).unwrap();
-        let store = secrets::folder_store(crate::broker::custody::TEST_HOST);
-        let name = format!("INDEXED_{}", uuid::Uuid::new_v4().simple());
-        secrets::set_folder_secret(store, &name, &nested, "fixture").unwrap();
-        let pane = h.add_focused_terminal();
-        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
-        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        let isolated = |h: &HostHarness| {
-            !h.app.scope_may_access(&root, &nested)
-                && crate::app::context_scope::check_context_scope(root.clone(), &nested).is_err()
-        };
-        // At the root only the inventory scan runs; below it the scope check scans too.
-        for cwd in [&root, &nested] {
-            let _listing = secrets::set_test_listing(secrets::TestListing::StaleIndex);
-            assert!(!isolated(&h), "the fixture index must start stale");
-            let frame = serde_json::json!({"type":"secret_list","cwd":cwd,"global":false});
-            send(&mut h, frame.clone(), Some(peer.clone()));
-            monitor
-                .approve_pending(&pending_secret_list(&monitor).pending_request_id, ApprovalChoice::Once)
-                .unwrap();
-            assert!(send(&mut h, frame, Some(peer.clone()))["entries"].is_array());
-            super::worker_test::join();
-            assert!(isolated(&h), "{} listed but left unisolated", cwd.display());
-        }
-        secrets::remove_folder_secret(store, &name, &nested).unwrap();
-    }
-
-    /// Folder discovery and exec run on the worker, so a stale index hides
-    /// nothing from them and an unreadable store is an error, not "not found".
-    #[test]
-    fn folder_readers_on_the_worker_use_the_store_not_the_index() {
-        use secrets::TestListing::{ScanFails, StaleIndex};
-
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().into());
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let host = crate::broker::custody::TEST_HOST;
-        let store = secrets::folder_store(host);
-        let name = format!("WORKER_{}", uuid::Uuid::new_v4().simple());
-        secrets::set_folder_secret(store, &name, &root, "fixture").unwrap();
-        let monitor = PermissionMonitor::ephemeral();
-        let discover = || {
-            super::SecretAsk::DiscoverFolder(root.clone())
-                .target_for("secret.read", name.clone(), None, &super::unexpected_wait(&monitor), host)
-                .map(drop)
-                .map_err(|error| error.to_string())
-        };
-        let exec = || {
-            super::Bundle::discover(root.clone(), None, None, &super::unexpected_wait(&monitor), host)
-                .map(|bundle| bundle.names.contains_key(&name))
-                .map_err(|error| error.to_string())
-        };
-        for reader in ["read", "exec"] {
-            let _listing = secrets::set_test_listing(StaleIndex);
-            match reader {
-                "read" => assert_eq!(discover(), Ok(())),
-                _ => assert_eq!(exec(), Ok(true)),
-            }
-        }
-        let _listing = secrets::set_test_listing(ScanFails);
-        assert!(discover().unwrap_err().contains("scan"));
-        assert!(exec().unwrap_err().contains("scan"));
-        secrets::remove_folder_secret(store, &name, &root).unwrap();
-    }
-
-    /// The binding can appear between the click's scope and the scan.
-    #[test]
-    fn a_folder_bound_after_scope_selection_withholds_the_listing() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let nested = root.join("nested");
-        std::fs::create_dir(&nested).unwrap();
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().into());
-        let scope =
-            secrets::manager::InventoryScope::resolve(&nested, false, Some(&root), Vec::new())
-                .unwrap();
-        let store = secrets::folder_store(crate::broker::custody::TEST_HOST);
-        let name = format!("LATE_{}", uuid::Uuid::new_v4().simple());
-        secrets::set_folder_secret(store, &name, &nested, "fixture").unwrap();
-        let outcome = secrets::manager::inventory_for_caller(
-            scope,
-            &crate::broker::principal::Principal::External,
-        );
-        secrets::remove_folder_secret(store, &name, &nested).unwrap();
-        let error = outcome.err().expect("a newly isolated folder was listed");
-        assert!(error.contains("folder"), "{error}");
-    }
-
     #[test]
     fn invalid_workspace_config_is_sanitized_before_consent() {
         let mut h = HostHarness::new();
@@ -1548,101 +1304,6 @@ mod list_tests {
     }
 
     #[test]
-    fn folder_requests_check_feature_and_arguments_before_a_card() {
-        let mut h = HostHarness::new();
-        let root = h.workspace_root();
-        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        let feature = crate::release::ReleaseFeature::FolderSecrets;
-        for op in ["read", "set", "rm"] {
-            let mut request = serde_json::json!({"type": format!("folder_secret_{op}"), "name":"VALID", "folder":root});
-            if op == "set" {
-                request["value"] = "fixture".into();
-            }
-            if op == "read" {
-                request["cwd"] = serde_json::json!(root);
-            }
-            let _off = crate::release::set_test_experiments(&[]);
-            let reply = send(&mut h, request.clone(), None);
-            assert_eq!(
-                reply,
-                serde_json::json!({"status":"error","error":crate::release::feature_unavailable_message(feature)})
-            );
-            let _on = crate::release::set_test_experiments(&[feature]);
-            for (field, value, expected) in [
-                (
-                    "name",
-                    serde_json::json!("bad=name"),
-                    "environment variable name",
-                ),
-                ("folder", serde_json::json!(root.join("missing")), "missing"),
-            ] {
-                let mut bad = request.clone();
-                bad[field] = value;
-                let reply = send(&mut h, bad, None);
-                assert_eq!(reply["status"], "error");
-                assert!(
-                    reply["error"].as_str().unwrap().contains(expected),
-                    "{reply}"
-                );
-            }
-            if op == "set" {
-                request["value"] = "".into();
-                let reply = send(&mut h, request, None);
-                assert_eq!(reply["status"], "error");
-                assert!(reply["error"].as_str().unwrap().contains("empty"));
-            }
-            assert!(monitor.host_records().questions(true).is_empty());
-        }
-    }
-
-    #[test]
-    fn exact_pane_folder_verbs_wait_for_their_own_decision() {
-        let mut h = HostHarness::new();
-        let pane = h.add_focused_terminal();
-        let peer = PeerWitness::for_live_pids(&[h.shell_pid(pane)]);
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let root = h.workspace_root().canonicalize().unwrap();
-        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        let name = format!("PANE_{}", uuid::Uuid::new_v4().simple());
-        let other = tempfile::tempdir().unwrap();
-        secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), &name, other.path(), "outside-root")
-            .unwrap();
-        for op in ["set", "read", "rm"] {
-            let mut request = serde_json::json!({"type": format!("folder_secret_{op}"), "name":name, "folder":root});
-            if op == "set" {
-                request["value"] = "pane-folder-canary".into();
-            }
-            if op == "read" {
-                request["folder"] = serde_json::Value::Null;
-                request["cwd"] = serde_json::json!(other.path());
-            }
-            for choice in [ApprovalChoice::Deny, ApprovalChoice::Once] {
-                let (client, ask) = live_secret(&mut h, request.clone(), &peer);
-                assert_eq!(ask.actor_id, format!("pane:{pane}"));
-                assert_eq!(monitor.host_records().open().len(), 1);
-                monitor
-                    .approve_pending(&ask.pending_request_id, choice)
-                    .unwrap();
-                let reply = read_client(client, op);
-                if choice == ApprovalChoice::Deny {
-                    assert_eq!(reply["status"], "denied");
-                } else if op == "read" {
-                    assert_eq!(reply["value"], "pane-folder-canary");
-                } else {
-                    assert_eq!(reply["status"], "ok");
-                }
-                let discovery = usize::from(op == "read");
-                assert_eq!(
-                    super::worker_test::join().0,
-                    discovery + usize::from(choice == ApprovalChoice::Once)
-                );
-                assert!(monitor.host_records().open().is_empty());
-            }
-        }
-    }
-
-    #[test]
     fn bundle_pane_scope_and_missing_names() {
         let mut h = HostHarness::new();
         let ws = h.workspace_root();
@@ -1669,22 +1330,10 @@ mod list_tests {
             )
             .unwrap();
         let peer = PeerWitness::for_live_pids(&[h.terminal_backend(pane).child_pid()]);
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let root = h.workspace_root().canonicalize().unwrap();
         let config =
             secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
         secrets::approve_workspace_for_test(&root);
-        let ancestor = format!("ANCESTOR_{}", uuid::Uuid::new_v4().simple());
-        secrets::set_folder_secret(
-            secrets::folder_store(crate::broker::custody::TEST_HOST),
-            &ancestor,
-            root.parent().unwrap(),
-            "ancestor-canary",
-        )
-        .unwrap();
-        secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), "LOCAL", &root, "local-canary")
-            .unwrap();
         secrets::write_terminal_env_inject(&root, "REQUIRED", true).unwrap();
         let commands = crate::cli::ensure_commands_file(Some(&root));
         std::fs::write(
@@ -1693,152 +1342,75 @@ mod list_tests {
         )
         .unwrap();
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        for kind in ["folder_secret_exec", "run_secrets"] {
-            let mut wire = serde_json::json!({"type":kind, "cwd":root});
-            if kind == "run_secrets" {
-                wire["command"] = "build".into();
-                wire["workspace_root"] = serde_json::json!(root);
-            }
-            let mut wrong = wire.clone();
-            wrong["cwd"] = serde_json::json!(root.parent());
-            let denied = send(&mut h, wrong, Some(peer.clone()));
-            assert_eq!(denied["error_code"], "permission_denied");
-            assert!(
-                std::fs::read_to_string(h.profile_dir().join("permission-audit.jsonl"))
-                    .unwrap()
-                    .contains("context_scope_violation")
-            );
-            let (client, card) = live_secret(&mut h, wire.clone(), &peer);
-            assert_eq!(card.actor_id, format!("pane:{pane}"));
-            assert!(card.input_summary.contains("REQUIRED"));
-            assert!(!card.input_summary.contains(&ancestor));
-            assert!(card.input_summary.contains(if kind == "run_secrets" {
-                "build"
-            } else {
-                "LOCAL"
-            }));
-            assert!(monitor
-                .approve_pending(&card.pending_request_id, ApprovalChoice::Session)
-                .is_err());
-            monitor
-                .approve_pending(&card.pending_request_id, ApprovalChoice::Once)
-                .unwrap();
-            assert_eq!(
-                read_client(client, kind),
-                serde_json::json!({"status":"missing","names":["REQUIRED"]})
-            );
-            super::worker_test::join();
-            let account = secrets::workspace_account_for_test(&config.id, "REQUIRED");
-            secrets::system_store(crate::broker::custody::TEST_HOST)
-                .set(&account, "terminal-canary")
-                .unwrap();
-            let outside = PeerWitness::for_live_pids(&[std::process::id()]);
-            let (client, granted) = live_secret(&mut h, wire.clone(), &outside);
-            assert!(granted.input_summary.contains("REQUIRED"));
-            let (denied, other) = live_secret(&mut h, wire.clone(), &outside);
-            assert_eq!(other.resource_id, granted.resource_id);
-            assert_ne!(other.pending_request_id, granted.pending_request_id);
-            monitor
-                .approve_pending(&other.pending_request_id, ApprovalChoice::Deny)
-                .unwrap();
-            assert_eq!(read_client(denied, kind)["status"], "denied");
-            assert_eq!(
-                super::worker_test::join().0,
-                usize::from(kind == "folder_secret_exec")
-            );
-            assert_eq!(monitor.host_records().open().len(), 1);
-            monitor
-                .approve_pending(&granted.pending_request_id, ApprovalChoice::Once)
-                .unwrap();
-            let reply = read_client(client, kind);
-            assert_eq!(reply["status"], "values");
-            assert_eq!(reply["cwd"], serde_json::json!(root));
-            let values = reply["values"].as_array().unwrap();
-            assert!(values
-                .iter()
-                .any(|item| item["name"] == "REQUIRED" && item["value"] == "terminal-canary"));
-            if kind == "run_secrets" {
-                assert_eq!(reply["run"], "true");
-                assert_eq!(values.len(), 1);
-            } else {
-                assert!(values
-                    .iter()
-                    .any(|item| item["name"] == ancestor && item["value"] == "ancestor-canary"));
-                assert!(values
-                    .iter()
-                    .any(|item| item["name"] == "LOCAL" && item["value"] == "local-canary"));
-            }
-            let (_, logs, _) = super::worker_test::join();
-            for canary in ["terminal-canary", "ancestor-canary", "local-canary"] {
-                assert!(!logs.join("\n").contains(canary));
-                assert!(!granted.input_summary.contains(canary));
-                assert!(
-                    !std::fs::read_to_string(h.profile_dir().join("permission-audit.jsonl"))
-                        .unwrap()
-                        .contains(canary)
-                );
-            }
-            secrets::system_store(crate::broker::custody::TEST_HOST).delete(&account).unwrap();
-            let (cancel, next) = live_secret(&mut h, wire, &peer);
-            drop(cancel);
-            super::worker_test::join();
-            assert!(monitor.host_records().open().is_empty());
-            assert!(monitor
-                .approve_pending(&next.pending_request_id, ApprovalChoice::Once)
-                .is_err());
-        }
-        secrets::remove_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), &ancestor, root.parent().unwrap())
+        let kind = "run_secrets";
+        let wire = serde_json::json!({"type":kind, "cwd":root, "command":"build", "workspace_root":root});
+        let mut wrong = wire.clone();
+        wrong["cwd"] = serde_json::json!(root.parent());
+        let denied = send(&mut h, wrong, Some(peer.clone()));
+        assert_eq!(denied["error_code"], "permission_denied");
+        assert!(
+            std::fs::read_to_string(h.profile_dir().join("permission-audit.jsonl"))
+                .unwrap()
+                .contains("context_scope_violation")
+        );
+        let (client, card) = live_secret(&mut h, wire.clone(), &peer);
+        assert_eq!(card.actor_id, format!("pane:{pane}"));
+        assert!(card.input_summary.contains("REQUIRED"));
+        assert!(card.input_summary.contains("build"));
+        assert!(monitor
+            .approve_pending(&card.pending_request_id, ApprovalChoice::Session)
+            .is_err());
+        monitor
+            .approve_pending(&card.pending_request_id, ApprovalChoice::Once)
             .unwrap();
-        let retired_gate = h.profile_dir().join("folder-secret-gate.sock");
         assert_eq!(
-            std::os::unix::net::UnixStream::connect(retired_gate)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound,
+            read_client(client, kind),
+            serde_json::json!({"status":"missing","names":["REQUIRED"]})
         );
-    }
-
-    #[test]
-    fn folder_discovery_selects_only_visible_bindings() {
-        let base = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let root = base.path().canonicalize().unwrap();
-        let nested = root.join("nested");
-        std::fs::create_dir(&nested).unwrap();
-        let name = format!("DISCOVERY_{}", uuid::Uuid::new_v4().simple());
-        let discover = |cwd: &std::path::Path, authority: Option<&std::path::Path>| {
-            super::SecretAsk::DiscoverFolder(cwd.into())
-                .target_for(
-                    "secret.read",
-                    name.clone(),
-                    authority,
-                    &super::unexpected_wait(&PermissionMonitor::ephemeral()),
-                    crate::broker::custody::TEST_HOST,
-                )
-                .map_err(|error| error.to_string())
-                .map(|target| match target {
-                    super::SecretTarget::One { scope, .. } => scope.label(),
-                    _ => unreachable!(),
-                })
-        };
-        let missing = format!("secret '{name}' not found");
-        assert_eq!(discover(&root, None), Err(missing.clone()));
-        secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), &name, &nested, "nested").unwrap();
-        let nested_label = format!("folder:{}", nested.display());
-        assert_eq!(discover(other.path(), None), Ok(nested_label.clone()));
-        assert_eq!(discover(&nested, Some(&root)), Err(missing));
-        secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), &name, &root, "root").unwrap();
-        assert_eq!(discover(&nested, None), Ok(nested_label));
-        assert_eq!(
-            discover(&nested, Some(&root)),
-            Ok(format!("folder:{}", root.display()))
-        );
-        assert_eq!(
-            discover(other.path(), None),
-            Err(format!(
-                "secret '{name}' is set on more than one folder; pass --folder"
-            ))
-        );
+        super::worker_test::join();
+        let account = secrets::workspace_account_for_test(&config.id, "REQUIRED");
+        secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "terminal-canary")
+            .unwrap();
+        let outside = PeerWitness::for_live_pids(&[std::process::id()]);
+        let (client, granted) = live_secret(&mut h, wire.clone(), &outside);
+        assert!(granted.input_summary.contains("REQUIRED"));
+        let (denied, other) = live_secret(&mut h, wire.clone(), &outside);
+        assert_eq!(other.resource_id, granted.resource_id);
+        assert_ne!(other.pending_request_id, granted.pending_request_id);
+        monitor
+            .approve_pending(&other.pending_request_id, ApprovalChoice::Deny)
+            .unwrap();
+        assert_eq!(read_client(denied, kind)["status"], "denied");
+        assert_eq!(super::worker_test::join().0, 0);
+        assert_eq!(monitor.host_records().open().len(), 1);
+        monitor
+            .approve_pending(&granted.pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        let reply = read_client(client, kind);
+        assert_eq!(reply["status"], "values");
+        assert_eq!(reply["cwd"], serde_json::json!(root));
+        let values = reply["values"].as_array().unwrap();
+        assert!(values
+            .iter()
+            .any(|item| item["name"] == "REQUIRED" && item["value"] == "terminal-canary"));
+        assert_eq!(reply["run"], "true");
+        assert_eq!(values.len(), 1);
+        let (_, logs, _) = super::worker_test::join();
+        let canary = "terminal-canary";
+        assert!(!logs.join("\n").contains(canary));
+        assert!(!granted.input_summary.contains(canary));
+        assert!(!std::fs::read_to_string(h.profile_dir().join("permission-audit.jsonl"))
+            .unwrap()
+            .contains(canary));
+        secrets::system_store(crate::broker::custody::TEST_HOST).delete(&account).unwrap();
+        let (cancel, next) = live_secret(&mut h, wire, &peer);
+        drop(cancel);
+        super::worker_test::join();
+        assert!(monitor.host_records().open().is_empty());
+        assert!(monitor
+            .approve_pending(&next.pending_request_id, ApprovalChoice::Once)
+            .is_err());
     }
 
     fn write_agent_role(workspace: &std::path::Path, role: &str, permissions_toml: &str) {
@@ -2941,29 +2513,8 @@ mod cli_tests {
         unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
         let name = &std::env::var("SECRET_TEST_NAME").unwrap_or_else(|_| "SOCKET_1280".into());
         secrets::take_test_store_calls();
-        let _folders =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let folder = std::path::Path::new(".");
         let code = match op.as_str() {
-            "exec" => crate::cli::workspace::folder_secret_exec(
-                folder,
-                &[
-                    "sh".into(),
-                    "-c".into(),
-                    "test \"$LOCAL\" = host-canary && test \"$EXTRA\" = terminal-canary".into(),
-                ],
-            ),
             "run" => crate::cli::run::run_command("build", &[], crate::cli::OutputMode::Text),
-            "folder-read" => crate::cli::workspace::folder_secret_read(name, Some(folder)),
-            "folder-discover" => crate::cli::workspace::folder_secret_read(name, None),
-            "folder-set" => crate::cli::workspace::folder_secret_set(
-                name,
-                std::env::var_os("SECRET_PROMPT").is_none(),
-                false,
-                None,
-                folder,
-            ),
-            "folder-rm" => crate::cli::workspace::folder_secret_rm(name, folder),
             "get" => crate::cli::workspace::workspace_secret_get(name, true),
             "list" => crate::cli::workspace::workspace_secret_list(
                 true,
@@ -3027,14 +2578,10 @@ mod cli_tests {
             "get",
             "set",
             "delete",
-            "folder-read",
-            "folder-discover",
-            "folder-set",
-            "folder-rm",
         ] {
             let mut command = cli(op, &profile);
             command.env("HOME", home.path());
-            let output = if matches!(op, "set" | "folder-set") {
+            let output = if op == "set" {
                 finish(prompt_on_tty(command), 1)
             } else {
                 command.output().unwrap()
@@ -3045,7 +2592,7 @@ mod cli_tests {
                 "running 1 test"
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if matches!(op, "set" | "folder-set") {
+            if op == "set" {
                 assert_eq!(stderr.matches("Enter value for").count(), 1);
             }
             let attempted = format!("Plexi host did not answer at {}", endpoint.display());
@@ -3086,19 +2633,18 @@ mod cli_tests {
             "[commands]\nbuild = { run = 'touch unexpected', secrets = ['REQUIRED'] }",
         )
         .unwrap();
-        for op in ["exec", "run"] {
-            let result = cli(op, dir.path())
-                .env("SECRET_TEST_SOCKET", dir.path().join("missing.sock"))
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert_eq!(result.status.code(), Some(1));
-            let stderr = String::from_utf8(result.stderr).unwrap();
-            assert!(
-                stderr.contains("start Plexi") && stderr.contains("missing.sock"),
-                "{stderr}"
-            );
-        }
+        let op = "run";
+        let result = cli(op, dir.path())
+            .env("SECRET_TEST_SOCKET", dir.path().join("missing.sock"))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            stderr.contains("start Plexi") && stderr.contains("missing.sock"),
+            "{stderr}"
+        );
         assert!(!root.join("unexpected").exists());
     }
 
@@ -3299,81 +2845,11 @@ mod cli_tests {
     }
 
     #[test]
-    fn outside_folder_verbs_finish_on_their_own_click() {
-        let mut f = Fixture::new(None);
-        let _folders =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let folder = f.h.profile_dir().canonicalize().unwrap();
-        for op in ["folder-set", "folder-read", "folder-rm"] {
-            for choice in [ApprovalChoice::Deny, ApprovalChoice::Once] {
-                let allow = choice == ApprovalChoice::Once;
-                let path = folder.join("folder-cli-stdout");
-                let mut command = f.command(op);
-                command.stdout(File::create(&path).unwrap());
-                let (tx, rx) = std::sync::mpsc::channel();
-                TIMING.replace(Timing::ObserveStoreBeforeClick(tx));
-                let child = if op == "folder-set" {
-                    prompt_on_tty(command)
-                } else {
-                    command.spawn().unwrap()
-                };
-                let ask = f.accept((op == "folder-set").then_some("tty-canary"));
-                assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
-                let cards = f.monitor.host_records().open();
-                assert_eq!(cards.len(), 1);
-                assert_eq!(
-                    cards[0].resource,
-                    if op == "folder-read" {
-                        format!("{}@{}", f.name, folder.display())
-                    } else {
-                        format!("{}@folder:{}", f.name, folder.display())
-                    }
-                );
-                assert_eq!(fs::read_to_string(&path).unwrap().trim(), "running 1 test");
-                f.decide(&ask, choice);
-                let result = finish(child, if allow { 0 } else { 1 });
-                let stderr = String::from_utf8(result.stderr).unwrap();
-                let stdout = fs::read_to_string(&path).unwrap();
-                if op == "folder-set" {
-                    assert_eq!(stderr.matches("Enter value for").count(), 1);
-                    if allow {
-                        assert!(stdout.contains(&format!(
-                            "Stored '{}' for {} (in-memory)",
-                            f.name,
-                            folder.display()
-                        )));
-                    }
-                }
-                if !allow {
-                    assert!(stderr.contains("Request denied"), "{stderr}");
-                }
-                assert_eq!(
-                    stdout.lines().last() == Some("tty-canary"),
-                    allow && op == "folder-read"
-                );
-                assert!(!stderr.contains("tty-canary"));
-                assert_eq!(join().0, usize::from(allow));
-                assert!(f.monitor.host_records().open().is_empty());
-                assert_eq!(
-                    f.listener.accept().unwrap_err().kind(),
-                    ErrorKind::WouldBlock
-                );
-            }
-        }
-        assert!(!secrets::list_folder_secrets(secrets::folder_store(crate::broker::custody::TEST_HOST))
-            .iter()
-            .any(|m| m.name == f.name));
-    }
-
-    #[test]
     fn bundle_cli_executes_only_the_approved_definition() {
         let mut f = Fixture::new(None);
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let root = f.h.workspace_root().canonicalize().unwrap();
         let cfg = secrets::init_workspace(&root, &crate::config::workspace_channel_dir()).unwrap();
         secrets::approve_workspace_for_test(&root);
-        secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), "LOCAL", &root, "host-canary").unwrap();
         secrets::write_terminal_env_inject(&root, "EXTRA", true).unwrap();
         secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(
@@ -3383,63 +2859,53 @@ mod cli_tests {
             .unwrap();
         let path = crate::cli::ensure_commands_file(Some(&root));
         let definition = "[commands]\nbuild = { run = 'test -n \"$EXTRA\" && touch approved', secrets = ['EXTRA'] }";
-        fs::write(&path, definition).unwrap();
+        fs::write(&path, definition.replace("touch approved", "touch initial")).unwrap();
         let logs = crate::testing::test_log::capture_with_debug();
         let mut evidence = String::new();
-        for op in ["exec", "run"] {
-            if op == "run" {
-                fs::write(&path, definition.replace("touch approved", "touch initial")).unwrap();
-            }
-            let a = f.command(op).current_dir(&root).spawn().unwrap();
-            let first = f.accept_before_dispatch(None, || {
-                if op == "run" {
-                    fs::write(&path, definition).unwrap();
-                }
-            });
-            let b = f.command(op).current_dir(&root).spawn().unwrap();
-            let second = f.accept(None);
-            assert_ne!(first, second);
-            let cards = f.monitor.host_records().open();
-            assert_eq!(cards.len(), 2);
-            for card in cards {
-                assert!(
-                    card.summary.contains("EXTRA") && card.summary.contains(root.to_str().unwrap())
-                );
-                assert!(card
-                    .summary
-                    .contains(if op == "exec" { "LOCAL" } else { "build" }));
-                evidence.push_str(&card.summary);
-            }
-            if op == "run" {
-                fs::write(&path, definition.replace("touch approved", "touch changed")).unwrap();
-            }
-            f.decide(&second, ApprovalChoice::Deny);
-            finish(b, 1);
-            let (count, lines, _) = join();
-            assert_eq!(count, usize::from(op == "exec")); // exec enumerates account names only.
-            evidence.push_str(&lines.join("\n"));
-            f.decide(&first, ApprovalChoice::Once);
-            finish(a, 0);
-            evidence.push_str(&join().1.join("\n"));
-            assert!(f.monitor.host_records().open().is_empty());
-            let interrupted = f.command(op).current_dir(&root).spawn().unwrap();
-            let ask = f.accept(None);
-            assert_eq!(
-                unsafe { libc::kill(interrupted.id() as _, libc::SIGINT) },
-                0
+        let op = "run";
+        let a = f.command(op).current_dir(&root).spawn().unwrap();
+        let first = f.accept_before_dispatch(None, || {
+            fs::write(&path, definition).unwrap();
+        });
+        let b = f.command(op).current_dir(&root).spawn().unwrap();
+        let second = f.accept(None);
+        assert_ne!(first, second);
+        let cards = f.monitor.host_records().open();
+        assert_eq!(cards.len(), 2);
+        for card in cards {
+            assert!(
+                card.summary.contains("EXTRA") && card.summary.contains(root.to_str().unwrap())
             );
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(
-                interrupted.wait_with_output().unwrap().status.signal(),
-                Some(libc::SIGINT)
-            );
-            assert_eq!(join().0, usize::from(op == "exec"));
-            assert!(f.monitor.host_records().open().is_empty());
-            assert!(f
-                .monitor
-                .approve_pending(&ask, ApprovalChoice::Once)
-                .is_err());
+            assert!(card.summary.contains("build"));
+            evidence.push_str(&card.summary);
         }
+        fs::write(&path, definition.replace("touch approved", "touch changed")).unwrap();
+        f.decide(&second, ApprovalChoice::Deny);
+        finish(b, 1);
+        let (count, lines, _) = join();
+        assert_eq!(count, 0);
+        evidence.push_str(&lines.join("\n"));
+        f.decide(&first, ApprovalChoice::Once);
+        finish(a, 0);
+        evidence.push_str(&join().1.join("\n"));
+        assert!(f.monitor.host_records().open().is_empty());
+        let interrupted = f.command(op).current_dir(&root).spawn().unwrap();
+        let ask = f.accept(None);
+        assert_eq!(
+            unsafe { libc::kill(interrupted.id() as _, libc::SIGINT) },
+            0
+        );
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            interrupted.wait_with_output().unwrap().status.signal(),
+            Some(libc::SIGINT)
+        );
+        assert_eq!(join().0, 0);
+        assert!(f.monitor.host_records().open().is_empty());
+        assert!(f
+            .monitor
+            .approve_pending(&ask, ApprovalChoice::Once)
+            .is_err());
         assert!(!root.join("initial").exists());
         assert!(root.join("approved").is_file());
         assert!(!root.join("changed").exists());
@@ -3452,9 +2918,7 @@ mod cli_tests {
                 evidence.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
             }
         }
-        for canary in ["host-canary", "terminal-canary"] {
-            assert!(!evidence.contains(canary));
-        }
+        assert!(!evidence.contains("terminal-canary"));
     }
 
     fn prompt_on_tty(mut command: Command) -> Child {
@@ -3485,18 +2949,8 @@ mod cli_tests {
 
     #[test]
     fn simultaneous_sets_keep_values_private_and_each_click_owns_one_write() {
-        check_simultaneous_sets("set");
-    }
-
-    #[test]
-    fn concurrent_folder_sets_store_only_the_clicked_value() {
-        check_simultaneous_sets("folder-set");
-    }
-
-    fn check_simultaneous_sets(op: &str) {
+        let op = "set";
         let mut f = Fixture::new(None);
-        let _folders =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let logs = crate::testing::test_log::capture_with_debug();
         let (first, a) = f.set(op, "first-1280-canary");
         let (second, b) = f.set(op, "other-1280-canary");
@@ -3517,18 +2971,7 @@ mod cli_tests {
             assert_eq!(actual, calls);
             evidence.push_str(&lines.join("\n"));
         }
-        if op == "folder-set" {
-            let child = f.command("folder-discover").spawn().unwrap();
-            let ask = f.accept(None);
-            f.decide(&ask, ApprovalChoice::Once);
-            let stdout = String::from_utf8(finish(child, 0).stdout).unwrap();
-            assert_eq!(stdout.lines().last(), Some("first-1280-canary"));
-            let (calls, lines, _) = join();
-            assert_eq!(calls, 2); // Names-only discovery, then the approved fetch.
-            evidence.push_str(&lines.join("\n"));
-        } else {
-            assert_eq!(f.stored().as_str(), "first-1280-canary");
-        }
+        assert_eq!(f.stored().as_str(), "first-1280-canary");
         assert!(f.monitor.host_records().open().is_empty());
         evidence.push_str(&logs.lines().join("\n"));
         let audit = f.h.profile_dir().join("permission-audit.jsonl");

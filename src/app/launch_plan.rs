@@ -674,12 +674,6 @@ impl PlexiApp {
         // The credential scope is the destination context's, bound now.
         let context = self.pane_context_env_for_context(destination.context_id());
         let scope = crate::pane_ops::grant::credential_scope(&context, cwd.as_deref());
-        // A prepared checkout has no admitted directory for folder secrets.
-        let secret_directory = if worktree.is_some() {
-            None
-        } else {
-            cwd.clone()
-        };
         let pane_id = self.host.alloc_pane_id();
         let parent = match &source {
             crate::broker::pane_authority::GrantSource::VerifiedPane(caller) => {
@@ -696,8 +690,6 @@ impl PlexiApp {
                 role: None,
                 scope,
                 workspace_secret_root: context.root,
-                secret_directory,
-                folder_secrets: true,
                 agent_command: spec.agent.is_some(),
                 spawned_by,
             },
@@ -3096,7 +3088,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let original = parent.path().join(format!("original-{}", uuid::Uuid::new_v4()));
         let copy = parent.path().join("original copy");
-        let secret = "PLEXI_TEST_COPIED_FOLDER_SECRET_1878";
+        let secret = "PLEXI_TEST_COPIED_CONTEXT_SECRET_1878";
         terminal_secret_workspace(&original, secret);
         h.app.set_context_root(original.clone(), None);
 
@@ -3175,7 +3167,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let before = parent.path().join(format!("before-{}", uuid::Uuid::new_v4()));
         let after = parent.path().join("after");
-        let secret = "PLEXI_TEST_MOVED_FOLDER_SECRET_1878";
+        let secret = "PLEXI_TEST_MOVED_CONTEXT_SECRET_1878";
         terminal_secret_workspace(&before, secret);
         h.app.set_context_root(before.clone(), None);
         let launch = spec(&h, "split_h", None, None);
@@ -3578,13 +3570,11 @@ mod tests {
 
     /// Round 3 item 1: covering a terminal with an overlay does not change
     /// how its live process is authorized. Its socket peer still resolves to
-    /// it (so its launches are a pane's: no folder secrets, its ceiling
+    /// it (so its launches are a pane's: no injected secrets, its ceiling
     /// inherited), and its ceiling and `can_call` are its own, not the
     /// overlay's.
     #[test]
     fn launch_plan_covered_terminal_keeps_its_identity_and_authority() {
-        let _features =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let mut h = HostHarness::new();
         h.add_test_pane();
         let root = h.workspace_root();
@@ -3619,7 +3609,7 @@ mod tests {
         let plan = h.app.admit_terminal_launch(&socket).expect("admits");
         assert_eq!(plan.caller.as_ref().map(|c| c.pane_id), Some(caller));
         assert!(
-            !plan.grant.secrets.folder && !plan.grant.secrets.workspace_terminal_env,
+            !plan.grant.secrets.workspace_terminal_env,
             "a pane caller's launch gets no secrets"
         );
         assert_eq!(plan.grant.posture().unwrap().cloned(), posture);
@@ -3764,28 +3754,10 @@ mod tests {
         }
     }
 
-    /// Finding 4: the directory and secret classes a launch resolves are the
-    /// admitted ones, through every placement. An explicit `/` stays `/` for a
-    /// new window and an empty root (no home stand-in, so a home-only folder
-    /// secret never arrives); a cross-context new window with no cwd starts in
-    /// its origin context's root; split, tab and backend-default directories
-    /// are the admitted ones; a pane caller's launch reads no folder secret and
-    /// an agent caller's reads no secret at all.
+    /// Keep the admitted cwd and resolve workspace secrets from the context root.
     #[test]
     fn launch_plan_directory_and_secrets_follow_admission_through_every_placement() {
-        let _features =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let home = dirs::home_dir().expect("home");
-        let sentinel = "PLEXI_HOME_ONLY_SENTINEL_1632";
-        crate::workspace::secrets::set_folder_secret(
-            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-            sentinel,
-            &home,
-            "home-only-1632",
-        )
-        .expect("in-memory folder store");
-        assert_eq!(crate::workspace::secrets::backend_label(), "in-memory");
-
         let mut h = HostHarness::new();
         let panes = views(&mut h, 1);
         let [a] = lay_out(&mut h, 0, panes)[..] else {
@@ -3795,10 +3767,6 @@ mod tests {
         h.app.set_context_root(root_a.clone(), None);
         let slash = PathBuf::from("/");
         let not_home = |label: &str, launched: &Launched| {
-            assert!(
-                !launched.env.contains_key(sentinel),
-                "{label}: home secret arrived"
-            );
             for (class, path) in &launched.reads {
                 assert_ne!(path, &home, "{label}: {class} secrets read for home");
             }
@@ -3815,11 +3783,6 @@ mod tests {
             launched.cwd.as_deref(),
             Some(slash.as_path()),
             "new window keeps /"
-        );
-        assert!(
-            launched.reads.contains(&("folder", slash.clone())),
-            "an eligible launch resolves folder secrets for its own directory: {:?}",
-            launched.reads
         );
         not_home("new window", &launched);
 
@@ -3922,13 +3885,6 @@ mod tests {
         let launched = launch_observed(&mut h, &from_agent);
         assert_eq!(launched.reads, Vec::new(), "agent caller: no secret read");
         let _ = launched.pane;
-
-        crate::workspace::secrets::remove_folder_secret(
-            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-            sentinel,
-            &home,
-        )
-        .expect("remove the sentinel");
     }
 
     /// Finding 3: an edit that changes what the worker runs (a harness flag)
@@ -6119,9 +6075,8 @@ mod tests {
     }
 
     /// Round 6, regression against alpha: a desktop shell saved while it ran
-    /// a detected agent resumes that agent restricted, with no terminal or
-    /// folder secret; a plain desktop shell saved beside it keeps its
-    /// eligibility.
+    /// a detected agent resumes restricted, while a plain desktop shell
+    /// saved beside it keeps its workspace secret eligibility.
     #[test]
     fn grant_restored_detected_agent_session_resolves_no_secrets() {
         let profile = tempfile::tempdir().unwrap();
@@ -6156,9 +6111,9 @@ mod tests {
         let h = HostHarness::from_profile_dir(profile.path());
         let restored = grant_of(&h, agent);
         assert_eq!(
-            restored.secrets.policy(),
-            crate::host::shell::SecretPolicy::NONE,
-            "a resumed agent resolves no terminal or folder secret"
+            restored.secrets,
+            crate::broker::pane_authority::SecretEligibility::none(),
+            "a resumed agent resolves no workspace secrets"
         );
         assert!(!restored.is_desktop(), "a resumed agent is restricted");
         assert!(

@@ -3,7 +3,6 @@
 use super::*;
 use crate::broker::principal::RecordOwner;
 use crate::broker::{ActorScope, TargetType};
-use crate::workspace::secrets;
 use crate::workspace::secrets::manager::{self, InventoryScope, SkippedSecrets};
 use serde_json::{json, Value};
 
@@ -15,9 +14,6 @@ pub(in crate::app) struct Inventory {
     global: bool,
     context_id: u64,
     skipped: Vec<SkippedSecrets>,
-    /// Set when the pane's folder-secret isolation check is still owed. It
-    /// enumerates the store, so the worker settles it before consent.
-    folder_check: Option<PaneContext>,
 }
 
 #[derive(Debug)]
@@ -54,7 +50,6 @@ impl PlexiApp {
                 global: false,
                 context_id: ctx.context_id,
                 skipped: Vec::new(),
-                folder_check: None,
             },
             origin,
             response_file,
@@ -86,7 +81,6 @@ impl PlexiApp {
             global,
             context_id: 0,
             skipped: Vec::new(),
-            folder_check: None,
         };
         if let Some(pane) = origin.socket_caller().and_then(SocketCaller::pane) {
             let Some(root) = self.pane_context_authority_root(pane.visible_pane) else {
@@ -104,9 +98,8 @@ impl PlexiApp {
                         .find(|ctx| ctx.context_id == pane.context_id)
                         .map(|ctx| ctx.name.displayed().to_owned()),
                 };
-                if self.scope_may_access_by_config(&root, &inventory.cwd) {
+                if self.scope_may_access(&root, &inventory.cwd) {
                     inventory.root.clone_from(&root);
-                    inventory.folder_check = Some(context);
                 } else {
                     inventory.leave_pane_context(context);
                 }
@@ -164,12 +157,8 @@ impl PlexiApp {
         let pane_scope = AdmittedScope::of(&pane.authority);
         let response_file = response_file.to_owned();
         spawn_secret_worker("secret-list", move || {
-            let mut inventory = inventory;
             // The approval names this scope, and the scan reuses it.
-            let scope = match inventory
-                .settle_folder_check()
-                .and_then(|()| inventory.resolve_scope())
-            {
+            let scope = match inventory.resolve_scope() {
                 Ok(scope) => scope,
                 Err(error) => return inventory_reply(&response_file, Err(error)),
             };
@@ -342,24 +331,6 @@ impl Inventory {
         self.root.clone_from(&self.cwd);
     }
 
-    fn settle_folder_check(&mut self) -> Result<(), String> {
-        let Some(context) = self.folder_check.take() else {
-            return Ok(());
-        };
-        if self.cwd == context.root {
-            return Ok(());
-        }
-        let bindings = secrets::scan_folder_secrets(secrets::folder_store(&host_process()?))?;
-        if secrets::binding_isolates(&bindings, &context.root, &self.cwd) {
-            log::info!(
-                "secret_list: {} is isolated by a nested folder secret",
-                self.cwd.display()
-            );
-            self.leave_pane_context(context);
-        }
-        Ok(())
-    }
-
     fn admit_request<'a>(
         &'a self,
         call: &'a str,
@@ -394,15 +365,7 @@ impl Inventory {
 
 fn read_inventory(scope: InventoryScope, principal: &Principal) -> Result<Value, String> {
     let inventory = manager::inventory_for_caller(scope, principal)?;
-    let has_folders = inventory
-        .entries
-        .iter()
-        .any(|entry| matches!(entry.target, manager::SecretTarget::Folder(_)));
-    let mut body = serde_json::to_value(inventory).map_err(|error| error.to_string())?;
-    if has_folders {
-        body["folder_backend"] = crate::workspace::secrets::backend_label().into();
-    }
-    Ok(body)
+    serde_json::to_value(inventory).map_err(|error| error.to_string())
 }
 
 impl SecretRequest {

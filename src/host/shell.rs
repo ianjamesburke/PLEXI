@@ -364,29 +364,7 @@ fn fallback_path_with_homebrew() -> Option<String> {
 
 #[cfg(test)]
 pub fn build_env(working_directory: Option<&Path>) -> HashMap<String, String> {
-    build_env_with_secrets(working_directory, working_directory, SecretPolicy::ALL, None)
-}
-
-/// Which secret classes a terminal environment may resolve (stint 1632).
-/// A withheld class is never read, so nothing has to be stripped later.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SecretPolicy {
-    /// The owning context's `[terminal.env]` allowlist.
-    pub(crate) terminal: bool,
-    /// Folder secrets for the cwd and its ancestors (experiment-gated).
-    pub(crate) folder: bool,
-}
-
-impl SecretPolicy {
-    #[cfg(test)]
-    pub(crate) const ALL: Self = Self {
-        terminal: true,
-        folder: true,
-    };
-    pub(crate) const NONE: Self = Self {
-        terminal: false,
-        folder: false,
-    };
+    build_env_with_secrets(working_directory, true, None)
 }
 
 /// Resolve the user's startup-file directory without accepting Plexi's own
@@ -417,12 +395,10 @@ fn is_plexi_zsh_integration_dir(candidate: &str) -> bool {
     })
 }
 
-/// Decide injection before resolving any values: a withheld class is never
-/// read only to be removed afterwards.
+/// Resolve workspace values only for a terminal eligible to receive them.
 pub(crate) fn build_env_with_secrets(
     workspace_root: Option<&Path>,
-    working_directory: Option<&Path>,
-    secrets: SecretPolicy,
+    inject_workspace_secrets: bool,
     context_id: Option<u64>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
@@ -460,24 +436,16 @@ pub(crate) fn build_env_with_secrets(
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let terminal_root = workspace_root.filter(|_| secrets.terminal);
+    let terminal_root = workspace_root.filter(|_| inject_workspace_secrets);
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let folder_dir = working_directory.filter(|_| {
-        secrets.folder
-            && crate::release::feature_enabled(crate::release::ReleaseFeature::FolderSecrets)
+    let host = terminal_root.and_then(|_| match crate::broker::custody::host_process() {
+        Ok(host) => Some(host),
+        Err(error) => {
+            log::warn!("shell::build_env: secret injection withheld: {error}");
+            None
+        }
     });
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let host = terminal_root
-        .or(folder_dir)
-        .and_then(|_| match crate::broker::custody::host_process() {
-            Ok(host) => Some(host),
-            Err(error) => {
-                log::warn!("shell::build_env: secret injection withheld: {error}");
-                None
-            }
-        });
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
@@ -522,7 +490,7 @@ pub(crate) fn build_env_with_secrets(
                 }
             }
             (Some(_), _) => "refused",
-            (None, _) if secrets.terminal => "no_context_root",
+            (None, _) if inject_workspace_secrets => "no_context_root",
             (None, _) => "withheld",
         };
         if let Some(context_id) = context_id {
@@ -533,55 +501,6 @@ pub(crate) fn build_env_with_secrets(
         }
         if !names.is_empty() {
             env.insert(TERMINAL_ENV_NAMES_VAR.into(), names.join(":"));
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Some((dir, host)) = folder_dir.zip(host.as_ref()) {
-        #[cfg(test)]
-        secret_reads::record("folder", dir);
-        match crate::workspace::secrets::env_for_cwd(
-            dir,
-            crate::workspace::secrets::folder_store(host),
-        ) {
-            Ok(resolved) => {
-                if !resolved.is_empty() {
-                    log::info!(
-                        "shell::build_env: injecting {} folder secret(s) for {}",
-                        resolved.len(),
-                        dir.display()
-                    );
-                }
-                let mut names: Vec<String> = env
-                    .get(TERMINAL_ENV_NAMES_VAR)
-                    .map(|raw| {
-                        raw.split(':')
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (key, value) in resolved {
-                    log::info!("shell::build_env: folder secret {key}");
-                    // One copy of the value, under its real name. The
-                    // PLEXI_TERMINAL_ENV_VALUE_* duplicate is readable in the
-                    // process environment for the whole life of a non-zsh pane.
-                    names.retain(|name| name != &key);
-                    env.remove(&preserved_terminal_env_name(&key));
-                    env.insert(key, value.to_string());
-                }
-                if names.is_empty() {
-                    env.remove(TERMINAL_ENV_NAMES_VAR);
-                } else {
-                    env.insert(TERMINAL_ENV_NAMES_VAR.into(), names.join(":"));
-                }
-            }
-            Err(err) => {
-                log::warn!(
-                    "shell::build_env: folder secret injection skipped for {}: {err}",
-                    dir.display()
-                );
-            }
         }
     }
 

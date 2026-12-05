@@ -1239,7 +1239,7 @@ pub(crate) fn try_resolve_workspace_root_with_channel(
 /// Directories that are never a workspace root.
 ///
 /// `$HOME` (`dirs::home_dir`) is one. The login home from the passwd database
-/// is the other: a folder-secrets check exports a private `HOME`, and the
+/// is the other: an installed check exports a private `HOME`, and the
 /// real login home still contains `~/.plexi-<channel>` from the installed
 /// binary. That profile directory is not a workspace. Stopping only at the
 /// overridden `$HOME` made the login home look like one.

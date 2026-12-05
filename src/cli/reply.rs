@@ -547,15 +547,6 @@ mod waiter_tests {
                 .unwrap();
                 crate::cli::run::run_command("build", &[], mode)
             }
-            "secret exec" => {
-                let _experiment = crate::release::set_test_experiments(&[
-                    crate::release::ReleaseFeature::FolderSecrets,
-                ]);
-                workspace::folder_secret_exec(
-                    std::path::Path::new("."),
-                    &["/usr/bin/touch".into(), "command-ran".into()],
-                )
-            }
             "plugin call" => plugin::plugin_call_cli("fixture", "inspect", "{}", mode, None, true),
             "events subscribe" => crate::cli::events::events_subscribe_cli(
                 "fixture",
@@ -1054,15 +1045,6 @@ mod waiter_tests {
         assert_scope_changed(
             "run declared secret",
             "run_secrets",
-            serde_json::json!({"status":"denied", "reason":"scope_changed", "error":RESEND}),
-        );
-    }
-
-    #[test]
-    fn secret_exec_scope_changed_prints_the_resend_sentence_without_running() {
-        assert_scope_changed(
-            "secret exec",
-            "folder_secret_exec",
             serde_json::json!({"status":"denied", "reason":"scope_changed", "error":RESEND}),
         );
     }

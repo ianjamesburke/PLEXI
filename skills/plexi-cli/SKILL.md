@@ -374,24 +374,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 <!-- /experiment -->
 - `plexi secret`: Store and retrieve secrets (API keys, passwords, tokens)
 - `plexi secret set`: Save a secret to the platform secret store
-<!-- experiment: folder_secrets -->
-  - `plexi secret set --folder` (experiment option; see command help).
-<!-- /experiment -->
 - `plexi secret get`: Print a stored secret's value to stdout
 - `plexi secret list`: Show stored secrets
 - `plexi secret delete`: Delete a stored secret
-<!-- experiment: folder_secrets -->
-- `plexi secret rm`: Remove a folder-scoped secret
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret grant`: Ask for an allow on a folder secret
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret read`: Read a folder secret after approval in the Plexi window
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret exec`: Run a command with the environment a new terminal pane in `--cwd` receives, including folder secrets for that directory
-<!-- /experiment -->
 <!-- experiment: routines -->
 - `plexi routine`: Manage workspace routines — scheduled shell commands
 <!-- /experiment -->

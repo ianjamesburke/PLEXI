@@ -440,9 +440,9 @@ Channel-suffixed binaries use their own directory (`~/.plexi-pr-N`). Scripts sho
 
 Store and retrieve secrets (API keys, passwords, tokens).
 
-Secrets use macOS Keychain or, on Linux, Secret Service with a labeled encrypted-file fallback. Global, workspace, and folder scopes share that Linux backend. See https://plexiapp.com/docs/secrets/#linux-storage for backend selection and legacy plaintext migration. Folder secrets are an experiment, off by default in V1. Enable with `plexi experiments enable folder_secrets`, then `plexi host restart` (add `--yes` from a pane on that host). `secret set NAME --folder DIR` binds a value to a directory. New human terminal panes opened there or below it can receive the value as an environment variable. Folder-secret grant/read commands are experimental and are not supported in V1.
+Secrets use macOS Keychain or, on Linux, Secret Service with a labeled encrypted-file fallback. See https://plexiapp.com/docs/secrets/#linux-storage for backend selection.
 
-Same-user native processes are not isolated from each other. A process running as this user can still read a value that a pane already holds. Folder secrets stop accidental injection into the wrong directory.
+Same-user native processes are not isolated from each other. A process running as this user can still read a value that a pane already holds.
 
 | Subcommand | Description |
 |---|---|
@@ -450,16 +450,12 @@ Same-user native processes are not isolated from each other. A process running a
 | `get` | Print a stored secret's value to stdout |
 | `list` | Show stored secrets |
 | `delete` | Delete a stored secret |
-| `rm` | Remove a folder-scoped secret |
-| `grant` | Ask for an allow on a folder secret. This command does not record one |
-| `read` | Read a folder secret after approval in the Plexi window |
-| `exec` | Run a command with the environment a new terminal pane in `--cwd` receives, including folder secrets for that directory |
 
 ### `plexi secret set`
 
 Save a secret to the platform secret store.
 
-Plexi will prompt you to type the value (hidden). On macOS the secret is stored in the system keychain; on Linux it uses Secret Service or a labeled encrypted-file fallback. See https://plexiapp.com/docs/secrets/#linux-storage for storage and migration details. Export to terminals is opt-in in Secrets.
+Plexi will prompt you to type the value (hidden). On macOS the secret is stored in the system keychain; on Linux it uses Secret Service or a labeled encrypted-file fallback. See https://plexiapp.com/docs/secrets/#linux-storage for storage details. Export to terminals is opt-in in Secrets.
 
 Use --from-env to read the value from an existing environment variable instead of typing it. Use --global to make the secret available across all projects, not just the current one.
 
@@ -469,7 +465,6 @@ Use --from-env to read the value from an existing environment variable instead o
 | `--from-env` | flag | no | Read the value from the environment variable named FRIENDLY_NAME instead of prompting |
 | `--global` | flag | no | Store this secret globally so it's available in all projects, not just this one |
 | `--alias` | string | no | Use a different platform-store entry name than the canonical env var name. On macOS this can reuse an existing Keychain entry. Example: plexi secret set OPENAI_API_KEY --alias openai_personal |
-| `--folder` | string | no | Bind the secret to this directory. The value is stored in the OS keychain (or the labeled encrypted-file fallback) and injected into new human terminal panes opened in this directory or a subdirectory. Requires experiment folder_secrets, off by default in V1. Enable: plexi experiments enable folder_secrets, then plexi host restart (add --yes from a pane on that host). Example: plexi secret set OPENAI_API_KEY --folder ~/code/client-a |
 
 ### `plexi secret get`
 
@@ -503,48 +498,6 @@ Use --global to delete a globally-stored secret (one stored with `secret set --g
 |---|---|---|---|
 | `<friendly_name>` | string | yes |  |
 | `--global` | flag | no | Delete from the global store instead of the project-scoped store |
-
-### `plexi secret rm`
-
-Remove a folder-scoped secret
-
-| Flag / Arg | Type | Required | Description |
-|---|---|---|---|
-| `<name>` | string | yes | Environment variable name |
-| `--folder` | string | yes | Directory the secret was bound to |
-
-### `plexi secret grant`
-
-Ask for an allow on a folder secret. This command does not record one.
-
-Returns `permission_denied` and writes an audit row with the secret name and folder, never the value. This process does not record an allow. An agent pane cannot grant itself a secret, including a secret bound to another folder.
-
-| Flag / Arg | Type | Required | Description |
-|---|---|---|---|
-| `<name>` | string | yes | Environment variable name |
-| `--agent` | string | no | Agent id. Stored as `agent:<id>` |
-| `--plugin` | string | no | Plugin id. Stored as `plugin:<id>` |
-| `--folder` | string | no | Directory the secret was bound to. Required when the name exists in more than one folder |
-
-### `plexi secret read`
-
-Read a folder secret after approval in the Plexi window
-
-| Flag / Arg | Type | Required | Description |
-|---|---|---|---|
-| `<name>` | string | yes | Environment variable name |
-| `--folder` | string | no | Directory holding the secret. Defaults to the nearest enclosing match, or the only matching folder available to the caller |
-
-### `plexi secret exec`
-
-Run a command with the environment a new terminal pane in `--cwd` receives, including folder secrets for that directory.
-
-Refused with `permission_denied` when the caller is a pane agent, including a child of that pane that cleared `PLEXI_PANE_ID`. The command is not started and no secret value is printed. Same-user native processes are not isolated from each other.
-
-| Flag / Arg | Type | Required | Description |
-|---|---|---|---|
-| `--cwd` | string | yes | Working directory of the spawned command, and the pane cwd used for injection |
-| `<command>` | string (repeatable) | no | Command and arguments |
 
 ## `plexi routine`
 

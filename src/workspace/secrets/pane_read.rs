@@ -1,4 +1,4 @@
-//! Admitted workspace, global and folder reads on the host command socket.
+//! Admitted workspace and global reads on the host command socket.
 //!
 //! Any process in a pane may be an agent, so `plexi secret get` from a pane
 //! does not read the store itself. It asks the host, which admits tool
@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::folder::SecretActor;
 use super::store::NonDestructiveStore;
 use crate::broker::gate::{AdmitRequest, PermissionMonitor, UseDecision};
+use crate::broker::{ActorScope, ActorType, TargetType};
+use zeroize::Zeroizing;
 
 /// Tool name the permission monitor admits for a pane's workspace or global read.
 pub const SECRET_GET_TOOL: &str = "secret.get";
@@ -19,36 +20,13 @@ pub const SECRET_GET_TOOL: &str = "secret.get";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretScope {
     Workspace { id: String, root: PathBuf },
-    Folder { path: PathBuf },
     Global,
 }
 
 impl SecretScope {
-    fn read_tool(&self) -> &'static str {
-        match self {
-            Self::Folder { .. } => super::SECRET_READ_TOOL,
-            _ => SECRET_GET_TOOL,
-        }
-    }
-
-    pub(crate) fn store(&self, host: &crate::broker::custody::HostProcess) -> &'static dyn super::SecretStore {
-        match self {
-            Self::Folder { .. } => super::folder_store(host),
-            _ => super::system_store(host),
-        }
-    }
-
     /// Arguments covered by a standing grant. The broker binds Once to the call ID.
-    pub(crate) fn input(&self, tool: &str, name: &str, outside: Option<&str>) -> serde_json::Value {
-        // A saved folder-read decision is keyed `NAME@<path>` since before the
-        // host owned this verb; keep that key so it still applies. Set and
-        // delete share the workspace key space, so a folder is prefixed there.
-        let (place, label) = match (tool == super::SECRET_READ_TOOL, self) {
-            (true, Self::Folder { path }) => ("folder", path.to_string_lossy().into_owned()),
-            (true, _) => ("folder", self.label()),
-            (false, _) => ("scope", self.label()),
-        };
-        let mut input = serde_json::json!({"name": name, (place): label});
+    pub(crate) fn input(&self, name: &str, outside: Option<&str>) -> serde_json::Value {
+        let mut input = serde_json::json!({"name": name, "scope": self.label()});
         // A grant for one workspace id never answers for another at the root.
         if let Self::Workspace { id, .. } = self {
             input["workspace_id"] = id.as_str().into();
@@ -63,7 +41,6 @@ impl SecretScope {
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Workspace { root, .. } => root.to_string_lossy().into_owned(),
-            Self::Folder { path } => format!("folder:{}", path.display()),
             Self::Global => "global".to_string(),
         }
     }
@@ -88,7 +65,7 @@ pub fn read_pane_secret(
     name: &str,
     scope: &SecretScope,
     global_root: &Path,
-) -> Result<super::folder::ReadResult, String> {
+) -> Result<ReadResult, String> {
     read_pane_secret_with(
         monitor,
         store,
@@ -113,7 +90,7 @@ pub fn read_pane_secret_with(
     target: ReadTarget<'_>,
     outside: Option<&str>,
     admit: impl FnOnce(AdmitRequest) -> Option<UseDecision>,
-) -> Result<Option<super::folder::GrantedRead>, String> {
+) -> Result<Option<GrantedRead>, String> {
     let ReadTarget {
         name,
         scope,
@@ -136,7 +113,6 @@ pub fn read_pane_secret_with(
             bound = Some(workspace);
             accounts
         }
-        SecretScope::Folder { path } => vec![super::folder::account_name(path, name)],
         // One admitted read resolves the canonical spelling, then any legacy one.
         SecretScope::Global => std::iter::once(name)
             .chain(super::reconcile::legacy_friendly_names(name))
@@ -144,23 +120,20 @@ pub fn read_pane_secret_with(
             .collect(),
     };
     let label = scope.label();
-    let tool = scope.read_tool();
-    let input = scope.input(tool, name, outside);
+    let tool = SECRET_GET_TOOL;
+    let input = scope.input(name, outside);
     let workspace_root = match scope {
-        SecretScope::Workspace { root, .. } | SecretScope::Folder { path: root } => root.as_path(),
+        SecretScope::Workspace { root, .. } => root.as_path(),
         SecretScope::Global => global_root,
     };
-    super::folder::admitted_read_with(
+    admitted_read_with(
         monitor,
         actor,
         tool,
         &input.to_string(),
         workspace_root,
         &format!("name={name} scope={label}"),
-        |mut req| {
-            if matches!(scope, SecretScope::Folder { .. }) {
-                req.trust_origin = crate::broker::SECRET_SOCKET_ORIGIN;
-            }
+        |req| {
             let decision = admit(req);
             // The folder's approval can be withdrawn while the read's own ask
             // waits.
@@ -181,6 +154,190 @@ pub fn read_pane_secret_with(
             Ok(None)
         },
     )
+}
+
+#[derive(Debug, Clone)]
+pub struct SecretActor {
+    pub kind: ActorType,
+    pub id: String,
+}
+
+impl SecretActor {
+    #[cfg(test)]
+    pub fn agent(id: &str) -> Self {
+        Self {
+            kind: ActorType::Agent,
+            id: prefixed(id, "agent"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn app(id: &str) -> Self {
+        Self {
+            kind: ActorType::Plugin,
+            id: prefixed(id, "app"),
+        }
+    }
+}
+
+#[cfg(test)]
+fn prefixed(id: &str, prefix: &str) -> String {
+    let tag = format!("{prefix}:");
+    if id.starts_with(&tag) {
+        id.to_string()
+    } else {
+        format!("{tag}{id}")
+    }
+}
+
+#[derive(Debug)]
+pub enum ReadResult {
+    Value(Zeroizing<String>),
+    PermissionRequired {
+        // Tests use the id to decide this exact read through the monitor.
+        #[cfg(test)]
+        pending_id: String,
+    },
+    Denied,
+    NotFound,
+}
+
+/// A read and the broker's approval of it, when one admitted it. The value
+/// is released only under a permit carrying that approval (stint 1716).
+#[derive(Debug)]
+pub struct GrantedRead {
+    pub result: ReadResult,
+    pub(crate) approved: Option<crate::broker::gate::Approved>,
+}
+
+impl From<ReadResult> for GrantedRead {
+    fn from(result: ReadResult) -> Self {
+        Self {
+            result,
+            approved: None,
+        }
+    }
+}
+
+/// Admit before fetching. A live caller that already received its terminal
+/// verdict returns None and never opens the store.
+#[allow(clippy::too_many_arguments)]
+fn admitted_read_with(
+    monitor: &PermissionMonitor,
+    actor: &SecretActor,
+    tool: &str,
+    input: &str,
+    workspace_root: &Path,
+    label: &str,
+    admit: impl FnOnce(AdmitRequest) -> Option<UseDecision>,
+    fetch: impl FnOnce() -> Result<Option<Zeroizing<String>>, super::store::SecretError>,
+) -> Result<Option<GrantedRead>, String> {
+    let Some(principal) =
+        crate::broker::principal::Principal::from_actor(actor.kind, &actor.id, None)
+    else {
+        log::info!(
+            "secrets: {tool} denied {label} actor={}: not a requesting principal",
+            actor.id
+        );
+        return Ok(Some(ReadResult::Denied.into()));
+    };
+    let call_id = format!("secret-read-{}", uuid::Uuid::new_v4());
+    let Some(admission) = admit(AdmitRequest {
+        call_id: &call_id,
+        tool,
+        input_json: input,
+        principal: &principal,
+        actor_scope: ActorScope::User,
+        trust_origin: "host",
+        workspace_root,
+        context_id: 0,
+        package_id: "",
+        instance_id: 0,
+        target_type: TargetType::Secret,
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(match admission {
+        UseDecision::Required { pending_request_id } => GrantedRead::from({
+            log::info!(
+                "secrets: {tool} permission_required {label} actor={} pending={pending_request_id}",
+                actor.id
+            );
+            ReadResult::PermissionRequired {
+                #[cfg(test)]
+                pending_id: pending_request_id,
+            }
+        }),
+        UseDecision::Denied => GrantedRead::from({
+            log::info!("secrets: {tool} denied {label} actor={}", actor.id);
+            ReadResult::Denied
+        }),
+        UseDecision::Allowed {
+            approved,
+            grant_id,
+            fingerprint,
+            resource_id: resource,
+        } => {
+            if monitor
+                .note_use(
+                    &crate::broker::principal::RecordOwner::requester(&principal),
+                    &call_id,
+                    &grant_id,
+                    &fingerprint,
+                    &resource,
+                    "",
+                )
+                .is_err()
+            {
+                log::info!(
+                    "secrets: {tool} blocked before fetch {label} actor={}",
+                    actor.id
+                );
+                return Ok(Some(ReadResult::Denied.into()));
+            }
+            // A once grant was claimed by the admission: a missing or failed
+            // read still spends it. No lock is held across the fetch.
+            let value = fetch();
+            let outcome = match &value {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "missing",
+                Err(error) => error.outcome(),
+            };
+            if monitor
+                .note_outcome(
+                    None,
+                    &crate::broker::principal::RecordOwner::requester(&principal),
+                    &call_id,
+                    &grant_id,
+                    &fingerprint,
+                    &resource,
+                    "",
+                    outcome,
+                    "",
+                    "",
+                )
+                .is_err()
+            {
+                log::info!("secrets: {tool} audit failed after fetch; withholding {label}");
+                return Ok(Some(ReadResult::Denied.into()));
+            }
+            log::info!(
+                "secrets: {tool} allowed {label} actor={} grant={grant_id} outcome={outcome}",
+                actor.id
+            );
+            let result = match value {
+                Ok(Some(value)) => ReadResult::Value(value),
+                Ok(None) => ReadResult::NotFound,
+                // A failed approved read is terminal. Never re-admit it or
+                // mint a second pending request in an authentication retry.
+                Err(error) => return Err(error.to_string()),
+            };
+            GrantedRead {
+                result,
+                approved: Some(*approved),
+            }
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -275,106 +432,6 @@ mod tests {
         assert!(
             matches!(read.result, ReadResult::Value(ref value) if value.as_str() == "legacy-canary")
         );
-    }
-
-    /// A deny saved by the desktop folder reader is keyed `NAME@<path>` with
-    /// the `host` origin. The same reader must still be refused by it.
-    #[test]
-    fn a_saved_always_deny_on_the_old_folder_key_still_refuses() {
-        use crate::broker::gate::Admission;
-        use crate::workspace::secrets::{read_folder_secret, take_test_store_calls};
-        let store = InMemoryKeychain::new();
-        let monitor = PermissionMonitor::ephemeral();
-        let actor = SecretActor::agent("me");
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().canonicalize().unwrap();
-        // The key alpha wrote, spelled out so a format change cannot follow it.
-        let old_input =
-            serde_json::json!({"name": "OLD_DENY", "folder": path.to_string_lossy()}).to_string();
-        let principal =
-            crate::broker::principal::Principal::from_actor(actor.kind, &actor.id, None).unwrap();
-        let saved = AdmitRequest {
-            call_id: "before-upgrade",
-            tool: super::super::SECRET_READ_TOOL,
-            input_json: &old_input,
-            principal: &principal,
-            actor_scope: crate::broker::ActorScope::User,
-            trust_origin: "host",
-            workspace_root: &path,
-            context_id: 0,
-            package_id: "",
-            instance_id: 0,
-            target_type: crate::broker::TargetType::Secret,
-        };
-        let Admission::Required { pending_request_id } = monitor.admit_with_posture(saved, None)
-        else {
-            panic!("expected a pending approval");
-        };
-        monitor
-            .approve_pending(&pending_request_id, ApprovalChoice::DenyAlways)
-            .unwrap();
-        take_test_store_calls();
-        let read = read_folder_secret(&monitor, &store, &actor, "OLD_DENY", &path).unwrap();
-        assert!(matches!(read, ReadResult::Denied), "{read:?}");
-        assert_eq!(take_test_store_calls(), 0);
-        assert!(monitor.host_records().open().is_empty());
-    }
-
-    #[test]
-    fn folder_read_reserves_its_click_and_reads_one_account() {
-        use crate::broker::gate::Admission;
-        use crate::workspace::secrets::take_test_store_calls;
-        let store = InMemoryKeychain::new();
-        store.set("plexi:user:SHARED", "global-canary").unwrap();
-        let monitor = PermissionMonitor::ephemeral();
-        let actor = SecretActor {
-            kind: crate::broker::ActorType::External,
-            id: crate::broker::principal::EXTERNAL_ID.into(),
-        };
-        let root = tempfile::tempdir().unwrap();
-        let scope = SecretScope::Folder {
-            path: root.path().canonicalize().unwrap(),
-        };
-        take_test_store_calls();
-        let read = read_pane_secret_with(
-            &monitor,
-            &store,
-            &actor,
-            ReadTarget {
-                name: "SHARED",
-                scope: &scope,
-                global_root: root.path(),
-            },
-            Some("a terminal outside Plexi"),
-            |req| {
-                let other = AdmitRequest {
-                    call_id: "other-live-read",
-                    ..req
-                };
-                let pending = |ask| match monitor.admit_with_posture(ask, None) {
-                    Admission::Required { pending_request_id } => pending_request_id,
-                    _ => panic!("expected an independent card"),
-                };
-                let first = pending(req);
-                let second = pending(other);
-                assert_ne!(first, second);
-                assert_eq!(take_test_store_calls(), 0);
-                monitor
-                    .approve_pending(&first, ApprovalChoice::Once)
-                    .unwrap();
-                assert_eq!(pending(other), second);
-                monitor
-                    .approve_pending(&second, ApprovalChoice::Deny)
-                    .unwrap();
-                Some(monitor.admit_for_use_if(req, None, Some(&|| true)))
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(read.result, ReadResult::NotFound));
-        assert_eq!(take_test_store_calls(), 1);
-        assert!(read.approved.is_some());
-        assert!(monitor.host_records().open().is_empty());
     }
 
     #[test]

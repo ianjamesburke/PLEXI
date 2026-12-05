@@ -351,8 +351,7 @@ fn guard_fails_for_default_or_unsafe_in_custody() {
 const STORE_OPENERS: &[&str] = &[
     "host_process",
     "system_store",
-    "folder_store",
-    "platform_folder_store",
+    "platform_user_store",
     "global_secret_stored",
     "reconcile_index_with_keychain",
     "secret_inventory",
@@ -460,9 +459,9 @@ fn workspace_members_and_build_scripts_never_open_a_secret_store() {
 fn store_guard_reads_macro_bodies_and_skips_test_code() {
     for bad in [
         "fn f() { crate::workspace::secrets::system_store(&host); }",
-        "use crate::workspace::secrets::{folder_store as open};",
+        "use crate::workspace::secrets::{system_store as open};",
         r#"fn f() { println!("{:?}", system_store(&host).get("A")); }"#,
-        "macro_rules! open { () => { { folder_store(&host) } }; }",
+        "macro_rules! open { () => { { system_store(&host) } }; }",
         "fn f() { vec![(1, [host_process()])]; }",
     ] {
         assert_eq!(StoreGuard::openers(bad).len(), 1, "{bad}");

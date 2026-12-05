@@ -2224,10 +2224,7 @@ fn human_pane_creates_agent_in_own_context_and_spawned_agent_is_narrowed_by_gran
 
 #[test]
 fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants() {
-    use crate::workspace::secrets::{
-        self,
-        manager::{mutate_secret, Mutation, SecretInventory, SecretTarget},
-    };
+    use crate::workspace::secrets::{self, manager::SecretInventory};
 
     let _mesh = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::AgentMesh]);
     let mut h = HostHarness::new();
@@ -2247,14 +2244,8 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
         secrets::approve_workspace_for_test(root);
     }
 
-    let _exp =
-        crate::release::set_test_experiments(&[
-            crate::release::ReleaseFeature::AgentMesh,
-            crate::release::ReleaseFeature::FolderSecrets,
-        ]);
     let mon = monitor();
     let sys_store = secrets::system_store(crate::broker::custody::TEST_HOST);
-    let fld_store = secrets::folder_store(crate::broker::custody::TEST_HOST);
 
     sys_store
         .set(
@@ -2274,31 +2265,6 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
             "canary-nested-0888",
         )
         .unwrap();
-
-    mutate_secret(
-        fld_store,
-        &mon,
-        &SecretTarget::Folder(root_a.clone()),
-        "FOLDER_SECRET_A",
-        Mutation::Set("folder-canary-a"),
-    )
-    .unwrap();
-    mutate_secret(
-        fld_store,
-        &mon,
-        &SecretTarget::Folder(root_b.clone()),
-        "FOLDER_SECRET_B",
-        Mutation::Set("folder-canary-b"),
-    )
-    .unwrap();
-    mutate_secret(
-        fld_store,
-        &mon,
-        &SecretTarget::Folder(nested_b.clone()),
-        "FOLDER_SECRET_NESTED",
-        Mutation::Set("folder-canary-nested"),
-    )
-    .unwrap();
 
     let call_agents_api = |h: &mut HostHarness, op: &str, payload: serde_json::Value| {
         let reply = crate::testing::reply::expect("ctx-scope");
@@ -2414,12 +2380,10 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
     };
     let inv_a = list(&root_a).entries;
     assert!(inv_a.iter().any(|e| e.name == "SECRET_A"));
-    assert!(inv_a.iter().any(|e| e.name == "FOLDER_SECRET_A"));
     assert!(
-        !inv_a.iter().any(|e| e.name == "SECRET_B"
-            || e.name == "SECRET_NESTED"
-            || e.name == "FOLDER_SECRET_B"
-            || e.name == "FOLDER_SECRET_NESTED"),
+        !inv_a
+            .iter()
+            .any(|e| e.name == "SECRET_B" || e.name == "SECRET_NESTED"),
         "context A inventory must not include sibling or nested context secrets"
     );
     for target in [&root_b, &nested_b] {
@@ -2430,49 +2394,6 @@ fn human_pane_has_no_authority_over_other_or_nested_context_secrets_and_grants()
             [crate::workspace::secrets::manager::SkippedSecrets::OutsidePaneContext { path, .. }]
                 if path == target
         ));
-    }
-    for target in [&root_b, &nested_b] {
-        for (op, tool) in [
-            ("read", "secret.read"),
-            ("set", "secret.set"),
-            ("rm", "secret.delete"),
-        ] {
-            let name = "FOLDER_SCOPE_PROBE";
-            let mut frame = serde_json::json!({"type":format!("folder_secret_{op}"),"folder":target,"name":name});
-            match op {
-                "read" => frame["cwd"] = serde_json::json!(target),
-                "set" => frame["value"] = "must-not-write".into(),
-                _ => {}
-            }
-            secrets::take_test_store_calls();
-            let body = super::socket_policy_tests::send(
-                &mut h,
-                frame,
-                Some(crate::broker::caller::PeerWitness::for_live_pids(&[
-                    human_pid,
-                ])),
-            );
-            assert_eq!(
-                body,
-                serde_json::json!({"status":"denied","error_code":"permission_denied"})
-            );
-            assert_eq!(secrets::take_test_store_calls(), 0);
-            assert!(mon.host_records().open().is_empty());
-            assert!(mon
-                .host_records()
-                .audit()
-                .iter()
-                .any(|row| row.kind == "deny"
-                    && row.actor.label() == format!("pane:{human_pane}")
-                    && row.call_id == tool
-                    && row.resource_id
-                        == format!(
-                            "{name}@{}{}",
-                            if op == "read" { "" } else { "folder:" },
-                            target.display()
-                        )
-                    && row.decision == "context_scope_violation"));
-        }
     }
 }
 

@@ -630,7 +630,7 @@ env_blocked() {
         why="Pillow: $PREFLIGHT_PILLOW_ERR"
       fi
       ;;
-    V1-04|V1-05|V1-06|V1-15)
+    V1-04|V1-05|V1-15)
       if [[ -n "$PREFLIGHT_SECRETS_ERR" ]]; then
         why="Secret Service: $PREFLIGHT_SECRETS_ERR"
       fi
@@ -697,7 +697,7 @@ if wants_human and not human_ok:
 lines = text.splitlines()
 grant = re.compile(
     r"assistant permission resolve|needs-you resolve|permissions allow|"
-    r"\bsecret grant\b|agents-dashboard resolve|\bagents-dashboard allow\b|\bchanges accept\b"
+    r"agents-dashboard resolve|\bagents-dashboard allow\b|\bchanges accept\b"
 )
 negative = (
     "must not grant",
@@ -1187,7 +1187,7 @@ if plexi_version and bin_version and plexi_version != bin_version:
     errors.append(f"plexi_version {plexi_version} != binary {bin_version}")
 
 lint = re.compile(
-    r"permission resolve|needs-you resolve|permissions allow|secret grant|secret exec"
+    r"permission resolve|needs-you resolve|permissions allow"
 )
 hits = [f"{i}:{line.strip()}" for i, line in enumerate(text.splitlines(), 1) if lint.search(line)]
 if hits:
@@ -1429,7 +1429,6 @@ with_config item_v1_01
 #   V1-03 #2720 scripts/no-self-approval-e2e.sh
 #   V1-04 #2718 scripts/permissions-seal-e2e.sh
 #   V1-05 #2704 scripts/needs-you-e2e.sh + #2713 scripts/needs-you-persist-e2e.sh
-#   V1-06 #2705/#2719 scripts/folder-secrets-e2e.sh (same path)
 #   V1-07 #2710 scripts/e2e/ledger/run.sh
 #   V1-09 #2706 scripts/e2e_agents_api_installed.sh
 #   V1-10 #2715 scripts/multi-lead-e2e.sh + #2716 scripts/headless-queue-e2e.sh
@@ -1442,7 +1441,6 @@ with_config run_one V1-02 1 --probe assistant permission -- scripts/permission-g
 with_config run_one V1-03 1 -- scripts/no-self-approval-e2e.sh
 with_config run_one V1-04 1 --probe permissions -- scripts/permissions-seal-e2e.sh
 with_config run_one V1-05 1 --probe needs-you -- scripts/needs-you-e2e.sh scripts/needs-you-persist-e2e.sh
-with_config run_one V1-06 1 -- scripts/folder-secrets-e2e.sh
 with_config run_one V1-07 0 --probe ledger -- scripts/e2e/ledger/run.sh
 with_config run_one V1-09 1 --probe agent head -- scripts/e2e_agents_api_installed.sh
 with_config run_one V1-10 1 --probe agent head -- scripts/multi-lead-e2e.sh scripts/headless-queue-e2e.sh

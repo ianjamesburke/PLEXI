@@ -133,7 +133,7 @@ fn assert_desktop_opened(h: &HostHarness, pane: PaneId, editor: PaneId) {
     assert_eq!((grant.parent, grant.spawned_by.as_str()), (None, "human"));
     // It stays an agent: no desktop ownership and no secrets.
     assert!(!grant.is_desktop());
-    assert!(!grant.secrets.workspace_terminal_env && !grant.secrets.folder);
+    assert!(!grant.secrets.workspace_terminal_env);
     let t = h.app.terminal_incarnation(pane).unwrap();
     assert_eq!(t.parent_pane_id, None);
     assert!(!h.app.child_agent_strips().contains_key(&editor), "no chip");

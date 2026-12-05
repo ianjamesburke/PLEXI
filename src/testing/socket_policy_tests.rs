@@ -1052,11 +1052,7 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("secret_get"), Protected),
         (Request("secret_set"), Protected),
         (Request("secret_delete"), Protected),
-        (Request("folder_secret_exec"), Protected),
         (Request("run_secrets"), Protected),
-        (Request("folder_secret_read"), Protected),
-        (Request("folder_secret_set"), Protected),
-        (Request("folder_secret_rm"), Protected),
         (Request("call_plugin_tool"), Protected),
         (Request("list_plugin_tools"), Protected),
         (Request("set_context_root"), Protected),
@@ -1529,11 +1525,7 @@ fn socket_operations_admit_by_caller_class() {
                             | "secret_list"
                             | "secret_set"
                             | "secret_delete"
-                            | "folder_secret_exec"
                             | "run_secrets"
-                            | "folder_secret_read"
-                            | "folder_secret_set"
-                            | "folder_secret_rm"
                     )
                 ) {
                 None

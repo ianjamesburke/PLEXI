@@ -5,15 +5,14 @@ order: 6
 ---
 
 Plexi has a built-in secrets store scoped to each workspace. On macOS, secrets
-are stored through the system keychain. On Linux, global, workspace, and
-folder secrets share the backend described under [Linux storage](#linux-storage).
+are stored through the system keychain. On Linux, global and workspace secrets share the backend described under
+[Linux storage](#linux-storage).
 For plugin access, see [Using Secrets in a Plugin](#using-secrets-in-a-plugin).
 
 ## Set a Secret
 
 Open **Secrets** with Cmd+Shift+S or choose **Open Secrets** in the command
-palette. The plugin lists global and current-workspace secrets. Folder secrets
-appear when the `folder_secrets` experiment is on.
+palette. The plugin lists global and current-workspace secrets.
 
 Use `j`/`k` to select, `Enter` to replace a value, `a` to add, and `d` to
 delete. Deletion asks for confirmation; press `d` or `y` to confirm, or Esc
@@ -52,8 +51,7 @@ plexi secret set MY_API_KEY --from-env
 
 A stored secret is not added to terminal environments. To give one to the
 terminals you open in this workspace, turn on terminal injection for it in
-Secrets (Cmd+Shift+S). Plexi does not inject workspace or folder secrets into
-panes it opens for an agent.
+Secrets (Cmd+Shift+S). Injection applies to human terminal panes opened from the desktop.
 
 Terminal workspace secrets come from the pane's own context. A nested context
 with no `workspace.toml` of its own receives nothing from a parent, and starting a
@@ -89,12 +87,11 @@ the waiting command without reading or changing the secret.
 plexi secret list
 ```
 
-The running host lists global and current-workspace secret names, plus
-folder entries when `folder_secrets` is enabled. It marks workspace names
+The running host lists global and current-workspace secret names. It marks workspace names
 injected into human terminals. Use `--global` for global names only.
 
 From a pane whose current directory is outside its context root, the default
-list still shows global names. It skips workspace and folder entries and says
+list still shows global names. It skips workspace entries and says
 which context was skipped and why. JSON includes this in `skipped` metadata.
 
 To inspect a specific live context by name, id, or root:
@@ -112,39 +109,6 @@ inventory on the same connection. The grant covers names and usage metadata.
 `scope`, `last_used` (Unix seconds or `null` when unknown), and `grant`
 (actor-specific permission descriptions). Add `--global` to restrict it to
 global secrets.
-
-## Folder Secrets (Experiment)
-
-Folder secrets are an experiment, off by default in V1. To try them:
-
-```sh
-plexi experiments enable folder_secrets
-plexi host restart
-```
-
-When restarting from a pane on that host, use `plexi host restart --yes`.
-Restart closes that pane and restores the saved workspace in a new host
-process. You can also stop and start the host from an outside terminal.
-
-Set a secret for a directory (the command prompts for the value):
-
-```sh
-plexi secret set MY_API_KEY --folder /path/to/project
-plexi secret list
-plexi secret rm MY_API_KEY --folder /path/to/project
-```
-
-A folder secret applies to that directory and its descendants. Listing from
-a subdirectory includes matching ancestor-folder names within the pane's
-context boundary. With the experiment off, stored folder secrets stay stored;
-the list reports matching entries as hidden and explains how to turn the
-experiment on. `--global` excludes folder entries.
-
-Folder-secret grants are not supported in V1. The experimental `secret grant`
-and `secret read` commands exist behind the off-by-default `folder_secrets`
-gate, but they are not a supported V1 agent/plugin access flow. The experimental
-`secret rm` and `secret exec` commands are gated too. Grant/read support is
-post-V1.
 
 ## Delete a Secret
 
@@ -195,28 +159,18 @@ A human-owned terminal pane (a shell opened by the host for you, with no agent r
 
 ## Linux storage
 
-Global, workspace, and folder secrets use Secret Service through `secret-tool`
+Global and workspace secrets use Secret Service through `secret-tool`
 when available, or a labeled AES-256-GCM encrypted-file fallback. The selected
-backend is recorded in `folder-secrets-backend.txt` in the channel profile and
+backend is recorded in `user-secrets-backend.txt` in the channel profile and
 reused; a later service outage does not silently select a different backend.
 
-The fallback stores ciphertext in `folder-secrets.enc` in the channel profile.
-Its key is `folder-secret.key` under the operating system's local data directory
+The fallback stores ciphertext in `user-secrets.enc` in the channel profile.
+Its key is `user-secret.key` under the operating system's local data directory
 in `plexi`, outside the profile. This is encrypted file storage, not an OS
 keyring or isolation from other processes running as the same user.
 
-`PLEXI_FOLDER_SECRETS_BACKEND=encrypted-file-fallback` forces the fallback for
+`PLEXI_SECRETS_BACKEND=encrypted-file-fallback` forces the fallback for
 the process without probing Secret Service or changing the recorded choice.
-An unsupported override logs a warning and also uses the fallback without
-contacting Secret Service. The override applies to global and workspace
-secrets as well as folder secrets; `folder_secrets` controls the folder scope,
-not the backend used by global or workspace secrets.
-
-On the first global or workspace store operation in a process, Plexi attempts
-to copy a legacy plaintext `secrets.json` into the selected backend. These are
-upserts: a legacy account replaces the same account in the destination. Plexi
-removes the legacy file only after every write succeeds. A read or write failure
-is logged and leaves the source intact; partial destination writes may remain.
-A removal failure is logged and also leaves the source. Migration is attempted
-once per process, so retrying requires a new process. New secrets use the
-selected backend, never the legacy plaintext file.
+An unsupported override logs a warning and uses the fallback without
+contacting Secret Service. The Secret Service name index is
+`user-secrets-names.txt` in the channel profile.

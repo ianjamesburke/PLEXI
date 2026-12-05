@@ -258,17 +258,13 @@ impl PlexiApp {
         let grant = authority.grant();
         let pane_id = grant.pane_id;
         let agent_pane = !grant.is_desktop();
-        let secrets = grant.secrets.policy();
-
-        // 2 and 3. Resolve each secret class from its admitted root.
+        let secrets = grant.secrets.workspace_terminal_env;
         log::info!(
-            "construct_terminal: pane_id={pane_id} context_id={} cwd={cwd:?} secrets={secrets:?} secret_dir={:?} agent_pane={agent_pane}",
+            "construct_terminal: pane_id={pane_id} context_id={} cwd={cwd:?} workspace_secrets={secrets} agent_pane={agent_pane}",
             context.context_id,
-            grant.secrets.directory
         );
         let mut env = shell::build_env_with_secrets(
             grant.secrets.workspace_root.as_deref(),
-            grant.secrets.directory.as_deref(),
             secrets,
             Some(context.context_id),
         );

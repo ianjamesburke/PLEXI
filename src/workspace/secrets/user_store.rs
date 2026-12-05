@@ -1,75 +1,36 @@
-//! Backends for folder-scoped secrets.
-//!
-//! macOS uses the Keychain and Windows uses Credential Manager, both selected
-//! by [`super::folder_store`]. Linux tries the Secret Service (via `secret-tool`,
-//! which talks to `org.freedesktop.secrets`) and, when that daemon is missing
-//! or locked, an AES-256-GCM file. The file is labeled as a fallback. Its key
-//! lives outside the Plexi profile. Plaintext values are never written under
-//! `.plexi`.
+//! User secret storage via Secret Service or a labeled encrypted-file fallback.
 
-#[cfg(any(test, target_os = "linux"))]
 use super::store::{DeleteOutcome, NonDestructiveStore, SecretError, SecretStore};
-#[cfg(any(test, target_os = "linux"))]
 use ring::rand::SecureRandom;
-#[cfg(any(test, target_os = "linux"))]
 use std::collections::BTreeMap;
-#[cfg(any(test, target_os = "linux"))]
 use std::io::Write;
-#[cfg(any(test, target_os = "linux"))]
 use std::path::{Path, PathBuf};
-#[cfg(any(test, target_os = "linux"))]
 use std::sync::Mutex;
-#[cfg(any(test, target_os = "linux"))]
 use zeroize::Zeroizing;
 
 /// On-disk label for the Linux encrypted-file fallback. It is not a secret.
-#[cfg(any(test, target_os = "linux"))]
 pub const ENCRYPTED_FILE_LABEL: &str = "encrypted-file fallback: not Secret Service and not an OS keyring; ciphertext only; the unlock key is stored outside the Plexi profile";
 
-/// `PLEXI_FOLDER_SECRETS_BACKEND` test hook. `encrypted-file-fallback` selects
+/// `PLEXI_SECRETS_BACKEND` test hook. `encrypted-file-fallback` selects
 /// the labeled file and does not contact Secret Service. Any other non-empty
 /// value is an error so a typo cannot fall through to the user keyring.
-#[cfg(any(test, target_os = "linux"))]
-pub fn folder_backend_override(value: Option<&str>) -> Result<Option<&'static str>, &'static str> {
+pub fn backend_override(value: Option<&str>) -> Result<Option<&'static str>, &'static str> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
         Some("encrypted-file-fallback") => Ok(Some("encrypted-file-fallback")),
-        Some(_) => Err("PLEXI_FOLDER_SECRETS_BACKEND must be unset or encrypted-file-fallback"),
+        Some(_) => Err("PLEXI_SECRETS_BACKEND must be unset or encrypted-file-fallback"),
     }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-const ENCRYPTED_FILE: &str = "folder-secrets.enc";
+const USER_SECRETS_FILE: &str = "user-secrets.enc";
 #[cfg(all(target_os = "linux", not(test)))]
-const CHOICE_FILE: &str = "folder-secrets-backend.txt";
+const USER_SECRETS_BACKEND_FILE: &str = "user-secrets-backend.txt";
 #[cfg(all(target_os = "linux", not(test)))]
-const SERVICE_INDEX: &str = "folder-secrets-names.txt";
-
-pub fn backend_label() -> String {
-    #[cfg(test)]
-    {
-        "in-memory".to_string()
-    }
-    #[cfg(all(not(test), target_os = "linux"))]
-    {
-        linux_backend_label()
-    }
-    #[cfg(all(not(test), target_os = "macos"))]
-    {
-        "macos-keychain".to_string()
-    }
-    #[cfg(all(not(test), windows))]
-    {
-        "windows-credential-manager".to_string()
-    }
-    #[cfg(all(
-        not(test),
-        not(any(target_os = "linux", target_os = "macos", windows))
-    ))]
-    {
-        "unavailable".to_string()
-    }
-}
+const USER_SECRETS_INDEX_FILE: &str = "user-secrets-names.txt";
+#[cfg(all(target_os = "linux", not(test)))]
+// The attribute key scopes lookup, store and clear to the user secret store.
+const SERVICE_NAMESPACE: &str = "plexi.user-secret.account";
 
 #[cfg(all(target_os = "linux", not(test)))]
 fn profile_dir() -> PathBuf {
@@ -81,10 +42,9 @@ fn key_path() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("plexi")
-        .join("folder-secret.key")
+        .join("user-secret.key")
 }
 
-#[cfg(any(test, target_os = "linux"))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EncryptedBlob {
     label: String,
@@ -93,18 +53,16 @@ struct EncryptedBlob {
 
 /// AES-256-GCM file. Account names are plaintext so `list` does not decrypt.
 /// Values are not.
-#[cfg(any(test, target_os = "linux"))]
 pub struct EncryptedFileStore {
     pub path: PathBuf,
     pub key_path: PathBuf,
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl EncryptedFileStore {
     #[cfg(not(test))]
     pub fn profile() -> Self {
         Self {
-            path: profile_dir().join(ENCRYPTED_FILE),
+            path: profile_dir().join(USER_SECRETS_FILE),
             key_path: key_path(),
         }
     }
@@ -118,12 +76,12 @@ impl EncryptedFileStore {
         match std::fs::read(&self.key_path) {
             Ok(bytes) if bytes.len() == 32 => Ok(Zeroizing::new(bytes)),
             Ok(_) => Err(SecretError::Backend(format!(
-                "folder secret key at {} is not 32 bytes; refusing to overwrite it",
+                "user secret key at {} is not 32 bytes; refusing to overwrite it",
                 self.key_path.display()
             ))),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.create_key(),
             Err(err) => Err(SecretError::Backend(format!(
-                "read folder secret key {}: {err}",
+                "read user secret key {}: {err}",
                 self.key_path.display()
             ))),
         }
@@ -138,10 +96,10 @@ impl EncryptedFileStore {
         let mut bytes = [0u8; 32];
         ring::rand::SystemRandom::new()
             .fill(&mut bytes)
-            .map_err(|_| SecretError::Backend("failed to generate folder secret key".into()))?;
+            .map_err(|_| SecretError::Backend("failed to generate user secret key".into()))?;
         write_private(&self.key_path, &bytes)?;
         log::info!(
-            "folder_secrets: created encrypted-file key outside the profile at {}",
+            "user_secrets: created encrypted-file key outside the profile at {}",
             self.key_path.display()
         );
         Ok(Zeroizing::new(bytes.to_vec()))
@@ -165,7 +123,7 @@ impl EncryptedFileStore {
         };
         serde_json::from_slice(&raw).map_err(|err| {
             SecretError::Backend(format!(
-                "{} is not a folder-secret file ({err}); refusing to rewrite it",
+                "{} is not a user-secret file ({err}); refusing to rewrite it",
                 self.path.display()
             ))
         })
@@ -178,7 +136,7 @@ impl EncryptedFileStore {
             })?;
         }
         let body = serde_json::to_vec_pretty(blob)
-            .map_err(|err| SecretError::Backend(format!("serialize folder secrets: {err}")))?;
+            .map_err(|err| SecretError::Backend(format!("serialize user secrets: {err}")))?;
         let tmp = self.path.with_extension("enc.tmp");
         write_private(&tmp, &body)?;
         std::fs::rename(&tmp, &self.path).map_err(|err| {
@@ -189,22 +147,21 @@ impl EncryptedFileStore {
 
     fn decrypt(&self, account: &str, encoded: &str) -> Result<Zeroizing<String>, SecretError> {
         let key = self.load_key()?;
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            encoded,
-        )
-        .map_err(|_| SecretError::Backend(format!("folder secret {account} is not valid ciphertext")))?;
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+            .map_err(|_| {
+                SecretError::Backend(format!("user secret {account} is not valid ciphertext"))
+            })?;
         if bytes.len() < 12 + 16 {
             return Err(SecretError::Backend(format!(
-                "folder secret {account} ciphertext is truncated"
+                "user secret {account} ciphertext is truncated"
             )));
         }
         let (nonce_bytes, cipher) = bytes.split_at(12);
         let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
-            .map_err(|_| SecretError::Backend("folder secret key rejected".into()))?;
+            .map_err(|_| SecretError::Backend("user secret key rejected".into()))?;
         let key = ring::aead::LessSafeKey::new(unbound);
         let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce_bytes)
-            .map_err(|_| SecretError::Backend("folder secret nonce rejected".into()))?;
+            .map_err(|_| SecretError::Backend("user secret nonce rejected".into()))?;
         let mut in_out = cipher.to_vec();
         let plain = key
             .open_in_place(
@@ -212,22 +169,23 @@ impl EncryptedFileStore {
                 ring::aead::Aad::from(account.as_bytes()),
                 &mut in_out,
             )
-            .map_err(|_| SecretError::Backend(format!("folder secret {account} failed to decrypt")))?;
-        let text = String::from_utf8(plain.to_vec()).map_err(|_| {
-            SecretError::Backend(format!("folder secret {account} is not utf-8"))
-        })?;
+            .map_err(|_| {
+                SecretError::Backend(format!("user secret {account} failed to decrypt"))
+            })?;
+        let text = String::from_utf8(plain.to_vec())
+            .map_err(|_| SecretError::Backend(format!("user secret {account} is not utf-8")))?;
         Ok(Zeroizing::new(text))
     }
 
     fn encrypt(&self, account: &str, value: &str) -> Result<String, SecretError> {
         let key = self.load_key()?;
         let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
-            .map_err(|_| SecretError::Backend("folder secret key rejected".into()))?;
+            .map_err(|_| SecretError::Backend("user secret key rejected".into()))?;
         let key = ring::aead::LessSafeKey::new(unbound);
         let mut nonce_bytes = [0u8; 12];
         ring::rand::SystemRandom::new()
             .fill(&mut nonce_bytes)
-            .map_err(|_| SecretError::Backend("failed to generate folder secret nonce".into()))?;
+            .map_err(|_| SecretError::Backend("failed to generate user secret nonce".into()))?;
         let nonce = ring::aead::Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = value.as_bytes().to_vec();
         key.seal_in_place_append_tag(
@@ -235,7 +193,7 @@ impl EncryptedFileStore {
             ring::aead::Aad::from(account.as_bytes()),
             &mut in_out,
         )
-        .map_err(|_| SecretError::Backend(format!("folder secret {account} failed to encrypt")))?;
+        .map_err(|_| SecretError::Backend(format!("user secret {account} failed to encrypt")))?;
         let mut packed = nonce_bytes.to_vec();
         packed.extend(in_out);
         Ok(base64::Engine::encode(
@@ -245,7 +203,6 @@ impl EncryptedFileStore {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl NonDestructiveStore for EncryptedFileStore {
     fn get(&self, account: &str) -> Option<Zeroizing<String>> {
         let _guard = Self::lock();
@@ -254,7 +211,7 @@ impl NonDestructiveStore for EncryptedFileStore {
         match self.decrypt(account, encoded) {
             Ok(value) => Some(value),
             Err(err) => {
-                log::warn!("folder_secrets: decrypt failed for account={account}: {err}");
+                log::warn!("user_secrets: decrypt failed for account={account}: {err}");
                 None
             }
         }
@@ -305,7 +262,6 @@ impl NonDestructiveStore for EncryptedFileStore {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl SecretStore for EncryptedFileStore {
     fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
         let _guard = Self::lock();
@@ -328,7 +284,6 @@ impl SecretStore for EncryptedFileStore {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
 fn write_private(path: &Path, body: &[u8]) -> Result<(), SecretError> {
     #[cfg(unix)]
     {
@@ -362,7 +317,7 @@ enum LinuxBackend {
 
 #[cfg(all(target_os = "linux", not(test)))]
 fn choice_path() -> PathBuf {
-    profile_dir().join(CHOICE_FILE)
+    profile_dir().join(USER_SECRETS_BACKEND_FILE)
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -385,7 +340,7 @@ fn write_choice(kind: LinuxBackend) {
         }
     };
     if let Err(err) = write_private(&choice_path(), body.as_bytes()) {
-        log::warn!("folder_secrets: could not record backend choice: {err}");
+        log::warn!("user_secrets: could not record backend choice: {err}");
     }
 }
 
@@ -394,12 +349,12 @@ fn secret_service_available() -> bool {
     // A session bus can hang while activating a locked service.
     const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
     let exited = match plexi_distribution::bounded::Helper::new("secret-tool")
-        .args(["lookup", "plexi.folder.probe", "absent"])
+        .args(["lookup", "plexi.user-secret.probe", "absent"])
         .run_any_exit("secret-tool availability probe", PROBE_LIMIT)
     {
         Ok(exited) => exited,
         Err(err) => {
-            log::info!("folder_secrets: secret-tool is not available ({err})");
+            log::info!("user_secrets: secret-tool is not available ({err})");
             return false;
         }
     };
@@ -410,7 +365,7 @@ fn secret_service_available() -> bool {
         || stderr.contains("Did not receive a reply")
         || stderr.contains("Cannot spawn a message bus");
     if unavailable {
-        log::info!("folder_secrets: Secret Service is unavailable");
+        log::info!("user_secrets: Secret Service is unavailable");
         return false;
     }
     true
@@ -420,24 +375,24 @@ fn secret_service_available() -> bool {
 fn linux_kind() -> LinuxBackend {
     static KIND: std::sync::OnceLock<LinuxBackend> = std::sync::OnceLock::new();
     *KIND.get_or_init(|| {
-        match folder_backend_override(std::env::var("PLEXI_FOLDER_SECRETS_BACKEND").ok().as_deref())
+        match backend_override(std::env::var("PLEXI_SECRETS_BACKEND").ok().as_deref())
         {
             Ok(Some(_)) => {
                 log::info!(
-                    "folder_secrets: backend=encrypted-file-fallback (PLEXI_FOLDER_SECRETS_BACKEND); Secret Service not contacted"
+                    "user_secrets: backend=encrypted-file-fallback (PLEXI_SECRETS_BACKEND); Secret Service not contacted"
                 );
                 return LinuxBackend::EncryptedFile;
             }
             Err(message) => {
                 log::warn!(
-                    "folder_secrets: {message}; using encrypted-file fallback and not contacting Secret Service"
+                    "user_secrets: {message}; using encrypted-file fallback and not contacting Secret Service"
                 );
                 return LinuxBackend::EncryptedFile;
             }
             Ok(None) => {}
         }
         if let Some(saved) = read_choice() {
-            log::info!("folder_secrets: backend={}", backend_name(saved));
+            log::info!("user_secrets: backend={}", backend_name(saved));
             return saved;
         }
         let chosen = if secret_service_available() {
@@ -447,7 +402,7 @@ fn linux_kind() -> LinuxBackend {
         };
         write_choice(chosen);
         log::info!(
-            "folder_secrets: selected backend={} label={}",
+            "user_secrets: selected backend={} label={}",
             backend_name(chosen),
             if chosen == LinuxBackend::EncryptedFile {
                 ENCRYPTED_FILE_LABEL
@@ -468,16 +423,8 @@ fn backend_name(kind: LinuxBackend) -> &'static str {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn linux_backend_label() -> String {
-    match linux_kind() {
-        LinuxBackend::SecretService => "secret-service".to_string(),
-        LinuxBackend::EncryptedFile => ENCRYPTED_FILE_LABEL.to_string(),
-    }
-}
-
-#[cfg(all(target_os = "linux", not(test)))]
 fn service_index_path() -> PathBuf {
-    profile_dir().join(SERVICE_INDEX)
+    profile_dir().join(USER_SECRETS_INDEX_FILE)
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -510,16 +457,13 @@ const SECRET_TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5)
 /// The largest secret value the Secret Service backend stores, in bytes.
 /// One limit for writes and reads: a value is refused before any write when
 /// it is larger, so everything stored can be read back.
-#[cfg(any(test, target_os = "linux"))]
 const SECRET_VALUE_MAX: usize = 64 * 1024;
 
 /// The most `secret-tool lookup` may print: the value plus the line ending
 /// `service_lookup` strips (`\r\n` at most).
-#[cfg(any(test, target_os = "linux"))]
 const SECRET_LOOKUP_CAPTURE: usize = SECRET_VALUE_MAX + 2;
 
 /// Refuse a value the backend could store but not read back.
-#[cfg(any(test, target_os = "linux"))]
 fn check_secret_size(account: &str, value: &str) -> Result<(), SecretError> {
     if value.len() > SECRET_VALUE_MAX {
         return Err(SecretError::Backend(format!(
@@ -562,11 +506,11 @@ fn secret_tool(
 /// never treats "could not tell" as "absent".
 #[cfg(all(target_os = "linux", not(test)))]
 fn service_lookup(account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-    let exited = secret_tool(&["lookup", "account", account], None)?;
+    let exited = secret_tool(&["lookup", SERVICE_NAMESPACE, account], None)?;
     let mut stdout = Zeroizing::new(exited.output.stdout);
     if !exited.status.success() {
         log::info!(
-            "folder_secrets: secret-tool lookup miss account={account} status={}",
+            "user_secrets: secret-tool lookup miss account={account} status={}",
             exited.status
         );
         return Ok(None);
@@ -595,8 +539,8 @@ fn service_set(account: &str, value: &str) -> Result<(), SecretError> {
     let output = secret_tool(
         &[
             "store",
-            "--label=plexi-folder-secret",
-            "account",
+            "--label=plexi-user-secret",
+            SERVICE_NAMESPACE,
             account,
         ],
         Some(value.as_bytes()),
@@ -622,11 +566,11 @@ fn service_set(account: &str, value: &str) -> Result<(), SecretError> {
 /// message, is a failure and leaves the name index alone.
 #[cfg(all(target_os = "linux", not(test)))]
 fn service_delete(account: &str) -> Result<DeleteOutcome, SecretError> {
-    let exited = secret_tool(&["clear", "account", account], None)?;
+    let exited = secret_tool(&["clear", SERVICE_NAMESPACE, account], None)?;
     let stderr = String::from_utf8_lossy(&exited.output.stderr);
     let outcome = clear_outcome(exited.status.code(), stderr.trim());
     log::info!(
-        "folder_secrets: secret-tool clear account={account} status={} outcome={outcome:?}",
+        "user_secrets: secret-tool clear account={account} status={} outcome={outcome:?}",
         exited.status
     );
     let outcome = outcome?;
@@ -637,14 +581,13 @@ fn service_delete(account: &str) -> Result<DeleteOutcome, SecretError> {
             .collect();
         if let Err(error) = write_service_index(&names) {
             log::error!(
-                "folder_secrets: deleted account={account} but the name index was not updated; refresh to rebuild it: {error}"
+                "user_secrets: deleted account={account} but the name index was not updated; refresh to rebuild it: {error}"
             );
         }
     }
     Ok(outcome)
 }
 
-#[cfg(any(test, target_os = "linux"))]
 fn clear_outcome(code: Option<i32>, stderr: &str) -> Result<DeleteOutcome, SecretError> {
     match (code, stderr.is_empty()) {
         (Some(0), true) => Ok(DeleteOutcome::Deleted),
@@ -662,14 +605,14 @@ fn clear_outcome(code: Option<i32>, stderr: &str) -> Result<DeleteOutcome, Secre
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-pub(super) struct LinuxFolderStore;
+struct LinuxUserStore;
 
 #[cfg(all(target_os = "linux", not(test)))]
-impl NonDestructiveStore for LinuxFolderStore {
+impl NonDestructiveStore for LinuxUserStore {
     fn get(&self, account: &str) -> Option<Zeroizing<String>> {
         match linux_kind() {
             LinuxBackend::SecretService => service_lookup(account).unwrap_or_else(|err| {
-                log::warn!("folder_secrets: background lookup failed account={account}: {err}");
+                log::warn!("user_secrets: background lookup failed account={account}: {err}");
                 None
             }),
             LinuxBackend::EncryptedFile => EncryptedFileStore::profile().get(account),
@@ -721,12 +664,12 @@ impl NonDestructiveStore for LinuxFolderStore {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn self_set(store: &LinuxFolderStore, account: &str, value: &str) -> Result<(), SecretError> {
+fn self_set(store: &LinuxUserStore, account: &str, value: &str) -> Result<(), SecretError> {
     SecretStore::set(store, account, value)
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-impl SecretStore for LinuxFolderStore {
+impl SecretStore for LinuxUserStore {
     fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
         match linux_kind() {
             LinuxBackend::SecretService => service_set(account, value),
@@ -743,8 +686,8 @@ impl SecretStore for LinuxFolderStore {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-pub(super) fn platform_folder_store() -> &'static dyn SecretStore {
-    static STORE: LinuxFolderStore = LinuxFolderStore;
+pub(super) fn platform_user_store() -> &'static dyn SecretStore {
+    static STORE: LinuxUserStore = LinuxUserStore;
     &STORE
 }
 
@@ -772,17 +715,17 @@ mod tests {
     fn encrypted_file_delete_reports_no_match_without_rewriting() {
         let dir = tempfile::tempdir().expect("dir");
         let store = EncryptedFileStore {
-            path: dir.path().join("folder-secrets.enc"),
-            key_path: dir.path().join("keydir").join("folder-secret.key"),
+            path: dir.path().join("user-secrets.enc"),
+            key_path: dir.path().join("keydir").join("user-secret.key"),
         };
         assert_eq!(
-            store.delete("plexi:folder:aabb:ABSENT").unwrap(),
+            store.delete("plexi:user:ABSENT").unwrap(),
             DeleteOutcome::NoMatchReported
         );
         assert!(!store.path.exists(), "a no-match must not write the file");
-        store.set("plexi:folder:aabb:PRESENT", "v").unwrap();
+        store.set("plexi:user:PRESENT", "v").unwrap();
         assert_eq!(
-            store.delete("plexi:folder:aabb:PRESENT").unwrap(),
+            store.delete("plexi:user:PRESENT").unwrap(),
             DeleteOutcome::Deleted
         );
     }
@@ -791,12 +734,12 @@ mod tests {
     fn encrypted_file_roundtrip_keeps_plaintext_out_of_the_file_and_the_key() {
         let dir = tempfile::tempdir().expect("dir");
         let store = EncryptedFileStore {
-            path: dir.path().join("folder-secrets.enc"),
-            key_path: dir.path().join("keydir").join("folder-secret.key"),
+            path: dir.path().join("user-secrets.enc"),
+            key_path: dir.path().join("keydir").join("user-secret.key"),
         };
-        let value = "folder-secret-ciphertext-check-9f3c2a";
+        let value = "user-secret-ciphertext-check-9f3c2a";
         store
-            .set("plexi:folder:aabb:FOLDER_E2E_SECRET", value)
+            .set("plexi:user:USER_STORE_TOKEN", value)
             .expect("set");
         let file = std::fs::read(&store.path).expect("read file");
         let key = std::fs::read(&store.key_path).expect("read key");
@@ -812,14 +755,10 @@ mod tests {
         assert!(!key
             .windows(value.len())
             .any(|window| window == value.as_bytes()));
-        let got = store
-            .get("plexi:folder:aabb:FOLDER_E2E_SECRET")
-            .expect("get");
+        let got = store.get("plexi:user:USER_STORE_TOKEN").expect("get");
         assert_eq!(got.as_str(), value);
-        store
-            .delete("plexi:folder:aabb:FOLDER_E2E_SECRET")
-            .expect("delete");
-        assert!(store.get("plexi:folder:aabb:FOLDER_E2E_SECRET").is_none());
+        store.delete("plexi:user:USER_STORE_TOKEN").expect("delete");
+        assert!(store.get("plexi:user:USER_STORE_TOKEN").is_none());
     }
 
     /// Stint 1626 (Codex round 2): one size limit for writes and reads. A
@@ -854,45 +793,15 @@ mod tests {
     }
 
     #[test]
-    fn folder_backend_override_accepts_only_the_file_fallback() {
-        assert_eq!(folder_backend_override(None).unwrap(), None);
-        assert_eq!(folder_backend_override(Some("")).unwrap(), None);
-        assert_eq!(folder_backend_override(Some("  ")).unwrap(), None);
+    fn backend_override_accepts_only_the_file_fallback() {
+        assert_eq!(backend_override(None).unwrap(), None);
+        assert_eq!(backend_override(Some("")).unwrap(), None);
+        assert_eq!(backend_override(Some("  ")).unwrap(), None);
         assert_eq!(
-            folder_backend_override(Some("encrypted-file-fallback")).unwrap(),
+            backend_override(Some("encrypted-file-fallback")).unwrap(),
             Some("encrypted-file-fallback")
         );
-        assert!(folder_backend_override(Some("secret-service")).is_err());
-        assert!(folder_backend_override(Some("macos-keychain")).is_err());
-    }
-
-    #[test]
-    fn folder_secrets_e2e_snapshots_the_user_keychain_without_rewriting_it() {
-        let script = include_str!("../../../scripts/folder-secrets-e2e.sh");
-        assert!(
-            script.contains("security default-keychain"),
-            "e2e must record the default keychain"
-        );
-        assert!(
-            script.contains("security list-keychains"),
-            "e2e must record the keychain search list"
-        );
-        assert!(
-            script.contains("encrypted-file-fallback"),
-            "e2e must be able to force the file backend"
-        );
-        for forbidden in [
-            "create-keychain",
-            "delete-keychain",
-            "list-keychains -s",
-            "default-keychain -s",
-            "default-keychain \"",
-            "set-keychain-search-list",
-        ] {
-            assert!(
-                !script.contains(forbidden),
-                "e2e must not rewrite the user keychain via {forbidden}"
-            );
-        }
+        assert!(backend_override(Some("secret-service")).is_err());
+        assert!(backend_override(Some("macos-keychain")).is_err());
     }
 }

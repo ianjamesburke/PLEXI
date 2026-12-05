@@ -1037,10 +1037,8 @@ impl Approved {
             && self.request.actor_id == super::principal::EXTERNAL_ID
             && self.request.target_type == TargetType::Secret
             && (self.request.target_id == "secret.get"
-                || (matches!(
-                    self.request.target_id.as_str(),
-                    "secret.read" | "secret.exec"
-                ) && self.request.trust_origin == super::SECRET_SOCKET_ORIGIN))
+                || (self.request.target_id == "secret.exec"
+                    && self.request.trust_origin == super::SECRET_SOCKET_ORIGIN))
             && !self.request.operation_id.is_empty()
     }
 }
@@ -2211,7 +2209,7 @@ impl PermissionMonitor {
                         let command = input["command"].as_str();
                         let verb = command
                             .map(|id| format!("run {id}"))
-                            .unwrap_or_else(|| "secret exec".into());
+                            .unwrap_or_else(|| "run a command with secrets".into());
                         format!(
                             "Allow {} to use {verb} once in {} with {}",
                             req.principal.label(),
@@ -7321,7 +7319,6 @@ pub(crate) fn resource_of(tool: &str, input_json: &str) -> (ResourceScope, Optio
         return (ResourceScope::Path, resource);
     }
     let place_key = match tool {
-        "secret.read" => Some("folder"),
         tool if super::command_secret_tool(tool) => Some("scope"),
         _ => None,
     };

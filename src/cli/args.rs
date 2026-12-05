@@ -419,19 +419,11 @@ pub enum Commands {
     /// Store and retrieve secrets (API keys, passwords, tokens).
     ///
     /// Secrets use macOS Keychain or, on Linux, Secret Service with a labeled
-    /// encrypted-file fallback. Global, workspace, and folder scopes share that
-    /// Linux backend. See https://plexiapp.com/docs/secrets/#linux-storage for
-    /// backend selection and legacy plaintext migration.
-    /// Folder secrets are an experiment, off by default in V1. Enable with
-    /// `plexi experiments enable folder_secrets`, then `plexi host restart`
-    /// (add `--yes` from a pane on that host). `secret set NAME --folder DIR`
-    /// binds a value to a directory. New human terminal panes opened there or
-    /// below it can receive the value as an environment variable. Folder-secret
-    /// grant/read commands are experimental and are not supported in V1.
+    /// encrypted-file fallback. See https://plexiapp.com/docs/secrets/#linux-storage
+    /// for backend selection.
     ///
     /// Same-user native processes are not isolated from each other. A process
     /// running as this user can still read a value that a pane already holds.
-    /// Folder secrets stop accidental injection into the wrong directory.
     #[command(alias = "secrets")]
     Secret {
         #[command(subcommand)]
@@ -1433,7 +1425,7 @@ pub enum SecretCmd {
     /// Plexi will prompt you to type the value (hidden). On macOS the secret is stored
     /// in the system keychain; on Linux it uses Secret Service or a labeled
     /// encrypted-file fallback. See https://plexiapp.com/docs/secrets/#linux-storage
-    /// for storage and migration details. Export to terminals is opt-in in Secrets.
+    /// for storage details. Export to terminals is opt-in in Secrets.
     ///
     /// Use --from-env to read the value from an existing environment variable instead of typing it.
     /// Use --global to make the secret available across all projects, not just the current one.
@@ -1450,15 +1442,6 @@ pub enum SecretCmd {
         /// On macOS this can reuse an existing Keychain entry. Example: plexi secret set OPENAI_API_KEY --alias openai_personal
         #[arg(long)]
         alias: Option<String>,
-        /// Bind the secret to this directory. The value is stored in the OS keychain
-        /// (or the labeled encrypted-file fallback) and injected into new human
-        /// terminal panes opened in this directory or a subdirectory.
-        /// Requires experiment folder_secrets, off by default in V1.
-        /// Enable: plexi experiments enable folder_secrets, then plexi host restart
-        /// (add --yes from a pane on that host).
-        /// Example: plexi secret set OPENAI_API_KEY --folder ~/code/client-a
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "alias"])]
-        folder: Option<std::path::PathBuf>,
     },
     /// Print a stored secret's value to stdout.
     ///
@@ -1493,57 +1476,6 @@ pub enum SecretCmd {
         /// Delete from the global store instead of the project-scoped store
         #[arg(long)]
         global: bool,
-    },
-    /// Remove a folder-scoped secret.
-    Rm {
-        /// Environment variable name
-        name: String,
-        /// Directory the secret was bound to
-        #[arg(long)]
-        folder: std::path::PathBuf,
-    },
-    /// Ask for an allow on a folder secret. This command does not record one.
-    ///
-    /// Returns `permission_denied` and writes an audit row with the secret name
-    /// and folder, never the value. This process does not record an allow. An
-    /// agent pane cannot grant itself a secret, including a secret bound to
-    /// another folder.
-    Grant {
-        /// Environment variable name
-        name: String,
-        /// Agent id. Stored as `agent:<id>`.
-        #[arg(long, conflicts_with = "plugin")]
-        agent: Option<String>,
-        /// Plugin id. Stored as `plugin:<id>`.
-        #[arg(long, conflicts_with = "agent")]
-        plugin: Option<String>,
-        /// Directory the secret was bound to. Required when the name exists in more than one folder.
-        #[arg(long)]
-        folder: Option<std::path::PathBuf>,
-    },
-    /// Read a folder secret after approval in the Plexi window.
-    Read {
-        /// Environment variable name
-        name: String,
-        /// Directory holding the secret. Defaults to the nearest enclosing match,
-        /// or the only matching folder available to the caller.
-        #[arg(long)]
-        folder: Option<std::path::PathBuf>,
-    },
-    /// Run a command with the environment a new terminal pane in `--cwd` receives,
-    /// including folder secrets for that directory.
-    ///
-    /// Refused with `permission_denied` when the caller is a pane agent, including
-    /// a child of that pane that cleared `PLEXI_PANE_ID`. The command is not
-    /// started and no secret value is printed. Same-user native processes are
-    /// not isolated from each other.
-    Exec {
-        /// Working directory of the spawned command, and the pane cwd used for injection.
-        #[arg(long)]
-        cwd: std::path::PathBuf,
-        /// Command and arguments.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
     },
 }
 

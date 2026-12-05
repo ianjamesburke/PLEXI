@@ -383,7 +383,7 @@ pub(crate) const TABLE: &[Line] = &[
     na(R::Agent, F::FsRead, "the harness reads files natively; no brokered read tool exists"),
     line(R::Agent, F::FsWrite, &["host.files.edit"], EXACT),
     na(R::Agent, F::Network, "the harness makes network calls natively; no brokered network tool exists"),
-    line(R::Agent, F::Secrets, &["secret.get", "secret.read", "secret.set", "secret.delete", "secret.list"], EXACT),
+    line(R::Agent, F::Secrets, &["secret.get", "secret.set", "secret.delete", "secret.list"], EXACT),
     na(R::Agent, F::CliExec, "the harness executes in its own PTY; typed CLI operations are plugin-only (TargetType::CliOperation)"),
     na(R::Agent, F::Ai, "agents use their own provider; no brokered ai tool for agents"),
     na(R::Agent, F::Clipboard, "no brokered clipboard tool for agents"),
@@ -825,15 +825,10 @@ fn agent_adapter_admission_matrix() {
         ws,
         |family, tool, state| {
             let monitor = PermissionMonitor::ephemeral();
-            let secret_scope = if tool == "secret.get" {
-                crate::workspace::secrets::SecretScope::Global
-            } else {
-                crate::workspace::secrets::SecretScope::Folder { path: ws.into() }
-            };
             let secret_input = if tool == "secret.list" {
                 serde_json::json!({"path":ws})
             } else {
-                secret_scope.input(tool, "MATRIX", None)
+                crate::workspace::secrets::SecretScope::Global.input("MATRIX", None)
             }
             .to_string();
             let (target_type, actor_scope, principal, package_id, input) = match family {
@@ -876,7 +871,6 @@ fn agent_adapter_admission_matrix() {
                         principal: &principal,
                         actor_scope,
                         trust_origin: match tool {
-                            "secret.read" => super::SECRET_SOCKET_ORIGIN,
                             "secret.list" => "plexi-cli",
                             _ => "host",
                         },
@@ -892,7 +886,7 @@ fn agent_adapter_admission_matrix() {
             (outcome, Mech::MonitorAdmit)
         },
     );
-    assert_eq!(checked, 80);
+    assert_eq!(checked, 70);
 }
 
 /// Stream-backed cells use the socket entry and actual host workers. A new
@@ -911,8 +905,6 @@ fn secret_socket_admission_matrix() {
     let outside = PeerWitness::for_live_pids(&[std::process::id()]);
     let detached = PeerWitness::for_live_pids(&[]);
     let root = h.workspace_root().canonicalize().unwrap();
-    let _folders =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     crate::workspace::secrets::init_workspace(&root, &crate::config::workspace_channel_dir())
         .unwrap();
     crate::workspace::secrets::approve_workspace_for_test(&root);
@@ -935,22 +927,6 @@ fn secret_socket_admission_matrix() {
         (
             "secret.delete",
             json!({"type":"secret_delete","name":"MATRIX","global":true}),
-        ),
-        (
-            "secret.read",
-            json!({"type":"folder_secret_read","name":"MATRIX","folder":root,"cwd":root}),
-        ),
-        (
-            "secret.set",
-            json!({"type":"folder_secret_set","name":"MATRIX","folder":root,"value":"matrix-canary"}),
-        ),
-        (
-            "secret.delete",
-            json!({"type":"folder_secret_rm","name":"MATRIX","folder":root}),
-        ),
-        (
-            "secret.exec",
-            json!({"type":"folder_secret_exec","cwd":root}),
         ),
         (
             "secret.exec",

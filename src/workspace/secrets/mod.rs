@@ -37,8 +37,6 @@
 
 mod binding;
 mod file;
-mod folder;
-mod folder_store;
 #[cfg(any(test, target_os = "macos"))]
 mod mac_keychain;
 pub(crate) mod manager;
@@ -46,6 +44,8 @@ mod pane_read;
 mod reconcile;
 mod resolver;
 mod store;
+#[cfg(any(test, target_os = "linux"))]
+mod user_store;
 
 pub(crate) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -71,21 +71,11 @@ pub use store::{
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use reconcile::reconcile_index_with_keychain;
 
-pub(crate) use folder::{
-    account_name as folder_account_name, binding_isolates, folders_for_cwd, scan_folder_secrets,
-};
-pub use folder::{
-    canonical_folder, env_for_cwd, list_folder_secrets, read_folder_secret, ReadResult, SecretActor,
-    SECRET_READ_TOOL,
-};
-#[cfg(test)]
-pub use folder::{remove_folder_secret, set_folder_secret};
-pub use folder_store::backend_label;
 #[cfg(test)]
 pub use pane_read::read_pane_secret;
 #[cfg(test)]
 pub use pane_read::SECRET_GET_TOOL;
-pub use pane_read::{read_pane_secret_with, ReadTarget, SecretScope};
+pub use pane_read::{read_pane_secret_with, ReadResult, ReadTarget, SecretActor, SecretScope};
 pub(crate) use resolver::resolve_interactive;
 pub use resolver::{
     resolve_terminal_env, resolve_with_source, ResolveOutcome, ResolveWithSourceOutcome,
@@ -118,9 +108,8 @@ pub fn keychain_user_name(friendly: &str) -> String {
     format!("plexi:user:{friendly}")
 }
 
-/// `host`, `user` and `folder` are not workspace ids: each is the namespace of
-/// another kind of account. `plexi:host:*` is the seal-key
-/// namespace and is not readable through workspace secret resolution.
+/// Reserve account namespaces for the host seal, user secrets, and retired
+/// directory bindings so a workspace id cannot claim those accounts.
 pub fn workspace_id_is_reserved(id: &str) -> bool {
     let id = id.trim();
     id.is_empty()
@@ -163,8 +152,7 @@ pub fn system_store(_host: &crate::broker::custody::HostProcess) -> &'static dyn
     }
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        static STORE: LinuxUserStore = LinuxUserStore;
-        &STORE
+        user_store::platform_user_store()
     }
     #[cfg(all(windows, not(test)))]
     {
@@ -175,67 +163,6 @@ pub fn system_store(_host: &crate::broker::custody::HostProcess) -> &'static dyn
     {
         static STORE: std::sync::OnceLock<InMemoryKeychain> = std::sync::OnceLock::new();
         STORE.get_or_init(InMemoryKeychain::new)
-    }
-}
-
-/// Linux user secrets use the same Secret Service/encrypted-file backend as
-/// folder secrets.  The legacy JSON store is read once and removed only after
-/// every value has reached the protected backend.
-#[cfg(all(target_os = "linux", not(test)))]
-struct LinuxUserStore;
-
-#[cfg(all(target_os = "linux", not(test)))]
-impl NonDestructiveStore for LinuxUserStore {
-    fn get(&self, account: &str) -> Option<zeroize::Zeroizing<String>> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().get(account)
-    }
-    fn add_new(&self, account: &str, value: &str) -> Result<(), store::SecretError> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().add_new(account, value)
-    }
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), store::SecretError> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().delete_if_value(account, expected)
-    }
-    fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().list_with_prefix(prefix)
-    }
-    fn scan_accounts(&self) -> Result<Vec<String>, store::SecretError> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().scan_accounts()
-    }
-}
-
-#[cfg(all(target_os = "linux", not(test)))]
-impl SecretStore for LinuxUserStore {
-    fn set(&self, account: &str, value: &str) -> Result<(), store::SecretError> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().set(account, value)
-    }
-    fn delete(&self, account: &str) -> Result<store::DeleteOutcome, store::SecretError> {
-        store::migrate_linux_file_store(folder_store::platform_folder_store());
-        folder_store::platform_folder_store().delete(account)
-    }
-}
-
-/// Store for folder-scoped secrets. Tests get a process-local memory store.
-/// Production uses the OS keychain, or on Linux the Secret Service with a
-/// labeled encrypted-file fallback.
-pub fn folder_store(_host: &crate::broker::custody::HostProcess) -> &'static dyn SecretStore {
-    #[cfg(test)]
-    {
-        static STORE: std::sync::OnceLock<InMemoryKeychain> = std::sync::OnceLock::new();
-        STORE.get_or_init(InMemoryKeychain::new)
-    }
-    #[cfg(all(not(test), target_os = "linux"))]
-    {
-        folder_store::platform_folder_store()
-    }
-    #[cfg(all(not(test), any(target_os = "macos", windows)))]
-    {
-        system_store(_host)
     }
 }
 
