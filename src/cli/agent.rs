@@ -4570,9 +4570,7 @@ fn stage_file_backup(path: &Path, backup: &Path) -> std::io::Result<bool> {
         .unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(backup_dir)?;
     std::io::copy(&mut source, &mut staged)?;
-    staged
-        .as_file()
-        .set_permissions(source.metadata()?.permissions())?;
+    // Keeps the temp file's private 0600 mode: copying the source's bits could publish a set-ID executable.
     match staged.persist_noclobber(backup) {
         Ok(_) => Ok(true),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists && backup_is_regular()? => {
@@ -5418,6 +5416,7 @@ exit 0
         let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
         let custom = "#!/bin/sh\necho user-owned\n";
         fs::write(&script, custom).unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o4755)).unwrap();
 
         hook_install_in_temp_home(
             "hook_install_backs_up_unknown_script_before_replacing_it",
@@ -5428,6 +5427,12 @@ exit 0
             fs::read_to_string(script.with_extension("sh.plexi-hook.bak")).unwrap(),
             custom
         );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(script.with_extension("sh.plexi-hook.bak"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o7777, 0o600, "backup must not inherit source mode bits");
         assert_eq!(fs::read_to_string(&script).unwrap(), CURRENT_STATE_SCRIPT);
     }
 
