@@ -1026,7 +1026,7 @@ fn live_session_members(session: libc::pid_t, pids: Vec<libc::pid_t>) -> Vec<lib
 }
 
 #[cfg(target_os = "macos")]
-fn all_pids() -> std::io::Result<Vec<libc::pid_t>> {
+pub(crate) fn all_pids() -> std::io::Result<Vec<libc::pid_t>> {
     // SAFETY: proc_listallpids writes at most `size` bytes into `buffer`.
     all_pids_with(|buffer, size| unsafe { libc::proc_listallpids(buffer, size) })
 }
