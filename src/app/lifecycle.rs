@@ -3224,6 +3224,7 @@ impl PlexiApp {
                             pending_request_id,
                             principal,
                             root,
+                            owner,
                             message,
                         }) => {
                             held = self.hold_cli_open(
@@ -3232,6 +3233,7 @@ impl PlexiApp {
                                     pending_request_id,
                                     principal: *principal,
                                     root,
+                                    owner,
                                     target_win,
                                 },
                                 &origin,

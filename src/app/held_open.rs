@@ -27,8 +27,11 @@ pub(crate) struct HeldOpen {
     pending_request_id: String,
     /// Owns the ask: its decision is read through this principal.
     principal: Principal,
-    /// The id the caller opened, for messages.
+    /// The id the caller opened, for messages and replay.
     plugin: String,
+    /// The plugin that id resolved to: the registry key the copy is
+    /// checked under.
+    owner: String,
     caller: HeldCaller,
     /// Where the open was held for; replay launches exactly there.
     dest: Destination,
@@ -39,8 +42,9 @@ pub(crate) struct HeldOpen {
 pub(crate) struct Waiting {
     pub(crate) pending_request_id: String,
     pub(crate) principal: Principal,
-    /// The plugin copy the ask names.
+    /// The plugin copy the ask names, and its plugin id.
     pub(crate) root: PathBuf,
+    pub(crate) owner: String,
     /// The window the open was going to.
     pub(crate) target_win: usize,
 }
@@ -197,6 +201,7 @@ impl PlexiApp {
                 pending_request_id,
                 principal,
                 root,
+                owner,
                 ..
             }) => {
                 self.hold_open(
@@ -205,6 +210,7 @@ impl PlexiApp {
                         pending_request_id,
                         principal: *principal,
                         root,
+                        owner,
                         target_win,
                     },
                     HeldCaller::Palette { source, workspace },
@@ -220,6 +226,7 @@ impl PlexiApp {
             pending_request_id,
             principal,
             root,
+            owner,
             target_win,
         } = waiting;
         let window = &self.windows[target_win];
@@ -251,6 +258,7 @@ impl PlexiApp {
             pending_request_id,
             principal,
             plugin: plugin.to_string(),
+            owner,
             caller,
             dest,
             expires_at: Instant::now() + HELD_OPEN_TIMEOUT,
@@ -448,7 +456,7 @@ impl PlexiApp {
         };
         let root = self
             .launch_registry(dest.context_id, registry_root.as_deref())
-            .get(&held.plugin)
+            .get(&held.owner)
             .and_then(|app| std::fs::canonicalize(&app.plugin_dir).ok());
         if root.is_none() || root != dest.plugin_root {
             return Err("its id now names another copy of the plugin".to_string());

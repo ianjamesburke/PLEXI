@@ -1423,6 +1423,32 @@ fn a_held_open_whose_workspace_symlink_is_retargeted_opens_nothing() {
     assert!(rig.h.app.held_opens.is_empty());
 }
 
+/// Review 2 finding 7: a `view open` of a view the plugin contributes (not
+/// the plugin's own id) is held, and Allow opens it.
+#[test]
+fn a_held_open_of_a_contributed_view_id_opens_after_allow() {
+    let mut rig = Rig::new();
+    let reply = crate::testing::reply::expect("spawn-pane-response");
+    let mut request = rig.spawn_request(&reply);
+    if let plexi_protocol::HostRequest::SpawnPane { type_id, .. } = &mut request {
+        *type_id = format!("{ID}.main");
+    }
+    rig.h.inject_ipc(request);
+    rig.h.run_frames(2);
+    let ask = Rig::ask().expect("the open filed its load ask");
+    rig.h.run_frames(3);
+    assert_eq!(rig.h.app.held_opens.len(), 1, "the hold ended by itself");
+    Rig::monitor()
+        .approve_pending(&ask, ApprovalChoice::Always)
+        .unwrap();
+    rig.until("the reply", |_| {
+        crate::testing::reply::peek(&reply).is_some()
+    });
+    let reply = crate::testing::reply::json(&reply);
+    let pane = reply["pane_id"].as_u64().expect("a pane id");
+    assert_eq!(rig.panes(), vec![pane]);
+}
+
 /// Review F4: closing the window a CLI open was held for ends it.
 #[test]
 fn closing_the_window_a_cli_open_was_held_for_ends_it() {

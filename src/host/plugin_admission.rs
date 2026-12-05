@@ -64,8 +64,10 @@ pub(crate) enum LaunchError {
         pending_request_id: String,
         /// Boxed: it would make every launch result large.
         principal: Box<Principal>,
-        /// The plugin copy the ask names.
+        /// The plugin copy the ask names, and its plugin id (a contributed
+        /// view id resolves to it).
         root: std::path::PathBuf,
+        owner: String,
         message: String,
     },
     /// Refused, with the reason.
@@ -650,6 +652,7 @@ impl PluginAdmission {
                     pending_request_id,
                     principal: Box::new(principal),
                     root: plugin.root.clone(),
+                    owner: plugin.owner.clone(),
                 })
             }
             PluginStartDecision::Denied => {
