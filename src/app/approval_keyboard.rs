@@ -18,7 +18,7 @@ pub(super) struct ApprovalKeyboard {
     /// Last decision failure `(request_id, reason)` so the banner can display
     /// an explicit error message while keeping the ask open and actionable.
     pub last_error: Option<(String, crate::broker::consent::DecisionFailure)>,
-    /// Decision keys remain owned after the banner closes until their key-up.
+    /// Decision keys remain owned after the deciding surface closes until their key-up.
     /// This stops OS auto-repeat from being delivered to the previously focused pane.
     held_decision_keys: HashSet<egui::Key>,
 }
@@ -201,6 +201,14 @@ impl PlexiApp {
     /// Called before host bindings and pane dispatch on every input frame.
     pub(crate) fn suppress_approval_decision_repeats(&mut self, input: &mut PlexiInput) {
         input.suppress_held_keys(&mut self.approval_keyboard.held_decision_keys);
+    }
+
+    pub(super) fn hold_decision_key_until_release(&mut self, key: egui::Key) {
+        // A press and release can arrive together. The overlay consumes both,
+        // so there will be no later release to clear the hold in that case.
+        if self.ctx.input(|input| input.key_down(key)) {
+            self.approval_keyboard.held_decision_keys.insert(key);
+        }
     }
 
     pub(crate) fn approval_handle_key(&mut self, input: &mut PlexiInput) -> KeyDisposition {

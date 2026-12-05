@@ -13,6 +13,7 @@
 //!    on arrival. Shows `"What would you do here?"`, monospace command text, and
 //!    2–4 options (starred recommendation when present). Sends at most one verdict.
 
+use crate::app::approval_keyboard::choice_index_for_key;
 use crate::app::input_router::PlexiInput;
 use crate::app::view_trait::KeyDisposition;
 use crate::app::PlexiApp;
@@ -2381,7 +2382,9 @@ impl PlexiApp {
                     .memory(|memory| memory.has_focus(egui::Id::new(OTHER_ANSWER_FIELD)));
             if editing_other {
                 if input.consume_key(egui::Modifiers::NONE, Key::Enter) {
-                    self.request_decision_overlay_option(overlay.options.len() - 1);
+                    let option_idx = overlay.options.len() - 1;
+                    self.hold_decision_key_until_release(Key::Enter);
+                    self.request_decision_overlay_option(option_idx);
                     input.clear();
                 }
                 return KeyDisposition::Consumed;
@@ -2413,17 +2416,15 @@ impl PlexiApp {
                         move_delta = -1;
                     }
                     Key::Enter if !*repeat => {
+                        self.hold_decision_key_until_release(*key);
                         pick_enter = true;
                     }
-                    Key::Num1 if !*repeat => pick_digit = Some(0),
-                    Key::Num2 if !*repeat => pick_digit = Some(1),
-                    Key::Num3 if !*repeat => pick_digit = Some(2),
-                    Key::Num4 if !*repeat => pick_digit = Some(3),
-                    Key::Num5 if !*repeat => pick_digit = Some(4),
-                    Key::Num6 if !*repeat => pick_digit = Some(5),
-                    Key::Num7 if !*repeat => pick_digit = Some(6),
-                    Key::Num8 if !*repeat => pick_digit = Some(7),
-                    Key::Num9 if !*repeat => pick_digit = Some(8),
+                    _ if !*repeat => {
+                        if let Some(idx) = choice_index_for_key(*key) {
+                            self.hold_decision_key_until_release(*key);
+                            pick_digit = Some(idx);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -6216,6 +6217,15 @@ mod tests {
 
     #[test]
     fn decision_overlay_answers_a_background_pane_without_moving_focus() {
+        assert_background_pane_answer_keeps_key_until_release("enter", b"\r");
+    }
+
+    #[test]
+    fn decision_overlay_digit_answer_keeps_key_and_text_until_release() {
+        assert_background_pane_answer_keeps_key_until_release("2", b"2");
+    }
+
+    fn assert_background_pane_answer_keeps_key_until_release(key: &str, terminal_bytes: &[u8]) {
         let mut h = HostHarness::new();
         let focused = h.add_focused_terminal();
         let asking = h.add_focused_terminal();
@@ -6267,7 +6277,13 @@ mod tests {
         );
         assert!(!crate::testing::reply::answered(&response));
 
-        h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        let key_tap = || crate::app::key_str_to_egui_raw_input(key).unwrap();
+        let pick_input = || {
+            let mut input = key_tap();
+            input.events.pop(); // Hold the key across frames.
+            input
+        };
+        h.frame(pick_input());
         assert_location(&h);
         assert!(h.app.attention_queue.decision_overlay.is_none());
         assert!(
@@ -6275,9 +6291,6 @@ mod tests {
             "typing, navigation and submission must stay out of the focused terminal"
         );
         h.run_frames(2);
-        h.frame(crate::app::key_str_to_egui_raw_input("y").unwrap());
-        assert_eq!(h.terminal_backend(focused).take_input_tap(), b"y");
-
         let reply = read_claude_question_reply(&response);
         assert_eq!(
             reply["decision"]["hookSpecificOutput"]["decision"]["updatedInput"]["answers"]
@@ -6285,6 +6298,30 @@ mod tests {
             "Blue",
             "{reply}"
         );
+        assert!(crate::testing::reply::take(&response).is_some());
+
+        let mut repeat_input = pick_input();
+        if let egui::Event::Key { repeat, .. } = &mut repeat_input.events[0] {
+            *repeat = true;
+        }
+        h.frame(repeat_input);
+        assert_location(&h);
+        assert_eq!(
+            h.terminal_backend(focused).take_input_tap(),
+            b"",
+            "held {key} must stay out of the focused terminal"
+        );
+
+        let mut release_input = key_tap();
+        release_input.events.drain(..release_input.events.len() - 1);
+        h.frame(release_input);
+        assert_location(&h);
+        assert!(h.terminal_backend(focused).take_input_tap().is_empty());
+
+        h.frame(key_tap());
+        assert_location(&h);
+        assert_eq!(h.terminal_backend(focused).take_input_tap(), terminal_bytes);
+        assert!(crate::testing::reply::take(&response).is_none());
     }
 
     #[test]
