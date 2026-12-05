@@ -1781,13 +1781,14 @@ mod mac {
         }
     }
 
-    /// The same fail-closed parser as user secrets: an invalid override is
-    /// an error before any keychain is opened, never the login keychain.
+    /// The same fail-closed parser and opener as user secrets: an invalid
+    /// override is an error before any keychain is opened, never the login
+    /// keychain, and a missing override file is created and unlocked.
     fn keychain() -> Result<SecKeychain, String> {
         match crate::workspace::secrets::keychain_path_override()? {
             Some(path) => {
                 log::info!("permission_seal: macOS host keychain {}", path.display());
-                SecKeychain::open(&path).map_err(|error| {
+                crate::workspace::secrets::open_test_keychain(&path).map_err(|error| {
                     format!(
                         "test keychain {} could not be opened ({error}). \
                          The host seal key is not written to the login keychain.",

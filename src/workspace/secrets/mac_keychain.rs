@@ -330,6 +330,8 @@ pub(super) fn write<N: Native>(
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use production::open_test_keychain;
+#[cfg(all(target_os = "macos", not(test)))]
 pub(super) use production::SecurityFramework;
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -401,7 +403,10 @@ mod production {
         ))
     }
 
-    fn open_test_file(path: &std::path::Path, password: &str) -> Result<SecKeychain, SecretError> {
+    /// Opens the `PLEXI_KEYCHAIN_PATH` file, creating it when missing, and
+    /// unlocks it. The one opener for user secrets and the host seal.
+    pub(crate) fn open_test_keychain(path: &std::path::Path) -> Result<SecKeychain, SecretError> {
+        let password = test_password()?;
         let open_error = |status: i32| {
             log::warn!(
                 "workspace_secrets: test keychain {} failed to open: {status}",
@@ -426,14 +431,19 @@ mod production {
                     ))
                 })?;
             }
-            CreateOptions::new()
-                .password(password)
+            let created = CreateOptions::new()
+                .password(&password)
                 .prompt_user(false)
                 .create(path)
-                .map_err(|error| open_error(error.code()))?
+                .map_err(|error| open_error(error.code()))?;
+            log::info!(
+                "workspace_secrets: created test keychain {}",
+                path.display()
+            );
+            created
         };
         keychain
-            .unlock(Some(password))
+            .unlock(Some(&password))
             .map_err(|error| open_error(error.code()))?;
         Ok(keychain)
     }
@@ -485,7 +495,7 @@ mod production {
                 );
             });
             Ok(Domain {
-                search: vec![open_test_file(&path, &test_password()?)?],
+                search: vec![open_test_keychain(&path)?],
                 destination: Destination::OnlyFile,
             })
         }

@@ -210,18 +210,26 @@ impl Sandbox {
             .unwrap();
     }
 
-    /// Attributes-only: both password outputs null.
     fn holds(&self, keychain: &str, account: &str) -> bool {
+        self.find(keychain, "plexi", account)
+    }
+
+    /// Attributes-only: both password outputs null. An empty account matches any.
+    fn find(&self, keychain: &str, service: &str, account: &str) -> bool {
         use core_foundation::base::TCFType;
         let keychain = self.keychain(keychain);
         let mut item = std::ptr::null_mut();
         let status = unsafe {
             security_framework_sys::keychain::SecKeychainFindGenericPassword(
                 keychain.as_CFTypeRef(),
-                5,
-                "plexi".as_ptr().cast(),
+                service.len() as u32,
+                service.as_ptr().cast(),
                 account.len() as u32,
-                account.as_ptr().cast(),
+                if account.is_empty() {
+                    std::ptr::null()
+                } else {
+                    account.as_ptr().cast()
+                },
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut item,
@@ -253,6 +261,11 @@ impl Sandbox {
         .unwrap();
     }
 
+    fn log_since(&self, offset: usize) -> String {
+        let log = std::fs::read(self.profile().join("plexi.log")).unwrap_or_default();
+        String::from_utf8_lossy(log.get(offset..).unwrap_or_default()).into_owned()
+    }
+
     fn log_len(&self) -> usize {
         std::fs::metadata(self.profile().join("plexi.log")).map_or(0, |meta| meta.len() as usize)
     }
@@ -265,6 +278,15 @@ impl Sandbox {
     }
 
     fn run_with(&self, keychain: &str, env: &[(&str, &str)], args: &[&str]) -> (Output, String) {
+        let before = self.log_len();
+        let output = bounded(self.command(keychain, env, args));
+        let log = std::fs::read(self.profile().join("plexi.log"))
+            .unwrap_or_else(|error| panic!("plexi.log missing after {args:?}: {error}"));
+        assert!(log.len() > before, "{args:?} wrote nothing to plexi.log");
+        (output, String::from_utf8_lossy(&log[before..]).into_owned())
+    }
+
+    fn command(&self, keychain: &str, env: &[(&str, &str)], args: &[&str]) -> Command {
         let home = self.root.path().join("home");
         let path = self.file(keychain);
         assert!(
@@ -291,12 +313,7 @@ impl Sandbox {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let before = self.log_len();
-        let output = bounded(command);
-        let log = std::fs::read(self.profile().join("plexi.log"))
-            .unwrap_or_else(|error| panic!("plexi.log missing after {args:?}: {error}"));
-        assert!(log.len() > before, "{args:?} wrote nothing to plexi.log");
-        (output, String::from_utf8_lossy(&log[before..]).into_owned())
+        command
     }
 
     /// Every removal is checked: no data copy and no UI, whatever its result.
@@ -514,4 +531,44 @@ fn native_delete_refusal_fails_with_its_status_and_keeps_the_item() {
     assert_ne!(status, "0", "{call}");
     assert!(err.contains(&format!("(status {status})")), "{err}\n{call}");
     assert!(sandbox.holds("ro/a.keychain-db", &account));
+}
+
+/// Stint 1948: a host started with `PLEXI_KEYCHAIN_PATH` naming a file that
+/// does not exist yet creates and unlocks it through the user-secret store's
+/// opener and keeps the seal key there. Before the fix the seal opened the
+/// path without creating it, so filing and deciding an approval failed with
+/// `key unreadable`. The decision here is the host's own deny when the
+/// waiting client goes away; an Allow needs a real click in the window
+/// (synthetic input is refused), so the installed-build check covers it.
+#[test]
+#[ignore = "needs a PLEXI_BUILD_TEST_CHANNEL=pr-<N> build; run with --ignored"]
+fn host_seal_creates_a_missing_override_keychain() {
+    let sandbox = Sandbox::new();
+    let fresh = "seal.keychain-db";
+    assert!(!sandbox.file(fresh).exists());
+    let before = sandbox.log_len();
+    let wait_for = |line: &str| {
+        let started = Instant::now();
+        while !sandbox.log_since(before).contains(line) && started.elapsed() < LIMIT {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let (start, log) = sandbox.run(fresh, &["host", "start", "--ephemeral"]);
+    assert!(start.status.success(), "{}\n{log}", text(&start.stderr));
+    let set = &["secret", "set", NAME, "--global", "--from-env"];
+    let mut client = sandbox.command(fresh, &[], set).spawn().unwrap();
+    wait_for("secret.set: parked pending=");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    wait_for("decision=deny");
+    let (stop, _) = sandbox.run(fresh, &["host", "stop"]);
+    assert!(stop.status.success(), "{}", text(&stop.stderr));
+    let log = sandbox.log_since(before);
+    assert!(!log.contains("key unreadable"), "{log}");
+    assert!(log.contains("secret.set: parked pending="), "{log}");
+    assert!(log.contains("decision=deny"), "{log}");
+    // The binary, not this process, created the file.
+    assert!(sandbox.file(fresh).is_file(), "{log}");
+    assert!(log.contains("created test keychain"), "{log}");
+    assert!(sandbox.find(fresh, "plexi-host-seal", ""), "{log}");
 }
