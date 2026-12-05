@@ -1029,15 +1029,11 @@ mod tests {
     #[test]
     fn github_request_sends_token_when_available() {
         let (base, server) = stub(vec![ok("[]")]);
-        let previous = std::env::var_os("GITHUB_TOKEN");
-        unsafe { std::env::set_var("GITHUB_TOKEN", "distribution-test-token") };
+        let token = github_token(|name| {
+            (name == "GH_TOKEN").then(|| "distribution-test-token".to_string())
+        });
         let agent = ureq::Agent::new();
-        let result = GithubApi::new(&agent, base, FAST, None).tags();
-        if let Some(value) = previous {
-            unsafe { std::env::set_var("GITHUB_TOKEN", value) };
-        } else {
-            unsafe { std::env::remove_var("GITHUB_TOKEN") };
-        }
+        let result = GithubApi::new(&agent, base, FAST, token).tags();
         assert!(result.unwrap().is_empty());
         assert!(
             server.join().unwrap()[0].contains("Authorization: Bearer distribution-test-token")

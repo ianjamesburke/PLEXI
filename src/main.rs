@@ -2231,8 +2231,16 @@ fn main() -> eframe::Result {
     eframe::run_native(
         env!("CARGO_PKG_NAME"),
         native_options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            log::info!(
+                "startup: window created {}ms after main entry",
+                process_start.elapsed().as_millis()
+            );
             let mut app = app::PlexiApp::new(cc, frame_tick, heartbeat_ctx, ui_phase);
+            log::info!(
+                "startup: app ready {}ms after main entry",
+                process_start.elapsed().as_millis()
+            );
             app.surface_launch_notices();
             Ok(Box::new(app))
         }),

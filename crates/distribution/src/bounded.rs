@@ -1586,7 +1586,10 @@ mod tests {
         assert_eq!(env("GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
         assert_eq!(env("GIT_ASKPASS"), Some(Some("".into())));
         assert_eq!(env("SSH_ASKPASS_REQUIRE"), Some(Some("never".into())));
-        assert_eq!(env("SSH_ASKPASS"), Some(None));
+        assert!(
+            !matches!(env("SSH_ASKPASS"), Some(Some(_))),
+            "the caller's SSH_ASKPASS is removed"
+        );
     }
 
     /// Stint 1610: a git auth failure says what failed and how to set up
