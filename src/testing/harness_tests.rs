@@ -18532,17 +18532,25 @@ mod agent_state_restoration_tests {
 
     #[cfg(unix)]
     fn assert_claude_resume_hooks(command: &str, session_id: &str) {
-        let settings = crate::config::shared_dir().join("hooks/plexi-claude-settings.json");
-        let settings_arg = crate::host::shell::shell_quote(&settings.to_string_lossy());
-        assert!(
-            command.contains(&format!("claude --settings {settings_arg} ")),
-            "Claude resume must pass --settings"
+        let (_, args) = command
+            .split_once("claude --settings ")
+            .unwrap_or_else(|| panic!("expected Claude settings in {command}"));
+        // Reopen quotes the launch as a shell script. Standby types it directly.
+        let (settings, args) = args
+            .strip_prefix("'\\''")
+            .and_then(|rest| rest.split_once("'\\'' "))
+            .or_else(|| {
+                args.strip_prefix('\'')
+                    .and_then(|rest| rest.split_once("' "))
+            })
+            .unwrap_or_else(|| panic!("expected inline Claude settings in {command}"));
+        assert!(args.starts_with(&format!("--resume {session_id}")));
+        let json: serde_json::Value =
+            serde_json::from_str(settings).expect("parse Claude settings");
+        assert_eq!(
+            json["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "plexi agent hook-event --agent claude-code"
         );
-        assert!(command.contains(&format!(" --resume {session_id}")));
-        let json: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(settings).expect("read Claude settings passed to the shell"),
-        )
-        .expect("parse Claude settings");
         assert_claude_question_permission_hook(&json);
     }
 

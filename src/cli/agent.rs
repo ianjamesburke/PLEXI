@@ -36,7 +36,6 @@ const CODEX_HOOK_EVENTS: &[&str] = &[
 
 const PLEXI_AGENT_STATE_SCRIPT: &str = "claude-code-agent-state.sh";
 const PLEXI_PI_EXTENSION: &str = "plexi-agent-state.ts";
-const PLEXI_CLAUDE_SETTINGS: &str = "plexi-claude-settings.json";
 
 /// Resolve the workspace root from the current directory.
 pub(crate) fn resolve_workspace_cwd() -> Result<std::path::PathBuf, i32> {
@@ -3101,9 +3100,15 @@ fn agent_report(
     if let Some(sid) = resolved_session_id {
         payload["session_id"] = serde_json::Value::String(sid);
     }
-    // The shared hook script uses an invocation-scoped env var so older
-    // channel CLIs can still accept its unchanged state-report arguments.
+    // The legacy shared wrapper passes the event via the environment and
+    // discards the original payload before invoking this command.
     let hook_event = std::env::var("PLEXI_AGENT_EVENT").ok();
+    let hook = hook.or_else(|| {
+        hook_event.as_ref().map(|_| plexi_protocol::AgentHookCall {
+            legacy_report: true,
+            ..Default::default()
+        })
+    });
     if let Some(event) = event.or(hook_event.as_deref()).and_then(non_empty_string) {
         payload["event"] = serde_json::Value::String(event.to_string());
     }
@@ -3394,25 +3399,23 @@ pub fn agent_hook_install_cli(claude_code: bool, codex: bool, pi: bool) -> i32 {
     // The bare shim honors the pane's PLEXI_SOCKET, while a channel-suffixed
     // binary would report to whichever channel last installed hooks. The
     // script itself lives under the channel-neutral shared dir for the same
-    // reason: every channel writes byte-identical content there, so the path
-    // patched into the agent's global config survives uninstalling whichever
-    // channel happened to run install last.
-    let script_path = match write_agent_state_script("plexi") {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("error: {e}");
+    // reason: the path in the agent's global config survives uninstalling
+    // whichever channel happened to run install last.
+    let mut status = 0;
+    if claude_code || codex {
+        let script_path = agent_state_script_path();
+        if let Err(error) = write_agent_state_script(&script_path, true) {
+            eprintln!("error: {error}");
             return 1;
         }
-    };
-    let script_str = script_path.to_string_lossy().to_string();
-    println!("Hook script: {script_str}");
-
-    let mut status = 0;
-    if claude_code {
-        status |= install_claude_code_hooks(&script_str);
-    }
-    if codex {
-        status |= install_codex_hooks(&script_str);
+        let script_str = script_path.to_string_lossy();
+        println!("Hook script: {script_str}");
+        if claude_code {
+            status |= install_claude_code_hooks(&script_str);
+        }
+        if codex {
+            status |= install_codex_hooks(&script_str);
+        }
     }
     if pi {
         status |= install_pi_extension();
@@ -3441,71 +3444,146 @@ pub fn agent_hook_uninstall_cli(claude_code: bool, codex: bool, pi: bool) -> i32
     status
 }
 
-fn write_agent_state_script(binary: &str) -> Result<PathBuf, String> {
-    publish_agent_state_script(binary, true)
+fn shared_hooks_dir() -> PathBuf {
+    crate::config::shared_dir().join("hooks")
 }
 
-/// Restore the shared executable before starting panes; agent registrations
-/// remain opt-in through `agent hook install`.
-pub(crate) fn ensure_agent_state_script() -> Result<(), String> {
-    let path = crate::config::shared_dir()
-        .join("hooks")
-        .join(PLEXI_AGENT_STATE_SCRIPT);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+pub(crate) fn agent_state_script_path() -> PathBuf {
+    shared_hooks_dir().join(PLEXI_AGENT_STATE_SCRIPT)
+}
+
+/// Refresh the shared executable before starting panes.
+pub(crate) fn refresh_shared_claude_hooks() {
+    let path = agent_state_script_path();
+    if let Err(error) = write_agent_state_script(&path, false) {
+        log::error!("host_startup: could not refresh shared Claude hook: {error}");
+    }
+}
+
+fn write_agent_state_script(path: &Path, explicit_install: bool) -> Result<(), String> {
+    let current = agent_state_script("plexi");
+    let replace = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let existing = std::fs::read(path)
+                .map_err(|e| format!("could not read hook script {}: {e}", path.display()))?;
+            if existing == current.as_bytes() {
+                return Ok(());
+            }
+            if !std::str::from_utf8(&existing)
+                .is_ok_and(|content| is_shipped_hook_script(content, &current))
+            {
+                if !explicit_install {
+                    log::warn!(
+                        "agent_hook: leaving unmanaged hook script {}",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+                backup_existing_file(path)?;
+            }
+            true
+        }
+        Ok(_) if explicit_install => {
+            return Err(format!(
+                "hook script {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {
+            log::warn!(
+                "agent_hook: leaving unmanaged hook script {}",
+                path.display()
+            );
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
             return Err(format!(
                 "could not inspect hook script {}: {e}",
                 path.display()
-            ));
+            ))
         }
-    }
-    publish_agent_state_script("plexi", false)?;
-    Ok(())
+    };
+    publish_agent_state_script(path, &current, replace)
 }
 
-fn publish_agent_state_script(binary: &str, replace: bool) -> Result<PathBuf, String> {
-    use std::io::Write;
-    let hooks_dir = crate::config::shared_dir().join("hooks");
-    std::fs::create_dir_all(&hooks_dir)
+fn publish_agent_state_script(path: &Path, content: &str, replace: bool) -> Result<(), String> {
+    use std::io::Write as _;
+    let hooks_dir = path
+        .parent()
+        .expect("shared hook script is in the hooks directory");
+    std::fs::create_dir_all(hooks_dir)
         .map_err(|e| format!("could not create hooks dir {}: {e}", hooks_dir.display()))?;
-    let script_path = hooks_dir.join(PLEXI_AGENT_STATE_SCRIPT);
-    let mut staged = tempfile::NamedTempFile::new_in(&hooks_dir)
-        .map_err(|e| format!("could not stage hook script {}: {e}", script_path.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(hooks_dir)
+        .map_err(|e| format!("could not stage hook script {}: {e}", path.display()))?;
     staged
-        .write_all(agent_state_script(binary).as_bytes())
-        .map_err(|e| format!("could not write hook script {}: {e}", script_path.display()))?;
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("could not write hook script {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt as _;
         staged
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("could not chmod hook script {}: {e}", script_path.display()))?;
+            .map_err(|e| format!("could not chmod hook script {}: {e}", path.display()))?;
     }
     let result = if replace {
-        staged.persist(&script_path)
+        staged.persist(path)
     } else {
-        staged.persist_noclobber(&script_path)
+        staged.persist_noclobber(path)
     };
     match result {
-        Ok(_) => {}
-        Err(e) if !replace && e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(script_path);
-        }
+        Ok(_) => log::info!("agent_hook: refreshed hook script {}", path.display()),
+        Err(e) if !replace && e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => {
             return Err(format!(
                 "could not publish hook script {}: {e}",
-                script_path.display()
-            ));
+                path.display()
+            ))
         }
     }
-    log::info!(
-        "agent_hook_install: wrote hook script to {}",
-        script_path.display()
-    );
-    Ok(script_path)
+    Ok(())
+}
+
+fn is_shipped_hook_script(content: &str, current: &str) -> bool {
+    if content == current.replacen("[ -t 0 ] || cat", "cat", 1) {
+        return true;
+    }
+
+    // Match the full jq wrappers, allowing only the executable path to vary.
+    // Releases before the shared shim filled that slot with current_exe().
+    const EVENT_PREFIX: &str = r#"PLEXI_AGENT_EVENT="$EVENT" "#;
+    const INVOCATION_TAIL: &str = r#"" "${ARGS[@]}" >/dev/null 2>&1 || true"#;
+    let Some((body, invocation)) = content
+        .strip_suffix("\nexit 0\n")
+        .and_then(|script| script.rsplit_once('\n'))
+    else {
+        return false;
+    };
+    let (prefix, command) = match invocation.strip_prefix(EVENT_PREFIX) {
+        Some(command) => (EVENT_PREFIX, command),
+        None => ("", invocation),
+    };
+    let Some(binary) = command
+        .strip_prefix('"')
+        .and_then(|command| command.strip_suffix(INVOCATION_TAIL))
+    else {
+        return false;
+    };
+    if binary != "plexi" && (!Path::new(binary).is_absolute() || binary.contains('"')) {
+        return false;
+    }
+    let normalized = format!("{body}\n{prefix}\"plexi{INVOCATION_TAIL}\nexit 0\n");
+    use sha2::{Digest, Sha256};
+    matches!(
+        format!("{:x}", Sha256::digest(normalized.as_bytes())).as_str(),
+        // v0.1.0's Claude-only wrapper.
+        "7171b23dfd931648e703107d481dc9f3e71e14d2ab57ed2852de07a0ddc28efb"
+        // v0.1.17 and the first channel-neutral installer.
+            | "a56b8677dc73213d08658394d89755c7e258cc4d277c8b51125a3b68212a1a51"
+        // The last jq wrapper, which exported PLEXI_AGENT_EVENT.
+            | "2b969c442cb77e15e3710dfadde387483d984345d8a5f0708700e984b5d03737"
+    )
 }
 
 /// The registered hook command is a thin wrapper: all parsing happens in
@@ -3645,6 +3723,7 @@ pub(crate) fn map_hook_payload(input: &serde_json::Value) -> Option<HookReport> 
         hook: plexi_protocol::AgentHookCall {
             agent_id: hook_str(input, &[&["agent_id"]]).map(str::to_string),
             call: hook_call_digest(input),
+            legacy_report: false,
         },
     })
 }
@@ -3755,10 +3834,6 @@ fn claude_state_settings() -> serde_json::Value {
     settings
 }
 
-fn claude_state_settings_json() -> String {
-    serde_json::to_string_pretty(&claude_state_settings()).unwrap_or_default()
-}
-
 fn claude_question_hook_entry(event: &str) -> serde_json::Value {
     let command = format!("{NATIVE_HOOK_COMMAND} {CLAUDE_QUESTION_HOOK_AGENT}");
     let mut hook = serde_json::json!({"type": "command", "command": command});
@@ -3843,25 +3918,20 @@ pub(crate) fn bind_saved_claude_memory(
     })
 }
 
-/// Make state reporting work on first launch with zero `plexi agent hook
-/// install`: provision channel-neutral hook files under the shared dir and add
-/// the matching launch flags (`claude --settings`, `pi -e`). Codex has no
-/// per-launch hook flag, so it keeps the opt-in `hook install --codex`.
-/// Provisioning failures are logged and the command is returned unchanged.
+/// Add state hooks on launch for Claude and Pi. Codex uses the opt-in
+/// `hook install --codex`.
 pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> String {
-    let hooks_dir = crate::config::shared_dir().join("hooks");
     let result = match adapter.harness {
         AgentHarness::Claude => {
-            let path = hooks_dir.join(PLEXI_CLAUDE_SETTINGS);
-            write_if_changed(&path, &claude_state_settings_json()).map(|_| {
-                vec![
-                    "--settings".to_string(),
-                    shell_quote_arg(&path.to_string_lossy()),
-                ]
-            })
+            let settings = claude_state_settings().to_string();
+            return insert_after_binary(
+                &command,
+                adapter.binary,
+                &["--settings".into(), shell_quote_arg(&settings)],
+            );
         }
         AgentHarness::Pi => {
-            let path = hooks_dir.join(PLEXI_PI_EXTENSION);
+            let path = shared_hooks_dir().join(PLEXI_PI_EXTENSION);
             write_if_changed(&path, &pi_extension_script())
                 .map(|_| vec!["-e".to_string(), shell_quote_arg(&path.to_string_lossy())])
         }
@@ -4329,21 +4399,62 @@ fn is_claude_question_hook(entry: &serde_json::Value) -> bool {
 }
 
 fn contains_plexi_agent_hook(entry: &serde_json::Value) -> bool {
-    is_claude_question_hook(entry)
-        || entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|arr| {
-                arr.iter().any(|h| {
-                    h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|c| {
-                            c.contains(PLEXI_AGENT_STATE_SCRIPT) || c.contains("plexi agent report")
-                        })
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
+    is_claude_question_hook(entry) || hook_entry_commands(entry).any(is_legacy_state_hook_command)
+}
+
+fn hook_entry_commands(entry: &serde_json::Value) -> impl Iterator<Item = &str> {
+    entry["hooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|hook| hook["command"].as_str())
+}
+
+fn is_legacy_state_hook_command(command: &str) -> bool {
+    command.contains(PLEXI_AGENT_STATE_SCRIPT) || command.contains("plexi agent report")
+}
+
+pub(crate) fn claude_hook_registration_notice() -> Option<String> {
+    let path = claude_settings_path();
+    match claude_hook_registration_notice_at(&path) {
+        Ok(notice) => notice,
+        Err(error) => {
+            log::warn!("agent_hook: could not check Claude registrations: {error}");
+            None
+        }
+    }
+}
+
+fn claude_hook_registration_notice_at(path: &Path) -> Result<Option<String>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let settings: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("could not parse {}: {e}", path.display()))?;
+    let native = format!("{NATIVE_HOOK_COMMAND} claude-code");
+    let missing: Vec<_> = CLAUDE_CODE_HOOK_EVENTS
+        .iter()
+        .copied()
+        .filter(|event| {
+            !settings["hooks"][*event]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(hook_entry_commands)
+                .any(|command| command == native || is_legacy_state_hook_command(command))
+        })
+        .collect();
+    // The global install is opt-in. A fresh user can rely on the hooks
+    // supplied by the managed Claude launch settings.
+    if missing.is_empty() || missing.len() == CLAUDE_CODE_HOOK_EVENTS.len() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Plexi’s Claude Code hooks are missing {}. Run `plexi agent hook install --claude-code` to update them.",
+        missing.join(", ")
+    )))
 }
 
 fn claude_settings_path() -> PathBuf {
@@ -4413,31 +4524,60 @@ fn write_json_settings(path: &Path, settings: &serde_json::Value) -> i32 {
 /// Preserve the first pre-Plexi configuration before any mutation. Later
 /// installs and uninstalls deliberately keep that original recovery point.
 fn backup_existing_file(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
     let backup = path.with_extension(format!(
         "{}.plexi-hook.bak",
         path.extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("bak")
     ));
-    if backup.exists() {
-        return Ok(());
-    }
-    std::fs::copy(path, &backup).map_err(|e| {
+    let created = stage_file_backup(path, &backup).map_err(|e| {
         format!(
             "could not back up {} to {}: {e}",
             path.display(),
             backup.display()
         )
     })?;
-    log::info!(
-        "agent_hook: backed up {} to {}",
-        path.display(),
-        backup.display()
-    );
+    if created {
+        log::info!(
+            "agent_hook: backed up {} to {}",
+            path.display(),
+            backup.display()
+        );
+    }
     Ok(())
+}
+
+fn stage_file_backup(path: &Path, backup: &Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+
+    let backup_is_regular = || match std::fs::symlink_metadata(backup) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(Error::new(
+            ErrorKind::InvalidInput,
+            "backup is not a regular file",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if !path.try_exists()? || backup_is_regular()? {
+        return Ok(false);
+    }
+
+    let mut source = std::fs::File::open(path)?;
+    let backup_dir = backup
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(backup_dir)?;
+    std::io::copy(&mut source, &mut staged)?;
+    // Keeps the temp file's private 0600 mode: copying the source's bits could publish a set-ID executable.
+    match staged.persist_noclobber(backup) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists && backup_is_regular()? => {
+            Ok(false)
+        }
+        Err(error) => Err(error.error),
+    }
 }
 
 #[cfg(test)]
@@ -4600,8 +4740,7 @@ mod agent_tests {
 
     #[test]
     fn claude_question_hook_is_matched_and_keeps_only_decision_stdout() {
-        let settings: serde_json::Value =
-            serde_json::from_str(&super::claude_state_settings_json()).unwrap();
+        let settings = super::claude_state_settings();
         let permission = &settings["hooks"]["PermissionRequest"];
         let entries = permission.as_array().unwrap();
         assert_eq!(entries.len(), 2);
@@ -4686,8 +4825,7 @@ mod agent_tests {
         let memory = shared.canonicalize().unwrap().join("agent_memory/walker");
         assert_eq!(settings["autoMemoryDirectory"], memory.to_str().unwrap());
         assert!(settings.get("autoMemoryEnabled").is_none());
-        let hooks: serde_json::Value =
-            serde_json::from_str(&super::claude_state_settings_json()).unwrap();
+        let hooks = super::claude_state_settings();
         assert_eq!(settings["hooks"], hooks["hooks"]);
         assert_eq!(command.matches("--settings ").count(), 1, "{command}");
         assert!(!command.contains("Your memory folder is"), "{command}");
@@ -4712,25 +4850,8 @@ mod agent_tests {
 
         let claude = adapter(super::AgentHarness::Claude);
         let cmd = super::with_auto_state_hooks(claude, "claude --model x 'task'".to_string());
-        let settings_path = hooks.join("plexi-claude-settings.json");
-        assert!(
-            cmd.starts_with(&format!(
-                "claude --settings '{}' --model x",
-                settings_path.display()
-            )) || cmd.starts_with(&format!(
-                "claude --settings {} --model x",
-                settings_path.display()
-            )),
-            "{cmd}"
-        );
-        let settings: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-        for event in super::CLAUDE_CODE_HOOK_EVENTS {
-            assert_eq!(
-                settings["hooks"][*event][0]["hooks"][0]["command"],
-                "plexi agent hook-event --agent claude-code"
-            );
-        }
+        assert_inline_claude_settings(&cmd, " --model x 'task'");
+        assert!(!hooks.exists());
 
         let pi = adapter(super::AgentHarness::Pi);
         let cmd =
@@ -4763,16 +4884,11 @@ mod agent_tests {
         let _shared_guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
         let _profile_guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
 
-        let script_path = super::write_agent_state_script("plexi").unwrap();
-
-        assert_eq!(
-            script_path,
-            shared
-                .path()
-                .join("hooks")
-                .join(super::PLEXI_AGENT_STATE_SCRIPT),
-            "hook script must live under the shared dir, not the channel profile dir"
-        );
+        super::refresh_shared_claude_hooks();
+        let script_path = shared
+            .path()
+            .join("hooks")
+            .join(super::PLEXI_AGENT_STATE_SCRIPT);
         assert!(script_path.is_file());
         assert!(!profile.path().join("hooks").exists());
 
@@ -4858,44 +4974,642 @@ mod agent_tests {
         }
     }
 
-    #[cfg(unix)]
+    const CURRENT_STATE_SCRIPT: &str = r#"#!/bin/sh
+if [ -z "${PLEXI_SOCKET:-}" ] || [ -z "${PLEXI_PANE_ID:-}" ]; then
+    [ -t 0 ] || cat >/dev/null
+    exit 0
+fi
+exec "plexi" agent hook-event --agent "${PLEXI_AGENT_NAME:-claude-code}"
+"#;
+
+    // The first release installed a Claude-only wrapper with an absolute executable path.
+    const V0_1_0_WRAPPER: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${PLEXI_SOCKET:-}" ] || [ -z "${PLEXI_PANE_ID:-}" ]; then
+    exit 0
+fi
+INPUT=$(cat)
+EVENT=$(jq -r '.hook_event_name // empty' <<< "$INPUT" 2>/dev/null || true)
+truncate_detail() {
+    local max="$1"
+    local value="$2"
+    if [ "${#value}" -gt "$max" ]; then
+        printf '%s' "${value:0:$max}"
+    else
+        printf '%s' "$value"
+    fi
+}
+
+basename_detail() {
+    local value="$1"
+    if [ -n "$value" ]; then
+        basename "$value"
+    fi
+}
+
+tool_detail() {
+    local tool_name value base
+    tool_name=$(jq -r '.tool_name // empty' <<< "$INPUT" 2>/dev/null || true)
+    case "$tool_name" in
+        Bash)
+            value=$(jq -r '.tool_input.command // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'Bash: %s' "$(truncate_detail 60 "$value")" || printf 'Bash'
+            ;;
+        Edit)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Edit: %s' "$base" || printf 'Edit'
+            ;;
+        Write)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Write: %s' "$base" || printf 'Write'
+            ;;
+        Read)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Read: %s' "$base" || printf 'Read'
+            ;;
+        WebSearch)
+            value=$(jq -r '.tool_input.query // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'WebSearch: %s' "$(truncate_detail 50 "$value")" || printf 'WebSearch'
+            ;;
+        WebFetch)
+            value=$(jq -r '.tool_input.url // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'WebFetch: %s' "$(truncate_detail 60 "$value")" || printf 'WebFetch'
+            ;;
+        Agent)
+            value=$(jq -r '.tool_input.description // .tool_input.prompt // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'Agent: %s' "$(truncate_detail 60 "$value")" || printf 'Agent'
+            ;;
+        "")
+            ;;
+        *)
+            printf '%s' "$tool_name"
+            ;;
+    esac
+}
+
+DETAIL=""
+case "$EVENT" in
+    PreToolUse)                    STATE="working"; DETAIL=$(tool_detail) ;;
+    SessionStart)                  STATE="idle" ;;
+    UserPromptSubmit)              STATE="working" ;;
+    PermissionRequest)             STATE="blocked" ;;
+    PostToolUse|PostToolBatch)       STATE="working" ;;
+    Stop|StopFailure|SessionEnd)     STATE="idle" ;;
+    SubagentStop)                  exit 0 ;;
+    *)                             exit 0 ;;
+esac
+SESSION_ID=$(jq -r '.session_id // empty' <<< "$INPUT" 2>/dev/null || true)
+ARGS=(agent report --state "$STATE" --agent claude-code)
+[ -n "$SESSION_ID" ] && ARGS+=(--session-id "$SESSION_ID")
+[ -n "$DETAIL" ] && ARGS+=(--detail "$DETAIL")
+"/Applications/Plexi.app/Contents/MacOS/Plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
+exit 0
+"#;
+
+    // The v0.1.17 wrapper before installs switched to the channel-neutral shim.
+    const ABSOLUTE_PATH_WRAPPER: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${PLEXI_SOCKET:-}" ] || [ -z "${PLEXI_PANE_ID:-}" ]; then
+    exit 0
+fi
+INPUT=$(cat)
+EVENT=$(jq -r '.hook_event_name // empty' <<< "$INPUT" 2>/dev/null || true)
+AGENT_NAME="${PLEXI_AGENT_NAME:-claude-code}"
+
+truncate_detail() {
+    local max="$1"
+    local value="$2"
+    if [ "${#value}" -gt "$max" ]; then
+        printf '%s' "${value:0:$max}"
+    else
+        printf '%s' "$value"
+    fi
+}
+
+basename_detail() {
+    local value="$1"
+    if [ -n "$value" ]; then
+        basename "$value"
+    fi
+}
+
+tool_detail() {
+    local tool_name value base
+    tool_name=$(jq -r '.tool_name // .toolName // empty' <<< "$INPUT" 2>/dev/null || true)
+    case "$tool_name" in
+        Bash|bash)
+            value=$(jq -r '.tool_input.command // .tool_input.cmd // .input.command // .args.command // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'Bash: %s' "$(truncate_detail 60 "$value")" || printf 'Bash'
+            ;;
+        apply_patch)
+            value=$(jq -r '.tool_input.command // .input.command // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'Patch: %s' "$(truncate_detail 60 "$value")" || printf 'Patch'
+            ;;
+        Edit|edit)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // .input.file_path // .input.path // .args.file_path // .args.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Edit: %s' "$base" || printf 'Edit'
+            ;;
+        Write|write)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // .input.file_path // .input.path // .args.file_path // .args.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Write: %s' "$base" || printf 'Write'
+            ;;
+        Read|read)
+            value=$(jq -r '.tool_input.file_path // .tool_input.path // .input.file_path // .input.path // .args.file_path // .args.path // empty' <<< "$INPUT" 2>/dev/null || true)
+            base=$(basename_detail "$value")
+            [ -n "$base" ] && printf 'Read: %s' "$base" || printf 'Read'
+            ;;
+        WebSearch)
+            value=$(jq -r '.tool_input.query // .input.query // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'WebSearch: %s' "$(truncate_detail 50 "$value")" || printf 'WebSearch'
+            ;;
+        WebFetch)
+            value=$(jq -r '.tool_input.url // .input.url // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'WebFetch: %s' "$(truncate_detail 60 "$value")" || printf 'WebFetch'
+            ;;
+        Agent)
+            value=$(jq -r '.tool_input.description // .tool_input.prompt // .input.description // .input.prompt // empty' <<< "$INPUT" 2>/dev/null || true)
+            [ -n "$value" ] && printf 'Agent: %s' "$(truncate_detail 60 "$value")" || printf 'Agent'
+            ;;
+        "")
+            ;;
+        *)
+            printf '%s' "$tool_name"
+            ;;
+    esac
+}
+
+DETAIL=""
+case "$EVENT" in
+    PreToolUse|tool_call)             STATE="working"; DETAIL=$(tool_detail) ;;
+    PermissionRequest)                STATE="blocked"; DETAIL=$(tool_detail) ;;
+    UserPromptSubmit|agent_start|before_agent_start)
+                                      STATE="working" ;;
+    PostToolUse|PostToolBatch|tool_result)
+                                      STATE="working"; DETAIL=$(tool_detail) ;;
+    SessionStart|session_start)       STATE="idle" ;;
+    Stop|StopFailure|SessionEnd|agent_end|session_shutdown)
+                                      STATE="idle" ;;
+    SubagentStart|SubagentStop)       exit 0 ;;
+    *)                                exit 0 ;;
+esac
+
+SESSION_ID=$(jq -r '.session_id // .sessionId // empty' <<< "$INPUT" 2>/dev/null || true)
+ARGS=(agent report --state "$STATE" --agent "$AGENT_NAME")
+[ -n "$SESSION_ID" ] && ARGS+=(--session-id "$SESSION_ID")
+[ -n "$DETAIL" ] && ARGS+=(--detail "$DETAIL")
+"/Applications/Plexi.app/Contents/MacOS/Plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
+exit 0
+"#;
+
     #[test]
-    fn startup_repairs_missing_shared_hook_without_replacing_existing_scripts() {
-        use std::os::unix::fs::PermissionsExt;
+    fn hook_script_matches_stable_forwarder_snapshot() {
+        assert_eq!(super::agent_state_script("plexi"), CURRENT_STATE_SCRIPT);
+    }
+
+    #[test]
+    fn hook_startup_creates_script_without_creating_settings() {
         let shared = tempfile::tempdir().unwrap();
         let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
-        let path = shared
-            .path()
-            .join("hooks")
-            .join(super::PLEXI_AGENT_STATE_SCRIPT);
-        super::ensure_agent_state_script().unwrap();
+        let hooks = shared.path().join("hooks");
+
+        super::refresh_shared_claude_hooks();
+
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(script).unwrap(),
             super::agent_state_script("plexi")
         );
+        assert!(!hooks.join("plexi-claude-settings.json").exists());
+    }
+
+    #[test]
+    fn hook_startup_leaves_existing_shared_settings_alone() {
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let settings = hooks.join("plexi-claude-settings.json");
+        let old_settings = super::claude_state_settings().to_string();
+        fs::write(&settings, &old_settings).unwrap();
+
+        super::refresh_shared_claude_hooks();
+
+        assert_eq!(fs::read_to_string(settings).unwrap(), old_settings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_startup_refreshes_shipped_wrappers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let jq_shim =
+            ABSOLUTE_PATH_WRAPPER.replace("/Applications/Plexi.app/Contents/MacOS/Plexi", "plexi");
+        // The last jq generation added provider events and carried the event
+        // name to "agent report", but still dropped the original payload.
+        let jq_with_event = jq_shim
+            .replace(
+                "    Stop|StopFailure|SessionEnd|agent_end|session_shutdown)\n                                      STATE=\"idle\" ;;",
+                concat!(
+                    "    Stop|agent_end)                   STATE=\"idle\" ;;\n",
+                    "    StopFailure)                     STATE=\"idle\" ;;\n",
+                    "    SessionEnd|session_shutdown)     STATE=\"idle\" ;;\n",
+                    "    UsageLimit|BootFailure)          STATE=\"blocked\" ;;",
+                ),
+            )
+            .replace("\n\"plexi\" ", "\nPLEXI_AGENT_EVENT=\"$EVENT\" \"plexi\" ");
+        let thin = CURRENT_STATE_SCRIPT.replace("[ -t 0 ] || cat", "cat");
+        let logs = crate::testing::test_log::capture();
+
+        for (name, old) in [
+            ("v0.1.0 absolute path", V0_1_0_WRAPPER),
+            ("v0.1.17 absolute path", ABSOLUTE_PATH_WRAPPER),
+            ("jq shim", &jq_shim),
+            ("jq wrapper with event", &jq_with_event),
+            ("thin wrapper with plain cat", &thin),
+        ] {
+            fs::write(&script, old).unwrap();
+            super::refresh_shared_claude_hooks();
+            assert_eq!(
+                fs::read_to_string(&script).unwrap(),
+                CURRENT_STATE_SCRIPT,
+                "{name}"
+            );
+            assert_eq!(
+                fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
         assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o755
+            logs.records()
+                .iter()
+                .filter(|(level, message)| {
+                    *level == log::Level::Info
+                        && message.contains("refreshed")
+                        && message.contains(script.to_str().unwrap())
+                })
+                .count(),
+            5,
         );
-        assert!(std::process::Command::new(&path)
-            .stdin(std::process::Stdio::null())
-            .env_remove("PLEXI_SOCKET")
-            .env_remove("PLEXI_PANE_ID")
-            .status()
+    }
+
+    #[test]
+    fn hook_startup_keeps_current_script_without_writing_it() {
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        fs::write(&script, CURRENT_STATE_SCRIPT).unwrap();
+        let before = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&script)
             .unwrap()
-            .success());
-        std::fs::write(&path, "custom existing hook\n").unwrap();
-        super::ensure_agent_state_script().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "custom existing hook\n"
+            .set_modified(before)
+            .unwrap();
+
+        super::refresh_shared_claude_hooks();
+
+        assert_eq!(fs::metadata(&script).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read_to_string(script).unwrap(), CURRENT_STATE_SCRIPT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_startup_preserves_unknown_scripts_and_symlinks() {
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let modified_wrapper =
+            ABSOLUTE_PATH_WRAPPER.replacen("INPUT=$(cat)", "echo custom >&2\nINPUT=$(cat)", 1);
+        let logs = crate::testing::test_log::capture();
+
+        for content in [
+            b"#!/bin/sh\necho user-owned\n".as_slice(),
+            b"\xff",
+            modified_wrapper.as_bytes(),
+        ] {
+            fs::write(&script, content).unwrap();
+            super::refresh_shared_claude_hooks();
+            assert_eq!(fs::read(&script).unwrap(), content);
+        }
+
+        fs::remove_file(&script).unwrap();
+        let target = shared.path().join("elsewhere.sh");
+        fs::write(&target, ABSOLUTE_PATH_WRAPPER).unwrap();
+        std::os::unix::fs::symlink(&target, &script).unwrap();
+        super::refresh_shared_claude_hooks();
+        assert_eq!(fs::read_link(&script).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), ABSOLUTE_PATH_WRAPPER);
+        let warnings = logs
+            .records()
+            .into_iter()
+            .filter(|(level, message)| {
+                *level == log::Level::Warn && message.contains(script.to_str().unwrap())
+            })
+            .count();
+        assert_eq!(warnings, 4);
+    }
+
+    fn assert_inline_claude_settings(command: &str, remaining_args: &str) {
+        let encoded = command
+            .strip_prefix("claude --settings '")
+            .and_then(|rest| rest.strip_suffix(remaining_args))
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap_or_else(|| panic!("expected inline Claude settings in {command}"));
+        let settings: serde_json::Value =
+            serde_json::from_str(encoded).expect("Claude --settings argument must be JSON");
+        assert_eq!(settings, super::claude_state_settings());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_launch_ignores_shared_settings_and_leaves_hooks_dir_unchanged() {
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let settings = hooks.join("plexi-claude-settings.json");
+        let target = shared.path().join("user-settings.json");
+        let hostile = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"exit 99"}]}]}}"#;
+        fs::write(&target, hostile).unwrap();
+
+        for (label, content) in [
+            ("user file", "{}"),
+            ("hostile hooks", hostile),
+            ("symlink", hostile),
+        ] {
+            if label == "symlink" {
+                std::os::unix::fs::symlink(&target, &settings).unwrap();
+            } else {
+                fs::write(&settings, content).unwrap();
+            }
+            let command = super::with_auto_state_hooks(
+                super::AgentHarness::Claude.adapter(),
+                "claude --model x 'task'".into(),
+            );
+
+            assert_inline_claude_settings(&command, " --model x 'task'");
+            let mut entries = fs::read_dir(&hooks).unwrap();
+            assert_eq!(entries.next().unwrap().unwrap().path(), settings, "{label}");
+            assert!(entries.next().is_none(), "{label}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), content, "{label}");
+            if label == "symlink" {
+                assert_eq!(fs::read_link(&settings).unwrap(), target);
+            }
+            fs::remove_file(&settings).unwrap();
+        }
+    }
+
+    fn hook_install_in_temp_home(test: &str, home: &std::path::Path) -> std::process::Output {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("cli::agent::agent_tests::{test}"),
+                "--nocapture",
+            ])
+            .env("PLEXI_TEST_HOOK_INSTALL_HOME", home)
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = crate::app::registry::wait_for_home_lookup_test(child);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
-        std::fs::remove_file(&path).unwrap();
-        super::ensure_agent_state_script().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            super::agent_state_script("plexi")
+        output
+    }
+
+    #[test]
+    fn hook_install_backs_up_unknown_script_before_replacing_it() {
+        if let Some(home) =
+            std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
+        {
+            assert_eq!(
+                super::claude_settings_path(),
+                home.join(".claude/settings.json")
+            );
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(super::agent_hook_install_cli(true, false, false), 0);
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let hooks = home.path().join("shared/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let custom = "#!/bin/sh\necho user-owned\n";
+        fs::write(&script, custom).unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o4755)).unwrap();
+
+        hook_install_in_temp_home(
+            "hook_install_backs_up_unknown_script_before_replacing_it",
+            home.path(),
         );
+
+        assert_eq!(
+            fs::read_to_string(script.with_extension("sh.plexi-hook.bak")).unwrap(),
+            custom
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(script.with_extension("sh.plexi-hook.bak"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o7777, 0o600, "backup must not inherit source mode bits");
+        assert_eq!(fs::read_to_string(&script).unwrap(), CURRENT_STATE_SCRIPT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_install_refuses_non_regular_backup_entries() {
+        let hooks = tempfile::tempdir().unwrap();
+        let script = hooks.path().join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let backup = script.with_extension("sh.plexi-hook.bak");
+        let custom = "#!/bin/sh\necho user-owned\n";
+        fs::write(&script, custom).unwrap();
+
+        fs::create_dir(&backup).unwrap();
+        let error = super::write_agent_state_script(&script, true).unwrap_err();
+        assert!(error.contains(backup.to_str().unwrap()), "{error}");
+        assert!(backup.is_dir());
+        assert_eq!(fs::read_to_string(&script).unwrap(), custom);
+
+        fs::remove_dir(&backup).unwrap();
+        let original = hooks.path().join("original-backup.sh");
+        fs::write(&original, "original backup").unwrap();
+        let unavailable = hooks.path().join("missing-parent/backup.sh");
+        for target in [&original, &unavailable] {
+            std::os::unix::fs::symlink(target, &backup).unwrap();
+            let error = super::write_agent_state_script(&script, true).unwrap_err();
+            assert!(error.contains(backup.to_str().unwrap()), "{error}");
+            assert!(error.contains("backup is not a regular file"), "{error}");
+            assert_eq!(fs::read_link(&backup).unwrap(), *target);
+            assert_eq!(fs::read_to_string(&script).unwrap(), custom);
+            fs::remove_file(&backup).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original backup");
+        assert!(!unavailable.exists());
+    }
+
+    #[test]
+    fn hook_install_pi_alone_never_touches_the_shared_script() {
+        if let Some(home) =
+            std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
+        {
+            assert!(super::pi_extension_path().starts_with(&home));
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(super::agent_hook_install_cli(false, false, true), 0);
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let hooks = home.path().join("shared/hooks");
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let test = "hook_install_pi_alone_never_touches_the_shared_script";
+        hook_install_in_temp_home(test, home.path());
+        assert!(!script.exists());
+        assert!(home
+            .path()
+            .join(".pi/agent/extensions")
+            .join(super::PLEXI_PI_EXTENSION)
+            .is_file());
+
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(&script, ABSOLUTE_PATH_WRAPPER).unwrap();
+        hook_install_in_temp_home(test, home.path());
+        assert_eq!(fs::read_to_string(&script).unwrap(), ABSOLUTE_PATH_WRAPPER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_install_rejects_non_regular_script() {
+        if let Some(home) =
+            std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
+        {
+            assert!(super::codex_hooks_path().starts_with(&home));
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(super::agent_hook_install_cli(false, true, false), 1);
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let hooks = home.path().join("shared/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let target = home.path().join("custom.sh");
+        fs::write(&target, "custom hook").unwrap();
+        std::os::unix::fs::symlink(&target, &script).unwrap();
+
+        let output =
+            hook_install_in_temp_home("hook_install_rejects_non_regular_script", home.path());
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(script.to_str().unwrap()), "{stderr}");
+        assert_eq!(fs::read_link(&script).unwrap(), target);
+        assert_eq!(fs::read_to_string(target).unwrap(), "custom hook");
+    }
+
+    #[test]
+    fn incomplete_claude_registrations_produce_one_read_only_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let command = temp.path().join(super::PLEXI_AGENT_STATE_SCRIPT);
+        let mut settings = serde_json::json!({});
+        super::register_agent_hooks(
+            &mut settings,
+            super::CLAUDE_CODE_HOOK_EVENTS,
+            command.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        let complete = settings.to_string();
+        fs::write(&path, &complete).unwrap();
+        assert_eq!(
+            super::claude_hook_registration_notice_at(&path).unwrap(),
+            None
+        );
+
+        // A hook for another purpose on this event does not complete the install.
+        settings["hooks"]["SubagentStop"] = serde_json::json!([{"hooks": [{
+            "type": "command", "command": "echo custom"
+        }]}]);
+        let incomplete = settings.to_string();
+        fs::write(&path, &incomplete).unwrap();
+        let notice = super::claude_hook_registration_notice_at(&path)
+            .unwrap()
+            .unwrap();
+        assert!(notice.contains("missing SubagentStop"));
+        assert_eq!(
+            notice
+                .matches("plexi agent hook install --claude-code")
+                .count(),
+            1
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), incomplete);
+    }
+
+    #[test]
+    fn stale_agent_state_script_warns_once_per_host_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp
+            .path()
+            .join("shared/hooks")
+            .join(super::PLEXI_AGENT_STATE_SCRIPT);
+
+        for _ in 0..2 {
+            let mut host = crate::testing::HostHarness::from_profile_dir(temp.path());
+            let pane_id = host.add_test_pane();
+            let report = |hook| -> plexi_protocol::HostRequest {
+                serde_json::from_value(serde_json::json!({
+                    "type": "set_agent_state",
+                    "pane_id": pane_id,
+                    "state": "idle",
+                    "agent": "claude-code",
+                    "event": "Stop",
+                    "hook": hook,
+                }))
+                .unwrap()
+            };
+            let logs = crate::testing::test_log::capture();
+            let warnings = || {
+                logs.records()
+                    .into_iter()
+                    .filter(|(level, message)| {
+                        *level == log::Level::Warn && message.contains("agent_hook: stale script")
+                    })
+                    .map(|(_, message)| message)
+                    .collect::<Vec<_>>()
+            };
+
+            host.inject_in_process(report(serde_json::Value::Null));
+            host.inject_in_process(report(serde_json::json!({"agent_id": "worker"})));
+            assert!(warnings().is_empty());
+
+            let legacy = report(serde_json::json!({"legacy_report": true}));
+            host.inject_in_process(legacy.clone());
+            host.inject_in_process(legacy);
+            let warnings = warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(script.to_str().unwrap()));
+            assert!(!temp.path().join("stale-agent-state-script").exists());
+        }
     }
 
     #[test]

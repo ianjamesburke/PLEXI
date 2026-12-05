@@ -949,7 +949,7 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
     .unwrap();
     let assert_legacy_resume = |pane| {
         let argv = captured_argv(fx.home.path(), pane);
-        let [settings_flag, settings_path, prompt_flag, prompt, resume_flag, session_id] =
+        let [settings_flag, settings_json, prompt_flag, prompt, resume_flag, session_id] =
             argv.as_slice()
         else {
             panic!("expected settings, the persona and the legacy session ID: {argv:?}");
@@ -960,7 +960,7 @@ fn admission_legacy_claude_paths_are_ignored_on_reopen_and_restart() {
         assert_eq!(resume_flag, "--resume");
         assert_eq!(session_id, "legacy-claude");
         let settings: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+            serde_json::from_str(settings_json).expect("Claude settings are inline JSON");
         assert!(settings.get("autoMemoryDirectory").is_none());
         super::harness_tests::assert_claude_question_permission_hook(&settings);
     };

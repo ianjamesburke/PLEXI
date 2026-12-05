@@ -14,7 +14,7 @@
           "type": "string"
         },
         "AgentHookCall": {
-          "description": "The identity a harness hook payload carries.",
+          "description": "Provenance carried with a harness hook report.",
           "properties": {
             "agent_id": {
               "description": "Set when the hook fired inside a subagent.",
@@ -29,6 +29,10 @@
                 "string",
                 "null"
               ]
+            },
+            "legacy_report": {
+              "description": "The legacy shell wrapper supplied an event without its hook payload.",
+              "type": "boolean"
             }
           },
           "type": "object"
@@ -1192,7 +1196,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Which part of the harness the hook fired in; absent for other reports."
+              "description": "Provenance supplied by hook reporters."
             },
             "pane_id": {
               "format": "uint64",

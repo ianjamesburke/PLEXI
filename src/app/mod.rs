@@ -338,6 +338,8 @@ pub struct PlexiApp {
     /// Retained across pane close so spawners can read results after an ephemeral worker exits.
     pub(crate) closed_pane_slots: HashMap<PaneId, HashMap<String, std::path::PathBuf>>,
     pub(crate) agent_attention: crate::app::fleet::AttentionState,
+    /// A legacy wrapper is reported at most once for this host session.
+    stale_agent_hook_warned: bool,
     /// Panes already traced as having no current requester (stint 1892).
     requester_gone: std::cell::RefCell<HashSet<PaneId>>,
     pub(crate) fleet_history: std::cell::RefCell<Vec<crate::workspace::AgentHistoryRecord>>,
@@ -1989,6 +1991,7 @@ impl PlexiApp {
                     next_pane_message_id: 1,
                     closed_pane_slots: HashMap::new(),
                     agent_attention: Default::default(),
+                    stale_agent_hook_warned: false,
                     requester_gone: Default::default(),
                     fleet_history: std::cell::RefCell::new(crate::workspace::load_agent_history()),
                     pane_results: HashMap::new(),
@@ -2284,6 +2287,7 @@ impl PlexiApp {
             next_pane_message_id: 1,
             closed_pane_slots: HashMap::new(),
             agent_attention: Default::default(),
+            stale_agent_hook_warned: false,
             requester_gone: Default::default(),
             fleet_history: std::cell::RefCell::new(crate::workspace::load_agent_history()),
             pane_results: HashMap::new(),
@@ -3269,6 +3273,7 @@ impl PlexiApp {
             next_pane_message_id: 1,
             closed_pane_slots: HashMap::new(),
             agent_attention: Default::default(),
+            stale_agent_hook_warned: false,
             requester_gone: Default::default(),
             fleet_history: std::cell::RefCell::new(Vec::new()),
             pane_results: HashMap::new(),
