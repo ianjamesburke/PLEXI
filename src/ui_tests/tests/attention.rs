@@ -528,7 +528,9 @@ fn screenshot_attention_queue_all_states_themes() {
             crate::ui::theme::setup_style(&app.ctx, &app.colors);
         });
         for selected in 0..4 {
-            h.with_app_mut(|app| app.attention_queue.selected_idx = selected);
+            h.with_app_mut(|app| {
+                app.attention_queue.selected_bar_id = Some(format!("fixture-{selected}"));
+            });
             h.run_steps(4);
             h.with_app(|app| assert_eq!(app.attention_queue.items.len(), 4));
             h.save_screenshot(&evidence_png!(&format!("_{theme}_{selected}")))
@@ -681,8 +683,7 @@ fn screenshot_typed_question_rows_show_dismiss_key() {
 
     for id in [&open_pane, &gone_pane] {
         h.with_app_mut(|app| {
-            app.attention_queue.selected_idx =
-                app.attention_queue.items.iter().position(|bar| bar.id == **id).unwrap();
+            app.attention_queue.selected_bar_id = Some(id.clone());
         });
         h.harness().key_press(egui::Key::X);
         h.run_steps(2);
@@ -690,6 +691,47 @@ fn screenshot_typed_question_rows_show_dismiss_key() {
     let open: Vec<String> =
         monitor.host_records().open().into_iter().map(|row| row.id).collect();
     assert_eq!(open, [choice]);
+}
+
+#[test]
+fn queue_selection_withdrawal_paints_a_hint() {
+    let mut h = PlexiUiHarness::new_sized(520.0, 700.0);
+    h.with_app_mut(|app| {
+        app.enqueue_ask("selected", 0, "Withdrawn question", 1, Vec::new());
+        app.enqueue_ask("remaining", 0, "Remaining question", 2, Vec::new());
+        app.toggle_attention_queue_list();
+    });
+    h.run_steps(2);
+    painted_rect(&painted_texts(&mut h), "Withdrawn question");
+
+    h.with_app_mut(|app| {
+        app.attention_queue
+            .synthetic_items
+            .retain(|bar| bar.id != "selected");
+    });
+    h.harness().key_press(egui::Key::X);
+    h.run_steps(2);
+
+    let texts = painted_texts(&mut h);
+    let hint = painted_rect(&texts, "Selected item is no longer in the queue");
+    let title = painted_rect(&texts, "Attention Queue");
+    painted_rect(&texts, "Remaining question");
+    assert!(
+        hint.top() >= title.bottom(),
+        "{hint:?} must be below the queue header {title:?}"
+    );
+    h.with_app(|app| {
+        let panel = app
+            .ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("attention_queue_panel")))
+            .expect("rendered attention queue panel");
+        assert!(
+            panel.contains_rect(hint),
+            "{hint:?} outside queue {panel:?}"
+        );
+        assert!(app.ctx.content_rect().contains_rect(hint));
+    });
+    h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
 }
 
 #[test]

@@ -3004,10 +3004,7 @@ impl PlexiApp {
                 }
             },
             PaletteCommand::OpenAttention => {
-                self.sync_attention_queue();
-                self.attention_queue.open = true;
-                self.sync_attention_queue_layer();
-                self.attention_queue.selected_idx = 0;
+                self.open_attention_queue_list();
                 log::info!(
                     "attention_queue: opened source=palette-needs-attention items={}",
                     self.attention_queue.items.len()
