@@ -313,7 +313,16 @@ impl CliOpService {
                 .0
             )
         };
-        let decls = self.declared(who).inspect_err(refused)?;
+        let decls = match self.declared(who) {
+            Err((code::CAPABILITY_MISSING, _)) => {
+                log::info!(
+                    "cli_ops: plugin={} asks nothing at start: its manifest no longer declares cli.operations",
+                    crate::host::guest_text::shown(&who.plugin_id)
+                );
+                return Ok(StartAsks::default());
+            }
+            declared => declared.inspect_err(refused)?,
+        };
         if decls.is_empty() {
             return Ok(StartAsks::default());
         }
@@ -967,6 +976,20 @@ impl CliOpService {
                     "package declares plugin id '{}' but the pane runs '{}'",
                     manifest.plugin.id, who.plugin_id
                 ),
+            ));
+        }
+        // The running pane's capability snapshot is necessary; the manifest
+        // as it is now must still declare the capability too.
+        if !manifest
+            .plugin
+            .capabilities
+            .capabilities
+            .iter()
+            .any(|c| c == crate::app::permissions::Capability::CliOperations.as_str())
+        {
+            return Err((
+                code::CAPABILITY_MISSING,
+                "the manifest no longer declares capability cli.operations".to_string(),
             ));
         }
         if is_registry_install(&who.plugin_dir)

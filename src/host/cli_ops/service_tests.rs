@@ -1865,3 +1865,20 @@ fn a_refused_start_logs_plugin_text_on_one_bounded_line() {
     assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line:?}");
     assert!(line.chars().count() < 3 * crate::host::guest_text::MAX_LINE_CHARS);
 }
+
+/// Stint 2044 review 2: the manifest as it is now must still declare
+/// `cli.operations`; the pane's launch snapshot alone is not enough.
+#[test]
+fn a_manifest_that_drops_cli_operations_refuses_calls_and_asks_nothing() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    std::fs::write(
+        rig.plugin_dir.join("manifest.toml"),
+        START_MANIFEST.replace(r#"capabilities = ["cli.operations"]"#, "capabilities = []"),
+    )
+    .unwrap();
+    assert_eq!(rig.ask_at_start(), Ok(StartAsks::default()));
+    assert!(rig.pending().is_empty());
+    let reply = rig.submit("c", "start.list", json!({}));
+    assert_eq!(code_of(&reply[0]), "capability_missing", "{}", reply[0]);
+    rig.assert_not_launched();
+}
