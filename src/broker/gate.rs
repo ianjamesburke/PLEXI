@@ -339,8 +339,11 @@ pub(crate) enum AgentQuestionEnd {
     /// The shell that started the agent sent it a message.
     ShellMessage,
     AgentDone,
+    AgentExited,
     Reply,
 }
+
+const AGENT_EXIT_WITHDRAWAL: &str = "withdrawn:agent_exited";
 
 impl AgentQuestionEnd {
     pub(crate) fn as_str(self) -> &'static str {
@@ -349,6 +352,7 @@ impl AgentQuestionEnd {
             Self::TurnStarted => "turn_started",
             Self::ShellMessage => "shell_message",
             Self::AgentDone => "agent_done",
+            Self::AgentExited => "agent_exited",
             Self::Reply => "reply",
         }
     }
@@ -361,7 +365,7 @@ impl AgentQuestionEnd {
             Self::StateReport => false,
             // With no choices the person answers by typing to the agent.
             Self::TurnStarted | Self::ShellMessage => details.choices.is_empty(),
-            Self::AgentDone | Self::Reply => true,
+            Self::AgentDone | Self::AgentExited | Self::Reply => true,
         }
     }
 }
@@ -3043,6 +3047,7 @@ impl PermissionMonitor {
         held: &[String],
     ) -> Vec<String> {
         let _guard = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        let agent_exited = end == AgentQuestionEnd::AgentExited;
         let matching_ids: Vec<String> = self
             .needs_you
             .lock()
@@ -3052,7 +3057,7 @@ impl PermissionMonitor {
                 row.resolution.is_none()
                     && matches!(row.kind, NeedsYouKind::Question | NeedsYouKind::BlockedRun)
                     && row.actor.pane() == Some(owner)
-                    && !row.is_claude_question()
+                    && (agent_exited || !row.is_claude_question())
                     && !held.contains(&row.id)
                     && end.ends(row)
             })
@@ -3061,7 +3066,12 @@ impl PermissionMonitor {
         matching_ids
             .into_iter()
             .filter(|id| {
-                self.withdraw_locked(id, "withdrawn", end.as_str(), self.run_outcome_for(id))
+                let (decision, outcome) = if agent_exited {
+                    (AGENT_EXIT_WITHDRAWAL, RunOutcome::Canceled)
+                } else {
+                    ("withdrawn", self.run_outcome_for(id))
+                };
+                self.withdraw_locked(id, decision, end.as_str(), outcome)
             })
             .collect()
     }
@@ -4150,6 +4160,7 @@ impl PermissionMonitor {
         let outcome = match decision {
             "outcome_unknown" => RunOutcome::OutcomeUnknown,
             "dismissed" => RunOutcome::Dismissed,
+            AGENT_EXIT_WITHDRAWAL => RunOutcome::Canceled,
             _ => self.decision_run_outcome(id, resolution),
         };
         self.update_continuation_on_needs_you(id, resolution, snapshot.answer.clone(), outcome);
