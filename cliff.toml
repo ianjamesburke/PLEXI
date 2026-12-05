@@ -13,6 +13,8 @@ footer = ""
 postprocessors = [
   { pattern = " \\(stints? [^)]+\\)", replace = "" },
   { pattern = " \\([0-9]+ tasks\\)", replace = "" },
+  # The app embeds CHANGELOG.md; release builds refuse full test-hook names.
+  { pattern = "PLEXI_(KEYCHAIN_PATH|KEYCHAIN_PASSWORD|OPENROUTER_BASE_URL|PICKER_SCRIPT)", replace = "${1}" },
 ]
 
 [git]

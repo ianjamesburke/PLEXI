@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from require_test_hook_binary import HOOK_NAMES
+
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 
@@ -94,6 +96,13 @@ class ChangelogSinceRelease(unittest.TestCase):
                                  cwd=self.repo, env=self.env, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f'{args}: {run.stderr[-300:]}')
         self.assertEqual(self.sections(), {'0.1.1': ['fix: first (#1)']})
+
+    def test_test_hook_names_never_reach_the_embedded_changelog(self):
+        names = [name.decode() for name in HOOK_NAMES]
+        self.commit('fix: honor ' + ' '.join(names))
+        self.bump('0.1.1')
+        self.assertEqual(self.sections(), {'0.1.1': [
+            'fix: honor ' + ' '.join(n.removeprefix('PLEXI_') for n in names)]})
 
     def test_refuses_a_history_with_no_release_commit(self):
         self.git('commit', '-q', '--amend', '-m', 'initial')
