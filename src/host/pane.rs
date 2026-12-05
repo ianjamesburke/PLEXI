@@ -1111,6 +1111,38 @@ pub(crate) struct OpenPrompt {
     pub(crate) needs_you_id: Option<String>,
 }
 
+/// The foreground agent process this pane observed, fixed to its kernel start time.
+#[derive(Debug)]
+pub(crate) struct ObservedAgentProcess {
+    pub(crate) name: String,
+    pid: u32,
+    start: crate::platform::process::ProcStart,
+}
+
+impl ObservedAgentProcess {
+    pub(crate) fn new(pid: u32, name: &str) -> Option<Self> {
+        let info = crate::platform::process::process_info(pid)?;
+        Some(Self {
+            name: name.to_owned(),
+            pid,
+            start: info.start,
+        })
+    }
+
+    pub(crate) fn has_exited(&self) -> bool {
+        // SAFETY: getpgid only reads kernel metadata for the recorded PID.
+        if unsafe { libc::getpgid(self.pid as i32) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        // A recycled PID proves departure as well. An unreadable start time
+        // leaves the process's status unknown until a later observation.
+        crate::platform::process::process_info(self.pid)
+            .is_some_and(|info| info.start != self.start)
+    }
+}
+
 pub struct TerminalPane {
     _process_group: super::process_cleanup::PaneProcessGroup,
     pub fleet_result: Option<serde_json::Value>,
@@ -1217,8 +1249,8 @@ pub struct TerminalPane {
     /// agent-output settle (`observed_output_state`). Covers both the pre-hook boot
     /// window and stale hook-Idle gaps.
     pub observed_agent: Option<plexi_protocol::PaneAgentState>,
-    /// Last detected foreground identity until the shell is observed idle.
-    pub(crate) last_observed_agent: Option<String>,
+    /// Last detected foreground agent, retained across suspension to detect exit.
+    pub(crate) last_observed_agent: Option<ObservedAgentProcess>,
     /// Agent state mapped from OSC 7501 program-status records, refreshed in
     /// `tick_terminal_activity`. Highest-priority signal: when set it wins over
     /// hook and observed state; `None` leaves the old selection untouched.
