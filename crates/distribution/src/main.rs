@@ -179,8 +179,11 @@ fn run(args: Args) -> Result<i32> {
             if let Some(pid) = wait_pid {
                 transaction::wait_for_parent(pid)?;
             }
-            transaction::uninstall(&receipt)?;
+            let left = transaction::uninstall(&receipt)?;
             println!("Removed the managed installation. User data retained.");
+            if let Some(notice) = transaction::left_in_place_notice(&left) {
+                println!("{notice}");
+            }
             return Ok(0);
         }
         Some(Action::Verify { package }) => {

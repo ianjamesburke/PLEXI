@@ -188,7 +188,10 @@ deletes only that channel's registration and files. PR installs skip completions
 doctor compares them by equality, including rollback divergence.
 
 Removal deletes recorded integrations and validated package generations and
-retains user data by default. Interactive uninstall offers a data-deletion choice;
+retains user data by default. It applies the prune's rule to `generations`:
+links, other channels' packages and anything that does not validate stay, and
+it names each item it left in place. Once it starts removing it runs to the
+end, so no receipt names a deleted generation. Interactive uninstall offers a data-deletion choice;
 `uninstall --delete-data --yes` explicitly deletes the selected channel's profile
 and its permission seal, audit tip and Needs you journal tip from the OS credential
 store. `--keep-data` skips that choice. The flags are mutually exclusive.

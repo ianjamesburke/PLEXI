@@ -1832,11 +1832,16 @@ fn remove_path_registration(receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall(root: &Path) -> Result<()> {
+/// Remove the managed installation. Returns what was left in place: entries in
+/// `generations` that are not this channel's packages (logged and kept, as
+/// the prune keeps them) and anything whose removal failed. Once removal has
+/// started it runs to the end, so the receipt never outlives the generations
+/// it names.
+pub fn uninstall(root: &Path) -> Result<Vec<PathBuf>> {
     uninstall_in(root, &default_root()?)
 }
 
-fn uninstall_in(root: &Path, home: &Path) -> Result<()> {
+fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     let _lock = lock(root)?;
     let _integration_lock = lock(&home.join("integration-lock"))?;
     recover(root)?;
@@ -1853,8 +1858,20 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     windows_remove(&receipt)?;
+    let mut left = Vec::new();
+    let mut keep = |path: &Path, why: &dyn std::fmt::Display| {
+        log::warn!(
+            "distribution: uninstall left {} in place: {why}",
+            path.display()
+        );
+        left.push(path.to_path_buf());
+    };
     #[cfg(unix)]
-    remove_path_registration(&receipt)?;
+    if let Err(error) = remove_path_registration(&receipt) {
+        for edit in &receipt.path_edits {
+            keep(&edit.path, &error);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         unregister_generation_bundles(root);
@@ -1867,38 +1884,45 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<()> {
         }
     }
     for owned in &receipt.integrations {
-        remove_owned(owned)?;
+        if let Err(error) = remove_owned(owned) {
+            keep(&owned.path, &error);
+        }
     }
-    for entry in fs::read_dir(root.join("generations")).context("list retained generations")? {
-        let entry = entry.context("read generation")?;
-        // Only real directories: a link's target is not ours to remove.
-        if !entry.file_type().context("inspect generation")?.is_dir() {
-            continue;
+    // The prune's rule: only real directories that are this channel's
+    // packages, and `.stage-*` scratch. Links and anything else stay.
+    let generations = root.join("generations");
+    let listing = generations.canonicalize().and_then(|real| {
+        let entries = fs::read_dir(&generations)?.collect::<std::io::Result<Vec<_>>>()?;
+        Ok((real, entries))
+    });
+    match listing {
+        Ok((real, entries)) => {
+            for entry in entries {
+                let path = entry.path();
+                match prunable(&entry, &real.join(entry.file_name()), &receipt.channel) {
+                    Ok(true) => {
+                        if let Err(error) = fs::remove_dir_all(&path) {
+                            keep(&path, &error);
+                        }
+                    }
+                    Ok(false) => keep(&path, &"not a package of this channel"),
+                    Err(error) => keep(&path, &error),
+                }
+            }
         }
-        // Staging and prune tombstones are installer scratch, often partial.
-        if entry.file_name().to_string_lossy().starts_with(".stage-") {
-            fs::remove_dir_all(entry.path())
-                .context(format!("remove {}", entry.path().display()))?;
-        } else if entry.path().join("package.json").is_file() {
-            let package = Package::load(&entry.path())?;
-            package.validate()?;
-            fs::remove_dir_all(&package.root)
-                .context(format!("remove generation {}", package.root.display()))?;
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => keep(&generations, &error),
     }
     // Activation backups can contain old shell configuration and receipts.
     // They are installer-owned scratch, not retained user profile data.
     match fs::remove_dir_all(root.join("transaction")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(Error::Io {
-                action: "remove installer transaction scratch".into(),
-                source,
-            });
-        }
+        Err(error) => keep(&root.join("transaction"), &error),
     }
-    remove_if_present(&root.join(RECEIPT))?;
+    if let Err(error) = remove_if_present(&root.join(RECEIPT)) {
+        keep(&root.join(RECEIPT), &error);
+    }
     for shell in ["zsh", "bash", "fish"] {
         let _ = fs::remove_dir(root.join("completions").join(shell));
     }
@@ -1908,11 +1932,24 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<()> {
     let _ = fs::remove_file(root.join("install.lock"));
     let _ = fs::remove_dir(root);
     log::info!(
-        "distribution: removed managed channel={} root={}; user data retained",
+        "distribution: removed managed channel={} root={}; user data retained; {} items left in place",
         receipt.channel,
-        root.display()
+        root.display(),
+        left.len()
     );
-    Ok(())
+    Ok(left)
+}
+
+/// The line `uninstall`'s callers print when it left items in place.
+pub fn left_in_place_notice(left: &[PathBuf]) -> Option<String> {
+    (!left.is_empty()).then(|| {
+        let paths: Vec<String> = left.iter().map(|p| format!("  {}", p.display())).collect();
+        format!(
+            "Left {} items in place (not this installation's, or not removable):\n{}",
+            left.len(),
+            paths.join("\n")
+        )
+    })
 }
 
 pub fn rollback(root: &Path) -> Result<Receipt> {
@@ -3448,7 +3485,11 @@ mod tests {
         let partial =
             fixture.package_in(&fixture.generations(), ".stage-pruned-cut", PRUNE_CHANNEL);
         fs::remove_file(partial.root.join("plexi-installer")).unwrap();
-        uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert!(
+            uninstall_in(&fixture.root, &fixture.places.home)
+                .unwrap()
+                .is_empty()
+        );
         assert!(!fixture.root.exists());
     }
 
@@ -3462,10 +3503,55 @@ mod tests {
         let outside = fixture.package_in(&fixture.base, "outside", PRUNE_CHANNEL);
         let link = fixture.generations().join("linked");
         std::os::unix::fs::symlink(&outside.root, &link).unwrap();
-        uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![link.clone()]);
         assert!(!receipt.active.path.exists());
         assert!(link.is_symlink());
         outside.validate().unwrap();
+    }
+
+    /// Stint 2048: an entry whose `package.json` does not load is reported
+    /// and kept; uninstall still removes everything it owns, receipt last,
+    /// so no receipt names a deleted generation.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_completes_and_keeps_a_directory_with_a_corrupt_package_json() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        let receipt = fixture.install("two");
+        let broken = fixture.generations().join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("package.json"), br#"{"schema": 1,"#).unwrap();
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![broken.clone()]);
+        assert!(broken.join("package.json").is_file());
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
+        assert!(!fixture.root.join(RECEIPT).exists());
+        for generation in [&receipt.active, receipt.previous.as_ref().unwrap()] {
+            assert!(!generation.path.exists(), "{}", generation.path.display());
+        }
+        for owned in &receipt.integrations {
+            assert!(!owned.path.exists(), "{}", owned.path.display());
+        }
+        assert!(
+            left_in_place_notice(&left)
+                .unwrap()
+                .contains(&broken.display().to_string())
+        );
+    }
+
+    /// Stint 2048: another channel's package in `generations` survives
+    /// uninstall, as it survives the prune.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_keeps_another_channels_package() {
+        let fixture = PruneFixture::new();
+        fixture.install("one");
+        let beta = fixture.package_in(&fixture.generations(), "beta-build", "beta");
+        let left = uninstall_in(&fixture.root, &fixture.places.home).unwrap();
+        assert_eq!(left, vec![beta.root.clone()]);
+        beta.validate().unwrap();
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
     }
 
     fn fixture_receipt(root: &Path) -> Receipt {
