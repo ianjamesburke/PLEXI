@@ -78,11 +78,16 @@ run-logged name *command:
 test-host +args:
     {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-host -- python3 scripts/filter_check.py host -- {{args}} < /dev/null
 
-# Run the host tests that cover one source file, chosen from scripts/scoped-tests.table.
-# A file with no table entry falls back to its own module tests and says so.
+# Run the layout check and suites selected for the current branch diff.
+[no-exit-message]
+test-changed:
+    @{{TEST_ENV_SCRUB}} python3 scripts/filter_check.py changed < /dev/null
+
+# Run the same selector for one path.
 #   just test-for crates/plexi-host-model/src/model.rs
+[positional-arguments]
 test-for path:
-    {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-for -- python3 scripts/filter_check.py for {{path}} < /dev/null
+    {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-for -- python3 scripts/filter_check.py for "$1" < /dev/null
 
 # Rebuild the WASM POC components and refresh the committed test fixtures the
 # host runtime gate tests load (G3/G5 etc). Run after changing any

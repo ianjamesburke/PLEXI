@@ -5,7 +5,8 @@ libtest exits 0 when a filter selects nothing, so a mistyped filter reads as a
 pass. Every recipe that takes a filter goes through here instead:
 
   host -- ARGS...        `just test-host`: validate, then run the host tests.
-  for PATH               `just test-for`: tests covering one source file.
+  changed                `just test-changed`: run the branch diff's selection.
+  for PATH               `just test-for`: run one path's selection.
   precheck -- FILTERS    validate against the cached test list, no build.
   key                    print the source key (take it before listing; pass to validate --key-before).
   validate [-] -- FILTERS  validate a full `--list` output (file or stdin).
@@ -271,6 +272,8 @@ def cargo_base(root):
 
 
 PACKAGE_PREFIX = "package:"
+LAYOUT_CHECK = "check:ui-layout"
+PYTHON_SUITE = "suite:python"
 # Workspace member crates whose tests `cargo test --bin plexi` does not run.
 MEMBER_TEST_PACKAGES = ("plexi-protocol", "plexi-host-model")
 
@@ -367,28 +370,48 @@ def run_suite(root, skips):
                                      cwd=root))
 
 
-def scoped_filters(root, relative):
-    result = subprocess.run(["bash", str(Path(root) / "scripts/scoped-tests.sh"), relative],
-                            cwd=root, capture_output=True, text=True, errors="replace")
+def scoped_selection(root, *paths):
+    result = subprocess.run(["bash", str(Path(root) / "scripts/scoped-tests.sh"), *paths],
+                            cwd=root, stdout=subprocess.PIPE, text=True, errors="replace")
     if result.returncode != 0:
-        say(f"scripts/scoped-tests.sh failed for {relative}: {result.stderr.strip()}")
+        say(f"scripts/scoped-tests.sh failed (exit {exit_code(result.returncode)})")
         return None
     return [line for line in result.stdout.splitlines() if line]
 
 
-def module_filter(relative):
-    """`src/host/model.rs` -> `host::model::`; None for a crate-root file."""
-    parts = Path(relative).with_suffix("").parts[1:]
-    if parts and parts[-1] == "mod":
-        parts = parts[:-1]
-    if not parts or parts in (("main",), ("lib",)):
-        return None
-    return "::".join(parts) + "::"
+def run_selection(root, selection):
+    scripts = Path(root) / "scripts"
+    say(f"selection: {' '.join(selection) or '<empty>'}")
+    if LAYOUT_CHECK in selection:
+        code = exit_code(subprocess.call(["python3", str(scripts / "check-ui-layout.py"), "--test"], cwd=root))
+        if code:
+            return code
+
+    code = 0
+    if PYTHON_SUITE in selection:
+        code = exit_code(subprocess.call(["bash", str(scripts / "test-python-suites.sh")], cwd=root))
+    filters = [item for item in selection if item not in (LAYOUT_CHECK, PYTHON_SUITE)
+               and not item.startswith(PACKAGE_PREFIX)]
+    if filters:
+        host_code = run_host(root, filters)
+        code = code or host_code
+    for item in selection:
+        if item.startswith(PACKAGE_PREFIX):
+            package_code = run_package(root, item[len(PACKAGE_PREFIX):])
+            code = code or package_code
+    return code
 
 
-NO_HOST_TESTS = (("scripts/", "run `just test-infra-scripts`"),
-                 ("plugins/", "run `just sdk-smoke` and the app's own checks"),
-                 ("sdk/python/", "run `just sdk-smoke`"))
+def run_changed(root):
+    selection = scoped_selection(root)
+    if selection is None:
+        return 1
+    wrapper = Path(root) / "scripts/run_logged.py"
+    # Carry the same selection into the child and the final RESULT line.
+    os.execv(sys.executable, [sys.executable, str(wrapper), "--tee",
+                             "--result-selection", ",".join(selection) or "none", "test-changed", "--",
+                             sys.executable, str(Path(__file__).resolve()), "--root", str(root),
+                             "selected", "--", *selection])
 
 
 def run_for(root, path):
@@ -402,32 +425,12 @@ def run_for(root, path):
     except ValueError:
         say(f"test-for: {path} is outside the repository {root}")
         return 2
-    filters = scoped_filters(root, relative)
-    if filters is None:
+    selection = scoped_selection(root, relative)
+    if selection is None:
         return 1
-    if not filters:
-        hint = next((h for prefix, h in NO_HOST_TESTS if relative.startswith(prefix)), "no host test applies")
-        say(f"test-for: {relative} selects no host Rust tests (path table entry is empty); {hint}")
-        return 0
-    if filters == ["::"]:
-        fallback = module_filter(relative) if relative.endswith(".rs") and relative.startswith("src/") else None
-        if fallback is None:
-            say(f"test-for: {relative} has no entry in scripts/scoped-tests.table and no module of its own; "
-                "pick filters by hand: just test-host <filter>")
-            return 2
-        say(f"test-for: FALLBACK: no entry in scripts/scoped-tests.table covers {relative}; "
-            f"running its own module tests only ({fallback}). Dependents are not covered.")
-        filters = [fallback]
-    else:
-        say(f"test-for: {relative} -> scripts/scoped-tests.table filters: {' '.join(filters)}")
-    packages = [f[len(PACKAGE_PREFIX):] for f in filters if f.startswith(PACKAGE_PREFIX)]
-    filters = [f for f in filters if not f.startswith(PACKAGE_PREFIX)]
-    code = 0
-    for package in packages:
-        code = code or run_package(root, package)
-    if filters:
-        code = code or run_host(root, filters)
-    return code
+    if not selection and relative.startswith("scripts/"):
+        say("run `just test-infra-scripts` for script changes")
+    return run_selection(root, selection)
 
 
 def main(argv):
@@ -445,6 +448,8 @@ def main(argv):
                                  help="output of `key`, taken before the listing was produced")
         command.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("key").add_argument("--root", dest="sub_root")
+    sub.add_parser("changed")
+    sub.add_parser("selected").add_argument("args", nargs=argparse.REMAINDER)
     command = sub.add_parser("for")
     command.add_argument("path")
     options = parser.parse_args(argv)
@@ -465,6 +470,10 @@ def main(argv):
         return 0
     if options.command == "for":
         return run_for(root, options.path)
+    if options.command == "changed":
+        return run_changed(root)
+    if options.command == "selected":
+        return run_selection(root, args)
     parsed = parse_args(args)
     parsed["filters"] = [a for a in args]  # filters given verbatim, never option-parsed
     parsed["skips"], parsed["exact"] = [], False

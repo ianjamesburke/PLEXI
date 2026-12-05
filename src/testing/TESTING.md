@@ -8,7 +8,11 @@ How Plexi is tested, which layer owns what, and how to add coverage.
 
 ## The Gate
 
-- Run the tests that cover what you changed, and add one if nothing does. A filter that matches zero tests is a gap, not a pass.
+- Before a PR, run `just test-changed` to select and run the suites for the branch diff.
+  It runs the UI layout guard first for changes under `src/`, then the suites selected
+  by `scripts/scoped-tests.sh`. Paste the final `RESULT` line after `Tests:` in the PR
+  body. Use `just test-host <filters>` when iterating on an individual host test.
+- Add a test if the changed behavior has no coverage. A filter that matches zero tests fails the run.
 - Visible UI change: run the scene that shows it and look at the screenshot.
 - If a person needs to try it: open a PR and run `just pr-install <N>`.
 - On approval: `just merge-pr <N>`. Nothing is re-run after approval.
