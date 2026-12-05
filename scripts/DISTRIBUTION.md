@@ -217,6 +217,14 @@ on the destination filesystem. The installed target must pass the runtime probe
 before the journal is cleared. An interrupted transaction recovers on the next
 installer or launcher invocation; prior generations remain available.
 
+After every committed activation, still under the channel lock, the installer
+removes generations the receipt no longer names as active or previous, and
+abandoned `.stage-*` scratch. It removes only real directories that validate as
+a package of this channel; links and anything unrecognized stay. A generation
+any live process executes from stays until a later activation finds it unused;
+if the process list cannot be read, nothing is removed. Each removal is logged
+at `info`; a failure is logged and leaves the activation in place.
+
 `plexi update --rollback` uses the same activation path for the retained previous
 package. Foreground and background updates call the distribution library
 directly; no downloaded shell pipeline can report a false success. Restart
