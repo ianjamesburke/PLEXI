@@ -5,7 +5,7 @@ Newest releases appear first.
 
 ### Changes
 - Installer prunes old install generations after activation (#3507)
-- Host seal creates a missing PLEXI_KEYCHAIN_PATH keychain (#3508)
+- Host seal creates a missing KEYCHAIN_PATH keychain (#3508)
 - Plugin outline primitives: selected buttons, Markdown, list badges, nested folding lists, ViewRoot detail (#3503)
 - fix(todo): repair duplicate ids, keep unknown item keys, assistant tools by id
 - feat(plugin-state)!: JSON-only plugin state in plugin_states; Todo rows keyed by id (#3500)
