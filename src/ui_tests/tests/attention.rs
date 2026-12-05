@@ -477,7 +477,24 @@ fn screenshot_claude_question_decision_overlay() {
             .ctx
             .memory(|memory| memory.has_focus(egui::Id::new("decision_overlay_other"))));
     });
-    h.save_screenshot(&crate::ui_tests::evidence_png!())
+    h.harness().key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::I);
+    h.step();
+    assert!(h.with_app(|app| app.attention_queue.open));
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.with_app(|app| {
+        assert_eq!(app.active_focused_pane_id(), Some(focused));
+        let overlay = app.attention_queue.decision_overlay.as_ref().unwrap();
+        assert_eq!(overlay.ask_id, id);
+    });
+    assert!(h.host_has_label("· Research agent (Release planning)"));
+    assert!(h.host_has_label(question));
+    assert!(h.host_has_label("Match the warm palette"));
+    assert!(h.host_has_label("Match the cool palette"));
+    h.save_screenshot(&crate::ui_tests::evidence_png!("_from_queue"))
         .unwrap();
 }
 
