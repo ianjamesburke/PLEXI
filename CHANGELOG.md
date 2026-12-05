@@ -1,6 +1,12 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.11] — 2026-12-05
+
+### Changes
+- Login-shell env as data: probe off the main thread, seeding sees the login PATH (#3525)
+- Open Needs-you choice questions in place from queue Enter and row clicks (#3524)
+- perf(launch): run the stray-bundle scan off the UI thread (#3523)
 ## [0.6.10] — 2026-12-05
 
 ### Changes
