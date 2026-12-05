@@ -40,6 +40,11 @@ impl PlexiApp {
         self.surface_stray_bundles(receipt.as_ref());
         self.surface_workspace_load_failure();
         self.surface_retired_data_notices();
+        self.refresh_integrity_notice(
+            "claude-hook-registration",
+            "Claude Code hooks need an update",
+            crate::cli::agent::claude_hook_registration_notice(),
+        );
     }
 
     /// A saved workspace that could not be restored is reported once, with
