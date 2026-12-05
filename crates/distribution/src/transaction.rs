@@ -3191,6 +3191,9 @@ mod tests {
         for build in ["one", "two", "three"] {
             fixture.install(build);
         }
+        // Left by an earlier interrupted prune; the rollback's prune clears it.
+        let tombstone = fixture.generations().join(".stage-pruned-left");
+        fs::create_dir_all(&tombstone).unwrap();
         let rolled = fixture.rollback();
         assert_eq!(rolled.active.build_id, "two");
         assert_eq!(rolled.previous.as_ref().unwrap().build_id, "three");

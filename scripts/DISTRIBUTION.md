@@ -217,13 +217,18 @@ on the destination filesystem. The installed target must pass the runtime probe
 before the journal is cleared. An interrupted transaction recovers on the next
 installer or launcher invocation; prior generations remain available.
 
-After every committed activation, still under the channel lock, the installer
-removes generations the receipt no longer names as active or previous, and
-abandoned `.stage-*` scratch. It removes only real directories that validate as
-a package of this channel; links and anything unrecognized stay. A generation
-any live process executes from stays until a later activation finds it unused;
-if the process list cannot be read, nothing is removed. Each removal is logged
-at `info`; a failure is logged and leaves the activation in place.
+As the last step of every committed activation, still under the channel lock,
+the installer removes generations the receipt no longer names as active or
+previous, and abandoned `.stage-*` scratch. It removes only real directories
+that validate as a package of this channel; links and anything unrecognized
+stay. A generation any live process holds (its executable, working directory or
+an open file or directory, such as the runtime a host opened from the
+Applications copy mounts for its Python apps) stays until a later activation
+finds it unused; if the process list cannot be read, nothing more is removed.
+Each removal first renames the generation to a `.stage-*` tombstone, so an
+interrupted delete is finished by the next activation or by uninstall. Each
+removal is logged at `info`; a failure is logged and leaves the activation in
+place.
 
 `plexi update --rollback` uses the same activation path for the retained previous
 package. Foreground and background updates call the distribution library
