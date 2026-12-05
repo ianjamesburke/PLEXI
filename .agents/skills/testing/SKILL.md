@@ -57,7 +57,7 @@ A diff can hit multiple layers; check each.
 
 ## Step 2 — Host Logic Tests
 
-Run the filters `scripts/scoped-tests.sh` selects, using `just test-host`, which shares test-profile flags with `just scene`. An empty selection skips only the Rust test run; script-specific checks and PGAP/UI checks still apply.
+Run `just test-changed` before a PR: it runs the layout guard and exactly what `scripts/scoped-tests.sh` selects for the branch diff, and its final `RESULT` line is the PR's `Tests:` line, pasted. `just test-host <filters>` is for iterating on one test. An empty selection skips only the Rust test run; script-specific checks and PGAP/UI checks still apply.
 
 Verify each selected surface has actual matches; zero tests is not a pass. New `AppRequest`/`HostEffect` handlers must have a `HostHarness` test written first. Use `-- --exact` only with the fully-qualified test name.
 
