@@ -1882,3 +1882,67 @@ fn a_manifest_that_drops_cli_operations_refuses_calls_and_asks_nothing() {
     assert_eq!(code_of(&reply[0]), "capability_missing", "{}", reply[0]);
     rig.assert_not_launched();
 }
+
+/// Review 2, medium 4: an instance on the same pane id (an overlay) that
+/// borrowed the covered instance's start asks parks a call with values on
+/// that card instead of filing a second card beside it.
+#[test]
+fn an_overlay_call_with_values_parks_on_the_covered_instances_start_ask() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let echo = rig.ask_for("start.echo");
+    let covered = std::mem::take(&mut rig.service);
+    let shared = rig.ask_at_start().unwrap();
+    assert_eq!((shared.asked, shared.waiting), (0, 4), "{shared:?}");
+    assert!(rig
+        .submit("v", "start.echo", json!({"word": "hi"}))
+        .is_empty());
+    assert_eq!(
+        rig.pending().len(),
+        4,
+        "no second card: {:?}",
+        rig.pending()
+    );
+    rig.monitor
+        .approve_pending(&echo, ApprovalChoice::Session)
+        .unwrap();
+    let reply = rig.replies(1);
+    assert_eq!(reply[0]["ok"], json!(true), "{}", reply[0]);
+    // The borrowed ask stays the covered instance's.
+    drop(std::mem::take(&mut rig.service));
+    assert!(is_start_ask(&echo));
+    drop(covered);
+}
+
+/// Review 2, medium 5: once a sibling pane's answer stands, a fresh call in
+/// this pane runs on it rather than waiting on its own still-open start ask,
+/// and that start ask is retired.
+#[test]
+fn a_call_runs_on_a_siblings_standing_grant_instead_of_parking() {
+    let mut rig = Rig::with_manifest(START_MANIFEST);
+    rig.ask_at_start().unwrap();
+    let first = std::mem::take(&mut rig.service);
+    let first_list = rig.ask_for("start.list");
+    rig.who.pane_id = 5;
+    rig.ask_at_start().unwrap();
+    let own_list = rig
+        .pending()
+        .into_iter()
+        .find(|p| {
+            p.instance_id == Some(5)
+                && p.resource_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("start.list#"))
+        })
+        .expect("pane 5's own start.list ask")
+        .pending_request_id;
+    rig.monitor
+        .approve_pending(&first_list, ApprovalChoice::Session)
+        .unwrap();
+    assert!(rig.submit("x", "start.list", json!({})).is_empty());
+    let reply = rig.replies(1);
+    assert_eq!(reply[0]["ok"], json!(true), "{}", reply[0]);
+    rig.assert_retired(&own_list);
+    assert!(!is_start_ask(&own_list));
+    drop(first);
+}

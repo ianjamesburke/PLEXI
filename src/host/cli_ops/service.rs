@@ -183,6 +183,9 @@ struct Entry {
 pub struct CliOpService {
     entries: Vec<Entry>,
     start_asks: Vec<StartAsk>,
+    /// Start asks another instance on this pane id filed and owns. Its calls
+    /// wait on them too; this service never retires them.
+    borrowed: Vec<StartAsk>,
     /// Asks this service filed, the only ones it may retire. The broker hands
     /// an instance on the same pane id the open ask another instance filed;
     /// that ask stays its filer's.
@@ -353,12 +356,22 @@ impl CliOpService {
                 // Already this service's start ask, or another instance on
                 // this pane id filed it: it waits there.
                 Admission::Required { pending_request_id }
-                    if !self.owned.contains(&pending_request_id)
-                        || self
-                            .start_asks
-                            .iter()
-                            .any(|ask| ask.pending_id == pending_request_id) =>
+                    if self
+                        .start_asks
+                        .iter()
+                        .chain(&self.borrowed)
+                        .any(|ask| ask.pending_id == pending_request_id) =>
                 {
+                    counts.waiting += 1
+                }
+                Admission::Required { pending_request_id }
+                    if !self.owned.contains(&pending_request_id) =>
+                {
+                    self.borrowed.push(StartAsk {
+                        pending_id: pending_request_id,
+                        tool: bound.tool(),
+                        resource: bound.resource(),
+                    });
                     counts.waiting += 1
                 }
                 Admission::Required { pending_request_id } => {
@@ -547,6 +560,7 @@ impl CliOpService {
     fn retire_all(&mut self, reason: &str) {
         let entries = std::mem::take(&mut self.entries);
         self.retire_asks(entries, reason);
+        self.borrowed.clear();
         let starts = std::mem::take(&mut self.start_asks);
         if starts.is_empty() {
             return;
@@ -713,10 +727,10 @@ impl CliOpService {
         let admitted = self
             .prepare(who, env, operation_id, values)
             .map_err(|(c, m)| fail(c, m))?;
-        let (tool, resource) = (admitted.bound.tool(), admitted.bound.resource());
+        let resource = admitted.bound.resource();
         // The person is already being asked about this operation: wait on
         // that ask rather than file a second one beside it.
-        if let Some(pending_id) = self.open_start_ask(who, env, tool, &resource) {
+        if let Some(pending_id) = self.open_start_ask(who, env, &admitted.bound) {
             log::info!(
                 "cli_ops: request={request_id} operation={operation_id} waits on its start ask pending={pending_id}",
                 request_id = crate::host::guest_text::shown(request_id),
@@ -796,24 +810,54 @@ impl CliOpService {
         }
     }
 
-    /// The undecided start ask for this exact request, if this service filed one.
+    /// The undecided start ask for `bound`, filed by this service or borrowed
+    /// from another instance on this pane id. A standing answer given since
+    /// (in a sibling pane, say) wins: the start ask's own request is admitted
+    /// again, and on `Proceed` the ask is retired if owned and `None` lets
+    /// the call admit itself. That admission reads grants only.
     fn open_start_ask(
-        &self,
+        &mut self,
         who: &PaneIdentity,
         env: &Env<'_>,
-        tool: &str,
-        resource: &str,
+        bound: &Bound,
     ) -> Option<String> {
-        let records = env.monitor.records_for(&principal(who));
-        self.start_asks
+        let (tool, resource) = (bound.tool(), bound.resource());
+        let pending_id = {
+            let records = env.monitor.records_for(&principal(who));
+            self.start_asks
+                .iter()
+                .chain(&self.borrowed)
+                .find(|ask| {
+                    ask.tool == tool
+                        && ask.resource == resource
+                        && records.pending_id(&ask.pending_id).is_some()
+                        && records.decision(&ask.pending_id).is_none()
+                })
+                .map(|ask| ask.pending_id.clone())?
+        };
+        let probe = format!("cliop_start_{}", uuid::Uuid::new_v4().simple());
+        if !matches!(
+            self.admit(who, env, &probe, bound, &Map::new()),
+            Admission::Proceed { .. }
+        ) {
+            return Some(pending_id);
+        }
+        log::info!(
+            "cli_ops: plugin={} operation={} is already allowed; its start ask pending={pending_id} gives way",
+            crate::host::guest_text::shown(&who.plugin_id),
+            crate::host::guest_text::shown(&bound.decl.id)
+        );
+        self.borrowed.retain(|ask| ask.pending_id != pending_id);
+        if let Some(index) = self
+            .start_asks
             .iter()
-            .find(|ask| {
-                ask.tool == tool
-                    && ask.resource == resource
-                    && records.pending_id(&ask.pending_id).is_some()
-                    && records.decision(&ask.pending_id).is_none()
-            })
-            .map(|ask| ask.pending_id.clone())
+            .position(|ask| ask.pending_id == pending_id)
+        {
+            self.start_asks.remove(index);
+            start_ask_ids().remove(&pending_id);
+            self.retire_owned(vec![pending_id], "start", "already allowed");
+        }
+        None
     }
 
     /// [`Self::admit`], owning the ask when it is a new one. An ask that was
