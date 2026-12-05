@@ -191,7 +191,8 @@ Removal deletes recorded integrations and validated package generations and
 retains user data by default. It applies the prune's rule to `generations`:
 links, other channels' packages and anything that does not validate stay, and
 it names each item it left in place. Once it starts removing it runs to the
-end, so no receipt names a deleted generation. Interactive uninstall offers a data-deletion choice;
+end, so no receipt names a deleted generation. An owned item it could not
+remove makes the command fail, naming each path to delete before reinstalling. Interactive uninstall offers a data-deletion choice;
 `uninstall --delete-data --yes` explicitly deletes the selected channel's profile
 and its permission seal, audit tip and Needs you journal tip from the OS credential
 store. `--keep-data` skips that choice. The flags are mutually exclusive.

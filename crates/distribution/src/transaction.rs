@@ -1832,11 +1832,12 @@ fn remove_path_registration(receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-/// Remove the managed installation. Returns what was left in place: entries in
+/// Remove the managed installation. Returns what was kept by rule: entries in
 /// `generations` that are not this channel's packages (logged and kept, as
-/// the prune keeps them) and anything whose removal failed. Once removal has
-/// started it runs to the end, so the receipt never outlives the generations
-/// it names.
+/// the prune keeps them). Once removal has started it runs to the end, so the
+/// receipt never outlives the generations it names; if anything then failed
+/// to go, the result is an error naming each path, since with no receipt a
+/// reinstall refuses those paths as unowned.
 pub fn uninstall(root: &Path) -> Result<Vec<PathBuf>> {
     uninstall_in(root, &default_root()?)
 }
@@ -1866,10 +1867,18 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
         );
         left.push(path.to_path_buf());
     };
+    let mut failed = Vec::new();
+    let mut fail = |path: &Path, error: &dyn std::fmt::Display| {
+        log::error!(
+            "distribution: uninstall could not remove {}: {error}",
+            path.display()
+        );
+        failed.push(format!("  {}: {error}", path.display()));
+    };
     #[cfg(unix)]
     if let Err(error) = remove_path_registration(&receipt) {
         for edit in &receipt.path_edits {
-            keep(&edit.path, &error);
+            fail(&edit.path, &error);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1885,7 +1894,7 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     }
     for owned in &receipt.integrations {
         if let Err(error) = remove_owned(owned) {
-            keep(&owned.path, &error);
+            fail(&owned.path, &error);
         }
     }
     // The prune's rule: only real directories that are this channel's
@@ -1902,7 +1911,7 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
                 match prunable(&entry, &real.join(entry.file_name()), &receipt.channel) {
                     Ok(true) => {
                         if let Err(error) = fs::remove_dir_all(&path) {
-                            keep(&path, &error);
+                            fail(&path, &error);
                         }
                     }
                     Ok(false) => keep(&path, &"not a package of this channel"),
@@ -1911,17 +1920,17 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => keep(&generations, &error),
+        Err(error) => fail(&generations, &error),
     }
     // Activation backups can contain old shell configuration and receipts.
     // They are installer-owned scratch, not retained user profile data.
     match fs::remove_dir_all(root.join("transaction")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => keep(&root.join("transaction"), &error),
+        Err(error) => fail(&root.join("transaction"), &error),
     }
     if let Err(error) = remove_if_present(&root.join(RECEIPT)) {
-        keep(&root.join(RECEIPT), &error);
+        fail(&root.join(RECEIPT), &error);
     }
     for shell in ["zsh", "bash", "fish"] {
         let _ = fs::remove_dir(root.join("completions").join(shell));
@@ -1932,11 +1941,22 @@ fn uninstall_in(root: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     let _ = fs::remove_file(root.join("install.lock"));
     let _ = fs::remove_dir(root);
     log::info!(
-        "distribution: removed managed channel={} root={}; user data retained; {} items left in place",
+        "distribution: removed managed channel={} root={}; user data retained; {} items left in place, {} failed",
         receipt.channel,
         root.display(),
-        left.len()
+        left.len(),
+        failed.len()
     );
+    if !failed.is_empty() {
+        let kept = left_in_place_notice(&left)
+            .map(|notice| format!("\n{notice}"))
+            .unwrap_or_default();
+        return Err(Error::Invalid(format!(
+            "Could not remove {} items; delete these before reinstalling:\n{}{kept}",
+            failed.len(),
+            failed.join("\n")
+        )));
+    }
     Ok(left)
 }
 
@@ -1945,7 +1965,7 @@ pub fn left_in_place_notice(left: &[PathBuf]) -> Option<String> {
     (!left.is_empty()).then(|| {
         let paths: Vec<String> = left.iter().map(|p| format!("  {}", p.display())).collect();
         format!(
-            "Left {} items in place (not this installation's, or not removable):\n{}",
+            "Left {} items in place (not this installation's):\n{}",
             left.len(),
             paths.join("\n")
         )
@@ -3538,6 +3558,34 @@ mod tests {
                 .unwrap()
                 .contains(&broken.display().to_string())
         );
+    }
+
+    /// Stint 2048: an owned item that cannot be removed makes uninstall fail
+    /// with its path, after finishing everything else; items kept by rule
+    /// alone still succeed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_bundle_removal_fails_uninstall_and_names_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = PruneFixture::new();
+        let receipt = fixture.install("one");
+        let beta = fixture.package_in(&fixture.generations(), "beta-build", "beta");
+        let applications = fixture.options().applications_dir;
+        let bundle = applications.join(PRUNE_APP);
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = uninstall_in(&fixture.root, &fixture.places.home);
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Could not remove 1 items; delete these before reinstalling"),
+            "{error}"
+        );
+        assert!(error.contains(&bundle.display().to_string()), "{error}");
+        assert!(error.contains(&beta.root.display().to_string()), "{error}");
+        assert!(bundle.exists());
+        // Everything else still went, receipt last.
+        assert!(!receipt.active.path.exists());
+        assert!(read_receipt(&fixture.root).unwrap().is_none());
     }
 
     /// Stint 2048: another channel's package in `generations` survives
