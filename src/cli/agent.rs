@@ -3436,7 +3436,14 @@ pub fn agent_hook_install_cli(claude_code: bool, codex: bool, pi: bool) -> i32 {
     // reason: the path in the agent's global config survives uninstalling
     // whichever channel happened to run install last.
     let script_path = match write_agent_state_script("plexi") {
-        Ok(path) => path,
+        Ok(ManagedHook::Ready(path)) => path,
+        Ok(ManagedHook::PreservedUnmanaged(path)) => {
+            eprintln!(
+                "error: cannot register unmanaged hook script {}",
+                path.display()
+            );
+            return 1;
+        }
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
@@ -3479,10 +3486,9 @@ pub fn agent_hook_uninstall_cli(claude_code: bool, codex: bool, pi: bool) -> i32
     status
 }
 
-fn write_agent_state_script(binary: &str) -> Result<PathBuf, String> {
+fn write_agent_state_script(binary: &str) -> Result<ManagedHook, String> {
     let path = shared_hooks_dir().join(PLEXI_AGENT_STATE_SCRIPT);
-    publish_managed_claude_hook(&path, &agent_state_script(binary), script_generator, true)?;
-    Ok(path)
+    publish_managed_claude_hook(path, &agent_state_script(binary), script_generator, true)
 }
 
 fn shared_hooks_dir() -> PathBuf {
@@ -3493,7 +3499,7 @@ fn shared_hooks_dir() -> PathBuf {
 pub(crate) fn refresh_shared_claude_hooks() {
     for result in [
         write_agent_state_script("plexi"),
-        write_claude_state_settings(&shared_hooks_dir()),
+        write_claude_state_settings(shared_hooks_dir().join(PLEXI_CLAUDE_SETTINGS)),
     ] {
         if let Err(error) = result {
             log::error!("host_startup: could not refresh shared Claude hook: {error}");
@@ -3512,14 +3518,20 @@ fn lock_hook_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ManagedHook {
+    Ready(PathBuf),
+    PreservedUnmanaged(PathBuf),
+}
+
 /// Serialize the read and atomic publish across channel hosts and installers.
 /// An ownership check returns zero for recognized files predating the marker.
 fn publish_managed_claude_hook(
-    path: &Path,
+    path: PathBuf,
     content: &str,
-    generator: fn(&str) -> Option<u64>,
+    generator: impl FnOnce(&str) -> Option<u64>,
     executable: bool,
-) -> Result<(), String> {
+) -> Result<ManagedHook, String> {
     use std::io::Write;
     let hooks_dir = path
         .parent()
@@ -3529,28 +3541,28 @@ fn publish_managed_claude_hook(
     let lock_path = hooks_dir.join(".claude-hooks.lock");
     let _lock = lock_hook_file(&lock_path)
         .map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
-    let exists = match std::fs::symlink_metadata(path) {
+    let exists = match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if !meta.is_file() {
                 log::warn!("agent_hook: leaving unmanaged hook {}", path.display());
-                return Ok(());
+                return Ok(ManagedHook::PreservedUnmanaged(path));
             }
-            let bytes = std::fs::read(path)
+            let bytes = std::fs::read(&path)
                 .map_err(|e| format!("could not read hook {}: {e}", path.display()))?;
             let existing = std::str::from_utf8(&bytes).ok();
             let Some(revision) = existing.and_then(generator) else {
                 log::warn!("agent_hook: leaving unmanaged hook {}", path.display());
-                return Ok(());
+                return Ok(ManagedHook::PreservedUnmanaged(path));
             };
             if revision > CLAUDE_HOOK_GENERATOR {
                 log::info!(
                     "agent_hook: keeping {} from newer generator {revision} (this build: {CLAUDE_HOOK_GENERATOR})",
                     path.display(),
                 );
-                return Ok(());
+                return Ok(ManagedHook::Ready(path));
             }
             if existing == Some(content) {
-                return Ok(());
+                return Ok(ManagedHook::Ready(path));
             }
             true
         }
@@ -3571,13 +3583,13 @@ fn publish_managed_claude_hook(
             .map_err(|e| format!("could not chmod hook script {}: {e}", path.display()))?;
     }
     if exists {
-        staged.persist(path)
+        staged.persist(&path)
     } else {
-        staged.persist_noclobber(path)
+        staged.persist_noclobber(&path)
     }
     .map_err(|e| format!("could not publish hook {}: {e}", path.display()))?;
     log::info!("agent_hook: refreshed managed hook {}", path.display());
-    Ok(())
+    Ok(ManagedHook::Ready(path))
 }
 
 fn script_generator(content: &str) -> Option<u64> {
@@ -3592,12 +3604,19 @@ fn script_generator(content: &str) -> Option<u64> {
             || body == unmarked_body.replacen("[ -t 0 ] || cat", "cat", 1))
         .then_some(0);
     }
-    // Pre-native Plexi wrappers parse the event with jq, then invoke the
-    // old report interface using an argument array.
+    // Pre-native releases used current_exe() before switching to the shared
+    // shim. Both forms ended with the same report invocation.
+    let invocation = body.strip_suffix("\nexit 0\n")?.lines().next_back()?;
+    let binary = invocation
+        .strip_prefix(r#"PLEXI_AGENT_EVENT="$EVENT" "#)
+        .unwrap_or(invocation)
+        .strip_prefix('"')?
+        .strip_suffix(r#"" "${ARGS[@]}" >/dev/null 2>&1 || true"#)?;
     (shebang == "#!/usr/bin/env bash"
+        && body.starts_with("set -euo pipefail\n")
         && body.contains("EVENT=$(jq -r '.hook_event_name // empty'")
         && body.contains(r#"ARGS=(agent report --state "$STATE" --agent "$AGENT_NAME")"#)
-        && body.contains(r#""plexi" "${ARGS[@]}" >/dev/null 2>&1 || true"#))
+        && (binary == "plexi" || (Path::new(binary).is_absolute() && !binary.contains('"'))))
     .then_some(0)
 }
 
@@ -3882,15 +3901,40 @@ fn settings_generator(content: &str) -> Option<u64> {
         .then_some(0)
 }
 
-fn write_claude_state_settings(hooks_dir: &Path) -> Result<PathBuf, String> {
-    let path = hooks_dir.join(PLEXI_CLAUDE_SETTINGS);
+fn write_claude_state_settings(path: PathBuf) -> Result<ManagedHook, String> {
     publish_managed_claude_hook(
-        &path,
+        path,
         &claude_state_settings_json(),
         settings_generator,
         false,
-    )?;
-    Ok(path)
+    )
+}
+
+fn claude_launch_settings(hooks_dir: &Path) -> Result<PathBuf, String> {
+    if let ManagedHook::Ready(path) =
+        write_claude_state_settings(hooks_dir.join(PLEXI_CLAUDE_SETTINGS))?
+    {
+        return Ok(path);
+    }
+
+    // Share a fallback across launches of this generator. Require the exact
+    // generated settings at that path before giving it to Claude.
+    let fallback = hooks_dir.join(format!(
+        "plexi-claude-settings-generated-{CLAUDE_HOOK_GENERATOR}.json"
+    ));
+    let settings = claude_state_settings_json();
+    match publish_managed_claude_hook(
+        fallback,
+        &settings,
+        |existing| (existing == settings).then_some(CLAUDE_HOOK_GENERATOR),
+        false,
+    )? {
+        ManagedHook::Ready(path) => Ok(path),
+        ManagedHook::PreservedUnmanaged(path) => Err(format!(
+            "cannot use unmanaged Claude settings {}",
+            path.display()
+        )),
+    }
 }
 
 fn claude_question_hook_entry(event: &str) -> serde_json::Value {
@@ -3985,7 +4029,7 @@ pub(crate) fn bind_saved_claude_memory(
 pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> String {
     let hooks_dir = shared_hooks_dir();
     let result = match adapter.harness {
-        AgentHarness::Claude => write_claude_state_settings(&hooks_dir).map(|path| {
+        AgentHarness::Claude => claude_launch_settings(&hooks_dir).map(|path| {
             vec![
                 "--settings".to_string(),
                 shell_quote_arg(&path.to_string_lossy()),
@@ -4935,7 +4979,11 @@ mod agent_tests {
         let _shared_guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
         let _profile_guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
 
-        let script_path = super::write_agent_state_script("plexi").unwrap();
+        let super::ManagedHook::Ready(script_path) =
+            super::write_agent_state_script("plexi").unwrap()
+        else {
+            panic!("expected a managed script");
+        };
 
         assert_eq!(
             script_path,
@@ -5099,10 +5147,12 @@ mod agent_tests {
         fs::write(
             &script,
             r#"#!/usr/bin/env bash
+set -euo pipefail
 INPUT=$(cat)
 EVENT=$(jq -r '.hook_event_name // empty' <<< "$INPUT" 2>/dev/null || true)
 ARGS=(agent report --state "$STATE" --agent "$AGENT_NAME")
 PLEXI_AGENT_EVENT="$EVENT" "plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
+exit 0
 "#,
         )
         .unwrap();
@@ -5140,6 +5190,138 @@ PLEXI_AGENT_EVENT="$EVENT" "plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
     }
 
     #[test]
+    fn startup_refreshes_released_claude_hook_with_absolute_binary() {
+        let shared = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        // Ownership-relevant lines from the v0.1.17 installer.
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${PLEXI_SOCKET:-}" ] || [ -z "${PLEXI_PANE_ID:-}" ]; then
+    exit 0
+fi
+INPUT=$(cat)
+EVENT=$(jq -r '.hook_event_name // empty' <<< "$INPUT" 2>/dev/null || true)
+AGENT_NAME="${PLEXI_AGENT_NAME:-claude-code}"
+ARGS=(agent report --state "$STATE" --agent "$AGENT_NAME")
+[ -n "$SESSION_ID" ] && ARGS+=(--session-id "$SESSION_ID")
+[ -n "$DETAIL" ] && ARGS+=(--detail "$DETAIL")
+"/Applications/Plexi.app/Contents/MacOS/Plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
+exit 0
+"#,
+        )
+        .unwrap();
+
+        super::refresh_shared_claude_hooks();
+
+        assert_eq!(
+            fs::read_to_string(script).unwrap(),
+            super::agent_state_script("plexi")
+        );
+    }
+
+    fn assert_claude_launch_uses_generated_settings(shared: &std::path::Path) {
+        let _guard = crate::config::set_test_shared_dir(shared.to_path_buf());
+        let original = shared.join("hooks").join(super::PLEXI_CLAUDE_SETTINGS);
+        let command = super::with_auto_state_hooks(
+            super::AgentHarness::Claude.adapter(),
+            "claude --model x 'task'".into(),
+        );
+        let path = command
+            .strip_prefix("claude --settings ")
+            .and_then(|rest| rest.strip_suffix(" --model x 'task'"))
+            .unwrap_or_else(|| panic!("missing launch settings in {command}"));
+        let path = std::path::Path::new(path.trim_matches('\''));
+        assert_ne!(path, original, "{command}");
+        assert!(!fs::symlink_metadata(path).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            super::claude_state_settings_json()
+        );
+    }
+
+    #[test]
+    fn claude_launch_preserves_unmanaged_settings_and_uses_generated_settings() {
+        let shared = tempfile::tempdir().unwrap();
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let settings = hooks.join(super::PLEXI_CLAUDE_SETTINGS);
+        let custom =
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo custom"}]}]}}"#;
+        fs::write(&settings, custom).unwrap();
+
+        assert_claude_launch_uses_generated_settings(shared.path());
+
+        assert_eq!(fs::read_to_string(settings).unwrap(), custom);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_launch_preserves_settings_symlink_and_uses_generated_settings() {
+        let shared = tempfile::tempdir().unwrap();
+        let hooks = shared.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let settings = hooks.join(super::PLEXI_CLAUDE_SETTINGS);
+        let target = shared.path().join("user-settings.json");
+        let custom = r#"{"hooks":{}}"#;
+        fs::write(&target, custom).unwrap();
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+
+        assert_claude_launch_uses_generated_settings(shared.path());
+
+        assert_eq!(fs::read_link(settings).unwrap(), target);
+        assert_eq!(fs::read_to_string(target).unwrap(), custom);
+    }
+
+    #[test]
+    fn claude_hook_install_reports_unmanaged_script_conflict() {
+        const CHILD: &str = "PLEXI_TEST_CLAUDE_HOOK_INSTALL_HOME";
+        if let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) {
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(
+                super::claude_settings_path(),
+                home.join(".claude/settings.json")
+            );
+            assert_eq!(super::agent_hook_install_cli(true, false, false), 1);
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let hooks = home.path().join("shared/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join(super::PLEXI_AGENT_STATE_SCRIPT);
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::agent::agent_tests::claude_hook_install_reports_unmanaged_script_conflict",
+                "--nocapture",
+            ])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = crate::app::registry::wait_for_home_lookup_test(child);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{stderr}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(stderr.contains("unmanaged"), "{stderr}");
+        assert!(stderr.contains(script.to_str().unwrap()), "{stderr}");
+        assert_eq!(fs::read_to_string(script).unwrap(), "#!/bin/sh\nexit 0\n");
+        assert!(!home.path().join(".claude/settings.json").exists());
+    }
+
+    #[test]
     fn shared_claude_hook_writers_keep_newer_generators() {
         let shared = tempfile::tempdir().unwrap();
         let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
@@ -5162,7 +5344,10 @@ PLEXI_AGENT_EVENT="$EVENT" "plexi" "${ARGS[@]}" >/dev/null 2>&1 || true
         assert_eq!(fs::read_to_string(&script).unwrap(), newer_script);
         assert_eq!(fs::read_to_string(&settings).unwrap(), newer_settings);
 
-        assert_eq!(super::write_agent_state_script("plexi").unwrap(), script);
+        assert_eq!(
+            super::write_agent_state_script("plexi").unwrap(),
+            super::ManagedHook::Ready(script.clone())
+        );
         assert_eq!(fs::read_to_string(&script).unwrap(), newer_script);
         let command = super::with_auto_state_hooks(
             super::AgentHarness::Claude.adapter(),
