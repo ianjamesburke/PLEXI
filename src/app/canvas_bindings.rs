@@ -315,7 +315,7 @@ impl PlexiApp {
     /// workspace root. `None` when the sender is no view pane.
     ///
     /// A builtin view acting on the person's own input (`origin` is `Human`,
-    /// stamped by the host) is judged by containment and folder secrets alone;
+    /// stamped by the host) is judged by containment alone;
     /// injected input keeps every context rule (stint 1979).
     pub(super) fn artifact_scope(
         &self,
@@ -343,7 +343,7 @@ impl PlexiApp {
     }
 
     /// The context rules `resolve_artifact_target`'s containment does not
-    /// cover (nested workspaces, folder secrets), applied to a canonical
+    /// cover (nested workspaces), applied to a canonical
     /// `target` for a context-judged sender, the same check `file.open` runs.
     pub(super) fn artifact_scope_admits(
         &self,
@@ -820,8 +820,7 @@ pub(super) enum ArtifactScope {
     /// The sender's canonical context authority root, plus `file.open`'s
     /// nested-scope rules.
     Context(std::path::PathBuf),
-    /// The same root, for the person's own real-input open: containment and
-    /// folder secrets only, not the nested-workspace rules (stint 1979).
+    /// The person's own real-input open checks containment (stint 1979).
     PersonContext(std::path::PathBuf),
     /// A plugin view's own workspace root.
     Workspace(std::path::PathBuf),

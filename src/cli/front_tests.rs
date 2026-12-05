@@ -239,7 +239,7 @@ fn display_requests_waive_run_requirements_where_they_appear() {
     // Help beats version when both are valid.
     assert_eq!(help_of(&["--version", "--help"]).0, Vec::<String>::new());
     // A missing option value is still a usage error on display.
-    expect(&["secret", "set", "A", "--folder", "--help"], "grammar");
+    expect(&["secret", "set", "A", "--alias", "--help"], "grammar");
 }
 
 /// Round 4 P2: missing-command output lists only visible commands and names
@@ -337,26 +337,8 @@ fn experiment_admission_follows_the_captured_surface() {
         Some(crate::release::ReleaseFeature::Assistant)
     );
     assert_eq!(help::admission(&run.surface, |_| true), None);
-    let folder = run_of(&["secret", "set", "A", "--folder", "."]);
-    assert_eq!(
-        help::admission(&folder.surface, |_| false),
-        Some(crate::release::ReleaseFeature::FolderSecrets)
-    );
     let host_route = run_of(&["agent", "start", "x"]);
     assert_eq!(help::admission(&host_route.surface, |_| false), None);
-}
-
-/// `scripts/secret-inventory-e2e.py` needs the example and the experiment
-/// hint on the missing `--folder` value, whatever the profile enables.
-#[test]
-fn a_missing_experiment_value_carries_static_guidance() {
-    let text = error_text(&["secret", "set", "DEMO_TOKEN", "--folder"]);
-    assert!(text.contains("--folder ."), "{text}");
-    assert!(text.contains("Usage:"), "{text}");
-    assert!(
-        text.contains(&format!("{BIN} experiments enable folder_secrets")),
-        "{text}"
-    );
 }
 
 /// Removing `--profile` or a display request never hands a token to another
@@ -406,7 +388,7 @@ fn removal_never_rebinds_a_value() {
     );
     // A required value cannot be skipped by a removed token.
     expect(
-        &["secret", "set", "A", "--folder", "--profile", "t1", "."],
+        &["secret", "set", "A", "--alias", "--profile", "t1", "."],
         "grammar",
     );
 }
@@ -1032,6 +1014,12 @@ fn completions_validate_the_shell() {
 }
 
 #[test]
+fn retired_secret_folder_option_is_unknown() {
+    let text = error_text(&["secret", "set", "TOKEN", "--folder", "."]);
+    assert!(text.contains("unexpected argument '--folder'"), "{text}");
+}
+
+#[test]
 fn hidden_commands_are_never_suggested_or_completed() {
     for parts in [
         &["agent", "tem"][..],
@@ -1064,16 +1052,13 @@ fn hidden_commands_are_never_suggested_or_completed() {
 fn public_help_states_no_profile_setting_and_names_the_binary() {
     let text = render_node_help(BIN, &path(&["secret", "set"]), true).to_string();
     assert!(!text.contains("Experiment off"), "{text}");
-    assert!(
-        text.contains(&format!("{BIN} experiments enable folder_secrets")),
-        "{text}"
-    );
+    assert!(text.contains(&format!("{BIN} secret set")), "{text}");
 }
 
 #[test]
 fn a_duplicate_option_gets_no_missing_value_note() {
-    let text = error_text(&["secret", "set", "A", "--folder", ".", "--folder", "."]);
-    assert!(!text.contains("Example: --folder"), "{text}");
+    let text = error_text(&["secret", "set", "A", "--alias", "one", "--alias", "two"]);
+    assert!(!text.contains("Example: --alias"), "{text}");
     assert_eq!(text.matches("Usage:").count(), 1, "{text}");
 }
 

@@ -915,7 +915,7 @@ mod tests {
         }
     }
 
-    const ACCOUNT: &str = "plexi:folder:aa:TOKEN";
+    const ACCOUNT: &str = "plexi:user:TOKEN";
 
     fn stage_status(error: &SecretError) -> (KeychainStage, i32) {
         match error {

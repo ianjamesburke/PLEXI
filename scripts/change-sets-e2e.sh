@@ -17,7 +17,7 @@
 # Linux host startup reads the seal key from Secret Service before the notify
 # socket exists. An inherited session bus that accepts and never completes the
 # handshake makes `host start` sit until its 90s deadline. A private session
-# bus is the same arrangement the needs-you and folder-secret checks use.
+# bus is the same arrangement the needs-you checks use.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

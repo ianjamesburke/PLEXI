@@ -273,10 +273,7 @@ signature may require authorizing Plexi in Keychain Access or re-running
 `secret set NAME` with the current channel binary. Keychain authentication may
 show a system dialog; it does not always use Touch ID.
 
-Folder bindings require the `folder_secrets` experiment, which is off by
-default. Disabled bindings appear as a hidden count. Enable it with
-`plexi experiments enable folder_secrets` and restart using `plexi host restart`.
-A restart restores the saved workspace. From a pane of the host being restarted,
+`plexi host restart` restores the saved workspace. From a pane of the host being restarted,
 `--yes` confirms that the pane will close; a detached coordinator completes the
 restart. From another host or terminal, restart waits and prints the new pid and
 pane count (`--json` is supported).
@@ -374,24 +371,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 <!-- /experiment -->
 - `plexi secret`: Store and retrieve secrets (API keys, passwords, tokens)
 - `plexi secret set`: Save a secret to the platform secret store
-<!-- experiment: folder_secrets -->
-  - `plexi secret set --folder` (experiment option; see command help).
-<!-- /experiment -->
 - `plexi secret get`: Print a stored secret's value to stdout
 - `plexi secret list`: Show stored secrets
 - `plexi secret delete`: Delete a stored secret
-<!-- experiment: folder_secrets -->
-- `plexi secret rm`: Remove a folder-scoped secret
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret grant`: Ask for an allow on a folder secret
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret read`: Read a folder secret after approval in the Plexi window
-<!-- /experiment -->
-<!-- experiment: folder_secrets -->
-- `plexi secret exec`: Run a command with the environment a new terminal pane in `--cwd` receives, including folder secrets for that directory
-<!-- /experiment -->
 <!-- experiment: routines -->
 - `plexi routine`: Manage workspace routines — scheduled shell commands
 <!-- /experiment -->

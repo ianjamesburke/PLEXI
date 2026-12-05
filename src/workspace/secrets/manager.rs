@@ -1,20 +1,25 @@
 //! Shared names-only inventory and user-initiated secret mutations.
 //! Read admission and click-only approvals remain owned by the permission monitor.
-pub(crate) use super::folder::valid_env_name;
 use super::{FolderAccess, HeldFolder, NonDestructiveStore, SecretStore, WorkspaceConfig};
 use crate::broker::custody::host_process;
 use crate::broker::gate::PermissionMonitor;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return false;
+    }
+    chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SecretTarget {
     Global,
-    Workspace {
-        id: String,
-        root: PathBuf,
-    },
-    /// The canonical directory selected before admission.
-    Folder(PathBuf),
+    Workspace { id: String, root: PathBuf },
 }
 
 impl SecretTarget {
@@ -22,7 +27,6 @@ impl SecretTarget {
         match self {
             Self::Global => "global".into(),
             Self::Workspace { root, .. } => format!("workspace: {}", root.display()),
-            Self::Folder(folder) => format!("folder: {}", folder.display()),
         }
     }
 
@@ -32,16 +36,15 @@ impl SecretTarget {
             Self::Workspace { root, .. } => crate::platform::path::canonical_or_self(root)
                 .display()
                 .to_string(),
-            Self::Folder(folder) => format!("folder:{}", folder.display()),
         };
         format!("{name}@{scope}")
     }
 
     /// The key reads are granted and audited under. Inventory uses the
-    /// captured workspace root. Folder reads use the bare path.
+    /// captured workspace root.
     fn read_resource(&self, name: &str) -> String {
         match self {
-            Self::Workspace { root, .. } | Self::Folder(root) => {
+            Self::Workspace { root, .. } => {
                 format!("{name}@{}", root.display())
             }
             Self::Global => self.resource(name),
@@ -67,15 +70,6 @@ impl SecretTarget {
                         Err(HeldFolder::for_save(monitor, id, root).message(monitor))
                     }
                 }
-            }
-            Self::Folder(folder) => {
-                if !crate::release::feature_enabled(crate::release::ReleaseFeature::FolderSecrets) {
-                    return Err("Folder secrets experiment is off.".into());
-                }
-                if super::canonical_folder(folder)? != *folder {
-                    return Err("The selected folder changed. Refresh before retrying.".into());
-                }
-                Ok(super::folder::account_name(folder, name))
             }
         }
     }
@@ -142,11 +136,6 @@ pub enum SkippedSecrets {
         count: Option<usize>,
         message: String,
     },
-    ExperimentDisabled {
-        scope: String,
-        experiment: String,
-        count: usize,
-    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -185,14 +174,7 @@ pub fn secret_inventory(cwd: &Path, global_only: bool) -> Result<Vec<SecretEntry
 /// Scope selected before consent and reused by the scan after consent.
 pub(crate) struct InventoryScope {
     targets: Vec<SecretTarget>,
-    folders: Option<FolderInventoryScope>,
     skipped: Vec<SkippedSecrets>,
-}
-
-struct FolderInventoryScope {
-    cwd: PathBuf,
-    pane_root: Option<PathBuf>,
-    enabled: bool,
 }
 
 impl InventoryScope {
@@ -203,9 +185,7 @@ impl InventoryScope {
         mut skipped: Vec<SkippedSecrets>,
     ) -> Result<Self, String> {
         let mut targets = vec![SecretTarget::Global];
-        let folders = if global_only {
-            None
-        } else {
+        if !global_only {
             if let Some(SecretTarget::Workspace { id, root }) = consent_workspace_target(cwd)? {
                 if let Some(pane_root) = pane_root.filter(|pane_root| !root.starts_with(pane_root))
                 {
@@ -219,19 +199,8 @@ impl InventoryScope {
                     targets.push(SecretTarget::Workspace { id, root });
                 }
             }
-            Some(FolderInventoryScope {
-                cwd: crate::platform::path::canonical_or_self(cwd),
-                pane_root: pane_root.map(Path::to_path_buf),
-                enabled: crate::release::feature_enabled(
-                    crate::release::ReleaseFeature::FolderSecrets,
-                ),
-            })
-        };
-        Ok(Self {
-            targets,
-            folders,
-            skipped,
-        })
+        }
+        Ok(Self { targets, skipped })
     }
 
     pub(crate) fn workspace_id(&self) -> Option<&str> {
@@ -242,16 +211,11 @@ impl InventoryScope {
     }
 
     pub(crate) fn disclosure(&self) -> String {
-        let mut scopes: Vec<_> = self.targets.iter().map(SecretTarget::label).collect();
-        if let Some(folders) = &self.folders {
-            let cwd = folders.cwd.display();
-            scopes.push(if folders.enabled {
-                format!("folder: {cwd} and its ancestors")
-            } else {
-                format!("hidden folder secret count for {cwd} and its ancestors")
-            });
-        }
-        scopes.join(", ")
+        self.targets
+            .iter()
+            .map(SecretTarget::label)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -270,7 +234,6 @@ fn inventory_for_scope(
 ) -> Result<SecretInventory, String> {
     let InventoryScope {
         targets,
-        folders,
         mut skipped,
     } = scope;
     let host = host_process()?;
@@ -321,8 +284,7 @@ fn inventory_for_scope(
         let grant = permissions
             .iter()
             .filter(|row| {
-                row.resource_id.as_deref() == Some(resource.as_str())
-                    && matches!(row.tool.as_str(), "secret.read" | "secret.get")
+                row.resource_id.as_deref() == Some(resource.as_str()) && row.tool == "secret.get"
             })
             .map(|row| format!("{}: {} ({})", row.actor_id, row.kind, row.duration))
             .collect();
@@ -360,7 +322,6 @@ fn inventory_for_scope(
                     }
                 }
             }
-            SecretTarget::Folder(_) => continue,
         };
         let names;
         let accounts = match &accounts {
@@ -376,60 +337,10 @@ fn inventory_for_scope(
             }
         }
     }
-    if let Some(FolderInventoryScope {
-        cwd,
-        pane_root,
-        enabled,
-    }) = folders
-    {
-        let mut hidden = 0;
-        let bindings = if requester.is_some() {
-            let bindings = super::scan_folder_secrets(super::folder_store(&host))?;
-            // Scope was selected before consent. A folder bound since then
-            // isolates `cwd`, and the approved listing no longer covers it.
-            if pane_root
-                .as_deref()
-                .is_some_and(|root| super::binding_isolates(&bindings, root, &cwd))
-            {
-                return Err(format!(
-                    "A folder secret now isolates {} from this pane's context. Rerun the command.",
-                    cwd.display()
-                ));
-            }
-            bindings
-        } else {
-            super::list_folder_secrets(super::folder_store(&host))
-        };
-        for meta in bindings {
-            let folder = crate::platform::path::canonical_or_self(&meta.folder);
-            if cwd.starts_with(&folder)
-                && pane_root
-                    .as_deref()
-                    .is_none_or(|root| folder.starts_with(root))
-            {
-                if enabled {
-                    add(meta.name, SecretTarget::Folder(meta.folder));
-                } else {
-                    hidden += 1;
-                }
-            }
-        }
-        if hidden > 0 {
-            log::info!(
-                "secret_list: hidden folder entries count={hidden} experiment=folder_secrets"
-            );
-            skipped.push(SkippedSecrets::ExperimentDisabled {
-                scope: "folder".into(),
-                experiment: "folder_secrets".into(),
-                count: hidden,
-            });
-        }
-    }
     entries.sort_by(|a, b| {
         let rank = |target: &SecretTarget| match target {
             SecretTarget::Global => 0,
             SecretTarget::Workspace { .. } => 1,
-            SecretTarget::Folder(_) => 2,
         };
         rank(&a.target)
             .cmp(&rank(&b.target))
@@ -508,28 +419,18 @@ pub fn mutate_secret(
     let call_id = format!("secret-mutation-{}", uuid::Uuid::new_v4());
     monitor.note_secret_mutation(&call_id, &resource, operation, "requested")?;
     let result = match value {
-        Some(value) => match target {
-            SecretTarget::Folder(_) => {
-                super::folder::set_folder_account(store, &account, name, value)
+        Some(value) => store
+            .set(&account, value)
+            .map_err(|_| "Secret store write failed; value was not saved.".to_string()),
+        None => match store.delete(&account) {
+            Ok(super::DeleteOutcome::Deleted) => Ok(()),
+            Ok(super::DeleteOutcome::NoMatchReported) => Err(format!(
+                "The secret store returned no match for '{name}'. Refresh before retrying."
+            )),
+            Err(error) => {
+                log::warn!("secrets_manager: delete name={name} failed: {error}");
+                Err(format!("Secret store deletion failed: {error}"))
             }
-            _ => store
-                .set(&account, value)
-                .map_err(|_| "Secret store write failed; value was not saved.".to_string()),
-        },
-        None => match target {
-            SecretTarget::Folder(folder) => {
-                super::folder::remove_folder_account(store, &account, name, folder)
-            }
-            _ => match store.delete(&account) {
-                Ok(super::DeleteOutcome::Deleted) => Ok(()),
-                Ok(super::DeleteOutcome::NoMatchReported) => Err(format!(
-                    "The secret store returned no match for '{name}'. Refresh before retrying."
-                )),
-                Err(error) => {
-                    log::warn!("secrets_manager: delete name={name} failed: {error}");
-                    Err(format!("Secret store deletion failed: {error}"))
-                }
-            },
         },
     };
     monitor
@@ -633,15 +534,6 @@ fn parse_env(text: &str) -> Result<Vec<(String, zeroize::Zeroizing<String>)>, St
 mod tests {
     use super::*;
     use crate::workspace::secrets::{InMemoryKeychain, NonDestructiveStore};
-
-    #[test]
-    fn fresh_profile_folder_secrets_are_off() {
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().into());
-        assert!(!crate::release::feature_enabled(
-            crate::release::ReleaseFeature::FolderSecrets
-        ));
-    }
 
     #[test]
     fn audited_mutations_and_import_keep_values_out_of_audit() {
@@ -991,61 +883,6 @@ mod inventory_tests {
     }
 
     #[test]
-    fn folder_inventory_shows_read_grants_and_last_use() {
-        use crate::broker::gate::ApprovalChoice;
-        use crate::workspace::secrets::{read_folder_secret, ReadResult, SecretActor};
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().into());
-        let _experiment =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let root = tempfile::tempdir().unwrap();
-        let path = crate::platform::path::canonical_or_self(root.path());
-        let name = format!("FOLDER_INV_{}", uuid::Uuid::new_v4().simple());
-        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
-        let store = super::super::folder_store(crate::broker::custody::TEST_HOST);
-        mutate_secret(
-            store,
-            &monitor,
-            &SecretTarget::Folder(path.clone()),
-            &name,
-            Mutation::Set("folder-inventory-canary"),
-        )
-        .unwrap();
-        let actor = SecretActor::agent("folder-reader");
-        monitor.set_now_for_test(1_800_000_000);
-        let ReadResult::PermissionRequired { pending_id } =
-            read_folder_secret(&monitor, store, &actor, &name, &path).unwrap()
-        else {
-            panic!("read must ask")
-        };
-        monitor
-            .approve_pending(&pending_id, ApprovalChoice::Session)
-            .unwrap();
-        assert!(matches!(
-            read_folder_secret(&monitor, store, &actor, &name, &path).unwrap(),
-            ReadResult::Value(_)
-        ));
-        let entries = secret_inventory(&path, false).unwrap();
-        let entry = entries
-            .iter()
-            .find(|e| e.name == name && matches!(e.target, SecretTarget::Folder(_)))
-            .unwrap();
-        assert_eq!(entry.last_used, Some(1_800_000_000));
-        assert!(entry
-            .grant
-            .iter()
-            .any(|grant| grant.contains("folder-reader") && grant.contains("allow")));
-        mutate_secret(
-            store,
-            &monitor,
-            &SecretTarget::Folder(path),
-            &name,
-            Mutation::Delete,
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn scopes_json_usage_and_grants_share_the_inventory() {
         use crate::broker::gate::ApprovalChoice;
         use crate::workspace::secrets::{read_pane_secret, ReadResult, SecretActor, SecretScope};
@@ -1079,19 +916,8 @@ mod inventory_tests {
             Mutation::Set("inventory-secret-canary"),
         )
         .unwrap();
-        let _experiment =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let folder = SecretTarget::Folder(crate::platform::path::canonical_or_self(root.path()));
-        mutate_secret(
-            super::super::folder_store(crate::broker::custody::TEST_HOST),
-            &monitor,
-            &folder,
-            &name,
-            Mutation::Set("folder-canary"),
-        )
-        .unwrap();
         let entries = secret_inventory(root.path(), false).unwrap();
-        assert_eq!(entries.iter().filter(|e| e.name == name).count(), 3);
+        assert_eq!(entries.iter().filter(|e| e.name == name).count(), 2);
         assert!(entries
             .iter()
             .filter(|e| e.name == name)
@@ -1145,19 +971,6 @@ mod inventory_tests {
         assert!(json["last_used"].is_number());
         assert!(json["grant"].is_array());
         assert!(!json.to_string().contains("canary"));
-        let _disabled = crate::release::set_test_experiments(&[]);
-        assert!(!secret_inventory(root.path(), false)
-            .unwrap()
-            .iter()
-            .any(|entry| matches!(entry.target, SecretTarget::Folder(_))));
-        assert!(mutate_secret(
-            super::super::folder_store(crate::broker::custody::TEST_HOST),
-            &monitor,
-            &folder,
-            &name,
-            Mutation::Set("refused")
-        )
-        .is_err());
         mutate_secret(store, &monitor, &global, &name, Mutation::Delete).unwrap();
         mutate_secret(store, &monitor, &workspace, &name, Mutation::Delete).unwrap();
     }

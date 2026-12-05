@@ -56,15 +56,9 @@ impl SecretRequest {
                 },
                 root,
             ),
-            SecretScope::Folder { path } => (SecretTarget::Folder(path.clone()), path),
             SecretScope::Global => (SecretTarget::Global, &self.profile),
         };
-        if matches!(scope, SecretScope::Folder { .. })
-            && set.is_some_and(|(value, _)| value.0.is_empty())
-        {
-            return Err("empty value, nothing stored".into());
-        }
-        let mut input = scope.input(tool, name, self.subject.outside());
+        let mut input = scope.input(name, self.subject.outside());
         let mutation = match set {
             Some((value, Some(canonical))) => {
                 input["route_name"] = canonical.as_str().into();
@@ -119,7 +113,13 @@ impl SecretRequest {
             let _commit = monitor.commit(&approved)?;
             self.subject.current()?;
         }
-        let result = mutate_secret(scope.store(&self.host), monitor, &target, name, mutation);
+        let result = mutate_secret(
+            crate::workspace::secrets::system_store(&self.host),
+            monitor,
+            &target,
+            name,
+            mutation,
+        );
         monitor
             .note_outcome(
                 None,
@@ -135,10 +135,6 @@ impl SecretRequest {
             )
             .map_err(|_| "Could not audit the mutation outcome. Refresh before retrying.")?;
         result?;
-        let mut reply = serde_json::json!({"status":"ok", "target":target});
-        if set.is_some() && matches!(target, SecretTarget::Folder(_)) {
-            reply["backend"] = crate::workspace::secrets::backend_label().into();
-        }
-        Ok(Some(reply))
+        Ok(Some(serde_json::json!({"status":"ok", "target":target})))
     }
 }

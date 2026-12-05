@@ -3494,9 +3494,7 @@ impl PlexiApp {
             .find_ancestor_tabs(tile)
             .map_or(tile, |(tabs, _)| tabs);
         let context = self.pane_context_env_for_window(win_idx);
-        // A user command runs the workspace's command, not a shell for its
-        // folder: no folder secrets.
-        let launch = self.terminal_launch_with(
+        let launch = self.terminal_launch(
             source,
             context,
             ws_root,
@@ -3504,7 +3502,6 @@ impl PlexiApp {
                 command: shell_cmd.to_string(),
                 close_on_exit: false,
             }),
-            false,
         );
         self.spawn_terminal_pane_at(
             crate::pane_ops::create::SplitPlacement {

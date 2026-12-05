@@ -106,8 +106,6 @@ pub(crate) enum ScopeDenial {
     /// The path belongs to a workspace nested under the pane's root: another
     /// context, a workspace config or an agents directory is rooted there.
     NestedWorkspace(std::path::PathBuf),
-    /// A folder secret bound below the pane's root isolates the path.
-    FolderSecret,
 }
 
 impl std::fmt::Display for ScopeDenial {
@@ -119,49 +117,18 @@ impl std::fmt::Display for ScopeDenial {
                 "belongs to the nested workspace {}, outside the calling pane's authority",
                 root.display()
             ),
-            Self::FolderSecret => f.write_str(
-                "is under a folder with its own secrets, outside the calling pane's authority",
-            ),
         }
     }
 }
 
-/// Check 4 of [`PlexiApp::scope_may_access`]: a folder secret bound below
-/// `pane_root` and above `target_path` isolates that subtree. Reads the
-/// indexed bindings. Secret inventory scans the store on its worker instead.
-pub(crate) fn nested_folder_secret_shadows(
-    pane_root: &std::path::Path,
-    target_path: &std::path::Path,
-) -> bool {
-    let target = crate::platform::path::canonical_or_self(target_path);
-    if target == pane_root {
-        return false;
-    }
-    let host = match crate::broker::custody::host_process() {
-        Ok(host) => host,
-        Err(error) => {
-            log::warn!("context scope: {error}");
-            return true;
-        }
-    };
-    let bindings = crate::workspace::secrets::list_folder_secrets(
-        crate::workspace::secrets::folder_store(&host),
-    );
-    crate::workspace::secrets::binding_isolates(&bindings, pane_root, &target)
-}
-
-/// What stops the person's own real-input open of `target` under
-/// `pane_root`: leaving the root, or a folder secret that isolates it. The
-/// nested-context and nested-workspace rules of `scope_denial` do not apply
-/// to a person (stint 1979).
+/// Containment for a person's own real-input open. Pane callers also pass
+/// the nested-context and nested-workspace checks in `scope_denial`.
 pub(crate) fn person_open_denial(
     pane_root: &std::path::Path,
     target: &std::path::Path,
 ) -> Option<ScopeDenial> {
-    if !crate::platform::path::canonical_or_self(target).starts_with(pane_root) {
-        return Some(ScopeDenial::OutsideRoot);
-    }
-    nested_folder_secret_shadows(pane_root, target).then_some(ScopeDenial::FolderSecret)
+    (!crate::platform::path::canonical_or_self(target).starts_with(pane_root))
+        .then_some(ScopeDenial::OutsideRoot)
 }
 
 /// Build a shell command string from an args list for passing to `zsh -c <cmd>`.
@@ -996,11 +963,7 @@ pub(crate) fn handle_socket_line_in(
                 | plexi_protocol::HostRequest::OpenrouterSecretStatus { response_file, .. }
                 | plexi_protocol::HostRequest::SecretSet { response_file, .. }
                 | plexi_protocol::HostRequest::SecretDelete { response_file, .. }
-                | plexi_protocol::HostRequest::FolderSecretExec { response_file, .. }
-                | plexi_protocol::HostRequest::RunSecrets { response_file, .. }
-                | plexi_protocol::HostRequest::FolderSecretRead { response_file, .. }
-                | plexi_protocol::HostRequest::FolderSecretSet { response_file, .. }
-                | plexi_protocol::HostRequest::FolderSecretRm { response_file, .. } => {
+                | plexi_protocol::HostRequest::RunSecrets { response_file, .. } => {
                     Some((response_file, SECRET_STREAM))
                 }
                 plexi_protocol::HostRequest::NeedsYouApi { op, response_file, .. }
@@ -2697,29 +2660,6 @@ impl PlexiApp {
     /// Why [`Self::scope_may_access`] refuses `target_path`, or `None` when
     /// the pane reaches it.
     pub(crate) fn scope_denial(
-        &self,
-        pane_root: &std::path::Path,
-        target_path: &std::path::Path,
-    ) -> Option<ScopeDenial> {
-        self.scope_denial_by_config(pane_root, target_path)
-            .or_else(|| {
-                nested_folder_secret_shadows(pane_root, target_path)
-                    .then_some(ScopeDenial::FolderSecret)
-            })
-    }
-
-    /// [`Self::scope_may_access`] without the folder-secret check, which
-    /// enumerates the store. Secret inventory settles that check on a worker.
-    pub(crate) fn scope_may_access_by_config(
-        &self,
-        pane_root: &std::path::Path,
-        target_path: &std::path::Path,
-    ) -> bool {
-        self.scope_denial_by_config(pane_root, target_path)
-            .is_none()
-    }
-
-    fn scope_denial_by_config(
         &self,
         pane_root: &std::path::Path,
         target_path: &std::path::Path,

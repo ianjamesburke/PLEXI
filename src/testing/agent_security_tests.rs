@@ -91,10 +91,8 @@ fn secret_get_without_pane_ancestry_asks_as_external() {
 }
 
 #[test]
-fn agent_pane_env_carries_no_workspace_or_folder_secrets() {
+fn agent_pane_env_carries_no_workspace_secrets() {
     let mut h = HostHarness::new();
-    let _enabled =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     let root = h.workspace_root();
     write_workspace(&root, "ws-0788-env", &["INJECTED_0788"]);
     crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
@@ -103,13 +101,6 @@ fn agent_pane_env_carries_no_workspace_or_folder_secrets() {
             "workspace-env-canary-0788",
         )
         .unwrap();
-    crate::workspace::secrets::set_folder_secret(
-        crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-        "FOLDER_0788",
-        &root,
-        "folder-env-canary-0788",
-    )
-    .unwrap();
 
     let mut settings = |agent_pane: bool| {
         let context_env = crate::pane_ops::create::PaneContextEnv {
@@ -135,10 +126,6 @@ fn agent_pane_env_carries_no_workspace_or_folder_secrets() {
     assert_eq!(
         human.get("INJECTED_0788").map(String::as_str),
         Some("workspace-env-canary-0788")
-    );
-    assert_eq!(
-        human.get("FOLDER_0788").map(String::as_str),
-        Some("folder-env-canary-0788")
     );
 
     let agent = settings(true);
@@ -359,8 +346,6 @@ fn permissions_caller_is_derived_from_the_peer_not_the_wire() {
 
 #[test]
 fn caller_context_is_answered_from_the_verified_peer() {
-    use crate::workspace::secrets::{folder_store, remove_folder_secret, set_folder_secret};
-
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     let pid = h.terminal_backend(pane).child_pid();
@@ -391,13 +376,6 @@ fn caller_context_is_answered_from_the_verified_peer() {
         before.get("workspace_error"),
         Some(&serde_json::Value::Null)
     );
-    set_folder_secret(folder_store(crate::broker::custody::TEST_HOST), "NESTED", &nested, "fixture").unwrap();
-    let bound = ask(&mut h, &[pid], &nested, "ctx-bound.json");
-    assert!(bound["workspace_error"]
-        .as_str()
-        .unwrap()
-        .starts_with("permission_denied:"));
-    remove_folder_secret(folder_store(crate::broker::custody::TEST_HOST), "NESTED", &nested).unwrap();
 
     let outside = ask(&mut h, &[999_999], root.parent().unwrap(), "ctx-out.json");
     assert!(outside["workspace_error"].is_null());
@@ -737,32 +715,21 @@ fn raw_set_permission_socket_line_writes_no_grant() {
 /// Stint 1666: a routine saved while routines still received secrets (a
 /// `HostSystem` grant recording secret eligibility, as alpha saved it)
 /// restores without them. A desktop terminal saved beside it in the same
-/// directory is the control and still receives its workspace-injected and
-/// its folder secret after the restart.
+/// directory is the control and still receives its workspace-injected secret.
 #[test]
 fn restored_routine_grant_drops_its_saved_secret_eligibility() {
     use crate::broker::pane_authority::{Provenance, SavedPaneAuthority, SecretEligibility};
     use std::collections::HashMap;
-    let _features =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     let profile = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let root = crate::platform::path::canonical_or_self(tmp.path());
     let (injected, injected_value) = ("API_KEY_1666", "workspace-1666-canary");
-    let (folder, folder_value) = ("PLEXI_FOLDER_1666_RESTORE", "folder-1666-canary");
     let (desktop, routine) = {
         let mut h = HostHarness::from_profile_dir(profile.path());
         write_workspace(&root, "ws-1666", &[injected]);
         crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
             .set(&format!("plexi:ws-1666:{injected}"), injected_value)
             .unwrap();
-        crate::workspace::secrets::set_folder_secret(
-            crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-            folder,
-            &root,
-            folder_value,
-        )
-        .unwrap();
         let view = h.add_test_pane();
         h.focus_pane(view);
         h.app.set_context_root(root.clone(), None);
@@ -805,8 +772,6 @@ fn restored_routine_grant_drops_its_saved_secret_eligibility() {
     saved.grant.secrets = SecretEligibility {
         workspace_terminal_env: true,
         workspace_root: None,
-        folder: true,
-        directory: Some(root.clone()),
     };
     pane.authority = Some(serde_json::to_value(&saved).unwrap());
     ws.save_to(profile.path()).expect("rewrite save");
@@ -834,19 +799,10 @@ fn restored_routine_grant_drops_its_saved_secret_eligibility() {
         Some(injected_value),
         "control: workspace-injected secret"
     );
-    assert_eq!(
-        control.get(folder).map(String::as_str),
-        Some(folder_value),
-        "control: folder secret"
-    );
     let restored = envs.get(&routine).expect("routine restored");
     assert!(
         !restored.contains_key(injected),
         "routine: workspace-injected secret arrived"
-    );
-    assert!(
-        !restored.contains_key(folder),
-        "routine: folder secret arrived"
     );
     let grant = h
         .app

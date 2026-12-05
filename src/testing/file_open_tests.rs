@@ -1623,7 +1623,6 @@ fn a_builtin_placement_failure_reaches_file_open_with_its_reason() {
 /// input and every other caller keep the full scope check.
 mod person_open {
     use super::*;
-    use crate::workspace::secrets;
 
     struct Fixture {
         h: HostHarness,
@@ -1751,24 +1750,5 @@ mod person_open {
         f.h.app.wait_for_file_opens_for_test();
         assert_eq!(editors(&f.h), before);
         assert!(f.root.is_dir());
-    }
-
-    #[test]
-    fn a_real_open_under_a_nested_folder_secret_is_still_refused() {
-        let _on =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
-        let mut f = fixture();
-        let nested = f.root.join("nested");
-        let name = format!("HIDDEN_{}", uuid::Uuid::new_v4().simple());
-        let host = crate::broker::custody::TEST_HOST;
-        secrets::set_folder_secret(secrets::folder_store(host), &name, &nested, "fixture").unwrap();
-        let before = editors(&f.h);
-        f.h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
-        settle(&mut f);
-        let opened = editors(&f.h);
-        let notice = outside_notice(&mut f);
-        secrets::remove_folder_secret(secrets::folder_store(host), &name, &nested).unwrap();
-        assert_eq!(opened, before, "a folder secret still isolates the file");
-        assert!(notice);
     }
 }

@@ -243,16 +243,12 @@ impl std::fmt::Display for SealedAuthority {
     }
 }
 
-/// The secret classes a pane may receive and their independently bound roots.
+/// Whether a pane may resolve its owning context's terminal secrets.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SecretEligibility {
     pub(crate) workspace_terminal_env: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_root: Option<PathBuf>,
-    pub(crate) folder: bool,
-    /// The launch directory for folder secrets. Older saves used this for
-    /// workspace injection too.
-    pub(crate) directory: Option<PathBuf>,
 }
 
 impl SecretEligibility {
@@ -260,16 +256,6 @@ impl SecretEligibility {
         Self {
             workspace_terminal_env: false,
             workspace_root: None,
-            folder: false,
-            directory: None,
-        }
-    }
-
-    /// The classes construction may resolve.
-    pub(crate) fn policy(&self) -> crate::host::shell::SecretPolicy {
-        crate::host::shell::SecretPolicy {
-            terminal: self.workspace_terminal_env,
-            folder: self.folder && self.directory.is_some(),
         }
     }
 }
@@ -325,11 +311,6 @@ pub(crate) struct GrantRequest {
     pub(crate) scope: CredentialScope,
     /// The destination context's own root for workspace environment injection.
     pub(crate) workspace_secret_root: Option<PathBuf>,
-    /// The launch directory for folder secrets.
-    pub(crate) secret_directory: Option<PathBuf>,
-    /// Folder secrets are wanted for that directory (a shell for the folder,
-    /// not a command run in it).
-    pub(crate) folder_secrets: bool,
     /// The pane starts an agent harness: it is restricted whoever asked.
     pub(crate) agent_command: bool,
     /// The display provenance (`human`, `agent:<role>`, `system`, ...).
@@ -374,8 +355,6 @@ impl PaneAuthority {
             role,
             scope,
             workspace_secret_root,
-            secret_directory,
-            folder_secrets,
             agent_command,
             spawned_by,
         } = request;
@@ -429,12 +408,6 @@ impl PaneAuthority {
             SecretEligibility {
                 workspace_terminal_env: true,
                 workspace_root: terminal_secret_root(workspace_secret_root.as_deref()),
-                folder: folder_secrets
-                    && secret_directory.is_some()
-                    && crate::release::feature_enabled(
-                        crate::release::ReleaseFeature::FolderSecrets,
-                    ),
-                directory: secret_directory,
             }
         } else {
             SecretEligibility::none()
@@ -460,7 +433,7 @@ impl PaneAuthority {
             grant.ownership,
             grant.role,
             grant.ceiling_label(),
-            grant.secrets.policy()
+            grant.secrets
         );
         grant
     }

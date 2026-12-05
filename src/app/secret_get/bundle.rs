@@ -2,30 +2,39 @@
 use super::*;
 use crate::broker::principal::RecordOwner;
 use crate::cli::run::{resolve_command_target, ResolvedRunTarget};
-use plexi_protocol::{
-    ApprovedBundle, BundleDefinition, BundleValue, SecretBundleReply, SecretInput,
-};
 use crate::workspace::secrets::{
     self, BoundWorkspace, FolderAccess, ResolveOutcome, WorkspaceConfig, WorkspaceSecrets,
 };
+use plexi_protocol::{
+    ApprovedBundle, BundleDefinition, BundleValue, SecretBundleReply, SecretInput,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub(super) struct Bundle {
     cwd: PathBuf,
-    // A folder account shadows a workspace route with the same name.
-    pub(super) names: BTreeMap<String, Option<PathBuf>>,
+    pub(super) names: BTreeSet<String>,
     workspace: Option<(BoundWorkspace, WorkspaceSecrets)>,
-    definition: Option<BundleDefinition>,
+    definition: BundleDefinition,
     input: String,
     digest: String,
+}
+
+pub(super) fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("directory {}: {error}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("not a directory: {}", canonical.display()));
+    }
+    Ok(canonical)
 }
 
 impl Bundle {
     pub(super) fn discover(
         cwd: PathBuf,
-        command: Option<(String, Option<PathBuf>)>,
+        command: (String, Option<PathBuf>),
         pane_root: Option<&Path>,
         gate: &FolderGate<'_>,
         host: &HostProcess,
@@ -43,70 +52,54 @@ impl Bundle {
             Some(path) => (WorkspaceConfig::load(path)?, WorkspaceSecrets::load(path)?),
             None => (None, None),
         };
-        let mut names = BTreeMap::new();
         let mut input = json!({"scope":cwd});
-        let definition = if let Some((id, requested_root)) = command {
-            if requested_root != root {
-                return Err(TargetError::Unavailable(
+        let (id, requested_root) = command;
+        if requested_root != root {
+            return Err(TargetError::Unavailable(
                     "Command workspace changed or is outside the pane context. Run from its workspace root.".into(),
                 ));
-            }
-            let Some(ResolvedRunTarget::TomlCommand {
-                scope,
-                run,
-                steps,
-                on_load,
-                secrets: required,
-            }) = resolve_command_target(root.as_deref(), &id)?
-            else {
-                return Err(format!("Command '{id}' has no secret-bearing definition. Check commands.toml and retry.").into());
-            };
-            if required.is_empty() {
-                return Err(format!(
-                    "Command '{id}' no longer requires secrets. Check commands.toml and retry."
-                )
-                .into());
-            }
-            let snapshot = json!([run, steps, on_load, required, scope]);
-            input["definition"] = format!("{:x}", Sha256::digest(snapshot.to_string())).into();
-            input["command"] = id.into();
-            names.extend(required.into_iter().map(|name| (name, None)));
-            Some(BundleDefinition {
-                run,
-                steps,
-                on_load,
-            })
-        } else {
-            if let Some(router) = &router {
-                names.extend(
-                    router
-                        .terminal
-                        .env
-                        .inject
-                        .iter()
-                        .cloned()
-                        .map(|name| (name, None)),
-                );
-            }
-            let bindings = secrets::scan_folder_secrets(secrets::folder_store(host))?;
-            for (name, folder) in secrets::folders_for_cwd(bindings, &cwd, pane_root) {
-                names.insert(name, Some(folder));
-            }
-            None
+        }
+        let Some(ResolvedRunTarget::TomlCommand {
+            scope,
+            run,
+            steps,
+            on_load,
+            secrets: required,
+        }) = resolve_command_target(root.as_deref(), &id)?
+        else {
+            return Err(format!(
+                "Command '{id}' has no secret-bearing definition. Check commands.toml and retry."
+            )
+            .into());
+        };
+        if required.is_empty() {
+            return Err(format!(
+                "Command '{id}' no longer requires secrets. Check commands.toml and retry."
+            )
+            .into());
+        }
+        let snapshot = json!([run, steps, on_load, required, scope]);
+        input["definition"] = format!("{:x}", Sha256::digest(snapshot.to_string())).into();
+        input["command"] = id.into();
+        let names: BTreeSet<_> = required.into_iter().collect();
+        let definition = BundleDefinition {
+            run,
+            steps,
+            on_load,
         };
         if let Some(name) = names
-            .keys()
+            .iter()
             .find(|name| !secrets::manager::valid_env_name(name))
         {
             return Err(format!("Invalid environment variable name '{name}'. Check the workspace secret configuration.").into());
         }
         // The folder's own files chose these names, so it must be approved
         // before any of them resolves, global values included.
-        let routed = names.values().filter(|folder| folder.is_none()).count();
         let workspace = match (config.zip(router), root.as_deref()) {
-            (Some((config, router)), Some(root)) if routed > 0 => {
+            (Some((config, router)), Some(root)) => {
                 let store = secrets::system_store(host);
-                let bind = || secrets::bind_workspace(gate.monitor, store, &config.id, root, routed);
+                let bind =
+                    || secrets::bind_workspace(gate.monitor, store, &config.id, root, names.len());
                 let mut access = bind()?;
                 if let FolderAccess::Held(held) = access {
                     (gate.wait)(held)?;
@@ -122,7 +115,7 @@ impl Bundle {
             }
             _ => None,
         };
-        input["names"] = json!(names.keys().collect::<Vec<_>>());
+        input["names"] = json!(names.iter().collect::<Vec<_>>());
         let input = input.to_string();
         let digest = crate::broker::gate::bundle_digest(&input)?;
         Ok(Self {
@@ -137,39 +130,32 @@ impl Bundle {
 
     fn fetch(
         &self,
-        folder_store: &dyn NonDestructiveStore,
         workspace_store: &dyn NonDestructiveStore,
         connected: &(dyn Fn() -> bool + Sync),
     ) -> SecretBundleReply {
-        let folders = LiveStore {
-            inner: folder_store,
-            connected,
-        };
         let workspace = LiveStore {
             inner: workspace_store,
             connected,
         };
         let mut values = Vec::new();
         let mut missing = Vec::new();
-        for (name, folder) in &self.names {
-            let value = if let Some(folder) = folder {
-                folders.get_interactive(&secrets::folder_account_name(folder, name))
-            } else if let Some((workspace_id, router)) = &self.workspace {
-                let consumer = if self.definition.is_some() {
-                    crate::cli::PLUGIN_ID
-                } else {
-                    "terminal"
-                };
-                secrets::resolve_interactive(workspace_id, consumer, name, router, &workspace).map(
-                    |outcome| match outcome {
-                        ResolveOutcome::Found(value) => Some(value),
-                        ResolveOutcome::HardMissing { reason } => {
-                            log::info!("secret.exec: missing {name}: {reason}");
-                            None
-                        }
-                        ResolveOutcome::PromptUser => None,
-                    },
+        for name in &self.names {
+            let value = if let Some((workspace_id, router)) = &self.workspace {
+                secrets::resolve_interactive(
+                    workspace_id,
+                    crate::cli::PLUGIN_ID,
+                    name,
+                    router,
+                    &workspace,
                 )
+                .map(|outcome| match outcome {
+                    ResolveOutcome::Found(value) => Some(value),
+                    ResolveOutcome::HardMissing { reason } => {
+                        log::info!("secret.exec: missing {name}: {reason}");
+                        None
+                    }
+                    ResolveOutcome::PromptUser => None,
+                })
             } else {
                 Ok(None)
             };
@@ -190,7 +176,7 @@ impl Bundle {
             SecretBundleReply::Values(ApprovedBundle {
                 cwd: self.cwd.clone(),
                 values,
-                definition: self.definition.clone(),
+                definition: Some(self.definition.clone()),
             })
         } else {
             SecretBundleReply::Missing { names: missing }
@@ -202,7 +188,7 @@ impl PlexiApp {
     pub(in crate::app) fn serve_secret_bundle(
         &self,
         cwd: &Path,
-        command: Option<(String, Option<PathBuf>)>,
+        command: (String, Option<PathBuf>),
         origin: &RequestOrigin,
         response_file: &str,
     ) {
@@ -273,10 +259,10 @@ impl SecretRequest {
         let actor = RecordOwner::requester(&principal);
         let audit = format!(
             "{resource_id} names={}",
-            bundle.names.keys().cloned().collect::<Vec<_>>().join(",")
+            bundle.names.iter().cloned().collect::<Vec<_>>().join(",")
         );
         monitor.note_use(&actor, &call, &grant_id, &fingerprint, &audit, "")?;
-        let result = bundle.fetch(secrets::folder_store(&self.host), secrets::system_store(&self.host), &|| {
+        let result = bundle.fetch(secrets::system_store(&self.host), &|| {
             self.client_connected()
         });
         let outcome = match &result {
@@ -349,7 +335,7 @@ mod tests {
 
     fn discover(
         cwd: PathBuf,
-        command: Option<(String, Option<PathBuf>)>,
+        command: (String, Option<PathBuf>),
         pane_root: Option<&Path>,
     ) -> Result<Bundle, TargetError> {
         let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
@@ -379,10 +365,18 @@ mod tests {
             .unwrap();
         secrets::write_terminal_env_inject(&parent, "PARENT_ONLY", true).unwrap();
         secrets::approve_workspace_for_test(&parent);
-        let outside = discover(pane.clone(), None, None).unwrap();
-        let SecretBundleReply::Values(approved) =
-            outside.fetch(secrets::folder_store(crate::broker::custody::TEST_HOST), secrets::system_store(crate::broker::custody::TEST_HOST), &|| true)
-        else {
+        let commands = crate::cli::ensure_commands_file(Some(&parent));
+        std::fs::write(
+            commands,
+            "[commands]\nbuild = { run = 'true', secrets = ['PARENT_ONLY'] }",
+        )
+        .unwrap();
+        let command = ("build".into(), Some(parent.clone()));
+        let outside = discover(pane.clone(), command.clone(), None).unwrap();
+        let SecretBundleReply::Values(approved) = outside.fetch(
+            secrets::system_store(crate::broker::custody::TEST_HOST),
+            &|| true,
+        ) else {
             panic!("outside caller lost its parent workspace bundle");
         };
         assert!(approved
@@ -392,7 +386,7 @@ mod tests {
         let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
         let ask = SecretAsk::Bundle {
             cwd: pane.clone(),
-            command: None,
+            command,
         };
         let principal = Principal::Pane(crate::broker::principal::PanePrincipal::for_test(7));
         let Err(reply) = ask.discover_target(
@@ -429,13 +423,9 @@ mod tests {
     impl NonDestructiveStore for RecordingStore {
         fn get(&self, account: &str) -> Option<Zeroizing<String>> {
             self.reads.lock().unwrap().push(account.into());
-            if account.starts_with("plexi:folder:") {
-                Some(Zeroizing::new("folder-canary".into()))
-            } else {
-                account
-                    .starts_with("plexi:user:")
-                    .then(|| Zeroizing::new("global-canary".into()))
-            }
+            account
+                .starts_with("plexi:user:")
+                .then(|| Zeroizing::new("global-canary".into()))
         }
 
         fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
@@ -463,12 +453,16 @@ mod tests {
     fn workspace_bundle() -> Bundle {
         Bundle {
             cwd: PathBuf::from("/workspace"),
-            names: BTreeMap::new(),
+            names: BTreeSet::new(),
             workspace: Some((
                 BoundWorkspace::for_test("ws", Path::new("/workspace")),
                 WorkspaceSecrets::parse("fallback = true").unwrap(),
             )),
-            definition: None,
+            definition: BundleDefinition {
+                run: String::new(),
+                steps: Vec::new(),
+                on_load: Vec::new(),
+            },
             input: String::new(),
             digest: String::new(),
         }
@@ -477,31 +471,25 @@ mod tests {
     #[test]
     fn bundle_disconnect_after_first_account_stops_reads() {
         let mut bundle = workspace_bundle();
-        bundle
-            .names
-            .insert("SECOND".into(), Some(bundle.cwd.clone()));
-        for first_folder in [None, Some(bundle.cwd.clone())] {
-            let first_account = first_folder.as_ref().map_or_else(
-                || secrets::workspace_account_for_test("ws", "FIRST"),
-                |path| secrets::folder_account_name(path, "FIRST"),
-            );
-            bundle.names.insert("FIRST".into(), first_folder);
-            let store = RecordingStore::default();
-            let result = bundle.fetch(&store, &store, &|| store.reads.lock().unwrap().is_empty());
-            assert_eq!(store.reads.lock().unwrap().as_slice(), [first_account]);
-            assert!(
-                matches!(result, SecretBundleReply::Error { .. }),
-                "disconnected bundle produced values"
-            );
-        }
+        bundle.names.extend(["FIRST".into(), "SECOND".into()]);
+        let store = RecordingStore::default();
+        let result = bundle.fetch(&store, &|| store.reads.lock().unwrap().is_empty());
+        assert_eq!(
+            store.reads.lock().unwrap().as_slice(),
+            [secrets::workspace_account_for_test("ws", "FIRST"),]
+        );
+        assert!(
+            matches!(result, SecretBundleReply::Error { .. }),
+            "disconnected bundle produced values"
+        );
     }
 
     #[test]
     fn bundle_workspace_auth_error_stops_global_fallback() {
         let mut bundle = workspace_bundle();
-        bundle.names.insert("LOCKED".into(), None);
+        bundle.names.insert("LOCKED".into());
         let store = RecordingStore::default();
-        let reply = json!(bundle.fetch(&store, &store, &|| true));
+        let reply = json!(bundle.fetch(&store, &|| true));
         assert_eq!(
             reply["status"], "error",
             "workspace authentication failure must end the bundle"
@@ -517,46 +505,14 @@ mod tests {
     fn bundle_discovery_freezes_names_accounts_and_definition() {
         let dir = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(dir.path().join("profile"));
-        let ancestor = dir.path().canonicalize().unwrap();
-        let cwd = ancestor.join("work");
+        let cwd = dir.path().canonicalize().unwrap().join("work");
         std::fs::create_dir(&cwd).unwrap();
         secrets::init_workspace(&cwd, &crate::config::workspace_channel_dir()).unwrap();
         secrets::approve_workspace_for_test(&cwd);
-        secrets::write_terminal_env_inject(&cwd, "SHARED", true).unwrap();
-        for (name, path, value) in [
-            ("PARENT", &ancestor, "p"),
-            ("SHARED", &ancestor, "a"),
-            ("SHARED", &cwd, "nearest"),
-        ] {
-            secrets::set_folder_secret(secrets::folder_store(crate::broker::custody::TEST_HOST), name, path, value).unwrap();
-        }
-        let discover = |root| discover(cwd.clone(), None, root).unwrap();
-        let outside = discover(None);
-        let pane = discover(Some(&cwd));
-        assert_ne!(outside.digest, pane.digest);
-        assert_eq!(pane.names.keys().collect::<Vec<_>>(), ["SHARED"]);
-        let SecretBundleReply::Values(approved) =
-            outside.fetch(secrets::folder_store(crate::broker::custody::TEST_HOST), secrets::system_store(crate::broker::custody::TEST_HOST), &|| true)
-        else {
-            panic!("outside caller should receive both folder values");
-        };
-        assert_eq!(approved.cwd, cwd);
-        let values = approved.values;
-        assert!(values
-            .iter()
-            .any(|entry| entry.name == "PARENT" && entry.value.0 == "p"));
-        assert!(values
-            .iter()
-            .any(|entry| entry.name == "SHARED" && entry.value.0 == "nearest"));
-
         let file = crate::cli::ensure_commands_file(Some(&cwd));
         let run = || {
-            super::tests::discover(
-                cwd.clone(),
-                Some(("build".into(), Some(cwd.clone()))),
-                Some(&cwd),
-            )
-            .unwrap()
+            super::tests::discover(cwd.clone(), ("build".into(), Some(cwd.clone())), Some(&cwd))
+                .unwrap()
         };
         let command = "[commands]\nbuild = { run = 'true', secrets = ['A'] }";
         std::fs::write(&file, command).unwrap();
@@ -565,6 +521,6 @@ mod tests {
         assert_ne!(first.digest, run().digest);
         std::fs::write(&file, command.replace("['A']", "['B']")).unwrap();
         assert_ne!(first.digest, run().digest);
-        assert_eq!(first.definition.unwrap().run, "true");
+        assert_eq!(first.definition.run, "true");
     }
 }

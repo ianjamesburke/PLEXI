@@ -113,12 +113,10 @@ fi
 echo 'PASS: byte scans, each missing hook, unreadable file and runtime channel checks'
 
 export PLEXI_BIN="$clean"
-for script in folder-secrets-e2e.sh permissions-seal-e2e.sh change-sets-e2e.sh v1-acceptance.sh; do
+for script in permissions-seal-e2e.sh change-sets-e2e.sh v1-acceptance.sh; do
   refused "$clean" 1 missing bash "$scripts/$script"
   echo "PASS: $script refused before setup"
 done
-refused "$clean" 1 missing python3 "$scripts/secret-inventory-e2e.py" "$clean"
-echo 'PASS: secret-inventory-e2e.py refused before setup'
 
 cp "$clean" "$work/B/plexi-pr-42"
 for package in A B; do

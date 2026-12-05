@@ -5216,8 +5216,8 @@ fn sdk_spawn_pane_reply_reaches_only_its_emitter() {
 }
 
 /// Stint 1666: only input the host owns resolves secrets. A linked terminal
-/// a view asks for and a scheduled routine start in a directory holding a
-/// folder secret, and neither reads nor receives it; a desktop terminal in
+/// a view asks for and a scheduled routine start in a workspace with an
+/// injected secret. A desktop terminal in
 /// the same directory is the control. Each admission traces its provenance
 /// and secret policy.
 #[test]
@@ -5225,22 +5225,10 @@ fn spawn_secrets_linked_terminal_and_routine_resolve_no_secret() {
     use crate::broker::pane_authority::{Provenance, SecretEligibility};
     use plexi_protocol::PlexiEvent;
     use std::collections::HashMap;
-    let _features =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     let logs = crate::testing::test_log::capture();
     let mut h = HostHarness::new();
     let tmp = tempfile::tempdir().expect("secret dir");
     let dir = crate::platform::path::canonical_or_self(tmp.path());
-    let sentinel = "PLEXI_FOLDER_SENTINEL_1666";
-    crate::workspace::secrets::set_folder_secret(
-        crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-        sentinel,
-        &dir,
-        "folder-1666",
-    )
-    .expect("in-memory folder store");
-    assert_eq!(crate::workspace::secrets::backend_label(), "in-memory");
-    // The directory is also a workspace that injects a terminal secret.
     let injected = "API_KEY_1666_FRESH";
     let workspace_dir = dir.join(crate::config::workspace_channel_dir());
     std::fs::create_dir_all(&workspace_dir).expect("workspace dir");
@@ -5262,20 +5250,18 @@ fn spawn_secrets_linked_terminal_and_routine_resolve_no_secret() {
     h.focus_pane(view);
     h.app.set_context_root(dir.clone(), None);
 
-    // Control: a desktop terminal in the directory resolves both secrets.
+    // Control: a desktop terminal in the directory resolves the workspace secret.
     crate::host::shell::secret_reads::take();
     let context = h.app.pane_context_env_for_window(0);
     let launch = h
         .app
         .desktop_terminal_launch(context, Some(dir.clone()), None);
     let env = crate::pane_ops::construct::probes::env_at_backend_entry(launch);
-    assert_eq!(env.get(sentinel).map(String::as_str), Some("folder-1666"));
     assert_eq!(
         env.get(injected).map(String::as_str),
         Some("workspace-1666")
     );
     let reads = crate::host::shell::secret_reads::take();
-    assert!(reads.contains(&("folder", dir.clone())), "{reads:?}");
     assert!(
         reads.iter().any(|(class, _)| *class == "terminal"),
         "{reads:?}"
@@ -5294,10 +5280,6 @@ fn spawn_secrets_linked_terminal_and_routine_resolve_no_secret() {
         assert_eq!(reads, Vec::new(), "{label}: no secret resolver read");
         let env = envs.borrow_mut().pop().expect("backend entered");
         assert!(
-            !env.contains_key(sentinel),
-            "{label}: folder secret arrived"
-        );
-        assert!(
             !env.contains_key(injected),
             "{label}: workspace-injected secret arrived"
         );
@@ -5307,7 +5289,7 @@ fn spawn_secrets_linked_terminal_and_routine_resolve_no_secret() {
         let trace = format!("pane_authority: admitted pane={pane} provenance={provenance:?}");
         assert!(
             logs.lines().iter().any(|line| line.contains(&trace)
-                && line.contains("secrets=SecretPolicy { terminal: false, folder: false }")),
+                && line.contains("secrets=SecretEligibility { workspace_terminal_env: false, workspace_root: None }")),
             "{label}: admission traces provenance and secret policy"
         );
     };
@@ -5537,19 +5519,18 @@ fn sdk_terminal_spawn_takes_credentials_only_from_its_validated_destination() {
 fn plugin_terminal_routes_all_admit_the_requesting_view() {
     use crate::app::view_trait::ViewCommand;
     use crate::broker::pane_authority::{Provenance, SecretEligibility};
-    let _features =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
     let mut h = HostHarness::new();
     let tmp = tempfile::tempdir().expect("secret dir");
     let dir = crate::platform::path::canonical_or_self(tmp.path());
-    let sentinel = "PLEXI_FOLDER_SENTINEL_1666_ROUTES";
-    crate::workspace::secrets::set_folder_secret(
-        crate::workspace::secrets::folder_store(crate::broker::custody::TEST_HOST),
-        sentinel,
-        &dir,
-        "routes-1666",
-    )
-    .expect("in-memory folder store");
+    let sentinel = "PLEXI_WORKSPACE_SENTINEL_1666_ROUTES";
+    let cfg =
+        crate::workspace::secrets::init_workspace(&dir, &crate::config::workspace_channel_dir())
+            .unwrap();
+    let store = crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST);
+    let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, sentinel);
+    store.set(&account, "routes-1666").unwrap();
+    crate::workspace::secrets::write_terminal_env_inject(&dir, sentinel, true).unwrap();
+    crate::workspace::secrets::approve_workspace_for_test(&dir);
     let (view, _received) = add_pipe_test_pane(&mut h, 0);
     h.focus_pane(view);
     h.app.set_context_root(dir.clone(), None);
@@ -5644,7 +5625,7 @@ fn plugin_terminal_routes_all_admit_the_requesting_view() {
         let env = envs.borrow_mut().pop().expect("backend entered");
         assert!(
             !env.contains_key(sentinel),
-            "{label}: folder secret arrived"
+            "{label}: workspace secret arrived"
         );
     }
     assert_eq!(

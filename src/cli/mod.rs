@@ -1734,7 +1734,7 @@ const IDENTITY_ACK_VERBS: &[&str] = &[
     "agent_reopen", "agent_spawn", "agent_wait", "agents_api", "call_plugin_tool",
     "caller_context", "create_context", "create_sub_context", "dismiss_notification",
     "file_open", "focus_context", "list_plugin_tools", "needs_you_api", "notify",
-    "pane_message_send", "secret_get", "secret_set", "secret_delete", "folder_secret_exec", "run_secrets", "folder_secret_read", "folder_secret_set", "folder_secret_rm", "pane_secret_list", "permissions", "resource_lease",
+    "pane_message_send", "secret_get", "secret_set", "secret_delete", "run_secrets", "pane_secret_list", "permissions", "resource_lease",
     "send_to_pane", "set_agent_state", "spawn_pane",
 ];
 
@@ -1804,8 +1804,8 @@ fn send_to_socket_connected(
 ) -> Result<crate::platform::ipc::IpcStream, i32> {
     let socket_path = match payload["type"].as_str() {
         Some(
-            "secret_get" | "secret_set" | "secret_delete" | "folder_secret_exec" | "run_secrets" | "folder_secret_read"
-            | "folder_secret_set" | "folder_secret_rm" | "pane_secret_list" | "secret_list",
+            "secret_get" | "secret_set" | "secret_delete" | "run_secrets"
+            | "pane_secret_list" | "secret_list",
         ) => resolve_secret_socket(),
         _ => resolve_command_socket().ok_or_else(|| {
             log::warn!("cli: {NO_COMMAND_SOCKET}");
@@ -2294,8 +2294,7 @@ pub use run::{
 pub use run::{run_command_for_root, run_command_for_root_from_pane};
 pub use validate::validate_cli;
 pub use workspace::{
-    folder_secret_exec, folder_secret_grant, folder_secret_read, folder_secret_rm,
-    folder_secret_set, workspace_clean_cli, workspace_init, workspace_secret_delete,
+    workspace_clean_cli, workspace_init, workspace_secret_delete,
     workspace_secret_get, workspace_secret_list, workspace_secret_set,
 };
 

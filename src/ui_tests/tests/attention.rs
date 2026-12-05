@@ -183,7 +183,7 @@ fn pane_secret_list_discloses_global_inventory_with_a_long_workspace_path() {
     let input = serde_json::json!({
         "name": "secret names and usage metadata",
         "path": root,
-        "scope": format!("global, workspace: {}, hidden folder secret count for {} and its ancestors", root.display(), root.display()),
+        "scope": format!("global, workspace: {}", root.display()),
     });
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
     let UseDecision::Required { pending_request_id } = monitor.admit_for_use(

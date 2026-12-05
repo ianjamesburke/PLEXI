@@ -578,43 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn folder_gate_survives_cli_conversion_exact_reported_argv() {
-        let matches = all_off()
-            .try_get_matches_from([
-                "plexi",
-                "secret",
-                "set",
-                "DEMO_TOKEN",
-                "--folder",
-                ".",
-                "--from-env",
-            ])
-            .unwrap();
-        let surface = Surface::capture(&matches);
-        let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches);
-        assert!(cli.is_ok());
-        assert_eq!(
-            admission(&surface, |_| false),
-            Some(ReleaseFeature::FolderSecrets)
-        );
-    }
-
-    #[test]
-    fn folder_help_is_actionable() {
-        for mut command in [all_off(), all_on()] {
-            let help = command
-                .find_subcommand_mut("secret")
-                .unwrap()
-                .find_subcommand_mut("set")
-                .unwrap()
-                .render_long_help()
-                .to_string();
-            assert!(help.contains("--folder") && help.contains("folder_secrets"));
-            assert!(help.contains("plexi experiments enable folder_secrets"));
-        }
-    }
-
-    #[test]
     fn execution_backstop_blocks_every_owned_surface_when_off() {
         let cases: &[(&[&str], ReleaseFeature)] = &[
             (
@@ -638,14 +601,6 @@ mod tests {
             (
                 &["plexi", "account", "status"],
                 ReleaseFeature::CloudAccount,
-            ),
-            (
-                &["plexi", "secret", "rm", "A", "--folder", "/tmp"],
-                ReleaseFeature::FolderSecrets,
-            ),
-            (
-                &["plexi", "secret", "set", "A", "--folder", "/tmp"],
-                ReleaseFeature::FolderSecrets,
             ),
             (
                 &["plexi", "view", "open", "--mcp", "x"],

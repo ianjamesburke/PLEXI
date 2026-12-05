@@ -1600,9 +1600,6 @@ impl PlexiApp {
                     None,
                 );
             }
-            plexi_protocol::HostRequest::FolderSecretExec { cwd, response_file } => {
-                self.serve_secret_bundle(cwd, None, &origin, response_file);
-            }
             plexi_protocol::HostRequest::RunSecrets {
                 command,
                 cwd,
@@ -1611,49 +1608,9 @@ impl PlexiApp {
             } => {
                 self.serve_secret_bundle(
                     cwd,
-                    Some((command.clone(), workspace_root.clone())),
+                    (command.clone(), workspace_root.clone()),
                     &origin,
                     response_file,
-                );
-            }
-            plexi_protocol::HostRequest::FolderSecretRead {
-                name,
-                folder,
-                cwd,
-                response_file,
-            } => {
-                use super::secret_get::SecretAsk;
-                let ask = match folder {
-                    Some(path) => SecretAsk::Folder(path.clone()),
-                    None => SecretAsk::DiscoverFolder(cwd.clone()),
-                };
-                self.serve_secret_read(name, ask, &origin, response_file);
-            }
-            plexi_protocol::HostRequest::FolderSecretSet {
-                name,
-                folder,
-                value,
-                response_file,
-            } => {
-                self.serve_secret_mutation(
-                    name,
-                    super::secret_get::SecretAsk::Folder(folder.clone()),
-                    &origin,
-                    response_file,
-                    Some((value.clone(), None)),
-                );
-            }
-            plexi_protocol::HostRequest::FolderSecretRm {
-                name,
-                folder,
-                response_file,
-            } => {
-                self.serve_secret_mutation(
-                    name,
-                    super::secret_get::SecretAsk::Folder(folder.clone()),
-                    &origin,
-                    response_file,
-                    None,
                 );
             }
             plexi_protocol::HostRequest::AgentsApi {

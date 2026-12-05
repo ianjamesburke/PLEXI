@@ -157,17 +157,15 @@ pub(crate) const SECRET_SOCKET_ORIGIN: &str = "host.command_socket";
 pub(crate) fn command_secret_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "secret.get" | "secret.exec" | "secret.read" | "secret.set" | "secret.delete" | "secret.list"
+        "secret.get" | "secret.exec" | "secret.set" | "secret.delete" | "secret.list"
     )
 }
 
 impl TargetType {
     fn is_live_secret(self, tool: &str, trust_origin: &str) -> bool {
-        // The Secrets view and folder sheet also use secret.read. Their
-        // desktop grant is claimed on retry, while socket calls own their click.
         self == Self::Secret
             && command_secret_tool(tool)
-            && (!matches!(tool, "secret.read" | "secret.exec" | "secret.list")
+            && (!matches!(tool, "secret.exec" | "secret.list")
                 || trust_origin == SECRET_SOCKET_ORIGIN)
     }
 }

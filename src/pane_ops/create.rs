@@ -3046,8 +3046,6 @@ impl PlexiApp {
                     role: grant.role,
                     scope,
                     workspace_secret_root: None,
-                    secret_directory: None,
-                    folder_secrets: false,
                     agent_command: true,
                     spawned_by: spawned_by.clone(),
                 },

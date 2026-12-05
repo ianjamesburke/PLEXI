@@ -3460,28 +3460,6 @@
         },
         {
           "additionalProperties": false,
-          "description": "Release the environment for this folder on the requesting connection.",
-          "properties": {
-            "cwd": {
-              "type": "string"
-            },
-            "response_file": {
-              "type": "string"
-            },
-            "type": {
-              "const": "folder_secret_exec",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "cwd",
-            "response_file"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
           "description": "Release the approved command definition and its required environment.",
           "properties": {
             "command": {
@@ -3508,94 +3486,6 @@
             "type",
             "command",
             "cwd",
-            "response_file"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Read one folder account on the original connection after host admission.",
-          "properties": {
-            "cwd": {
-              "type": "string"
-            },
-            "folder": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "name": {
-              "type": "string"
-            },
-            "response_file": {
-              "type": "string"
-            },
-            "type": {
-              "const": "folder_secret_read",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "cwd",
-            "response_file"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Set a folder account after admission for the host-stamped caller.",
-          "properties": {
-            "folder": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "response_file": {
-              "type": "string"
-            },
-            "type": {
-              "const": "folder_secret_set",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/$defs/SecretInput"
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "folder",
-            "value",
-            "response_file"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Remove a folder account after admission for the host-stamped caller.",
-          "properties": {
-            "folder": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "response_file": {
-              "type": "string"
-            },
-            "type": {
-              "const": "folder_secret_rm",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "folder",
             "response_file"
           ],
           "type": "object"

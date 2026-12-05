@@ -256,14 +256,9 @@ impl SecretsView {
         self.new_value.clear();
     }
 
-    fn store_for(
-        target: &SecretTarget,
-    ) -> Result<&'static dyn crate::workspace::secrets::SecretStore, String> {
+    fn store() -> Result<&'static dyn crate::workspace::secrets::SecretStore, String> {
         let host = crate::broker::custody::host_process()?;
-        Ok(match target {
-            SecretTarget::Folder(_) => crate::workspace::secrets::folder_store(&host),
-            _ => crate::workspace::secrets::system_store(&host),
-        })
+        Ok(crate::workspace::secrets::system_store(&host))
     }
 
     fn validate_name(&mut self, name: &str) -> bool {
@@ -290,7 +285,7 @@ impl SecretsView {
                     return;
                 }
             };
-        let result = Self::store_for(&self.target).and_then(|store| {
+        let result = Self::store().and_then(|store| {
             manager::mutate_secret(
                 store,
                 &monitor,
@@ -334,7 +329,7 @@ impl SecretsView {
                     return;
                 }
             };
-        match Self::store_for(&entry.target).and_then(|store| {
+        match Self::store().and_then(|store| {
             manager::mutate_secret(
                 store,
                 &monitor,
@@ -356,43 +351,20 @@ impl SecretsView {
         let Some(entry) = self.entries.get(self.selected).cloned() else {
             return;
         };
-        use crate::workspace::secrets::{self, ReadResult};
-        let store = match Self::store_for(&entry.target) {
+        let store = match Self::store() {
             Ok(store) => store,
             Err(error) => {
                 self.report_error(error);
                 return;
             }
         };
-        // Preserve the existing explicit clipboard action for user/workspace
-        // secrets. Folder reads retain their existing actor/click admission.
-        let result = match &entry.target {
-            SecretTarget::Global | SecretTarget::Workspace { .. } => {
-                crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-                    .map_err(|error| error.to_string())
-                    .and_then(|monitor| entry.target.account(&monitor, store, &entry.name))
-                    .map(|account| {
-                        store
-                            .get(&account)
-                            .map_or(ReadResult::NotFound, ReadResult::Value)
-                    })
-            }
-            SecretTarget::Folder(folder) => {
-                crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-                    .map_err(|error| error.to_string())
-                    .and_then(|monitor| {
-                        secrets::read_folder_secret(
-                            &monitor,
-                            store,
-                            &secrets::SecretActor::app("secrets_manager"),
-                            &entry.name,
-                            folder,
-                        )
-                    })
-            }
-        };
+        let result =
+            crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+                .map_err(|error| error.to_string())
+                .and_then(|monitor| entry.target.account(&monitor, store, &entry.name))
+                .map(|account| store.get(&account));
         match result {
-            Ok(ReadResult::Value(value)) => {
+            Ok(Some(value)) => {
                 context.copy_text((*value).clone());
                 self.status_msg = format!("Copied {} to clipboard.", entry.name);
                 log::info!(
@@ -401,14 +373,7 @@ impl SecretsView {
                     entry.scope
                 );
             }
-            Ok(ReadResult::PermissionRequired { .. }) => {
-                self.status_msg =
-                    "Approve this read in the Plexi window, then press c again.".into()
-            }
-            Ok(ReadResult::Denied) => self.status_msg = "Read denied.".into(),
-            Ok(ReadResult::NotFound) => {
-                self.status_msg = "Secret could not be read. Refresh and try again.".into()
-            }
+            Ok(None) => self.status_msg = "Secret could not be read. Refresh and try again.".into(),
             Err(error) => self.report_error(error),
         }
     }
@@ -423,8 +388,8 @@ impl SecretsView {
                     return;
                 }
             };
-        let result = Self::store_for(target)
-            .and_then(|store| manager::import_env(store, &monitor, target, path));
+        let result =
+            Self::store().and_then(|store| manager::import_env(store, &monitor, target, path));
         self.refresh();
         match result {
             Ok(count) => {
@@ -477,7 +442,6 @@ impl SecretsView {
             let label = match self.target {
                 SecretTarget::Global => "Global",
                 SecretTarget::Workspace { .. } => "Workspace",
-                SecretTarget::Folder(_) => "Folder",
             };
             let cwd = self.cwd.clone();
             let held = self.held.is_some();
@@ -493,14 +457,6 @@ impl SecretsView {
                         .flatten()
                     {
                         options.push((target, "Workspace"));
-                    }
-                    if crate::release::feature_enabled(
-                        crate::release::ReleaseFeature::FolderSecrets,
-                    ) {
-                        options.push((
-                            SecretTarget::Folder(crate::platform::path::canonical_or_self(&cwd)),
-                            "Folder (current directory)",
-                        ));
                     }
                     options
                 },
@@ -1282,8 +1238,6 @@ mod tests {
     fn screenshot_secrets_scoped_inventory() {
         use crate::app::permissions::PluginPermissions;
         let mut h = crate::ui_tests::PlexiUiHarness::new_sized_ppp(1000.0, 700.0, 1.0);
-        let _experiment =
-            crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FolderSecrets]);
         let root = tempfile::tempdir().unwrap();
         let cfg = crate::workspace::secrets::init_workspace(
             root.path(),
@@ -1298,14 +1252,12 @@ mod tests {
             id: cfg.id,
             root: crate::platform::path::canonical_or_self(root.path()),
         };
-        let folder = SecretTarget::Folder(crate::platform::path::canonical_or_self(root.path()));
         for (name, target) in [
             ("OPENAI_0858_SHOT_KEY", &global),
             ("GITHUB_TOKEN", &workspace),
-            ("DEPLOY_TOKEN", &folder),
         ] {
             manager::mutate_secret(
-                SecretsView::store_for(target).unwrap(),
+                SecretsView::store().unwrap(),
                 &monitor,
                 target,
                 name,
@@ -1317,7 +1269,7 @@ mod tests {
         let read = || {
             crate::workspace::secrets::read_pane_secret(
                 &monitor,
-                SecretsView::store_for(&global).unwrap(),
+                SecretsView::store().unwrap(),
                 &actor,
                 "OPENAI_0858_SHOT_KEY",
                 &crate::workspace::secrets::SecretScope::Global,
@@ -1381,14 +1333,9 @@ mod tests {
                 .entries
                 .iter()
                 .any(|entry| entry.name == "GITHUB_TOKEN" && entry.target == workspace));
-            assert!(secrets
-                .entries
-                .iter()
-                .any(|entry| entry.name == "DEPLOY_TOKEN" && entry.target == folder));
             secrets.entries.retain(|entry| {
                 (entry.name == "OPENAI_0858_SHOT_KEY" && entry.target == global)
                     || (entry.name == "GITHUB_TOKEN" && entry.target == workspace)
-                    || (entry.name == "DEPLOY_TOKEN" && entry.target == folder)
             });
             secrets.selected = 0;
         });
@@ -1399,7 +1346,7 @@ mod tests {
         h.run_steps(3);
         h.save_screenshot(&crate::ui_tests::evidence_png!("_narrow"))
             .unwrap();
-        for _ in 0..2 {
+        {
             h.harness()
                 .input_mut()
                 .events
@@ -1413,10 +1360,9 @@ mod tests {
         for (name, target) in [
             ("OPENAI_0858_SHOT_KEY", &global),
             ("GITHUB_TOKEN", &workspace),
-            ("DEPLOY_TOKEN", &folder),
         ] {
             manager::mutate_secret(
-                SecretsView::store_for(target).unwrap(),
+                SecretsView::store().unwrap(),
                 &monitor,
                 target,
                 name,

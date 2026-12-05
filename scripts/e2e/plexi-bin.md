@@ -80,18 +80,6 @@ with:
 source "${PLEXI_E2E_SHIM:?}"
 ```
 
-`scripts/folder-secrets-e2e.sh` (#2705 / #2719) takes the binary as `$1`. The harness passes it. So a direct run uses the same variable, replace:
-
-```bash
-PLEXI="${1:-$REPO_ROOT/target/release/plexi}"
-```
-
-with:
-
-```bash
-PLEXI="${PLEXI_BIN:-${1:-$REPO_ROOT/target/release/plexi}}"
-```
-
 `scripts/e2e/ledger/run.sh` (#2710) already uses `PLEXI_BIN` and derives the profile from the basename. No edit when the harness exports `PLEXI_BIN`.
 
 Until those PRs land, the harness runs a same-directory copy of each `<PR>`-only script with that source line already applied, then deletes the copy. The profile is still the channel binary's, not `~/.plexi-pr-<N>`.
@@ -101,7 +89,7 @@ Until those PRs land, the harness runs a same-directory copy of each `<PR>`-only
 Done means the installed script passed and the approval was a real click (`HUMAN_APPROVE` in `scripts/e2e/human.sh`). A CLI resolve is not an approval. The harness fails an item that used one of these, and names which:
 
 - `skip panes` — `PLEXI_E2E_SKIP_PANES=1` (the contract says to use it only where an item notes it; none do)
-- `CLI approval` — a positive `assistant permission resolve`, `needs-you resolve --approve`, `permissions allow`, `secret grant`, `command-view resolve`, or `changes accept` that is not asserted to fail
+- `CLI approval` — a positive `assistant permission resolve`, `needs-you resolve --approve`, `permissions allow`, `command-view resolve`, or `changes accept` that is not asserted to fail
 - `env flag` — an e2e env var other than skip-panes that selects the non-human path
 
 A negative (`must not grant`, `does not record an allow`, `permission_denied`) is not `CLI approval`. No contract item permits any of the three. A required click that the script never makes is `bypass: none` and is still a failure.
@@ -112,7 +100,6 @@ A negative (`must not grant`, `does not record an allow`, `permission_denied`) i
 
 `scripts/needs-you-persist-e2e.sh` (#2713), V1-05. Bypass: none. Keep both `needs-you resolve --approve` assertions as refusals. The click belongs in `needs-you-e2e.sh`.
 
-`scripts/folder-secrets-e2e.sh` (#2705 / #2719), V1-06. Bypass: none. Keep `secret grant` as the assertion that it does not record an allow. Contract step 4 needs `HUMAN_APPROVE` for the KB grant. Do not set `PLEXI_E2E_SKIP_PANES`.
 
 
 `scripts/e2e_agents_api_installed.sh` (#2706), V1-09. Bypass: CLI approval. Replace:

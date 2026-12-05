@@ -86,8 +86,7 @@ impl PlexiApp {
         parent: Option<PaneId>,
         role: Option<AdmittedRole>,
         context: &PaneContextEnv,
-        secret_directory: Option<PathBuf>,
-        folder_secrets: bool,
+        cwd: Option<&Path>,
         agent_command: bool,
         spawned_by: Option<String>,
     ) -> Arc<LivePaneAuthority> {
@@ -104,10 +103,8 @@ impl PlexiApp {
                 source,
                 parent,
                 role,
-                scope: credential_scope(context, secret_directory.as_deref()),
+                scope: credential_scope(context, cwd),
                 workspace_secret_root: context.root.clone(),
-                secret_directory,
-                folder_secrets,
                 agent_command,
                 spawned_by,
             },
@@ -115,26 +112,13 @@ impl PlexiApp {
     }
 
     /// A plain terminal launch admitted from `source` into `context`, in
-    /// `cwd`. Workspace injection uses the context root and folder injection
-    /// uses the launch directory.
+    /// `cwd`. Secrets resolve from the context root.
     pub(crate) fn terminal_launch(
         &mut self,
         source: GrantSource,
         context: PaneContextEnv,
         cwd: Option<PathBuf>,
         command: Option<LaunchCommand>,
-    ) -> TerminalLaunch {
-        self.terminal_launch_with(source, context, cwd, command, true)
-    }
-
-    /// [`Self::terminal_launch`], choosing whether folder secrets are wanted.
-    pub(crate) fn terminal_launch_with(
-        &mut self,
-        source: GrantSource,
-        context: PaneContextEnv,
-        cwd: Option<PathBuf>,
-        command: Option<LaunchCommand>,
-        folder_secrets: bool,
     ) -> TerminalLaunch {
         let pane_id = self.host.alloc_pane_id();
         let authority = self.admit_grant(
@@ -143,8 +127,7 @@ impl PlexiApp {
             None,
             None,
             &context,
-            cwd.clone(),
-            folder_secrets,
+            cwd.as_deref(),
             false,
             None,
         );

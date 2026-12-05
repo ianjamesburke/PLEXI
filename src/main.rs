@@ -957,17 +957,7 @@ fn main() -> eframe::Result {
                             from_env,
                             global,
                             alias,
-                            folder,
                         } => {
-                            if let Some(folder) = folder.as_deref() {
-                                cli::trace::exit(cli::folder_secret_set(
-                                    &friendly_name,
-                                    from_env,
-                                    global,
-                                    alias.as_deref(),
-                                    folder,
-                                ))
-                            }
                             cli::trace::exit(cli::workspace_secret_set(
                                 &friendly_name,
                                 from_env,
@@ -986,26 +976,6 @@ fn main() -> eframe::Result {
                             friendly_name,
                             global,
                         } => cli::trace::exit(cli::workspace_secret_delete(&friendly_name, global)),
-                        SecretCmd::Rm { name, folder } => {
-                            cli::trace::exit(cli::folder_secret_rm(&name, &folder))
-                        }
-                        SecretCmd::Grant {
-                            name,
-                            agent,
-                            plugin,
-                            folder,
-                        } => cli::trace::exit(cli::folder_secret_grant(
-                            &name,
-                            agent.as_deref(),
-                            plugin.as_deref(),
-                            folder.as_deref(),
-                        )),
-                        SecretCmd::Read { name, folder } => {
-                            cli::trace::exit(cli::folder_secret_read(&name, folder.as_deref()))
-                        }
-                        SecretCmd::Exec { cwd, command } => {
-                            cli::trace::exit(cli::folder_secret_exec(&cwd, &command))
-                        }
                     },
                     Commands::Open(args)
                     | Commands::File {
