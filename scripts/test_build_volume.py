@@ -223,9 +223,9 @@ class Slots(Fixture):
         lane = self.worktree('stint-9')
         warm = self.build(self.repo)
         (warm / 'debug/.fingerprint/registry-lib-456').mkdir()
-        out = self.call([sys.executable, self.repo / 'scripts/build-cache.py', 'seed-codex',
+        out = self.call([sys.executable, self.repo / 'scripts/build-cache.py', 'seed-worktree',
                          self.repo / 'target/debug', lane]).stdout
-        self.assertIn('seeded Codex target', out)
+        self.assertIn('seeded worktree target', out)
         build = Path(self.volume_cli('path', lane).stdout.strip())
         self.assertNotEqual(build, warm)
         self.assertTrue((build / 'debug/.fingerprint/registry-lib-456').is_dir())

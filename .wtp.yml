@@ -4,4 +4,9 @@ defaults:
 hooks:
   post_create:
     - type: command
+      command: >-
+        main=$(git worktree list --porcelain | sed -n '1s/^worktree //p');
+        { [ -n "$main" ] && python3 "$main/scripts/build-cache.py" seed-worktree "$main/target/debug" "$PWD"; } ||
+        printf '%s\n' 'build-cache: worktree seed skipped: could not run seed-worktree; first build will be cold'
+    - type: command
       command: wtp list

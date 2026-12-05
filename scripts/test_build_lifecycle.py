@@ -28,11 +28,11 @@ def module(name):
 CACHE = module('build-cache')
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clone requires macOS')
-class CodexTargetSeed(unittest.TestCase):
+class WorktreeTargetSeed(unittest.TestCase):
     def setUp(self):
         build_dir = ROOT / 'target'
         build_dir.mkdir(exist_ok=True)
-        temp = tempfile.TemporaryDirectory(prefix='seed-codex-test-', dir=build_dir)
+        temp = tempfile.TemporaryDirectory(prefix='seed-worktree-test-', dir=build_dir)
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.worktree = self.root / 'worktree'
@@ -50,7 +50,7 @@ class CodexTargetSeed(unittest.TestCase):
     def seed(self, prefix=()):
         result = subprocess.run(
             [*prefix, sys.executable, str(ROOT / 'scripts' / 'build-cache.py'),
-             'seed-codex', str(self.source), str(self.worktree)],
+             'seed-worktree', str(self.source), str(self.worktree)],
             env={**os.environ, 'PLEXI_BUILD_MIN_FREE_BYTES': '1',
                  'PLEXI_BUILD_CACHE_ROOT': str(self.root / 'cache')},
             capture_output=True, text=True, timeout=30,
@@ -62,9 +62,48 @@ class CodexTargetSeed(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    @unittest.skipUnless(shutil.which('wtp'), 'wtp is required to exercise post_create')
+    def test_wtp_add_seeds_from_the_main_checkout_or_reports_busy(self):
+        main = self.root / 'main checkout'
+        main.mkdir()
+        for command in (['init', '-b', 'alpha'], ['config', 'core.hooksPath', '/dev/null']):
+            subprocess.run(['git', *command], cwd=main, capture_output=True, check=True, timeout=10)
+        shutil.copyfile(ROOT / '.wtp.yml', main / '.wtp.yml')
+        shutil.copyfile(self.worktree / 'Cargo.lock', main / 'Cargo.lock')
+        subprocess.run(['git', 'add', '.wtp.yml', 'Cargo.lock'], cwd=main,
+                       capture_output=True, check=True, timeout=10)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                        'commit', '-m', 'Worktree hook fixture'], cwd=main,
+                       capture_output=True, check=True, timeout=10)
+        (main / 'scripts').mkdir()
+        for name in ('build-cache.py', 'build_volume.py'):
+            shutil.copyfile(ROOT / 'scripts' / name, main / 'scripts' / name)
+        warm = main / 'target' / 'debug'
+        warm.parent.mkdir()
+        self.source.rename(warm)
+
+        with (warm / '.cargo-build-lock').open('wb') as lock:
+            for branch in ('idle', 'busy'):
+                with self.subTest(branch=branch):
+                    if branch == 'busy':
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    result = subprocess.run(['wtp', 'add', '-b', branch, 'alpha'], cwd=main,
+                                            env={**os.environ, 'PLEXI_BUILD_MIN_FREE_BYTES': '1'},
+                                            capture_output=True, text=True, timeout=30)
+                    output = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, output)
+                    debug = main / 'worktrees' / branch / 'target' / 'debug'
+                    if branch == 'idle':
+                        self.assertIn('seeded worktree target', output)
+                        self.assertTrue((debug / '.fingerprint' / 'registry-lib-456').is_dir())
+                        self.assertFalse((debug / '.fingerprint' / 'plexi-123').exists())
+                    else:
+                        self.assertRegex(output, r'warm target busy[^\n]*first build will be cold')
+                        self.assertFalse(debug.exists())
+
     def test_seeds_empty_target_and_invalidates_only_path_packages(self):
         self.target.mkdir()
-        self.assertIn('seeded Codex target', self.seed_output())
+        self.assertIn('seeded worktree target', self.seed_output())
         fingerprints = self.target / 'debug' / '.fingerprint'
         registry_artifact = fingerprints / 'registry-lib-456' / 'lib'
         self.assertEqual(registry_artifact.read_text(), 'registry-lib-456')
@@ -75,15 +114,23 @@ class CodexTargetSeed(unittest.TestCase):
 
     def test_missing_warm_target_is_a_no_op(self):
         shutil.rmtree(self.source)
-        self.assertIn('no warm target', self.seed_output())
+        self.assertRegex(self.seed_output(), r'no warm target[^\n]*first build will be cold')
         self.assertFalse(self.target.exists())
 
     def test_disk_floor_reserves_seed_size(self):
         output = io.StringIO()
         with mock.patch.dict(os.environ, {'PLEXI_BUILD_MIN_FREE_BYTES': '99'}), \
                 mock.patch.object(CACHE, 'free_bytes', return_value=100), redirect_stdout(output):
-            CACHE.seed_codex(self.source, self.worktree)
-        self.assertIn('PLEXI_BUILD_MIN_FREE_BYTES=99', output.getvalue())
+            CACHE.seed_worktree(self.source, self.worktree)
+        self.assertRegex(output.getvalue(), r'low disk space[^\n]*PLEXI_BUILD_MIN_FREE_BYTES=99; first build will be cold')
+        self.assertFalse(self.target.exists())
+
+    def test_non_apfs_volume_is_a_no_op(self):
+        output = io.StringIO()
+        with mock.patch.object(CACHE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+                redirect_stdout(output):
+            CACHE.seed_worktree(self.source, self.worktree)
+        self.assertIn('same APFS volume; first build will be cold', output.getvalue())
         self.assertFalse(self.target.exists())
 
     def test_busy_warm_target_is_a_no_op(self):
@@ -113,10 +160,10 @@ class CodexTargetSeed(unittest.TestCase):
         with mock.patch.dict(os.environ, {'PLEXI_BUILD_MIN_FREE_BYTES': '1'}), \
                 mock.patch.object(CACHE.subprocess, 'run', side_effect=interrupted_copy):
             with self.assertRaises(subprocess.CalledProcessError) as error:
-                CACHE.seed_codex(self.source, self.worktree)
+                CACHE.seed_worktree(self.source, self.worktree)
         self.assertEqual(error.exception.returncode, -signal.SIGINT)
         self.assertEqual(list(self.target.glob('*')), [])
-        self.assertIn('seeded Codex target', self.seed_output())
+        self.assertIn('seeded worktree target', self.seed_output())
         self.assertEqual(list(self.target.iterdir()), [self.target / 'debug'])
 
     def test_sandboxed_seed_refuses_symlinked_target(self):
@@ -189,7 +236,7 @@ class CodexTargetSeed(unittest.TestCase):
         cold, _ = self.build_seed_fixture(warm)
         shutil.copyfile(warm / 'Cargo.lock', self.worktree / 'Cargo.lock')
         self.source = warm / 'target/debug'
-        self.assertIn('seeded Codex target', self.seed_output())
+        self.assertIn('seeded worktree target', self.seed_output())
         return cold
 
     def test_real_cargo_build_reuses_seeded_registry_artifact(self):
