@@ -68,6 +68,8 @@ impl PlexiApp {
                     let _ = hold.recv();
                 }
                 let result = prepare(&worker_anchor, &worker_branch);
+                #[cfg(test)]
+                let observed = finished.map(|watch| (watch, result.clone()));
                 if let Err(mpsc::SendError(Ok(wt))) = done.send(result) {
                     // The host dropped the launch because it is quitting.
                     // Quit never deletes: the checkout stays on disk.
@@ -78,8 +80,8 @@ impl PlexiApp {
                 }
                 wake.wake("launch_checkout");
                 #[cfg(test)]
-                if let Some(finished) = finished {
-                    let _ = finished.send(());
+                if let Some((watch, result)) = observed {
+                    let _ = watch.send(result);
                 }
             });
         let started = Instant::now();
@@ -263,20 +265,23 @@ pub(crate) mod probes {
     use std::cell::RefCell;
     use std::sync::mpsc;
 
+    use super::ManagedWorktree;
+
     thread_local! {
         static HOLD: RefCell<Option<mpsc::Receiver<()>>> = const { RefCell::new(None) };
-        static FINISHED: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+        static FINISHED: RefCell<Option<mpsc::Sender<Result<ManagedWorktree, String>>>> =
+            const { RefCell::new(None) };
     }
 
-    /// Hear when the next checkout worker this thread starts has finished,
-    /// its answer sent or its checkout retained.
-    pub(crate) fn watch_next_preparation() -> mpsc::Receiver<()> {
+    /// Receive the next checkout worker's result after it answers the host
+    /// or retains the checkout on quit. Only watches workers started on this thread.
+    pub(crate) fn watch_next_preparation() -> mpsc::Receiver<Result<ManagedWorktree, String>> {
         let (finished, watch) = mpsc::channel();
         FINISHED.with(|slot| *slot.borrow_mut() = Some(finished));
         watch
     }
 
-    pub(super) fn take_finished() -> Option<mpsc::Sender<()>> {
+    pub(super) fn take_finished() -> Option<mpsc::Sender<Result<ManagedWorktree, String>>> {
         FINISHED.with(|slot| slot.borrow_mut().take())
     }
 
