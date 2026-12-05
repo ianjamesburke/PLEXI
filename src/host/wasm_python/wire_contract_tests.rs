@@ -303,6 +303,27 @@ impl<'ast> Visit<'ast> for NodeKinds {
     }
 }
 
+fn host_ui_node_kinds() -> BTreeSet<String> {
+    let host = parse(&repo_root().join("src/host/wasm_python.rs"));
+    let decoder = host
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == "decode_node_fields" => Some(f),
+            _ => None,
+        })
+        .expect("UI node decoder");
+    let mut kinds = NodeKinds::default();
+    kinds.visit_item_fn(decoder);
+    kinds.0
+}
+
+fn ui_node_read_fields(value: &Value) -> Vec<&'static str> {
+    let fields = super::UiFields::new(value);
+    super::decode_node_fields(&fields).expect("valid SDK node");
+    fields.read.into_inner()
+}
+
 #[test]
 fn sdk_and_host_agree_on_ui_node_fields() {
     let samples = sdk_wire_output(&["--ui"]);
@@ -315,8 +336,6 @@ fn sdk_and_host_agree_on_ui_node_fields() {
         for ((wire, node), expected_children) in nodes.iter().zip(&tree.tree.nodes).zip(children) {
             let value = &wire["data"];
             let kind = value["type"].as_str().expect("node type");
-            let fields = super::UiFields::new(value);
-            super::decode_node_fields(&fields).expect("same node already decoded");
             let (emitted, read) = fields_by_kind.entry(kind).or_default();
             emitted.extend(
                 value
@@ -325,7 +344,7 @@ fn sdk_and_host_agree_on_ui_node_fields() {
                     .keys()
                     .map(String::as_str),
             );
-            read.extend(fields.read.into_inner());
+            read.extend(ui_node_read_fields(value));
             assert_eq!(
                 serde_json::json!(crate::host::wasm_view::children(&node.data)),
                 *expected_children,
@@ -341,22 +360,62 @@ fn sdk_and_host_agree_on_ui_node_fields() {
         );
     }
 
-    let host = parse(&repo_root().join("src/host/wasm_python.rs"));
-    let decoder = host
-        .items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Fn(f) if f.sig.ident == "decode_node_fields" => Some(f),
-            _ => None,
-        })
-        .expect("UI node decoder");
-    let mut kinds = NodeKinds::default();
-    kinds.visit_item_fn(decoder);
     let sampled: BTreeSet<_> = fields_by_kind.keys().map(ToString::to_string).collect();
     assert_eq!(
-        kinds.0, sampled,
+        host_ui_node_kinds(),
+        sampled,
         "every canonical node type must have a sample"
     );
+}
+
+#[test]
+fn ui_node_defaults_require_only_type_and_single_child() {
+    let samples = sdk_wire_output(&["--ui"]);
+    let mut single_child_kinds = BTreeSet::new();
+    // --ui emits the SDK's child_refs output, which uses CONTAINER_FIELDS.
+    // A single edge has a scalar child id in the node and one matching ref.
+    for sample in samples.as_object().expect("widget samples").values() {
+        let nodes = sample["tree"]["nodes"].as_array().expect("wire nodes");
+        let children = sample["children"].as_array().expect("SDK child refs");
+        for (wire, refs) in nodes.iter().zip(children) {
+            let data = &wire["data"];
+            if data["child"].is_u64()
+                && matches!(refs.as_array().expect("SDK child refs").as_slice(),
+                    [child] if child == &data["child"])
+            {
+                single_child_kinds.insert(data["type"].as_str().expect("node type"));
+            }
+        }
+    }
+    for kind in host_ui_node_kinds() {
+        let mut value = serde_json::json!({ "type": kind });
+        if single_child_kinds.contains(kind.as_str()) {
+            let error = super::decode_node_data(&value).expect_err("missing single child");
+            assert!(error.to_string().contains("child"), "{kind}: {error}");
+            value["child"] = serde_json::json!(0);
+        }
+        super::decode_node_data(&value)
+            .unwrap_or_else(|error| panic!("{kind} requires a non-structural field: {error}"));
+    }
+}
+
+#[test]
+fn ui_node_fields_reject_wrong_types() {
+    let samples = sdk_wire_output(&["--ui"]);
+    for sample in samples.as_object().expect("widget samples").values() {
+        for wire in sample["tree"]["nodes"].as_array().expect("wire nodes") {
+            let value = &wire["data"];
+            let kind = value["type"].as_str().expect("node type");
+            for field in ui_node_read_fields(value) {
+                let mut malformed = value.clone();
+                malformed[field] = serde_json::json!({});
+                assert!(
+                    super::decode_node_data(&malformed).is_err(),
+                    "{kind}.{field} accepted an object in place of its declared type"
+                );
+            }
+        }
+    }
 }
 
 #[test]
