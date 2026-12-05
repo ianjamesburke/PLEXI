@@ -6217,15 +6217,24 @@ mod tests {
 
     #[test]
     fn decision_overlay_answers_a_background_pane_without_moving_focus() {
-        assert_background_pane_answer_keeps_key_until_release("enter", b"\r");
+        assert_background_pane_answer_keeps_key_until_release("enter", b"\r", false);
     }
 
     #[test]
     fn decision_overlay_digit_answer_keeps_key_and_text_until_release() {
-        assert_background_pane_answer_keeps_key_until_release("2", b"2");
+        assert_background_pane_answer_keeps_key_until_release("2", b"2", false);
     }
 
-    fn assert_background_pane_answer_keeps_key_until_release(key: &str, terminal_bytes: &[u8]) {
+    #[test]
+    fn decision_overlay_held_key_is_released_when_the_window_loses_focus() {
+        assert_background_pane_answer_keeps_key_until_release("2", b"2", true);
+    }
+
+    fn assert_background_pane_answer_keeps_key_until_release(
+        key: &str,
+        terminal_bytes: &[u8],
+        lose_focus_before_release: bool,
+    ) {
         let mut h = HostHarness::new();
         let focused = h.add_focused_terminal();
         let asking = h.add_focused_terminal();
@@ -6312,9 +6321,19 @@ mod tests {
             "held {key} must stay out of the focused terminal"
         );
 
-        let mut release_input = key_tap();
-        release_input.events.drain(..release_input.events.len() - 1);
-        h.frame(release_input);
+        if lose_focus_before_release {
+            // The key-up never arrives: another app owned it.
+            for focused in [false, true] {
+                h.frame(egui::RawInput {
+                    events: vec![egui::Event::WindowFocused(focused)],
+                    ..Default::default()
+                });
+            }
+        } else {
+            let mut release_input = key_tap();
+            release_input.events.drain(..release_input.events.len() - 1);
+            h.frame(release_input);
+        }
         assert_location(&h);
         assert!(h.terminal_backend(focused).take_input_tap().is_empty());
 

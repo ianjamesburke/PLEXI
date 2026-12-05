@@ -203,6 +203,13 @@ impl PlexiApp {
         input.suppress_held_keys(&mut self.approval_keyboard.held_decision_keys);
     }
 
+    /// The OS can swallow a key-up while another app has focus.
+    pub(super) fn release_decision_keys_on_focus_loss(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.approval_keyboard.held_decision_keys.clear();
+        }
+    }
+
     pub(super) fn hold_decision_key_until_release(&mut self, key: egui::Key) {
         // A press and release can arrive together. The overlay consumes both,
         // so there will be no later release to clear the hold in that case.

@@ -4354,6 +4354,7 @@ impl eframe::App for PlexiApp {
             egui::Popup::close_all(ctx);
             log::info!("ui: Escape dismissed native popup before pane key dispatch");
         }
+        self.release_decision_keys_on_focus_loss(ctx);
         self.suppress_approval_decision_repeats(&mut router_input);
         let mut shortcut_actions = keys::poll_actions(
             &mut router_input,
