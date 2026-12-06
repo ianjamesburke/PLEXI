@@ -15,7 +15,8 @@ key. This module owns both halves of that contract:
 from __future__ import annotations
 
 # Child edges shared by the arena encoder and delta validation.
-CONTAINER_FIELDS = {
+# None is a legal lookup: a node dict without a "type" has no child edges.
+CONTAINER_FIELDS: dict[str | None, tuple[tuple[str, bool], ...]] = {
     "view_root": (("body", True), ("detail", True)),
     "column": (("children", True),),
     "row": (("children", True),),
@@ -26,7 +27,7 @@ CONTAINER_FIELDS = {
 
 
 def child_refs(data: dict) -> list:
-    refs = []
+    refs: list = []
     for field, many in CONTAINER_FIELDS.get(data.get("type"), ()):
         refs.extend(data.get(field, []) if many else [data.get(field)])
     return refs
