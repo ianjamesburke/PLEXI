@@ -494,7 +494,7 @@ impl PlexiApp {
         prepared: super::file_open::PreparedOpen,
         palette_may_reread: bool,
     ) {
-        use super::file_open::{handler_arg, FileOpenError, MatchedBy, OpenHandler};
+        use super::file_open::{handler_arg, MatchedBy, OpenHandler};
         let super::file_open::PreparedOpen {
             target,
             cwd,
@@ -507,13 +507,10 @@ impl PlexiApp {
         loop {
             let chosen = match classified {
                 Ok(chosen) => chosen,
-                Err(error @ FileOpenError::SpecialFile { .. }) => {
-                    log::warn!("open: {target:?} refused ({error})");
-                    return;
-                }
+                // The cascade already ends at the OS default app; anything
+                // it refuses is never handed to the OS.
                 Err(error) => {
-                    log::info!("open: {target:?} → OS default ({error})");
-                    let _logged = shell_open(target, false);
+                    log::warn!("open: {target:?} refused ({error})");
                     return;
                 }
             };
@@ -758,7 +755,29 @@ fn opener_program(platform: &str) -> String {
 /// Cross-platform helper: shell out to `open` (macOS) / `xdg-open`
 /// (Linux). Other platforms have no opener yet and return an error. A spawn
 /// failure is logged and returned so a caller with a receipt can report it.
-pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+/// Every OS handoff goes through here, so the launch-type check runs here,
+/// at spawn time; revealing in Finder launches nothing and skips it.
+pub(super) fn shell_open(
+    path: &std::path::Path,
+    reveal: bool,
+) -> Result<(), super::file_open::FileOpenError> {
+    use super::file_open::FileOpenError;
+    // Check and open the fully resolved target: a symlink's own type
+    // (`public.symlink`) says nothing about what Launch Services would run.
+    let resolved;
+    let path = if reveal {
+        path
+    } else {
+        resolved = path.canonicalize().map_err(|error| {
+            log::warn!("OpenArtifact: canonicalize {path:?} before the OS opener failed: {error}");
+            FileOpenError::Unreadable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            }
+        })?;
+        super::file_open::refuse_launch_type(&resolved)?;
+        resolved.as_path()
+    };
     #[cfg(target_os = "macos")]
     let (program, args) = {
         let mut args: Vec<&std::ffi::OsStr> = Vec::new();
@@ -766,7 +785,8 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
             args.push("-R".as_ref());
         }
         args.push(path.as_os_str());
-        (opener_program("open"), args)
+        // Absolute: an `open` shim earlier on PATH must not intercept this.
+        (opener_program("/usr/bin/open"), args)
     };
     #[cfg(target_os = "linux")]
     let (program, args) = {
@@ -783,7 +803,7 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
         let _ = opener_program;
         let error = format!("no OS opener on this platform for {path:?} (reveal={reveal})");
         log::warn!("OpenArtifact: {error}");
-        return Err(error);
+        return Err(FileOpenError::ExternalOpenFailed { reason: error });
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -796,7 +816,7 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
             Err(e) => {
                 let error = format!("`{program}` failed for {path:?}: {e}");
                 log::error!("OpenArtifact: {error}");
-                Err(error)
+                Err(FileOpenError::ExternalOpenFailed { reason: error })
             }
         }
     }

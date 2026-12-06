@@ -163,6 +163,8 @@ core-foundation = "0.10"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-user-notifications = "0.3"
+# UTType conformance decides which files `plexi open` must never launch.
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSPasteboard", "NSRunningApplication", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSThread", "NSString", "NSURL", "NSValue", "NSDictionary", "NSError", "NSObject", "NSProcessInfo", "NSFileManager", "NSUserDefaults"] }
 # AVFoundation video decoder (#346).

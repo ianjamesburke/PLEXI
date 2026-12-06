@@ -15,8 +15,11 @@
 //!   follow the cascade: the user's `[file_handlers]` override, the handler a
 //!   plugin manifest declares for the extension (`file_types`), a built-in
 //!   media player, then the built-in text editor for a known text extension or
-//!   for content that reads as UTF-8 text. Classification never executes the
-//!   file and reads at most [`CONTENT_SAMPLE_BYTES`].
+//!   for content that reads as UTF-8 text, and last the macOS default app.
+//!   Before any target goes to the OS, a file whose type conforms to a
+//!   launch type (executable, script, application, installer) is refused.
+//!   Classification never executes the file and reads at most
+//!   [`CONTENT_SAMPLE_BYTES`].
 //! - Delivery gives the handler a fresh pane carrying the target, and the
 //!   receipt reports only what was actually delivered.
 
@@ -48,7 +51,8 @@ pub(crate) enum OpenHandler {
     /// A view launched with the path as its only argument: a built-in media
     /// player or a plugin that claims the file type.
     View(String),
-    /// The OS default opener. Only an explicit `os` association selects it.
+    /// The OS default opener: an explicit `os` association, or the last
+    /// step of the cascade. Never a launch type ([`refuse_launch_type`]).
     System,
 }
 
@@ -72,6 +76,8 @@ pub(crate) enum MatchedBy {
     Media,
     Extension,
     Content,
+    /// No Plexi handler claims the file, so the OS default app opens it.
+    OsDefault,
     /// A missing file opened as a new document at the caller's request.
     Created,
 }
@@ -85,6 +91,7 @@ impl MatchedBy {
             Self::Media => "media",
             Self::Extension => "extension",
             Self::Content => "content",
+            Self::OsDefault => "os_default",
             Self::Created => "created",
         }
     }
@@ -126,8 +133,14 @@ pub(crate) enum FileOpenError {
     DanglingLink { path: PathBuf },
     #[error("cannot read {}: {reason}", path.display())]
     Unreadable { path: PathBuf, reason: String },
-    #[error("no Plexi handler opens {}: {reason}", path.display())]
-    NoHandler { path: PathBuf, reason: String },
+    #[error("{} is a {kind} ({type_id}); plexi open never hands a file that launches or runs something to the OS", path.display())]
+    LaunchTypeRefused {
+        path: PathBuf,
+        /// The launch type it conforms to, e.g. `public.script`.
+        kind: &'static str,
+        /// Its own UTType identifier.
+        type_id: String,
+    },
     #[error("{} is not a regular file or directory; it is never opened or read", path.display())]
     SpecialFile { path: PathBuf },
     #[error("{} {denial} (root {})", path.display(), root.display())]
@@ -174,7 +187,7 @@ impl FileOpenError {
             Self::NotAFilePath { .. } => "invalid_path",
             Self::DanglingLink { .. } => "dangling_link",
             Self::Unreadable { .. } => "unreadable",
-            Self::NoHandler { .. } => "no_handler",
+            Self::LaunchTypeRefused { .. } => "launch_type_refused",
             Self::SpecialFile { .. } => "special_file",
             Self::OutsideAuthority { .. } => "outside_authority",
             Self::UnrepresentablePath { .. } => "unrepresentable_path",
@@ -388,7 +401,10 @@ pub(crate) fn classify_open_target(
     }
     if let Some(spec) = &associations.user_override {
         match FileHandler::parse(spec) {
-            Ok(FileHandler::Os) => return classified(OpenHandler::System, MatchedBy::UserOverride),
+            Ok(FileHandler::Os) => {
+                refuse_launch_type(target)?;
+                return classified(OpenHandler::System, MatchedBy::UserOverride);
+            }
             Ok(FileHandler::View(id)) => {
                 return classified(view_handler(id), MatchedBy::UserOverride)
             }
@@ -409,12 +425,106 @@ pub(crate) fn classify_open_target(
     }
     match sample_is_text(target) {
         Ok(true) => classified(OpenHandler::TextEditor, MatchedBy::Content),
-        Ok(false) => Err(FileOpenError::NoHandler {
-            path: target.to_path_buf(),
-            reason: "the file is not text and no handler claims its type".to_string(),
-        }),
+        Ok(false) => {
+            refuse_launch_type(target)?;
+            log::info!(
+                "{OPERATION_ID}: {} → OS default (no Plexi handler claims it)",
+                target.display()
+            );
+            classified(OpenHandler::System, MatchedBy::OsDefault)
+        }
         Err(error) => Err(error),
     }
+}
+
+/// UTTypes the OS would launch or run rather than show, with the name a
+/// refusal reports. Conformance covers every subtype (`.command`, `.jar`,
+/// `.app`, an executable-bit file).
+const LAUNCH_TYPES: &[(&str, &str)] = &[
+    ("public.executable", "executable"),
+    ("public.script", "script"),
+    ("com.apple.application", "application"),
+    ("com.apple.installer-package-archive", "installer package"),
+    ("com.apple.installer-meta-package", "installer package"),
+    // A `.terminal` settings file can run a command when Terminal opens it.
+    ("com.apple.terminal.settings", "Terminal settings file"),
+    ("com.apple.terminal.session", "Terminal session file"),
+    // An alias opens whatever it points at, an application included.
+    ("com.apple.alias-file", "Finder alias"),
+    // .webloc, .fileloc, .inetloc and .url open a destination Plexi never checked.
+    ("public.stored-url", "location file"),
+    // Opening one installs it: profiles, preference panes, screen savers, shortcuts.
+    ("com.apple.mobileconfig", "configuration profile"),
+    ("com.apple.systempreference.prefpane", "preference pane"),
+    ("com.apple.systempreference.screen-saver", "screen saver"),
+    ("com.apple.shortcut", "shortcut"),
+    ("com.apple.shortcuts.workflow-file", "shortcut"),
+    // Automator and AppleScript bundles that run actions; none conform to public.script.
+    ("com.apple.automator-workflow", "Automator workflow"),
+    ("com.apple.automator-action", "Automator action"),
+    ("com.apple.applescript.script-bundle", "script"),
+];
+
+/// A guard rail against accidental or prompt-obedient launches through Plexi, not a defense against a concurrent writer swapping files (that check-then-open race is known and out of scope).
+/// Refuse a target the OS default opener would launch, run or install. The
+/// platform's type system decides from the item itself (extension, bundle
+/// type and executable bit), never an extension list; a type it cannot read
+/// is refused too. Classification runs it for the receipt; `shell_open` runs
+/// it again at spawn time, the one boundary every OS handoff crosses.
+pub(crate) fn refuse_launch_type(target: &Path) -> Result<(), FileOpenError> {
+    let refuse = |kind, type_id: String| {
+        log::info!(
+            "{OPERATION_ID}: refused {} as a {kind} ({type_id}) before the OS opener",
+            target.display()
+        );
+        Err(FileOpenError::LaunchTypeRefused {
+            path: target.to_path_buf(),
+            kind,
+            type_id,
+        })
+    };
+    match content_type_launch_kind(target) {
+        Ok(None) => Ok(()),
+        Ok(Some((kind, type_id))) => refuse(kind, type_id),
+        Err(reason) => refuse("file of unknown type", reason),
+    }
+}
+
+/// The file's UTType identifier and the launch type it conforms to, if any.
+#[cfg(target_os = "macos")]
+fn content_type_launch_kind(target: &Path) -> Result<Option<(&'static str, String)>, String> {
+    use objc2_foundation::{NSString, NSURLContentTypeKey, NSURL};
+    use objc2_uniform_type_identifiers::UTType;
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| "the path contains a NUL byte".to_string())?;
+    objc2::rc::autoreleasepool(|_pool| {
+        // SAFETY: `raw` is a NUL-terminated path that outlives the call.
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                std::ptr::NonNull::from(raw.as_c_str()).cast(),
+                false,
+                None,
+            )
+        };
+        let mut value = None;
+        // SAFETY: `NSURLContentTypeKey` yields a `UTType`, checked below.
+        unsafe { url.getResourceValue_forKey_error(&mut value, NSURLContentTypeKey) }
+            .map_err(|error| format!("content type unreadable: {error}"))?;
+        let content_type = value
+            .and_then(|value| value.downcast::<UTType>().ok())
+            .ok_or_else(|| "no content type".to_string())?;
+        let type_id = content_type.identifier().to_string();
+        for (launch_id, kind) in LAUNCH_TYPES {
+            let Some(launch) = UTType::typeWithIdentifier(&NSString::from_str(launch_id)) else {
+                return Err(format!("launch type {launch_id} is not registered"));
+            };
+            if content_type.conformsToType(&launch) {
+                return Ok(Some((*kind, type_id)));
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// The argument a string-argument handler receives for `target`. A path that
@@ -1237,8 +1347,7 @@ impl PlexiApp {
         // instance, so honoring it here would report a file that never opened.
         let (id, args, cwd_override) = match handler {
             OpenHandler::System => {
-                super::canvas_bindings::shell_open(target, false)
-                    .map_err(|reason| FileOpenError::ExternalOpenFailed { reason })?;
+                super::canvas_bindings::shell_open(target, false)?;
                 return Ok(Delivered {
                     status: "external_dispatched",
                     pane_id: None,
@@ -1692,19 +1801,78 @@ mod tests {
     }
 
     #[test]
-    fn binary_content_has_no_handler() {
+    fn a_file_no_handler_claims_goes_to_the_os_default() {
         let dir = tempfile::tempdir().unwrap();
-        let blob = dir.path().join("blob");
-        std::fs::write(&blob, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+        let os_default = Classified {
+            handler: OpenHandler::System,
+            matched_by: MatchedBy::OsDefault,
+        };
+        for (name, bytes) in [
+            ("blob", &[0x7f, b'E', b'L', b'F', 0, 1, 2][..]),
+            ("latin1", &[b'a', 0xe9, b'b'][..]),
+            ("paper.pdf", &b"%PDF-1.7\n\x00\x01"[..]),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                classify_open_target(&path, &none()).unwrap(),
+                os_default,
+                "{name}"
+            );
+        }
+    }
+
+    /// Anything the OS would launch or run instead of show is refused at
+    /// the OS step, whether the cascade fell through to it or an `os`
+    /// association chose it.
+    #[test]
+    fn a_launch_type_is_refused_before_the_os_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = [0u8, 159, 146, 150];
+        for name in [
+            "run.command",
+            "Tool.app",
+            "setup.pkg",
+            "suite.mpkg",
+            "tool.jar",
+            "site.webloc",
+            "here.fileloc",
+            "news.inetloc",
+            "shell.term",
+            "Basic.terminal",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, binary).unwrap();
+            assert_eq!(
+                classify_open_target(&path, &none()).unwrap_err().code(),
+                "launch_type_refused",
+                "{name}"
+            );
+        }
+        let executable = dir.path().join("tool");
+        std::fs::write(&executable, binary).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            classify_open_target(&blob, &none()).unwrap_err().code(),
-            "no_handler"
+            classify_open_target(&executable, &none())
+                .unwrap_err()
+                .code(),
+            "launch_type_refused"
         );
-        let invalid = dir.path().join("latin1");
-        std::fs::write(&invalid, [b'a', 0xe9, b'b']).unwrap();
+        let script = dir.path().join("deploy.command");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let os = OpenAssociations {
+            user_override: Some("os".into()),
+            manifest_handler: None,
+        };
         assert_eq!(
-            classify_open_target(&invalid, &none()).unwrap_err().code(),
-            "no_handler"
+            classify_open_target(&script, &os).unwrap_err().code(),
+            "launch_type_refused"
+        );
+        // Without the `os` association a script is text, shown in the editor.
+        assert_eq!(
+            classify_open_target(&script, &none()).unwrap().handler,
+            OpenHandler::TextEditor
         );
     }
 
@@ -1844,13 +2012,105 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
         super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
-        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.txt"));
+        let mut bytes = dir.path().as_os_str().as_bytes().to_vec();
+        // APFS refuses non-UTF-8 names, and the boundary checks the file's
+        // type, so the target exists: decomposed é, a space and a quote.
+        bytes.extend_from_slice("/cafe\u{301} 'x'.txt".as_bytes());
+        let raw = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+        std::fs::write(raw, "x").unwrap();
         super::super::canvas_bindings::shell_open(raw, false).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !out.exists() {
             assert!(std::time::Instant::now() < deadline, "opener never ran");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(std::fs::read(&out).unwrap(), b"/tmp/caf\xe9.txt");
+        // The opener gets the resolved path (the tempdir sits behind /var).
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            raw.canonicalize().unwrap().as_os_str().as_bytes()
+        );
+    }
+
+    /// The OS boundary refuses a launch type itself, whatever its caller
+    /// decided, and the opener never starts.
+    #[test]
+    fn the_os_boundary_refuses_a_launch_type_and_spawns_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let opener = dir.path().join("opener");
+        std::fs::write(&opener, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
+        let script = dir.path().join("deploy.command");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let executable = dir.path().join("tool");
+        std::fs::write(&executable, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for target in [&script, &executable] {
+            assert_eq!(
+                super::super::canvas_bindings::shell_open(target, false)
+                    .unwrap_err()
+                    .code(),
+                "launch_type_refused",
+                "{}",
+                target.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!ran.exists(), "the opener ran for a launch type");
+    }
+
+    /// A symlink with an innocent name is judged, and opened, as the file it
+    /// resolves to.
+    #[test]
+    fn the_os_boundary_judges_a_symlink_by_its_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("argv");
+        let opener = dir.path().join("opener");
+        std::fs::write(
+            &opener,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
+        let script = dir.path().join("deploy.command");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let executable = dir.path().join("tool");
+        std::fs::write(&executable, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n\x00\x01").unwrap();
+        for (link, target) in [("link.pdf", &script), ("other.pdf", &executable)] {
+            let link = dir.path().join(link);
+            symlink(target, &link).unwrap();
+            assert_eq!(
+                super::super::canvas_bindings::shell_open(&link, false)
+                    .unwrap_err()
+                    .code(),
+                "launch_type_refused",
+                "{}",
+                link.display()
+            );
+        }
+        let link = dir.path().join("doc.pdf");
+        symlink(&pdf, &link).unwrap();
+        super::super::canvas_bindings::shell_open(&link, false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.exists() {
+            assert!(std::time::Instant::now() < deadline, "opener never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let opened = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            opened.trim_end(),
+            pdf.canonicalize().unwrap().to_str().unwrap(),
+            "only the resolved PDF reached the opener"
+        );
     }
 }
