@@ -442,6 +442,8 @@ fn install_one_local(
     chmod_python_entries(&dest);
     provision_venv(provision, &id, &dest, &manifest)?;
     write_installed_version_file(&dest, &manifest.plugin.version);
+    crate::app::install_swap::mark_complete(&dest, &id, None)
+        .map_err(|error| format!("record install receipt at {}: {error}", dest.display()))?;
     log::info!("install: {id} ← local:{name}");
     Ok(InstallOutcome {
         id,
@@ -2017,6 +2019,15 @@ mod pack_tests {
         let first =
             test_support::apply_pack_admitted(&cloner, &UvProvisioner, &pack, target.path(), false);
         assert!(matches!(first[0].status, InstallStatus::Installed(_)));
+        let installed = target.path().join("logs");
+        let receipt_status = || {
+            let digest = crate::app::package::image_digest(&installed).unwrap().0;
+            crate::app::install_swap::receipt_status(&installed, "logs", &digest).unwrap()
+        };
+        assert_eq!(
+            receipt_status(),
+            crate::app::install_swap::ReceiptStatus::Verified
+        );
 
         // Simulate a stale profile: drift the installed copy from the
         // embedded ground truth.
@@ -2048,6 +2059,11 @@ mod pack_tests {
             refreshed[0].status
         );
         assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), embedded);
+        assert_eq!(
+            receipt_status(),
+            crate::app::install_swap::ReceiptStatus::Verified
+        );
+        assert!(matches_bundled_plugin("logs", &installed));
         assert!(
             !stray.exists(),
             "refresh must remove files not in the embedded tree"

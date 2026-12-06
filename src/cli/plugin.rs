@@ -1050,7 +1050,7 @@ fn run_install_gate(
 }
 
 fn is_valid_plugin_id(id: &str) -> bool {
-    !id.is_empty()
+    !matches!(id, "" | "." | "..")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -1095,14 +1095,16 @@ pub fn plugin_install_with_pin(
     confirm: InstallConfirm,
     assume_yes: bool,
 ) -> i32 {
-    plugin_install_with_pin_inner(path, pin, confirm, assume_yes)
+    plugin_install_with_pin_inner(path, pin, confirm, |report, source| {
+        run_install_gate(report, Some(source), assume_yes, false)
+    })
 }
 
 fn plugin_install_with_pin_inner(
     path: &str,
     pin: Option<&str>,
     confirm: InstallConfirm,
-    assume_yes: bool,
+    install_gate: impl FnOnce(&crate::app::package::PackageReport, &std::path::Path) -> Result<(), i32>,
 ) -> i32 {
     let src = match std::path::Path::new(path).canonicalize() {
         Ok(p) => p,
@@ -1133,15 +1135,25 @@ fn plugin_install_with_pin_inner(
     // installs must pass it; PreApproved installs (bundled first-party
     // content, or an outer path that already validated and prompted) proceed
     // with a warning so startup seeding can never break on legacy layouts.
-    let mut validated_report = None;
+    let mut validated = None;
     match crate::app::package::validate_dir(&src) {
         Ok(report) => {
+            let (image, _) = match crate::app::package::image_digest(&src) {
+                Ok(image) => image,
+                Err(error) => {
+                    eprintln!(
+                        "error: could not hash the source at {}: {error}",
+                        src.display()
+                    );
+                    return 1;
+                }
+            };
             if confirm == InstallConfirm::Interactive {
-                if let Err(code) = run_install_gate(&report, Some(&src), assume_yes, false) {
+                if let Err(code) = install_gate(&report, &src) {
                     return code;
                 }
             }
-            validated_report = Some(report);
+            validated = Some((report, image));
         }
         Err(e) => match confirm {
             InstallConfirm::Interactive => {
@@ -1226,7 +1238,8 @@ fn plugin_install_with_pin_inner(
         }
         write_pinned_version(&staging, pin);
     }
-    if let Err(e) = crate::app::install_swap::mark_complete(&staging) {
+    let expected_image = validated.as_ref().map(|(_, image)| image);
+    if let Err(e) = crate::app::install_swap::mark_complete(&staging, &plugin_id, expected_image) {
         eprintln!("error: could not mark the staged install complete: {e}");
         let _ = std::fs::remove_dir_all(&staging);
         return 1;
@@ -1239,7 +1252,7 @@ fn plugin_install_with_pin_inner(
         let _ = std::fs::remove_dir_all(&staging);
         return 1;
     }
-    if let (Some(report), InstallConfirm::Interactive) = (validated_report.as_ref(), confirm) {
+    if let (Some((report, _)), InstallConfirm::Interactive) = (validated.as_ref(), confirm) {
         announce_capabilities_ask_at_launch(report);
     }
 
@@ -1431,7 +1444,7 @@ fn plugin_install_package_inner(
         &staging.to_string_lossy(),
         pin,
         InstallConfirm::PreApproved,
-        assume_yes,
+        |_, _| Ok(()),
     );
     if code == 0 && confirm == InstallConfirm::Interactive {
         announce_capabilities_ask_at_launch(&report);
@@ -2503,6 +2516,8 @@ pub fn assistant_send_cli(
 #[cfg(test)]
 mod plugin_install_workspace_tests {
     use super::{classify_plugin_install_spec, PluginInstallSpecKind};
+    use crate::app::install_swap::{receipt_status, ReceiptStatus};
+    use crate::app::package::{image_digest, INSTALL_COMPLETE_MARKER};
     use tempfile::TempDir;
 
     fn write_valid_manifest(dir: &std::path::Path, id: &str) {
@@ -2514,6 +2529,111 @@ mod plugin_install_workspace_tests {
         )
         .unwrap();
         std::fs::write(dir.join("main.py"), "# stub\n").unwrap();
+    }
+
+    #[test]
+    fn install_fails_when_source_changes_after_validation() {
+        let profile = TempDir::new().unwrap();
+        let _profile_guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let src = TempDir::new().unwrap();
+        let id = "test-changing-source";
+        write_valid_manifest(src.path(), id);
+        let source_path = src.path().to_string_lossy();
+        let code = super::plugin_install_with_pin(
+            &source_path,
+            None,
+            super::InstallConfirm::Interactive,
+            true,
+        );
+        assert_eq!(code, 0);
+
+        let dest = crate::app::registry::plugins_dir().join(id);
+        let before = std::fs::read(dest.join("main.py")).unwrap();
+        let marker = dest.join(INSTALL_COMPLETE_MARKER);
+        let receipt = std::fs::read(&marker).unwrap();
+        let code = super::plugin_install_with_pin_inner(
+            &source_path,
+            None,
+            super::InstallConfirm::Interactive,
+            |report, source| {
+                assert_eq!(report.id, id);
+                std::fs::write(source.join("main.py"), "# edit\n").unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(code, 1, "the changed source must fail the install");
+        assert_eq!(std::fs::read(dest.join("main.py")).unwrap(), before);
+        assert_eq!(std::fs::read(marker).unwrap(), receipt);
+        let stage_root = crate::app::install_swap::staging_root();
+        assert!(std::fs::read_dir(stage_root).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn image_digest_matches_alpha_copy_membership() {
+        let root = TempDir::new().unwrap();
+        let source = root.path().join("source");
+        let stage = root.path().join("stage");
+        std::fs::create_dir_all(&source).unwrap();
+        write_valid_manifest(&source, "image-parity");
+        for name in [
+            "installed_version.txt",
+            "pinned_version.txt",
+            INSTALL_COMPLETE_MARKER,
+            "PACKAGE.toml",
+            "marketplace_source.toml",
+            ".DS_Store",
+            ".git/config",
+            ".venv/pyvenv.cfg",
+            "target/artifact",
+            "lib/.git/config",
+            "lib/__pycache__/util.pyc",
+            "lib/util.pyo",
+            "lib/target/resource.txt",
+            "lib/util.py",
+        ] {
+            let path = source.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
+        }
+        super::copy_dir_all(&source, &stage).unwrap();
+        assert_eq!(
+            image_digest(&source).unwrap().0,
+            image_digest(&stage).unwrap().0
+        );
+        assert!(!stage.join("target").exists());
+        assert!(!stage.join(".venv").exists());
+        for name in [
+            ".git/config",
+            "lib/__pycache__/util.pyc",
+            "lib/target/resource.txt",
+        ] {
+            assert!(stage.join(name).is_file(), "alpha copier must keep {name}");
+        }
+    }
+
+    #[test]
+    fn source_receipt_cannot_be_published_as_a_new_install() {
+        let profile = TempDir::new().unwrap();
+        let _profile_guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let source = TempDir::new().unwrap();
+        let id = "test-source-receipt";
+        write_valid_manifest(source.path(), id);
+        let marker = source.path().join(INSTALL_COMPLETE_MARKER);
+        std::fs::write(&marker, b"complete\n").unwrap();
+        let code = super::plugin_install_with_pin(
+            &source.path().to_string_lossy(),
+            None,
+            super::InstallConfirm::Interactive,
+            true,
+        );
+        assert_eq!(code, 0);
+        let installed = crate::app::registry::plugins_dir().join(id);
+        let digest = image_digest(&installed).unwrap().0;
+        assert_eq!(
+            receipt_status(&installed, id, &digest).unwrap(),
+            ReceiptStatus::Verified
+        );
+        assert_eq!(std::fs::read(marker).unwrap(), b"complete\n");
     }
 
     /// `plexi plugin install <path>` must succeed from a bare directory with no
@@ -2583,6 +2703,12 @@ mod plugin_install_workspace_tests {
         );
         assert_eq!(code, 0, "install --yes must still install the plugin");
 
+        let installed = crate::app::registry::plugins_dir().join(plugin_id);
+        let digest = image_digest(&installed).unwrap().0;
+        assert_eq!(
+            receipt_status(&installed, plugin_id, &digest).unwrap(),
+            ReceiptStatus::Verified
+        );
         let grants =
             std::fs::read_to_string(profile.path().join("grants.toml")).unwrap_or_default();
         assert!(

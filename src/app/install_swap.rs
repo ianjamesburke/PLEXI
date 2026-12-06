@@ -11,7 +11,18 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::package::INSTALL_COMPLETE_MARKER;
+use super::package::{image_digest, ImageDigest, INSTALL_COMPLETE_MARKER};
+use serde::{Deserialize, Serialize};
+
+const RECEIPT_VERSION: u32 = 2;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InstallReceipt {
+    receipt_version: u32,
+    slot: String,
+    image: ImageDigest,
+}
 
 /// Where staged installs live. Outside `plugins/` so the registry never scans them.
 pub(crate) fn staging_root() -> PathBuf {
@@ -50,8 +61,120 @@ pub(crate) fn new_staging_dir(root: &Path, plugin_id: &str) -> PathBuf {
 }
 
 /// Mark a fully copied staging tree complete. Written last, before the swap.
-pub(crate) fn mark_complete(staging: &Path) -> io::Result<()> {
-    std::fs::write(staging.join(INSTALL_COMPLETE_MARKER), b"complete\n")
+pub(crate) fn mark_complete(
+    staging: &Path,
+    slot: &str,
+    expected: Option<&ImageDigest>,
+) -> io::Result<()> {
+    let (image, manifest) = image_digest(staging)?;
+    if let Some(expected) = expected {
+        if *expected != image {
+            log::info!(
+                "plugin::install: source for {slot} changed during install (validated {}, staged {})",
+                &expected.sha256[..12],
+                &image.sha256[..12],
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the source changed while installing, run it again",
+            ));
+        }
+    }
+    if manifest.plugin.id != slot {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged manifest id '{}' does not match install slot '{slot}'",
+                manifest.plugin.id
+            ),
+        ));
+    }
+    let receipt = InstallReceipt {
+        receipt_version: RECEIPT_VERSION,
+        slot: slot.into(),
+        image,
+    };
+    let data = toml::to_string(&receipt).map_err(io::Error::other)?;
+    let path = staging.join(INSTALL_COMPLETE_MARKER);
+    std::fs::write(&path, data)?;
+    log::info!(
+        "plugin::install: recorded staged digest for {slot} at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+// A2 will use the reader when resolving install provenance.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptStatus {
+    Missing,
+    Legacy,
+    Verified,
+    Changed,
+}
+
+#[cfg(test)]
+pub(crate) fn receipt_status(
+    dir: &Path,
+    slot: &str,
+    image: &ImageDigest,
+) -> io::Result<ReceiptStatus> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+    use cap_std::fs::{Dir, OpenOptions};
+    use std::io::Read;
+
+    const MAX_RECEIPT_BYTES: u64 = 4096;
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let dir = Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+    let file = match dir.open_with(
+        INSTALL_COMPLETE_MARKER,
+        OpenOptions::new()
+            .read(true)
+            .follow(FollowSymlinks::No)
+            .nonblock(true),
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ReceiptStatus::Missing),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid("install receipt is not a regular file"));
+    }
+    let mut data = String::new();
+    file.take(MAX_RECEIPT_BYTES + 1).read_to_string(&mut data)?;
+    if data == "complete\n" {
+        return Ok(ReceiptStatus::Legacy);
+    }
+    if data.len() as u64 > MAX_RECEIPT_BYTES {
+        return Err(invalid("install receipt is too large"));
+    }
+    let receipt: InstallReceipt =
+        toml::from_str(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if receipt.receipt_version != RECEIPT_VERSION
+        || receipt.image.projection_version != super::package::PROJECTION_VERSION
+        || receipt.image.sha256.len() != 64
+        || !receipt
+            .image
+            .sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || receipt.slot != slot
+    {
+        return Err(invalid(
+            "install receipt has an invalid version, digest or slot",
+        ));
+    }
+    if &receipt.image == image {
+        Ok(ReceiptStatus::Verified)
+    } else {
+        log::info!(
+            "plugin::install: image for {slot} changed since install (staged {}, current {})",
+            &receipt.image.sha256[..12],
+            &image.sha256[..12],
+        );
+        Ok(ReceiptStatus::Changed)
+    }
 }
 
 /// Make `staging` the content of `dest`. With an existing `dest` on macOS this
@@ -112,6 +235,8 @@ fn swap_in_place(staging: &Path, dest: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const MANIFEST: &str = "schema_version = 2\n[launch]\n[plugin]\nid = 'x'\nname = 'X'\nversion = '1.0.0'\ndescription = 'A test app'\n[plugin.capabilities]\ncapabilities = []\n[runtime]\nkind = 'python'\nentry = 'main.py'\n[[contributes.views]]\nid = 'x.main'\ndefault = true\n";
+
     fn tree(root: &Path, files: &[(&str, &str)]) {
         for (name, body) in files {
             let path = root.join(name);
@@ -120,14 +245,18 @@ mod tests {
         }
     }
 
+    fn status(dir: &Path) -> ReceiptStatus {
+        receipt_status(dir, "x", &image_digest(dir).unwrap().0).unwrap()
+    }
+
     #[test]
     fn replacing_swaps_content_atomically_and_removes_the_old_tree() {
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("apps/x");
         let staging = new_staging_dir(&root.path().join("staging"), "x");
         tree(&dest, &[("main.py", "old"), ("only-old.txt", "gone")]);
-        tree(&staging, &[("main.py", "new")]);
-        mark_complete(&staging).unwrap();
+        tree(&staging, &[("manifest.toml", MANIFEST), ("main.py", "new")]);
+        mark_complete(&staging, "x", None).unwrap();
         replace_dir(&staging, &dest).unwrap();
         assert_eq!(
             std::fs::read_to_string(dest.join("main.py")).unwrap(),
@@ -146,10 +275,41 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("apps/x");
         let staging = new_staging_dir(&root.path().join("staging"), "x");
-        tree(&staging, &[("main.py", "new")]);
-        mark_complete(&staging).unwrap();
+        tree(&staging, &[("manifest.toml", MANIFEST), ("main.py", "new")]);
+        mark_complete(&staging, "x", None).unwrap();
         replace_dir(&staging, &dest).unwrap();
         assert!(dest.join(INSTALL_COMPLETE_MARKER).is_file());
+    }
+
+    #[test]
+    fn receipt_distinguishes_first_install_edit_legacy_and_missing() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("plugins/x");
+        let staging = root.path().join("stage");
+        tree(&staging, &[("manifest.toml", MANIFEST), ("main.py", "new")]);
+        assert_eq!(status(&staging), ReceiptStatus::Missing);
+        mark_complete(&staging, "x", None).unwrap();
+        replace_dir(&staging, &dest).unwrap();
+        assert_eq!(status(&dest), ReceiptStatus::Verified);
+        let marker = dest.join(INSTALL_COMPLETE_MARKER);
+        let bytes = fs::read(&marker).unwrap();
+        fs::write(dest.join("main.py"), "edited").unwrap();
+        fs::write(dest.join("installed_version.txt"), "1.0.0").unwrap();
+        assert_eq!(status(&dest), ReceiptStatus::Changed);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(dest.join("main.py")).unwrap(), "edited");
+        assert_eq!(
+            fs::read_to_string(dest.join("installed_version.txt")).unwrap(),
+            "1.0.0"
+        );
+        fs::write(&marker, b"complete\n").unwrap();
+        assert_eq!(status(&dest), ReceiptStatus::Legacy);
+        assert_eq!(fs::read(&marker).unwrap(), b"complete\n");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(status(&dest), ReceiptStatus::Missing);
+        assert!(!marker.exists());
     }
 
     #[test]
