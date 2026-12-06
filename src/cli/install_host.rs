@@ -1206,6 +1206,26 @@ pub(crate) fn matches_bundled_plugin(name: &str, plugin_dir: &Path) -> bool {
     }
 }
 
+/// Verify the image behind the install sheet against the same embedded files
+/// as the strict bundled check. That check also covers excluded image paths.
+pub(crate) fn image_matches_bundled_plugin(
+    name: &str,
+    image: &crate::app::package::PackageImage,
+) -> bool {
+    let Some(bundled) = EMBEDDED_APPS.get_dir(name) else {
+        return false;
+    };
+    let mut files = HashMap::new();
+    let mut dirs = std::collections::HashSet::new();
+    collect_embedded(bundled, Path::new(name), &mut files, &mut dirs);
+    image.matches_embedded(&files, |path| {
+        let root_entry = path.components().count() == 1;
+        path.iter().filter_map(|part| part.to_str()).any(|name| {
+            non_code_exclude(name) || (root_entry && is_installer_written_root_entry(name))
+        })
+    })
+}
+
 fn collect_embedded<'a>(
     dir: &'a include_dir::Dir<'a>,
     root: &Path,
