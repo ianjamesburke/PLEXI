@@ -9606,13 +9606,7 @@ fn text_input_keeps_the_draft_while_the_guest_echo_is_in_flight() {
 #[test]
 fn escape_leaving_todo_form_field_cancels_form_without_closing_or_reclaiming_pane() {
     let mut h = HostHarness::new();
-    let plugin_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
-    h.app
-        .trust_plugin_path_for_test(&plugin_dir.to_string_lossy());
-    h.app
-        .launch_view_by_path_with_layout(&plugin_dir.to_string_lossy(), None, None, &[])
-        .expect("launch todo");
-    let pane_id = *h.state().open_panes.last().expect("todo pane appears");
+    let pane_id = h.launch_bundled_view("todo", &[]);
 
     let plugin_text = |h: &HostHarness| {
         h.app.windows[h.app.active_window]
@@ -16033,13 +16027,14 @@ mod pane_send_submit_tests {
 
 /// Stint 0549: a continuous-cadence plugin's decoder must let ready frames ride
 /// the repaint the frame scheduler already scheduled, instead of forcing a
-/// second full-host repaint per guest frame. Drives the real `plugins/dev/balls`
-/// subprocess — the exemplar the 0541 audit measured — and asserts the
-/// suppression path actually engages end to end.
+/// second full-host repaint per guest frame. Drives the bundled Balls
+/// plugin and asserts that the suppression path engages end to end.
 #[test]
 fn continuous_plugin_frames_ride_the_scheduled_repaint() {
     let mut h = HostHarness::new();
-    let pane_id = h.launch_dev_view_without_render("balls");
+    let workspace = h.workspace_root();
+    let pane_id =
+        crate::testing::open_bundled_view(&mut h.app, "balls", &[], workspace).unwrap();
 
     let suppressed = |h: &HostHarness| {
         h.app.windows[h.app.active_window]

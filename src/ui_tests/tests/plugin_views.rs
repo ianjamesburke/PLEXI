@@ -1725,10 +1725,11 @@ fn screenshot_agents_pane_states_and_keys() {
 /// screenshot pair for the PR.
 #[test]
 fn screenshot_logs_info_chip_focused_and_unfocused() {
-    let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/logs");
     let mut h = PlexiUiHarness::new_sized(1100.0, 420.0);
     let workspace = h.workspace_root().to_path_buf();
-    let logs = h.open_view_at(&plugin_dir, &[]).expect("launch logs");
+    let logs = h
+        .with_app_mut(|app| crate::testing::open_bundled_view(app, "logs", &[], workspace.clone()))
+        .expect("launch logs");
     h.wait_for_view_frame(logs, Duration::from_secs(30))
         .expect("logs renders");
     let other = h
@@ -1765,9 +1766,11 @@ fn screenshot_logs_info_chip_focused_and_unfocused() {
 /// The assertion is the gate; the PNG is for a human/agent to look at.
 #[test]
 fn screenshot_todo_add_form_autofocused_draft() {
-    let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
     let mut h = PlexiUiHarness::new_sized(900.0, 620.0);
-    let pane_id = h.open_view_at(&plugin_dir, &[]).expect("launch todo");
+    let workspace = h.workspace_root().to_path_buf();
+    let pane_id = h
+        .with_app_mut(|app| crate::testing::open_bundled_view(app, "todo", &[], workspace))
+        .expect("launch todo");
     h.wait_for_view_frame(pane_id, Duration::from_secs(30))
         .expect("todo renders its first frame");
     h.focus_pane(pane_id).expect("focus todo pane");

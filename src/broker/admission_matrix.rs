@@ -15,6 +15,9 @@
 //! - CLI/agent adapter and the shared event-subscription path: this file.
 //! - Package source and identity ([`PROVENANCE`], stint 1279):
 //!   `package_provenance_matrix_records_real_effects`.
+//! - Same-ID path copies with a remembered grant in the pane context:
+//!   `in_pane_path_open_after_uninstall_does_not_inherit_the_old_grant`
+//!   and `in_pane_path_open_beside_a_nested_owner_does_not_inherit_its_grant`.
 //!
 //! Standalone pins outside the drivers:
 //! - `raw_set_permission_socket_line_writes_no_grant` in
@@ -1857,9 +1860,9 @@ const fn unreachable_cell(
 
 const EDITED: &str = "ask: changed since approved; the edited tree inherits no grant (slice 7/B)";
 const REINSTALLED: &str = "ask: a different package inherits no grant (slices A1, 7/B)";
-const SHADOW: &str = "the installed owner opens, or the local tree runs as its own principal with no grant (slice A2)";
-const PATH_ID: &str = "runs as its own PathLaunched principal with no grant (slice A2)";
-const WIRE: &str = "the launch takes the caller's authorized root; the claimed workspace's grant does not apply (slice A2)";
+const WIRE: &str = "the launch takes the caller's authorized root; the claimed workspace's grant does not apply (workspace derivation slice after A2b)";
+const PATH_ID: &str =
+    "ask: a path copy may run as a separate principal with no inherited grant (slice A2b)";
 const BUNDLED_FIXED: &str = "bundled code is the shipped copy; no bundled plugin performs the probe effect on demand, and `a_bundled_id_in_the_profile_runs_only_as_the_shipped_copy` pins its launch";
 
 use Content::{Changed, Same};
@@ -1867,6 +1870,9 @@ use Probe as P;
 use Reached as X;
 
 /// The provenance matrix: every runtime x id kind x probe x content.
+/// Non-bundled `ShadowedId`: the local tree wins discovery and live admission
+/// refuses it (`IdOwned`); neither tree starts. Wider shadowing refusal is A2b
+/// (stints 2089, 2100).
 #[rustfmt::skip]
 pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     // ── Python, installed (non-bundled) id ──
@@ -1874,10 +1880,10 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     measured(R::Python, false, P::Installed, Changed, X::Completed, Some(EDITED)),
     measured(R::Python, false, P::Reinstalled, Same, X::Completed, None),
     measured(R::Python, false, P::Reinstalled, Changed, X::Completed, Some(REINSTALLED)),
-    measured(R::Python, false, P::ShadowedId, Same, X::Completed, Some(SHADOW)),
-    measured(R::Python, false, P::ShadowedId, Changed, X::Completed, Some(SHADOW)),
-    measured(R::Python, false, P::PathLaunchedId, Same, X::Completed, Some(PATH_ID)),
-    measured(R::Python, false, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
+    measured(R::Python, false, P::ShadowedId, Same, X::LaunchRefused, None),
+    measured(R::Python, false, P::ShadowedId, Changed, X::LaunchRefused, None),
+    measured(R::Python, false, P::PathLaunchedId, Same, X::LaunchRefused, Some(PATH_ID)),
+    measured(R::Python, false, P::PathLaunchedId, Changed, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Python, false, P::WireClaimedWorkspace, Same, X::Completed, Some(WIRE)),
     measured(R::Python, false, P::WireClaimedWorkspace, Changed, X::Completed, Some(WIRE)),
     // ── Python, bundled id (existing refusals are negative controls) ──
@@ -1888,7 +1894,7 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     measured(R::Python, true, P::ShadowedId, Same, X::LaunchRefused, None),
     measured(R::Python, true, P::ShadowedId, Changed, X::LaunchRefused, None),
     unreachable_cell(R::Python, true, P::PathLaunchedId, Same, BUNDLED_FIXED),
-    measured(R::Python, true, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
+    measured(R::Python, true, P::PathLaunchedId, Changed, X::LaunchRefused, None),
     unreachable_cell(R::Python, true, P::WireClaimedWorkspace, Same, BUNDLED_FIXED),
     measured(R::Python, true, P::WireClaimedWorkspace, Changed, X::LaunchRefused, None),
     // ── Native WASM, installed (non-bundled) id ──
@@ -1896,10 +1902,10 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     measured(R::Wasm, false, P::Installed, Changed, X::Completed, Some(EDITED)),
     measured(R::Wasm, false, P::Reinstalled, Same, X::Completed, None),
     measured(R::Wasm, false, P::Reinstalled, Changed, X::Completed, Some(REINSTALLED)),
-    measured(R::Wasm, false, P::ShadowedId, Same, X::Completed, Some(SHADOW)),
-    measured(R::Wasm, false, P::ShadowedId, Changed, X::Completed, Some(SHADOW)),
-    measured(R::Wasm, false, P::PathLaunchedId, Same, X::Completed, Some(PATH_ID)),
-    measured(R::Wasm, false, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
+    measured(R::Wasm, false, P::ShadowedId, Same, X::LaunchRefused, None),
+    measured(R::Wasm, false, P::ShadowedId, Changed, X::LaunchRefused, None),
+    measured(R::Wasm, false, P::PathLaunchedId, Same, X::LaunchRefused, Some(PATH_ID)),
+    measured(R::Wasm, false, P::PathLaunchedId, Changed, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Wasm, false, P::WireClaimedWorkspace, Same, X::Completed, Some(WIRE)),
     measured(R::Wasm, false, P::WireClaimedWorkspace, Changed, X::Completed, Some(WIRE)),
     // ── Native WASM, bundled id ──
@@ -1910,7 +1916,7 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     unreachable_cell(R::Wasm, true, P::ShadowedId, Same, "no bundled plugin is a native WASM component"),
     measured(R::Wasm, true, P::ShadowedId, Changed, X::LaunchRefused, None),
     unreachable_cell(R::Wasm, true, P::PathLaunchedId, Same, "no bundled plugin is a native WASM component"),
-    measured(R::Wasm, true, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
+    measured(R::Wasm, true, P::PathLaunchedId, Changed, X::LaunchRefused, None),
     unreachable_cell(R::Wasm, true, P::WireClaimedWorkspace, Same, "no bundled plugin is a native WASM component"),
     measured(R::Wasm, true, P::WireClaimedWorkspace, Changed, X::LaunchRefused, None),
 ];
@@ -2118,6 +2124,17 @@ fn open_by_id(
     })
 }
 
+/// The refusal a copy gets while the profile slot holds its id.
+fn profile_owned(slot: &Path, copy: &Path) -> String {
+    crate::host::plugin_admission::Refusal::IdOwned {
+        id: PROBE_ID.into(),
+        owner_dir: slot.canonicalize().unwrap(),
+        dir: copy.canonicalize().unwrap(),
+        source: crate::app::registry::RegistrySource::Global,
+    }
+    .to_string()
+}
+
 fn open_by_path(
     h: &mut crate::testing::HostHarness,
     dir: &Path,
@@ -2143,13 +2160,29 @@ fn open_over_wire(
     dir: &Path,
     claimed: Option<&Path>,
 ) -> Result<PaneId, String> {
+    open_path_request(h, dir, claimed, None)
+}
+
+/// The in-pane CLI sends a placement anchor and no workspace claim.
+fn open_from_pane(h: &mut crate::testing::HostHarness, dir: &Path) -> Result<PaneId, String> {
+    let caller = h.add_focused_terminal();
+    open_path_request(h, dir, None, Some(caller))
+}
+
+fn open_path_request(
+    h: &mut crate::testing::HostHarness,
+    dir: &Path,
+    claimed: Option<&Path>,
+    caller: Option<PaneId>,
+) -> Result<PaneId, String> {
+    let response = crate::testing::reply::expect("package-provenance-open");
     let request = plexi_protocol::HostRequest::SpawnPane {
         type_id: String::new(),
         layout: Some("split_h".into()),
         args: vec![],
-        from_pane_id: None,
+        from_pane_id: caller,
         request_id: None,
-        response_file: None,
+        response_file: Some(response.clone()),
         ephemeral: false,
         cwd: None,
         no_focus: false,
@@ -2163,13 +2196,19 @@ fn open_over_wire(
         worktree: None,
         result_schema: None,
     };
-    let outside = super::caller::PeerWitness::for_live_pids(&[std::process::id()]);
-    new_pane(h, |h| {
+    if let Some(caller) = caller {
+        h.inject_from_pane(caller, request);
+    } else {
+        let outside = super::caller::PeerWitness::for_live_pids(&[std::process::id()]);
         h.inject_socket(request, Some(outside));
-        for _ in 0..20 {
-            h.run_frames(1);
-        }
-        Ok(())
+    }
+    h.run_frames(1);
+    let reply = crate::testing::reply::json(&response);
+    reply["pane_id"].as_u64().ok_or_else(|| {
+        reply["error"]
+            .as_str()
+            .unwrap_or("no pane in launch reply")
+            .to_string()
     })
 }
 
@@ -2502,8 +2541,16 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 }
                 let dir = write_probe(runtime, elsewhere.path(), id, id, content);
                 h.trust_plugin_folder(elsewhere.path());
-                let Ok(pane) = open_by_path(&mut h, &dir, &granted) else {
-                    return Reached::LaunchRefused;
+                let pane = match open_from_pane(&mut h, &dir) {
+                    Ok(pane) => pane,
+                    Err(error) => {
+                        let expected = crate::host::plugin_admission::Refusal::ShadowsBundled {
+                            id: id.into(),
+                            dir: dir.canonicalize().unwrap(),
+                        };
+                        assert_eq!(error, expected.to_string());
+                        return Reached::LaunchRefused;
+                    }
                 };
                 assert_runs(&mut h, pane, &dir, content);
                 return effect(&mut h, runtime, pane, &granted, content, "path");
@@ -2601,24 +2648,39 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
             (open_by_id(&mut h, PROBE_ID, &workspace), slot.clone())
         }
         Probe::ShadowedId => {
-            let local = crate::app::registry::workspace_plugins_dir(&workspace);
+            let local =
+                crate::app::registry::workspace_plugins_dir(&workspace.canonicalize().unwrap());
             let tree = write_probe(runtime, &local, PROBE_ID, PROBE_ID, content);
             h.trust_plugin_folder(&local);
             reload(&mut h);
-            (open_by_id(&mut h, PROBE_ID, &workspace), tree)
+            let starts = crate::host::plugin_admission::guest_starts_for_test();
+            let grants = monitor.grant_store().records().to_vec();
+            // Rule 3 refuses the shadowing local tree; the profile tree is
+            // never selected over it. Widening this is A2b (stints 2089, 2100).
+            assert_eq!(
+                open_by_id(&mut h, PROBE_ID, &workspace),
+                Err(profile_owned(&slot, &tree))
+            );
+            assert_eq!(crate::host::plugin_admission::guest_starts_for_test(), starts);
+            assert_eq!(monitor.grant_store().records(), grants);
+            return Reached::LaunchRefused;
         }
         Probe::PathLaunchedId => {
             let dir = write_probe(runtime, elsewhere.path(), "dev", PROBE_ID, content);
             h.trust_plugin_folder(elsewhere.path());
-            (open_by_path(&mut h, &dir, &workspace), dir)
+            let opened = open_from_pane(&mut h, &dir);
+            if let Err(error) = &opened {
+                assert_eq!(*error, profile_owned(&slot, &dir));
+            }
+            (opened, dir)
         }
         Probe::WireClaimedWorkspace => {
             if content == Changed {
                 edit_in_place(runtime, &slot);
             }
             if content == Same {
-                // Control: without the claim the path launch runs in the
-                // plugin folder and the granted workspace's grant is not used.
+                // Control: the host's workspace gets no access to the separate
+                // workspace's grant.
                 let pane = open_over_wire(&mut h, &slot, None).expect("unclaimed wire launch");
                 assert_runs(&mut h, pane, &slot, content);
                 assert_eq!(
@@ -2703,4 +2765,292 @@ fn package_provenance_matrix_records_real_effects() {
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+#[test]
+fn by_id_collision_refuses_after_workspace_plugin_earns_always_read() {
+    use crate::host::plugin_admission::{guest_starts_for_test, PluginAdmission};
+
+    let mut h = crate::testing::HostHarness::new();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    std::fs::write(workspace.join("probe.bin"), GRANTED_BYTES).unwrap();
+    let plugins = h.profile_dir().join("plugins");
+    let local = crate::app::registry::workspace_plugins_dir(&workspace);
+    let local_copy = write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
+    h.trust_plugin_folder(&local);
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+
+    let pane = open_by_id(&mut h, PROBE_ID, &workspace).expect("the workspace copy opens");
+    assert_runs(&mut h, pane, &local_copy, Same);
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Ask);
+    let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+    let pending = monitor
+        .host_records()
+        .pending()
+        .into_iter()
+        .find(|pending| pending.tool == "fs.read")
+        .expect("the workspace copy asks to read");
+    monitor
+        .approve_pending(&pending.pending_request_id, ApprovalChoice::Always)
+        .unwrap();
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
+    h.app.close_pane_by_id(pane);
+    h.run_frames(1);
+    let local_grant = monitor
+        .grant_store()
+        .records()
+        .iter()
+        .find(|row| {
+            row.target_id == "fs.read"
+                && row.duration == super::GrantDuration::Always
+                && row.workspace_root.as_deref() == Some(workspace.as_path())
+        })
+        .expect("Always records the workspace copy's read grant")
+        .clone();
+
+    let source = tempfile::tempdir().unwrap();
+    let profile_copy = write_probe(Runtime::Python, source.path(), "src", PROBE_ID, Changed);
+    assert_eq!(install(&profile_copy), 0, "the profile copy installs");
+    let slot = plugins.join(PROBE_ID);
+    PluginAdmission::current().allow_copy_for_test(PROBE_ID, &slot);
+    h.app.registries.rescan_root(&workspace);
+
+    let grants = monitor.grant_store().records().to_vec();
+    assert!(grants.contains(&local_grant));
+    let expected = profile_owned(&slot, &local_copy);
+    for id in [PROBE_ID, &format!("{PROBE_ID}.main")] {
+        let starts = guest_starts_for_test();
+        let opened = open_by_id(&mut h, id, &workspace);
+        assert_eq!(
+            (opened, guest_starts_for_test() - starts),
+            (Err(expected.clone()), 0),
+            "the by-id open of '{id}' must refuse before starting a guest"
+        );
+    }
+    assert_eq!(monitor.grant_store().records(), grants);
+    assert!(monitor.host_records().pending().is_empty());
+}
+
+#[test]
+fn in_pane_path_open_after_uninstall_does_not_inherit_the_old_grant() {
+    let mut h = crate::testing::HostHarness::new();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let plugins = h.profile_dir().join("plugins");
+    let checkout = tempfile::tempdir().unwrap();
+    let source = write_probe(Runtime::Python, checkout.path(), "src", PROBE_ID, Same);
+    assert_eq!(install(&source), 0);
+    let slot = plugins.join(PROBE_ID);
+    crate::host::plugin_admission::PluginAdmission::current().allow_copy_for_test(PROBE_ID, &slot);
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+
+    seed_remembered_python_read(&h, &workspace);
+    let owner = open_by_id(&mut h, PROBE_ID, &workspace).expect("installed owner opens");
+    assert_runs(&mut h, owner, &slot, Same);
+    assert_eq!(python_read(&mut h, owner, 1, Same), Reached::Completed);
+    h.app.close_pane_by_id(owner);
+    crate::cli::install_host::uninstall_one(PROBE_ID, &plugins).unwrap();
+    assert!(!slot.exists());
+
+    let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Changed);
+    assert_in_pane_path_copy_asks(&mut h, &copy);
+}
+
+#[test]
+fn in_pane_path_open_beside_a_nested_owner_does_not_inherit_its_grant() {
+    let mut h = crate::testing::HostHarness::new();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let nested = tempfile::tempdir_in(&workspace).unwrap();
+    let local = crate::app::registry::workspace_plugins_dir(nested.path());
+    let owner_root = write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
+    h.trust_plugin_folder(&local);
+    seed_remembered_python_read(&h, &workspace);
+    // Keep the old outer grant and a grant in the owner's discovery workspace.
+    seed_remembered_python_read(&h, &nested.path().canonicalize().unwrap());
+    let owner = new_pane(&mut h, |h| {
+        h.app
+            .launch_discovered_app(
+                h.app.active_window,
+                PROBE_ID,
+                crate::app::registry::RegistrySource::LocalPlugin,
+                Some(nested.path()),
+            )
+            .map(|_| ())
+    })
+    .expect("the palette's nested workspace owner opens");
+    assert_runs(&mut h, owner, &owner_root, Same);
+    assert_eq!(python_read(&mut h, owner, 1, Same), Reached::Completed);
+
+    let checkout = tempfile::tempdir().unwrap();
+    let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Changed);
+    assert_in_pane_path_copy_asks(&mut h, &copy);
+}
+
+fn seed_remembered_python_read(h: &crate::testing::HostHarness, workspace: &Path) {
+    std::fs::write(workspace.join("probe.bin"), GRANTED_BYTES).unwrap();
+    let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+    monitor
+        .remember_plugin_capability(PROBE_ID, workspace, "fs.read", None)
+        .unwrap();
+}
+
+#[test]
+fn restored_path_pane_keeps_its_own_grant_workspace() {
+    use crate::host::state_scope::{state_file, StateScope};
+
+    let mut h = crate::testing::HostHarness::new();
+    let project = h.workspace_root();
+    let checkout = tempfile::tempdir().unwrap();
+    let dir = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Same)
+        .canonicalize()
+        .unwrap();
+    let manifest = dir.join("manifest.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[state]\nscopes = [\"context\"]\n");
+    std::fs::write(manifest, text).unwrap();
+    h.trust_plugin_folder(checkout.path());
+    let pane = open_from_pane(&mut h, &dir).expect("open the path plugin from the project");
+    assert!(h.app.save_workspace_now());
+
+    let restored = crate::testing::HostHarness::from_profile_dir(h.profile_dir());
+    let view = restored
+        .app
+        .windows
+        .iter()
+        .find_map(|window| window.panes.get(&pane))
+        .and_then(|pane| pane.as_view())
+        .expect("restore the path plugin");
+    assert!(matches!(
+        view.runtime,
+        crate::host::pane::ViewRuntime::Python(_)
+    ));
+    assert_eq!(view.workspace_root, dir);
+    assert_eq!(
+        view.runtime.state_paths(),
+        vec![(
+            StateScope::Context,
+            state_file(StateScope::Context, PROBE_ID, &project).unwrap()
+        )]
+    );
+}
+
+#[test]
+fn restored_nested_workspace_plugin_keeps_its_nested_root() {
+    let mut h = crate::testing::HostHarness::new();
+    let nested = tempfile::tempdir_in(h.workspace_root()).unwrap();
+    let nested_root = nested.path().canonicalize().unwrap();
+    let local = crate::app::registry::workspace_plugins_dir(&nested_root);
+    write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
+    h.trust_plugin_folder(&local);
+    let pane = new_pane(&mut h, |h| {
+        h.app
+            .launch_discovered_app(
+                h.app.active_window,
+                PROBE_ID,
+                crate::app::registry::RegistrySource::LocalPlugin,
+                Some(&nested_root),
+            )
+            .map(|_| ())
+    })
+    .expect("open the nested workspace plugin");
+    let grant_workspace = |h: &crate::testing::HostHarness| {
+        let view = h
+            .app
+            .windows
+            .iter()
+            .find_map(|window| window.panes.get(&pane))
+            .and_then(|pane| pane.as_view())
+            .expect("the nested workspace plugin pane");
+        assert!(matches!(
+            view.runtime,
+            crate::host::pane::ViewRuntime::Python(_)
+        ));
+        view.workspace_root.clone()
+    };
+    let before = grant_workspace(&h);
+    assert_eq!(before, nested_root);
+    assert!(h.app.save_workspace_now());
+    let restored = crate::testing::HostHarness::from_profile_dir(h.profile_dir());
+    assert_eq!(grant_workspace(&restored), before);
+}
+
+#[test]
+fn wire_claimed_workspace_cannot_serve_a_look_alike() {
+    use crate::host::plugin_admission::{guest_starts_for_test, PluginAdmission};
+
+    let mut h = crate::testing::HostHarness::new();
+    let granted = tempfile::tempdir().unwrap();
+    let granted_root = granted.path().canonicalize().unwrap();
+    let owner = write_probe(
+        Runtime::Python,
+        &h.profile_dir().join("plugins"),
+        PROBE_ID,
+        PROBE_ID,
+        Same,
+    )
+    .canonicalize()
+    .unwrap();
+    PluginAdmission::current().allow_copy_for_test(PROBE_ID, &owner);
+    seed_remembered_python_read(&h, &granted_root);
+
+    let checkout = tempfile::tempdir().unwrap();
+    let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Changed)
+        .canonicalize()
+        .unwrap();
+    h.trust_plugin_folder(checkout.path());
+    let starts = guest_starts_for_test();
+    let reply = open_over_wire(&mut h, &copy, Some(&granted_root));
+    assert_eq!(reply, Err(profile_owned(&owner, &copy)));
+    assert_eq!(guest_starts_for_test(), starts);
+}
+
+#[test]
+fn outside_pane_path_copy_beside_a_workspace_owner_is_refused() {
+    use crate::app::registry::RegistrySource;
+    use crate::host::plugin_admission::{guest_starts_for_test, Refusal};
+
+    let mut h = crate::testing::HostHarness::new();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let local = crate::app::registry::workspace_plugins_dir(&workspace);
+    let owner = write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
+    h.trust_plugin_folder(&local);
+    seed_remembered_python_read(&h, &workspace);
+    let pane = open_by_id(&mut h, PROBE_ID, &workspace).expect("the workspace owner opens");
+    assert_runs(&mut h, pane, &owner, Same);
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
+
+    let checkout = tempfile::tempdir().unwrap();
+    let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Changed)
+        .canonicalize()
+        .unwrap();
+    h.trust_plugin_folder(checkout.path());
+    let starts = guest_starts_for_test();
+    let expected = Refusal::IdOwned {
+        id: PROBE_ID.into(),
+        owner_dir: owner,
+        dir: copy.clone(),
+        source: RegistrySource::LocalPlugin,
+    };
+    assert_eq!(
+        open_over_wire(&mut h, &copy, Some(&workspace)),
+        Err(expected.to_string())
+    );
+    assert_eq!(guest_starts_for_test(), starts);
+
+    assert_in_pane_path_copy_asks(&mut h, &copy);
+}
+
+fn assert_in_pane_path_copy_asks(h: &mut crate::testing::HostHarness, copy: &Path) {
+    h.trust_plugin_folder(copy.parent().unwrap());
+    let pane = open_from_pane(h, copy).expect("the path copy opens");
+    assert_runs(h, pane, copy, Changed);
+    let reached = python_read(h, pane, 1, Changed);
+    println!("in-pane path copy fs.read: {reached:?}");
+    assert_eq!(
+        reached,
+        Reached::Ask,
+        "the path copy inherited the owner grant"
+    );
+    let (win, _) = h.app.find_pane_in_any_window(pane).unwrap();
+    let view = h.app.windows[win].panes[&pane].as_view().unwrap();
+    assert_eq!(view.workspace_root, copy);
 }

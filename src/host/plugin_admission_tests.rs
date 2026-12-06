@@ -63,7 +63,7 @@ impl Rig {
     fn start(&self, dir: &Path) -> Result<Basis, String> {
         let resolved = crate::app::registry::resolve_plugin_dir(dir)?;
         self.admission()
-            .start_live_plugin(&resolved, |admitted| Ok(admitted.basis()))
+            .start_live_plugin(&resolved, self.repo.path(), |admitted| Ok(admitted.basis()))
     }
     /// The plugin-code ask waiting in the Plexi window, if one is.
     fn pending_ask(&self) -> Option<String> {
@@ -126,6 +126,54 @@ fn cloned_repo_plugin_starts_only_after_its_folder_is_trusted() {
         Ok(Basis::TrustedFolder),
         "trust covers edits"
     );
+}
+
+/// A valid id too long to name a profile slot (ENAMETOOLONG) is not an
+/// inspection failure: the workspace plugin starts after its folder is trusted.
+#[test]
+fn a_workspace_plugin_whose_id_cannot_name_a_slot_starts_after_trust() {
+    let rig = Rig::new();
+    let id = "a".repeat(256);
+    let dir = write_plugin(&rig.repo_plugins(), "long");
+    let manifest = dir.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("\"long", &format!("\"{id}"))).unwrap();
+    assert_eq!(rig.load().get(&id).map(|p| p.plugin_dir.clone()), Some(dir.clone()));
+
+    let error = rig.start(&dir).unwrap_err();
+    assert!(error.contains("are not trusted"), "{error}");
+    rig.click(ApprovalChoice::Always).unwrap();
+    assert_eq!(rig.start(&dir), Ok(Basis::TrustedFolder));
+}
+
+/// On a case-insensitive volume `plugins/Foo` opens `plugins/foo`. A slot
+/// whose manifest id is not this exact id does not own it.
+#[test]
+fn a_profile_plugin_differing_only_in_case_does_not_own_the_id() {
+    let rig = Rig::new();
+    write_plugin(&rig.plugins(), "foo");
+    let dir = write_plugin(&rig.repo_plugins(), "Foo");
+
+    let error = rig.start(&dir).unwrap_err();
+    assert!(error.contains("are not trusted"), "{error}");
+    rig.click(ApprovalChoice::Always).unwrap();
+    assert_eq!(rig.start(&dir), Ok(Basis::TrustedFolder));
+}
+
+/// A profile plugin `Foo` in `plugins/foo` (a case-only rename) is its own
+/// slot's owner: it starts after its Allow, with no other tree present.
+#[test]
+fn a_profile_plugin_in_a_case_folded_slot_owns_its_id() {
+    let rig = Rig::new();
+    let dir = write_plugin(&rig.plugins(), "foo");
+    let manifest = dir.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("\"foo", "\"Foo")).unwrap();
+
+    let error = rig.start(&dir).unwrap_err();
+    assert!(error.contains("has not been allowed"), "{error}");
+    rig.click(ApprovalChoice::Always).unwrap();
+    assert_eq!(rig.start(&dir), Ok(Basis::ProfileAllow));
 }
 
 /// The CLI cannot bypass the host: a tree written straight into the profile
@@ -383,24 +431,268 @@ fn an_identical_workspace_copy_never_owns_a_bundled_id() {
     assert!(registry.skipped_reason("todo").is_some());
 }
 
-/// (e) Bundled-plugin development: a tree with a bundled id outside the
-/// profile starts from a trusted folder (an explicit path launch); discovery of
-/// that same tree is refused, and an untrusted folder still asks.
 #[test]
-fn an_explicit_path_launch_of_a_bundled_id_needs_only_folder_trust() {
-    let rig = Rig::new();
+fn bundled_id_folder_copy_is_refused_on_path_open() {
+    let mut h = crate::testing::HostHarness::new();
     let dev = tempfile::tempdir().unwrap();
-    let checkout = write_plugin(dev.path(), "todo");
-    assert!(rig
-        .start(&checkout)
-        .unwrap_err()
-        .contains("are not trusted"));
-    rig.admission().trust_folder_for_test(dev.path());
-    assert_eq!(rig.start(&checkout), Ok(Basis::TrustedFolder));
+    let checkout = extract_bundled("todo", dev.path()).canonicalize().unwrap();
+    h.trust_plugin_folder(dev.path());
+    let before = h.state().open_panes;
+    let starts = guest_starts_for_test();
+    let result =
+        h.app
+            .launch_view_by_path_with_layout(&checkout.to_string_lossy(), None, None, &[]);
+    let expected = Refusal::ShadowsBundled {
+        id: "todo".into(),
+        dir: checkout,
+    };
+    assert_eq!(result, Err(expected.to_string()));
+    assert_eq!(h.state().open_panes, before);
+    assert_eq!(guest_starts_for_test(), starts);
+}
+
+#[test]
+fn path_open_of_an_installed_id_is_refused() {
+    use crate::host::state_scope::{state_file, StateScope};
+
+    let (mut h, plugins) = harness_with_bundled(&[]);
+    let owner = write_capable_plugin(&plugins, "foo", "")
+        .canonicalize()
+        .unwrap();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let state = state_file(StateScope::Global, "foo", &workspace).unwrap();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let saved = br#"{"owner_only":"saved"}"#;
+    std::fs::write(&state, saved).unwrap();
+    PermissionMonitor::for_profile(h.profile_dir())
+        .unwrap()
+        .remember_plugin_capability("foo", &workspace, "fs.read", None)
+        .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = write_capable_plugin(elsewhere.path(), "foo", "")
+        .canonicalize()
+        .unwrap();
+    h.trust_plugin_folder(elsewhere.path());
+
+    let before = h.state().open_panes;
+    let starts = guest_starts_for_test();
+    let expected = Refusal::IdOwned {
+        id: "foo".into(),
+        owner_dir: owner,
+        dir: copy.clone(),
+        source: crate::app::registry::RegistrySource::Global,
+    };
+    for workspace_override in [None, Some(workspace)] {
+        let result = h.app.launch_view_by_path_with_layout(
+            &copy.to_string_lossy(),
+            None,
+            workspace_override,
+            &[],
+        );
+        assert_eq!(result, Err(expected.to_string()));
+    }
+    assert_eq!(h.state().open_panes, before);
+    assert_eq!(guest_starts_for_test(), starts);
+    assert_eq!(std::fs::read(state).unwrap(), saved);
+}
+
+#[test]
+fn a_copy_using_a_workspace_owners_grant_scope_is_refused() {
+    let (mut h, _) = harness_with_bundled(&[]);
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let local = crate::app::registry::workspace_plugins_dir(&workspace);
+    let owner = write_capable_plugin(&local, "foo", "");
+    h.trust_plugin_folder(&local);
+    let owner_pane = open_id(&mut h, "foo");
+    assert_eq!(guest_origin(&h, owner_pane).root(), owner);
+    PermissionMonitor::for_profile(h.profile_dir())
+        .unwrap()
+        .remember_plugin_capability("foo", &workspace, "fs.read", None)
+        .unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = write_capable_plugin(elsewhere.path(), "foo", "")
+        .canonicalize()
+        .unwrap();
+    h.trust_plugin_folder(elsewhere.path());
+    let starts = guest_starts_for_test();
+    let error = h
+        .app
+        .launch_view_by_path_with_layout(&copy.to_string_lossy(), None, Some(workspace), &[])
+        .expect_err("a copy cannot start in the owner's grant scope");
     assert!(
-        reserved_id("todo", &checkout).is_err(),
-        "discovery refuses it"
+        error.contains("'foo'") && error.contains("owned"),
+        "{error}"
     );
+    assert!(error.contains(owner.to_str().unwrap()), "{error}");
+    assert!(error.contains(copy.to_str().unwrap()), "{error}");
+    assert_eq!(guest_starts_for_test(), starts);
+
+    let path_pane = open_path(&mut h, &owner);
+    assert_eq!(guest_origin(&h, path_pane).root(), owner);
+}
+
+#[test]
+fn reload_and_restore_refuse_a_copy_when_its_grant_workspace_has_an_owner() {
+    use crate::pane_ops::create::{restore_view_pane_in_profile, RestoreTarget};
+
+    let (mut h, _) = harness_with_bundled(&[]);
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = write_capable_plugin(elsewhere.path(), "foo", "");
+    h.trust_plugin_folder(elsewhere.path());
+    let pane = open_path(&mut h, &copy);
+    let view = view_pane(&h, pane);
+    let launch = view.runtime.launch_spec().unwrap();
+    let saved_workspace = view.workspace_root.clone();
+    assert_eq!(saved_workspace.canonicalize().unwrap(), workspace);
+
+    let local = crate::app::registry::workspace_plugins_dir(&workspace);
+    let owner = write_capable_plugin(&local, "foo", "");
+    let starts = guest_starts_for_test();
+    let reloaded = h
+        .app
+        .reload_view_pane(pane, "workspace discovered an owner");
+    let restored = restore_view_pane_in_profile(
+        "foo",
+        &launch,
+        RestoreTarget {
+            pane_id: pane,
+            context_id: h.app.windows[0].context_id,
+            workspace_root: saved_workspace,
+            context_root: &workspace,
+            saved_name: None,
+        },
+        &crate::ui::theme::Colors::from_config(&crate::config::ThemeConfig::default()),
+        h.profile_dir(),
+    );
+    let restore_error = restored.err();
+    assert!(
+        !reloaded
+            && restore_error.as_deref().is_some_and(|error| {
+                error.contains("owned") && error.contains(owner.to_str().unwrap())
+            }),
+        "reload started: {reloaded}, restore error: {restore_error:?}"
+    );
+    assert_eq!(guest_starts_for_test(), starts);
+}
+
+#[test]
+fn global_scaffold_without_receipt_opens_by_id_and_keeps_state() {
+    use crate::host::pane::ViewRuntime;
+    use crate::host::state_scope::{state_file, StateScope};
+
+    let (mut h, plugins) = harness_with_bundled(&[]);
+    let id = "global-scaffold";
+    // A global scaffold has its own profile slot without an install receipt.
+    let dir = write_capable_plugin(&plugins, id, "");
+    assert!(!dir
+        .join(crate::app::package::INSTALL_COMPLETE_MARKER)
+        .exists());
+    PluginAdmission::current().allow_copy_for_test(id, &dir);
+    let workspace = h.workspace_root();
+    let state = state_file(StateScope::Global, id, &workspace).unwrap();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let saved = br#"{"previous":"state"}"#;
+    std::fs::write(&state, saved).unwrap();
+
+    let logs = crate::testing::test_log::capture();
+    let pane = open_id(&mut h, id);
+    assert_eq!(guest_origin(&h, pane).basis(), Basis::ProfileAllow);
+    let ViewRuntime::Python(runtime) = &view_pane(&h, pane).runtime else {
+        panic!("expected a Python pane");
+    };
+    assert!(runtime
+        .state_paths()
+        .contains(&(StateScope::Global, state.clone())));
+    assert!(logs
+        .lines()
+        .iter()
+        .any(|line| line.contains("loaded state scope=global") && line.contains(id)));
+    assert_eq!(std::fs::read(state).unwrap(), saved);
+}
+
+#[test]
+fn by_id_open_works_when_the_context_directory_is_missing() {
+    let (mut h, _) = harness_with_bundled(&["todo"]);
+    let project = h.workspace_root().join("project");
+    std::fs::create_dir(&project).unwrap();
+    h.app.set_context_root(project.clone(), None);
+    std::fs::rename(&project, project.with_file_name("project-offline")).unwrap();
+
+    let pane = h.app.host.next_pane_id();
+    h.app
+        .launch_view_by_id_with_layout("todo", Some("split_h".into()), &[], None)
+        .expect("the missing context directory does not prevent a by-id launch");
+    assert!(guest_origin(&h, pane).is_bundled());
+}
+
+#[test]
+fn by_id_restore_works_when_the_context_directory_is_missing() {
+    let (mut h, _) = harness_with_bundled(&["todo"]);
+    let project = h.workspace_root().join("project");
+    std::fs::create_dir(&project).unwrap();
+    h.app.set_context_root(project.clone(), None);
+    let pane = h.app.host.next_pane_id();
+    h.app
+        .launch_view_by_id_with_layout("todo", Some("split_h".into()), &[], None)
+        .expect("open the bundled plugin in the project");
+    assert!(guest_origin(&h, pane).is_bundled());
+    assert!(h.app.save_workspace_now());
+    std::fs::rename(&project, project.with_file_name("project-offline")).unwrap();
+
+    let restored = crate::testing::HostHarness::from_profile_dir(h.profile_dir());
+    assert!(guest_origin(&restored, pane).is_bundled());
+}
+
+#[test]
+fn restore_of_a_folder_whose_id_was_installed_since_is_refused() {
+    use crate::pane_ops::create::{restore_view_pane_in_profile, RestoreTarget};
+
+    let (mut h, plugins) = harness_with_bundled(&[]);
+    let dev = tempfile::tempdir().unwrap();
+    let dir = write_capable_plugin(dev.path(), "foo", "")
+        .canonicalize()
+        .unwrap();
+    h.trust_plugin_folder(dev.path());
+    let previous = h
+        .app
+        .launch_view_by_path_with_layout(&dir.to_string_lossy(), Some("split_h".into()), None, &[])
+        .expect("open the unowned path")
+        .expect("the path launch returns a pane");
+    let view = view_pane(&h, previous);
+    let workspace_root = view.workspace_root.clone();
+    let launch = view.runtime.launch_spec().unwrap();
+    h.app.close_pane_by_id(previous);
+    let owner = write_capable_plugin(&plugins, "foo", "")
+        .canonicalize()
+        .unwrap();
+    let starts = guest_starts_for_test();
+    let workspace = h.workspace_root();
+    let result = restore_view_pane_in_profile(
+        "foo",
+        &launch,
+        RestoreTarget {
+            pane_id: 4242,
+            context_id: h.app.windows[0].context_id,
+            workspace_root,
+            context_root: &workspace,
+            saved_name: None,
+        },
+        &crate::ui::theme::Colors::from_config(&crate::config::ThemeConfig::default()),
+        h.profile_dir(),
+    );
+    assert_eq!(
+        result.err().expect("restore must refuse"),
+        Refusal::IdOwned {
+            id: "foo".into(),
+            owner_dir: owner,
+            dir,
+            source: RegistrySource::Global,
+        }
+        .to_string()
+    );
+    assert_eq!(guest_starts_for_test(), starts);
 }
 
 /// The plugin tree a Python pane runs, canonical.
@@ -419,10 +711,7 @@ fn pane_tree(h: &crate::testing::HostHarness, pane: plexi_host_model::model::Pan
         .expect("a Python pane")
 }
 
-/// (e) A dev copy of a bundled plugin path-launched from a trusted folder runs
-/// in its own pane only. Opening the plugin by id (Cmd+P) still launches and
-/// then focuses the bundled copy, never the dev pane, and the dev launch does
-/// not focus the bundled pane either (chess is focus_existing_in_context).
+/// A refused folder copy leaves the bundled singleton available by id.
 #[test]
 fn a_dev_copy_never_stands_in_for_the_bundled_plugin_opened_by_id() {
     let mut h = crate::testing::HostHarness::new();
@@ -453,22 +742,22 @@ fn a_dev_copy_never_stands_in_for_the_bundled_plugin_opened_by_id() {
     );
 
     let before = open(&mut h);
-    h.app
+    let error = h
+        .app
         .launch_view_by_path_with_layout(
             &dev_chess.to_string_lossy(),
             None,
             Some(workspace.clone()),
             &[],
         )
-        .expect("dev chess by path from a trusted folder");
-    let dev_pane = *open(&mut h)
-        .iter()
-        .find(|id| !before.contains(id))
-        .expect("the dev launch opens its own pane, not the bundled one");
+        .unwrap_err();
     assert_eq!(
-        pane_tree(&h, dev_pane),
-        crate::platform::path::canonical_or_self(&dev_chess)
+        error,
+        reserved_id("chess", &dev_chess.canonicalize().unwrap())
+            .unwrap_err()
+            .to_string()
     );
+    assert_eq!(open(&mut h), before);
 
     let before = open(&mut h);
     h.app
@@ -1156,96 +1445,6 @@ fn accepting_a_review_after_a_revoke_starts_nothing_and_grants_nothing() {
         .any(|entry| review.missing_capabilities.contains(&entry.tool)));
 }
 
-/// Step 5: a WASM development copy sharing the bundled singleton id `chess`
-/// runs in its own pane. Opening `chess` by id starts (then focuses) the
-/// bundled Python pane, never the dev pane, and opening the dev path again
-/// focuses the dev pane, never the bundled one.
-#[test]
-fn a_wasm_dev_copy_and_the_bundled_singleton_keep_their_own_panes() {
-    let _experiments =
-        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
-    let mut h = crate::testing::HostHarness::new();
-    let profile_plugins = h.profile_dir().join("plugins");
-    let bundled = extract_bundled("chess", &profile_plugins);
-    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&profile_plugins);
-    let dev = tempfile::tempdir().unwrap();
-    let dev_chess = write_wasm_plugin(dev.path(), "chess");
-    let manifest = std::fs::read_to_string(dev_chess.join("manifest.toml")).unwrap();
-    std::fs::write(
-        dev_chess.join("manifest.toml"),
-        manifest.replace(
-            "[runtime]",
-            "[launch]\non_launch = \"focus_existing_in_context\"\n\n[runtime]",
-        ),
-    )
-    .unwrap();
-    h.trust_plugin_folder(dev.path());
-    let workspace = h.workspace_root();
-    let focused = |h: &crate::testing::HostHarness| {
-        let win = &h.app.windows[h.app.active_window];
-        win.focused_pane
-            .and_then(|tile| win.tree.tiles.get_pane(&tile).copied())
-    };
-    let new_pane = |h: &mut crate::testing::HostHarness,
-                    before: &[plexi_host_model::model::PaneId]| {
-        h.state()
-            .open_panes
-            .into_iter()
-            .find(|pane| !before.contains(pane))
-    };
-
-    let before = h.state().open_panes;
-    h.app
-        .launch_view_by_id_with_layout("chess", None, &[], Some(workspace.clone()))
-        .expect("bundled chess");
-    let bundled_pane = new_pane(&mut h, &before).expect("bundled pane");
-    assert_eq!(
-        pane_tree(&h, bundled_pane),
-        crate::platform::path::canonical_or_self(&bundled)
-    );
-
-    let before = h.state().open_panes;
-    let dev_pane = h
-        .app
-        .launch_view_by_path_with_layout(
-            &dev_chess.to_string_lossy(),
-            None,
-            Some(workspace.clone()),
-            &[],
-        )
-        .expect("dev chess from a trusted folder")
-        .expect("dev pane id");
-    assert_eq!(
-        new_pane(&mut h, &before),
-        Some(dev_pane),
-        "a new pane, not the bundled one"
-    );
-
-    let before = h.state().open_panes;
-    let again = h
-        .app
-        .launch_view_by_path_with_layout(
-            &dev_chess.to_string_lossy(),
-            None,
-            Some(workspace.clone()),
-            &[],
-        )
-        .expect("dev again")
-        .expect("pane id");
-    assert_eq!(again, dev_pane, "the dev path focuses its own pane");
-    assert_eq!(h.state().open_panes, before);
-
-    h.app
-        .launch_view_by_id_with_layout("chess", None, &[], Some(workspace))
-        .expect("chess by id again");
-    assert_eq!(
-        h.state().open_panes,
-        before,
-        "by id focuses an existing pane"
-    );
-    assert_eq!(focused(&h), Some(bundled_pane), "never the dev copy");
-}
-
 /// Step 5: origin matching walks the overlay chain. With the bundled singleton
 /// buried under a WASM dev overlay, opening it by id reveals the bundled pane;
 /// with the dev pane buried under the bundled overlay, opening the dev path
@@ -1259,7 +1458,7 @@ fn a_buried_pane_is_revealed_only_for_its_own_origin() {
     extract_bundled("chess", &profile_plugins);
     h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&profile_plugins);
     let dev = tempfile::tempdir().unwrap();
-    let dev_chess = write_wasm_plugin(dev.path(), "chess");
+    let dev_chess = write_wasm_plugin(dev.path(), "chess-dev");
     let manifest = std::fs::read_to_string(dev_chess.join("manifest.toml")).unwrap();
     std::fs::write(
         dev_chess.join("manifest.toml"),
@@ -1594,137 +1793,51 @@ fn write_capable_plugin(parent: &Path, id: &str, launch: &str) -> PathBuf {
     dir
 }
 
-/// Scope 1, on the real route: the Permissions copy at its profile root is
-/// admitted as bundled; a byte-identical copy in a trusted folder is admitted
-/// by folder trust, so its pane carries a development origin.
+/// The Permissions bridge is reached through the verified profile copy.
 #[test]
-fn a_folder_copy_of_permissions_carries_a_development_origin() {
+fn the_bundled_permissions_pane_keeps_its_verified_origin() {
     let (mut h, plugins) = harness_with_bundled(&["permissions"]);
     let bundled = open_id(&mut h, "permissions");
     let origin = guest_origin(&h, bundled);
     assert!(origin.is_bundled(), "{origin:?}");
     assert_eq!(
         origin.root(),
-        crate::platform::path::canonical_or_self(&plugins.join("permissions"))
-    );
-
-    let dev = tempfile::tempdir().unwrap();
-    let copy = extract_bundled("permissions", dev.path());
-    assert!(crate::cli::install_host::matches_bundled_plugin(
-        "permissions",
-        &copy
-    ));
-    h.trust_plugin_folder(dev.path());
-    let dev_pane = open_path(&mut h, &copy);
-    let origin = guest_origin(&h, dev_pane);
-    assert_eq!(origin.basis(), Basis::TrustedFolder);
-    assert!(!origin.is_bundled(), "identical bytes are not provenance");
-    assert_eq!(
-        view_pane(&h, dev_pane).tool_identity(),
-        format!("dev:permissions:{dev_pane}")
+        plugins.join("permissions").canonicalize().unwrap()
     );
     assert_eq!(view_pane(&h, bundled).tool_identity(), "permissions");
 }
 
-/// Scope 2: a development pane declaring a bundled id publishes its tools
-/// only under a pane-qualified name; the bundled tool name never resolves to
-/// it, alone or beside the bundled pane.
-#[test]
-fn a_dev_copy_publishes_its_tools_only_under_a_pane_qualified_name() {
-    let (mut h, _plugins) = harness_with_bundled(&["chess"]);
-    let dev = tempfile::tempdir().unwrap();
-    let dev_chess = extract_bundled("chess", dev.path());
-    h.trust_plugin_folder(dev.path());
-    let context = h.app.windows[h.app.active_window].context_id;
-    let names = |h: &crate::testing::HostHarness| {
-        let scope = crate::plexi_ai::tool_dispatch::DispatchScope::new(
-            0,
-            crate::broker::principal::Principal::agent("agent:t1733").unwrap(),
-            h.workspace_root(),
-            context,
-        );
-        let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
-        crate::plexi_ai::tool_dispatch::ToolDispatcher::namespaced_for(scope, monitor)
-            .all_tools()
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>()
-    };
-    let registered_as = |pane| {
-        crate::plexi_ai::tool_dispatch::live_exposed_tools()
-            .into_iter()
-            .filter(|(_, id, _, _)| *id == pane)
-            .map(|(plugin, _, tool, _)| (plugin, tool))
-            .collect::<Vec<_>>()
-    };
-
-    let dev_pane = open_path(&mut h, &dev_chess);
-    h.wait_for_exposed_tools(dev_pane);
-    let dev_tools = registered_as(dev_pane);
-    assert!(!dev_tools.is_empty());
-    assert!(
-        dev_tools
-            .iter()
-            .all(|(plugin, _)| *plugin == format!("dev:chess:{dev_pane}")),
-        "{dev_tools:?}"
-    );
-    let tool = dev_tools[0].1.clone();
-    let alone = names(&h);
-    assert!(
-        alone.contains(&format!("dev:chess:{dev_pane}__{tool}")),
-        "{alone:?}"
-    );
-    assert!(
-        !alone.contains(&format!("chess__{tool}")),
-        "the bundled name never resolves to the dev pane: {alone:?}"
-    );
-
-    let bundled_pane = open_id(&mut h, "chess");
-    h.wait_for_exposed_tools(bundled_pane);
-    assert!(registered_as(bundled_pane)
-        .iter()
-        .all(|(plugin, _)| plugin == "chess"));
-    let both = names(&h);
-    assert!(both.contains(&format!("chess__{tool}")), "{both:?}");
-    assert!(
-        both.contains(&format!("dev:chess:{dev_pane}__{tool}")),
-        "{both:?}"
-    );
-}
-
-/// Scope 3: the origin is frozen when the guest starts. Replacing the dev
-/// folder with a link to the profile install afterwards does not make the
-/// running dev pane the bundled plugin's pane.
+/// Replacing the launch folder with a link to a later install leaves
+/// the live guest's origin as it was at start.
 #[test]
 fn a_later_link_change_cannot_change_a_running_guests_origin() {
-    let (mut h, plugins) = harness_with_bundled(&["logs"]);
-    let bundled_entry = crate::app::registry::resolve_plugin_dir(&plugins.join("logs"))
-        .unwrap()
-        .entry;
+    let (mut h, plugins) = harness_with_bundled(&[]);
     let dev = tempfile::tempdir().unwrap();
     let a = dev.path().join("a");
-    let dev_logs = extract_bundled("logs", &a);
+    let copy = write_capable_plugin(&a, "origin-probe", "");
     h.trust_plugin_folder(&a);
-    let pane = open_path(&mut h, &dev_logs);
+    let pane = open_path(&mut h, &copy);
     let before = guest_origin(&h, pane);
 
+    let installed = write_capable_plugin(&plugins, "origin-probe", "");
+    let installed_entry = installed.join("main.py").canonicalize().unwrap();
     std::fs::rename(&a, dev.path().join("old")).unwrap();
     std::os::unix::fs::symlink(&plugins, &a).unwrap();
     assert_eq!(
         crate::platform::path::canonical_or_self(before.entry()),
-        bundled_entry,
-        "the old entry path now resolves to the bundled install"
+        installed_entry,
+        "the old entry path now resolves to the profile install"
     );
     assert_eq!(guest_origin(&h, pane), before, "the origin did not move");
     assert!(
         h.app
             .locate_view_instance(
-                "logs",
+                "origin-probe",
                 None,
-                crate::pane_ops::create::OriginQuery::Entry(&bundled_entry),
+                crate::pane_ops::create::OriginQuery::Entry(&installed_entry),
             )
             .is_none(),
-        "the dev pane never stands in for the bundled one"
+        "the dev pane never stands in for the installed one"
     );
 }
 
@@ -1948,47 +2061,28 @@ fn focused_pane(h: &crate::testing::HostHarness) -> plexi_host_model::model::Pan
         .expect("a focused pane")
 }
 
-/// Codex 3309 round 1: bundled-id reuse needs a bundled origin, never a path
-/// match. After the profile install of Logs is swapped for a link to a
-/// running dev copy, the registry's cached entry resolves to the dev pane's
-/// entry; opening Logs by id still focuses the bundled pane.
+/// A live bundle still satisfies its singleton open after the slot is
+/// replaced by a link to a folder copy. A fresh open exercises admission.
 #[test]
-fn bundled_id_reuse_never_focuses_a_dev_pane_through_a_swapped_install() {
+fn bundled_id_reuse_focuses_the_running_bundle_after_its_slot_is_swapped() {
     let (mut h, plugins) = harness_with_bundled(&["logs"]);
     let bundled = open_id(&mut h, "logs");
+    let other = h.add_test_pane();
+    h.focus_pane(other);
+    assert_eq!(focused_pane(&h), other);
+
     let dev = tempfile::tempdir().unwrap();
     let dev_logs = extract_bundled("logs", dev.path());
-    h.trust_plugin_folder(dev.path());
-    let dev_pane = open_path(&mut h, &dev_logs);
-    assert_eq!(focused_pane(&h), dev_pane);
-
     let install = plugins.join("logs");
     std::fs::rename(&install, plugins.join("logs.moved")).unwrap();
     std::os::unix::fs::symlink(&dev_logs, &install).unwrap();
-    let cached = h
-        .app
-        .registries
-        .view_for_root(&h.workspace_root())
-        .get("logs")
-        .expect("the cached bundled entry")
-        .bin_path
-        .clone();
-    assert_eq!(
-        crate::platform::path::canonical_or_self(&cached),
-        guest_origin(&h, dev_pane).entry(),
-        "the cached entry now resolves to the dev pane's entry"
-    );
 
     let workspace = h.workspace_root();
     let focused = h
         .app
         .launch_view_by_id_with_layout("logs", None, &[], Some(workspace))
         .expect("logs by id");
-    assert_eq!(
-        focused,
-        Some(bundled),
-        "the bundled pane, never the dev one"
-    );
+    assert_eq!(focused, Some(bundled));
     assert_eq!(focused_pane(&h), bundled);
 }
 

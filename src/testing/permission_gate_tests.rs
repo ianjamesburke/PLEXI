@@ -1594,8 +1594,7 @@ fn second_chess_pane_routes_by_instance() {
     assert_eq!(again, first, "view open chess focuses the open board");
     assert_eq!(chess_panes(&h).len(), 1, "one chess pane per context");
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/chess");
-    h.app.trust_plugin_path_for_test(&path.to_string_lossy());
+    let path = h.profile_dir().join("plugins/chess");
     let second = h
         .app
         .launch_view_by_path_forced(&path.to_string_lossy(), Some(h.workspace_root()), &[])
@@ -1614,21 +1613,20 @@ fn second_chess_pane_routes_by_instance() {
     let mon = monitor();
     let (caller, credential, caller_pid) = terminal_caller(&mut h);
     let start = last_event_id();
-    let dev = format!("dev:chess:{second}");
-    // The bare bundled name selects the first board. The dev board is reachable
-    // through its own pane-qualified identity, including while both are open.
-    for (provider, target, expected_pane, op) in [
-        ("chess", None, first, "route-bundled-e4"),
-        (dev.as_str(), Some(second), second, "route-dev-e4"),
+    // Both boards run the bundled package. The instance selects the board
+    // and binds the pending request even though the provider id is shared.
+    for (target, revision, op) in [
+        (first, 0, "route-first-e4"),
+        (second, 999, "route-second-stale"),
     ] {
-        let input = play(0, op, "e2e4", "game-1");
+        let input = play(revision, op, "e2e4", "game-1");
         let call = |h: &mut HostHarness| {
             socket_call_provider(
                 h,
                 Some(&credential),
                 &[caller_pid],
-                provider,
-                target,
+                "chess",
+                Some(target),
                 input.clone(),
             )
         };
@@ -1637,20 +1635,18 @@ fn second_chess_pane_routes_by_instance() {
         let pending = asked["pending_request_id"].as_str().unwrap();
         assert_eq!(
             mon.host_records().pending_id(pending).unwrap().instance_id,
-            Some(expected_pane)
+            Some(target)
         );
         assert_eq!(commits_for(start, op), 0);
         mon.approve_pending(pending, ApprovalChoice::Once).unwrap();
         let reply = call(&mut h);
-        if expected_pane == second {
-            // The dev board is served (never tool_not_found or ambiguous) but
-            // chess refuses it: the host stamps the dev package, not "chess".
-            // Which refusal fires first depends on the board's loaded game, so
-            // assert the property: an error answer and no committed move.
+        if target == second {
             assert_eq!(reply["ok"], false, "{reply}");
-            let error = reply["error"].as_str().unwrap();
             assert!(
-                !error.contains("tool_not_found") && !error.contains("ambiguous"),
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stale_revision: expected revision 999 but the game is at"),
                 "{reply}"
             );
             expect_commits(&mut h, start, op, 0);

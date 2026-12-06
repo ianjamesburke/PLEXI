@@ -141,7 +141,9 @@ fn screenshot_python_consent_prompt_then_refusal() {
     let kraken = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/kraken");
     let mut h = PlexiUiHarness::new_sized(900.0, 620.0);
     apply_fixture_theme(&mut h, "plexi-dusk");
-    let pane = h.open_view_at(&kraken, &[]).expect("open kraken");
+    let pane = h
+        .with_app_mut(|app| crate::testing::open_bundled_view(app, "kraken", &[], kraken.clone()))
+        .expect("open kraken");
     fn python_pane(
         app: &mut crate::app::PlexiApp,
         pane: PaneId,

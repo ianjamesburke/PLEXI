@@ -901,16 +901,22 @@ mod tests {
         let file = state_file(StateScope::Context, "todo", &root).unwrap();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, todo_json(initial)).unwrap();
-        h.with_app_mut(|app| {
-            let context = app.windows[app.active_window].context_id;
-            app.set_context_root(root, Some(context));
-        });
-        let todo = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
-        let pane = h.open_view_at(&todo, &[]).unwrap();
+        let pane = open_todo_in_workspace(&mut h, root);
+        (h, pane, file)
+    }
+
+    fn open_todo_in_workspace(h: &mut PlexiUiHarness, root: std::path::PathBuf) -> PaneId {
+        let pane = h
+            .with_app_mut(|app| {
+                let context = app.windows[app.active_window].context_id;
+                app.set_context_root(root.clone(), Some(context));
+                crate::testing::open_bundled_view(app, "todo", &[], root)
+            })
+            .unwrap();
         h.wait_for_view_frame(pane, Duration::from_secs(10))
             .unwrap();
         h.focus_pane(pane).unwrap();
-        (h, pane, file)
+        pane
     }
 
     fn wait_for_todo_draft(h: &mut PlexiUiHarness, pane: PaneId, draft: &str) {
@@ -941,12 +947,13 @@ mod tests {
     #[test]
     fn screenshot_todo_opens_beside_the_focused_pane() {
         let mut h = PlexiUiHarness::new_sized(1000.0, 620.0);
-        let calc = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/calc");
-        let original = h.open_view_at(&calc, &[]).unwrap();
+        let root = h.workspace_root().to_path_buf();
+        let original = h
+            .with_app_mut(|app| crate::testing::open_bundled_view(app, "calc", &[], root.clone()))
+            .unwrap();
         h.wait_for_view_frame(original, Duration::from_secs(10))
             .unwrap();
         h.focus_pane(original).unwrap();
-        let root = h.workspace_root().to_path_buf();
 
         let todo = h
             .with_app_mut(|app| crate::testing::open_bundled_view(app, "todo", &[], root))
@@ -1083,15 +1090,7 @@ mod tests {
         let file = state_file(StateScope::Context, "todo", &root).unwrap();
         let directory = file.parent().unwrap();
         std::fs::create_dir_all(directory).unwrap();
-        h.with_app_mut(|app| {
-            let context = app.windows[app.active_window].context_id;
-            app.set_context_root(root, Some(context));
-        });
-        let todo = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/todo");
-        let pane = h.open_view_at(&todo, &[]).unwrap();
-        h.wait_for_view_frame(pane, Duration::from_secs(10))
-            .unwrap();
-        h.focus_pane(pane).unwrap();
+        let pane = open_todo_in_workspace(&mut h, root);
         injected(&mut h, key_tap(egui::Key::A));
         wait_for(&mut h, "Cancel");
         injected(&mut h, vec![egui::Event::Text(DRAFT.into())]);
