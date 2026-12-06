@@ -294,7 +294,7 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
     name: "plexi_needs_you_ask",
     label: "Plexi Needs You Ask",
     description:
-      "Ask a structured question in Plexi Needs you and return the desktop answer. Supports choices, free text, previews, and continuation metadata.",
+      "Ask the human a question in Plexi Needs you. Give `choices` whenever you can: the person picks one on the desktop and this call returns it. Without `choices` this call returns at once; end your turn and the person replies in this pane.",
     parameters: {
       type: "object",
       properties: {
@@ -334,7 +334,7 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
         },
         wait_for_answer: {
           type: "boolean",
-          description: "Wait for the Plexi desktop answer before returning. Defaults to true.",
+          description: "With choices: wait for the desktop answer before returning. Defaults to true.",
         },
         timeout_ms: {
           type: "number",
@@ -394,11 +394,13 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
         id: itemId,
         item: askRes.data.item,
         continuation: askRes.data.continuation,
+        // Only choices can be answered on the desktop; waiting on anything else never ends.
+        ...(choices.length ? {} : { next_step: "End your turn. The person replies in this pane." }),
       };
       const deadline = typeof params?.timeout_ms === "number"
         ? Date.now() + params.timeout_ms
         : Infinity;
-      while (!signal?.aborted && params?.wait_for_answer !== false && Date.now() < deadline) {
+      while (!signal?.aborted && choices.length > 0 && params?.wait_for_answer !== false && Date.now() < deadline) {
         const showRes = await client.showNeedsYou(itemId);
         // A host that no longer knows the item can never answer it; other failures retry.
         if (showRes.error?.startsWith("unknown needs-you item")) {

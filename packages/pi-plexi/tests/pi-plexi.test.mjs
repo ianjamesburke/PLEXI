@@ -874,3 +874,29 @@ test("Stint 1026: orient reports registered agents from the one gather it alread
   assert.match(description, /registered agents/i);
   assert.match(skill, /agent registry/, "Orient first must name the registry step");
 });
+
+test("an ask without choices returns at once so the person can reply in the pane", async () => {
+  const { pi, tools } = makeFakePiHarness();
+  const calls = [];
+  const runner = async (_bin, args) => {
+    calls.push(args.slice(0, 2).join(" "));
+    let data = { ok: true };
+    if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
+    if (args[1] === "ask") data = { ok: true, id: "ny_typed", item: {} };
+    // The desktop has no text field for this record: it never resolves while Pi's turn is open.
+    if (args[1] === "show") data = { ok: true, item: calls.length > 40 ? { resolution: "denied" } : {} };
+    return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
+  };
+  createPiPlexiExtension({
+    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
+    checkSocketExists: () => true,
+    runner,
+  })(pi);
+  await pi.emit("session_start", {}, {});
+  const response = await tools.get("plexi_needs_you_ask").execute(
+    "ask", { summary: "What should I name this file?", allow_free_text: true, timeout_ms: 20 }, undefined, undefined, {});
+  assert.equal(response.details.status, "waiting_user");
+  assert.match(response.details.next_step, /end your turn/i);
+  assert.ok(!calls.includes("needs-you show"), "must not poll an ask the desktop cannot answer");
+  assert.ok(!calls.includes("needs-you complete"));
+});
